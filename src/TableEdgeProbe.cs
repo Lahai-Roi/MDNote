@@ -73,7 +73,7 @@ internal static class TableEdgeProbeRunner {
         if (window == null) return;
         // Mark every document saved first: a dirty window asks to save on Close, which hangs a hidden-desktop run.
         try {
-            window.FlushDocumentChanges(); window.saved = window.text; window.recoveredDocument = false; window.CaptureTab();
+            window.FlushDocumentChanges(); window.saved = window.text; window.savedTextMode = window.PlainText; window.recoveredDocument = false; window.CaptureTab();
             foreach (var document in window.documents) { document.Saved = document.Text; document.Recovered = false; }
             window.Close();
         } catch (Exception) { }
@@ -2158,7 +2158,7 @@ internal static class TableEdgeProbeRunner {
             window.SetText("| a| b |\n| - | - |\n");
             LongLineBench.Idle();
             PutCaret(window, 0);
-            window.matchCase.IsChecked = false;
+            window.EnsureSearchBuilt(); /* the find bar is built on first use (2.6.0 ⑩) */ window.matchCase.IsChecked = false;
             window.matchRegex.IsChecked = false;
             try {
                 window.query.Text = "a";
@@ -2180,7 +2180,7 @@ internal static class TableEdgeProbeRunner {
             window.SetText("| a\\| b | c |\n| - | - |\n");
             LongLineBench.Idle();
             PutCaret(window, 0);
-            window.matchCase.IsChecked = false;
+            window.EnsureSearchBuilt(); /* the find bar is built on first use (2.6.0 ⑩) */ window.matchCase.IsChecked = false;
             window.matchRegex.IsChecked = false;
             try {
                 window.query.Text = "a";
@@ -2611,7 +2611,7 @@ internal static class TableEdgeProbeRunner {
                 window.SetText("| a \\| b | c |\n| - | - |\n");
                 LongLineBench.Idle();
                 PutCaret(window, 2);
-                window.matchCase.IsChecked = false;
+                window.EnsureSearchBuilt(); /* the find bar is built on first use (2.6.0 ⑩) */ window.matchCase.IsChecked = false;
                 window.matchRegex.IsChecked = false;
                 try {
                     window.query.Text = "|";

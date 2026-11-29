@@ -16,15 +16,15 @@ public partial class MainWindow {
        StackPanel hands its children the window width, and the wrap panel under it keeps every button on
        screen - on a second line when the three do not fit. The field stays a StackPanel because probes
        read it by name and cast it to that type. */
-    readonly StackPanel replaceRow=new StackPanel {Orientation=Orientation.Vertical,Visibility=Visibility.Collapsed};
-    readonly TextBox replacement=new TextBox {Width=200,Padding=new Thickness(5,3,5,3),Margin=new Thickness(6,3,6,3)};
-    readonly CheckBox matchCase=new CheckBox {Content="대소문자 구분",VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(8,0,5,0)};
+    StackPanel replaceRow;
+    TextBox replacement;
+    CheckBox matchCase;
     /* The regular-expression option (user decision 2026-11-05): off by default and not saved. Beside the
        case option, same look and size. */
-    readonly CheckBox matchRegex=new CheckBox {VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(1,0,1,0)};
-    readonly TextBlock matchCount=new TextBlock {Text="0 / 0",MinWidth=60,TextAlignment=TextAlignment.Right,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(8,0,6,0)};
+    CheckBox matchRegex;
+    TextBlock matchCount;
     Button replaceOneButton,replaceAllButton;
-    bool searchBusy;
+    bool searchBusy,searchBuilt;
     /* A Korean composition is not in TextBox.Text until it is committed, so a search built from
        query.Text alone lagged one syllable behind: the count and the highlight only caught up on
        commit. These hold the syllable the IME is still composing and the index it began at, and
@@ -41,6 +41,7 @@ public partial class MainWindow {
     string replaceComposing="";int replaceComposingStart=-1;
     TextBlock searchHint;
     string QueryText(){
+        if(query==null)return "";
         string text=query.Text;
         string composing=searchComposing;
         if(composing==null||composing.Length==0)return text;
@@ -55,6 +56,7 @@ public partial class MainWindow {
     // The replace field's value with the syllable the IME is still composing, read the way
     // QueryText reads the find field's (including its "already committed" guard).
     string ReplacementText(){
+        if(replacement==null)return "";
         string text=replacement.Text;
         string composing=replaceComposing;
         if(composing==null||composing.Length==0)return text;
@@ -64,11 +66,11 @@ public partial class MainWindow {
         if(at+composing.Length<=text.Length&&String.CompareOrdinal(text,at,composing,0,composing.Length)==0)return text;
         return text.Substring(0,at)+composing+text.Substring(at);
     }
-    StringComparison Comparison {get{return matchCase.IsChecked==true?StringComparison.Ordinal:StringComparison.OrdinalIgnoreCase;}}
+    StringComparison Comparison {get{return matchCase!=null&&matchCase.IsChecked==true?StringComparison.Ordinal:StringComparison.OrdinalIgnoreCase;}}
     Button SearchButton(Panel panel,string caption,Action action){var button=ActionButton(panel,caption,action);button.SetResourceReference(Control.BorderBrushProperty,"Line");button.Margin=new Thickness(6,0,0,0);CompactSearchButton(button);string key=OriginalKey(caption);button.ToolTip=T(key=="이전"?"이전 검색 결과":key=="다음"?"다음 검색 결과":key=="바꾸기"?"현재 항목 바꾸기":key=="모두 바꾸기"?"모든 일치 항목 바꾸기":key=="닫기"?"찾기/바꾸기 닫기 (Esc)":key);return button;}
     void CompactSearchButton(Button button){button.MinHeight=Ui.SquareSize;button.Height=Ui.SquareSize;button.VerticalAlignment=VerticalAlignment.Center;button.Padding=new Thickness(10,0,10,0);}
-    void ToggleSearch(bool replace){if(searchHost.Visibility==Visibility.Visible&&(replaceRow.Visibility==Visibility.Visible)==replace)CloseSearch();else if(replace)ShowReplace();else ShowSearch();}
-    void UpdateSearchToggles(){bool open=searchHost.Visibility==Visibility.Visible;quickFind.Tag=open&&replaceRow.Visibility!=Visibility.Visible?"Active":null;quickReplace.Tag=open&&replaceRow.Visibility==Visibility.Visible?"Active":null;}
+    void ToggleSearch(bool replace){if(searchHost.Visibility==Visibility.Visible&&replaceRow!=null&&(replaceRow.Visibility==Visibility.Visible)==replace)CloseSearch();else if(replace)ShowReplace();else ShowSearch();}
+    void UpdateSearchToggles(){bool open=searchHost.Visibility==Visibility.Visible&&replaceRow!=null;quickFind.Tag=open&&replaceRow.Visibility!=Visibility.Visible?"Active":null;quickReplace.Tag=open&&replaceRow.Visibility==Visibility.Visible?"Active":null;}
     Button FindBarIcon(string icon,string tip,Action action){var button=new Button();SetupButton(button,"",action);button.Content=Ui.GridIcon(icon);Ui.Square(button);button.ToolTip=T(tip);System.Windows.Automation.AutomationProperties.SetName(button,T(tip));return button;}
     Button SearchIcon(Panel panel,string icon,string tip,Action action){var button=FindBarIcon(icon,tip,action);panel.Children.Add(button);return button;}
     // Docs / VS Code style field: grey placeholder instead of a left label, optional muted trailing text (the match count) inside the field at its right.
@@ -79,9 +81,22 @@ public partial class MainWindow {
         if(trailing!=null){trailing.MinWidth=0;trailing.Margin=new Thickness(0,0,9,0);trailing.HorizontalAlignment=HorizontalAlignment.Right;trailing.VerticalAlignment=VerticalAlignment.Center;trailing.IsHitTestVisible=false;trailing.FontSize=Ui.LabelSize;trailing.SetResourceReference(TextBlock.ForegroundProperty,"SearchMuted");grid.Children.Add(trailing);}
         if(field==query)searchHint=hint;field.TextChanged+=delegate{hint.Visibility=(field==query?QueryText():field.Text).Length==0?Visibility.Visible:Visibility.Collapsed;};return grid;
     }
-    void BuildSearchBar(){
+    void BuildSearchBar(){}
+    void EnsureSearchBuilt(){
+        if(searchBuilt)return;
+        searchBuilt=true;
+        query=new TextBox {Width=220,Margin=new Thickness(8,4,6,4)};
+        search=new StackPanel {Orientation=Orientation.Vertical,Visibility=Visibility.Collapsed};
+        replaceRow=new StackPanel {Orientation=Orientation.Vertical,Visibility=Visibility.Collapsed};
+        replacement=new TextBox {Width=200,Padding=new Thickness(5,3,5,3),Margin=new Thickness(6,3,6,3)};
+        matchCase=new CheckBox {Content="대소문자 구분",VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(8,0,5,0)};
+        matchRegex=new CheckBox {VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(1,0,1,0)};
+        matchCount=new TextBlock {Text="0 / 0",MinWidth=60,TextAlignment=TextAlignment.Right,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(8,0,6,0)};
         /* find / replace as in Docs: no left labels, placeholders, the n / m count inside the find field, arrow buttons, an Aa toggle, the close icon on the right keyline (same line as the top bar menu icon) */
-        search.Orientation=Orientation.Vertical;searchHost.Child=search;searchHost.Padding=new Thickness(8,0,0,0);/* b41: text boxes start on the left edge of the first top-row icon box */searchHost.BorderThickness=new Thickness(0,0,0,1);searchHost.SetResourceReference(Border.BackgroundProperty,"Ribbon");searchHost.SetResourceReference(Border.BorderBrushProperty,"Line");DockPanel.SetDock(searchHost,Dock.Top);root.Children.Add(searchHost);
+        searchHost.Child=search;searchHost.Padding=new Thickness(8,0,0,0);/* b41: text boxes start on the left edge of the first top-row icon box */searchHost.BorderThickness=new Thickness(0,0,0,1);searchHost.SetResourceReference(Border.BackgroundProperty,"Ribbon");searchHost.SetResourceReference(Border.BorderBrushProperty,"Line");DockPanel.SetDock(searchHost,Dock.Top);
+        /* 2.5.4 order: the find bar sat right before the editor area, after the outline panel and the status bar, so it never
+           spans the side panel (a Dock.Top child added before the Dock.Right outline would take the full width). */
+        if(!root.Children.Contains(searchHost)){int anchor=-1;for(int i=0;i<root.Children.Count;i++){var decorator=root.Children[i] as AdornerDecorator;if(decorator!=null&&Object.ReferenceEquals(decorator.Child,area)){anchor=i;break;}}if(anchor>=0)root.Children.Insert(anchor,searchHost);else root.Children.Add(searchHost);}
         var row=new DockPanel {LastChildFill=true};search.Children.Add(row);var close=FindBarIcon("close","찾기/바꾸기 닫기 (Esc)",CloseSearch);/* b38: the x box, the outline box and the 원문 toggle border all end Ui.RightEdge px from the window edge (the ink sits centred in the boxes). b49: the x now uses the same 28 px box and the same 0.85 icon scale as the up/down buttons, not the 22 px top-row command icon */close.Margin=new Thickness(1,0,Ui.RightEdge,0);DockPanel.SetDock(close,Dock.Right);row.Children.Add(close);
         var controls=new WrapPanel {Orientation=Orientation.Horizontal};row.Children.Add(controls);controls.Children.Add(SearchField(query,"찾기",matchCount));
         var previousButton=SearchIcon(controls,"up","이전 검색 결과",delegate{FindNext(true);});previousButton.Margin=new Thickness(6,0,1,0);SearchIcon(controls,"down","다음 검색 결과",Find);
@@ -98,7 +113,7 @@ public partial class MainWindow {
         replaceOneButton.ToolTip=T("현재 항목 바꾸기 (Enter, Alt+R)");replaceAllButton.ToolTip=T("모든 일치 항목 바꾸기 (Alt+A)");
         // A query edit is one field change, not a typing burst, so it refreshes at once (the count and the
         // highlight must follow the letters as before). A document edit is the burst path (SearchDocumentChanged).
-        query.TextChanged+=delegate{QueryCompositionEnded();RefreshSearchNow();};System.Windows.Input.TextCompositionManager.AddPreviewTextInputStartHandler(query,QueryCompositionStarted);System.Windows.Input.TextCompositionManager.AddPreviewTextInputUpdateHandler(query,QueryCompositionUpdated);query.PreviewTextInput+=delegate{QueryCompositionEnded();};query.LostKeyboardFocus+=delegate{QueryCompositionEnded();};matchCase.Checked+=delegate{RefreshSearchNow();};matchCase.Unchecked+=delegate{RefreshSearchNow();};matchRegex.Checked+=delegate{RegexOptionChanged();};matchRegex.Unchecked+=delegate{RegexOptionChanged();};query.KeyDown+=delegate(object sender,System.Windows.Input.KeyEventArgs e){if(e.Key==System.Windows.Input.Key.Enter){FindNext((System.Windows.Input.Keyboard.Modifiers&System.Windows.Input.ModifierKeys.Shift)!=0);e.Handled=true;}};
+        query.TextChanged+=delegate{QueryCompositionEnded();RefreshSearchNow();};System.Windows.Input.TextCompositionManager.AddPreviewTextInputStartHandler(query,QueryCompositionStarted);System.Windows.Input.TextCompositionManager.AddPreviewTextInputUpdateHandler(query,QueryCompositionUpdated);query.PreviewTextInput+=delegate{QueryCompositionEnded();};query.LostKeyboardFocus+=delegate{QueryCompositionEnded();};matchCase.Checked+=delegate{RefreshSearchNow();};matchCase.Unchecked+=delegate{RefreshSearchNow();};matchRegex.Checked+=delegate{RegexOptionChanged();};matchRegex.Unchecked+=delegate{RegexOptionChanged();};query.KeyDown+=delegate(object sender,System.Windows.Input.KeyEventArgs e){if(e.Key==System.Windows.Input.Key.Enter){System.Windows.Input.ModifierKeys modifiers=ShortcutModifiersProbe.HasValue?ShortcutModifiersProbe.Value:System.Windows.Input.Keyboard.Modifiers;FindNext((modifiers&System.Windows.Input.ModifierKeys.Shift)!=0);e.Handled=true;}};
         // The replace field records its own composition so a replace run cannot write a cut-off syllable
         // (item 1); a commit, a caret move out of the field or a closed bar ends it, like the query's.
         replacement.TextChanged+=delegate{ReplaceCompositionEnded();};System.Windows.Input.TextCompositionManager.AddPreviewTextInputStartHandler(replacement,ReplaceCompositionStarted);System.Windows.Input.TextCompositionManager.AddPreviewTextInputUpdateHandler(replacement,ReplaceCompositionUpdated);replacement.PreviewTextInput+=delegate{ReplaceCompositionEnded();};replacement.LostKeyboardFocus+=delegate{ReplaceCompositionEnded();};
@@ -119,10 +134,11 @@ public partial class MainWindow {
         PreviewKeyDown+=SearchSelectionArrowKey;
         /* The debounce timer and the surface hooks hold this window alive; a closed window must drop them
            (InteractionLayout's Closed handler cannot know about them, Search.cs owns this state). */
-        Closed+=delegate{StopSearchRefreshTimer();if(searchRefreshTimer!=null){searchRefreshTimer.Tick-=SearchRefreshTick;searchRefreshTimer=null;}if(searchHookSource!=null){searchHookSource.TextChanged-=SearchSourceChanged;searchHookSource=null;}};
+        Closed+=delegate{StopSearchRefreshTimer();ClearRawLfCache();if(searchRefreshTimer!=null){searchRefreshTimer.Tick-=SearchRefreshTick;searchRefreshTimer=null;}if(searchHookSource!=null){searchHookSource.TextChanged-=SearchSourceChanged;searchHookSource.DocumentChanged-=SearchSourceDocumentReplaced;searchHookSource=null;}if(searchHookDocument!=null){searchHookDocument.Changing-=SearchDocumentChanging;searchHookDocument=null;}};
+        Ui.ToolbarText(searchHost,FontFamily);TranslateTree(searchHost);Ui.SetIconTheme(dark,this);
     }
     void SearchEscapeKey(object sender,System.Windows.Input.KeyEventArgs e){
-        if(e.Handled||search.Visibility!=Visibility.Visible)return;
+        if(e.Handled||!searchBuilt||search.Visibility!=Visibility.Visible)return;
         if(SearchKey(e.Key,e.ImeProcessedKey)!=System.Windows.Input.Key.Escape)return;
         /* b57: a popup opened over the bar takes this Escape first (UI bug hunt item 22). The size grid
            and the colour palette normally hold no keyboard focus of their own, and this is the first
@@ -249,14 +265,15 @@ public partial class MainWindow {
     [System.Runtime.InteropServices.DllImport("imm32.dll",EntryPoint="ImmGetCompositionStringW",CharSet=System.Runtime.InteropServices.CharSet.Unicode)]static extern int SearchImmGetCompositionStringW(IntPtr hIMC,int index,IntPtr buffer,int length);
     void ShowSearch(){OpenSearch(false);}
     void ShowReplace(){if(!editing){SetMode(true);/* The large-document question can answer "cancel"; do not open the replace row over a read-mode surface. */if(!editing)return;}OpenSearch(true);}/* b44: no pre-fill from the selection (user request) */
-    void OpenSearch(bool replace){DisarmSearchSelectionCollapse();search.Visibility=Visibility.Visible;searchHost.Visibility=Visibility.Visible;replaceRow.Visibility=replace?Visibility.Visible:Visibility.Collapsed;UpdateSearchToggles();RefreshSearchNow();query.Focus();query.SelectAll();}
+    void OpenSearch(bool replace){EnsureSearchBuilt();DisarmSearchSelectionCollapse();search.Visibility=Visibility.Visible;searchHost.Visibility=Visibility.Visible;replaceRow.Visibility=replace?Visibility.Visible:Visibility.Collapsed;UpdateSearchToggles();RefreshSearchNow();query.Focus();query.SelectAll();}
     void CloseSearch(){
+        if(!searchBuilt){if(source!=null)source.Focus();return;}
         /* The overlay and the count are dropped below, so the match they describe is read here,
            while the bar still owns that state. */
         int keepStart,keepLength;bool keep=SearchMatchOnClose(out keepStart,out keepLength);
-        QueryCompositionEnded();ReplaceCompositionEnded();StopSearchRefreshTimer();CancelParallelSearch();SearchCacheReset();
+        QueryCompositionEnded();ReplaceCompositionEnded();StopSearchRefreshTimer();DropSearchCache();
         search.Visibility=Visibility.Collapsed;searchHost.Visibility=Visibility.Collapsed;UpdateSearchToggles();UpdateSearchHighlight(null,-1);
-        source.Focus();
+        if(source!=null){source.Focus();if(source.IsKeyboardFocusWithin&&!source.TextArea.IsKeyboardFocusWithin)source.TextArea.Focus();}
         /* Closing does not drop the found text: it stays the editor's real selection, so typing
            replaces it and a plain arrow acts on it as in Notepad (SearchSelectionArrowKey). Enter
            already selected it; a match only the overlay drew is selected here. */
@@ -277,19 +294,21 @@ public partial class MainWindow {
     /* The current match as a source range while the bar is still open. Enter already selected it
        (FindNext -> SelectMatch); a match only the overlay drew is found from the cached map, or
        from the highlight's own source range, which the visible-text path maps back with the
-       hidden markers outside the match excluded. False when no match is current (no find was
-       pressed, or the caret was moved off it): a bar being closed must not move the caret. */
+       hidden markers outside the match excluded. Protected/generated text never becomes an editable
+       selection on Escape. False when no match is current (a bar being closed must not move the caret). */
     bool SearchMatchOnClose(out int start,out int length){
         start=-1;length=0;
         if(searchHost==null||searchHost.Visibility!=Visibility.Visible)return false;
         if(source==null||source.Document==null||QueryText().Length==0)return false;
         /* A cache the document has outrun cannot name the match the overlay shows. */
         bool described=false;
-        if(searchCacheMap!=null&&searchCacheMatches!=null&&!searchTextStale&&Object.ReferenceEquals(searchCacheSource,source.Document)&&Object.ReferenceEquals(searchCacheVersion,source.Document.Version)&&searchCacheQuery==QueryText()&&searchCacheComparison==Comparison){
+        bool isProtected=false;
+        if(searchCacheMap!=null&&searchCacheMatches!=null&&SearchCacheCurrent()){
             described=true;
             int current=Current(searchCacheMap,searchCacheMatches);
-            if(current>=0)SourceVisibleRange(searchCacheMap,searchCacheMatches[current],out start,out length);
+            if(current>=0)MatchSourceRange(searchCacheMap,current,searchCacheMatches[current],QueryText().Length,out start,out length,out isProtected);
         }
+        if(isProtected){start=-1;length=0;return false;}
         if(start<0&&described&&sourceHighlight!=null&&sourceHighlight.SourceStart>=0&&sourceHighlight.SourceLength>0){
             start=sourceHighlight.SourceStart;length=sourceHighlight.SourceLength;
         }
@@ -311,7 +330,8 @@ public partial class MainWindow {
         if(!source.TextArea.IsKeyboardFocusWithin)return;
         System.Windows.Input.Key key=SearchKey(e.Key,e.ImeProcessedKey);
         if(key!=System.Windows.Input.Key.Left&&key!=System.Windows.Input.Key.Right)return;
-        if((System.Windows.Input.Keyboard.Modifiers&(System.Windows.Input.ModifierKeys.Shift|System.Windows.Input.ModifierKeys.Control|System.Windows.Input.ModifierKeys.Alt))!=0)return;
+        System.Windows.Input.ModifierKeys modifiers=ShortcutModifiersProbe.HasValue?ShortcutModifiersProbe.Value:System.Windows.Input.Keyboard.Modifiers;
+        if((modifiers&(System.Windows.Input.ModifierKeys.Shift|System.Windows.Input.ModifierKeys.Control|System.Windows.Input.ModifierKeys.Alt))!=0)return;
         if(source.ImeBusy||source.ImeCompositionActive())return;
         int start=searchCollapseStart,length=searchCollapseLength;
         DisarmSearchSelectionCollapse();
@@ -322,120 +342,217 @@ public partial class MainWindow {
            start (or end) has to stay visible, as AvalonEdit's own arrow movement would. */
         MarkdownLivePreview.Session.SafeBringCaretToView(source.TextArea);
     }
-    sealed class SearchMap {
+    internal struct SearchProjectionKey {
+        internal ICSharpCode.AvalonEdit.Document.TextDocument Document;
+        internal object Version;
+        internal bool CodeMode;
+        internal bool LiveVisible;
+        internal MarkdownLivePreview.Session.VisibleProjectionKey LiveKey;
+        internal bool RegexOn;
+
+        internal bool Equals(SearchProjectionKey other){
+            return Object.ReferenceEquals(Document,other.Document)&&
+                Object.ReferenceEquals(Version,other.Version)&&
+                CodeMode==other.CodeMode&&
+                LiveVisible==other.LiveVisible&&
+                RegexOn==other.RegexOn&&
+                LiveKey.SameAs(other.LiveKey);
+        }
+    }
+    SearchProjectionKey CurrentSearchProjectionKey(){
+        ICSharpCode.AvalonEdit.Document.TextDocument document=source==null?null:source.Document;
+        bool liveVisible=LiveVisibleSearch;
+        return new SearchProjectionKey {
+            Document=document,
+            Version=document==null?null:document.Version,
+            CodeMode=CodeMode,
+            LiveVisible=liveVisible,
+            LiveKey=liveVisible&&livePreview!=null?livePreview.ProjectionKey():new MarkdownLivePreview.Session.VisibleProjectionKey(),
+            RegexOn=RegexOn
+        };
+    }
+    internal sealed class SearchMap {
         string value;internal ICSharpCode.AvalonEdit.Document.ITextSource Snapshot;internal string Text {get{if(value==null&&Snapshot!=null)value=Snapshot.Text;return value??"";}set{this.value=value;}}
         // A live surface that draws no markup searches its visible text: the map holds the
-        // characters the reader sees and SourceOffsets turns a visible index back into the source
-        // offset the highlight, the selection and Replace use. Null everywhere else, where the map
-        // text is the document text and an index already is a source offset.
+        // characters the reader sees and SourceOffsets/SourceEnds turn a visible index back into the
+        // full source span the highlight, the selection and Replace use.
         internal int[] SourceOffsets;
+        internal int[] SourceEnds;
+        internal bool[] Protected;
+        internal int[] SourceOrder;
+        // Raw-surface regex search runs the user's pattern unchanged on an LF-normalized view when
+        // the document contains '\r'. LineViewStarts[k] -> LineDocStarts[k] maps each line start
+        // (plus a trailing sentinel) without a per-character array; LF-only documents keep both null.
+        internal int[] LineViewStarts,LineDocStarts;
         // A regular-expression search keeps the length of every match beside its start (Starts is the
         // match list itself, sorted and strictly increasing); a plain search leaves both null and every
         // match is as long as the query.
         internal List<int> Starts,Lengths;
-        internal int VisibleIndex(int sourceOffset){
-            if(SourceOffsets==null)return sourceOffset;
-            int low=0,high=SourceOffsets.Length,mid;
-            while(low<high){mid=low+high>>1;if(SourceOffsets[mid]<sourceOffset)low=mid+1;else high=mid;}
-            return low;
+        internal int VisibleIndex(int sourceOffset){return VisibleIndex(sourceOffset,false);}
+        internal int VisibleIndex(int sourceOffset,bool isEnd){
+            if(SourceOffsets!=null){
+                int count=SourceOffsets.Length;
+                if(count==0)return 0;
+                int[] order=SourceOrder;
+                if(isEnd){
+                    int lo=0,hi=count-1,hit=-1;
+                    while(lo<=hi){
+                        int mid=lo+((hi-lo)>>1);
+                        int tok=order!=null?order[mid]:mid;
+                        if(SourceOffsets[tok]<sourceOffset){hit=mid;lo=mid+1;}
+                        else hi=mid-1;
+                    }
+                    if(hit<0)return 0;
+                    return (order!=null?order[hit]:hit)+1;
+                }
+                int low=0,high=count,midIdx;
+                if(SourceEnds!=null){
+                    while(low<high){
+                        midIdx=(low+high)>>1;
+                        int tok=order!=null?order[midIdx]:midIdx;
+                        if(SourceEnds[tok]<=sourceOffset)low=midIdx+1;
+                        else high=midIdx;
+                    }
+                }else{
+                    while(low<high){
+                        midIdx=(low+high)>>1;
+                        int tok=order!=null?order[midIdx]:midIdx;
+                        if(SourceOffsets[tok]<sourceOffset)low=midIdx+1;
+                        else high=midIdx;
+                    }
+                }
+                return low>=count?count:(order!=null?order[low]:low);
+            }
+            if(LineDocStarts!=null){
+                if(sourceOffset<=0)return 0;
+                int last=LineDocStarts.Length-1;
+                if(sourceOffset>=LineDocStarts[last])return LineViewStarts[last];
+                int low=0,high=last-1;
+                while(low<high){int mid=(low+high+1)>>1;if(LineDocStarts[mid]<=sourceOffset)low=mid;else high=mid-1;}
+                return LineViewStarts[low]+Math.Min(sourceOffset-LineDocStarts[low],LineViewStarts[low+1]-LineViewStarts[low]);
+            }
+            return sourceOffset;
         }
+        internal int DocumentOffset(int viewOffset){
+            if(LineViewStarts==null)return viewOffset;
+            if(viewOffset<=0)return 0;
+            int last=LineViewStarts.Length-1;
+            if(viewOffset>=LineViewStarts[last])return LineDocStarts[last];
+            int low=0,high=last-1;
+            while(low<high){int mid=(low+high+1)>>1;if(LineViewStarts[mid]<=viewOffset)low=mid;else high=mid-1;}
+            return LineDocStarts[low]+(viewOffset-LineViewStarts[low]);
+        }
+    }
+    // Raw-surface LF view cache, keyed by document identity and version (matching VisibleText).
+    ICSharpCode.AvalonEdit.Document.TextDocument rawLfDocument;
+    object rawLfVersion;
+    string rawLfText;
+    int[] rawLfLineViewStarts,rawLfLineDocStarts;
+    void ClearRawLfCache(){rawLfDocument=null;rawLfVersion=null;rawLfText=null;rawLfLineViewStarts=null;rawLfLineDocStarts=null;}
+    string RawLfView(out int[] lineViewStarts,out int[] lineDocStarts){
+        ICSharpCode.AvalonEdit.Document.TextDocument document=source==null?null:source.Document;
+        object version=document==null?null:document.Version;
+        if(rawLfText!=null&&document!=null&&Object.ReferenceEquals(rawLfDocument,document)&&Object.ReferenceEquals(rawLfVersion,version)){
+            lineViewStarts=rawLfLineViewStarts;lineDocStarts=rawLfLineDocStarts;
+            return rawLfText;
+        }
+        string raw=source==null?"":source.Text;
+        string text;
+        BuildLfView(raw,out text,out lineViewStarts,out lineDocStarts);
+        if(document!=null){rawLfDocument=document;rawLfVersion=version;rawLfText=text;rawLfLineViewStarts=lineViewStarts;rawLfLineDocStarts=lineDocStarts;}
+        return text;
+    }
+    internal static void BuildLfView(string raw,out string lfText,out int[] lineViewStarts,out int[] lineDocStarts){
+        if(String.IsNullOrEmpty(raw)||raw.IndexOf('\r')<0){
+            lfText=raw??"";lineViewStarts=null;lineDocStarts=null;return;
+        }
+        int docLen=raw.Length;
+        var view=new StringBuilder(docLen);
+        int initialLines=Math.Min(4096,Math.Max(16,docLen/64));
+        var vStarts=new List<int>(initialLines);
+        var dStarts=new List<int>(initialLines);
+        vStarts.Add(0);dStarts.Add(0);
+        int copiedDoc=0,viewBase=0;
+        for(int i=0;i<docLen;i++){
+            char c=raw[i];
+            if(c=='\r'){
+                int len=i-copiedDoc;
+                if(len>0)view.Append(raw,copiedDoc,len);
+                view.Append('\n');
+                if(i+1<docLen&&raw[i+1]=='\n')i++;
+                copiedDoc=i+1;viewBase+=len+1;
+                vStarts.Add(viewBase);dStarts.Add(copiedDoc);
+            }else if(c=='\n'){
+                vStarts.Add(viewBase+(i+1-copiedDoc));dStarts.Add(i+1);
+            }
+        }
+        int tail=docLen-copiedDoc;
+        if(tail>0)view.Append(raw,copiedDoc,tail);
+        int totalViewLen=viewBase+tail;
+        vStarts.Add(totalViewLen);dStarts.Add(docLen);
+        lfText=view.ToString();
+        lineViewStarts=vStarts.ToArray();
+        lineDocStarts=dStarts.ToArray();
     }
     // The live surface can draw the text without its marker runs (Settings.HideMarkers, or read
     // mode, which never reveals markup). Find/Replace then works on the visible text and maps a
-    // match back to its source range; every other surface keeps the raw-source search.
+    // match back to its full source range; every other surface keeps the raw-source search (with an LF
+    // view for regex so CRLF and lone CR match .NET's '\n' line-break semantics without rewriting
+    // the pattern).
     bool LiveVisibleSearch {get{return CodeMode&&LivePreviewAttached&&livePreview.SearchHiddenMarkup;}}
-    SearchMap Map(){var map=new SearchMap();if(LargeSearchCurrent())return parallelSearchMap;if(LiveVisibleSearch){int[] offsets;map.Text=livePreview.VisibleText(out offsets);map.SourceOffsets=offsets;}else map.Text=source.Text;return map;}
+    SearchMap Map(){
+        var map=new SearchMap();
+        if(LargeSearchCurrent())return parallelSearchMap;
+        if(LiveVisibleSearch){
+            MarkdownLivePreview.Session.VisibleProjection proj=livePreview.VisibleProjectionNow();
+            map.Text=proj.Text;map.SourceOffsets=proj.SourceStarts;map.SourceEnds=proj.SourceEnds;map.Protected=proj.Protected;map.SourceOrder=proj.SourceOrder;
+        }else if(RegexOn){
+            int[] vStarts,dStarts;map.Text=RawLfView(out vStarts,out dStarts);map.LineViewStarts=vStarts;map.LineDocStarts=dStarts;
+        }else map.Text=source.Text;
+        return map;
+    }
     List<int> Matches(SearchMap map){if(Object.ReferenceEquals(map,parallelSearchMap)&&LargeSearchCurrent())return parallelSearchMatches;var matches=new List<int>();string needle=QueryText();if(needle.Length==0)return matches;if(RegexOn)return RegexMatches(map,needle);int at=0;while(at<=map.Text.Length-needle.Length){int found=map.Text.IndexOf(needle,at,Comparison);if(found<0)break;matches.Add(found);at=found+needle.Length;}return matches;}
-    int SelectedStart(SearchMap map){return map.SourceOffsets==null?source.SelectionStart:map.VisibleIndex(source.SelectionStart);}
-    int SelectedEnd(SearchMap map){int end=source.SelectionStart+source.SelectionLength;return map.SourceOffsets==null?end:map.VisibleIndex(end);}
-    int Current(SearchMap map,List<int> matches){int start=SelectedStart(map),end=SelectedEnd(map);if(map.Lengths==null){if(end-start!=QueryText().Length)return -1;int plain=matches.BinarySearch(start);return plain>=0?plain:-1;}
+    int SelectedStart(SearchMap map){return map.VisibleIndex(source.SelectionStart,false);}
+    int SelectedEnd(SearchMap map){return map.VisibleIndex(source.SelectionStart+source.SelectionLength,source.SelectionLength>0);}
+    ICSharpCode.AvalonEdit.Document.TextDocument protectedActiveDoc;object protectedActiveVersion;int protectedActiveVisStart=-1,protectedActiveCaret=-1;
+    void ClearProtectedActiveMatch(){protectedActiveDoc=null;protectedActiveVersion=null;protectedActiveVisStart=-1;protectedActiveCaret=-1;}
+    void SetProtectedActiveMatch(int visStart,int caretOffset){
+        protectedActiveDoc=source==null?null:source.Document;
+        protectedActiveVersion=protectedActiveDoc==null?null:protectedActiveDoc.Version;
+        protectedActiveVisStart=visStart;protectedActiveCaret=caretOffset;
+    }
+    int Current(SearchMap map,List<int> matches){
+        if(source!=null&&source.SelectionLength==0&&protectedActiveVisStart>=0&&
+            Object.ReferenceEquals(protectedActiveDoc,source.Document)&&
+            Object.ReferenceEquals(protectedActiveVersion,source.Document.Version)&&
+            source.CaretOffset==protectedActiveCaret){
+            int pFound=matches.BinarySearch(protectedActiveVisStart);
+            if(pFound>=0)return pFound;
+        }
+        int start=SelectedStart(map),end=SelectedEnd(map);
+        if(map.Lengths==null){if(end-start!=QueryText().Length)return -1;int plain=matches.BinarySearch(start);return plain>=0?plain:-1;}
         /* A regex match has its own length, and a zero-length one (^, \b) is "selected" by the bare caret. */
-        int found=matches.BinarySearch(start);if(found<0||found>=map.Lengths.Count)return -1;return map.Lengths[found]==end-start?found:-1;}
+        int found=matches.BinarySearch(start);if(found<0||found>=map.Lengths.Count)return -1;return map.Lengths[found]==end-start?found:-1;
+    }
     int MatchLength(SearchMap map,int start){
         if(map==null||map.Lengths==null||map.Starts==null)return QueryText().Length;
         int at=map.Starts.BinarySearch(start);
         return at>=0&&at<map.Lengths.Count?map.Lengths[at]:0;
     }
-    bool RegexOn {get{return matchRegex.IsChecked==true;}}
+    bool RegexOn {get{return matchRegex!=null&&matchRegex.IsChecked==true;}}
     /* The compiled regex survives until the pattern or the options change: a document edit, a find press
        or a refresh reads it from here and never builds one (an invalid pattern is remembered the same way,
        so a refresh does not parse it again). Built and read on the UI thread only; a background scan gets
        the Regex object itself, which is safe to share. */
     Rx.Regex searchRegexCache;string searchRegexPattern;Rx.RegexOptions searchRegexOptions;bool searchRegexInvalid,searchRegexTimedOut;
-    Rx.RegexOptions SearchRegexOptionsNow(){return Rx.RegexOptions.Multiline|Rx.RegexOptions.CultureInvariant|(matchCase.IsChecked==true?Rx.RegexOptions.None:Rx.RegexOptions.IgnoreCase);}
+    Rx.RegexOptions SearchRegexOptionsNow(){return Rx.RegexOptions.Multiline|Rx.RegexOptions.CultureInvariant|(matchCase!=null&&matchCase.IsChecked==true?Rx.RegexOptions.None:Rx.RegexOptions.IgnoreCase);}
     internal Rx.Regex SearchRegex(string pattern,Rx.RegexOptions options){
         if(searchRegexPattern!=pattern||searchRegexOptions!=options||(searchRegexCache==null&&!searchRegexInvalid)){
             searchRegexPattern=pattern;searchRegexOptions=options;searchRegexCache=null;searchRegexInvalid=false;
-            try{searchRegexCache=new Rx.Regex(AdaptPatternForCrLf(pattern),options,TimeSpan.FromSeconds(2));}
+            try{searchRegexCache=new Rx.Regex(pattern,options,TimeSpan.FromSeconds(2));}
             catch(ArgumentException){searchRegexInvalid=true;}
         }
         return searchRegexCache;
-    }
-    /* A CRLF document keeps its CR in the editor text, and .NET's multiline $ stops only before LF and its
-       . takes the CR: "abc$" found nothing and ".*" swallowed the CR (a replace then ate the line break).
-       Outside a character class and an escape, $ becomes (?<!\r)(?=\r?$): the end of the line as the
-       reader sees it, before the CR, and never the position between the CR and the LF, where a
-       zero-length match would split the pair into two line breaks of its own. . becomes [^\r\n].
-       A (?#...) comment is copied untouched (a $ or . in it is comment text, not pattern syntax).
-       A stretch the user turns dot-all on for himself - (?s), (?s:...) or (?-s) - keeps its own dots:
-       the flag is followed through the enclosing groups and put back at a closing paren, so only the
-       dots the user did not ask to cross lines are rewritten. Everything else is passed through. */
-    internal static string AdaptPatternForCrLf(string pattern){
-        if(pattern.IndexOf('$')<0&&pattern.IndexOf('.')<0)return pattern;
-        var adapted=new StringBuilder(pattern.Length+16);bool inClass=false,dotAll=false;
-        var groups=new List<bool>();
-        for(int i=0;i<pattern.Length;i++){
-            char c=pattern[i];
-            if(c=='\\'){adapted.Append(c);if(i+1<pattern.Length){i++;adapted.Append(pattern[i]);}continue;}
-            if(inClass){if(c==']')inClass=false;adapted.Append(c);continue;}
-            if(c=='['){
-                inClass=true;adapted.Append(c);int j=i+1;
-                if(j<pattern.Length&&pattern[j]=='^'){adapted.Append('^');j++;}
-                if(j<pattern.Length&&pattern[j]==']'){adapted.Append(']');j++;}
-                i=j-1;continue;
-            }
-            if(c=='('){
-                /* (?#...) is a comment: a paren, bracket, $ or . inside one is not pattern text, and the
-                   closing paren is the first one - copy it whole so it cannot change the scan's state. */
-                if(i+2<pattern.Length&&pattern[i+1]=='?'&&pattern[i+2]=='#'){
-                    int end=pattern.IndexOf(')',i+3);if(end<0)end=pattern.Length-1;
-                    adapted.Append(pattern,i,end-i+1);i=end;continue;
-                }
-                /* Inline options right after "(?": (?imnsx) applies to the rest of the enclosing group,
-                   (?imnsx:...) to its own group. Only s (dot-all) changes this adaptation. */
-                int optionAt=i+2,start=optionAt;bool sets=false,clears=false,minus=false;
-                if(i+1<pattern.Length&&pattern[i+1]=='?'){
-                    while(optionAt<pattern.Length){
-                        char option=pattern[optionAt];
-                        if(option=='-'){if(minus)break;minus=true;}
-                        else if(option=='i'||option=='m'||option=='n'||option=='s'||option=='x'){if(option=='s'){if(minus)clears=true;else sets=true;}}
-                        else break;
-                        optionAt++;
-                    }
-                }
-                if(optionAt>start&&optionAt<pattern.Length&&pattern[optionAt]==')'){
-                    if(sets)dotAll=true;if(clears)dotAll=false;
-                    adapted.Append(pattern,i,optionAt-i+1);i=optionAt;continue;
-                }
-                if(optionAt>start&&optionAt<pattern.Length&&pattern[optionAt]==':'){
-                    groups.Add(dotAll);if(sets)dotAll=true;if(clears)dotAll=false;
-                    adapted.Append(pattern,i,optionAt-i+1);i=optionAt;continue;
-                }
-                groups.Add(dotAll);adapted.Append(c);continue;
-            }
-            if(c==')'){
-                if(groups.Count>0){int last=groups.Count-1;dotAll=groups[last];groups.RemoveAt(last);}
-                adapted.Append(c);continue;
-            }
-            if(c=='$'){adapted.Append("(?<!\\r)(?=\\r?$)");continue;}
-            if(c=='.'){
-                if(dotAll)adapted.Append('.');
-                else adapted.Append("[^\\r\\n]");
-                continue;
-            }
-            adapted.Append(c);
-        }
-        return adapted.ToString();
     }
     // Every match of a scan as a start and a length. A zero-length match (^, \b) is a match too: the
     // enumeration steps past it by itself, so neither a find nor a replace run can loop on it.
@@ -453,7 +570,7 @@ public partial class MainWindow {
         map.Starts=starts;map.Lengths=lengths;return starts;
     }
     /* The option changed: nothing built for the other kind of search may answer this one. */
-    void RegexOptionChanged(){CancelParallelSearch();SearchCacheReset();RefreshSearchNow();}
+    void RegexOptionChanged(){CancelParallelSearch();SearchCacheReset();ClearProtectedActiveMatch();RefreshSearchNow();}
     // The find field says why a regex finds nothing: only an invalid pattern is named.
     void UpdateRegexTip(){
         bool invalid=false;
@@ -463,37 +580,115 @@ public partial class MainWindow {
     }
     // The length of the i-th match of the list that was built with this map (the query's own for a plain search).
     static int LenAt(SearchMap map,int index,int plainLength){return map.Lengths==null?plainLength:map.Lengths[index];}
-    /* Replace One: the replacement for the match that starts at `start`, with $1, ${name}, $$ and $0
-       read against that match. Null when the match cannot be reproduced (a timeout, or a pattern that
-       no longer matches there): nothing is written then. A plain search, and a replacement with no
-       "$", is the text as typed. */
-    string RegexValueAt(SearchMap map,int start,string replaceWith){
-        if(map==null||map.Lengths==null||replaceWith.IndexOf('$')<0)return replaceWith;
-        Rx.Regex regex=SearchRegex(QueryText(),SearchRegexOptionsNow());if(regex==null)return null;
-        try{
-            Rx.Match found=regex.Match(map.Text,start);
-            if(!found.Success||found.Index!=start||found.Length!=MatchLength(map,start))return null;
-            return found.Result(replaceWith);
-        }catch(Rx.RegexMatchTimeoutException){return null;}
+    string RawDocumentGroupText(Rx.Match found,int groupNum,SearchMap map){
+        if(groupNum<0||groupNum>=found.Groups.Count)return string.Empty;
+        Rx.Group g=found.Groups[groupNum];
+        if(!g.Success)return string.Empty;
+        int dStart=map.DocumentOffset(g.Index);
+        int dEnd=g.Length==0?dStart:map.DocumentOffset(g.Index+g.Length);
+        if(dEnd<=dStart||source==null||source.Document==null)return string.Empty;
+        int docLen=source.Document.TextLength;
+        if(dStart<0)dStart=0;if(dEnd>docLen)dEnd=docLen;
+        return dEnd>dStart?source.Document.GetText(dStart,dEnd-dStart):string.Empty;
     }
-    /* Replace All: the substitution of every match, taken in one more scan of the same text (the scan is
-       deterministic, so it meets the same matches in the same order). Null when every match simply gets
-       the text as typed (a plain search, or no "$" in the replacement); failed when the scan cannot be
-       reproduced, and then nothing is written. */
-    string[] RegexValues(SearchMap map,List<int> matches,string replaceWith,out bool failed){
-        failed=false;
-        if(map.Lengths==null||replaceWith.IndexOf('$')<0)return null;
+    // Expands .NET regex replacement syntax ($0, $&, $1, ${name}, $+, $`, $', $_, $$) using the
+    // matched capture's raw source text when running on an LF-normalized CRLF view so a captured '\n'
+    // writes back the line's actual delimiter (e.g. "\r\n").
+    string ExpandMatchReplacement(Rx.Match found,Rx.Regex regex,SearchMap map,string replaceWith){
+        if(map==null||map.LineViewStarts==null||replaceWith.IndexOf('$')<0||source==null||source.Document==null)
+            return found.Result(replaceWith);
+        var sb=new StringBuilder(replaceWith.Length+16);
+        int i=0,len=replaceWith.Length;
+        while(i<len){
+            int dollar=replaceWith.IndexOf('$',i);
+            if(dollar<0){sb.Append(replaceWith,i,len-i);break;}
+            if(dollar>i)sb.Append(replaceWith,i,dollar-i);
+            if(dollar+1>=len){sb.Append('$');break;}
+            char next=replaceWith[dollar+1];
+            if(next=='$'){sb.Append('$');i=dollar+2;continue;}
+            if(next=='&'){sb.Append(RawDocumentGroupText(found,0,map));i=dollar+2;continue;}
+            if(next=='+'){
+                int lastSuccess=-1;
+                for(int gi=found.Groups.Count-1;gi>=1;gi--)if(found.Groups[gi].Success){lastSuccess=gi;break;}
+                if(lastSuccess>=1)sb.Append(RawDocumentGroupText(found,lastSuccess,map));
+                i=dollar+2;continue;
+            }
+            if(next=='`'){
+                int dStart=map.DocumentOffset(found.Index);
+                if(dStart>0)sb.Append(source.Document.GetText(0,Math.Min(dStart,source.Document.TextLength)));
+                i=dollar+2;continue;
+            }
+            if(next=='\''){
+                int dEnd=map.DocumentOffset(found.Index+found.Length);
+                int docLen=source.Document.TextLength;
+                if(dEnd>=0&&dEnd<docLen)sb.Append(source.Document.GetText(dEnd,docLen-dEnd));
+                i=dollar+2;continue;
+            }
+            if(next=='_'){sb.Append(source.Document.Text);i=dollar+2;continue;}
+            if(next=='{'){
+                int close=replaceWith.IndexOf('}',dollar+2);
+                if(close>dollar+2){
+                    string gName=replaceWith.Substring(dollar+2,close-dollar-2);
+                    int gNum=regex.GroupNumberFromName(gName);
+                    if(gNum>=0){sb.Append(RawDocumentGroupText(found,gNum,map));i=close+1;continue;}
+                }
+                sb.Append('$');i=dollar+1;continue;
+            }
+            if(next>='0'&&next<='9'){
+                int dEnd=dollar+2;
+                while(dEnd<len&&dEnd-(dollar+1)<9&&replaceWith[dEnd]>='0'&&replaceWith[dEnd]<='9')dEnd++;
+                int tryEnd=dEnd,chosen=-1,chosenEnd=dollar+1;
+                while(tryEnd>dollar+1){
+                    int num;
+                    if(Int32.TryParse(replaceWith.Substring(dollar+1,tryEnd-dollar-1),System.Globalization.NumberStyles.None,System.Globalization.CultureInfo.InvariantCulture,out num)&&
+                        (num==0||regex.GroupNameFromNumber(num).Length>0)){
+                        chosen=num;chosenEnd=tryEnd;break;
+                    }
+                    tryEnd--;
+                }
+                if(chosen>=0){sb.Append(RawDocumentGroupText(found,chosen,map));i=chosenEnd;continue;}
+                sb.Append('$');i=dollar+1;continue;
+            }
+            sb.Append('$');i=dollar+1;
+        }
+        return sb.ToString();
+    }
+    /* One shared match-enumeration and expansion path for both Replace One and Replace All so
+       anchors (\G), backreferences and CRLF line-break captures match the scan that found them.
+       singleTargetIndex >= 0 resolves just that match; < 0 resolves all matches with size guard. */
+    bool replaceValuesTooLarge;
+    string[] ResolveRegexValues(SearchMap map,List<int> matches,int plainLength,string replaceWith,int singleTargetIndex,out bool failed){
+        failed=false;replaceValuesTooLarge=false;
+        if(map==null||map.Lengths==null||replaceWith.IndexOf('$')<0){
+            return singleTargetIndex>=0?new string[]{replaceWith}:null;
+        }
         Rx.Regex regex=SearchRegex(QueryText(),SearchRegexOptionsNow());
         if(regex==null){failed=true;return null;}
-        var values=new string[matches.Count];int index=0;
+        if(singleTargetIndex>=matches.Count){failed=true;return null;}
+        string[] values=singleTargetIndex>=0?new string[1]:new string[matches.Count];
+        int index=0;long removed=0,inserted=0;
+        int docLen=source!=null&&source.Document!=null?source.Document.TextLength:map.Text.Length;
         try{
-            for(Rx.Match found=regex.Match(map.Text);found.Success&&index<values.Length;found=found.NextMatch()){
+            for(Rx.Match found=regex.Match(map.Text);found.Success&&index<matches.Count;found=found.NextMatch()){
                 if(found.Index!=matches[index]||found.Length!=map.Lengths[index]){failed=true;return null;}
-                values[index++]=found.Result(replaceWith);
+                if(singleTargetIndex>=0){
+                    if(index==singleTargetIndex){
+                        values[0]=ExpandMatchReplacement(found,regex,map,replaceWith);
+                        return values;
+                    }
+                    index++;continue;
+                }
+                string expanded=ExpandMatchReplacement(found,regex,map,replaceWith);
+                values[index]=expanded;
+                int at,len;bool prot;
+                MatchSourceRange(map,index,matches[index],plainLength,out at,out len,out prot);
+                removed+=len;inserted+=expanded.Length;index++;
+                if(ReplaceProjectionTooLarge(docLen,removed,inserted)){replaceValuesTooLarge=true;failed=true;return null;}
             }
         }catch(Rx.RegexMatchTimeoutException){failed=true;return null;}
-        if(index!=values.Length){failed=true;return null;}
-        return values;
+        catch(OutOfMemoryException){replaceValuesTooLarge=true;failed=true;return null;}
+        failed=singleTargetIndex>=0||(index!=values.Length);
+        return failed?null:values;
     }
     /* A document past 32K chars is searched off the UI thread from a snapshot, as the plain search does
        (SourceSearch.cs); the regex scan is one pass over the snapshot text because a match may span any
@@ -503,33 +698,46 @@ public partial class MainWindow {
         if(!LargeSourceSearch){if(parallelSearchCancellation!=null)CancelParallelSearch();return false;}
         if(QueryText().Length==0){CancelParallelSearch();matchCount.Text="0 / 0";UpdateSearchHighlight(null,-1);replaceOneButton.IsEnabled=replaceAllButton.IsEnabled=false;return true;}
         if(LargeSearchCurrent()){DisplayLargeRegex();return true;}
-        if(parallelSearchCancellation!=null&&parallelSearchDocument==source.Document&&Object.ReferenceEquals(parallelSearchVersion,source.Document.Version)&&parallelSearchQuery==QueryText()&&parallelSearchComparison==Comparison)return true;
+        if(parallelSearchCancellation!=null&&parallelSearchKey.Equals(CurrentSearchProjectionKey())&&parallelSearchQuery==QueryText()&&parallelSearchComparison==Comparison)return true;
         int direction=pendingSearchDirection;CancelParallelSearch();pendingSearchDirection=direction;
-        parallelSearchDocument=source.Document;parallelSearchVersion=source.Document.Version;parallelSearchQuery=QueryText();parallelSearchComparison=Comparison;
+        parallelSearchKey=CurrentSearchProjectionKey();parallelSearchDocument=parallelSearchKey.Document;parallelSearchVersion=parallelSearchKey.Version as ICSharpCode.AvalonEdit.Document.ITextSourceVersion;parallelSearchQuery=QueryText();parallelSearchComparison=Comparison;
         parallelSearchCancellation=new System.Threading.CancellationTokenSource();
         Rx.Regex regex=SearchRegex(parallelSearchQuery,SearchRegexOptionsNow());
-        ICSharpCode.AvalonEdit.Document.ITextSource snapshot=source.Document.CreateSnapshot();
+        string cachedText=null;int[] cachedVStarts=null,cachedDStarts=null;
+        if(rawLfText!=null&&Object.ReferenceEquals(rawLfDocument,source.Document)&&Object.ReferenceEquals(rawLfVersion,source.Document.Version)){
+            cachedText=rawLfText;cachedVStarts=rawLfLineViewStarts;cachedDStarts=rawLfLineDocStarts;
+        }
+        ICSharpCode.AvalonEdit.Document.ITextSource snapshot=cachedText==null?source.Document.CreateSnapshot():null;
         if(regex==null){
             /* An invalid pattern has nothing to scan: answer at once with an empty list. */
-            var none=new List<int>();parallelSearchMap=new SearchMap {Snapshot=snapshot,Starts=none,Lengths=new List<int>()};parallelSearchMatches=none;
+            var none=new List<int>();
+            parallelSearchMap=cachedText!=null
+                ?new SearchMap {Text=cachedText,LineViewStarts=cachedVStarts,LineDocStarts=cachedDStarts,Starts=none,Lengths=new List<int>()}
+                :new SearchMap {Snapshot=snapshot,Starts=none,Lengths=new List<int>()};
+            parallelSearchMatches=none;
             DisplayLargeRegex();return true;
         }
-        StartLargeRegexSearch(parallelSearchCancellation,snapshot,regex);
+        StartLargeRegexSearch(parallelSearchCancellation,snapshot,cachedText,cachedVStarts,cachedDStarts,regex);
         return true;
     }
-    async void StartLargeRegexSearch(System.Threading.CancellationTokenSource cancellation,ICSharpCode.AvalonEdit.Document.ITextSource snapshot,Rx.Regex regex){
+    async void StartLargeRegexSearch(System.Threading.CancellationTokenSource cancellation,ICSharpCode.AvalonEdit.Document.ITextSource snapshot,string cachedText,int[] cachedVStarts,int[] cachedDStarts,Rx.Regex regex){
         System.Threading.CancellationToken token=cancellation.Token;matchCount.Text=T("검색 중…");replaceOneButton.IsEnabled=replaceAllButton.IsEnabled=false;UpdateSearchHighlight(null,-1);
+        var doc=parallelSearchDocument;var ver=parallelSearchVersion;
         try{
             await System.Threading.Tasks.Task.Delay(100,token);
-            var result=await System.Threading.Tasks.Task.Run(delegate{
+            SearchMap result=await System.Threading.Tasks.Task.Run(delegate{
+                token.ThrowIfCancellationRequested();
+                string lfText=cachedText;int[] vStarts=cachedVStarts,dStarts=cachedDStarts;
+                if(lfText==null){BuildLfView(snapshot.Text,out lfText,out vStarts,out dStarts);}
                 token.ThrowIfCancellationRequested();
                 var starts=new List<int>();var lengths=new List<int>();
-                try{ScanRegex(regex,snapshot.Text,starts,lengths,token);}
+                try{ScanRegex(regex,lfText,starts,lengths,token);}
                 catch(Rx.RegexMatchTimeoutException){starts.Clear();lengths.Clear();}
-                return new Tuple<SearchMap,List<int>>(new SearchMap {Snapshot=snapshot,Starts=starts,Lengths=lengths},starts);
+                return new SearchMap {Text=lfText,LineViewStarts=vStarts,LineDocStarts=dStarts,Starts=starts,Lengths=lengths};
             },token);
             if(token.IsCancellationRequested||searchWindowClosed||parallelSearchCancellation!=cancellation||searchHost.Visibility!=Visibility.Visible||!CodeMode||parallelSearchDocument!=source.Document||!Object.ReferenceEquals(parallelSearchVersion,source.Document.Version))return;
-            parallelSearchMap=result.Item1;parallelSearchMatches=result.Item2;DisplayLargeRegex();
+            if(cachedText==null&&doc!=null){rawLfDocument=doc;rawLfVersion=ver;rawLfText=result.Text;rawLfLineViewStarts=result.LineViewStarts;rawLfLineDocStarts=result.LineDocStarts;}
+            parallelSearchMap=result;parallelSearchMatches=result.Starts;DisplayLargeRegex();
             int direction=pendingSearchDirection;pendingSearchDirection=0;if(direction!=0)FindNext(direction<0);
         }catch(OperationCanceledException){}
         catch(Exception){if(!token.IsCancellationRequested&&!searchWindowClosed&&parallelSearchCancellation==cancellation)matchCount.Text=T("검색 실패");}
@@ -537,7 +745,7 @@ public partial class MainWindow {
     void DisplayLargeRegex(){
         int current=Current(parallelSearchMap,parallelSearchMatches);matchCount.Text=(current+1)+" / "+parallelSearchMatches.Count;
         if(current<0)UpdateSearchHighlightAll(parallelSearchMap,parallelSearchMatches);else ShowSearchHighlight(parallelSearchMap,parallelSearchMatches[current]);
-        replaceOneButton.IsEnabled=replaceAllButton.IsEnabled=editing&&parallelSearchMatches.Count>0;
+        replaceOneButton.IsEnabled=replaceAllButton.IsEnabled=editing&&!documentOperationBusy&&parallelSearchMatches.Count>0;
     }
     bool DeferLargeRegexNavigation(bool previous){if(!LargeSourceSearch||LargeSearchCurrent())return false;pendingSearchDirection=previous?-1:1;RefreshLargeRegexSearch();return true;}
     // Find-next used to rebuild the whole mapping (Map()) and rescan the whole text (Matches()) on every press, and
@@ -547,6 +755,7 @@ public partial class MainWindow {
     // repeated presses do no offset mapping at all.
     SearchMap searchCacheMap;List<int> searchCacheMatches;string searchCacheQuery;StringComparison searchCacheComparison;
     ICSharpCode.AvalonEdit.Document.TextDocument searchCacheSource;object searchCacheVersion;
+    SearchProjectionKey searchCacheKey;
     /* b53 #12: the map/matches describe the text they were built from, so any edit makes them wrong. The
        invalidation hook was bound once, in BuildSearchBar, to the source this window was constructed with;
        Workspace.SwitchTab replaces source when a tab is created or switched to, and a TextDocument keeps
@@ -558,19 +767,50 @@ public partial class MainWindow {
     const int SearchRefreshDelay=250;
     int searchRefreshRetries;
     SourceEditor searchHookSource;
-    void SearchCacheReset(){searchCacheMap=null;searchCacheMatches=null;searchTextStale=true;}
+    ICSharpCode.AvalonEdit.Document.TextDocument searchHookDocument;
+    void SearchCacheReset(){searchCacheMap=null;searchCacheMatches=null;searchCacheSource=null;searchCacheVersion=null;searchCacheKey=new SearchProjectionKey();searchTextStale=true;}
     // A tab switch swaps source (Workspace.cs calls this after the swap), so the listener has to move
     // with it; every search entry point also re-syncs, which covers a swap this missed.
     void SyncSearchInvalidation(){
-        if(!Object.ReferenceEquals(searchHookSource,source)){if(searchHookSource!=null)searchHookSource.TextChanged-=SearchSourceChanged;searchHookSource=source;if(searchHookSource!=null)searchHookSource.TextChanged+=SearchSourceChanged;}
+        if(!searchBuilt)return;
+        if(!Object.ReferenceEquals(searchHookSource,source)){
+            if(searchHookSource!=null){searchHookSource.TextChanged-=SearchSourceChanged;searchHookSource.DocumentChanged-=SearchSourceDocumentReplaced;}
+            searchHookSource=source;
+            if(searchHookSource!=null){searchHookSource.TextChanged+=SearchSourceChanged;searchHookSource.DocumentChanged+=SearchSourceDocumentReplaced;}
+        }
+        SyncSearchDocumentHook();
     }
+    // Sol 14: TextChanged comes after the editor's own handlers, and UpdateTitle (RefreshSearch) is one of them,
+    // as is the selection change of the caret that moved with the edit. On the first key after a pause nothing
+    // was owed yet, so that cheap refresh took the stale cache for work it had to do and rebuilt the whole
+    // map inside the keystroke. Document.Changing runs before the edit is applied: the state is marked stale
+    // and owed there (O(1)), and the rebuild waits for the pause as it does for every later key of a burst.
+    void SyncSearchDocumentHook(){
+        ICSharpCode.AvalonEdit.Document.TextDocument document=searchHookSource==null?null:searchHookSource.Document;
+        if(Object.ReferenceEquals(searchHookDocument,document))return;
+        if(searchHookDocument!=null)searchHookDocument.Changing-=SearchDocumentChanging;
+        searchHookDocument=document;
+        if(document!=null)document.Changing+=SearchDocumentChanging;
+    }
+    void SearchDocumentChanging(object sender,ICSharpCode.AvalonEdit.Document.DocumentChangeEventArgs args){
+        SearchCacheReset();
+        bool wholeDoc=args!=null&&source!=null&&source.Document!=null&&args.Offset==0&&args.RemovalLength==source.Document.TextLength;
+        if(!applyingLoadedFile&&!searchWindowClosed&&(!loading||(!wholeDoc&&!DocumentHistory.Applying&&searchBuilt&&searchHost!=null&&searchHost.Visibility==Visibility.Visible)))searchTextPending=true;
+    }
+    void SearchSourceDocumentReplaced(object sender,EventArgs args){DropSearchCache();SyncSearchDocumentHook();}
     void SearchSourceChanged(object sender,EventArgs args){SearchDocumentChanged();}
-    void SearchDocumentChanged(){SearchCacheReset();if(loading||applyingLoadedFile||searchWindowClosed)return;searchTextPending=true;ScheduleSearchRefresh();}
+    void SearchDocumentChanged(){
+        SearchCacheReset();
+        if(applyingLoadedFile||searchWindowClosed)return;
+        if(loading&&!searchTextPending)return;
+        searchTextPending=true;
+        ScheduleSearchRefresh();
+    }
     // While the bar is open the count follows the typing with a short pause: a rebuild per keystroke would walk
     // the whole document, which is exactly what the cache exists to avoid. A query edit does not come here: it
     // is already one field change, and the existing synchronous refresh answers it.
     void ScheduleSearchRefresh(){
-        if(loading||applyingLoadedFile||searchWindowClosed||searchHost.Visibility!=Visibility.Visible)return;
+        if(loading||applyingLoadedFile||searchWindowClosed||!searchBuilt||searchHost.Visibility!=Visibility.Visible)return;
         if(searchRefreshTimer==null){searchRefreshTimer=new System.Windows.Threading.DispatcherTimer(System.Windows.Threading.DispatcherPriority.Background){Interval=TimeSpan.FromMilliseconds(SearchRefreshDelay)};searchRefreshTimer.Tick+=SearchRefreshTick;}
         searchRefreshTimer.Stop();searchRefreshRetries=0;searchRefreshTimer.Start();
     }
@@ -590,16 +830,14 @@ public partial class MainWindow {
         SyncSearchInvalidation();
         if(searchTextStale||searchCacheMap==null||searchCacheMatches==null)return false;
         if(searchCacheQuery!=QueryText()||searchCacheComparison!=Comparison)return false;
-        /* The map's kind follows the surface: toggling the no-reveal setting (or entering read
-           mode) keeps the document version but changes which text the user is looking at. */
-        if((searchCacheMap.SourceOffsets!=null)!=LiveVisibleSearch)return false;
-        if(!Object.ReferenceEquals(searchCacheSource,source.Document)||!Object.ReferenceEquals(searchCacheVersion,source.Document.Version))return false;
+        if(!searchCacheKey.Equals(CurrentSearchProjectionKey()))return false;
         return true;
     }
     SearchMap SearchMapCached(){
         if(SearchCacheCurrent())return searchCacheMap;
         var map=Map();searchCacheMap=map;searchCacheMatches=Matches(map);searchCacheQuery=QueryText();searchCacheComparison=Comparison;
         searchCacheSource=source.Document;searchCacheVersion=source.Document.Version;
+        searchCacheKey=CurrentSearchProjectionKey();
         searchTextStale=false;searchTextPending=false;
         if(searchRefreshTimer!=null&&searchRefreshTimer.IsEnabled)searchRefreshTimer.Stop();
         return map;
@@ -607,11 +845,18 @@ public partial class MainWindow {
     List<int> SearchMatchesCached(SearchMap map){return Object.ReferenceEquals(map,searchCacheMap)&&searchCacheMatches!=null?searchCacheMatches:Matches(map);}
     int SearchCurrentCached(SearchMap map,List<int> matches){return Current(map,matches);}
     bool SelectMatch(SearchMap map,int start){
-        int at,length;SourceVisibleRange(map,start,out at,out length);
+        int at,length;bool isProtected;MatchSourceRange(map,-1,start,QueryText().Length,out at,out length,out isProtected);
         /* A range the clamped map cannot place in this document is not a match: selecting it would
            throw out of the find press (TextEditor.Select checks both ends). */
         if(length<0||(length==0&&map.Lengths==null)||at<0||at>source.Document.TextLength||at+length>source.Document.TextLength)return false;
-        source.Select(at,length);source.ScrollToLine(source.GetLineIndexFromCharacterIndex(at));
+        if(isProtected){
+            source.Select(at,0);
+            SetProtectedActiveMatch(start,at);
+        }else{
+            ClearProtectedActiveMatch();
+            source.Select(at,length);
+        }
+        source.ScrollToLine(source.GetLineIndexFromCharacterIndex(at));
         /* ScrollToLine goes to the logical line start, which on a >16K line is the top of the folded prefix; this puts a match that sits inside a fold back into real text, on screen. */LongLineWindow.Reveal(source,at,length);
         // The reveal above runs before the frame's own layout. LongLineWindow re-windows a >16K line
         // from its queued Loaded pass and anchors that rebuild on the caret's screen Y from before the
@@ -678,12 +923,12 @@ public partial class MainWindow {
     void RefreshSearch(){RefreshSearchCore("cheap");}
     void RefreshSearchNow(){RefreshSearchCore("now");}
     bool RefreshSearchCore(string mode){
-        if(loading||applyingLoadedFile||searchBusy||searchHost.Visibility!=Visibility.Visible)return false;
+        if(loading||applyingLoadedFile||searchBusy||!searchBuilt||searchHost.Visibility!=Visibility.Visible)return false;
         SyncSearchInvalidation();UpdateRegexTip();
         if(QueryText().Length==0){StopSearchRefreshTimer();searchTextStale=true;CancelParallelSearch();matchCount.Text="0 / 0";UpdateSearchHighlight(null,-1);replaceOneButton.IsEnabled=replaceAllButton.IsEnabled=false;return true;}
         // Owed work waits for the pause; touching the map here would rebuild it on every keystroke. The pause
         // itself and an explicit "now" carry it out.
-        if(mode!="now"&&mode!="pause"&&searchTextPending)return false;
+        if(mode!="now"&&mode!="pause"&&searchTextPending){if(!loading)ScheduleSearchRefresh();return false;}
         /* Both large paths run the scan from a snapshot and apply the result only while the text version
            still matches, so they are started only on the turn that owns the work (the old order started a
            large source search from the cheap path too, so every keystroke cancelled and restarted one). */
@@ -711,53 +956,94 @@ public partial class MainWindow {
     // sit inside the match, so the overlay's range is set from the map here.
     void ShowSearchHighlight(SearchMap map,int index){
         if(index<0||map==null||(map.SourceOffsets==null&&map.Lengths==null)){UpdateSearchHighlight(map,index);return;}
-        int start,length;SourceVisibleRange(map,index,out start,out length);
+        int start,length;bool isProtected;MatchSourceRange(map,-1,index,QueryText().Length,out start,out length,out isProtected);
         UpdateSearchHighlight(null,-1);
         if(searchHost.Visibility==Visibility.Visible&&sourceHighlight!=null){sourceHighlight.SourceStart=start;sourceHighlight.SourceLength=length;sourceHighlight.Reposition();}
     }
-    // The source range a visible match covers: from the first matched character's source offset to
-    // one past the last one. Hidden runs between them stay inside the range (that is the highlight
-    // and the selection the user sees); Replace asks the live session before it writes there.
-    void SourceVisibleRange(SearchMap map,int index,out int start,out int length){
-        start=index;length=MatchLength(map,index);
-        int[] offsets=map==null?null:map.SourceOffsets;
-        if(offsets!=null&&length==0&&map.Lengths!=null&&index>=0){
-            /* A zero-length regex match is a place, not a range: the source offset of the character it
-               stands before, or the end of the document. */
-            int endOfDocument=source==null||source.Document==null?0:source.Document.TextLength;
-            start=index<offsets.Length?offsets[index]:endOfDocument;
-            if(start>endOfDocument)start=endOfDocument;
+    // Maps a visible or LF-view match back to the full source range [start .. start + length), and
+    // flags protected/generated spans (<img alt>, <br>, cell/row/caption separators) so callers can
+    // highlight them without letting editing or Escape-selection target raw structural markup.
+    void MatchSourceRange(SearchMap map,int matchIndex,int matchPos,int plainLength,out int start,out int length,out bool isProtected){
+        isProtected=false;
+        start=matchPos;
+        int visLen=matchIndex>=0&&map!=null&&map.Lengths!=null?LenAt(map,matchIndex,plainLength):MatchLength(map,matchPos);
+        length=visLen;
+        if(map==null||matchPos<0)return;
+        if(map.LineViewStarts!=null){
+            start=map.DocumentOffset(matchPos);
+            int endOffset=visLen==0?start:map.DocumentOffset(matchPos+visLen);
+            int docLength=source==null||source.Document==null?0:source.Document.TextLength;
+            if(start<0)start=0;
+            if(start>docLength)start=docLength;
+            if(endOffset<start)endOffset=start;
+            if(endOffset>docLength)endOffset=docLength;
+            length=endOffset-start;
             return;
         }
-        if(offsets==null||index<0||index>=offsets.Length)return;
-        int last=Math.Min(offsets.Length-1,index+Math.Max(1,length)-1);
-        start=offsets[index];length=offsets[last]+1-start;
-        /* A map that no longer describes the document - one built before a whole-text replace, or
-           a bar left open across a view switch - maps a hit to offsets past the end, and
-           TextEditor.Select (and the live replace) throw for those. Clamp once here, so a stale
-           map can at worst draw a wrong range and never break the press. */
+        int[] offsets=map.SourceOffsets;
+        if(offsets==null)return;
         int documentLength=source==null||source.Document==null?0:source.Document.TextLength;
-        if(start<0)start=0;
-        if(start>documentLength)start=documentLength;
-        int end=start+length;
-        if(end>documentLength)end=documentLength;
-        length=end-start;
+        bool[] prot=map.Protected;
+        if(visLen==0&&map.Lengths!=null){
+            /* A zero-length regex match is a place, not a range: the source offset of the character it
+               stands before, or the end of the document. */
+            start=matchPos<offsets.Length?offsets[matchPos]:documentLength;
+            if(start<0)start=0;
+            if(start>documentLength)start=documentLength;
+            length=0;
+            isProtected=matchPos<offsets.Length&&prot!=null&&prot[matchPos];
+            return;
+        }
+        if(matchPos>=offsets.Length)return;
+        int[] ends=map.SourceEnds;
+        int last=Math.Min(offsets.Length-1,matchPos+Math.Max(1,visLen)-1);
+        int minStart=offsets[matchPos];
+        int maxEnd=ends!=null?ends[matchPos]:minStart+1;
+        for(int k=matchPos;k<=last;k++){
+            if(prot!=null&&prot[k])isProtected=true;
+            if(offsets[k]<minStart)minStart=offsets[k];
+            int tokenEnd=ends!=null?ends[k]:offsets[k]+1;
+            if(tokenEnd>maxEnd)maxEnd=tokenEnd;
+        }
+        if(minStart<0)minStart=0;
+        if(minStart>documentLength)minStart=documentLength;
+        if(maxEnd<minStart)maxEnd=minStart;
+        if(maxEnd>documentLength)maxEnd=documentLength;
+        start=minStart;
+        length=maxEnd-minStart;
     }
     /* W1: a replacement that lands inside a table row's cell must not add a cell. The GFM row
        parser splits on every unescaped pipe (including inside `code` spans), so a "|" the user
        typed is written as "\|"; a pipe that already carries an odd run of backslashes is escaped
        already and stays as it is. Anywhere else the text is written exactly as typed. */
     string ReplacementForMatch(int sourceOffset,int sourceEnd,string value){
-        if(value.Length==0||(value.IndexOf('|')<0&&value[value.Length-1]!='\\'))return value;
-        if(PlainText||!SourceInTableRow(sourceOffset))return value;
-        ICSharpCode.AvalonEdit.Document.TextDocument document=source.Document;
+        return ReplacementForMatch(sourceOffset,sourceEnd,value,-1,false,false);
+    }
+    string ReplacementForMatch(int sourceOffset,int sourceEnd,string value,int precedingBackslashes){
+        return ReplacementForMatch(sourceOffset,sourceEnd,value,precedingBackslashes,false,false);
+    }
+    static bool ReplacementMayEscapePipe(ICSharpCode.AvalonEdit.Document.TextDocument document,int sourceOffset,int sourceEnd,string value){
+        int clampedEnd=document!=null?Math.Min(Math.Max(sourceOffset,sourceEnd),document.TextLength):0;
+        bool nearTrailingPipe=document!=null&&clampedEnd<document.TextLength&&(document.GetCharAt(clampedEnd)=='\\'||document.GetCharAt(clampedEnd)=='|');
+        return nearTrailingPipe||(value.Length>0&&(value.IndexOf('|')>=0||value[value.Length-1]=='\\'));
+    }
+    string ReplacementForMatch(int sourceOffset,int sourceEnd,string value,int precedingBackslashes,bool hasPreclassified,bool knownInTableRow){
+        ICSharpCode.AvalonEdit.Document.TextDocument document=source!=null?source.Document:null;
+        if(PlainText||document==null||!ReplacementMayEscapePipe(document,sourceOffset,sourceEnd,value))return value;
+        if(!(hasPreclassified?knownInTableRow:SourceInTableRow(sourceOffset)))return value;
+        int clampedEnd=Math.Min(Math.Max(sourceOffset,sourceEnd),document.TextLength);
         var escaped=new StringBuilder(value.Length+4);
-        int clampedStart=Math.Min(Math.Max(0,sourceOffset),document.TextLength);
-        var startLine=document.GetLineByOffset(clampedStart);
-        int backslashes=0;
-        for(int p=clampedStart-1;p>=startLine.Offset;p--){
-            if(document.GetCharAt(p)!='\\')break;
-            backslashes++;
+        int backslashes;
+        if(precedingBackslashes>=0){
+            backslashes=precedingBackslashes;
+        }else{
+            int clampedStart=Math.Min(Math.Max(0,sourceOffset),document.TextLength);
+            var startLine=document.GetLineByOffset(clampedStart);
+            backslashes=0;
+            for(int p=clampedStart-1;p>=startLine.Offset;p--){
+                if(document.GetCharAt(p)!='\\')break;
+                backslashes++;
+            }
         }
         for(int i=0;i<value.Length;i++){
             char c=value[i];
@@ -770,20 +1056,17 @@ public partial class MainWindow {
                 if(c=='\\')backslashes++;else backslashes=0;
             }
         }
-        int clampedEnd = Math.Min(Math.Max(sourceOffset, sourceEnd), document.TextLength);
         var endLine = document.GetLineByOffset(clampedEnd);
         if (MarkdownTableCommands.NeedsTrailingBackslashBeforePipe(document, endLine.Offset, endLine.Offset + endLine.Length, clampedEnd, backslashes)) escaped.Append('\\');
         return escaped.ToString();
     }
-    // The live parse knows which lines are table rows (fences, list indentation and the delimiter
-    // rule included). The detached 원문 view has no session, so the source walk answers instead.
+    // The live parse knows which lines are table rows (fences, front matter, list indentation
+    // and the delimiter rule included). Detached views read the same DetachedBlockCache-backed index.
     bool SourceInTableRow(int offset){
-        ICSharpCode.AvalonEdit.Document.TextDocument document=source.Document;
+        ICSharpCode.AvalonEdit.Document.TextDocument document=source!=null?source.Document:null;
         if(document==null||offset<0||offset>document.TextLength)return false;
-        ICSharpCode.AvalonEdit.Document.DocumentLine line=document.GetLineByOffset(offset);
-        if(livePreview!=null&&LivePreviewAttached)return livePreview.Info(line).Table;
-        int first,last;
-        return MarkdownTableCommands.FindTable(document,offset,out first,out last);
+        if(livePreview!=null&&LivePreviewAttached)return livePreview.Info(document.GetLineByOffset(offset)).Table;
+        return MarkdownLivePreview.SnapshotTableRows(document).IsTableRow(offset);
     }
     /* W2: a view switch changes which text the bar searches (visible text vs source) without
        touching the query. The cached map notices, but nothing asked for the new numbers, so the
@@ -794,8 +1077,7 @@ public partial class MainWindow {
        spacing pass, a re-attach of the same view) must not walk the document again. Only a cache
        that no longer answers this view is rebuilt here. */
     void RefreshSearchForView(){
-        if(searchHost==null)return;
-        if(searchHost.Visibility!=Visibility.Visible){
+        if(searchHost==null||!searchBuilt||searchHost.Visibility!=Visibility.Visible){
             /* A bar closed in another tab only cleared that tab's overlay; this tab's adorner was
                restored from its captured state and kept drawing the old matches over a bar that is
                gone (UI bug hunt item 3). A hidden bar never keeps a highlight on the tab it returns
@@ -818,27 +1100,98 @@ public partial class MainWindow {
        Writing a replacement into it then would race that operation, so both runs do nothing and the
        buttons read as disabled for the same window (RefreshReplaceButtonState, ApplySearchDisplay);
        the field's shortcuts call these same entries, so they are refused too. */
-    void ReplaceOne(){if(documentOperationBusy)return;FlushDocumentChanges();if(!editing||QueryText().Length==0)return;SyncReplaceCompositionFromIme();string replaceWith=ReplacementText();var map=Map();var matches=Matches(map);if(matches.Count==0)return;int current=Current(map,matches);if(current<0){Find();map=Map();matches=Matches(map);current=Current(map,matches);if(current<0)return;}
-        /* Regex: $1, ${name}, $$ and $0 are read against this very match; the table-cell rule below then
-           treats the result exactly as typed text. */
-        replaceWith=RegexValueAt(map,matches[current],replaceWith);if(replaceWith==null)return;
+    void ReplaceOne(){if(documentOperationBusy)return;FlushDocumentChanges();int queryLength=QueryText().Length;if(!editing||queryLength==0)return;SyncReplaceCompositionFromIme();string replaceWith=ReplacementText();var map=Map();var matches=Matches(map);if(matches.Count==0)return;int current=Current(map,matches);if(current<0){Find();map=Map();matches=Matches(map);current=Current(map,matches);if(current<0)return;}
+        /* Regex: $1, ${name}, $$ and $0 are read against this very match (from the same scan that found
+           it, preserving CRLF line-break captures); the table-cell rule then treats it as typed text. */
+        bool valuesFailed;string[] singleValues=ResolveRegexValues(map,matches,queryLength,replaceWith,current,out valuesFailed);
+        if(valuesFailed||singleValues==null)return;
+        replaceWith=singleValues[0];
         if(map.SourceOffsets!=null){
             /* The live session rewrites the visible match in the source, keeping the formatting of
                its first character (hidden markers the match covered are folded away, not left half
-               written). A match that holds structure it cannot rewrite safely is left alone. */
-            int at,length;SourceVisibleRange(map,matches[current],out at,out length);
-            bool done=false;searchBusy=true;try{done=livePreview!=null&&LivePreviewAttached&&livePreview.ReplaceVisible(at,at+length,ReplacementForMatch(at,at+length,replaceWith));}finally{searchBusy=false;}
+               written). A match that holds protected/structural content it cannot rewrite safely
+               is left alone. */
+            int at,length;bool isProtected;MatchSourceRange(map,current,matches[current],queryLength,out at,out length,out isProtected);
+            bool done=false;
+            if(!isProtected){
+                searchBusy=true;try{
+                    if(livePreview!=null&&LivePreviewAttached){
+                        int end=at+length,start=livePreview.VisibleReplaceStart(at,end);
+                        done=livePreview.ReplaceVisible(start,end,ReplacementForMatch(start,end,replaceWith));
+                    }
+                }finally{searchBusy=false;}
+            }
             if(!done){ShowStatusNotice(T("이 항목은 구조에 걸려 바꿀 수 없습니다"));return;}
-        }else{searchBusy=true;try{source.SelectedText=ReplacementForMatch(matches[current],matches[current]+MatchLength(map,matches[current]),replaceWith);}finally{searchBusy=false;}}
+        }else{
+            int at,len;bool isProtected;MatchSourceRange(map,current,matches[current],queryLength,out at,out len,out isProtected);
+            if(len==0&&replaceWith.Length>0&&livePreview!=null&&LivePreviewAttached&&livePreview.IsZeroWidthProtectedRow(at)){ShowStatusNotice(T("이 항목은 구조에 걸려 바꿀 수 없습니다"));return;}
+            searchBusy=true;try{source.SelectedText=ReplacementForMatch(at,at+len,replaceWith);}finally{searchBusy=false;}
+        }
         FlushDocumentChanges();Find();RefreshSearchNow();}
-    void ReplaceAll(){if(documentOperationBusy)return;FlushDocumentChanges();int queryLength=QueryText().Length;if(!editing||queryLength==0)return;SyncReplaceCompositionFromIme();string replaceWith=ReplacementText();var map=Map();var matches=Matches(map);if(matches.Count==0)return;bool valuesFailed;string[] values=RegexValues(map,matches,replaceWith,out valuesFailed);if(valuesFailed)return;int replaced=matches.Count;string skipped=null;/* Notepad keeps the reader's place: the run itself never scrolls or selects. The place is the first visible line, not a pixel number: the run rewrites every line, and the layout pass after it measured the old text (uifix s4: 721 px -> 769 px while the caret stayed put), so the line is put back below, at once and again after that pass. */int caretAtStart=source.CaretIndex;double scrollAtStart=source.VerticalOffset;ReplaceViewAnchor keepView=CaptureReplaceView(caretAtStart);searchBusy=true;try{
+    /* Sol 7: the document Replace All would make is sized in long before anything is allocated. 1.5M one-character
+       matches with a 1,500-character replacement summed past int.MaxValue inside the StringBuilder capacity
+       arithmetic, and the exception left the button handler. A result above the limit that is also bigger than
+       the text is refused with a notice and the text untouched; a run that does not grow the text (or one that
+       shrinks an already huge text) is never refused. The limit is chars: 64M chars is a 128 MB string, with the
+       span copy and the builder on top, far below what int arithmetic can carry. */
+    const long ReplaceAllLimit=64000000L;
+    internal static bool ReplaceProjectionTooLarge(long documentLength,long removedChars,long insertedChars){return insertedChars>removedChars&&documentLength-removedChars+insertedChars>ReplaceAllLimit;}
+    bool ReplaceAllTooLarge(SearchMap map,List<int> matches,int queryLength,string replaceWith,string[] values){
+        long removed=0,inserted=0;
+        for(int i=0;i<matches.Count;i++){int at,len;bool prot;MatchSourceRange(map,i,matches[i],queryLength,out at,out len,out prot);removed+=len;inserted+=values==null?replaceWith.Length:values[i].Length;}
+        return ReplaceProjectionTooLarge(source.Document.TextLength,removed,inserted);
+    }
+    void ReplaceAll(){if(documentOperationBusy)return;FlushDocumentChanges();int queryLength=QueryText().Length;if(!editing||queryLength==0)return;SyncReplaceCompositionFromIme();string replaceWith=ReplacementText();var map=Map();var matches=Matches(map);if(matches.Count==0)return;bool valuesFailed;string[] values=ResolveRegexValues(map,matches,queryLength,replaceWith,-1,out valuesFailed);if(valuesFailed){if(replaceValuesTooLarge)ShowStatusNotice(T("결과가 너무 커서 바꾸지 않았습니다."));return;}if(values==null&&ReplaceAllTooLarge(map,matches,queryLength,replaceWith,null)){ShowStatusNotice(T("결과가 너무 커서 바꾸지 않았습니다."));return;}int replaced=matches.Count;string skipped=null;bool tooLarge=false;/* Notepad keeps the reader's place: the run itself never scrolls or selects. The place is the first visible line, not a pixel number: the run rewrites every line, and the layout pass after it measured the old text (uifix s4: 721 px -> 769 px while the caret stayed put), so the line is put back below, at once and again after that pass. */int caretAtStart=source.CaretIndex;double scrollAtStart=source.VerticalOffset;ReplaceViewAnchor keepView=CaptureReplaceView(caretAtStart);searchBusy=true;try{
         if(map.SourceOffsets!=null){
-            /* Visible text: every match is rewritten from the back, so each keeps the offsets of
-               the ones before it, and one edit group makes the whole run a single undo step. A
-               match that holds structure the rewrite cannot handle is left and counted. */
+            /* Visible text: every match is rewritten in descending source offset order so each
+               keeps earlier offsets intact (including captions that display before their source
+               row), and one edit group makes the whole run a single undo step. A match that holds
+               protected/structural text the rewrite cannot handle is left and counted. */
+            int count=matches.Count;
+            var visStarts=new int[count];
+            var visEnds=new int[count];
+            var visProtected=new bool[count];
+            var order=new int[count];
+            bool sortedDesc=true;
+            for(int i=0;i<count;i++){
+                int at2,length2;bool prot2;
+                MatchSourceRange(map,i,matches[i],queryLength,out at2,out length2,out prot2);
+                visStarts[i]=at2;visEnds[i]=at2+length2;visProtected[i]=prot2;
+                order[i]=count-1-i;
+                if(i>0&&at2<visStarts[i-1])sortedDesc=false;
+            }
+            if(!sortedDesc){
+                Array.Sort(order,delegate(int a,int b){
+                    int cmp=visStarts[b].CompareTo(visStarts[a]);
+                    if(cmp!=0)return cmp;
+                    cmp=visEnds[b].CompareTo(visEnds[a]);
+                    return cmp!=0?cmp:b.CompareTo(a);
+                });
+            }
+            bool[] visInTable=null;
+            if(!PlainText){
+                MarkdownLivePreview.TableRowSnapshot visSnapshot=null;
+                for(int i=0;i<count;i++){
+                    if(visProtected[i])continue;
+                    string rawVal=values==null?replaceWith:values[i];
+                    if(!ReplacementMayEscapePipe(source.Document,visStarts[i],visEnds[i],rawVal))continue;
+                    if(visInTable==null){visInTable=new bool[count];visSnapshot=MarkdownLivePreview.SnapshotTableRows(source.Document);}
+                    visInTable[i]=visSnapshot.IsTableRow(visStarts[i]);
+                }
+            }
             int left=0;
             source.BeginChange();try{
-                for(int i=matches.Count-1;i>=0;i--){int at2,length2;SourceVisibleRange(map,matches[i],out at2,out length2);string value=ReplacementForMatch(at2,at2+length2,values==null?replaceWith:values[i]);if(livePreview==null||!LivePreviewAttached||!livePreview.ReplaceVisible(at2,at2+length2,value))left++;}
+                if(livePreview!=null&&LivePreviewAttached)livePreview.BeginVisibleReplaceBatch();
+                try{
+                    for(int oi=0;oi<count;oi++){
+                        int i=order[oi];
+                        if(visProtected[i]||livePreview==null||!LivePreviewAttached){left++;continue;}
+                        int at2=visStarts[i],end2=visEnds[i],start2=livePreview.VisibleReplaceStart(at2,end2);
+                        bool inTable=visInTable!=null&&visInTable[i];
+                        string value=ReplacementForMatch(start2,end2,values==null?replaceWith:values[i],-1,visInTable!=null,inTable);
+                        if(!livePreview.ReplaceVisible(start2,end2,value))left++;
+                    }
+                }finally{if(livePreview!=null&&LivePreviewAttached)livePreview.EndVisibleReplaceBatch();}
             }finally{source.EndChange();}
             replaced=matches.Count-left;if(left>0)skipped=left+T("개는 구조에 걸려 건너뛰었습니다.");
         }else{
@@ -856,23 +1209,76 @@ public partial class MainWindow {
                one in the replacement only moves the anchored line down by the lines it added above
                it, which the shift below answers. */
             int anchorStart=keepView.Line>0?source.Document.GetLineByNumber(keepView.Line).Offset:-1,shift=0,queryLines=LineBreakCount(QueryText());
-            /* One Replace over the span from the first match to the end of the last one: the lines
-               above the first match keep their measured heights, and the history sees one edit, as
-               it did for the whole-document Replace. Replacing each match as its own edit made the
-               run several small within-line edits, and the history-stress probe then saw a later
-               Backspace take an entry away (11-01, A/B build). */
-            int firstAt=matches[0],lastEnd=matches[matches.Count-1]+LenAt(map,matches.Count-1,queryLength);
-            string span=source.Document.GetText(firstAt,lastEnd-firstAt);
-            var rewritten=new StringBuilder(span.Length+matches.Count*Math.Max(0,replaceWith.Length-queryLength));
-            int copied=firstAt;
-            for(int i=0;i<matches.Count;i++){int at=matches[i],len=LenAt(map,i,queryLength);rewritten.Append(span,copied-firstAt,at-copied);string value=ReplacementForMatch(at,at+len,values==null?replaceWith:values[i]);rewritten.Append(value);copied=at+len;/* a regex match may span lines itself */if(anchorStart>=0&&at+len<=anchorStart)shift+=LineBreakCount(value)-(map.Lengths==null?queryLines:LineBreakCount(span.Substring(at-firstAt,len)));}
-            source.BeginChange();try{source.Document.Replace(firstAt,lastEnd-firstAt,rewritten.ToString());}finally{source.EndChange();}
-            /* The run ends as a small within-line edit; when the caret comes back to where that edit
-               ended, the next Backspace or typed character would fold into the replacement's undo
-               step (history-stress: one Backspace took an entry away). A Replace All is never part of
-               a typing run. */
-            source.BreakTypingRun();
-            if(shift!=0)keepView.Line=Math.Max(1,keepView.Line+shift);}}finally{searchBusy=false;}
+            /* S#12: in live preview (raw-source search with preview attached), zero-width matches (^, $)
+               must not insert into structural/folded rows (fences, front-matter delimiters, display math,
+               table delimiters, setext underlines), matching Basic view's InsertVisibleAt. */
+            bool[] skipZero=null;int left=0,firstIdx=0,lastIdx=matches.Count-1;
+            if(livePreview!=null&&LivePreviewAttached&&map.Lengths!=null){
+                firstIdx=-1;lastIdx=-1;
+                for(int i=0;i<matches.Count;i++){
+                    int at,len;bool prot;MatchSourceRange(map,i,matches[i],queryLength,out at,out len,out prot);
+                    string val=values==null?replaceWith:values[i];
+                    if(len==0&&val.Length>0&&livePreview.IsZeroWidthProtectedRow(at)){
+                        if(skipZero==null)skipZero=new bool[matches.Count];
+                        skipZero[i]=true;left++;
+                    }else{
+                        if(firstIdx<0)firstIdx=i;
+                        lastIdx=i;
+                    }
+                }
+            }
+            if(left==matches.Count){
+                replaced=0;skipped=left+T("개는 구조에 걸려 건너뛰었습니다.");
+            }else{
+                /* One Replace over the span from the first match to the end of the last one: the lines
+                   above the first match keep their measured heights, and the history sees one edit, as
+                   it did for the whole-document Replace. Replacing each match as its own edit made the
+                   run several small within-line edits, and the history-stress probe then saw a later
+                   Backspace take an entry away (11-01, A/B build). */
+                int firstAt,firstLen,lastAt,lastLen;bool firstProt,lastProt;
+                MatchSourceRange(map,firstIdx,matches[firstIdx],queryLength,out firstAt,out firstLen,out firstProt);
+                MatchSourceRange(map,lastIdx,matches[lastIdx],queryLength,out lastAt,out lastLen,out lastProt);
+                int lastEnd=lastAt+lastLen;
+                string span=source.Document.GetText(firstAt,lastEnd-firstAt);
+                long delta=0;
+                for(int i=firstIdx;i<=lastIdx;i++){if(skipZero!=null&&skipZero[i])continue;int dummyAt,matchLen;bool dummyProt;MatchSourceRange(map,i,matches[i],queryLength,out dummyAt,out matchLen,out dummyProt);int valueLength=values==null?replaceWith.Length:values[i].Length;delta+=(long)valueLength-matchLen;}
+                long estimated=(long)span.Length+delta;
+                int initialCapacity=estimated<=16?16:(estimated>int.MaxValue?span.Length:(int)estimated);
+                var rewritten=new StringBuilder(initialCapacity);
+                MarkdownLivePreview.TableRowSnapshot rawSnapshot=null;
+                int copied=firstAt;
+                for(int i=firstIdx;i<=lastIdx;i++){
+                    if(skipZero!=null&&skipZero[i])continue;
+                    int at,len;bool dummyProt;
+                    MatchSourceRange(map,i,matches[i],queryLength,out at,out len,out dummyProt);
+                    rewritten.Append(span,copied-firstAt,at-copied);
+                    string rawVal=values==null?replaceWith:values[i];
+                    int prevSlash=-1;int afterEnd=at+len;
+                    if((afterEnd<source.Document.TextLength&&(source.Document.GetCharAt(afterEnd)=='\\'||source.Document.GetCharAt(afterEnd)=='|'))||(rawVal.Length>0&&(rawVal.IndexOf('|')>=0||rawVal[rawVal.Length-1]=='\\'))){
+                        prevSlash=0;
+                        int q=rewritten.Length-1;while(q>=0&&rewritten[q]=='\\'){prevSlash++;q--;}
+                        if(q<0){var preLine=source.Document.GetLineByOffset(firstAt);for(int p=firstAt-1;p>=preLine.Offset&&source.Document.GetCharAt(p)=='\\';p--)prevSlash++;}
+                    }
+                    string value=rawVal;
+                    if(prevSlash>=0&&!PlainText){
+                        if(rawSnapshot==null)rawSnapshot=MarkdownLivePreview.SnapshotTableRows(source.Document);
+                        value=ReplacementForMatch(at,afterEnd,rawVal,prevSlash,true,rawSnapshot.IsTableRow(at));
+                    }
+                    rewritten.Append(value);copied=afterEnd;
+                    /* a regex match may span lines itself */
+                    if(anchorStart>=0&&afterEnd<=anchorStart)shift+=LineBreakCount(value)-(map.Lengths==null?queryLines:LineBreakCount(span.Substring(at-firstAt,len)));
+                }
+                source.BeginChange();try{source.Document.Replace(firstAt,lastEnd-firstAt,rewritten.ToString());}finally{source.EndChange();}
+                /* The run ends as a small within-line edit; when the caret comes back to where that edit
+                   ended, the next Backspace or typed character would fold into the replacement's undo
+                   step (history-stress: one Backspace took an entry away). A Replace All is never part of
+                   a typing run. */
+                source.BreakTypingRun();
+                if(shift!=0)keepView.Line=Math.Max(1,keepView.Line+shift);
+                replaced=matches.Count-left;if(left>0)skipped=left+T("개는 구조에 걸려 건너뛰었습니다.");
+            }}}catch(OutOfMemoryException){tooLarge=true;}catch(ArgumentOutOfRangeException){tooLarge=true;}finally{searchBusy=false;}
+        /* Whatever the size guard could not foresee (a string or builder that still refused to grow) ends here, not in the button handler. The plain-text branch writes with its one Document.Replace as the last step, so it leaves the text untouched; the visible-text branch rewrites match by match and could be cut short, which is why the guard above works from the projected size first. */
+        if(tooLarge){ShowStatusNotice(T("결과가 너무 커서 바꾸지 않았습니다."));RefreshSearchNow();return;}
         /* Notepad leaves no selection after Replace All and keeps the reader's place: the caret goes
            back where it was, clamped to the new length, and the first visible line is put back at the
            same height in the view (the run's own relayout and the caret's return can both move it).

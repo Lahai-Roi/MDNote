@@ -32,6 +32,10 @@ internal sealed class DocumentHistory {
     // so the group records it as the caret the run ended with.
     internal sealed class Edit {internal bool? BeforeMode,AfterMode;internal int At;internal string Removed,Inserted;internal List<Edit> Parts;internal int BeforeCaret=-1,AfterCaret=-1;internal int BeforeSelStart=-1,BeforeSelLength,AfterSelStart=-1,AfterSelLength,TypedEnd=-1;internal bool Source,Typed,Atomic,Backspace;internal long Bytes {get{if(Parts==null)return ((long)Removed.Length+Inserted.Length)*2L;long result=0;foreach(var part in Parts)result+=part.Bytes;return result;}}}
     readonly List<Edit> undo=new List<Edit>(),redo=new List<Edit>();long bytes;
+    bool savePointKnown;Edit saveAnchor;
+    internal void MarkSaved(){savePointKnown=true;saveAnchor=undo.Count>0?undo[undo.Count-1]:null;}
+    internal void ResetSavePoint(){savePointKnown=false;saveAnchor=null;}
+    internal bool? SavePointMatch(){if(!savePointKnown)return null;if(saveAnchor==null)return undo.Count==0;return undo.Count>0&&Object.ReferenceEquals(undo[undo.Count-1],saveAnchor);}
     // One user action can change the document more than once inside TextDocument.RunUpdate: a
     // multi-line Tab indent, a selection replaced through several deletable segments, a newline
     // plus its indentation. AvalonEdit groups those in its own undo stack, which this app
@@ -45,7 +49,9 @@ internal sealed class DocumentHistory {
     // always did: EndUpdate raises TextChanged before UpdateFinished, so the title and toolbar
     // already read CanUndo/CanRedo there. EndEditGroup replaces that provisional entry with one
     // spanning the whole update when more changes arrived.
-    internal sealed class EditGroup {internal DocumentHistory Owner;internal ITextSource Document;internal int Depth;internal int BeforeStart=-1,BeforeLength,AfterStart=-1,AfterLength;internal bool Typed,Separate,Disjoint,MergedTyping,BackspaceKey;internal int Changes,RemovedChanges,InsertedChanges;internal int SpanStart,SpanEnd;internal string Original;internal List<string> OriginalFront,OriginalBack;internal Edit Provisional;internal int ProvisionalMerge,ProvisionalAt,ProvisionalIndex=-1,ProvisionalTypedEnd=-1;internal string ProvisionalRemoved,ProvisionalInserted;internal List<Edit> ProvisionalRedo,ProvisionalEvicted;}
+    internal sealed class EditGroup {internal DocumentHistory Owner;internal ITextSource Document;internal int Depth;internal int BeforeStart=-1,BeforeLength,AfterStart=-1,AfterLength;internal bool Typed,Separate,Disjoint,MergedTyping,BackspaceKey;internal int Changes,RemovedChanges,InsertedChanges;internal int SpanStart,SpanEnd;internal string Original;internal List<string> OriginalFront,OriginalBack;internal Edit Provisional;internal int ProvisionalMerge,ProvisionalAt,ProvisionalIndex=-1,ProvisionalTypedEnd=-1;internal string ProvisionalRemoved,ProvisionalInserted;internal List<Edit> ProvisionalRedo,ProvisionalEvicted;internal bool ProvisionalSaveKnown;internal Edit ProvisionalSaveAnchor;}
+    // Prevent typing or Backspace/Delete immediately after Ctrl+S from coalescing into the pre-save entry.
+    internal void SealTypingRun(){if(undo.Count>0){var last=undo[undo.Count-1];last.Typed=false;last.Backspace=false;last.Atomic=true;}}
     static EditGroup group;
     internal static void BeginEditGroup(ITextSource document,int beforeStart,int beforeLength,bool typed){BeginEditGroup(document,beforeStart,beforeLength,typed,false,false);}
     // Separate: the user moved the caret or the editor lost keyboard focus since the last input,
@@ -228,8 +234,9 @@ internal sealed class DocumentHistory {
                 // stack (and trimmed the oldest entries at the cap), so put both back.
                 if(current.ProvisionalEvicted!=null){undo.InsertRange(0,current.ProvisionalEvicted);foreach(var lost in current.ProvisionalEvicted)bytes+=lost.Bytes;}
                 if(current.ProvisionalRedo!=null){foreach(var lost in current.ProvisionalRedo)bytes+=lost.Bytes;redo.AddRange(current.ProvisionalRedo);}
+                savePointKnown=current.ProvisionalSaveKnown;saveAnchor=current.ProvisionalSaveAnchor;
             }
-            current.ProvisionalRedo=null;current.ProvisionalEvicted=null;
+            current.ProvisionalRedo=null;current.ProvisionalEvicted=null;current.ProvisionalSaveKnown=false;current.ProvisionalSaveAnchor=null;
             return;
         }
         string removed=current.ProvisionalRemoved==null?"":current.ProvisionalRemoved,inserted=current.ProvisionalInserted==null?"":current.ProvisionalInserted;
@@ -278,7 +285,7 @@ internal sealed class DocumentHistory {
     // zero, and a stale Depth made EndEditGroup return on every later update, which stopped the
     // history from recording anything at all. Dropping the group lets the next change record on
     // its own, exactly like a change outside an update.
-    internal void Clear(){undo.Clear();redo.Clear();bytes=0;EditGroup current=group;if(current!=null&&Object.ReferenceEquals(current.Owner,this)){current.Owner=null;current.Depth=0;current.Document=null;current.Changes=0;current.RemovedChanges=0;current.InsertedChanges=0;current.MergedTyping=false;current.BackspaceKey=false;current.Original=null;current.OriginalFront=null;current.OriginalBack=null;current.Provisional=null;current.ProvisionalMerge=0;current.ProvisionalRedo=null;current.ProvisionalEvicted=null;if(Object.ReferenceEquals(group,current))group=null;}}
+    internal void Clear(){undo.Clear();redo.Clear();bytes=0;ResetSavePoint();EditGroup current=group;if(current!=null&&Object.ReferenceEquals(current.Owner,this)){current.Owner=null;current.Depth=0;current.Document=null;current.Changes=0;current.RemovedChanges=0;current.InsertedChanges=0;current.MergedTyping=false;current.BackspaceKey=false;current.Original=null;current.OriginalFront=null;current.OriginalBack=null;current.Provisional=null;current.ProvisionalMerge=0;current.ProvisionalRedo=null;current.ProvisionalEvicted=null;current.ProvisionalSaveKnown=false;current.ProvisionalSaveAnchor=null;if(Object.ReferenceEquals(group,current))group=null;}}
     internal bool? UndoMode {get{return CanUndo?undo[undo.Count-1].BeforeMode:null;}}
     internal bool? RedoMode {get{return CanRedo?redo[redo.Count-1].AfterMode:null;}}
     void ClearRedo(){foreach(var edit in redo)bytes-=edit.Bytes;redo.Clear();}
@@ -287,9 +294,10 @@ internal sealed class DocumentHistory {
     // redo stack and the oldest entries trimmed at the cap are put back by DropProvisional when
     // the update turns out to hold no net change.
     void Add(Edit edit,EditGroup provisional){
-        if(provisional!=null)provisional.ProvisionalRedo=redo.Count==0?null:new List<Edit>(redo);
+        if(provisional!=null){provisional.ProvisionalRedo=redo.Count==0?null:new List<Edit>(redo);provisional.ProvisionalSaveKnown=savePointKnown;provisional.ProvisionalSaveAnchor=saveAnchor;}
+        if(savePointKnown&&saveAnchor!=null&&redo.Contains(saveAnchor))ResetSavePoint();
         ClearRedo();undo.Add(edit);bytes+=edit.Bytes;
-        while(undo.Count>1&&(undo.Count>512||bytes>8*1024*1024)){if(provisional!=null){if(provisional.ProvisionalEvicted==null)provisional.ProvisionalEvicted=new List<Edit>();provisional.ProvisionalEvicted.Add(undo[0]);}bytes-=undo[0].Bytes;undo.RemoveAt(0);}
+        while(undo.Count>1&&(undo.Count>512||bytes>8*1024*1024)){if(savePointKnown&&(saveAnchor==null||Object.ReferenceEquals(undo[0],saveAnchor)))ResetSavePoint();if(provisional!=null){if(provisional.ProvisionalEvicted==null)provisional.ProvisionalEvicted=new List<Edit>();provisional.ProvisionalEvicted.Add(undo[0]);}bytes-=undo[0].Bytes;undo.RemoveAt(0);}
     }
     internal void RecordChanges(IList<Edit> changes,int beforeCaret=-1,int afterCaret=-1,int beforeSelectionStart=-1,int beforeSelectionLength=0,int afterSelectionStart=-1,int afterSelectionLength=0){
         if(changes==null)throw new ArgumentNullException("changes");var parts=new List<Edit>();
@@ -379,7 +387,7 @@ internal sealed class DocumentHistory {
     // the run's typed end (a pending-style pair), 5 replace text the run itself inserted (a hidden
     // marker run rearranged by a typed character). A typed removal never returns a merge.
     int Coalesce(Edit last,int at,string removed,string inserted,bool typed,bool backspace){
-        if(last.Parts!=null||(last.Atomic&&!last.Typed)||last.BeforeMode.HasValue||last.AfterMode.HasValue)return 0;
+        if(last.Parts!=null||(last.Atomic&&!last.Typed)||last.BeforeMode.HasValue||last.AfterMode.HasValue||(savePointKnown&&Object.ReferenceEquals(last,saveAnchor)))return 0;
         if(typed&&last.Typed){
             int runStart=last.At,runEnd=last.At+last.Inserted.Length;
             // A run stops growing at 1024 characters: an append copies the run's whole inserted
@@ -475,7 +483,7 @@ internal sealed class DocumentHistory {
         // is kept out here, which is why the second of two Enters was folded into the first.
         if(inserted.IndexOf('\n')>=0||inserted.IndexOf('\r')>=0)return null;
         Edit last=undo[undo.Count-1];
-        if(last.Parts!=null||!last.Typed||last.BeforeMode.HasValue||last.AfterMode.HasValue)return null;
+        if(last.Parts!=null||!last.Typed||last.BeforeMode.HasValue||last.AfterMode.HasValue||(savePointKnown&&Object.ReferenceEquals(last,saveAnchor)))return null;
         if(last.Inserted.Length>=1024)return null;
         if(original.Length>0)return (!backspace&&SpliceTypedRun(last,at,original,inserted))?last:null;
         int runStart=last.At,runEnd=last.At+last.Inserted.Length;
@@ -525,8 +533,24 @@ internal sealed class DocumentHistory {
 public partial class MainWindow {
     readonly DocumentHistory fallbackHistory=new DocumentHistory();
     DocumentHistory History {get{return activeDocument==null?fallbackHistory:activeDocument.History;}}
-    void AcceptEdit(string value){if(value!=saved)value=NormalizeLineEndings(value,documentNewline);History.Record(text,value);text=value;}
-    bool SourceMatchesSaved(){if(source.Document.TextLength!=saved.Length)return false;var snapshot=source.Document.CreateSnapshot();for(int at=0;at<saved.Length;at+=8192){int count=Math.Min(8192,saved.Length-at);string chunk=snapshot.GetText(at,count);if(String.CompareOrdinal(chunk,0,saved,at,count)!=0)return false;}return true;}
+    void AcceptEdit(string value){if(!BufferMatchesSavedString(value))value=NormalizeLineEndings(value,documentNewline);History.Record(text,value);text=value;}
+    bool SourceMatchesSaved(){
+        // SavePointMatch() == true proves the stack returned to the exact saved state (O(1),
+        // skipping a full-document scan on large baselines). False only means a different history
+        // position — an edit plus an inverse edit (e.g. type then Backspace/Cut, followed by
+        // another edit undone) can still reproduce the saved text, so it must fall through to
+        // compare content.
+        if(History.SavePointMatch()==true){
+            if(savedBaseline!=null&&source!=null&&source.Document!=null){
+                savedBaseline.DirtyVersion=null;
+                savedBaseline.CleanVersion=new WeakReference(source.Document.Version);
+            }
+            return true;
+        }
+        if(!String.IsNullOrEmpty(saved)){savedBaseline=null;return SavedBaseline.SourceMatchesString(source.Document,saved);}
+        if(savedBaseline!=null)return savedBaseline.MatchesDocument(source.Document);
+        return source.Document.TextLength==0;
+    }
     System.Windows.Threading.DispatcherTimer historyResetNoticeTimer;
     void ResetMismatchedHistory(){
         DocumentHistory.ResetCount++;
@@ -541,6 +565,6 @@ public partial class MainWindow {
     // (ReadingTick); the read surface of a Markdown body is the source surface, so the old
     // "no undo while reading a source" rule would also block those ticks. TXT read mode and every
     // other reading-mode entry stay blocked.
-    void RestoreHistoryCore(bool redo){if(documentOperationBusy)return;FlushDocumentChanges();if(redo?!History.CanRedo:!History.CanUndo)return;if(!editing&&(PlainText||!History.ReadingTick(redo,source.Document)))return;bool applied;loading=true;try{applied=History.ApplySource(redo,source);}finally{loading=false;}if(applied){if(SourceMatchesSaved())text=saved;else sourceSnapshotDirty=true;UpdateTitle();RefreshOutline();source.Focus();/* E1: the entry puts its selection back, but a caret outside the viewport stayed off-screen after the undo. The reveal waits for the frame's layout and only runs when the caret's row is really off screen (QueueCaretRowVisible), so an undo inside the view no longer scrolls a measured row from a stale height tree. */QueueCaretRowVisible();return;}int start=source.SelectionStart,length=source.SelectionLength;double scroll=source.VerticalOffset;var restoredMode=redo?History.RedoMode:History.UndoMode;text=redo?History.Redo(text):History.Undo(text);if(restoredMode.HasValue)textMode=restoredMode;Render();LayoutMode();source.Select(Math.Min(start,source.Document.TextLength),Math.Min(length,Math.Max(0,source.Document.TextLength-start)));source.ScrollToVerticalOffset(scroll);source.Focus();}
+    void RestoreHistoryCore(bool redo){if(documentOperationBusy)return;FlushDocumentChanges();if(redo?!History.CanRedo:!History.CanUndo)return;if(!editing&&(PlainText||!History.ReadingTick(redo,source.Document)))return;bool applied;loading=true;try{applied=History.ApplySource(redo,source);}finally{loading=false;}if(applied){if(SourceMatchesSaved()){if(savedBaseline!=null||bufferTextElided){documentText="";sourceSnapshotDirty=false;bufferTextElided=true;}else text=saved;}else sourceSnapshotDirty=true;UpdateTitle();if(searchTextPending)RefreshSearchNow();RefreshOutline();source.Focus();/* E1: the entry puts its selection back, but a caret outside the viewport stayed off-screen after the undo. The reveal waits for the frame's layout and only runs when the caret's row is really off screen (QueueCaretRowVisible), so an undo inside the view no longer scrolls a measured row from a stale height tree. */QueueCaretRowVisible();return;}int start=source.SelectionStart,length=source.SelectionLength;double scroll=source.VerticalOffset;var restoredMode=redo?History.RedoMode:History.UndoMode;text=redo?History.Redo(text):History.Undo(text);if(restoredMode.HasValue)textMode=restoredMode;Render();bool clean=SourceMatchesSaved();if(source!=null&&source.Document!=null&&(savedBaseline!=null||source.Document.TextLength>=SavedBaseline.LargeThresholdChars)){if(clean&&savedBaseline!=null)savedBaseline.CleanVersion=new WeakReference(source.Document.Version);documentText="";bufferTextElided=true;sourceSnapshotDirty=!clean;}LayoutMode();source.Select(Math.Min(start,source.Document.TextLength),Math.Min(length,Math.Max(0,source.Document.TextLength-start)));source.ScrollToVerticalOffset(scroll);source.Focus();}
 }
 }

@@ -1,0 +1,1161 @@
+// Edit extras probe: Ctrl+G go to line, the status line's selected-character count and 날짜·시간 넣기
+// (offscreen, no SendInput, no clipboard).
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Reflection;
+using System.Text;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Threading;
+using MDNote;
+
+// --edit-extras-probe <outDir>
+// a) Shortcut id "dateTime": valid, labelled, parallel to the labels, not a default key, survives the
+//    settings file, and prints as its F-key when assigned.
+// b) Go to line: the prompt's parser (valid, first, last, out of range, empty, overflow), the caret move
+//    itself in Markdown edit, raw (원문), reading mode and TXT, the status line's own 줄 value, a wrapped
+//    line (rows are not lines) and a >16K line.
+// c) Selection status: nothing for an empty selection, "선택 N자" for a normal one, the document count for
+//    Ctrl+A (front matter left out, the same number the status line prints for the document), the sum of the
+//    row segments for a rectangle selection (front matter left out there too), the "N0" thousands separator,
+//    and the patched status text.
+// d) 날짜·시간 넣기: one undo step, replaces the selection, caret after the text, Markdown and TXT, through
+//    the F-key function and the command (there is no Edit menu item, only the F1-F12 list); nothing happens
+//    in reading mode. In Markdown it goes through the paste guards: a table delimiter row, a selection that
+//    breaks a hidden fence or touches the delimiter and a cut hidden inline marker never corrupt the document.
+// e) Go to line's paste (PasteGoToDigits, no clipboard) and the busy guard of the prompt.
+internal static class EditExtrasProbe {
+    const BindingFlags Members=BindingFlags.Instance|BindingFlags.Static|BindingFlags.Public|BindingFlags.NonPublic;
+    const string MarkdownText="line one\nline two\nline three\nline four\nline five";
+    internal static int Run(string outputPath){
+        string dir;
+        try{dir=Path.GetFullPath(outputPath);}catch(Exception){dir=outputPath;}
+        Directory.CreateDirectory(dir);
+        string passPath=Path.Combine(dir,"editextras-PASS.txt"),failPath=Path.Combine(dir,"editextras-FAIL.txt");
+        RemoveFile(passPath);RemoveFile(failPath);
+        var report=new StringBuilder();
+        report.Append("# EditExtrasProbe\n\n- Timestamp: ").Append(DateTime.Now.ToString("o",CultureInfo.InvariantCulture)).Append('\n');
+        bool all=true;
+        if(Application.Current==null)new Application {ShutdownMode=ShutdownMode.OnExplicitShutdown};
+        var previousContext=System.Threading.SynchronizationContext.Current;
+        System.Threading.SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(Dispatcher.CurrentDispatcher));
+        try{
+            string markdown=Path.Combine(dir,"editextras-document.md");
+            File.WriteAllText(markdown,MarkdownText,new UTF8Encoding(false));
+            string plain=Path.Combine(dir,"editextras-document.txt");
+            File.WriteAllText(plain,MarkdownText,new UTF8Encoding(false));
+            string wrapped=Path.Combine(dir,"editextras-wrapped.md");
+            File.WriteAllText(wrapped,"short\n"+Repeat("wrapped words go on and on ",24)+"\nthree\nfour\nfive",new UTF8Encoding(false));
+            string longLine=Path.Combine(dir,"editextras-long.md");
+            File.WriteAllText(longLine,"short\n"+Repeat("abc def ghi ",2000)+"\nthree\nfour",new UTF8Encoding(false));
+            VerifyIds(ref all,report,dir);
+            FieldInfo hideMarkersField=typeof(MainWindow).GetField("hideMarkers",Members);
+            bool savedHideMarkers=(bool)hideMarkersField.GetValue(null);
+            MainWindow mdWindow=OpenDoc(markdown,true);
+            bool defaultLive=!(bool)FieldOf(mdWindow,"hideMarkers");
+            MainWindow txtWindow=OpenDoc(plain,true);
+            try{
+                VerifyGoToLine(ref all,report,mdWindow,txtWindow,wrapped,longLine,defaultLive);
+                VerifySelectionStatus(ref all,report,mdWindow,txtWindow,defaultLive);
+                VerifyFrontMatterStatus(ref all,report,mdWindow,defaultLive);
+                VerifyDateTime(ref all,report,mdWindow,txtWindow,defaultLive);
+                VerifyDateTimeGuards(ref all,report,mdWindow,defaultLive);
+                VerifyDateTimeGuards2(ref all,report,mdWindow,defaultLive);
+                VerifyGoToLinePrompt(ref all,report,mdWindow,defaultLive);
+                VerifyR6H2Cases(ref all,report,mdWindow);
+                VerifyR11CCases(ref all,report,mdWindow,defaultLive);
+                VerifyGuardedEditOwner(ref all,report,mdWindow);
+                VerifyR12CCases(ref all,report,mdWindow);
+                VerifyOpusR6Cases(ref all,report,mdWindow);
+            }finally{
+                Discard(mdWindow);mdWindow.Close();
+                Discard(txtWindow);txtWindow.Close();
+                hideMarkersField.SetValue(null,savedHideMarkers);
+            }
+        }catch(Exception error){
+            all=false;
+            report.Append("FAIL exception: ").Append(error.ToString().Replace('\r',' ').Replace('\n',' ')).Append('\n');
+        }finally{
+            var open=new List<Window>();
+            if(Application.Current!=null)foreach(Window candidate in Application.Current.Windows)open.Add(candidate);
+            foreach(Window candidate in open){
+                try{
+                    var editor=candidate as MainWindow;
+                    if(editor!=null)Discard(editor);
+                    candidate.Close();
+                }catch(Exception){}
+            }
+            System.Threading.SynchronizationContext.SetSynchronizationContext(previousContext);
+        }
+        File.WriteAllText(Path.Combine(dir,"editextras-report.txt"),report.ToString(),new UTF8Encoding(false));
+        if(all){
+            File.WriteAllText(passPath,"edit-extras-probe PASS\n"+DateTime.Now.ToString("o",CultureInfo.InvariantCulture)+"\n",new UTF8Encoding(false));
+            return 0;
+        }
+        File.WriteAllText(failPath,"edit-extras-probe FAIL\n",new UTF8Encoding(false));
+        return 1;
+    }
+    // a) the shortcut id.
+    static void VerifyIds(ref bool all,StringBuilder report,string dir){
+        string[] ids=(string[])typeof(MainWindow).GetField("ShortcutIds",Members).GetValue(null);
+        string[] labels=(string[])typeof(MainWindow).GetField("ShortcutLabels",Members).GetValue(null);
+        int at=Array.IndexOf(ids,"dateTime");
+        Check(ref all,report,"a1 dateTime is a valid shortcut id",at>=0&&MainWindow.ValidShortcut("dateTime"),"index="+at);
+        Check(ref all,report,"a2 labels stay parallel to ids and name it",ids.Length==labels.Length&&at>=0&&at<labels.Length&&labels[at]=="날짜·시간 넣기","ids="+ids.Length+" labels="+labels.Length+" label="+(at>=0&&at<labels.Length?labels[at]:"-"));
+        Check(ref all,report,"a3 no default F-key carries it",Array.IndexOf(MainWindow.DefaultFunctionKeys(),"dateTime")<0,"defaults="+String.Join(",",MainWindow.DefaultFunctionKeys()));
+        /* The settings file: written and read back through the product's own serializer and loader, in the probe's folder. */
+        var preferences=new ViewPreferences();
+        preferences.FunctionKeys[4]="dateTime";
+        string file=Path.Combine(dir,"editextras-settings.xml");
+        File.WriteAllText(file,preferences.Serialize(),new UTF8Encoding(false));
+        bool unreadable;
+        var loaded=ViewPreferences.Load(file,out unreadable);
+        Check(ref all,report,"a4 dateTime round-trips through the settings file",!unreadable&&loaded!=null&&loaded.FunctionKeys[4]=="dateTime"&&loaded.FunctionKeys[0]=="edit","unreadable="+unreadable+" keys="+(loaded==null?"-":String.Join(",",loaded.FunctionKeys)));
+        /* An assigned key prints as its F-key; the static table is swapped for the check and put back. */
+        FieldInfo table=typeof(MainWindow).GetField("functionKeys",Members);
+        string[] old=(string[])table.GetValue(null);
+        string[] swapped=new string[12];
+        for(int i=0;i<12;i++)swapped[i]="none";
+        swapped[6]="dateTime";
+        string printed;
+        table.SetValue(null,swapped);
+        try{printed=MainWindow.FunctionKeyText("dateTime");}finally{table.SetValue(null,old);}
+        Check(ref all,report,"a5 an assigned key prints as F7",printed=="F7","printed="+printed);
+    }
+    // b) go to line.
+    static void VerifyGoToLine(ref bool all,StringBuilder report,MainWindow mdWindow,MainWindow txtWindow,string wrapped,string longLine,bool defaultLive){
+        MainWindow window=mdWindow;
+        string error;
+        Check(ref all,report,"b1 parser accepts 1, the middle and the last line",window.ParseGoToLine("1",5,out error)==1&&error==null&&window.ParseGoToLine(" 3 ",5,out error)==3&&error==null&&window.ParseGoToLine("5",5,out error)==5&&error==null,"error="+error);
+        string over=Tr(window,"줄 번호가 전체 줄 수를 넘습니다.");
+        string e6,e0,eEmpty,eBig,eText;
+        int r6=window.ParseGoToLine("6",5,out e6),r0=window.ParseGoToLine("0",5,out e0),rEmpty=window.ParseGoToLine("",5,out eEmpty),rBig=window.ParseGoToLine("99999999999",5,out eBig),rText=window.ParseGoToLine("1a",5,out eText);
+        Check(ref all,report,"b2 a number past the last line answers the out-of-range message",r6==0&&e6==over,"result="+r6+" message="+e6);
+        Check(ref all,report,"b3 overflow answers the out-of-range message",rBig==0&&eBig==over,"result="+rBig+" message="+eBig);
+        Check(ref all,report,"b4 zero, empty and non-digit text are refused with a message",r0==0&&e0!=null&&rEmpty==0&&eEmpty!=null&&rText==0&&eText!=null,"zero="+e0+" empty="+eEmpty+" text="+eText);
+        GoToChecks(ref all,report,"b5 markdown edit",window);
+        var raw=(CheckBox)FieldOf(window,"preview");
+        raw.IsChecked=true;Pump();
+        GoToChecks(ref all,report,"b6 markdown 원문",window);
+        raw.IsChecked=false;Pump();
+        window.SetMode(false);Pump();
+        Check(ref all,report,"b7 reading mode is read-only",SourceOf(window).IsReadOnly,"readOnly="+SourceOf(window).IsReadOnly);
+        GoToChecks(ref all,report,"b8 markdown reading",window);
+
+        window=txtWindow;
+        Check(ref all,report,"b9 the .txt document is plain text",(bool)typeof(MainWindow).GetProperty("PlainText",Members).GetValue(window,null),"");
+        GoToChecks(ref all,report,"b10 TXT edit",window);
+        window.SetMode(false);Pump();
+        GoToChecks(ref all,report,"b11 TXT reading",window);
+
+        ResetWindow(mdWindow,File.ReadAllText(wrapped,new UTF8Encoding(false)),true,defaultLive,false);
+        var editor=SourceOf(mdWindow);
+        bool ok=mdWindow.GoToLineNumber(4);Pump();
+        Check(ref all,report,"b12 rows of a wrapped line are not lines",ok&&mdWindow.CaretLineNumber()==4&&editor.CaretIndex==editor.Document.GetLineByNumber(4).Offset&&(string)Call(mdWindow,"CaretStatus")==(string)Call(mdWindow,"CaretPositionText",4,1),"caretLine="+mdWindow.CaretLineNumber()+" status="+Call(mdWindow,"CaretStatus"));
+
+        ResetWindow(mdWindow,File.ReadAllText(longLine,new UTF8Encoding(false)),true,defaultLive,false);
+        editor=SourceOf(mdWindow);
+        bool onLong=mdWindow.GoToLineNumber(2);Pump();
+        int atLong=editor.CaretIndex;
+        bool past=mdWindow.GoToLineNumber(3);Pump();
+        Check(ref all,report,"b13 a >16K line: jump onto it and past it",onLong&&past&&atLong==editor.Document.GetLineByNumber(2).Offset&&editor.CaretIndex==editor.Document.GetLineByNumber(3).Offset&&mdWindow.CaretLineNumber()==3,"onLong="+onLong+" past="+past+" caret="+editor.CaretIndex);
+    }
+    static void GoToChecks(ref bool all,StringBuilder report,string label,MainWindow window){
+        var editor=SourceOf(window);var document=editor.Document;int count=document.LineCount;
+        editor.Select(2,4);Pump();
+        bool ok=window.GoToLineNumber(3);Pump();
+        Check(ref all,report,label+": line 3 clears the selection and lands on its start",ok&&editor.CaretIndex==document.GetLineByNumber(3).Offset&&editor.SelectionLength==0&&editor.TextArea.Selection.IsEmpty,"ok="+ok+" caret="+editor.CaretIndex+" selection="+editor.SelectionLength);
+        Check(ref all,report,label+": the status line says 3줄, 1열",(string)Call(window,"CaretStatus")==(string)Call(window,"CaretPositionText",3,1)&&window.CaretLineNumber()==3,"status="+Call(window,"CaretStatus"));
+        bool first=window.GoToLineNumber(1);Pump();
+        bool firstOk=first&&editor.CaretIndex==0;
+        bool last=window.GoToLineNumber(count);Pump();
+        bool lastOk=last&&editor.CaretIndex==document.GetLineByNumber(count).Offset;
+        Check(ref all,report,label+": first and last line",firstOk&&lastOk,"first="+firstOk+" last="+lastOk+" count="+count);
+        int before=editor.CaretIndex;
+        bool tooFar=window.GoToLineNumber(count+1),zero=window.GoToLineNumber(0),negative=window.GoToLineNumber(-3);Pump();
+        Check(ref all,report,label+": a line past the end or below 1 moves nothing",!tooFar&&!zero&&!negative&&editor.CaretIndex==before,"caret="+editor.CaretIndex+" before="+before);
+    }
+    // c) the selection count in the status line.
+    static void VerifySelectionStatus(ref bool all,StringBuilder report,MainWindow mdWindow,MainWindow txtWindow,bool defaultLive){
+        MainWindow[] windows=new MainWindow[]{mdWindow,txtWindow};
+        for(int wi=0;wi<windows.Length;wi++){
+            MainWindow window=windows[wi];
+            string label=wi==0?"c-md":"c-txt";
+            ResetWindow(window,MarkdownText,true,wi==0?defaultLive:false,false);
+            var editor=SourceOf(window);var status=(TextBlock)FieldOf(window,"status");
+            editor.Select(3,0);Pump();
+            string empty=(string)Call(window,"CaretStatus");
+            Check(ref all,report,label+"1 an empty selection prints the caret only",empty==(string)Call(window,"CaretPositionText",1,4)&&(int)Call(window,"SelectedCharacterCount")==0,"status="+empty);
+            editor.Select(2,5);Pump();
+            string expected=Call(window,"CaretPositionText",1,8)+"   "+String.Format(CultureInfo.InvariantCulture,Tr(window,"선택 {0}자"),5);
+            string chosen=(string)Call(window,"CaretStatus");
+            Check(ref all,report,label+"2 a selection prints 선택 5자 after the caret",chosen==expected,"status="+chosen+" expected="+expected);
+            Check(ref all,report,label+"3 the live status text carries it through the caret refresh",status.Text.IndexOf("["+expected+"]",StringComparison.Ordinal)>=0,"text="+status.Text);
+            editor.Select(2,0);Pump();
+            Check(ref all,report,label+"4 clearing the selection takes it away",status.Text.IndexOf(String.Format(CultureInfo.InvariantCulture,Tr(window,"선택 {0}자"),5),StringComparison.Ordinal)<0,"text="+status.Text);
+            editor.SelectAll();Pump();
+            int all1=(int)Call(window,"SelectedCharacterCount");
+            Check(ref all,report,label+"5 Select All counts the whole document",all1==editor.Document.TextLength&&status.Text.IndexOf(String.Format(CultureInfo.InvariantCulture,Tr(window,"선택 {0}자"),all1),StringComparison.Ordinal)>=0,"count="+all1+" length="+editor.Document.TextLength+" text="+status.Text);
+            editor.Select(0,0);Pump();
+            try{
+                editor.TextArea.Selection=new ICSharpCode.AvalonEdit.Editing.RectangleSelection(editor.TextArea,new ICSharpCode.AvalonEdit.TextViewPosition(1,2),new ICSharpCode.AvalonEdit.TextViewPosition(3,5));
+                Pump();
+                int sum=0;foreach(ICSharpCode.AvalonEdit.Editing.SelectionSegment segment in editor.TextArea.Selection.Segments)sum+=segment.Length;
+                int counted=(int)Call(window,"SelectedCharacterCount");
+                Check(ref all,report,label+"6 a rectangle selection counts the sum of its rows",counted==sum&&sum>=3&&counted!=editor.SelectionLength,"counted="+counted+" sum="+sum+" surrounding="+editor.SelectionLength);
+            }catch(Exception ex){Check(ref all,report,label+"6 a rectangle selection counts the sum of its rows",false,ex.GetType().Name+": "+ex.Message);}
+        }
+        // 11-29 user ("글자수 잘못세고 있는 거 같다?", 선택만 보이는 대로): the basic view counts the selection as it is
+        // seen (the hidden "**" left out); the live and 원문 views show their markers and keep the source count.
+        string boldLine="**굵은 글자** 뒤 문단";
+        int boldFrom=boldLine.IndexOf("자",StringComparison.Ordinal);
+        int[] counts=new int[3];
+        for(int mode=0;mode<3;mode++){
+            ResetWindow(mdWindow,boldLine,true,mode==1,mode==2);
+            var boldEditor=SourceOf(mdWindow);
+            boldEditor.Select(boldFrom,boldLine.Length-boldFrom);Pump();
+            counts[mode]=(int)Call(mdWindow,"SelectedCharacterCount");
+        }
+        Check(ref all,report,"c-md7 basic view counts visible characters, live and 원문 the source",counts[0]==6&&counts[1]==8&&counts[2]==8,
+            "basic="+counts[0]+" live="+counts[1]+" raw="+counts[2]);
+    }
+    // d) 날짜·시간 넣기.
+    static void VerifyDateTime(ref bool all,StringBuilder report,MainWindow mdWindow,MainWindow txtWindow,bool defaultLive){
+        ResetWindow(mdWindow,MarkdownText,true,defaultLive,false);
+        MainWindow window=mdWindow;
+        DateTimeCase(ref all,report,"d1 markdown caret (command)",window,6,0,delegate(MainWindow w){Call(w,"InsertDateTime");});
+        DateTimeCase(ref all,report,"d2 markdown selection (F-key function)",window,0,4,delegate(MainWindow w){Call(w,"ExecuteFunction","dateTime");});
+        /* A3: a short date that starts like a list marker ("2026. 11. 28. ..." on older Korean Windows, "28.11.2026 ..." on German) is written as the user sees it: no backslash, at the line start and mid-line. */
+        var cultureSaved=System.Threading.Thread.CurrentThread.CurrentCulture;
+        try{
+            System.Threading.Thread.CurrentThread.CurrentCulture=StampCulture("yyyy. M. d.","tt h:mm");
+            Check(ref all,report,"d10a the test culture prints a list-like stamp",MainWindow.DateTimeStamp().StartsWith("20",StringComparison.Ordinal)&&MainWindow.DateTimeStamp().IndexOf(". ",StringComparison.Ordinal)==4,"stamp="+MainWindow.DateTimeStamp());
+            DateTimeCase(ref all,report,"d10 list-like date at the line start",window,0,0,delegate(MainWindow w){Call(w,"InsertDateTime");});
+            DateTimeCase(ref all,report,"d11 list-like date mid-line (caret)",window,5,0,delegate(MainWindow w){Call(w,"InsertDateTime");});
+            DateTimeCase(ref all,report,"d12 list-like date over a mid-line selection",window,5,3,delegate(MainWindow w){Call(w,"ExecuteFunction","dateTime");});
+            System.Threading.Thread.CurrentThread.CurrentCulture=StampCulture("dd.MM.yyyy","HH:mm");
+            DateTimeCase(ref all,report,"d13 dotted day-first date at the line start",window,0,0,delegate(MainWindow w){Call(w,"InsertDateTime");});
+            DateTimeCase(ref all,report,"d14 dotted day-first date mid-line",window,5,0,delegate(MainWindow w){Call(w,"InsertDateTime");});
+        }finally{System.Threading.Thread.CurrentThread.CurrentCulture=cultureSaved;}
+        MenuItem item=EditMenuItem(window,"날짜·시간 넣기");
+        Check(ref all,report,"d3 the Edit menu has no date/time item (user 11-28: only the F-key list)",item==null,"item="+(item!=null));
+        
+        MenuItem go=EditMenuItem(window,"줄 번호로 이동…");
+        Check(ref all,report,"d5 the Edit menu has 줄 번호로 이동… with Ctrl+G",go!=null&&go.InputGestureText=="Ctrl+G","item="+(go!=null)+" gesture="+(go==null?"-":go.InputGestureText));
+        window.SetMode(false);Pump();
+        NothingCase(ref all,report,"d6 markdown reading mode",window);
+
+        ResetWindow(txtWindow,MarkdownText,true,false,false);
+        window=txtWindow;
+        DateTimeCase(ref all,report,"d7 TXT caret (command)",window,6,0,delegate(MainWindow w){Call(w,"InsertDateTime");});
+        DateTimeCase(ref all,report,"d8 TXT selection (F-key function)",window,0,4,delegate(MainWindow w){Call(w,"ExecuteFunction","dateTime");});
+        window.SetMode(false);Pump();
+        NothingCase(ref all,report,"d9 TXT reading mode",window);
+    }
+    static void DateTimeCase(ref bool all,StringBuilder report,string label,MainWindow window,int at,int length,Action<MainWindow> run){
+        var editor=SourceOf(window);
+        string before=editor.Document.Text;
+        editor.Select(at,length);Pump();
+        string first=MainWindow.DateTimeStamp();
+        run(window);Pump();
+        string second=MainWindow.DateTimeStamp();
+        string after=editor.Document.Text;
+        int grown=after.Length-before.Length+length;
+        string stamp=grown>0&&at+grown<=after.Length?after.Substring(at,grown):"";
+        /* The stamp is exactly the short date and time the user sees: no escape character is written, not even for a leading "2026. 11" (A3 of the 2.6.0 round-2 hunt). */
+        bool text=grown>0&&(stamp==first||stamp==second)&&after==before.Substring(0,at)+stamp+before.Substring(at+length);
+        Check(ref all,report,label+": the stamp replaces the selection",text,"before=["+before.Replace('\n','|')+"] after=["+after.Replace('\n','|')+"] stamp=["+stamp+"]");
+        Check(ref all,report,label+": the caret sits after it",text&&editor.CaretIndex==at+grown&&editor.SelectionLength==0,"caret="+editor.CaretIndex+" selection="+editor.SelectionLength+" expected="+(at+grown));
+        Call(window,"Undo");Pump();
+        Check(ref all,report,label+": one undo takes it back",editor.Document.Text==before,"text=["+editor.Document.Text.Replace('\n','|')+"]");
+    }
+    static void NothingCase(ref bool all,StringBuilder report,string label,MainWindow window){
+        var editor=SourceOf(window);
+        string before=editor.Document.Text;
+        editor.Select(2,0);Pump();
+        Call(window,"InsertDateTime");Pump();
+        Call(window,"ExecuteFunction","dateTime");Pump();
+        Check(ref all,report,label+": nothing is inserted",editor.IsReadOnly&&editor.Document.Text==before,"readOnly="+editor.IsReadOnly+" text=["+editor.Document.Text.Replace('\n','|')+"]");
+    }
+    static MenuItem EditMenuItem(MainWindow window,string header){
+        var menu=FieldOf(window,"topMenu") as Menu;
+        if(menu==null)return null;
+        string wanted=Tr(window,header);
+        foreach(object top in menu.Items){
+            var parent=top as MenuItem;
+            if(parent==null)continue;
+            foreach(object child in parent.Items){
+                var item=child as MenuItem;
+                if(item!=null&&(item.Header as string)==wanted)return item;
+            }
+        }
+        return null;
+    }
+    // c, continued) a document with YAML front matter: the selected count leaves it out like the document count.
+    static void VerifyFrontMatterStatus(ref bool all,StringBuilder report,MainWindow window,bool defaultLive){
+        var builder=new StringBuilder("---\ntitle: Sample\ntags: [a, b]\n---\n");
+        for(int i=0;i<30;i++)builder.Append("body line ").Append(i.ToString(CultureInfo.InvariantCulture)).Append(" with filler text that makes the document long enough\n");
+        ResetWindow(window,builder.ToString(),true,defaultLive,false);
+        var editor=SourceOf(window);var status=(TextBlock)FieldOf(window,"status");var document=editor.Document;
+        int fm=MarkdownLivePreview.FrontMatterOffset(document);
+        int recorded=(int)FieldOf(window,"statusFrontMatterLength");
+        Check(ref all,report,"c7 the status line knows the front matter length",fm>0&&recorded==fm,"fm="+fm+" recorded="+recorded);
+        editor.SelectAll();Pump();
+        int selected=(int)Call(window,"SelectedCharacterCount");
+        int expected=document.TextLength-fm;
+        string documentCount=expected.ToString("N0");
+        Check(ref all,report,"c8 Select All counts the same number as the document count (front matter left out)",selected==expected&&status.Text.IndexOf("]   "+documentCount+Tr(window,"자"),StringComparison.Ordinal)>=0,"selected="+selected+" expected="+expected+" text="+status.Text);
+        string chosen=String.Format(CultureInfo.InvariantCulture,Tr(window,"선택 {0}자"),documentCount);
+        string group=CultureInfo.CurrentCulture.NumberFormat.NumberGroupSeparator;
+        Check(ref all,report,"c9 the selected count uses the N0 thousands separator of the document count",expected>=1000&&status.Text.IndexOf(chosen,StringComparison.Ordinal)>=0&&(group.Length==0||documentCount.IndexOf(group,StringComparison.Ordinal)>=0),"expected="+documentCount+" text="+status.Text);
+        editor.Select(0,0);Pump();
+        try{
+            /* Rows 2..7, columns 1..5: the first rows lie in the front matter, the last ones in the body. */
+            editor.TextArea.Selection=new ICSharpCode.AvalonEdit.Editing.RectangleSelection(editor.TextArea,new ICSharpCode.AvalonEdit.TextViewPosition(2,1),new ICSharpCode.AvalonEdit.TextViewPosition(7,6));
+            Pump();
+            int raw=0,inBody=0;
+            foreach(ICSharpCode.AvalonEdit.Editing.SelectionSegment segment in editor.TextArea.Selection.Segments){raw+=segment.Length;inBody+=Math.Max(0,segment.EndOffset-Math.Max(segment.StartOffset,fm));}
+            int counted=(int)Call(window,"SelectedCharacterCount");
+            Check(ref all,report,"c10 a rectangle selection over the front matter leaves it out",inBody>0&&inBody<raw&&counted==inBody,"counted="+counted+" body="+inBody+" raw="+raw);
+            editor.TextArea.Selection=new ICSharpCode.AvalonEdit.Editing.RectangleSelection(editor.TextArea,new ICSharpCode.AvalonEdit.TextViewPosition(2,1),new ICSharpCode.AvalonEdit.TextViewPosition(3,5));
+            Pump();
+            Check(ref all,report,"c11 a rectangle selection only inside the front matter counts nothing",!editor.TextArea.Selection.IsEmpty&&(int)Call(window,"SelectedCharacterCount")==0,"counted="+Call(window,"SelectedCharacterCount"));
+        }catch(Exception ex){Check(ref all,report,"c10 a rectangle selection over the front matter leaves it out",false,ex.GetType().Name+": "+ex.Message);}
+    }
+    // d, continued) the Markdown insert obeys the paste guards.
+    static void VerifyDateTimeGuards(ref bool all,StringBuilder report,MainWindow window,bool defaultLive){
+        const string table="intro\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nend";
+        GuardCase(ref all,report,"g1 caret on a table delimiter row: the row stays and the table stays valid",window,defaultLive,table,
+            delegate(SourceEditor e){e.Select(e.Document.GetLineByNumber(4).Offset+4,0);},
+            delegate(string before,string after){
+                string[] b=before.Split('\n'),a=after.Split('\n');
+                if(a.Length!=b.Length||a[3]!="|---|---|")return false;
+                for(int i=0;i<b.Length;i++)if(i!=2&&a[i]!=b[i])return false;
+                return a[2]==b[2]||(a[2].StartsWith("|",StringComparison.Ordinal)&&a[2].TrimEnd().EndsWith("|",StringComparison.Ordinal));
+            });
+        GuardCase(ref all,report,"g2 a selection across the delimiter row changes nothing",window,defaultLive,table,
+            delegate(SourceEditor e){int begin=e.Document.GetLineByNumber(3).Offset+4;int end=e.Document.GetLineByNumber(5).Offset+3;e.Select(begin,end-begin);},
+            delegate(string before,string after){return after==before;});
+        const string fence="before\n```\ncode\n```\nafter";
+        GuardCase(ref all,report,"g3 a selection holding only one fence line keeps the fences paired",window,defaultLive,fence,
+            delegate(SourceEditor e){int begin=e.Document.GetLineByNumber(1).Offset+2;int end=e.Document.GetLineByNumber(3).Offset+2;e.Select(begin,end-begin);},
+            delegate(string before,string after){return CountOf(after,"```")%2==0;});
+        GuardCase(ref all,report,"g4 a selection that cuts a bold pair leaves no lone marker",window,defaultLive,"**hello** world",
+            delegate(SourceEditor e){e.Select(5,7);},
+            delegate(string before,string after){return CountOf(after,"**")%2==0;});
+        GuardCase(ref all,report,"g5 a rectangle selection inserts one stamp at the caret",window,defaultLive,MarkdownText,
+            delegate(SourceEditor e){e.TextArea.Selection=new ICSharpCode.AvalonEdit.Editing.RectangleSelection(e.TextArea,new ICSharpCode.AvalonEdit.TextViewPosition(1,2),new ICSharpCode.AvalonEdit.TextViewPosition(3,5));},
+            delegate(string before,string after){
+                string stamp=MainWindow.DateTimeStamp();
+                return after.Length==before.Length+stamp.Length&&CountOf(after,stamp)==1;
+            });
+    }
+    /* A writable copy of en-US with the given short date and time patterns, so "g" prints them: the same shape as the culture a user's Windows would give. */
+    static CultureInfo StampCulture(string datePattern,string timePattern){
+        var culture=(CultureInfo)CultureInfo.GetCultureInfo("en-US").Clone();
+        culture.DateTimeFormat.ShortDatePattern=datePattern;culture.DateTimeFormat.ShortTimePattern=timePattern;
+        culture.DateTimeFormat.AMDesignator="오전";culture.DateTimeFormat.PMDesignator="오후";
+        return culture;
+    }
+    // A8 (multi-backtick spans), the culture stamp mid-line and A4 (a large selection) of the date/time guard.
+    static void VerifyDateTimeGuards2(ref bool all,StringBuilder report,MainWindow window,bool defaultLive){
+        const string spans="x ``a ` b`` y";
+        GuardCase(ref all,report,"g6 a selection that cuts a double-backtick span (even backtick count) changes nothing",window,defaultLive,spans,
+            delegate(SourceEditor e){e.Select(2,4);},
+            delegate(string before,string after){return after==before;});
+        GuardCase(ref all,report,"g7 a selection that holds the whole double-backtick span replaces it",window,defaultLive,spans,
+            delegate(SourceEditor e){e.Select(2,9);},
+            delegate(string before,string after){return after.Length==before.Length-9+MainWindow.DateTimeStamp().Length&&after.StartsWith("x ",StringComparison.Ordinal)&&after.EndsWith(" y",StringComparison.Ordinal)&&after.IndexOf('`')<0;});
+        GuardCase(ref all,report,"g8 a selection that cuts two single-backtick spans (even count) changes nothing",window,defaultLive,"`a` and `b`",
+            delegate(SourceEditor e){e.Select(1,8);},
+            delegate(string before,string after){return after==before;});
+        GuardCase(ref all,report,"g9 a selection inside plain text next to a closed span still inserts",window,defaultLive,"`a` and plain",
+            delegate(SourceEditor e){e.Select(4,3);},
+            delegate(string before,string after){return after.StartsWith("`a` ",StringComparison.Ordinal)&&after.EndsWith(" plain",StringComparison.Ordinal)&&after.Length==before.Length-3+MainWindow.DateTimeStamp().Length;});
+        bool cutDouble=MainWindow.DateTimeCutsCodeSpan(spans,2,6),coverDouble=MainWindow.DateTimeCutsCodeSpan(spans,2,11),lone=MainWindow.DateTimeCutsCodeSpan("a ` b",0,3),escaped=MainWindow.DateTimeCutsCodeSpan("\\`a` b",0,4),innerRun=MainWindow.DateTimeCutsCodeSpan("`` ` ``",0,3),triple=MainWindow.DateTimeCutsCodeSpan("``` `` ```",1,5);
+        Check(ref all,report,"g6b the code-span scan: cut double, whole double, lone backtick, escaped opener, run inside a span, triple span",cutDouble&&!coverDouble&&!lone&&!escaped&&innerRun&&triple,"cutDouble="+cutDouble+" coverDouble="+coverDouble+" lone="+lone+" escaped="+escaped+" innerRun="+innerRun+" triple="+triple);
+        var saved=System.Threading.Thread.CurrentThread.CurrentCulture;
+        try{
+            System.Threading.Thread.CurrentThread.CurrentCulture=StampCulture("yyyy. M. d.","tt h:mm");
+            GuardCase(ref all,report,"g10 a list-like stamp after text on a line is written without a backslash",window,defaultLive,"memo: ",
+                delegate(SourceEditor e){e.Select(e.Document.TextLength,0);},
+                delegate(string before,string after){string stamp=MainWindow.DateTimeStamp();return after.StartsWith("memo: ",StringComparison.Ordinal)&&after.EndsWith(stamp,StringComparison.Ordinal)&&after.IndexOf('\\')<0;});
+            GuardCase(ref all,report,"g11 a list-like stamp after a list marker is written without a backslash",window,defaultLive,"- ",
+                delegate(SourceEditor e){e.Select(e.Document.TextLength,0);},
+                delegate(string before,string after){string stamp=MainWindow.DateTimeStamp();return after.StartsWith("- ",StringComparison.Ordinal)&&after.EndsWith(stamp,StringComparison.Ordinal)&&after.IndexOf('\\')<0;});
+        }finally{System.Threading.Thread.CurrentThread.CurrentCulture=saved;}
+        LargeGuardCase(ref all,report,window,defaultLive,"g12 20000 lines without fences or tables: the guard answers safe",0,false);
+        LargeGuardCase(ref all,report,window,defaultLive,"g13 20000 lines holding one unpaired fence: unsafe",1,true);
+        LargeGuardCase(ref all,report,window,defaultLive,"g14 20000 lines holding a whole fence pair: safe",2,false);
+    }
+    // One large selection (everything except the first two and last four characters). fences = how many "```" lines sit inside it.
+    static void LargeGuardCase(ref bool all,StringBuilder report,MainWindow window,bool defaultLive,string label,int fences,bool expectUnsafe){
+        var text=new StringBuilder("head\n");
+        for(int i=0;i<20000;i++){
+            if(fences>0&&i==5000)text.Append("```\n");
+            if(fences>1&&i==15000)text.Append("```\n");
+            text.Append("row ").Append(i.ToString(CultureInfo.InvariantCulture)).Append('\n');
+        }
+        text.Append("tail");
+        ResetWindow(window,text.ToString(),true,defaultLive,false);
+        var editor=SourceOf(window);
+        editor.Select(2,editor.Document.TextLength-6);Pump();
+        var watch=System.Diagnostics.Stopwatch.StartNew();
+        bool unsafeSelection=(bool)Call(window,"DateTimeSelectionUnsafe");
+        watch.Stop();
+        Check(ref all,report,label,unsafeSelection==expectUnsafe&&watch.ElapsedMilliseconds<3000,"unsafe="+unsafeSelection+" expected="+expectUnsafe+" ms="+watch.ElapsedMilliseconds);
+        if(fences==0){
+            editor.SelectAll();Pump();
+            watch.Restart();
+            bool wholeUnsafe=(bool)Call(window,"DateTimeSelectionUnsafe");
+            watch.Stop();
+            Check(ref all,report,"g15 Ctrl+A is never unsafe and costs no line walk",!wholeUnsafe&&watch.ElapsedMilliseconds<200,"unsafe="+wholeUnsafe+" ms="+watch.ElapsedMilliseconds);
+            editor.Select(editor.Document.TextLength,0);Pump();
+            watch.Restart();
+            bool emptyUnsafe=(bool)Call(window,"DateTimeSelectionUnsafe");
+            watch.Stop();
+            Check(ref all,report,"g16 an empty selection is never unsafe and costs nothing",!emptyUnsafe&&watch.ElapsedMilliseconds<200,"unsafe="+emptyUnsafe+" ms="+watch.ElapsedMilliseconds);
+        }
+    }
+    static int CountOf(string text,string piece){
+        int count=0,at=0;
+        while((at=text.IndexOf(piece,at,StringComparison.Ordinal))>=0){count++;at+=piece.Length;}
+        return count;
+    }
+    // One guarded insert: the document is reset, the selection is set, the date/time command runs, the result must satisfy the rule, and one undo brings the original back.
+    static void GuardCase(ref bool all,StringBuilder report,string label,MainWindow window,bool defaultLive,string text,Action<SourceEditor> select,Func<string,string,bool> accept){
+        ResetWindow(window,text,true,defaultLive,false);
+        var editor=SourceOf(window);
+        string before=editor.Document.Text;
+        select(editor);Pump();
+        Call(window,"InsertDateTime");Pump();
+        string after=editor.Document.Text;
+        Check(ref all,report,label,accept(before,after),"before=["+before.Replace('\n','|')+"] after=["+after.Replace('\n','|')+"]");
+        Call(window,"Undo");Pump();
+        Check(ref all,report,label+" (undo)",editor.Document.Text==before,"text=["+editor.Document.Text.Replace('\n','|')+"]");
+    }
+    // e) the Go to line prompt: its paste and its busy guard.
+    static void VerifyGoToLinePrompt(ref bool all,StringBuilder report,MainWindow window,bool defaultLive){
+        TextBox box=new TextBox {Text="5",MaxLength=10};box.Select(1,0);
+        bool took=MainWindow.PasteGoToDigits(box," 123 ");
+        Check(ref all,report,"e1 a paste with spaces around the digits is trimmed into the box",took&&box.Text=="5123"&&box.SelectionLength==0&&box.CaretIndex==4,"took="+took+" text=["+box.Text+"] caret="+box.CaretIndex);
+        box=new TextBox {Text="5",MaxLength=10};box.SelectAll();
+        took=MainWindow.PasteGoToDigits(box,"\r\n 7 \r\n");
+        Check(ref all,report,"e2 a paste over the selection replaces it with the trimmed digits",took&&box.Text=="7","took="+took+" text=["+box.Text+"]");
+        box=new TextBox {Text="5",MaxLength=10};box.Select(1,0);
+        bool letters=MainWindow.PasteGoToDigits(box,"12a"),inner=MainWindow.PasteGoToDigits(box," 12 34 ");
+        Check(ref all,report,"e3 text that is not one run of digits is refused",!letters&&!inner&&box.Text=="5","text=["+box.Text+"]");
+        box=new TextBox {Text="123456789",MaxLength=10};box.Select(9,0);
+        took=MainWindow.PasteGoToDigits(box,"  12  ");
+        Check(ref all,report,"e4 digits that would pass MaxLength are refused (spaces never count)",!took&&box.Text=="123456789","took="+took+" text=["+box.Text+"]");
+        box=new TextBox {Text="123456789",MaxLength=10};box.Select(9,0);
+        took=MainWindow.PasteGoToDigits(box,"  1  ");
+        Check(ref all,report,"e5 a single digit still fits next to trimmed spaces",took&&box.Text=="1234567891","took="+took+" text=["+box.Text+"]");
+        ResetWindow(window,MarkdownText,true,defaultLive,false);
+        FieldInfo busy=typeof(MainWindow).GetField("documentOperationBusy",Members);
+        bool opened=false;
+        /* Without the guard the prompt is modal and would stop the probe: a timer closes any window owned by the editor, which is also how the failure is seen. */
+        var timer=new DispatcherTimer(DispatcherPriority.Normal){Interval=TimeSpan.FromMilliseconds(500)};
+        timer.Tick+=delegate{
+            timer.Stop();
+            var found=new List<Window>();
+            foreach(Window candidate in Application.Current.Windows)if(!Object.ReferenceEquals(candidate,window)&&Object.ReferenceEquals(candidate.Owner,window))found.Add(candidate);
+            foreach(Window candidate in found){opened=true;try{candidate.Close();}catch(Exception){}}
+        };
+        timer.Start();
+        busy.SetValue(window,true);
+        try{Call(window,"ShowGoToLine");}finally{busy.SetValue(window,false);}
+        Pump(600);
+        timer.Stop();
+        Check(ref all,report,"e6 no prompt opens while a document operation is busy",!opened,"opened="+opened);
+    }
+    static void VerifyR6H2Cases(ref bool all,StringBuilder report,MainWindow window){
+        // f1: attribute-less inline HTML tags pair cleanly in TagPartner (PairOf)
+        string[] tagSamples={"<u>a</u>","<kbd>a</kbd>","<mark>a</mark>","<sup>a</sup>","<sub>a</sub>","<small>a</small>","<b>a</b>","<i>a</i>","<s>a</s>","<abbr>a</abbr>"};
+        bool tagsOk=true;
+        string tagsDetail="";
+        foreach(string sample in tagSamples){
+            MarkdownLivePreview.LineInfo parsed=MarkdownLivePreview.ParseInlineText(sample,false);
+            if(parsed.Replacements.Count<2){tagsOk=false;tagsDetail=sample+" count="+parsed.Replacements.Count;break;}
+            MarkdownLivePreview.Replacement open=parsed.Replacements[0],close=parsed.Replacements[parsed.Replacements.Count-1];
+            MarkdownLivePreview.Replacement? fwd=MarkdownLivePreview.Session.PairOf(parsed,open,true);
+            MarkdownLivePreview.Replacement? bwd=MarkdownLivePreview.Session.PairOf(parsed,close,false);
+            if(!fwd.HasValue||!bwd.HasValue||fwd.Value.Start!=close.Start||bwd.Value.Start!=open.Start){
+                tagsOk=false;tagsDetail=sample+" fwd="+fwd.HasValue+" bwd="+bwd.HasValue;break;
+            }
+        }
+        if(tagsOk){
+            MarkdownLivePreview.LineInfo nested=MarkdownLivePreview.ParseInlineText("<u>x<u>y</u>z</u>",false);
+            if(nested.Replacements.Count<4){tagsOk=false;tagsDetail="nested count="+nested.Replacements.Count;}
+            else{
+                MarkdownLivePreview.Replacement? outerClose=MarkdownLivePreview.Session.PairOf(nested,nested.Replacements[0],true);
+                MarkdownLivePreview.Replacement? innerClose=MarkdownLivePreview.Session.PairOf(nested,nested.Replacements[1],true);
+                if(!outerClose.HasValue||!innerClose.HasValue||outerClose.Value.Start!=nested.Replacements[3].Start||innerClose.Value.Start!=nested.Replacements[2].Start){
+                    tagsOk=false;tagsDetail="nested mismatch";
+                }
+            }
+        }
+        Check(ref all,report,"f1 attribute-less HTML tags pair in TagPartner",tagsOk,tagsDetail);
+
+        // f2: Basic view delete / backspace inside <u>...</u> never leaves orphan tag
+        ResetWindow(window,"<u>foo</u>",true,false,false);
+        SourceEditor uEd=SourceOf(window);
+        uEd.Select(3,3);Pump();
+        System.Windows.Documents.EditingCommands.Delete.Execute(null,uEd.TextArea);Pump();
+        string delAfter=uEd.Document.Text;
+        Call(window,"Undo");Pump();
+        bool delOk=delAfter==""&&uEd.Document.Text=="<u>foo</u>";
+        uEd.Document.Text="<u>a</u>";Pump();
+        uEd.Select(4,0);Pump();
+        System.Windows.Documents.EditingCommands.Backspace.Execute(null,uEd.TextArea);Pump();
+        string bsAfter=uEd.Document.Text;
+        Call(window,"Undo");Pump();
+        bool bsOk=bsAfter==""&&uEd.Document.Text=="<u>a</u>";
+        uEd.Document.Text="<u></u>";Pump();
+        uEd.Select(3,0);Pump();
+        System.Windows.Documents.EditingCommands.Backspace.Execute(null,uEd.TextArea);Pump();
+        string emptyAfter=uEd.Document.Text;
+        Check(ref all,report,"f2 Basic delete/backspace inside <u> leaves no orphan tag",delOk&&bsOk&&emptyAfter=="","del=["+delAfter+"] bs=["+bsAfter+"] empty=["+emptyAfter+"]");
+
+        // f3: compact pipe-table backslash before unescaped separator '|' (Basic & Live)
+        const string CompactTable="| h | i |\n| --- | --- |\n| a\\b| c |\n";
+        foreach(bool liveMode in new bool[]{false,true}){
+            ResetWindow(window,CompactTable,true,liveMode,false);
+            SourceEditor ed=SourceOf(window);
+            string tag=liveMode?"live":"basic";
+            int row3Start=ed.Document.GetLineByNumber(3).Offset;
+            // Backspace on 'b' at row3Start+4 (caret row3Start+5)
+            ed.Select(row3Start+5,0);Pump();
+            System.Windows.Documents.EditingCommands.Backspace.Execute(null,ed.TextArea);Pump();
+            string rowAfterBs=ed.Document.GetText(ed.Document.GetLineByNumber(3));
+            int colsBs=MarkdownLivePreview.SplitCells(rowAfterBs).Count;
+            Call(window,"Undo");Pump();
+            Check(ref all,report,"f3a "+tag+" Backspace after compact backslash keeps 2 columns",colsBs==2&&ed.Document.Text==CompactTable,"row=["+rowAfterBs+"] cols="+colsBs);
+
+            // Delete on 'b' at row3Start+4
+            ed.Select(row3Start+4,0);Pump();
+            System.Windows.Documents.EditingCommands.Delete.Execute(null,ed.TextArea);Pump();
+            string rowAfterDel=ed.Document.GetText(ed.Document.GetLineByNumber(3));
+            int colsDel=MarkdownLivePreview.SplitCells(rowAfterDel).Count;
+            Call(window,"Undo");Pump();
+            Check(ref all,report,"f3b "+tag+" Delete on compact backslash keeps 2 columns",colsDel==2&&ed.Document.Text==CompactTable,"row=["+rowAfterDel+"] cols="+colsDel);
+
+            // Selection Delete of "b" (row3Start+4, length 1)
+            ed.Select(row3Start+4,1);Pump();
+            System.Windows.Documents.EditingCommands.Delete.Execute(null,ed.TextArea);Pump();
+            string rowAfterSel=ed.Document.GetText(ed.Document.GetLineByNumber(3));
+            int colsSel=MarkdownLivePreview.SplitCells(rowAfterSel).Count;
+            Call(window,"Undo");Pump();
+            Check(ref all,report,"f3c "+tag+" Selection Delete on compact backslash keeps 2 columns",colsSel==2&&ed.Document.Text==CompactTable,"row=["+rowAfterSel+"] cols="+colsSel);
+
+            // ClearCellSelection & PlanSelectionReplace directly
+            List<MarkdownLivePreview.Cell> cells=MarkdownTableCommands.CellsAt(ed.Document,row3Start+4);
+            CommandResult clr=MarkdownTableCommands.ClearCellSelection(ed.Document,row3Start+4,1,cells);
+            bool clrOk=clr!=null&&clr.Edits.Count==1&&clr.Edits[0].Text=="\\";
+            Check(ref all,report,"f3d "+tag+" ClearCellSelection pairs trailing backslash before pipe",clrOk,"edits="+(clr==null?-1:clr.Edits.Count));
+            if(!liveMode){
+                MarkdownLivePreview.Session sess=(MarkdownLivePreview.Session)FieldOf(window,"livePreview");
+                int es=0,el=0,ec=0;string et=null;
+                bool planned=sess!=null&&sess.PlanSelectionReplace(row3Start+4,row3Start+5,"",out es,out el,out et,out ec);
+                Check(ref all,report,"f3e basic PlanSelectionReplace keeps compact pipe separator",planned&&et=="\\","planned="+planned+" et=["+et+"]");
+            }
+        }
+
+        // f4: LiveCodeHighlight.FenceLanguages caches opener across body lines, bare ``` blocks, and line==lastBody
+        var pyDoc=new ICSharpCode.AvalonEdit.Document.TextDocument("```python\n"+Repeat("x = 1\n",80)+"```\n");
+        int pyCalls=0;
+        Func<ICSharpCode.AvalonEdit.Document.DocumentLine,bool> pyBody=delegate(ICSharpCode.AvalonEdit.Document.DocumentLine line){
+            pyCalls++;
+            return line.LineNumber>=2&&line.LineNumber<=81;
+        };
+        Func<ICSharpCode.AvalonEdit.Document.DocumentLine,string> pyLang=LiveCodeHighlight.LanguageResolver(pyDoc,pyBody);
+        bool pyOk=true;
+        for(int n=2;n<=81;n++) if(pyLang(pyDoc.GetLineByNumber(n))!="python"){pyOk=false;break;}
+        var pyLast=pyDoc.GetLineByNumber(81);
+        for(int k=0;k<40;k++) if(pyLang(pyLast)!="python"){pyOk=false;break;}
+        Check(ref all,report,"f4a FenceLanguages O(1) cached language & same-line lookup",pyOk&&pyCalls<=260,"ok="+pyOk+" calls="+pyCalls);
+
+        var bareDoc=new ICSharpCode.AvalonEdit.Document.TextDocument("```\n"+Repeat("x = 1\n",80)+"```\n");
+        int bareCalls=0;
+        Func<ICSharpCode.AvalonEdit.Document.DocumentLine,bool> bareBody=delegate(ICSharpCode.AvalonEdit.Document.DocumentLine line){
+            bareCalls++;
+            return line.LineNumber>=2&&line.LineNumber<=81;
+        };
+        Func<ICSharpCode.AvalonEdit.Document.DocumentLine,string> bareLang=LiveCodeHighlight.LanguageResolver(bareDoc,bareBody);
+        bool bareOk=true;
+        for(int n=2;n<=81;n++) if(bareLang(bareDoc.GetLineByNumber(n))!=null){bareOk=false;break;}
+        var bareLast=bareDoc.GetLineByNumber(81);
+        for(int k=0;k<40;k++) if(bareLang(bareLast)!=null){bareOk=false;break;}
+        Check(ref all,report,"f4b FenceLanguages O(1) cached bare ``` fence lookup",bareOk&&bareCalls<=260,"ok="+bareOk+" calls="+bareCalls);
+
+        // R7-#12: typing or moving caret in unrelated text must not iterate every tracked Mermaid diagram.
+        var mmdText=new StringBuilder();
+        for(int b=0;b<30;b++)mmdText.Append("```mermaid\ngraph LR\nA").Append(b).Append("-->B\n```\n\n");
+        for(int p=0;p<15;p++)mmdText.Append("Unrelated prose line ").Append(p).Append(".\n");
+        ResetWindow(window,mmdText.ToString(),true,false,false);
+        SourceEditor mEd=SourceOf(window);
+        MarkdownLivePreview.Session mSess=(MarkdownLivePreview.Session)FieldOf(window,"livePreview");
+        for(int ln=1;ln<=mEd.Document.LineCount;ln+=12){mEd.ScrollToLine(ln);mEd.UpdateLayout();Pump();}
+        int tracked=mSess==null?0:mSess.MermaidBlockCount;
+        int proseLine=mEd.Document.LineCount-3;
+        mEd.TextArea.Caret.Line=proseLine;mEd.TextArea.Caret.Column=1;Pump();
+        long editBefore=MermaidRender.DiagEditBlockVisits;
+        long caretBefore=MermaidRender.DiagCaretBlockVisits;
+        for(int k=0;k<10;k++){
+            mEd.Document.Insert(mEd.TextArea.Caret.Offset,"x");
+            Pump();
+        }
+        for(int k=0;k<10;k++){
+            mEd.TextArea.Caret.Line=proseLine+(k%2==0?1:-1);
+            mEd.TextArea.Caret.Column=1;
+            Pump();
+        }
+        long editVisits=MermaidRender.DiagEditBlockVisits-editBefore;
+        long caretVisits=MermaidRender.DiagCaretBlockVisits-caretBefore;
+        Check(ref all,report,"r7-12 prose edits and caret moves do not scan all mermaid diagrams",
+            tracked>=25&&editVisits<=15&&caretVisits<=30,
+            "tracked="+tracked+" editVisits="+editVisits+" caretVisits="+caretVisits);
+        long insideEditBefore=MermaidRender.DiagEditBlockVisits;
+        mEd.ScrollToLine(1);mEd.UpdateLayout();Pump();
+        mEd.TextArea.Caret.Line=3;mEd.TextArea.Caret.Column=1;Pump();
+        mEd.Document.Insert(mEd.TextArea.Caret.Offset," ");Pump();
+        long insideEditVisits=MermaidRender.DiagEditBlockVisits-insideEditBefore;
+        Check(ref all,report,"r7-12 edit inside a mermaid diagram visits that diagram",
+            insideEditVisits>=1&&insideEditVisits<=3,
+            "insideEditVisits="+insideEditVisits);
+    }
+    // Round 11 Track C regressions (no clipboard):
+    // - #8: Ctrl+A trailing fenced block (no trailing newline) never oscillates back from whole-doc,
+    //       and empty-body fenced block selects whole doc instead of collapsing to empty selection.
+    // - #3: IME start-composition selection clear goes through guarded delete (multi-cell table,
+    //       delimiter row, single fence, inline marker split, cross-table boundary).
+    // - #4: Basic-view closed fenced block >400 lines is NOT treated as EditableFence; Backspace
+    //       at first code line removes both fences instead of swallowing code into opener.
+    static void VerifyR11CCases(ref bool all,StringBuilder report,MainWindow sWin,bool defaultLive){
+        // #8: Ctrl+A on trailing closed fenced code block (no trailing newline) and empty-body block.
+        string trailingDoc="intro\n\n```\ncode\n```";
+        ResetWindow(sWin,trailingDoc,true,defaultLive,false);
+        SourceEditor ed=SourceOf(sWin);
+        int codeAt=ed.Document.Text.IndexOf("code",StringComparison.Ordinal);
+        ed.Select(codeAt+1,0);Pump();
+        System.Windows.Input.ApplicationCommands.SelectAll.Execute(null,ed.TextArea);Pump();
+        string first=ed.SelectedText;
+        System.Windows.Input.ApplicationCommands.SelectAll.Execute(null,ed.TextArea);Pump();
+        int secondStart=ed.SelectionStart,secondLen=ed.SelectionLength;
+        System.Windows.Input.ApplicationCommands.SelectAll.Execute(null,ed.TextArea);Pump();
+        int thirdStart=ed.SelectionStart,thirdLen=ed.SelectionLength;
+        int total=ed.Document.TextLength;
+        Check(ref all,report,"r11c-#8a Ctrl+A third press keeps whole document on trailing fence",
+            first=="code"&&secondStart==0&&secondLen==total&&thirdStart==0&&thirdLen==total,
+            "first=["+first+"] second="+secondStart+"/"+secondLen+" third="+thirdStart+"/"+thirdLen+" total="+total);
+
+        // Empty-body code block in Live mode with caret on opening fence line.
+        Call(sWin,"SetLiveMode",true);Pump();
+        ed.Text="intro\n```\n\n```";Pump();
+        ed.Select(ed.Document.GetLineByNumber(2).Offset+1,0);Pump();
+        System.Windows.Input.ApplicationCommands.SelectAll.Execute(null,ed.TextArea);Pump();
+        Check(ref all,report,"r11c-#8b Ctrl+A on empty-body code block selects whole document",
+            ed.SelectionStart==0&&ed.SelectionLength==ed.Document.TextLength&&ed.SelectionLength>0,
+            "sel="+ed.SelectionStart+"/"+ed.SelectionLength+" total="+ed.Document.TextLength);
+
+        // #3: IME start-composition selection clear respects all live edit guards (Basic view).
+        Call(sWin,"SetLiveMode",false);Pump();
+        MarkdownLivePreview.Session sess=(MarkdownLivePreview.Session)FieldOf(sWin,"livePreview");
+
+        // #3a: Multi-cell table selection preserves pipes and column count.
+        ed.Text="| a | b |\n| --- | --- |\n| 1 | 2 |";Pump();
+        int row3Off=ed.Document.GetLineByNumber(3).Offset;
+        ed.Select(row3Off+2,5);Pump(); // "1 | 2"
+        ed.ClearSelectionForImeComposition();Pump();
+        string row3Text=ed.Document.GetText(ed.Document.GetLineByNumber(3));
+        Check(ref all,report,"r11c-#3a IME start over multi-cell selection keeps pipes",
+            MarkdownLivePreview.SplitCells(row3Text).Count==2&&row3Text.IndexOf('1')<0&&row3Text.IndexOf('2')<0,
+            "row3=["+row3Text+"]");
+
+        // #3b: Delimiter row selection is refused so table survives.
+        string tableBefore="| a | b |\n| --- | --- |\n| 1 | 2 |";
+        ed.Text=tableBefore;Pump();
+        int delimOff=ed.Document.GetLineByNumber(2).Offset;
+        ed.Select(delimOff,ed.Document.GetLineByNumber(2).Length);Pump();
+        ed.ClearSelectionForImeComposition();Pump();
+        Check(ref all,report,"r11c-#3b IME start over table delimiter row keeps delimiter intact",
+            ed.Document.Text==tableBefore,
+            "text=["+ed.Document.Text.Replace('\n','|')+"]");
+
+        // #3c: Single-fence selection removes both fences cleanly (never leaves text below in code).
+        ed.Text="```text\ncode\n```\nafter";Pump();
+        int deAt=ed.Document.Text.IndexOf("de",StringComparison.Ordinal);
+        int closeEnd=ed.Document.GetLineByNumber(3).EndOffset;
+        ed.Select(deAt,closeEnd-deAt);Pump();
+        ed.ClearSelectionForImeComposition();Pump();
+        int afterIdx=ed.Document.Text.IndexOf("after",StringComparison.Ordinal);
+        bool afterPlain=sess!=null&&afterIdx>=0&&!sess.InCode(afterIdx);
+        Check(ref all,report,"r11c-#3c IME start over closing fence removes both fences cleanly",
+            ed.Document.Text=="coafter"&&afterPlain,
+            "text=["+ed.Document.Text.Replace('\n','|')+"] plain="+afterPlain);
+
+        // #3d: Partial inline marker selection rebalances markers instead of leaving dangling **.
+        ed.Text="**hello** world";Pump();
+        int loAt=ed.Document.Text.IndexOf("lo",StringComparison.Ordinal);
+        ed.Select(loAt,("lo** wo").Length);Pump();
+        ed.ClearSelectionForImeComposition();Pump();
+        int starCount=0;
+        for(int i=0;i<ed.Document.Text.Length;i++)if(ed.Document.Text[i]=='*')starCount++;
+        Check(ref all,report,"r11c-#3d IME start over partial bold selection rebalances markers",
+            ed.Document.Text=="**hel**rld"&&starCount%2==0,
+            "text=["+ed.Document.Text+"] stars="+starCount);
+
+        // #3e: Cross-table-boundary selection preserves row pipes and line break.
+        ed.Text="| a | b |\n| --- | --- |\n| 1 | 2 |\nhello";Pump();
+        int twoAt=ed.Document.Text.IndexOf("2",StringComparison.Ordinal);
+        int helEnd=ed.Document.Text.IndexOf("lo",StringComparison.Ordinal);
+        ed.Select(twoAt,helEnd-twoAt);Pump();
+        ed.ClearSelectionForImeComposition();Pump();
+        string bRow3=ed.Document.GetText(ed.Document.GetLineByNumber(3));
+        Check(ref all,report,"r11c-#3e IME start over cross-table-boundary keeps table pipes",
+            ed.Document.LineCount==4&&MarkdownLivePreview.SplitCells(bRow3).Count==2,
+            "lines="+ed.Document.LineCount+" row3=["+bRow3+"]");
+
+        // #4: Basic-view closed fenced block >400 lines is not EditableFence; Backspace removes both fences.
+        var longBlock=new StringBuilder();
+        longBlock.Append("```js\n");
+        for(int n=0;n<410;n++)longBlock.Append("line").Append(n).Append('\n');
+        longBlock.Append("```\nafter");
+        ed.Text=longBlock.ToString();Pump();
+        bool editableClosed=sess!=null&&sess.EditableFence(ed.Document.GetLineByNumber(1));
+        ed.Select(ed.Document.GetLineByNumber(2).Offset,0);Pump();
+        System.Windows.Documents.EditingCommands.Backspace.Execute(null,ed.TextArea);Pump();
+        string firstLineAfter=ed.Document.GetText(ed.Document.GetLineByNumber(1));
+        int tailIdx=ed.Document.Text.LastIndexOf("after",StringComparison.Ordinal);
+        bool tailPlain=sess!=null&&tailIdx>=0&&!sess.InCode(tailIdx);
+        Check(ref all,report,"r11c-#4a closed >400-line fenced block is protected and Backspace removes both fences",
+            !editableClosed&&firstLineAfter=="line0"&&tailPlain,
+            "editable="+editableClosed+" line1=["+firstLineAfter+"] tailPlain="+tailPlain);
+
+        // Truly unclosed fence remains EditableFence = true.
+        ed.Text="```js\nline0";Pump();
+        bool editableOpen=sess!=null&&sess.EditableFence(ed.Document.GetLineByNumber(1));
+        Check(ref all,report,"r11c-#4b truly unclosed fence remains EditableFence",
+            editableOpen,"editable="+editableOpen);
+    }
+    // r11-C2: single guarded edit owner (Session.TryGuardedReplace / PrepareGuardedPaste / PlanGuardedReplace).
+    // Non-clipboard verification across Delete, WordBackspace, Typing, Paste, DateTime, and ImeStartComposition.
+    static void VerifyGuardedEditOwner(ref bool all,StringBuilder report,MainWindow win){
+        ResetWindow(win,"| a | b |\n| --- | --- |\n| 1 | 2 |",true,false,false);
+        SourceEditor ed=SourceOf(win);
+        var sess=FieldOf(win,"livePreview") as MarkdownLivePreview.Session;
+        Check(ref all,report,"r11c2-0 session attached and IME guard callback wired",
+            sess!=null&&ed.GuardedSelectionClear!=null,"sess="+(sess!=null)+" cb="+(ed.GuardedSelectionClear!=null));
+        if(sess==null)return;
+
+        // 1. Delimiter row refusal is uniform across all edit origins.
+        string tbl="| a | b |\n| --- | --- |\n| 1 | 2 |";
+        ed.Text=tbl;Pump();
+        int dStart=ed.Document.GetLineByNumber(2).Offset+2;
+        ed.Select(dStart,3);Pump();
+        bool delimOk=
+            sess.TryGuardedReplace(dStart,3,string.Empty,MarkdownLivePreview.EditOrigin.Delete)==MarkdownLivePreview.GuardOutcome.Refused&&
+            sess.TryGuardedReplace(dStart,3,string.Empty,MarkdownLivePreview.EditOrigin.WordDelete)==MarkdownLivePreview.GuardOutcome.Refused&&
+            sess.TryGuardedReplace(dStart,3,"x",MarkdownLivePreview.EditOrigin.Typing)==MarkdownLivePreview.GuardOutcome.Refused&&
+            sess.TryGuardedReplace(dStart,3,"x",MarkdownLivePreview.EditOrigin.Paste)==MarkdownLivePreview.GuardOutcome.Refused&&
+            sess.TryGuardedReplace(dStart,3,null,MarkdownLivePreview.EditOrigin.DateTime)==MarkdownLivePreview.GuardOutcome.Refused&&
+            sess.TryGuardedReplace(dStart,3,string.Empty,MarkdownLivePreview.EditOrigin.ImeStartComposition)==MarkdownLivePreview.GuardOutcome.Refused&&
+            sess.PrepareGuardedPaste(dStart,3)==MarkdownLivePreview.GuardOutcome.Refused&&
+            ed.Document.Text==tbl;
+        Check(ref all,report,"r11c2-1 delimiter selection refused identically across all origins",delimOk,
+            "text=["+ed.Document.Text.Replace('\n','|')+"]");
+
+        // 2. Ctrl+Backspace (WordBackspace) over multi-cell table selection preserves pipes.
+        ed.Text="| aa | bb |\n| --- | --- |\n| 11 | 22 |";Pump();
+        int m1=ed.Document.Text.IndexOf("11",StringComparison.Ordinal);
+        int m2=ed.Document.Text.IndexOf("22",StringComparison.Ordinal)+2;
+        ed.Select(m1,m2-m1);Pump();
+        System.Windows.Documents.EditingCommands.DeletePreviousWord.Execute(null,ed.TextArea);Pump();
+        string row3=ed.Document.GetText(ed.Document.GetLineByNumber(3));
+        Check(ref all,report,"r11c2-2 WordBackspace over multi-cell table selection preserves pipes",
+            MarkdownLivePreview.SplitCells(row3).Count==2,"row3=["+row3+"]");
+
+        // 3. Fence-pair rule consistency across Typing, Paste, DateTime, and Delete (Basic view).
+        string fenced="before\n```\ncode\n```\nafter";
+        ed.Text=fenced;Pump();
+        int fStart=ed.Document.GetLineByNumber(2).Offset;
+        int fEnd=ed.Document.GetLineByNumber(3).Offset+2;
+        ed.Select(fStart,fEnd-fStart);Pump();
+        bool fenceRefused=
+            sess.TryGuardedReplace(fStart,fEnd-fStart,"z",MarkdownLivePreview.EditOrigin.Typing)==MarkdownLivePreview.GuardOutcome.Refused&&
+            sess.TryGuardedReplace(fStart,fEnd-fStart,"z",MarkdownLivePreview.EditOrigin.Paste)==MarkdownLivePreview.GuardOutcome.Refused&&
+            sess.TryGuardedReplace(fStart,fEnd-fStart,null,MarkdownLivePreview.EditOrigin.DateTime)==MarkdownLivePreview.GuardOutcome.Refused&&
+            sess.PrepareGuardedPaste(fStart,fEnd-fStart)==MarkdownLivePreview.GuardOutcome.Refused&&
+            ed.Document.Text==fenced;
+        MarkdownLivePreview.GuardOutcome fDel=sess.TryGuardedReplace(fStart,fEnd-fStart,string.Empty,MarkdownLivePreview.EditOrigin.Delete);Pump();
+        int afterIdx=ed.Document.Text.IndexOf("after",StringComparison.Ordinal);
+        bool afterPlain=afterIdx>=0&&!sess.InCode(afterIdx);
+        Check(ref all,report,"r11c2-3 unpaired fence refused by Typing/Paste/DateTime and removed cleanly by Delete",
+            fenceRefused&&fDel==MarkdownLivePreview.GuardOutcome.Applied&&ed.Document.Text.IndexOf("```",StringComparison.Ordinal)<0&&afterPlain,
+            "refused="+fenceRefused+" fDel="+fDel+" text=["+ed.Document.Text.Replace('\n','|')+"]");
+
+        // 4. Backslash-before-pipe parity and pipe escaping via Typing origin.
+        ed.Text="| a | b |\n| --- | --- |\n| x| y |";Pump();
+        int beforePipe=ed.Document.GetLineByNumber(3).Offset+3;
+        ed.Select(beforePipe,0);Pump();
+        MarkdownLivePreview.GuardOutcome bsOut=sess.TryGuardedReplace(beforePipe,0,"\\",MarkdownLivePreview.EditOrigin.Typing);Pump();
+        string rowBs=ed.Document.GetText(ed.Document.GetLineByNumber(3));
+        ed.Text="| a | b |\n| --- | --- |\n| x | y |";Pump();
+        int inCell=ed.Document.GetLineByNumber(3).Offset+3;
+        ed.Select(inCell,0);Pump();
+        MarkdownLivePreview.GuardOutcome pipeOut=sess.TryGuardedReplace(inCell,0,"|",MarkdownLivePreview.EditOrigin.Typing);Pump();
+        string rowPipe=ed.Document.GetText(ed.Document.GetLineByNumber(3));
+        Check(ref all,report,"r11c2-4 Typing origin enforces backslash-before-pipe parity and pipe escaping",
+            bsOut==MarkdownLivePreview.GuardOutcome.Applied&&MarkdownLivePreview.SplitCells(rowBs).Count==2&&
+            pipeOut==MarkdownLivePreview.GuardOutcome.Applied&&rowPipe.IndexOf("\\|",StringComparison.Ordinal)>=0&&MarkdownLivePreview.SplitCells(rowPipe).Count==2,
+            "bs=["+rowBs+"] pipe=["+rowPipe+"]");
+
+        // 5. Hidden inline marker rebalance (Typing) and PlanGuardedReplace (caret underscore repair).
+        ed.Text="**hello** world";Pump();
+        int loAt=ed.Document.Text.IndexOf("lo",StringComparison.Ordinal);
+        ed.Select(loAt,("lo** wo").Length);Pump();
+        MarkdownLivePreview.GuardOutcome rebOut=sess.TryGuardedReplace(loAt,("lo** wo").Length,"X",MarkdownLivePreview.EditOrigin.Typing);Pump();
+        string rebText=ed.Document.Text;
+        ed.Text="m _ab_ n";Pump();
+        int uAt=2;
+        int eStart,eLen,eCaret;string eText;
+        bool planned=sess.PlanGuardedReplace(uAt,0,"P",out eStart,out eLen,out eText,out eCaret);
+        Check(ref all,report,"r11c2-5 Typing rebalances cut markers and PlanGuardedReplace repairs underscore point insert",
+            rebOut==MarkdownLivePreview.GuardOutcome.Applied&&rebText=="**helX**rld"&&planned&&eText.IndexOf('*')>=0,
+            "reb=["+rebText+"] planned="+planned+" eText=["+eText+"]");
+
+        // 6. Detached raw view (원문 편집): callback cleared and IME selection clear deletes raw source.
+        var rawToggle=(CheckBox)FieldOf(win,"preview");
+        rawToggle.IsChecked=true;Pump();
+        ed=SourceOf(win);
+        bool detachedCleared=ed.GuardedSelectionClear==null;
+        ed.Text="| a | b |\n| --- | --- |\n| 1 | 2 |";Pump();
+        int rawStart=ed.Document.GetLineByNumber(2).Offset+2;
+        ed.Select(rawStart,3);Pump();
+        ed.ClearSelectionForImeComposition();Pump();
+        string rawRow2=ed.Document.GetText(ed.Document.GetLineByNumber(2));
+        Check(ref all,report,"r11c2-6 detached raw view clears callback and deletes raw source verbatim",
+            detachedCleared&&rawRow2=="|  | --- |","detached="+detachedCleared+" row2=["+rawRow2+"]");
+        rawToggle.IsChecked=false;Pump();
+    }
+    // Round 12-C (Sol r5 #2 and #3):
+    // #2: Reading mode read-only gate at guarded edit entry (multi-cell table Delete/Backspace,
+    //     partial fence Delete, and direct TryGuardedReplace / PrepareGuardedPaste calls).
+    // #3: Cut clipboard-write failure refuses deletion and restores selection across formatting-pair
+    //     rebalance, fence-pair Cut, multi-cell table Cut, plain-text Cut, and empty-selection whole-line
+    //     Cut; deletion commits only when the clipboard write succeeds (via CutClipboardWriterHook,
+    //     never touching the system clipboard).
+    static void VerifyR12CCases(ref bool all,StringBuilder report,MainWindow win){
+        // #2a: Reading mode + multi-cell table selection + Delete / Backspace / guarded edit calls.
+        string tbl="| a | b |\n| --- | --- |\n| 1 | 2 |";
+        ResetWindow(win,tbl,false,false,false);Pump(150);
+        var ed=SourceOf(win);
+        var sess=FieldOf(win,"livePreview") as MarkdownLivePreview.Session;
+        int m1=ed.Document.Text.IndexOf("1",StringComparison.Ordinal);
+        int m2=ed.Document.Text.IndexOf("2",StringComparison.Ordinal)+1;
+        ed.Select(m1,m2-m1);Pump();
+        System.Windows.Documents.EditingCommands.Delete.Execute(null,ed.TextArea);Pump();
+        System.Windows.Documents.EditingCommands.Backspace.Execute(null,ed.TextArea);Pump();
+        System.Windows.Input.ApplicationCommands.Delete.Execute(null,ed.TextArea);Pump();
+        bool roRefused=sess!=null&&
+            sess.TryGuardedReplace(m1,m2-m1,string.Empty,MarkdownLivePreview.EditOrigin.Delete)==MarkdownLivePreview.GuardOutcome.Refused&&
+            sess.TryGuardedReplace(m1,m2-m1,"x",MarkdownLivePreview.EditOrigin.Typing)==MarkdownLivePreview.GuardOutcome.Refused&&
+            sess.TryGuardedReplace(m1,m2-m1,"x",MarkdownLivePreview.EditOrigin.Paste)==MarkdownLivePreview.GuardOutcome.Refused&&
+            sess.PrepareGuardedPaste(m1,m2-m1)==MarkdownLivePreview.GuardOutcome.Refused;
+        Check(ref all,report,"r12c-1 reading mode refuses multi-cell table Delete/Backspace and guarded edits",
+            ed.IsReadOnly&&roRefused&&ed.Document.Text==tbl&&ed.SelectionStart==m1&&ed.SelectionLength==m2-m1,
+            "ro="+ed.IsReadOnly+" refused="+roRefused+" text=["+ed.Document.Text.Replace('\n','|')+"] sel="+ed.SelectionStart+":"+ed.SelectionLength);
+
+        // #2b: Reading mode + partial fence selection + Delete.
+        string fenced="before\n```\ncode\n```\nafter";
+        ResetWindow(win,fenced,false,false,false);Pump(150);
+        ed=SourceOf(win);
+        int cf1=ed.Document.Text.IndexOf("co",StringComparison.Ordinal);
+        int cf2=ed.Document.Text.LastIndexOf("```",StringComparison.Ordinal)+3;
+        ed.Select(cf1,cf2-cf1);Pump();
+        System.Windows.Documents.EditingCommands.Delete.Execute(null,ed.TextArea);Pump();
+        Check(ref all,report,"r12c-2 reading mode refuses partial fence Delete",
+            ed.IsReadOnly&&ed.Document.Text==fenced,
+            "ro="+ed.IsReadOnly+" text=["+ed.Document.Text.Replace('\n','|')+"]");
+
+        // Switch back to edit mode (Basic view) for Cut clipboard-failure/success tests.
+        ResetWindow(win,"**hello** world",true,false,false);
+        ed=SourceOf(win);
+        sess=FieldOf(win,"livePreview") as MarkdownLivePreview.Session;
+        if(sess==null){
+            Check(ref all,report,"r12c-3..6 session attached for Cut tests",false,"livePreview=null");
+            return;
+        }
+        Func<DataObject,bool> prevHook=MainWindow.CutClipboardWriterHook;
+        DataObject captured=null;
+        bool allowWrite=false;
+        MainWindow.CutClipboardWriterHook=delegate(DataObject data){captured=data;return allowWrite;};
+        try{
+            // #3a: Formatting-pair repair Cut (RebalanceSelection).
+            int loAt=ed.Document.Text.IndexOf("lo",StringComparison.Ordinal);
+            int loLen="lo** wo".Length;
+            ed.Select(loAt,loLen);Pump();
+            allowWrite=false;captured=null;
+            MarkdownLivePreview.GuardOutcome rebFail=sess.TryGuardedReplace(loAt,loLen,string.Empty,MarkdownLivePreview.EditOrigin.Cut);Pump();
+            bool rebKept=rebFail==MarkdownLivePreview.GuardOutcome.Refused&&ed.Document.Text=="**hello** world"&&
+                ed.SelectionStart==loAt&&ed.SelectionLength==loLen&&captured!=null;
+            allowWrite=true;captured=null;
+            MarkdownLivePreview.GuardOutcome rebOk=sess.TryGuardedReplace(loAt,loLen,string.Empty,MarkdownLivePreview.EditOrigin.Cut);Pump();
+            bool rebCut=rebOk==MarkdownLivePreview.GuardOutcome.Applied&&ed.Document.Text=="**hel**rld"&&
+                captured!=null&&captured.GetDataPresent(DataFormats.UnicodeText);
+            Check(ref all,report,"r12c-3 formatting-pair Cut keeps text on clipboard failure and rebalances on success",
+                rebKept&&rebCut,
+                "failOut="+rebFail+" kept="+rebKept+" okOut="+rebOk+" text=["+ed.Document.Text+"]");
+
+            // #3b: Fence-pair Cut (FenceSelectionDelete).
+            ed.Text=fenced;Pump();
+            int fStart=ed.Document.GetLineByNumber(2).Offset;
+            int fEnd=ed.Document.GetLineByNumber(3).Offset+2;
+            ed.Select(fStart,fEnd-fStart);Pump();
+            allowWrite=false;captured=null;
+            MarkdownLivePreview.GuardOutcome fenceFail=sess.TryGuardedReplace(fStart,fEnd-fStart,string.Empty,MarkdownLivePreview.EditOrigin.Cut);Pump();
+            bool fenceKept=fenceFail==MarkdownLivePreview.GuardOutcome.Refused&&ed.Document.Text==fenced&&
+                ed.SelectionStart==fStart&&ed.SelectionLength==fEnd-fStart&&captured!=null;
+            allowWrite=true;captured=null;
+            MarkdownLivePreview.GuardOutcome fenceOk=sess.TryGuardedReplace(fStart,fEnd-fStart,string.Empty,MarkdownLivePreview.EditOrigin.Cut);Pump();
+            bool fenceCut=fenceOk==MarkdownLivePreview.GuardOutcome.Applied&&ed.Document.Text.IndexOf("```",StringComparison.Ordinal)<0&&
+                ed.Document.Text.IndexOf("de",StringComparison.Ordinal)>=0&&captured!=null;
+            Check(ref all,report,"r12c-4 fence-pair Cut keeps text on clipboard failure and removes pair on success",
+                fenceKept&&fenceCut,
+                "failOut="+fenceFail+" kept="+fenceKept+" okOut="+fenceOk+" text=["+ed.Document.Text.Replace('\n','|')+"]");
+
+            // #3c: Multi-cell table Cut (ReplaceMultiCell / ClearTableSelectionCells).
+            ed.Text=tbl;Pump();
+            int t1=ed.Document.Text.IndexOf("1",StringComparison.Ordinal);
+            int t2=ed.Document.Text.IndexOf("2",StringComparison.Ordinal)+1;
+            ed.Select(t1,t2-t1);Pump();
+            allowWrite=false;captured=null;
+            MarkdownLivePreview.GuardOutcome tblFail=sess.TryGuardedReplace(t1,t2-t1,string.Empty,MarkdownLivePreview.EditOrigin.Cut);Pump();
+            bool tblKept=tblFail==MarkdownLivePreview.GuardOutcome.Refused&&ed.Document.Text==tbl&&captured!=null;
+            allowWrite=true;captured=null;
+            MarkdownLivePreview.GuardOutcome tblOk=sess.TryGuardedReplace(t1,t2-t1,string.Empty,MarkdownLivePreview.EditOrigin.Cut);Pump();
+            string tblRow3=ed.Document.GetText(ed.Document.GetLineByNumber(3));
+            bool tblCut=tblOk==MarkdownLivePreview.GuardOutcome.Applied&&MarkdownLivePreview.SplitCells(tblRow3).Count==2&&
+                tblRow3.IndexOf('1')<0&&tblRow3.IndexOf('2')<0&&captured!=null;
+            Check(ref all,report,"r12c-5 multi-cell table Cut keeps text on clipboard failure and clears cells on success",
+                tblKept&&tblCut,
+                "failOut="+tblFail+" kept="+tblKept+" okOut="+tblOk+" row3=["+tblRow3+"]");
+
+            // #3d: Plain-text selection Cut and empty-selection whole-line Cut.
+            ed.Text="hello world\nsecond line";Pump();
+            ed.Select(0,5);Pump();
+            allowWrite=false;captured=null;
+            MarkdownLivePreview.GuardOutcome plainFail=sess.TryGuardedReplace(0,5,string.Empty,MarkdownLivePreview.EditOrigin.Cut);Pump();
+            bool plainKept=plainFail==MarkdownLivePreview.GuardOutcome.Refused&&ed.Document.Text=="hello world\nsecond line"&&
+                ed.SelectionStart==0&&ed.SelectionLength==5&&captured!=null;
+            allowWrite=true;captured=null;
+            MarkdownLivePreview.GuardOutcome plainOk=sess.TryGuardedReplace(0,5,string.Empty,MarkdownLivePreview.EditOrigin.Cut);Pump();
+            bool plainCut=plainOk==MarkdownLivePreview.GuardOutcome.Applied&&ed.Document.Text==" world\nsecond line"&&captured!=null;
+            bool lineOk=true;
+            if(ed.Options!=null&&ed.Options.CutCopyWholeLine){
+                ed.Select(0,0);Pump();
+                allowWrite=false;captured=null;
+                MarkdownLivePreview.GuardOutcome wlFail=sess.TryGuardedReplace(0,0,string.Empty,MarkdownLivePreview.EditOrigin.Cut);Pump();
+                bool wlKept=wlFail==MarkdownLivePreview.GuardOutcome.Refused&&ed.Document.Text==" world\nsecond line"&&captured!=null;
+                allowWrite=true;captured=null;
+                MarkdownLivePreview.GuardOutcome wlCut=sess.TryGuardedReplace(0,0,string.Empty,MarkdownLivePreview.EditOrigin.Cut);Pump();
+                lineOk=wlKept&&wlCut==MarkdownLivePreview.GuardOutcome.Applied&&ed.Document.Text=="second line"&&captured!=null;
+            }
+            Check(ref all,report,"r12c-6 plain selection and whole-line Cut refuse deletion on clipboard failure and cut on success",
+                plainKept&&plainCut&&lineOk,
+                "plainFail="+plainFail+" plainOk="+plainOk+" lineOk="+lineOk+" text=["+ed.Document.Text.Replace('\n','|')+"]");
+        }finally{
+            MainWindow.CutClipboardWriterHook=prevHook;
+        }
+    }
+    // Opus round-6 #2 and #3:
+    // #2: Live-view Backspace on the empty line of an empty fenced code block deletes only one line
+    //     break as raw text (never orphans the opener by deleting the closer); Basic view keeps its
+    //     fence-pair removal rule.
+    // #3: Basic-view empty-selection whole-line Cut on a table header whose delimiter row is hidden
+    //     is refused without writing to the clipboard (via CutClipboardWriterHook); Live view stays raw.
+    static void VerifyOpusR6Cases(ref bool all,StringBuilder report,MainWindow win){
+        // #2a: Live view (HideMarkers = false) keeps closing fence and leaves trailing prose outside code.
+        string emptyFence="hello\n```python\n\n```\nafter";
+        ResetWindow(win,emptyFence,true,true,false);
+        SourceEditor ed=SourceOf(win);
+        var sess=FieldOf(win,"livePreview") as MarkdownLivePreview.Session;
+        ed.Select(ed.Document.GetLineByNumber(3).Offset,0);Pump();
+        System.Windows.Documents.EditingCommands.Backspace.Execute(null,ed.TextArea);Pump();
+        int afterIdx=ed.Document.Text.IndexOf("after",StringComparison.Ordinal);
+        bool afterPlain=sess!=null&&afterIdx>=0&&!sess.InCode(afterIdx);
+        Check(ref all,report,"opusr6-1 live empty code-block Backspace deletes one newline and keeps closing fence",
+            sess!=null&&!sess.Options.HideMarkers&&ed.Document.Text=="hello\n```python\n```\nafter"&&ed.CaretOffset==15&&afterPlain,
+            "text=["+ed.Document.Text.Replace('\n','|')+"] caret="+ed.CaretOffset+" afterPlain="+afterPlain);
+
+        // #2b: Basic view (HideMarkers = true) keeps pair removal on the same empty code block.
+        ResetWindow(win,emptyFence,true,false,false);
+        ed=SourceOf(win);
+        sess=FieldOf(win,"livePreview") as MarkdownLivePreview.Session;
+        ed.Select(ed.Document.GetLineByNumber(3).Offset,0);Pump();
+        System.Windows.Documents.EditingCommands.Backspace.Execute(null,ed.TextArea);Pump();
+        int basicAfterIdx=ed.Document.Text.IndexOf("after",StringComparison.Ordinal);
+        bool basicAfterPlain=sess!=null&&basicAfterIdx>=0&&!sess.InCode(basicAfterIdx);
+        Check(ref all,report,"opusr6-2 basic empty code-block Backspace still removes both fences",
+            sess!=null&&sess.Options.HideMarkers&&ed.Document.Text=="hello\n\nafter"&&ed.Document.Text.IndexOf("```",StringComparison.Ordinal)<0&&basicAfterPlain,
+            "text=["+ed.Document.Text.Replace('\n','|')+"] caret="+ed.CaretOffset+" afterPlain="+basicAfterPlain);
+
+        // #3a: Basic view whole-line Cut on table header with hidden delimiter is refused without clipboard write.
+        string tbl="| a | b |\n| --- | --- |\n| 1 | 2 |";
+        ResetWindow(win,tbl,true,false,false);
+        ed=SourceOf(win);
+        sess=FieldOf(win,"livePreview") as MarkdownLivePreview.Session;
+        Func<DataObject,bool> prevHook=MainWindow.CutClipboardWriterHook;
+        bool wrote=false;
+        MainWindow.CutClipboardWriterHook=delegate(DataObject data){wrote=true;return true;};
+        try{
+            ed.Select(2,0);Pump();
+            System.Windows.Input.ApplicationCommands.Cut.Execute(null,ed.TextArea);Pump();
+            MarkdownLivePreview.GuardOutcome directBasic=sess==null
+                ?MarkdownLivePreview.GuardOutcome.PassThrough
+                :sess.TryGuardedReplace(2,0,string.Empty,MarkdownLivePreview.EditOrigin.Cut);
+            bool basicRefused=sess!=null&&sess.Options.HideMarkers&&
+                (ed.Options==null||!ed.Options.CutCopyWholeLine||directBasic==MarkdownLivePreview.GuardOutcome.Refused)&&
+                !wrote&&ed.Document.Text==tbl;
+            Check(ref all,report,"opusr6-3 basic whole-line Cut on table header is refused without clipboard write",
+                basicRefused,
+                "direct="+directBasic+" wrote="+wrote+" text=["+ed.Document.Text.Replace('\n','|')+"]");
+
+            // #3b: Live view whole-line Cut on table header stays raw.
+            ResetWindow(win,tbl,true,true,false);
+            ed=SourceOf(win);
+            sess=FieldOf(win,"livePreview") as MarkdownLivePreview.Session;
+            wrote=false;
+            bool liveWholeLineOk=true;
+            if(ed.Options!=null&&ed.Options.CutCopyWholeLine){
+                ed.Select(2,0);Pump();
+                System.Windows.Input.ApplicationCommands.Cut.Execute(null,ed.TextArea);Pump();
+                liveWholeLineOk=sess!=null&&!sess.Options.HideMarkers&&wrote&&ed.Document.Text=="| --- | --- |\n| 1 | 2 |";
+            }
+            Check(ref all,report,"opusr6-4 live whole-line Cut on table header stays raw",
+                liveWholeLineOk,
+                "wrote="+wrote+" text=["+ed.Document.Text.Replace('\n','|')+"]");
+        }finally{
+            MainWindow.CutClipboardWriterHook=prevHook;
+        }
+    }
+    // Helpers (the same shapes UiFixProbe uses).
+    static string Repeat(string piece,int count){var text=new StringBuilder();for(int i=0;i<count;i++)text.Append(piece);return text.ToString();}
+    static MainWindow OpenDoc(string path,bool edit){
+        MainWindow window=NewWindow();
+        typeof(MainWindow).GetMethod("LoadFileCore",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic).Invoke(window,new object[]{path});Pump();
+        window.SetMode(edit);Pump();
+        return window;
+    }
+    static void ResetWindow(MainWindow window,string text,bool edit,bool live,bool raw){
+        FieldSet(window,"documentOperationBusy",false);
+        Call(window,"CancelEditorRefresh");
+        Call(window,"ClearStatusNotice");
+        Call(window,"ClearTypingStyle");
+        Call(window,"CloseSearch");
+        object searchBuiltObj=FieldOf(window,"searchBuilt");
+        if(searchBuiltObj is bool&&(bool)searchBuiltObj){
+            var q=FieldOf(window,"query") as TextBox;if(q!=null)q.Text="";
+            var r=FieldOf(window,"replacement") as TextBox;if(r!=null)r.Text="";
+            var mc=FieldOf(window,"matchCase") as CheckBox;if(mc!=null)mc.IsChecked=false;
+            var mr=FieldOf(window,"matchRegex") as CheckBox;if(mr!=null)mr.IsChecked=false;
+        }
+        Discard(window);
+        FieldSet(window,"savedBaseline",null);
+        FieldSet(window,"recoveredDocument",false);
+        FieldSet(window,"documentNewline","\n");
+        window.SetText(text);
+        FieldSet(window,"saved",text);
+        window.SetMode(edit);
+        bool plain=(bool)typeof(MainWindow).GetProperty("PlainText",Members).GetValue(window,null);
+        if(!plain){
+            if((bool)FieldOf(window,"hideMarkers")==live)Call(window,"SetLiveMode",live);
+            var preview=FieldOf(window,"preview") as CheckBox;
+            if(preview!=null&&(preview.IsChecked==true)!=(edit&&raw))preview.IsChecked=edit&&raw;
+        }
+        var liveSess=FieldOf(window,"livePreview") as MarkdownLivePreview.Session;
+        if(liveSess!=null){
+            FieldInfo mTimer=typeof(MarkdownLivePreview.Session).GetField("mermaidTimer",Members);
+            if(mTimer!=null){var dt=mTimer.GetValue(liveSess) as DispatcherTimer;if(dt!=null)dt.Stop();}
+            FieldInfo mEditSeen=typeof(MarkdownLivePreview.Session).GetField("mermaidEditSeen",Members);
+            if(mEditSeen!=null)mEditSeen.SetValue(liveSess,false);
+            liveSess.MermaidRebuilt();
+        }
+        Discard(window);
+        var editor=SourceOf(window);
+        if(editor!=null){
+            editor.BreakTypingRun();
+            editor.ClearDragSource();
+            editor.Select(0,0);
+            editor.ScrollToVerticalOffset(0);
+            if(liveSess!=null)editor.TextArea.TextView.Redraw();
+        }
+        Pump();
+    }
+    static SourceEditor SourceOf(MainWindow window){return (SourceEditor)FieldOf(window,"source");}
+    // MainWindow.T is an instance method; the exact (string) overload keeps the lookup unambiguous.
+    static string Tr(MainWindow window,string key){
+        var method=typeof(MainWindow).GetMethod("T",Members,null,new Type[]{typeof(string)},null);
+        return method==null?key:(string)method.Invoke(window,new object[]{key});
+    }
+    static void Check(ref bool all,StringBuilder report,string name,bool ok,string detail){
+        all&=ok;
+        report.Append(ok?"PASS ":"FAIL ").Append(name).Append(": ").Append(detail==null?"":detail.Replace('\r',' ').Replace('\n',' ')).Append('\n');
+    }
+    static void RemoveFile(string path){try{if(File.Exists(path))File.Delete(path);}catch(Exception){}}
+    static MainWindow NewWindow(){
+        var window=new MainWindow {ShowInTaskbar=false,ShowActivated=false,Width=1000,Height=720};
+        window.Show();
+        window.Left=-20000;window.Top=-20000;
+        window.UpdateLayout();
+        Pump();
+        return window;
+    }
+    // Every window this probe creates is thrown away: the tabs are marked saved first so Close cannot prompt.
+    static void Discard(MainWindow window){
+        object documents=typeof(MainWindow).GetField("documents",Members).GetValue(window);
+        if(documents!=null)foreach(object tab in (System.Collections.IEnumerable)documents){
+            var type=tab.GetType();
+            var textField=type.GetField("Text",Members);
+            var savedField=type.GetField("Saved",Members);
+            var recoveredField=type.GetField("Recovered",Members);
+            var dirtyField=type.GetField("Dirty",Members);
+            if(textField!=null&&savedField!=null)savedField.SetValue(tab,textField.GetValue(tab));
+            if(recoveredField!=null)recoveredField.SetValue(tab,false);
+            if(dirtyField!=null)dirtyField.SetValue(tab,false);
+        }
+        var text=typeof(MainWindow).GetProperty("text",Members);
+        var saved=typeof(MainWindow).GetField("saved",Members);
+        if(text!=null&&saved!=null)saved.SetValue(window,text.GetValue(window,null));
+        var recovered=typeof(MainWindow).GetField("recoveredDocument",Members);
+        if(recovered!=null)recovered.SetValue(window,false);
+    }
+    static void FieldSet(MainWindow window,string name,object value){
+        var field=typeof(MainWindow).GetField(name,Members);
+        if(field!=null)field.SetValue(window,value);
+    }
+    static object FieldOf(MainWindow window,string name){
+        var field=typeof(MainWindow).GetField(name,Members);
+        return field==null?null:field.GetValue(window);
+    }
+    static object Call(MainWindow window,string name,params object[] args){
+        var method=typeof(MainWindow).GetMethod(name,Members);
+        return method==null?null:method.Invoke(window,args);
+    }
+    static void Pump(){
+        var frame=new DispatcherFrame();
+        Dispatcher.CurrentDispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle,new Action(delegate{frame.Continue=false;}));
+        Dispatcher.PushFrame(frame);
+    }
+    // Waits real time at idle priority: Background-priority work runs first.
+    static void Pump(int milliseconds){
+        var frame=new DispatcherFrame();
+        var timer=new DispatcherTimer(DispatcherPriority.ApplicationIdle){Interval=TimeSpan.FromMilliseconds(milliseconds)};
+        timer.Tick+=delegate{timer.Stop();frame.Continue=false;};
+        timer.Start();
+        Dispatcher.PushFrame(frame);
+        Pump();
+    }
+}

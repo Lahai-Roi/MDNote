@@ -110,8 +110,15 @@ public partial class MainWindow {
         if(!save||!changed)return;
         SavePreferences();
         // One setting for every window, like the theme: the other windows follow without saving again.
-        var app=Application.Current;if(app==null)return;
-        foreach(Window candidate in app.Windows){var window=candidate as MainWindow;if(window!=null&&!Object.ReferenceEquals(window,this))window.SetFocusModes(focus,typewriter,false);}
+        SyncOtherWindowPreferences(delegate(MainWindow window){
+            window.SetFocusModes(focus,typewriter,false);
+            if(window.savedPreferences!=null){
+                window.savedPreferences.FocusMode=window.focusMode;
+                window.savedPreferences.FocusLastLevel=window.focusLastLevel;
+                window.savedPreferences.TypewriterMode=window.typewriterMode;
+                window.lastPreferences=null;
+            }
+        });
     }
     void SyncFocusModes(){
         if(!focusLayoutHooked&&(focusMode!=0||typewriterMode)){focusLayoutHooked=true;LayoutUpdated+=FocusLayoutUpdated;}
@@ -122,14 +129,19 @@ public partial class MainWindow {
     }
     // A reference compare per layout pass; the work happens only when the shown surface changed.
     void FocusLayoutUpdated(object sender,EventArgs e){if(!Object.ReferenceEquals(source,focusEditor))SyncFocusModes();}
-    // The fence state the live session already keeps (any distance from the fence), or null when no
-    // session is attached to this surface (plain text, a detached view): FocusBlocks then counts
-    // fences inside its own 200-line window.
+    // The block/fence state the live session already keeps (any distance, O(1) via BlockAt/BlockCache),
+    // or null when no session is attached to this surface (plain text, a detached view): FocusBlocks
+    // then seeds its 200-line window with a bounded BlockAt(KeystrokeBlockScanLimit).
     Func<int,int> FocusCodeState(SourceEditor editor){
         var session=livePreview;
         if(session==null||session.IsDisposed||!Object.ReferenceEquals(session.Editor,editor)||!Object.ReferenceEquals(session.Document,editor.Document))return null;
         TextDocument document=editor.Document;
-        return delegate(int number){var info=session.Info(document.GetLineByNumber(number));return info==null?0:info.FenceLine?2:info.Code?1:0;};
+        return delegate(int number){
+            MarkdownLivePreview.LineBlockInfo info=MarkdownLivePreview.BlockAt(document,document.GetLineByNumber(number));
+            if(!info.StateKnown)return 0;
+            if(info.IsFenceLine)return 2;
+            return (info.InFence||info.InFrontMatter||info.InHtmlPre||info.InHtmlTable||info.InMath)?1:0;
+        };
     }
     // Probe access (FocusModeProbe.cs).
     internal SourceEditor FocusProbeEditor{get{return source;}}
@@ -391,6 +403,21 @@ public partial class MainWindow {
         // The descriptor keeps a strong reference to the view; an editor that leaves the tree (a tab
         // switch or close) drops it, and Sync hooks it again when the tab is shown.
         void UnhookMargin(){if(!marginHooked)return;marginDescriptor.RemoveValueChanged(view,MarginChanged);marginHooked=false;}
+        internal void Release(){
+            UnhookMargin();CancelCentre();
+            if(blockWork!=null){blockWork.Abort();blockWork=null;}
+            focusOn=false;typeOn=false;
+            editor.TextArea.Caret.PositionChanged-=CaretChanged;
+            editor.TextArea.SelectionChanged-=SelectionChanged;
+            editor.DocumentChanged-=EditorDocumentChanged;
+            view.VisualLinesChanged-=ViewChanged;view.ScrollOffsetChanged-=ViewChanged;
+            editor.TextArea.PreviewKeyDown-=KeyPressed;
+            editor.PreviewMouseDown-=MouseUsed;editor.PreviewMouseWheel-=MouseUsed;
+            editor.Loaded-=EditorLoaded;
+            editor.TextArea.SizeChanged-=AreaSizeChanged;
+            if(document!=null){document.Changed-=DocumentChanged;document=null;}
+            editor.ClearValue(SurfaceProperty);
+        }
     }
 
     // Drawn between the text (with the live preview's inline pictures) and the caret layer. It never
@@ -451,9 +478,10 @@ internal static class FocusBlocks {
         if(i>=text.Length)return Blank;
         bool pipe=text.IndexOf('|')>=0;int kind=Plain;char c=text[i];
         if(indent<=3){
+            char fc;int fl;bool ftb;
             if(c=='#'){int n=0;while(i+n<text.Length&&text[i+n]=='#')n++;if(n<=6&&(i+n==text.Length||text[i+n]==' '||text[i+n]=='\t'))kind=Heading;}
             else if(c=='>')kind=Quote;
-            else if((c=='`'||c=='~')&&RunLength(text,i,c)>=3)kind=Fence;
+            else if((c=='`'||c=='~')&&MarkdownLivePreview.TryReadFence(text,out fc,out fl,out ftb))kind=Fence;
             else if(c=='='&&OnlyRun(text,i,'='))kind=EqualsLine;
             else if(c=='-'&&OnlyRun(text,i,'-')&&RunLength(text,i,'-')>=2)kind=DashLine;
             else if((c=='-'||c=='*'||c=='_')&&IsRule(text,i,c))kind=Rule;
@@ -535,7 +563,8 @@ internal static class FocusBlocks {
         readonly TextDocument document;readonly Func<int,int> codeState;
         internal readonly int Lo,Hi;
         readonly string[] texts;readonly int[] sigs,codes;
-        int rawFilled;bool rawInFence;
+        int rawFilled,rawFrontMatter;bool rawReady;
+        MarkdownLivePreview.BlockState rawState;
         internal Scan(TextDocument document,int line,Func<int,int> codeState){
             this.document=document;this.codeState=codeState;
             Lo=Math.Max(1,line-Window);Hi=Math.Min(document.LineCount,line+Window);
@@ -546,14 +575,46 @@ internal static class FocusBlocks {
         internal string Text(int n){int i=n-Lo;if(texts[i]==null)texts[i]=document.GetText(document.GetLineByNumber(n));return texts[i];}
         internal int Sig(int n){int i=n-Lo;if(sigs[i]<0)sigs[i]=Kind(Text(n));return sigs[i];}
         internal bool Blank(int n){return KindOf(Sig(n))==FocusBlocks.Blank;}
+        static int BlockCode(MarkdownLivePreview.LineBlockInfo info){
+            if(info.IsFenceLine)return 2;
+            return (info.InFence||info.InFrontMatter||info.InHtmlPre||info.InHtmlTable||info.InMath)?1:0;
+        }
         internal int Code(int n){
             int i=n-Lo;if(codes[i]>=0)return codes[i];
             if(codeState!=null){codes[i]=codeState(n);return codes[i];}
-            // Raw count from the top of the window: the window is assumed to start outside a fence.
+            if(!rawReady){
+                rawReady=true;
+                MarkdownLivePreview.LineBlockInfo loInfo=MarkdownLivePreview.BlockAt(document,document.GetLineByNumber(Lo),false,MarkdownLivePreview.KeystrokeBlockScanLimit);
+                if(loInfo.StateKnown){
+                    rawFrontMatter=loInfo.InFrontMatter?Math.Min(MarkdownLivePreview.FrontMatterEnd(document),document.LineCount):0;
+                    rawState=loInfo.After;
+                    codes[0]=BlockCode(loInfo);
+                    rawFilled=Lo;
+                    if(i==0)return codes[0];
+                }else{
+                    rawState=new MarkdownLivePreview.BlockState();
+                    rawFrontMatter=0;
+                    rawFilled=Lo-1;
+                }
+            }
+            // Step forward inside the window using the renderer's block rules (fences, front matter, <pre>, <table>, $$).
             while(rawFilled<n){
                 rawFilled++;int at=rawFilled-Lo;
-                if(KindOf(Sig(rawFilled))==Fence){codes[at]=2;rawInFence=!rawInFence;}
-                else codes[at]=rawInFence?1:0;
+                DocumentLine cur=document.GetLineByNumber(rawFilled);
+                MarkdownLivePreview.BlockState before=rawState;
+                MarkdownLivePreview.BlockState after=MarkdownLivePreview.Step(document,cur,before);
+                if(rawFrontMatter>0&&rawFilled<=rawFrontMatter){codes[at]=1;}
+                else if((before.Fence!='\0')!=(after.Fence!='\0')){codes[at]=2;}
+                else{
+                    bool inBlock=before.Fence!='\0'||after.Fence!='\0'||before.Math>0||after.Math>0||before.HtmlTable>0||after.HtmlTable>0||after.HtmlTableOne;
+                    if(!inBlock){
+                        string curText=texts[at];
+                        if(curText==null&&cur.Length<=MarkdownLivePreview.CodeLineLimit)curText=Text(rawFilled);
+                        inBlock=MarkdownLivePreview.ClassifyLineBlock(document,cur,ref curText,rawFrontMatter,before,after)==MarkdownLivePreview.LineBlockKind.Code;
+                    }
+                    codes[at]=inBlock?1:0;
+                }
+                rawState=after;
             }
             return codes[i];
         }

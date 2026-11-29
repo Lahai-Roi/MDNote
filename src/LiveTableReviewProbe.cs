@@ -712,7 +712,7 @@ internal static class LiveTableReviewProbe {
             Check("nested link label parses the span and emphasis",nestedPair,
                 "at="+at+", text=["+info.Text+"], hidden="+HiddenSummary(info));
             editor.Select(target.Offset+at,2);Pump();
-            var cut=typeof(MarkdownLivePreview.Session).GetMethod("HiddenMarkerDelete",BindingFlags.Instance|BindingFlags.NonPublic);
+            var cut=typeof(MarkdownLivePreview.Session).GetMethod("GuardedCommandExecuted",BindingFlags.Instance|BindingFlags.NonPublic);
             var ctor=typeof(ExecutedRoutedEventArgs).GetConstructor(BindingFlags.Instance|BindingFlags.NonPublic,null,
                 new Type[]{typeof(ICommand),typeof(object)},null);
             if (cut==null||ctor==null) {Check("link label cut seam",false,"missing reflection seam");return;}

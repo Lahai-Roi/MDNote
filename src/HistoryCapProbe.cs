@@ -274,7 +274,7 @@ internal static class HistoryCapProbe {
             Case(label+".multi.fill",document.TextLength==body.Length&&body.Length>=2000000,"chars="+document.TextLength+", matches="+CountMultiChangeMatches(body));
             // (a) replace-all through the editor command: the source surface replaces the whole
             // selection once, so this is the shape a user actually runs.
-            window.query.Text=MultiChangeToken;window.replacement.Text=MultiChangeReplacement;window.ShowReplace();
+            window.EnsureSearchBuilt();/* 2.6.0: the find bar is built on first use */window.query.Text=MultiChangeToken;window.replacement.Text=MultiChangeReplacement;window.ShowReplace();
             long started=System.Diagnostics.Stopwatch.GetTimestamp();
             window.ReplaceAll();
             long replaceAll=ElapsedMilliseconds(started);
@@ -435,7 +435,7 @@ internal static class HistoryCapProbe {
     static void CloseWindow(MainWindow window){
         if(window==null)return;
         try{
-            window.FlushDocumentChanges();window.saved=window.text;window.recoveredDocument=false;window.CaptureTab();
+            window.FlushDocumentChanges();window.saved=window.text;window.savedTextMode=window.PlainText;window.recoveredDocument=false;window.CaptureTab();
             foreach(var document in window.documents){document.Saved=document.Text;document.Recovered=false;}
             window.Close();
         }catch(Exception){}

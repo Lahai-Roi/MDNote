@@ -228,9 +228,10 @@ static class FileChangeProbe {
             // VM check 2026-11-05: the activation right after that 취소 must not ask about the same change again.
             kinds=RunCheck(window,false);
             Check("f cancel: no second question on activation",kinds=="","asked="+kinds);
-            kinds=Ask(delegate{return window.ConfirmOverwriteExternalChange(file);},true,out proceed);
-            Check("f overwrite: asked again, may go on",kinds=="overwrite"&&proceed,kinds+" proceed="+proceed);
-            bool wrote=(bool)Call(window,"SaveToPath",file,Field<Encoding>(window,"documentEncoding"),false);
+            string approvedPath=null,approvedVersion=null;
+            kinds=Ask(delegate{return window.ConfirmOverwriteExternalChange(file,out approvedPath,out approvedVersion,null,null);},true,out proceed);
+            Check("f overwrite: asked again, may go on",kinds=="overwrite"&&proceed&&approvedPath!=null&&approvedVersion!=null,kinds+" proceed="+proceed);
+            bool wrote=(bool)Call(window,"SaveToPathCore",file,Field<Encoding>(window,"documentEncoding"),false,approvedPath,approvedVersion,null,null);
             Check("f overwrite: the save writes the window's text",wrote&&FileText(file)==mine,"disk="+FileText(file).Replace("\n","\\n"));
             Check("f overwrite: clean afterwards",!Dirty(window),"dirty="+Dirty(window));
             kinds=Ask(delegate{return window.ConfirmOverwriteExternalChange(file);},false,out proceed);

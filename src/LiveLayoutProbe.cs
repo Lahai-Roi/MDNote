@@ -96,6 +96,8 @@ internal static class LiveLayoutProbeRunner {
             CheckTableLongTokenPasteStability();
             CheckLargeTableTypingBeforeSampleCompletes();
             CheckTableTypedTokenContinuity();
+            CheckCodeCopyChrome();
+            MeasureContinuationIndent();
         } catch (Exception ex) { Check("exception", false, ex.ToString()); }
         report.Append("TOTAL PASS=").Append(passes).Append(" FAIL=").Append(failures).Append('\n');
         File.WriteAllText(Path.Combine(directory, "livelayout-probe.txt"), report.ToString(), new UTF8Encoding(false));
@@ -309,7 +311,7 @@ internal static class LiveLayoutProbeRunner {
             Check("table shrink undo restores three columns",original==editor.Document.Text&&restored.Table&&restored.Row!=null&&restored.Row.Table.Count==3&&restored.Row.Boundaries.Length==4&&restored.Cells.Count==3,
                 "text restored="+(original==editor.Document.Text)+", columns="+(restored.Row==null?0:restored.Row.Table.Count));
         } finally {
-            if(window!=null) { SetField(window,"saved",GetProperty(window,"text")); window.Close(); }
+            if(window!=null) { SetField(window,"saved",GetProperty(window,"text")); SetField(window,"savedTextMode",GetProperty(window,"PlainText")); window.Close(); }
             ProbeDefaults.Live=oldDefault;
         }
     }
@@ -508,7 +510,8 @@ internal static class LiveLayoutProbeRunner {
                 session.Options.ReadOnly=true;
                 try { DashKeys(editor,"---"); } finally { session.Options.ReadOnly=false; }
                 Pump(editor);
-                Check(key+"guard read-only session untouched",editor.Text=="Title"+newline+"---",editor.Text);
+                /* A read-only session refuses the typed text itself (Sol r5 #2: no guarded edit runs on a reading surface). */
+                Check(key+"guard read-only session untouched",editor.Text=="Title"+newline,editor.Text);
 
                 // Spaces/tabs within the run and its original caret offset survive the rewrite.
                 DashFixture(editor,"Title"+newline);
@@ -1942,7 +1945,7 @@ internal static class LiveLayoutProbeRunner {
         } catch(Exception ex) {File.WriteAllText(Path.Combine(directory,"typing-error.txt"),ex.ToString()); throw;}
         finally {
             if(editor!=null){editor.TextArea.TextView.VisualLineConstructionStarting-=onBuild;editor.TextArea.TextView.VisualLinesChanged-=onBuilt;}
-            host.GetField("saved",Members).SetValue(window,host.GetProperty("text",Members).GetValue(window,null)); window.Close();
+            host.GetField("saved",Members).SetValue(window,host.GetProperty("text",Members).GetValue(window,null)); host.GetField("savedTextMode",Members).SetValue(window,host.GetProperty("PlainText",Members).GetValue(window,null)); window.Close();
             if(live!=null)live.SetValue(null,false); File.Delete(file); Application.Current.Shutdown();
         }
     }
@@ -2033,6 +2036,130 @@ internal static class LiveLayoutProbeRunner {
         Check(key+" shared table boundaries", shared&&rows==4, boundaries==null ? "missing" : String.Join(",", Array.ConvertAll(boundaries, delegate(double v){return N(v);} )));
         Check(key+" last column >=40px", last&&rows==4, "all data rows and header");
         Check(key+" feasible table fits view", fits&&rows==4, "view="+N(editor.TextArea.TextView.ActualWidth));
+    }
+    // Round 11 Track C (#6, #14): code-block copy button geometry respects short row heights and
+    // adjacent-block separator gaps, and never shows or claims hits on folded Mermaid diagrams.
+    // Diagnostic (11-29 user: the guide's continuation lines must line up in MDNote): for "- " and "1. "
+    // items, how far the first letter of a continuation line indented by n spaces lands from the item's
+    // own first letter, in the basic and the live view. Always passes; the numbers are the answer.
+    static void MeasureContinuationIndent() {
+        foreach (string marker in new string[] {"- ", "1. "}) {
+            foreach (bool hide in new bool[] {true, false}) {
+                var text=new StringBuilder();
+                for (int n=1;n<=8;n++) text.Append(marker).Append("항목 글자\n").Append(new string(' ',n)).Append("이어짐\n\n");
+                var editor=new SourceEditor {FontFamily=new FontFamily("Malgun Gothic"),FontSize=16,WordWrap=true};
+                editor.Text=text.ToString();
+                var session=MarkdownLivePreview.Attach(editor,new MarkdownLivePreview.Settings {FontSize=16,Family="Malgun Gothic",LinePercent=150,WordWrap=true,HideMarkers=hide});
+                Window window=Host(editor,700);
+                try {
+                    window.Show(); editor.Select(editor.Document.TextLength,0); Pump(editor);
+                    var view=editor.TextArea.TextView;
+                    var detail=new StringBuilder();
+                    for (int n=1;n<=8;n++) {
+                        int itemLine=3*(n-1)+1;
+                        double itemX=view.GetVisualPosition(new ICSharpCode.AvalonEdit.TextViewPosition(itemLine,marker.Length+1),VisualYPosition.LineTop).X;
+                        double contX=view.GetVisualPosition(new ICSharpCode.AvalonEdit.TextViewPosition(itemLine+1,n+1),VisualYPosition.LineTop).X;
+                        detail.Append(" n").Append(n).Append('=').Append(N(contX-itemX));
+                    }
+                    Check("diag continuation indent \""+marker.Trim()+"\" "+(hide?"basic":"live")+" (continuation x - item x per n spaces)",true,detail.ToString());
+                } finally { session.Dispose(); window.Close(); }
+            }
+        }
+    }
+    static void CheckCodeCopyChrome() {
+        // #14a: short opening-fence row (10 px font, 100% line height) keeps square and icon inside the row.
+        var shortEditor=new SourceEditor {FontFamily=new FontFamily("Malgun Gothic"),FontSize=10,WordWrap=true};
+        shortEditor.Text="```text\ncode\n```";
+        var shortSession=MarkdownLivePreview.Attach(shortEditor,new MarkdownLivePreview.Settings {FontSize=10,Family="Malgun Gothic",LinePercent=100,WordWrap=true,HideMarkers=true});
+        Window shortWin=Host(shortEditor,500);
+        try {
+            shortWin.Show(); Pump(shortEditor);
+            var view=shortEditor.TextArea.TextView;
+            VisualLine openerVisual=view.GetVisualLine(1);
+            Rect iconBox=Rect.Empty,square=Rect.Empty;
+            bool hasGeom=openerVisual!=null&&shortSession.CodeCopyGeometry(1,view.ActualWidth,out iconBox,out square);
+            double rowTop=openerVisual==null?0:openerVisual.VisualTop-view.VerticalOffset;
+            double rowBottom=openerVisual==null?0:rowTop+openerVisual.Height;
+            bool fitsShort=hasGeom&&square.Top>=rowTop-0.01&&square.Bottom<=rowBottom+0.01&&iconBox.Top>=square.Top-0.01&&iconBox.Bottom<=square.Bottom+0.01&&iconBox.Width>0&&iconBox.Height>0;
+            Check("r11c-#14a short row copy button stays inside opening fence row",fitsShort,
+                "row=["+N(rowTop)+".."+N(rowBottom)+"] square=["+N(square.Top)+".."+N(square.Bottom)+"] icon=["+N(iconBox.Top)+".."+N(iconBox.Bottom)+"]");
+            // r16-cursor: the painted copy button shows the hand cursor while the pointer is on it
+            // and gives the view its own cursor back once the pointer leaves it (user 11-29).
+            MethodInfo hover=typeof(MarkdownLivePreview.Session).GetMethod("UpdateCodeCopyHover",Members);
+            bool handOn=false,handOff=false,onIcon=false;
+            if (hover!=null&&hasGeom) {
+                int bodyOffset=shortEditor.Document.GetLineByNumber(2).Offset;
+                hover.Invoke(shortSession,new object[] {new Point(square.Left+square.Width/2,square.Top+square.Height/2),shortEditor.Document.GetLineByNumber(1).Offset});
+                onIcon=shortSession.CodeCopyOnIcon;
+                handOn=view.Cursor==System.Windows.Input.Cursors.Hand;
+                hover.Invoke(shortSession,new object[] {new Point(4,rowBottom+4),bodyOffset});
+                handOff=view.Cursor!=System.Windows.Input.Cursors.Hand&&!shortSession.CodeCopyOnIcon;
+            }
+            Check("r16-cursor code copy button shows hand cursor only while hovered",hover!=null&&onIcon&&handOn&&handOff,
+                "hover="+(hover!=null)+" onIcon="+onIcon+" handOn="+handOn+" handOff="+handOff);
+        } finally { shortSession.Dispose(); shortWin.Close(); }
+
+        // #14b: adjacent touching fenced blocks keep the second block's button strictly below the separator gap.
+        var touchEditor=new SourceEditor {FontFamily=new FontFamily("Malgun Gothic"),FontSize=14,WordWrap=true};
+        touchEditor.Text="```text\na\n```\n```text\nb\n```";
+        var touchSession=MarkdownLivePreview.Attach(touchEditor,new MarkdownLivePreview.Settings {FontSize=14,Family="Malgun Gothic",LinePercent=120,WordWrap=true,HideMarkers=true});
+        Window touchWin=Host(touchEditor,500);
+        try {
+            touchWin.Show(); Pump(touchEditor);
+            var view=touchEditor.TextArea.TextView;
+            VisualLine opener2=view.GetVisualLine(4);
+            double gap=opener2==null?0:touchSession.CodeOpenerGap(opener2);
+            Rect iconBox=Rect.Empty,square=Rect.Empty;
+            bool hasGeom=opener2!=null&&touchSession.CodeCopyGeometry(4,view.ActualWidth,out iconBox,out square);
+            double rowTop=opener2==null?0:opener2.VisualTop-view.VerticalOffset;
+            double bandTop=rowTop+gap;
+            double rowBottom=opener2==null?0:rowTop+opener2.Height;
+            bool fitsGap=hasGeom&&gap>0&&gap<=6&&square.Top>=bandTop-0.01&&square.Bottom<=rowBottom+0.01&&iconBox.Top>=square.Top-0.01&&iconBox.Bottom<=square.Bottom+0.01;
+            Check("r11c-#14b adjacent code block copy button stays below separator gap",fitsGap,
+                "gap="+N(gap)+" band=["+N(bandTop)+".."+N(rowBottom)+"] square=["+N(square.Top)+".."+N(square.Bottom)+"]");
+        } finally { touchSession.Dispose(); touchWin.Close(); }
+
+        // #6: folded Mermaid diagram hides copy button and refuses hover/click hits; unfolded source keeps it.
+        var mmdEditor=new SourceEditor {FontFamily=new FontFamily("Malgun Gothic"),FontSize=16,WordWrap=true};
+        mmdEditor.Text="intro\n\n```mermaid\ngraph TD\nA-->B\n```\n\nafter";
+        var mmdSession=MarkdownLivePreview.Attach(mmdEditor,new MarkdownLivePreview.Settings {FontSize=16,Family="Malgun Gothic",LinePercent=150,WordWrap=true,HideMarkers=true});
+        Window mmdWin=Host(mmdEditor,600);
+        try {
+            mmdWin.Show();
+            mmdEditor.Select(0,0);
+            Pump(mmdEditor);
+            DocumentLine opener=mmdEditor.Document.GetLineByNumber(3);
+            var watch=Stopwatch.StartNew();
+            while (mmdSession.MermaidFoldedPicture(opener)==null&&watch.ElapsedMilliseconds<4000) {
+                System.Threading.Thread.Sleep(25);
+                Pump(mmdEditor);
+            }
+            bool folded=mmdSession.MermaidFoldedPicture(opener)!=null;
+            var view=mmdEditor.TextArea.TextView;
+            VisualLine openerVisual=view.GetVisualLine(3);
+            Rect foldedRect,foldedIcon,foldedSquare;
+            bool foldedHasRect=mmdSession.CodeCopyIconRect(3,out foldedRect);
+            bool foldedHasGeom=mmdSession.CodeCopyGeometry(3,view.ActualWidth,out foldedIcon,out foldedSquare);
+            MethodInfo updateHover=typeof(MarkdownLivePreview.Session).GetMethod("UpdateCodeCopyHover",Members);
+            if (updateHover!=null&&openerVisual!=null) {
+                double top=openerVisual.VisualTop-view.VerticalOffset;
+                updateHover.Invoke(mmdSession,new object[] {new Point(Math.Max(0,view.ActualWidth-10),top+8),opener.Offset});
+            }
+            bool foldedHoverClear=mmdSession.CodeCopyOpener<0&&!mmdSession.CodeCopyOnIcon;
+            Check("r11c-#6a folded Mermaid diagram has no copy button and rejects hover/hit",
+                folded&&!foldedHasRect&&!foldedHasGeom&&foldedHoverClear,
+                "folded="+folded+" rect="+foldedHasRect+" geom="+foldedHasGeom+" opener="+mmdSession.CodeCopyOpener+" onIcon="+mmdSession.CodeCopyOnIcon);
+
+            // Unfold by placing caret inside the mermaid block: copy button returns on source view.
+            mmdEditor.Select(mmdEditor.Document.GetLineByNumber(4).Offset,0);
+            Pump(mmdEditor);
+            Rect unfoldedRect;
+            bool unfolded=mmdSession.MermaidFoldedPicture(opener)==null;
+            bool unfoldedHasRect=mmdSession.CodeCopyIconRect(3,out unfoldedRect);
+            Check("r11c-#6b unfolded Mermaid source restores copy button",
+                unfolded&&unfoldedHasRect,
+                "unfolded="+unfolded+" rect="+unfoldedHasRect);
+        } finally { mmdSession.Dispose(); mmdWin.Close(); }
     }
     static Run FirstRun(InlineCollection inlines) { foreach(Inline inline in inlines) { var run=inline as Run; if(run!=null&&!Object.Equals(run.Tag,"marker"))return run; var span=inline as Span; if(span!=null) { run=FirstRun(span.Inlines); if(run!=null)return run; } } return null; }
     static bool DiscMarker(string text) { return text=="•"||text=="●"||text==""||text=="·"||text=="\u009f"; }

@@ -97,8 +97,65 @@ internal static class PrintProbe {
         // The image bound has to come from the page, not from a fixed number: the same picture on
         // a narrow page must shrink to that page's printable column.
         RunNarrowPageImage(window,fixtures);
+        RunSnapshotCheck(window);
+        RunPrintBusyStateCheck(window);
         // The probe window is left open: closing it would raise the unsaved-document prompt,
         // which would block the hidden desktop, and the process exit tears the window down.
+    }
+    // Neon r5 K8: Print() builds the preview and the printed pages from the text, mode and image base it took before the
+    // dialogs, so the document built from a snapshot must not read the active tab (the last case loaded above).
+    static void RunSnapshotCheck(MainWindow window){
+        string label="print-snapshot";
+        try{
+            FlowDocument markdown=window.CreatePrintDocument(PageWidth,PageHeight,"# 스냅샷 PRTSNAP",false,"");
+            string markdownText=new TextRange(markdown.ContentStart,markdown.ContentEnd).Text;
+            Check(label,"markdown-snapshot",markdownText.Contains("PRTSNAP")&&!markdownText.Contains("#"),"text=["+markdownText.Replace("\n","\\n").Replace("\r","")+"]");
+            FlowDocument plain=window.CreatePrintDocument(PageWidth,PageHeight,"# 스냅샷 PRTSNAP",true,"");
+            string plainText=new TextRange(plain.ContentStart,plain.ContentEnd).Text;
+            Check(label,"plain-snapshot",plainText.Contains("# 스냅샷 PRTSNAP"),"text=["+plainText.Replace("\n","\\n").Replace("\r","")+"]");
+        }catch(Exception ex){Check(label,"build",false,ex.GetType().Name+": "+ex.Message);}
+    }
+    // Neon r8 #15 rebuttal verification: Print() calls EnsureFileOpenOverlay(), which sets documentOperationBusy=true
+    // before any Background yield, so SaveAsync refuses to start during those yields.
+    const BindingFlags PrintMembers=BindingFlags.Instance|BindingFlags.Public|BindingFlags.NonPublic;
+    static T ProbeField<T>(object target,string name){
+        FieldInfo field=target.GetType().GetField(name,PrintMembers);
+        if(field==null)throw new MissingFieldException(target.GetType().FullName,name);
+        return (T)field.GetValue(target);
+    }
+    static void SetProbeField(object target,string name,object value){
+        FieldInfo field=target.GetType().GetField(name,PrintMembers);
+        if(field==null)throw new MissingFieldException(target.GetType().FullName,name);
+        field.SetValue(target,value);
+    }
+    static object InvokeProbe(object target,string name,params object[] args){
+        MethodInfo method=target.GetType().GetMethod(name,PrintMembers);
+        if(method==null)throw new MissingMethodException(target.GetType().FullName,name);
+        return method.Invoke(target,args);
+    }
+    static void RunPrintBusyStateCheck(MainWindow window){
+        string label="print-busy-guard";
+        var cts=new System.Threading.CancellationTokenSource();
+        try{
+            SetProbeField(window,"fileOpenCancellation",cts);
+            InvokeProbe(window,"EnsureFileOpenOverlay");
+            bool busySet=ProbeField<bool>(window,"documentOperationBusy");
+            var saveTask=(System.Threading.Tasks.Task<bool>)InvokeProbe(window,"SaveTaskOnDispatcher",false);
+            LongLineBench.Idle();
+            bool saveRefused=saveTask.IsCompleted&&!saveTask.IsFaulted&&!saveTask.Result&&!String.IsNullOrEmpty(window.LastSaveFailure);
+            Check(label,"blocks-save-during-overlay",busySet&&saveRefused,"busy="+busySet+" saveRefused="+saveRefused+" completed="+saveTask.IsCompleted);
+        }catch(Exception ex){
+            Check(label,"exception",false,ex.GetType().Name+": "+ex.Message);
+        }finally{
+            if(Object.ReferenceEquals(ProbeField<object>(window,"fileOpenCancellation"),cts))SetProbeField(window,"fileOpenCancellation",null);
+            cts.Dispose();
+            window.LastSaveFailure=null;
+            SetProbeField(window,"documentOperationBusy",false);
+            InvokeProbe(window,"LayoutMode");
+            InvokeProbe(window,"UpdateTools");
+            window.UpdateLayout();
+            InvokeProbe(window,"HideFileOpenOverlay");
+        }
     }
     static void RunNarrowPageImage(MainWindow window,string fixtures){
         const double narrowWidth=500.0,narrowHeight=800.0;
@@ -288,6 +345,16 @@ internal static class PrintProbe {
         Check("rules","txt-comment-same-line",txtComment=="a  b","text=["+txtComment+"]");
         Check("rules","txt-comment-multiline-literal",txtMultiComment=="a <!-- x\n--> b","text=["+txtMultiComment+"]");
         Check("rules","txt-link-paren-title",txtTitle=="t","text=["+txtTitle+"]");
+        // Sol r5 #4: real PUA U+E000..U+E01F and U+FDD0 survive Markdown.Parse without turning into '!'/'~'.
+        Paragraph puaPara=FirstParagraph(Markdown.Parse("\uE000 \uE01F \\*esc\\* `\uE000 \\*` \uFDD0\uE000",size,"Malgun Gothic",Brushes.Black,false,""));
+        Check("rules","pua-e000-preserved",ParagraphText(puaPara)=="\uE000 \uE01F *esc* \uE000 \\* \uFDD0\uE000","text=["+ParagraphText(puaPara)+"]");
+        // Sol r5 #9: literal ``` inside YAML front matter or <pre> does not hide print reference definitions below.
+        FlowDocument fmRefDoc=Markdown.Parse("---\nnote: |\n  ```\n---\n\nSee [ref].\n\n[ref]: https://example.com",size,"Malgun Gothic",Brushes.Black,false,"");
+        Hyperlink fmRefLink=FindHyperlink(fmRefDoc);
+        Check("rules","frontmatter-fence-ref",fmRefLink!=null&&String.Equals(fmRefLink.Tag as string,"https://example.com",StringComparison.Ordinal),"tag=["+(fmRefLink==null?"":fmRefLink.Tag as string)+"]");
+        FlowDocument preRefDoc=Markdown.Parse("<pre>\n```\n</pre>\n\nSee [ref2].\n\n[ref2]: https://example.org",size,"Malgun Gothic",Brushes.Black,false,"");
+        Hyperlink preRefLink=FindHyperlink(preRefDoc);
+        Check("rules","pre-fence-ref",preRefLink!=null&&String.Equals(preRefLink.Tag as string,"https://example.org",StringComparison.Ordinal),"tag=["+(preRefLink==null?"":preRefLink.Tag as string)+"]");
         // A quote's lazy continuation line (no ">", directly after a paragraph line of the quote) is drawn
         // inside the quote: it becomes a paragraph of the quote's Section, so it shares the bar and the
         // quote text indent. The probe reads that structure, not pixels. A blank line, a heading, a list
@@ -382,6 +449,62 @@ internal static class PrintProbe {
             System.Linq.Enumerable.ElementAt(deepLists[0].ListItems,0).Blocks.LastBlock is System.Windows.Documents.List;
         string deepText=MarkdownPlainText.Convert("1. 첫 항목\n   - 깊은 항목");
         Check("lists","nested-marker-still-nests",deepNested&&deepText=="1. 첫 항목\n  - 깊은 항목","print="+DescribeLists(deepLists)+" txt=["+deepText.Replace("\n","\\n")+"]");
+        // Neon r5 K8/K12 and Sol r2 N8 (G3 of fix-round-r5). The live view keeps a list open across a table that
+        // directly follows an item, so "1. a / table / 1. b" counts 1, 2; the print parser closes the list at the table
+        // and must carry the number on (one list of two items, or a second list that starts at 2).
+        FlowDocument carryDoc=Markdown.Parse("1. 가\n   | x | y |\n   | --- | --- |\n   | 1 | 2 |\n1. 나",size,"Malgun Gothic",Brushes.Black,false,"");
+        List<System.Windows.Documents.List> carryLists=TopLists(carryDoc);
+        bool carryOne=carryLists.Count==1&&carryLists[0].ListItems.Count==2;
+        bool carryTwo=carryLists.Count==2&&carryLists[0].ListItems.Count==1&&carryLists[1].ListItems.Count==1&&carryLists[1].StartIndex==2;
+        Check("lists","print-number-carries-across-table",carryOne||carryTwo,DescribeLists(carryLists));
+        // Neon r6 #7: a table inside a nested ordered list must keep outer levels when Inner two resumes.
+        FlowDocument nestedCarryDoc=Markdown.Parse("1. Outer one\n   1. Inner one\n   | A | B |\n   | - | - |\n   | 1 | 2 |\n   1. Inner two\n1. Outer two",size,"Malgun Gothic",Brushes.Black,false,"");
+        List<System.Windows.Documents.List> nestedCarryLists=TopLists(nestedCarryDoc);
+        bool innerTwoOk=false,outerTwoOk=false;
+        foreach(System.Windows.Documents.List list in nestedCarryLists){
+            string listText=new TextRange(list.ContentStart,list.ContentEnd).Text;
+            if(listText.Contains("Inner two")&&list.StartIndex==2)innerTwoOk=true;
+            if(listText.Contains("Outer two")&&list.StartIndex==2)outerTwoOk=true;
+        }
+        Check("lists","print-nested-table-keeps-outer-number",innerTwoOk&&outerTwoOk,DescribeLists(nestedCarryLists));
+        // A "1." list whose items are not interrupted still counts 1, 2 from the one List.
+        FlowDocument plainCarry=Markdown.Parse("1. 가\n1. 나\n1. 다",size,"Malgun Gothic",Brushes.Black,false,"");
+        List<System.Windows.Documents.List> plainCarryLists=TopLists(plainCarry);
+        Check("lists","print-same-number-items-count-on",plainCarryLists.Count==1&&plainCarryLists[0].ListItems.Count==3&&plainCarryLists[0].StartIndex==1,DescribeLists(plainCarryLists));
+        // Blank quoted lines keep the closing "---" a rule (right under a text line it would be a setext underline).
+        // A "---" ... "---" pair inside a quote (or an HTML container) is two rules around text, not front matter; only
+        // the document's own first lines are front matter.
+        FlowDocument quoteRules=Markdown.Parse("> ---\n>\n> 중요한 메모\n>\n> ---",size,"Malgun Gothic",Brushes.Black,false,"");
+        Section quoteRuleSection=quoteRules.Blocks.FirstBlock as Section;
+        int quoteRuleCount=0;
+        if(quoteRuleSection!=null)foreach(Block inner in quoteRuleSection.Blocks)if(inner is BlockUIContainer)quoteRuleCount++;
+        string quoteRuleText=quoteRuleSection==null?"":new TextRange(quoteRuleSection.ContentStart,quoteRuleSection.ContentEnd).Text;
+        Check("quote","print-quote-dashes-are-not-front-matter",quoteRuleSection!=null&&quoteRuleCount==2&&quoteRuleText.Contains("중요한 메모"),"rules="+quoteRuleCount+" text=["+quoteRuleText.Replace("\n","\\n").Replace("\r","")+"]");
+        FlowDocument rootFront=Markdown.Parse("---\ntitle: 제목\n---\n본문",size,"Malgun Gothic",Brushes.Black,false,"");
+        string rootFrontText=new TextRange(rootFront.ContentStart,rootFront.ContentEnd).Text;
+        Check("quote","print-root-front-matter-still-dropped",rootFrontText.Contains("본문")&&!rootFrontText.Contains("title"),"text=["+rootFrontText.Replace("\n","\\n").Replace("\r","")+"]");
+
+        // R7-#6: inside HTML <pre>, literal ``` lines stay content until </pre>, not Markdown fences.
+        string preFenceTxt=MarkdownPlainText.Convert("<pre>\n```\ncode\n```\n</pre>");
+        Check("rules","txt-pre-keeps-literal-fence",preFenceTxt=="```\ncode\n```","text=["+preFenceTxt.Replace("\n","\\n")+"]");
+
+        // R7-#7: deep quote nesting (beyond depth 32) stops recursing and keeps deeper markers as literal text.
+        var deepBuilder=new StringBuilder();
+        for(int d=0;d<80;d++)deepBuilder.Append("> ");
+        deepBuilder.Append("deep");
+        string deepQuoteMd=deepBuilder.ToString();
+        var tailBuilder=new StringBuilder();
+        for(int d=0;d<80-32;d++)tailBuilder.Append("> ");
+        tailBuilder.Append("deep");
+        string deepExpectedLiteral=tailBuilder.ToString();
+        string deepTxt=MarkdownPlainText.Convert(deepQuoteMd);
+        Check("quote","txt-deep-quote-capped",deepTxt==deepExpectedLiteral,"len="+deepTxt.Length+" text=["+deepTxt+"]");
+        FlowDocument deepPrint=Markdown.Parse(deepQuoteMd,size,"Malgun Gothic",Brushes.Black,false,"");
+        string deepPrintText=new TextRange(deepPrint.ContentStart,deepPrint.ContentEnd).Text.Replace("\r","").Trim();
+        int nestedSections=0;
+        Section curSection=deepPrint.Blocks.FirstBlock as Section;
+        while(curSection!=null){nestedSections++;curSection=curSection.Blocks.FirstBlock as Section;}
+        Check("quote","print-deep-quote-capped",nestedSections==32&&deepPrintText==deepExpectedLiteral,"sections="+nestedSections+" text=["+deepPrintText+"]");
     }
     // Every top-level list of a print document in block order; nested lists are read through
     // their item's blocks by the checks above.
@@ -847,6 +970,28 @@ internal static class PrintProbe {
             Span span=inline as Span;
             if(span!=null)ScanInlines(span.Inlines,darkBackgrounds,whiteTexts);
         }
+    }
+    static Hyperlink FindHyperlink(FlowDocument document){
+        if(document==null)return null;
+        return FindHyperlinkInBlocks(document.Blocks);
+    }
+    static Hyperlink FindHyperlinkInBlocks(BlockCollection blocks){
+        foreach(Block block in blocks){
+            Paragraph paragraph=block as Paragraph;
+            if(paragraph!=null){Hyperlink found=FindHyperlinkInInlines(paragraph.Inlines);if(found!=null)return found;}
+            Section section=block as Section;
+            if(section!=null){Hyperlink found=FindHyperlinkInBlocks(section.Blocks);if(found!=null)return found;}
+        }
+        return null;
+    }
+    static Hyperlink FindHyperlinkInInlines(InlineCollection inlines){
+        foreach(Inline inline in inlines){
+            Hyperlink link=inline as Hyperlink;
+            if(link!=null)return link;
+            Span span=inline as Span;
+            if(span!=null){Hyperlink found=FindHyperlinkInInlines(span.Inlines);if(found!=null)return found;}
+        }
+        return null;
     }
     static bool IsColor(Brush brush,byte r,byte g,byte b){SolidColorBrush solid=brush as SolidColorBrush;return solid!=null&&solid.Color.R==r&&solid.Color.G==g&&solid.Color.B==b;}
     static double Lum(Brush brush){SolidColorBrush solid=brush as SolidColorBrush;if(solid==null)return 1;Color c=solid.Color;return (0.299*c.R+0.587*c.G+0.114*c.B)/255.0;}

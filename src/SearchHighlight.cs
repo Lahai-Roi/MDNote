@@ -24,6 +24,8 @@ internal sealed class SearchHighlight : Adorner {
         for(int i=0;i<count;i++)if(lengths[i]>0){extraStarts.Add(starts[i]);extraLengths.Add(lengths[i]);}
     }
     internal void Reposition(){
+        /* 2.6.0: the LayoutUpdated hook calls this on every layout pass of the editor; with no match and nothing drawn there is nothing to compute or allocate. */
+        if(SourceStart<0&&extraStarts.Count==0&&geometry.Count==0)return;
         var rectangles=new List<Rect>();var source=AdornedElement as SourceEditor;
         if(source!=null){
             if(SourceStart>=0&&SourceLength>0)AddRange(rectangles,source,SourceStart,SourceLength);
@@ -71,9 +73,13 @@ internal sealed class SearchHighlight : Adorner {
     protected override void OnRender(DrawingContext drawing){
         RectCount=0;
         drawing.PushClip(new RectangleGeometry(new Rect(0,0,Math.Max(0,AdornedElement.RenderSize.Width-SystemParameters.VerticalScrollBarWidth),Math.Max(0,AdornedElement.RenderSize.Height))));
-        var fill=new SolidColorBrush(Color.FromArgb(115,250,204,21));var outline=new Pen(new SolidColorBrush(Color.FromArgb(220,217,119,6)),1);
-        foreach(var rectangle in geometry){drawing.DrawRoundedRectangle(fill,outline,rectangle,2,2);RectCount++;}drawing.Pop();
+        foreach(var rectangle in geometry){drawing.DrawRoundedRectangle(MatchFill,MatchOutline,rectangle,2,2);RectCount++;}drawing.Pop();
     }
+    /* 2.6.0: fixed colors (they do not follow the theme), so one frozen brush and pen serve every paint. */
+    static readonly Brush MatchFill=FrozenBrush(Color.FromArgb(115,250,204,21));
+    static readonly Pen MatchOutline=FrozenPen(Color.FromArgb(220,217,119,6));
+    static Brush FrozenBrush(Color color){var brush=new SolidColorBrush(color);brush.Freeze();return brush;}
+    static Pen FrozenPen(Color color){var pen=new Pen(FrozenBrush(color),1);pen.Freeze();return pen;}
     // Probe seam: the rectangles Reposition computed, before the adorner renders.
     internal int GeometryCount{get{return geometry.Count;}}
     internal Rect GeometryAt(int index){return index>=0&&index<geometry.Count?geometry[index]:Rect.Empty;}
@@ -106,7 +112,7 @@ public partial class MainWindow {
         int cap=Math.Min(matches.Count,4000);
         var starts=new List<int>(cap);var lengths=new List<int>(cap);
         for(int i=0;i<cap;i++){
-            int at,length;SourceVisibleRange(map,matches[i],out at,out length);
+            int at,length;bool isProtected;MatchSourceRange(map,i,matches[i],QueryText().Length,out at,out length,out isProtected);
             if(length>0){starts.Add(at);lengths.Add(length);}
         }
         highlight.SetExtras(starts,lengths);highlight.Reposition();

@@ -31,6 +31,8 @@ internal static class MarkdownTableCommands {
     }
 
     #region FindTable
+    internal static long DiagFindTableCalls, DiagFindTableLines;
+
     // The caret line is a table row when it holds an unescaped pipe (even inside a `code` span),
     // which is the renderer's own row rule (MarkdownLivePreview.HasTablePipe): GFM
     // tables do not need the outer pipes, so "Name | Age" / "--- | ---" is the same table the
@@ -46,52 +48,20 @@ internal static class MarkdownTableCommands {
     // and lastLine (and a false answer) cannot be trusted as the table's real edges. A caller
     // that must not guess keeps the table rules, or swallows its key, instead of falling through
     // to a raw text edit that would delete a "|" or insert a tab character.
+    // Delegates to the shared fence/front-matter/block-aware table extent owner in MarkdownLivePreview.
     internal static bool FindTable(TextDocument document, int offset, out int firstLine, out int lastLine, out bool truncated) {
         firstLine = 0;
         lastLine = 0;
         truncated = false;
         if (document == null || offset < 0 || offset > document.TextLength) return false;
+        DiagFindTableCalls++;
+        DiagFindTableLines++;
         DocumentLine line = document.GetLineByOffset(offset);
         if (!IsTableRow(LineText(document, line))) return false;
-        DocumentLine first = line;
-        DocumentLine last = line;
-        int scanned = 0;
-        while (scanned < MaxExpandLines) {
-            DocumentLine previous = first.PreviousLine;
-            if (previous == null || !IsTableRow(LineText(document, previous))) break;
-            first = previous;
-            scanned++;
-        }
-        if (scanned >= MaxExpandLines) {
-            DocumentLine beyond = first.PreviousLine;
-            truncated = beyond != null && IsTableRow(LineText(document, beyond));
-        }
-        scanned = 0;
-        while (scanned < MaxExpandLines) {
-            DocumentLine next = last.NextLine;
-            if (next == null || !IsTableRow(LineText(document, next))) break;
-            last = next;
-            scanned++;
-        }
-        if (scanned >= MaxExpandLines) {
-            DocumentLine beyond = last.NextLine;
-            if (beyond != null && IsTableRow(LineText(document, beyond))) truncated = true;
-        }
-        DocumentLine header = TableHeader(document, first, line);
-        if (header == null) return false;
-        firstLine = header.LineNumber;
-        lastLine = last.LineNumber;
-        return true;
-    }
-
-    // The header of the table that owns `caret`, or null when no header lies at or above it (the
-    // caret line then only carries pipes and is not a table row to the renderer).
-    static DocumentLine TableHeader(TextDocument document, DocumentLine first, DocumentLine caret) {
-        for (DocumentLine current = first; current != null; current = current.NextLine) {
-            if (IsHeaderRow(document, current)) return current;
-            if (current == caret) break;
-        }
-        return null;
+        MarkdownLivePreview.TableExtentStatus status = MarkdownLivePreview.TryTableExtent(document, line, MaxExpandLines, out firstLine, out lastLine);
+        if (status == MarkdownLivePreview.TableExtentStatus.Found) return true;
+        if (status == MarkdownLivePreview.TableExtentStatus.Unknown) truncated = true;
+        return false;
     }
 
     // Header + delimiter: the next line is a delimiter row with the same number of cells, the
@@ -362,7 +332,6 @@ internal static class MarkdownTableCommands {
         bool lastRow = caretLine.LineNumber == lastLine && caretLine.LineNumber != firstLine + 1;
         bool headerOnly = caretLine.LineNumber == firstLine && lastLine == firstLine + 1;
         if (!lastRow && !headerOnly) return null;
-        if (MarkdownStructuralInput.IsInsideFence(document, caretLine)) return null;
         int columns = ColumnCount(document, firstLine);
         if (columns < 1) columns = 1;
         DocumentLine header = document.GetLineByNumber(firstLine);
@@ -631,8 +600,8 @@ internal static class MarkdownTableCommands {
     internal const string OutdentNoIndentTip = "들여쓰기가 없어 표를 내어쓸 수 없습니다.";
 
     // Both button states and both tooltips in one pass, so the tool row reads the table once and
-    // never disagrees with what the commands will do. Called from the tool row update on every
-    // pipeline flush, hence the single FindTable call.
+    // never disagrees with what the commands will do. Callers that already resolved the table's
+    // extent (LiveTableExtent) pass (firstLine, lastLine) directly to avoid a second FindTable scan.
     internal static void TableLevelState(TextDocument document, int offset, out bool canIndent, out bool canOutdent, out string indentTip, out string outdentTip) {
         canIndent = false;
         canOutdent = false;
@@ -641,6 +610,15 @@ internal static class MarkdownTableCommands {
         if (document == null || offset < 0 || offset > document.TextLength) return;
         int firstLine, lastLine;
         if (!FindTable(document, offset, out firstLine, out lastLine)) return;
+        TableLevelState(document, firstLine, lastLine, out canIndent, out canOutdent, out indentTip, out outdentTip);
+    }
+
+    internal static void TableLevelState(TextDocument document, int firstLine, int lastLine, out bool canIndent, out bool canOutdent, out string indentTip, out string outdentTip) {
+        canIndent = false;
+        canOutdent = false;
+        indentTip = null;
+        outdentTip = null;
+        if (document == null || firstLine < 1 || lastLine < firstLine || lastLine > document.LineCount) return;
         // No fence scan here: this runs on every pipeline flush (a keystroke). A pipe row inside a
         // fence is not a table for the live preview either, so the tool row is not shown there, and
         // the command path re-checks the fence before it edits.
@@ -696,8 +674,6 @@ internal static class MarkdownTableCommands {
         if (selectionStart > document.TextLength || selectionLength > document.TextLength - selectionStart) return null;
         int firstLine, lastLine;
         if (!FindTable(document, selectionStart, out firstLine, out lastLine)) return null;
-        // A pipe row inside a fenced block is literal text, not a table.
-        if (MarkdownStructuralInput.IsInsideFence(document, document.GetLineByOffset(selectionStart))) return null;
         TableLevelPlan plan = PlanTableLevel(document, firstLine, lastLine, indent);
         if (plan == null) return null;
         CommandResult result = new CommandResult();
@@ -968,7 +944,6 @@ internal static class MarkdownTableCommands {
     internal static CommandResult ParagraphAfterGap(TextDocument document, int caretOffset) {
         int firstLine, lastLine;
         if (!FindTable(document, caretOffset, out firstLine, out lastLine)) return null;
-        if (MarkdownStructuralInput.IsInsideFence(document, document.GetLineByOffset(caretOffset))) return null;
         DocumentLine last = document.GetLineByNumber(lastLine);
         string newline = NewlineFor(document, last);
         CommandResult result = new CommandResult();
@@ -1010,7 +985,6 @@ internal static class MarkdownTableCommands {
         if (document == null || selectionStart < 0 || selectionLength != 0) return null;
         if (selectionStart > document.TextLength) return null;
         DocumentLine line = document.GetLineByOffset(selectionStart);
-        if (MarkdownStructuralInput.IsInsideFence(document, line)) return null;
         int column = selectionStart - line.Offset;
         int firstLine, lastLine;
         if (!FindTable(document, selectionStart, out firstLine, out lastLine)) return null;
@@ -1208,11 +1182,13 @@ internal static class MarkdownTableCommands {
     internal static string CellInsertText(TextDocument document, int selectionStart, int selectionLength, string value, List<MarkdownLivePreview.Cell> cells) {
         if (value == null) return string.Empty;
         string canonical = value.Replace("\r\n", "\n").Replace('\r', '\n');
-        if (canonical.IndexOf('|') >= 0 || (canonical.Length > 0 && canonical[canonical.Length - 1] == '\\')) {
+        bool trailingEmptyCheck = canonical.Length == 0 && selectionLength > 0 && document != null && cells != null && cells.Count > 0 && selectionStart >= 0 && selectionStart <= document.TextLength;
+        if (canonical.IndexOf('|') >= 0 || (canonical.Length > 0 && canonical[canonical.Length - 1] == '\\') || trailingEmptyCheck) {
             int insertOffset = document != null ? Math.Min(selectionStart, document.TextLength) : 0;
             int lineOffset = 0;
             int lineEnd = document != null ? document.TextLength : 0;
             int replaceEnd = insertOffset;
+            bool singleCellEmpty = false;
             if (document != null && cells != null && cells.Count > 0 && selectionStart >= 0 && selectionStart <= document.TextLength) {
                 DocumentLine line = document.GetLineByOffset(selectionStart);
                 lineOffset = line.Offset;
@@ -1232,30 +1208,40 @@ internal static class MarkdownTableCommands {
                             int clampedStart = Math.Max(cellStart, Math.Min(cellEnd, relative));
                             insertOffset = line.Offset + clampedStart;
                         }
+                        singleCellEmpty = selectionStart + selectionLength <= lineEnd;
                     }
                     replaceEnd = Math.Min(selectionStart + selectionLength, lineEnd);
                 }
             }
-            StringBuilder escaped = new StringBuilder(canonical.Length + 8);
-            int backslashes = 0;
-            if (document != null) {
-                // The run in front of the insertion point: a "\\" pair is one literal backslash,
-                // so only an ODD run already escapes the first pasted pipe.
-                for (int p = insertOffset - 1; p >= lineOffset && document.GetCharAt(p) == '\\'; p--) {
-                    backslashes++;
+            if (!trailingEmptyCheck || singleCellEmpty) {
+                StringBuilder escaped = new StringBuilder(canonical.Length + 8);
+                int backslashes = 0;
+                if (document != null) {
+                    // The run in front of the insertion point: a "\\" pair is one literal backslash,
+                    // so only an ODD run already escapes the first pasted pipe.
+                    for (int p = insertOffset - 1; p >= lineOffset && document.GetCharAt(p) == '\\'; p--) {
+                        backslashes++;
+                    }
                 }
+                for (int i = 0; i < canonical.Length; i++) {
+                    char c = canonical[i];
+                    if (c == '|' && (backslashes & 1) == 0) escaped.Append('\\');
+                    if (c == '\\') backslashes++;
+                    else backslashes = 0;
+                    escaped.Append(c);
+                }
+                if (NeedsTrailingBackslashBeforePipe(document, lineOffset, lineEnd, replaceEnd, backslashes)) escaped.Append('\\');
+                canonical = escaped.ToString();
             }
-            for (int i = 0; i < canonical.Length; i++) {
-                char c = canonical[i];
-                if (c == '|' && (backslashes & 1) == 0) escaped.Append('\\');
-                if (c == '\\') backslashes++;
-                else backslashes = 0;
-                escaped.Append(c);
-            }
-            if (NeedsTrailingBackslashBeforePipe(document, lineOffset, lineEnd, replaceEnd, backslashes)) escaped.Append('\\');
-            canonical = escaped.ToString();
         }
         return canonical.Replace("\n", CellBreak);
+    }
+
+    internal static bool HasOddTrailingBackslashes(string text) {
+        if (string.IsNullOrEmpty(text)) return false;
+        int count = 0;
+        for (int p = text.Length - 1; p >= 0 && text[p] == '\\'; p--) count++;
+        return (count & 1) != 0;
     }
 
     // True when inserting text whose trailing backslash run (including preceding backslashes when
@@ -1562,7 +1548,6 @@ internal static class MarkdownTableCommands {
     static CommandResult CellSelectionEdit(TextDocument document, int selectionStart, int selectionLength, string insert) {
         int firstLine, lastLine;
         if (!FindTable(document, selectionStart, out firstLine, out lastLine)) return null;
-        if (MarkdownStructuralInput.IsInsideFence(document, document.GetLineByOffset(selectionStart))) return null;
         int selectionEnd = selectionStart + selectionLength;
         DocumentLine lastRow = document.GetLineByNumber(lastLine);
         if (selectionEnd > lastRow.Offset + lastRow.Length) return null;
@@ -1593,13 +1578,13 @@ internal static class MarkdownTableCommands {
         int firstLine, lastLine;
         if (FindTable(document, selectionStart, out firstLine, out lastLine)) {
             DocumentLine startLine = document.GetLineByOffset(selectionStart);
-            if (MarkdownStructuralInput.IsInsideFence(document, startLine)) return null;
             if (startLine.LineNumber == firstLine + 1) return null;
             DocumentLine lastRow = document.GetLineByNumber(lastLine);
             if (selectionEnd <= lastRow.EndOffset) return null;
             int endProbe = selectionEnd > selectionStart ? selectionEnd - 1 : selectionEnd;
             DocumentLine endTouchedLine = document.GetLineByOffset(endProbe);
-            if (MarkdownStructuralInput.IsInsideFence(document, endTouchedLine)) return null;
+            MarkdownLivePreview.LineBlockInfo endBlock = MarkdownLivePreview.BlockAt(document, endTouchedLine, false, MaxExpandLines);
+            if (endBlock.InFrontMatter || endBlock.InFence) return null;
             int endFirst, endLast;
             if (FindTable(document, endProbe, out endFirst, out endLast) && endFirst != firstLine) return null;
             int anchor;
@@ -1635,7 +1620,8 @@ internal static class MarkdownTableCommands {
             if (selectionEnd > headerRow.EndOffset && selectionEnd < delimiterRow.EndOffset) return null;
         }
         DocumentLine firstParaLine = document.GetLineByOffset(selectionStart);
-        if (MarkdownStructuralInput.IsInsideFence(document, firstParaLine)) return null;
+        MarkdownLivePreview.LineBlockInfo startBlock = MarkdownLivePreview.BlockAt(document, firstParaLine, false, MaxExpandLines);
+        if (startBlock.InFrontMatter || startBlock.InFence) return null;
         DocumentLine prevLine = headerRow.PreviousLine;
         if (prevLine == null) return null;
         CommandResult boundaryResult = new CommandResult();
@@ -1686,17 +1672,27 @@ internal static class MarkdownTableCommands {
                 }
                 int cellCaret;
                 string cellText = rowText.Substring(cell.Start, cell.End - cell.Start);
+                bool compactPipe = cell.End < rowText.Length && rowText[cell.End] == '|';
                 List<MarkdownInlineSpans.Span> spans = MarkdownInlineSpans.Build(MarkdownLivePreview.ParseInlineText(cellText, false), cellText);
                 if (spans != null && spans.Count > 0) {
                     int relStart = a - (line.Offset + cell.Start);
                     int relEnd = b - (line.Offset + cell.Start);
                     WidenToSpanMarkers(spans, ref relStart, ref relEnd);
                     string rebalanced = MarkdownInlineSpans.Rebalance(spans, cellText, relStart, relEnd, cellInsert, out cellCaret);
+                    if (compactPipe && HasOddTrailingBackslashes(rebalanced)) {
+                        rebalanced += "\\";
+                        if (cellCaret >= rebalanced.Length - 1) cellCaret = rebalanced.Length;
+                    }
                     AddMinimalDiff(result, line.Offset + cell.Start, cellText, rebalanced);
                     cellCaret = line.Offset + cell.Start + cellCaret;
                 } else {
-                    result.Add(a, b - a, cellInsert);
-                    cellCaret = a + cellInsert.Length;
+                    int relStart = a - (line.Offset + cell.Start);
+                    int relEnd = b - (line.Offset + cell.Start);
+                    string updated = cellText.Substring(0, relStart) + cellInsert + cellText.Substring(relEnd);
+                    string replacement = cellInsert;
+                    if (compactPipe && HasOddTrailingBackslashes(updated)) replacement += "\\";
+                    result.Add(a, b - a, replacement);
+                    cellCaret = a + replacement.Length;
                 }
                 if (firstEditedCellStart < 0) {
                     firstEditedCellStart = line.Offset + cell.Start;
@@ -1861,7 +1857,6 @@ internal static class MarkdownTableCommands {
         int firstLine, lastLine;
         if (!FindTable(document, row.Offset, out firstLine, out lastLine)) return null;
         if (row.LineNumber != lastLine) return null;
-        if (MarkdownStructuralInput.IsInsideFence(document, row)) return null;
         string text = LineText(document, row);
         List<MarkdownLivePreview.Cell> cells = MarkdownLivePreview.SplitCells(text);
         if (cells == null || cells.Count == 0) return null;
@@ -1885,7 +1880,6 @@ internal static class MarkdownTableCommands {
         int firstLine, lastLine;
         if (!FindTable(document, row.Offset, out firstLine, out lastLine)) return null;
         if (row.LineNumber != firstLine) return null;
-        if (MarkdownStructuralInput.IsInsideFence(document, row)) return null;
         string text = LineText(document, row);
         RowCells cells = SplitRow(text);
         if (cells.Count == 0) return null;

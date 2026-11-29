@@ -161,70 +161,31 @@ internal static class MarkdownStructuralInput {
         result.SortEdits();
     }
 
-    static bool TryFenceMark(string text, out char character, out int length) {
-        character = '\0';
-        length = 0;
-        int i = 0;
-        while (i < text.Length && i < 3 && text[i] == ' ') i++;
-        if (i >= text.Length) return false;
-        char c = text[i];
-        if (c != '`' && c != '~') return false;
-        int start = i;
-        while (i < text.Length && text[i] == c) i++;
-        length = i - start;
-        if (length < 3) return false;
-        character = c;
-        return true;
-    }
-
     static bool IsFenceLine(TextDocument document, DocumentLine line) {
-        char character;
-        int length;
-        return TryFenceMark(LineText(document, line), out character, out length);
+        return MarkdownLivePreview.ContainerBlockAt(document, line, MarkdownLivePreview.CommandBlockScanLimit).IsFenceLine;
     }
 
     // Visible to MarkdownTableCommands, which needs the same answer for a table boundary.
+    // Uses ContainerBlockAt (attached BlockCache O(1) when live; bounded zero-alloc container walk up to
+    // CommandBlockScanLimit when detached) so front matter, <pre>, <table>, and $$ match the renderer
+    // while structural keys work accurately across large tables (e.g. >2000 rows).
     internal static bool IsInsideFence(TextDocument document, DocumentLine line) {
-        if (IsFenceLine(document, line)) return true;
-        List<char> characters = new List<char>();
-        List<int> lengths = new List<int>();
-        DocumentLine current = line.PreviousLine;
-        int scanned = 0;
-        while (current != null && scanned < FenceScanLimit) {
-            char character;
-            int length;
-            if (TryFenceMark(LineText(document, current), out character, out length)) {
-                characters.Add(character);
-                lengths.Add(length);
-            }
-            current = current.PreviousLine;
-            scanned++;
-        }
-        // Like MarkdownCommands: a fence starting above the scan limit is treated as "not
-        // inside code" instead of guessing from a truncated history.
-        if (current != null) return false;
-        bool inside = false;
-        char openCharacter = '\0';
-        int openLength = 0;
-        for (int i = characters.Count - 1; i >= 0; i--) {
-            if (!inside) {
-                inside = true;
-                openCharacter = characters[i];
-                openLength = lengths[i];
-            } else if (characters[i] == openCharacter && lengths[i] >= openLength) {
-                inside = false;
-            }
-        }
-        return inside;
+        if (document == null || line == null) return false;
+        MarkdownLivePreview.LineBlockInfo info = MarkdownLivePreview.ContainerBlockAt(document, line, MarkdownLivePreview.CommandBlockScanLimit);
+        return !info.StateKnown || info.InFence;
     }
 
     // Same shape as MarkdownCommands.TouchesCode: the first touched line decides the block
     // and a fence line itself is never a structural key target.
     static bool TouchesFence(TextDocument document, List<DocumentLine> lines) {
         if (lines.Count == 0) return false;
-        if (IsInsideFence(document, lines[0])) return true;
-        for (int i = 0; i < lines.Count; i++) {
-            if (IsFenceLine(document, lines[i])) return true;
+        MarkdownLivePreview.LineBlockInfo firstInfo = MarkdownLivePreview.ContainerBlockAt(document, lines[0], MarkdownLivePreview.CommandBlockScanLimit);
+        if (!firstInfo.StateKnown || firstInfo.InFence) return true;
+        MarkdownLivePreview.BlockState cur = firstInfo.After;
+        for (int i = 1; i < lines.Count; i++) {
+            MarkdownLivePreview.BlockState before = cur;
+            cur = MarkdownLivePreview.StepContainer(document, lines[i], before);
+            if (before.Fence != '\0' || cur.Fence != '\0') return true;
         }
         return false;
     }
@@ -1343,20 +1304,23 @@ internal static class MarkdownStructuralInput {
     }
 
     internal static CommandResult Backspace(TextDocument document, int caretOffset) {
+        return Backspace(document, caretOffset, MarkdownLivePreview.IsBasicView(document));
+    }
+
+    internal static CommandResult Backspace(TextDocument document, int caretOffset, bool pairFences) {
         if (!Validate(document, caretOffset, 0)) return null;
         DocumentLine line = document.GetLineByOffset(caretOffset);
         int column = caretOffset - line.Offset;
         string text = LineText(document, line);
-        // F1: a fence line is structure, like a table row. Backspace at its edge would join it
-        // with a neighbour or shorten its marker run. A fence pair is one unit (11-06 user: the
-        // closing ``` must be deletable): the key takes the block's two fence lines and keeps
-        // every other line as plain text, the same change the toolbar code button makes. A fence
-        // still being typed (an opening fence with no closer, drawn as source) has no pair, so
+        // F1: a fence line is structure, like a table row (Basic view only; Live / 원문 edit raw source).
+        // Backspace at its edge would join it with a neighbour or shorten its marker run. A fence
+        // pair is one unit (11-06 user: the closing ``` must be deletable): the key takes the
+        // block's two fence lines and keeps every other line as plain text, the same change the
+        // toolbar code button makes. A fence still being typed (no closer) has no pair, so
         // DeleteFenceBlock answers null and the ordinary character delete runs there.
-        if (FenceBoundaryBackspace(document, line, text, column)) return MarkdownCommands.DeleteFenceBlock(document, caretOffset);
-        char fenceChar;
-        int fenceLength;
-        if (TryFenceMark(text, out fenceChar, out fenceLength) || IsInsideFence(document, line)) return null;
+        MarkdownLivePreview.LineBlockInfo lineInfo = MarkdownLivePreview.ContainerBlockAt(document, line, MarkdownLivePreview.CommandBlockScanLimit);
+        if (pairFences && FenceBoundaryBackspace(document, line, lineInfo, text, column)) return MarkdownCommands.DeleteFenceBlock(document, caretOffset, false);
+        if (!lineInfo.StateKnown || lineInfo.InFence) return null;
         LineSlots slots = ParseSlots(text);
 
         // B1: right after the marker (or task box). The indentation stays.
@@ -1431,42 +1395,29 @@ internal static class MarkdownStructuralInput {
     // True when Backspace at this column would join a fence line with the line next to it, or
     // delete one of the fence's own marker characters. A blank line may still be joined: the
     // fence line keeps its text and its tail, so the block does not change.
-    static bool FenceBoundaryBackspace(TextDocument document, DocumentLine line, string text, int column) {
+    static bool FenceBoundaryBackspace(TextDocument document, DocumentLine line, MarkdownLivePreview.LineBlockInfo lineInfo, string text, int column) {
         if (column == 0) {
             DocumentLine previous = line.PreviousLine;
             if (previous == null) return false;
             // Joining text into a fence line puts it after the marker run: a closing fence stops
             // closing and an opening fence turns the first code line into its info string.
-            if (IsFenceStartLine(document, previous)) return HasVisibleChar(text);
+            if (IsFenceLine(document, previous)) return HasVisibleChar(text);
             // A fence line needs its run at the start of the line; joining it onto a non-empty
             // line moves the run into the middle. An empty line before it adds nothing, so that
             // blank line can still be joined away.
-            if (IsFenceStartLine(document, line)) return previous.Length > 0;
+            if (lineInfo.IsFenceLine) return previous.Length > 0;
             return false;
         }
+        if (!lineInfo.IsFenceLine) return false;
         char character;
         int length;
-        if (!TryFenceMark(text, out character, out length)) return false;
+        bool tailBlank;
+        if (!MarkdownLivePreview.TryReadFence(text, out character, out length, out tailBlank)) return false;
         int runStart = 0;
         while (runStart < text.Length && text[runStart] == ' ') runStart++;
         // Backspace deletes the character just before the caret; a marker character there would
         // shorten the run that makes the line a fence.
         return column > runStart && column <= runStart + length;
-    }
-
-    // The fence grammar read from a line's first characters only (up to three spaces, then three
-    // or more '`' or '~'): a Backspace at column 0 must stay cheap even next to a very long line.
-    static bool IsFenceStartLine(TextDocument document, DocumentLine line) {
-        int at = line.Offset;
-        int end = line.EndOffset;
-        int spaces = 0;
-        while (at < end && spaces < 3 && document.GetCharAt(at) == ' ') { at++; spaces++; }
-        if (at >= end) return false;
-        char c = document.GetCharAt(at);
-        if (c != '`' && c != '~') return false;
-        int count = 0;
-        while (at < end && count < 3 && document.GetCharAt(at) == c) { at++; count++; }
-        return count >= 3;
     }
 
     static bool HasVisibleChar(string text) {
@@ -1481,17 +1432,21 @@ internal static class MarkdownStructuralInput {
     // fence, so that Delete stays ordinary, like the blank join of Backspace. Only the caret line
     // and its neighbour are read, and a long marker run is read no further than the answer needs.
     internal static bool DeleteAtFenceBoundary(TextDocument document, int caretOffset) {
-        if (document == null || caretOffset < 0 || caretOffset > document.TextLength) return false;
+        return DeleteAtFenceBoundary(document, caretOffset, MarkdownLivePreview.IsBasicView(document));
+    }
+
+    internal static bool DeleteAtFenceBoundary(TextDocument document, int caretOffset, bool pairFences) {
+        if (!pairFences || document == null || caretOffset < 0 || caretOffset > document.TextLength) return false;
         DocumentLine line = document.GetLineByOffset(caretOffset);
         int column = caretOffset - line.Offset;
         int start;
         int end;
-        if (FenceRun(document, line, column, out start, out end)) {
+        if (FenceRun(document, line, column, out start, out end) && IsFenceLine(document, line)) {
             if (column >= start && column < end) return true;
             return line.NextLine != null && column >= line.Length && LineHasVisibleChar(document, line.NextLine);
         }
         DocumentLine next = line.NextLine;
-        return next != null && column >= line.Length && line.Length > 0 && FenceRun(document, next, 0, out start, out end);
+        return next != null && column >= line.Length && line.Length > 0 && FenceRun(document, next, 0, out start, out end) && IsFenceLine(document, next);
     }
 
     static bool LineHasVisibleChar(TextDocument document, DocumentLine line) {

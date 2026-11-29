@@ -289,7 +289,7 @@ internal static class UndoWalkProbe {
     static void CloseWindow(MainWindow window){
         if(window==null)return;
         try{
-            window.FlushDocumentChanges();window.saved=window.text;window.recoveredDocument=false;window.CaptureTab();
+            window.FlushDocumentChanges();window.saved=window.text;window.savedTextMode=window.PlainText;window.recoveredDocument=false;window.CaptureTab();
             foreach(var document in window.documents){document.Saved=document.Text;document.Recovered=false;}
             window.Close();
         }catch(Exception){}

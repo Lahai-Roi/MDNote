@@ -215,7 +215,7 @@ internal static class FuzzProbeRunner {
     static void CloseWindow(MainWindow window){
         if(window==null)return;
         try{
-            window.FlushDocumentChanges();window.saved=window.text;window.CaptureTab();
+            window.FlushDocumentChanges();window.saved=window.text;window.savedTextMode=window.PlainText;window.CaptureTab();
             foreach(var document in window.documents)document.Saved=document.Text;
             window.Close();
         }catch(Exception){}

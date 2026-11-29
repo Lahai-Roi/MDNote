@@ -47,7 +47,7 @@ internal static class FormatAbuseProbe {
         internal DocView PreDoc, PostDoc;
         internal LineModel[] PreModel, PostModel;
         internal int[] Map;
-        internal bool IsUndo;
+        internal bool IsUndo, HideMarkers;
         internal int SelectionStart, SelectionLength, PreCaret, PreCaretLine;
     }
 
@@ -263,6 +263,7 @@ internal static class FormatAbuseProbe {
         ctx.PreCaret = source == null ? -1 : source.CaretOffset;
         ctx.PreCaretLine = source == null ? -1 : source.TextArea.Caret.Line;
         ctx.IsUndo = action == "undo" || action == "redo";
+        ctx.HideMarkers = Static<bool>("hideMarkers");
         focusPre = -1;
         focusPost = -1;
         changes.Clear();
@@ -548,7 +549,7 @@ internal static class FormatAbuseProbe {
             DetachChanges(window);
             Invoke(window, "FlushDocumentChanges");
             Set(window, "documentOperationBusy", false);
-            Set(window, "saved", Prop<string>(window, "text"));
+            Set(window, "saved", Prop<string>(window, "text")); Set(window, "savedTextMode", Prop<bool>(window, "PlainText"));
             Set(window, "recoveredDocument", false);
             window.Close();
         } catch (Exception) { }
@@ -849,8 +850,11 @@ internal static class FormatAbuseProbe {
     // now performs the cut itself (Editor.Copy() plus one update that changes only the selected
     // characters and writes the markers it cut off back) and sets Handled, so the payload has to be
     // read before it runs. The vendor clipboard write is stood in for by a preview Copy handler, the
-    // same way the fence cut case does it. In live view (markers shown) the rule widens the
-    // selection to whole pairs and leaves the removal to the probe, as before.
+    // same way the fence cut case does it. In live view (markers shown), per the fixed editing
+    // decision, selection cuts edit the revealed source as selected (WidenHiddenSelection widens
+    // endpoints strictly inside a marker run and WidenEmptyPair removes a single emptied pair on
+    // one line, while RebalanceSelection and WidenHiddenPairs are Basic-view only) and leave the
+    // removal to the probe.
     static void CutStep(MainWindow window) {
         SourceEditor source = Source(window);
         if (source == null || source.Document == null) return;
@@ -861,7 +865,7 @@ internal static class FormatAbuseProbe {
         if (source.SelectionLength == 0) return;
         MarkdownLivePreview.Session session = Session(window);
         if (session != null) {
-            MethodInfo marker = typeof(MarkdownLivePreview.Session).GetMethod("HiddenMarkerDelete", Members);
+            MethodInfo marker = typeof(MarkdownLivePreview.Session).GetMethod("GuardedCommandExecuted", Members);
             ExecutedRoutedEventArgs cutArgs = CutArguments();
             if (marker == null || cutArgs == null) throw new MissingMemberException("probe: the hidden-marker cut rule seam is missing");
             int lengthBefore = source.Document.TextLength;
@@ -871,8 +875,11 @@ internal static class FormatAbuseProbe {
                 args.Handled = true;
             };
             CommandManager.AddPreviewExecutedHandler(source.TextArea, copyCapture);
+            // The cut's clipboard write goes through the host writer seam, never the real clipboard.
+            Func<System.Windows.DataObject, bool> previousWriter = MainWindow.CutClipboardWriterHook;
+            MainWindow.CutClipboardWriterHook = delegate(System.Windows.DataObject data) { return true; };
             try { marker.Invoke(session, new object[] { source.TextArea, cutArgs }); }
-            finally { CommandManager.RemovePreviewExecutedHandler(source.TextArea, copyCapture); }
+            finally { MainWindow.CutClipboardWriterHook = previousWriter; CommandManager.RemovePreviewExecutedHandler(source.TextArea, copyCapture); }
             // The rule swallows the cut when the selection would break a fence or a table row
             // (Handled without a change); only a real removal becomes the next paste's payload.
             if (cutArgs.Handled) {
@@ -1966,11 +1973,35 @@ internal static class FormatAbuseProbe {
                 // literal input even though the inserted text does not hold the whole run.
                 if ((kind == "empty" || kind == "emptied") && run.Length > 0 && ctx.InsertedText.IndexOf(run[0]) >= 0) continue;
             }
+            if (LiveRawMarkerCut(ctx, kind, run)) continue;
             string lineText = lineNumber > 0 && lineNumber <= ctx.PostDoc.Count ? ctx.PostDoc.Lines[lineNumber - 1] : run;
             focusPost = lineNumber > 0 ? lineNumber - 1 : focusPost;
             return Fail(ctx, "f", "the step left broken emphasis (" + kind + " " + run + ") at line " + lineNumber + ": [" + lineText + "]");
         }
         return true;
+    }
+    // Fixed project decision (HANDOFF.md): Basic view rebalances cut inline pairs, while Live view
+    // edits a selection on the revealed source verbatim (RebalanceSelection and WidenHiddenPairs
+    // are Basic-view only). A Live-view cut or selection delete whose selection removes raw marker
+    // text across pairs (e.g. from after one pair's "**" to before a later pair's "**") leaves the
+    // unselected outer markers adjacent ("****") as the expected raw result. Basic view
+    // (ctx.HideMarkers true), every other step type, and single-pair visible-content cuts (where
+    // the selection holds no marker text and WidenEmptyPair still takes both markers) stay checked.
+    static bool LiveRawMarkerCut(StepContext ctx, string kind, string run) {
+        if (ctx.HideMarkers) return false;
+        if (ctx.Action != "cut" && ctx.Action != "backspace" && ctx.Action != "delete") return false;
+        if (kind != "emptied" && kind != "empty") return false;
+        if (ctx.SelectionLength <= 0 || String.IsNullOrEmpty(run)) return false;
+        if (ctx.SelectionStart < 0 || ctx.SelectionStart + ctx.SelectionLength > ctx.PreText.Length) return false;
+        string unit = run.Length >= 4 ? run.Substring(0, 2) : run;
+        string removed = ctx.PreText.Substring(ctx.SelectionStart, ctx.SelectionLength);
+        if (removed.IndexOf(unit, StringComparison.Ordinal) < 0) return false;
+        int selectionEnd = ctx.SelectionStart + ctx.SelectionLength;
+        for (int i = 0; i < changes.Count; i++) {
+            ChangeInfo change = changes[i];
+            if (change.Inserted == 0 && change.Offset <= ctx.SelectionStart && change.Offset + change.Removed >= selectionEnd) return true;
+        }
+        return false;
     }
     // A run of four or more equal markers is an emptied pair only when the same line held a real
     // pair of half its length AND this step deleted text from between those two markers. A command

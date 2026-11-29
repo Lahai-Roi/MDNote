@@ -153,7 +153,9 @@ static class MermaidLiveProbe {
                 LeaveBrokenCase();
                 FenceAboveCase();
                 PressCase();
-            } else Check("h-l: skipped, the engine gave no picture", false, EngineState());
+                OffScreenTopCase();
+            } else Check("h-m: skipped, the engine gave no picture", false, EngineState());
+            IdleTrimCase();
         } catch (Exception ex) {
             exit = 1;
             all = false;
@@ -201,7 +203,19 @@ static class MermaidLiveProbe {
                 "chakra=" + chakra + " records=" + env.Session.MermaidBlockCount + " requests=" + MermaidRender.DiagRequests + " converts=" + MermaidRender.DiagConverts);
             Check("a no mermaid block: the engine never started", MermaidEngine.DiagEngineStarts == 0 && MermaidEngine.DiagRenders == 0,
                 "starts=" + MermaidEngine.DiagEngineStarts + " renders=" + MermaidEngine.DiagRenders);
+            Check("a no mermaid block: no idle-eviction timer was armed", !MermaidRender.Idle.Armed && !MermaidOutput.Idle.Armed, "render=" + MermaidRender.Idle.Armed + " output=" + MermaidOutput.Idle.Armed);
         }
+    }
+
+    // After every case: an untouched interval drops the pictures and keeps every SVG text; a touched interval drops nothing.
+    static void IdleTrimCase() {
+        int svgsBefore = MermaidRender.CachedSvgs, picturesBefore = MermaidRender.CachedPictures;
+        MermaidRender.State("idle-probe-key");
+        bool busyKept = !MermaidRender.Idle.CheckNow() && MermaidRender.CachedSvgs == svgsBefore && MermaidRender.CachedPictures == picturesBefore;
+        bool evicted = MermaidRender.Idle.CheckNow();
+        Check("n idle: a touched interval keeps the caches, an untouched one drops the pictures and keeps the SVG texts",
+            busyKept && evicted && MermaidRender.CachedPictures == 0 && MermaidRender.CachedSvgs == svgsBefore && !MermaidRender.Idle.Armed,
+            "svgs " + svgsBefore + " -> " + MermaidRender.CachedSvgs + ", pictures " + picturesBefore + " -> " + MermaidRender.CachedPictures + ", busyKept=" + busyKept + ", evicted=" + evicted);
     }
 
     // Lines: 1 text, 3 opener, 4-7 source, 8 closer, 10 text.
@@ -554,6 +568,119 @@ static class MermaidLiveProbe {
             Check("l end: a press below the block that ends the document is the document's end", below == length, "target=" + below + " want=" + length);
         }
         Note("l: the mouse event itself (PreviewMouseLeftButtonDown reaching the handler, Handled stopping the editor) needs a real-input test");
+    }
+
+    // (m) off-screen opener cases (matching HTML table findings 8/9, 7B, 7A):
+    // 8/9: scrolling straight onto middle source lines folds an unseen block (uncached + cached) into view.
+    // 7B: Session.Update clears mathSections while opener sits above the viewport after uncollapse.
+    // 7A: editing closer+1 releases the fold via PrepareMathSections while opener is off-screen above.
+    static void OffScreenTopCase() {
+        var doc = new StringBuilder();
+        // 180 preamble lines (> 3 * 1000 px initial viewport + 2 pre-render viewports) so the opener stays unseen on Open.
+        for (int i = 1; i <= 180; i++) doc.Append("서두 ").Append(i).Append('\n');
+        int opener = 181;
+        doc.Append("```mermaid\nflowchart LR\n");
+        for (int n = 1; n <= 21; n++) doc.Append("  M").Append(n).Append(" --> M").Append(n + 1).Append('\n');
+        doc.Append("```\n");
+        int closer = 204;
+        for (int k = 1; k <= 45; k++) doc.Append("후속 ").Append(k).Append('\n');
+        string text = doc.ToString();
+
+        // 8/9 (uncached): unseen block scrolled straight to its middle renders and folds into view.
+        using (Env env = Open(text, true, false)) {
+            bool unseenBefore = env.Session.MermaidBlockCount == 0 && env.Session.MermaidFoldCount == 0;
+            env.Window.Height = 300;
+            Caret(env, 1, 1);
+            TextView view = env.Editor.TextArea.TextView;
+            double midTop = view.GetVisualTopByDocumentLine(opener + 8);
+            env.Editor.ScrollToVerticalOffset(midTop);
+            Pump(env);
+            bool seen = WaitFor(env, delegate { return Shown(env, opener) && Folded(env, opener, closer); }, 5000);
+            Check("m offscreen top (8/9): unseen block folds into view from its middle",
+                unseenBefore && seen && Shown(env, opener) && Folded(env, opener, closer),
+                "unseen=" + unseenBefore + " seen=" + seen + " shown=" + Shown(env, opener) + " folded=" + Folded(env, opener, closer) + " " + EngineState());
+        }
+
+        // 8/9 (cached): same unseen block with its picture already cached folds into view via MermaidSeeTopNow -> MermaidApply.
+        using (Env env = Open(text, true, false)) {
+            bool unseenBefore = env.Session.MermaidBlockCount == 0 && env.Session.MermaidFoldCount == 0;
+            long renders = MermaidEngine.DiagRenders;
+            env.Window.Height = 300;
+            Caret(env, 1, 1);
+            TextView view = env.Editor.TextArea.TextView;
+            double midTop = view.GetVisualTopByDocumentLine(opener + 8);
+            env.Editor.ScrollToVerticalOffset(midTop);
+            Pump(env);
+            bool seen = WaitFor(env, delegate { return Shown(env, opener) && Folded(env, opener, closer); }, 2000);
+            Check("m offscreen top (8/9 cached): cached unseen block folds into view without re-render",
+                unseenBefore && seen && Shown(env, opener) && Folded(env, opener, closer) && MermaidEngine.DiagRenders == renders,
+                "unseen=" + unseenBefore + " seen=" + seen + " shown=" + Shown(env, opener) + " folded=" + Folded(env, opener, closer) +
+                " renders +" + (MermaidEngine.DiagRenders - renders));
+        }
+
+        // 7B & 7A: scrolled below folded block so uncollapsing puts opener off-screen above.
+        using (Env env = Open(text, true, false)) {
+            env.Window.Height = 300;
+            Pump(env);
+            TextView view = env.Editor.TextArea.TextView;
+            Caret(env, closer + 5, 1);
+            env.Editor.TextArea.Caret.BringCaretToView();
+            Pump(env);
+            bool initial = WaitFor(env, delegate { return Shown(env, opener) && Folded(env, opener, closer); }, 2000);
+            double openerTop = view.GetVisualTopByDocumentLine(opener);
+
+            // 7B: Session.Update clears mathSections while opener sits above viewport after uncollapse.
+            env.Editor.ScrollToVerticalOffset(openerTop + 260);
+            Pump(env);
+            env.Editor.Foreground = Brushes.White;
+            env.Editor.Background = new SolidColorBrush(Color.FromRgb(0x20, 0x21, 0x24));
+            env.Settings = NewSettings(true, true);
+            env.Session.Update(env.Settings);
+            bool afterUpdate = WaitFor(env, delegate { return Shown(env, opener) && Folded(env, opener, closer); }, 2000);
+            Check("m offscreen top (7B): Session.Update refolds block when opener is off-screen",
+                initial && afterUpdate,
+                "initial=" + initial + " afterUpdate=" + afterUpdate + " shown=" + Shown(env, opener) + " folded=" + Folded(env, opener, closer));
+
+            // A9: Session.Update while entire block (opener..closer) stays completely above viewport.
+            env.Editor.ScrollToVerticalOffset(openerTop + 620);
+            Pump(env);
+            env.Editor.Foreground = Brushes.Black;
+            env.Editor.Background = Brushes.White;
+            env.Settings = NewSettings(true, false);
+            env.Session.Update(env.Settings);
+            bool droppedUpdate = env.Session.MermaidFoldCount == 0;
+            bool refoldedUpdate = WaitFor(env, delegate { return env.Session.MermaidFoldCount == 1; }, 2000);
+            Check("m offscreen top (A9): Session.Update refolds block completely above viewport",
+                droppedUpdate && refoldedUpdate, "dropped=" + droppedUpdate + " refolded=" + refoldedUpdate + " folds=" + env.Session.MermaidFoldCount);
+
+            // A10: in-line edit on closer+1 keeps fold intact without uncollapse or scroll thrash.
+            env.Editor.ScrollToVerticalOffset(openerTop + 260);
+            Pump(env);
+            double offBefore = view.VerticalOffset;
+            DocumentLine adj = env.Editor.Document.GetLineByNumber(closer + 1);
+            env.Editor.Document.Insert(adj.Offset, "x");
+            bool keptSync = env.Session.MermaidFoldCount == 1;
+            Pump(env);
+            bool keptAfter = env.Session.MermaidFoldCount == 1 && Math.Abs(view.VerticalOffset - offBefore) <= 0.5;
+            Check("m offscreen top (A10): in-line edit on closer+1 keeps fold intact without jump",
+                keptSync && keptAfter, "keptSync=" + keptSync + " folds=" + env.Session.MermaidFoldCount + " drift=" + N(Math.Abs(view.VerticalOffset - offBefore)));
+
+            // 7A (inside-block after uncollapse): line-break edit on closer+1 releases fold via PrepareMathSections.
+            env.Editor.Document.Insert(adj.Offset, "\n");
+            bool afterAdj = WaitFor(env, delegate { return Shown(env, opener) && Folded(env, opener, closer); }, 2000);
+            Check("m offscreen top (7A): line-break edit on closer+1 refolds block when opener is off-screen",
+                afterAdj, "shown=" + Shown(env, opener) + " folded=" + Folded(env, opener, closer));
+
+            // 7A (entire block stays off-screen above): MermaidSeeTop does not fire; MermaidChanging -> MermaidSync must refold.
+            env.Editor.ScrollToVerticalOffset(openerTop + 620);
+            Pump(env);
+            DocumentLine adj2 = env.Editor.Document.GetLineByNumber(closer + 1);
+            env.Editor.Document.Insert(adj2.Offset, "\n");
+            bool dropped = env.Session.MermaidFoldCount == 0;
+            bool refoldedOff = WaitFor(env, delegate { return env.Session.MermaidFoldCount == 1; }, 2000);
+            Check("m offscreen top (7A off-screen): line-break edit on closer+1 refolds completely off-screen block",
+                dropped && refoldedOff, "dropped=" + dropped + " refolded=" + refoldedOff + " folds=" + env.Session.MermaidFoldCount);
+        }
     }
 }
 }

@@ -6,9 +6,70 @@ using System.Windows.Documents;
 using System.Collections.Generic;
 using ICSharpCode.AvalonEdit.Document;
 namespace MDNote {public partial class MainWindow {
-    bool sourceSnapshotDirty;bool HasUnsavedChanges {get{return recoveredDocument||sourceSnapshotDirty||text!=saved;}}
+    bool sourceSnapshotDirty,bufferTextElided;
+    SavedBaseline savedBaseline;
+    bool HasSavedBaseline {get{return savedBaseline!=null||!String.IsNullOrEmpty(saved);}}
+    bool HasUnsavedChanges {get{
+        if(recoveredDocument||sourceSnapshotDirty||((path.Length>0||HasSavedBaseline)&&PlainText!=savedTextMode))return true;
+        if(!String.IsNullOrEmpty(saved)){savedBaseline=null;if(source!=null&&source.Document!=null&&bufferTextElided)return !SavedBaseline.SourceMatchesString(source.Document,saved);return documentText!=saved;}
+        if(savedBaseline!=null){if(source!=null&&source.Document!=null)return !savedBaseline.MatchesDocument(source.Document);return !savedBaseline.MatchesString(documentText);}
+        return bufferTextElided?(source!=null&&source.Document!=null&&source.Document.TextLength>0):documentText.Length>0;
+    }}
     string documentText="";bool sourceMirrorOutdated,pipelineBusy,imeComposing;DispatcherOperation refreshOperation;
-    string text {get{if(sourceSnapshotDirty){documentText=source.Text;sourceSnapshotDirty=false;}return documentText;}set{documentText=value;sourceSnapshotDirty=false;sourceMirrorOutdated=true;}}
+    string text {
+        get{
+            if(sourceSnapshotDirty){
+                if(source!=null&&source.Document!=null&&source.Document.TextLength>=SavedBaseline.LargeThresholdChars){documentText="";sourceSnapshotDirty=false;bufferTextElided=true;return source.Text;}
+                documentText=source.Text;sourceSnapshotDirty=false;bufferTextElided=false;
+            }else if(bufferTextElided&&source!=null&&source.Document!=null)return source.Text;
+            return documentText;
+        }
+        set{documentText=value??"";sourceSnapshotDirty=false;sourceMirrorOutdated=true;bufferTextElided=false;}
+    }
+    bool IsActiveTextEmpty {get{return (source!=null&&source.Document!=null)?source.Document.TextLength==0:text=="";}}
+    void ClearSavedState(){savedBaseline=null;saved="";savedTextMode=PlainText;History.ResetSavePoint();}
+    bool BufferMatchesSavedString(string candidate){
+        if(!String.IsNullOrEmpty(saved)){savedBaseline=null;return candidate==saved;}
+        if(savedBaseline!=null)return savedBaseline.MatchesString(candidate);
+        return candidate=="";
+    }
+    bool TabHasUnsavedChanges(DocumentTab state){
+        if(state==null)return false;
+        if(Object.ReferenceEquals(state,activeDocument))return HasUnsavedChanges;
+        bool tabPlain=state.TextMode??String.Equals(System.IO.Path.GetExtension(state.Path??""),".txt",StringComparison.OrdinalIgnoreCase);
+        bool hasSaved=!String.IsNullOrEmpty(state.Path)||state.SavedBaseline!=null||!String.IsNullOrEmpty(state.Saved);
+        if(state.Recovered||(hasSaved&&tabPlain!=state.SavedTextMode))return true;
+        if(!String.IsNullOrEmpty(state.Saved)){
+            if(state.TextElided&&state.Source!=null&&state.Source.Document!=null)return !SavedBaseline.SourceMatchesString(state.Source.Document,state.Saved);
+            return state.Text!=state.Saved;
+        }
+        if(state.SavedBaseline!=null){
+            if(state.Dirty)return true;
+            if(state.Source!=null&&state.Source.Document!=null)return !state.SavedBaseline.MatchesDocument(state.Source.Document);
+            return !state.SavedBaseline.MatchesString(state.Text);
+        }
+        if(state.TextElided&&state.Source!=null&&state.Source.Document!=null)return state.Source.Document.TextLength>0;
+        return !String.IsNullOrEmpty(state.Text);
+    }
+    void StoreSavedBaseline(string buffer,bool allowCompact){
+        savedTextMode=PlainText;
+        bool liveMatches=source!=null&&source.Document!=null&&buffer!=null&&source.Document.TextLength==buffer.Length;
+        if(allowCompact&&buffer!=null&&buffer.Length>=SavedBaseline.LargeThresholdChars&&!recoveredDocument&&liveMatches){
+            savedBaseline=SavedBaseline.Capture(source.Document);
+            saved="";documentText="";sourceSnapshotDirty=false;sourceMirrorOutdated=false;bufferTextElided=true;
+        }else{
+            savedBaseline=null;saved=buffer??"";
+            if(buffer!=null&&buffer.Length>=SavedBaseline.LargeThresholdChars&&liveMatches){documentText="";sourceSnapshotDirty=false;sourceMirrorOutdated=false;bufferTextElided=true;}
+            else{documentText=saved;sourceSnapshotDirty=false;sourceMirrorOutdated=false;bufferTextElided=false;}
+        }
+        if(!recoveredDocument)History.MarkSaved();
+    }
+    // Reuse the baseline without calling source.Text when edits were reverted back to the saved contents.
+    bool SyncCleanFromSource(){
+        if(!sourceSnapshotDirty||source==null||source.Document==null||!SourceMatchesSaved())return false;
+        if(savedBaseline!=null||bufferTextElided){documentText="";sourceSnapshotDirty=false;bufferTextElided=true;if(savedBaseline!=null)savedBaseline.CleanVersion=new WeakReference(source.Document.Version);return true;}
+        documentText=saved;sourceSnapshotDirty=false;return true;
+    }
     // Posted refresh: the background pass updates tools, outline and the table row after an edit
     // burst. The document text itself is read lazily by the `text` getter.
     void QueueEditorRefresh(bool content,bool preserveBlockCache=false){if(loading||pipelineBusy)return;if(refreshOperation==null||refreshOperation.Status!=DispatcherOperationStatus.Pending)refreshOperation=Dispatcher.BeginInvoke(DispatcherPriority.Background,new Action(delegate{refreshOperation=null;if(MenuOwnsFocus()){if(ImeTrace.Enabled)ImeTrace.Write("editor refresh deferred menu focus focus="+FocusName());QueueRefreshAfterMenu();return;}if(!RichCompositionLive)FlushDocumentChanges();}));}

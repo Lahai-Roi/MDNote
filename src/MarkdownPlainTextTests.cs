@@ -235,6 +235,18 @@ namespace MDNote {public partial class MainWindow {
             check("quote-list","> - a\n> - b");
             check("quote-blank","> a\n>\n> b");
             check("quote-code","> ```\n> a\n> ```");
+            // Tab-indented fences: 0-3 ASCII spaces only (matching MarkdownLivePreview.TryReadFence).
+            check("fence-tab-indented","\t```\n*a*\n\t```");
+            check("fence-tab-closer","```\n\t```\n*a*\n```");
+            check("fence-tab-ref","\t```\n[x]: https://example.com\n\t```\n[x]");
+            // [TOC] directive parity with Markdown.Parse oracle (empty when no headings, expands headings otherwise).
+            check("toc-alone","[TOC]");
+            check("toc-with-heading","# 제목\n\n[TOC]");
+            // #4: real PUA U+E000..U+E01F and noncharacter U+FDD0 survive backslash-escape protection.
+            check("pua-e000-literal","\uE000 \uE01F \\*esc\\* `\uE000 \\*` \uFDD0\uE000");
+            // #9: literal ``` inside YAML front matter does not hide reference definitions below.
+            // MD->TXT keeps YAML front matter as source lines (the renderer oracle hides it), so this case is checked directly: the ``` inside it must not hide the [ref] definition below.
+            {string fmActual=MarkdownPlainText.Convert("---\nnote: |\n  ```\n---\n\nSee [ref].\n\n[ref]: https://example.com");bool fmOk=String.Equals(fmActual,"---\nnote: |\n  ```\n---\n\nSee ref.\n\n",StringComparison.Ordinal);if(fmOk)passed++;else failed++;report.Append(fmOk?"PASS ":"FAIL ").Append("frontmatter-fence-ref").Append(fmOk?"":" actual="+Md2TxtEscape(fmActual)).Append('\n');}
             // GitHub alerts / Obsidian callouts: a title line (the text after the marker, else the default
             // English title), then the body.
             check("alert-note","> [!NOTE]\n> 본문");
@@ -313,6 +325,7 @@ namespace MDNote {public partial class MainWindow {
             }
             report.Append("200KB oracle-ms: ").Append(oracleMs).Append('\n');
             report.Append("200KB direct-ms: ").Append(directMs).Append('\n');
+            VerifySelectionCopy(report,ref passed,ref failed);
             report.Append("\ncases: ").Append(passed+failed).Append(", passed: ").Append(passed).Append(", failed: ").Append(failed).Append('\n');
             report.Append(failed==0?"Result: PASS\n":"Result: FAIL\n");
             File.WriteAllText(reportPath,report.ToString(),new UTF8Encoding(false));
@@ -321,6 +334,482 @@ namespace MDNote {public partial class MainWindow {
         }catch(Exception ex){
             try{if(!String.IsNullOrEmpty(reportPath))File.WriteAllText(reportPath,report.ToString()+"EXCEPTION\n"+ex+"\n",new UTF8Encoding(false));}catch{}
             return 2;
+        }
+    }
+    // Non-clipboard context-aware copy probe (no Clipboard.SetText, no Copy()): exercises
+    // MarkdownPlainText.ConvertSelection, Markdown.ParseSelectionForRichCopy, and MainWindow's
+    // SourceCopying(new DataObject()) / ReadableSelectionText() in both Basic (hideMarkers=true)
+    // and Live (hideMarkers=false) views.
+    static void VerifySelectionCopy(StringBuilder report,ref int passed,ref int failed){
+        int passCount=passed,failCount=failed;
+        Action<string,bool,string> assertCase=delegate(string name,bool ok,string detail){
+            if(ok){passCount++;report.Append("PASS ").Append(name).Append('\n');}
+            else{failCount++;report.Append("FAIL ").Append(name).Append(" [").Append(detail).Append("]\n");}
+        };
+        // 1. Direct context-aware conversion checks (no MainWindow, no clipboard).
+        string userLine="먼저 배당성장률(g) = 내부유보율(b) * ROE = 0.8 * 15% = 12%(0.12)이다.";
+        string tokenLine="*a* **b** _c_ `d` [e](f) <b>g</b>";
+        var fenceDoc=new ICSharpCode.AvalonEdit.Document.TextDocument("```text\n"+userLine+"\n"+tokenLine+"\n```\n"+tokenLine);
+        var uLine=fenceDoc.GetLineByNumber(2);
+        var tLine=fenceDoc.GetLineByNumber(3);
+        var outLine=fenceDoc.GetLineByNumber(5);
+
+        string plainUser=MarkdownPlainText.ConvertSelection(fenceDoc,uLine.Offset,uLine.Length,false);
+        assertCase("selcopy.direct.fence-user-plain",String.Equals(plainUser,userLine,StringComparison.Ordinal),"got="+Md2TxtEscape(plainUser));
+        string plainTokens=MarkdownPlainText.ConvertSelection(fenceDoc,tLine.Offset,tLine.Length,false);
+        assertCase("selcopy.direct.fence-tokens-plain",String.Equals(plainTokens,tokenLine,StringComparison.Ordinal),"got="+Md2TxtEscape(plainTokens));
+        string plainOutside=MarkdownPlainText.ConvertSelection(fenceDoc,outLine.Offset,outLine.Length,true);
+        assertCase("selcopy.direct.outside-tokens-plain",String.Equals(plainOutside,"a b c d e g",StringComparison.Ordinal),"got="+Md2TxtEscape(plainOutside));
+
+        // Spanning inside fence -> past closer -> outside Markdown.
+        string spanOutPlain=MarkdownPlainText.ConvertSelection(fenceDoc,tLine.Offset,outLine.EndOffset-tLine.Offset,false);
+        assertCase("selcopy.direct.span-fence-to-outside-plain",String.Equals(spanOutPlain,tokenLine+"\na b c d e g",StringComparison.Ordinal),"got="+Md2TxtEscape(spanOutPlain));
+
+        // Spanning outside -> past opener -> inside fence.
+        var openSpanDoc=new ICSharpCode.AvalonEdit.Document.TextDocument("outside *x*\n```text\n"+tokenLine+"\n```");
+        var osFirst=openSpanDoc.GetLineByNumber(1);
+        var osCode=openSpanDoc.GetLineByNumber(3);
+        string spanInPlain=MarkdownPlainText.ConvertSelection(openSpanDoc,osFirst.Offset,osCode.EndOffset-osFirst.Offset,true);
+        assertCase("selcopy.direct.span-outside-to-fence-plain",String.Equals(spanInPlain,"outside x\n"+tokenLine,StringComparison.Ordinal),"got="+Md2TxtEscape(spanInPlain));
+
+        // YAML front matter line with Markdown tokens.
+        string fmLine="title: *a* **b** _c_ `d` [e](f) <b>g</b>";
+        var fmDoc=new ICSharpCode.AvalonEdit.Document.TextDocument("---\n"+fmLine+"\n---\n\n*outside*");
+        var fmTarget=fmDoc.GetLineByNumber(2);
+        string fmPlain=MarkdownPlainText.ConvertSelection(fmDoc,fmTarget.Offset,fmTarget.Length,false);
+        assertCase("selcopy.direct.frontmatter-plain",String.Equals(fmPlain,fmLine,StringComparison.Ordinal),"got="+Md2TxtEscape(fmPlain));
+
+        // HTML <pre> multiline and single-line partial selections.
+        var preDoc=new ICSharpCode.AvalonEdit.Document.TextDocument("<pre>\n"+tokenLine+"\n</pre>\n<pre>"+tokenLine+"</pre>");
+        var preMulti=preDoc.GetLineByNumber(2);
+        string preMultiPlain=MarkdownPlainText.ConvertSelection(preDoc,preMulti.Offset,preMulti.Length,false);
+        assertCase("selcopy.direct.htmlpre-multiline-plain",String.Equals(preMultiPlain,tokenLine,StringComparison.Ordinal),"got="+Md2TxtEscape(preMultiPlain));
+        var preSingle=preDoc.GetLineByNumber(4);
+        int preInnerStart=preSingle.Offset+5;
+        string preSinglePlain=MarkdownPlainText.ConvertSelection(preDoc,preInnerStart,tokenLine.Length,false);
+        assertCase("selcopy.direct.htmlpre-singleline-plain",String.Equals(preSinglePlain,tokenLine,StringComparison.Ordinal),"got="+Md2TxtEscape(preSinglePlain));
+
+        // Inline code span cut in half (backtick and <code> tag) plus half-code + outside.
+        var inlineDoc=new ICSharpCode.AvalonEdit.Document.TextDocument("앞 `foo *bar* _baz_` 뒤 *out*\n<code>*x* &amp; y</code>");
+        var inLine1=inlineDoc.GetLineByNumber(1);
+        int innerCodeStart=inLine1.Offset+3;
+        string innerCodeTarget="foo *bar* _baz_";
+        string innerCodePlain=MarkdownPlainText.ConvertSelection(inlineDoc,innerCodeStart,innerCodeTarget.Length,true);
+        assertCase("selcopy.direct.inline-code-inner-plain",String.Equals(innerCodePlain,innerCodeTarget,StringComparison.Ordinal),"got="+Md2TxtEscape(innerCodePlain));
+        int halfStart=innerCodeStart+4; // "*bar* _baz_` 뒤 *out*"
+        string halfPlain=MarkdownPlainText.ConvertSelection(inlineDoc,halfStart,inLine1.EndOffset-halfStart,true);
+        assertCase("selcopy.direct.inline-code-half-to-outside-plain",String.Equals(halfPlain,"*bar* _baz_ 뒤 out",StringComparison.Ordinal),"got="+Md2TxtEscape(halfPlain));
+        var inLine2=inlineDoc.GetLineByNumber(2);
+        string htmlCodePlain=MarkdownPlainText.ConvertSelection(inlineDoc,inLine2.Offset+6,11,true); // "*x* &amp; y"
+        assertCase("selcopy.direct.html-code-inner-plain",String.Equals(htmlCodePlain,"*x* & y",StringComparison.Ordinal),"got="+Md2TxtEscape(htmlCodePlain));
+
+        // Table cell context: cut inline code with escaped pipe, trailing backslash, and multi-cell body row.
+        var tableDoc=new ICSharpCode.AvalonEdit.Document.TextDocument("| h1 | h2 |\n| --- | --- |\n| `a \\| *b*` | C:\\Users\\ |");
+        var tableRow=tableDoc.GetLineByNumber(3);
+        string tableRowText=tableDoc.GetText(tableRow.Offset,tableRow.Length);
+        int cellCodeStart=tableRow.Offset+tableRowText.IndexOf("a \\| *b*",StringComparison.Ordinal);
+        string cellCodePlain=MarkdownPlainText.ConvertSelection(tableDoc,cellCodeStart,8,true);
+        assertCase("selcopy.direct.table-cell-cut-code-pipe",String.Equals(cellCodePlain,"a | *b*",StringComparison.Ordinal),"got="+Md2TxtEscape(cellCodePlain));
+        int cellBsStart=tableRow.Offset+tableRowText.IndexOf("C:\\Users\\",StringComparison.Ordinal);
+        string cellBsPlain=MarkdownPlainText.ConvertSelection(tableDoc,cellBsStart,9,true);
+        assertCase("selcopy.direct.table-cell-trailing-backslash",String.Equals(cellBsPlain,"C:\\Users\\",StringComparison.Ordinal),"got="+Md2TxtEscape(cellBsPlain));
+        string multiCellPlain=MarkdownPlainText.ConvertSelection(tableDoc,tableRow.Offset+2,tableRow.Length-4,true);
+        assertCase("selcopy.direct.table-multicell-plain",String.Equals(multiCellPlain,"a | *b*\tC:\\Users\\",StringComparison.Ordinal),"got="+Md2TxtEscape(multiCellPlain));
+
+        // List item prefix extension & lazy blockquote continuation context.
+        var listQuoteDoc=new ICSharpCode.AvalonEdit.Document.TextDocument("- **항목**\n\n> 첫 줄\nlazy *둘째* 줄");
+        var listLine=listQuoteDoc.GetLineByNumber(1);
+        string listPlain=MarkdownPlainText.ConvertSelection(listQuoteDoc,listLine.Offset+2,listLine.Length-2,true);
+        assertCase("selcopy.direct.list-prefix-plain",String.Equals(listPlain,"- 항목",StringComparison.Ordinal),"got="+Md2TxtEscape(listPlain));
+        var lazyLine=listQuoteDoc.GetLineByNumber(4);
+        var lazyFlow=Markdown.ParseSelectionForRichCopy(listQuoteDoc,lazyLine.Offset,lazyLine.Length,true,16,"Malgun Gothic",Brushes.Black,false,"");
+        assertCase("selcopy.direct.lazy-quote-rtf-section",lazyFlow.Blocks.FirstBlock is System.Windows.Documents.Section,"first="+(lazyFlow.Blocks.FirstBlock==null?"null":lazyFlow.Blocks.FirstBlock.GetType().Name));
+
+        // 2. Both Basic (hideMarkers=true) and Live (hideMarkers=false) views through MainWindow's
+        //    real SourceCopying(new DataObject()) and ReadableSelectionText() (never touches clipboard).
+        bool oldLive=ProbeDefaults.Live;
+        MainWindow window=null;
+        try{
+            ProbeDefaults.Live=true;
+            window=new MainWindow {ShowInTaskbar=false,ShowActivated=false,Width=900,Height=700};
+            window.Show();window.Left=-20000;window.SetMode(true);LongLineBench.Idle();
+            string[] viewNames={"basic","live"};
+            bool[] viewHide={true,false};
+            for(int v=0;v<2;v++){
+                string tag="selcopy."+viewNames[v];
+                MainWindow.hideMarkers=viewHide[v];
+                window.UpdateLivePreview();LongLineBench.Idle();
+                bool hideOk=viewHide[v]?window.livePreview.Options.HideMarkers:(MarkdownLivePreview.Settings.HideMarkersFromEnvironment()||!window.livePreview.Options.HideMarkers);
+                assertCase(tag+".attached",window.LivePreviewAttached&&hideOk,"attached="+window.LivePreviewAttached);
+
+                // Fenced block + outside Markdown in one document.
+                string docText="---\n"+fmLine+"\n---\n\n```text\n"+userLine+"\n"+tokenLine+"\n```\n\n"+tokenLine;
+                window.SetText(docText);LongLineBench.Idle();
+                var doc=window.source.Document;
+
+                // a) Reported Korean formula line inside fence.
+                var dUser=doc.GetLineByNumber(6);
+                window.source.Select(dUser.Offset,dUser.Length);
+                var dataUser=new System.Windows.DataObject();
+                window.SourceCopying(window.source.TextArea,new System.Windows.DataObjectCopyingEventArgs(dataUser,false));
+                string rtfUser=dataUser.GetData(System.Windows.DataFormats.Rtf) as string;
+                string rtfUserText;bool rtfUserItalic,rtfUserBold,rtfUserMono;
+                InspectRtf(rtfUser,out rtfUserText,out rtfUserItalic,out rtfUserBold,out rtfUserMono);
+                assertCase(tag+".fence-user-rtf",rtfUser!=null&&String.Equals(rtfUserText,userLine,StringComparison.Ordinal)&&!rtfUserItalic&&rtfUserMono,"text="+Md2TxtEscape(rtfUserText)+" italic="+rtfUserItalic+" mono="+rtfUserMono);
+                assertCase(tag+".fence-user-md",String.Equals(MarkdownClipboard.Get(dataUser),userLine,StringComparison.Ordinal),"md="+Md2TxtEscape(MarkdownClipboard.Get(dataUser)??""));
+                assertCase(tag+".fence-user-readable",String.Equals(window.ReadableSelectionText(),userLine,StringComparison.Ordinal),"readable="+Md2TxtEscape(window.ReadableSelectionText()));
+
+                // b) Fence line with *a* **b** _c_ `d` [e](f) <b>g</b>.
+                var dTok=doc.GetLineByNumber(7);
+                window.source.Select(dTok.Offset,dTok.Length);
+                var dataTok=new System.Windows.DataObject();
+                window.SourceCopying(window.source.TextArea,new System.Windows.DataObjectCopyingEventArgs(dataTok,false));
+                string rtfTok=dataTok.GetData(System.Windows.DataFormats.Rtf) as string;
+                string rtfTokText;bool rtfTokItalic,rtfTokBold,rtfTokMono;
+                InspectRtf(rtfTok,out rtfTokText,out rtfTokItalic,out rtfTokBold,out rtfTokMono);
+                assertCase(tag+".fence-tokens-rtf",rtfTok!=null&&String.Equals(rtfTokText,tokenLine,StringComparison.Ordinal)&&!rtfTokItalic&&!rtfTokBold&&rtfTokMono,"text="+Md2TxtEscape(rtfTokText)+" italic="+rtfTokItalic+" bold="+rtfTokBold+" mono="+rtfTokMono);
+                assertCase(tag+".fence-tokens-readable",String.Equals(window.ReadableSelectionText(),tokenLine,StringComparison.Ordinal),"readable="+Md2TxtEscape(window.ReadableSelectionText()));
+
+                // c) Same text OUTSIDE fence (unchanged: formatted in RTF, stripped in plain).
+                var dOut=doc.GetLineByNumber(10);
+                window.source.Select(dOut.Offset,dOut.Length);
+                var dataOut=new System.Windows.DataObject();
+                window.SourceCopying(window.source.TextArea,new System.Windows.DataObjectCopyingEventArgs(dataOut,false));
+                string rtfOut=dataOut.GetData(System.Windows.DataFormats.Rtf) as string;
+                string rtfOutText;bool rtfOutItalic,rtfOutBold,rtfOutMono;
+                InspectRtf(rtfOut,out rtfOutText,out rtfOutItalic,out rtfOutBold,out rtfOutMono);
+                assertCase(tag+".outside-tokens-rtf",rtfOut!=null&&String.Equals(rtfOutText,"a b c d e g",StringComparison.Ordinal)&&rtfOutItalic&&rtfOutBold,"text="+Md2TxtEscape(rtfOutText)+" italic="+rtfOutItalic+" bold="+rtfOutBold);
+                assertCase(tag+".outside-tokens-readable",String.Equals(window.ReadableSelectionText(),"a b c d e g",StringComparison.Ordinal),"readable="+Md2TxtEscape(window.ReadableSelectionText()));
+
+                // d) Selection spanning fence + outside.
+                window.source.Select(dTok.Offset,dOut.EndOffset-dTok.Offset);
+                var dataSpan=new System.Windows.DataObject();
+                window.SourceCopying(window.source.TextArea,new System.Windows.DataObjectCopyingEventArgs(dataSpan,false));
+                string rtfSpan=dataSpan.GetData(System.Windows.DataFormats.Rtf) as string;
+                string rtfSpanText;bool rtfSpanItalic,rtfSpanBold,rtfSpanMono;
+                InspectRtf(rtfSpan,out rtfSpanText,out rtfSpanItalic,out rtfSpanBold,out rtfSpanMono);
+                assertCase(tag+".span-fence-outside-rtf",rtfSpan!=null&&rtfSpanText.Contains(tokenLine)&&rtfSpanText.Contains("a b c d e g")&&rtfSpanItalic&&rtfSpanMono,"text="+Md2TxtEscape(rtfSpanText));
+                assertCase(tag+".span-fence-outside-readable",String.Equals(window.ReadableSelectionText(),tokenLine+"\n\na b c d e g",StringComparison.Ordinal),"readable="+Md2TxtEscape(window.ReadableSelectionText()));
+
+                // e) Front matter line.
+                var dFm=doc.GetLineByNumber(2);
+                window.source.Select(dFm.Offset,dFm.Length);
+                var dataFm=new System.Windows.DataObject();
+                window.SourceCopying(window.source.TextArea,new System.Windows.DataObjectCopyingEventArgs(dataFm,false));
+                string rtfFm=dataFm.GetData(System.Windows.DataFormats.Rtf) as string;
+                string rtfFmText;bool rtfFmItalic,rtfFmBold,rtfFmMono;
+                InspectRtf(rtfFm,out rtfFmText,out rtfFmItalic,out rtfFmBold,out rtfFmMono);
+                assertCase(tag+".frontmatter-rtf",rtfFm!=null&&String.Equals(rtfFmText,fmLine,StringComparison.Ordinal)&&!rtfFmItalic&&!rtfFmBold,"text="+Md2TxtEscape(rtfFmText)+" italic="+rtfFmItalic+" bold="+rtfFmBold);
+                assertCase(tag+".frontmatter-readable",String.Equals(window.ReadableSelectionText(),fmLine,StringComparison.Ordinal),"readable="+Md2TxtEscape(window.ReadableSelectionText()));
+
+                // f) Finding #7: single table cell copied via Ctrl+Shift+C, Ctrl+C (RTF), and Ctrl+Shift+V
+                //    must render as InlineMarkdown (never block Markdown).
+                string tbl="| c1 | c2 | c3 | c4 | c5 | c6 | c7 |\n| --- | --- | --- | --- | --- | --- | --- |\n| --- | ``` | [TOC] | # Title | > quote | 3. item | **bold** |";
+                string[] cellTexts={"---","```","[TOC]","# Title","> quote","3. item","**bold**"};
+                string[] cellExpectedPlain={"---","```","[TOC]","# Title","> quote","3. item","bold"};
+                bool[] cellExpectBold={false,false,false,false,false,false,true};
+                // "3. item": plain paste shares TXT→MD's minimal-escape rule (TextMode MinimalLiteral, 2.5.4 behaviour):
+                // a line whose plain reading is unchanged stays unescaped, so an ordered-list-looking line is not escaped.
+                string[] cellExpectedPaste={"---","```","\\[TOC\\]","\\# Title","\\> quote","3. item","bold"};
+                for(int c=0;c<cellTexts.Length;c++){
+                    window.SetText(tbl);LongLineBench.Idle();
+                    var row3=window.source.Document.GetLineByNumber(3);
+                    string row3Text=window.source.Document.GetText(row3.Offset,row3.Length);
+                    int cellPos=row3.Offset+row3Text.IndexOf(cellTexts[c],StringComparison.Ordinal);
+                    window.source.Select(cellPos,cellTexts[c].Length);
+                    string readableCell=window.ReadableSelectionText();
+                    assertCase(tag+".cell-inline-readable-"+c,String.Equals(readableCell,cellExpectedPlain[c],StringComparison.Ordinal),"cell="+cellTexts[c]+" readable="+Md2TxtEscape(readableCell));
+                    var dataCell=new System.Windows.DataObject();
+                    window.SourceCopying(window.source.TextArea,new System.Windows.DataObjectCopyingEventArgs(dataCell,false));
+                    assertCase(tag+".cell-inline-kind-"+c,MarkdownClipboard.GetKind(dataCell)==MarkdownClipboard.PayloadKind.InlineMarkdown,"kind="+MarkdownClipboard.GetKind(dataCell));
+                    string rtfCell=dataCell.GetData(System.Windows.DataFormats.Rtf) as string;
+                    string rtfCellText;bool cItalic,cBold,cMono;
+                    InspectRtf(rtfCell,out rtfCellText,out cItalic,out cBold,out cMono);
+                    assertCase(tag+".cell-inline-rtf-"+c,rtfCell!=null&&String.Equals(rtfCellText,cellExpectedPlain[c],StringComparison.Ordinal)&&cBold==cellExpectBold[c],"cell="+cellTexts[c]+" rtf="+Md2TxtEscape(rtfCellText)+" bold="+cBold);
+                    window.SetText("");LongLineBench.Idle();
+                    window.source.Select(0,0);
+                    window.PasteData(dataCell,true);LongLineBench.Idle();
+                    string pastedCell=window.source.Document.Text.Replace("\r\n","\n");
+                    assertCase(tag+".cell-inline-plainpaste-"+c,String.Equals(pastedCell,cellExpectedPaste[c],StringComparison.Ordinal),"cell="+cellTexts[c]+" pasted="+Md2TxtEscape(pastedCell));
+                }
+
+                // g) Finding #9: literal text copied from TXT mode, fenced code, YAML front matter, <pre>,
+                //    and inline code interior carries PayloadKind.Literal so Ctrl+Shift+V preserves syntax
+                //    and "---" lines while Ctrl+V still pastes verbatim.
+                string literalSample="# header\n---\n**stars**\n> text";
+                string literalExpectedPlain="\\# header\n---\n\\*\\*stars\\*\\*\n\\> text";
+                // YAML front matter uses a non-delimiter body (a bare "---" line closes front matter by grammar).
+                string fmSample="# header\nkey: **stars**\n> text";
+                string fmExpectedPlain="\\# header\nkey: \\*\\*stars\\*\\*\n\\> text";
+                string[] literalKinds={"fence","frontmatter","pre"};
+                string[] literalSamples={literalSample,fmSample,literalSample};
+                string[] literalExpected={literalExpectedPlain,fmExpectedPlain,literalExpectedPlain};
+                string[] literalDocs={
+                    "```text\n"+literalSample+"\n```",
+                    "---\n"+fmSample+"\n---\nbody",
+                    "<pre>\n"+literalSample+"\n</pre>"
+                };
+                for(int k=0;k<literalKinds.Length;k++){
+                    window.SetText(literalDocs[k]);LongLineBench.Idle();
+                    string buf=window.source.Document.Text;
+                    string sample=literalSamples[k];
+                    int litPos=buf.IndexOf(sample,StringComparison.Ordinal);
+                    if(litPos<0){sample=sample.Replace("\n","\r\n");litPos=buf.IndexOf(sample,StringComparison.Ordinal);}
+                    window.source.Select(Math.Max(0,litPos),sample.Length);
+                    var dataLit=new System.Windows.DataObject();
+                    window.SourceCopying(window.source.TextArea,new System.Windows.DataObjectCopyingEventArgs(dataLit,false));
+                    assertCase(tag+".literal-"+literalKinds[k]+"-kind",MarkdownClipboard.GetKind(dataLit)==MarkdownClipboard.PayloadKind.Literal,"kind="+MarkdownClipboard.GetKind(dataLit));
+                    window.SetText("");LongLineBench.Idle();
+                    window.source.Select(0,0);
+                    window.PasteData(dataLit,true);LongLineBench.Idle();
+                    string plainGot=window.source.Document.Text.Replace("\r\n","\n");
+                    assertCase(tag+".literal-"+literalKinds[k]+"-plainpaste",String.Equals(plainGot,literalExpected[k],StringComparison.Ordinal),"got="+Md2TxtEscape(plainGot));
+                    window.SetText("");LongLineBench.Idle();
+                    window.source.Select(0,0);
+                    window.PasteData(dataLit,false);LongLineBench.Idle();
+                    string normalGot=window.source.Document.Text.Replace("\r\n","\n");
+                    assertCase(tag+".literal-"+literalKinds[k]+"-normalpaste",String.Equals(normalGot,literalSamples[k],StringComparison.Ordinal),"got="+Md2TxtEscape(normalGot));
+                }
+
+                // Inline code interior copy -> Ctrl+Shift+V keeps "**stars**" literal.
+                window.SetText("a `**stars**` b");LongLineBench.Idle();
+                window.source.Select(3,9);
+                var dataInCode=new System.Windows.DataObject();
+                window.SourceCopying(window.source.TextArea,new System.Windows.DataObjectCopyingEventArgs(dataInCode,false));
+                assertCase(tag+".literal-inlinecode-kind",MarkdownClipboard.GetKind(dataInCode)==MarkdownClipboard.PayloadKind.Literal,"kind="+MarkdownClipboard.GetKind(dataInCode));
+                window.SetText("");LongLineBench.Idle();
+                window.source.Select(0,0);
+                window.PasteData(dataInCode,true);LongLineBench.Idle();
+                string inlineGot=window.source.Document.Text.Replace("\r\n","\n");
+                assertCase(tag+".literal-inlinecode-plainpaste",String.Equals(inlineGot,"\\*\\*stars\\*\\*",StringComparison.Ordinal),"got="+Md2TxtEscape(inlineGot));
+
+                // TXT mode copy -> switch back to Markdown -> Ctrl+Shift+V preserves literal syntax and "---".
+                window.textMode=true;window.UpdateLivePreview();LongLineBench.Idle();
+                window.SetText(literalSample);LongLineBench.Idle();
+                window.source.Select(0,window.source.Document.TextLength);
+                var dataTxt=new System.Windows.DataObject();
+                window.SourceCopying(window.source.TextArea,new System.Windows.DataObjectCopyingEventArgs(dataTxt,false));
+                assertCase(tag+".literal-txt-kind",MarkdownClipboard.GetKind(dataTxt)==MarkdownClipboard.PayloadKind.Literal,"kind="+MarkdownClipboard.GetKind(dataTxt));
+                window.textMode=false;window.UpdateLivePreview();LongLineBench.Idle();
+                window.SetText("");LongLineBench.Idle();
+                window.source.Select(0,0);
+                window.PasteData(dataTxt,true);LongLineBench.Idle();
+                string txtGot=window.source.Document.Text.Replace("\r\n","\n");
+                assertCase(tag+".literal-txt-plainpaste",String.Equals(txtGot,literalExpectedPlain,StringComparison.Ordinal),"got="+Md2TxtEscape(txtGot));
+
+                // h) Sol r5 #6: mixed selection from inside a fence past its closer into prose carries
+                //    context-rendered plain text so Ctrl+Shift+V keeps literal asterisks inside the fence
+                //    and renders prose formatting outside.
+                string mixedDoc="```text\n*lit* **stars**\n```\n*prose* **bold**";
+                window.SetText(mixedDoc);LongLineBench.Idle();
+                string mixedBuf=window.source.Document.Text;
+                int mixedFrom=mixedBuf.IndexOf("*lit*",StringComparison.Ordinal);
+                window.source.Select(mixedFrom,mixedBuf.Length-mixedFrom);
+                var dataMix=new System.Windows.DataObject();
+                window.SourceCopying(window.source.TextArea,new System.Windows.DataObjectCopyingEventArgs(dataMix,false));
+                assertCase(tag+".mixed-fence-prose-stored-plain",String.Equals(MarkdownClipboard.GetPlainText(dataMix),"*lit* **stars**\nprose bold",StringComparison.Ordinal),"plain="+Md2TxtEscape(MarkdownClipboard.GetPlainText(dataMix)??"<null>"));
+                window.SetText("");LongLineBench.Idle();
+                window.source.Select(0,0);
+                window.PasteData(dataMix,true);LongLineBench.Idle();
+                string mixGot=window.source.Document.Text.Replace("\r\n","\n");
+                assertCase(tag+".mixed-fence-prose-plainpaste",String.Equals(mixGot,"\\*lit\\* \\*\\*stars\\*\\*\nprose bold",StringComparison.Ordinal),"got="+Md2TxtEscape(mixGot));
+            }
+
+            // #4: real PUA U+E000..U+E01F and U+FDD0 survive MD->TXT verbatim (not decoded to '!'/'~').
+            string puaInput="\uE000 \uE01F \\*esc\\* `\uE000 \\*` \uFDD0\uE000";
+            string puaPlain=MarkdownPlainText.Convert(puaInput);
+            assertCase("selcopy.direct.pua-e000-preserved",String.Equals(puaPlain,"\uE000 \uE01F *esc* \uE000 \\* \uFDD0\uE000",StringComparison.Ordinal),"got="+Md2TxtEscape(puaPlain));
+
+            // #9: YAML front matter containing literal ``` does not disable print reference scanning below.
+            var fmRefDoc=Markdown.Parse("---\nnote: |\n  ```\n---\n\nSee [ref].\n\n[ref]: https://example.com",16,"Malgun Gothic",Brushes.Black,false,"");
+            assertCase("selcopy.direct.frontmatter-fence-ref-link",HasHyperlink(fmRefDoc),"no hyperlink found");
+
+            // #11: linear StringBuilder accumulation for large multi-line selections and 256 KiB cap on ReadableSelectionText.
+            var manyLines=new StringBuilder(4000*32);
+            manyLines.Append("```text\n");
+            for(int ln=0;ln<3000;ln++)manyLines.Append("*line ").Append(ln).Append("* **k**\n");
+            manyLines.Append("```\n");
+            for(int ln=0;ln<1000;ln++)manyLines.Append("*p").Append(ln).Append("*\n");
+            var bigDoc=new ICSharpCode.AvalonEdit.Document.TextDocument(manyLines.ToString());
+            int bigFrom=8; // start inside fence
+            string bigPlain=MarkdownPlainText.ConvertSelection(bigDoc,bigFrom,bigDoc.TextLength-bigFrom,false);
+            assertCase("selcopy.direct.large-selection-linear",bigPlain.StartsWith("*line 0* **k**\n",StringComparison.Ordinal)&&bigPlain.EndsWith("\np999\n",StringComparison.Ordinal),"len="+bigPlain.Length);
+
+            var overCap=new StringBuilder(MarkdownClipboard.MaxCopyChars+4096);
+            while(overCap.Length<=MarkdownClipboard.MaxCopyChars+1024)overCap.Append("*a* ");
+            string overCapText=overCap.ToString();
+            window.SetText(overCapText);LongLineBench.Idle();
+            window.source.Select(0,window.source.Document.TextLength);
+            string overCapReadable=window.ReadableSelectionText();
+            assertCase("selcopy.direct.readable-over-cap-raw",overCapReadable.Length==window.source.Document.TextLength&&overCapReadable.StartsWith("*a* ",StringComparison.Ordinal),"len="+overCapReadable.Length+"/"+window.source.Document.TextLength);
+
+            // Tab-indented fence rules: Markdown.Parse, ScanReferences and MarkdownPlainText all reject leading tabs.
+            string tabFencePlain=MarkdownPlainText.Convert("\t```\n*a*\n\t```");
+            assertCase("selcopy.direct.tab-fence-not-code",String.Equals(tabFencePlain,"\t```\na\n\t```",StringComparison.Ordinal),"got="+Md2TxtEscape(tabFencePlain));
+            string tabClosePlain=MarkdownPlainText.Convert("```\n\t```\n*a*\n```");
+            assertCase("selcopy.direct.tab-fence-not-closer",String.Equals(tabClosePlain,"\t```\n*a*",StringComparison.Ordinal),"got="+Md2TxtEscape(tabClosePlain));
+            var tabRefDoc=Markdown.Parse("\t```\n[x]: https://example.com\n\t```\n[x]",16,"Malgun Gothic",Brushes.Black,false,"");
+            assertCase("selcopy.direct.tab-fence-ref-link",HasHyperlink(tabRefDoc),"no hyperlink found");
+
+            // Opus r6 #4: IsBlockCodeAt and ClassifySelection seed first-line state via BlockAt
+            // (reusing attached live BlockCache or DetachedBlockCache) and step only the selected lines.
+            var tailBuf=new StringBuilder(5200*24);
+            for(int ln=1;ln<=4980;ln++)tailBuf.Append("line ").Append(ln).Append(" *prose*\n");
+            tailBuf.Append("```text\n");          // line 4981
+            tailBuf.Append("*code* **lit**\n");   // line 4982
+            tailBuf.Append("```\n");              // line 4983
+            tailBuf.Append("<pre>\n");            // line 4984
+            tailBuf.Append("*pre* **lit**\n");    // line 4985
+            tailBuf.Append("</pre>\n");           // line 4986
+            tailBuf.Append("| c1 | c2 |\n");      // line 4987
+            tailBuf.Append("| --- | --- |\n");    // line 4988
+            tailBuf.Append("| *t1* | *t2* |\n");  // line 4989
+            tailBuf.Append("| *t3* | *t4* |\n");  // line 4990
+            tailBuf.Append("*end* **bold**");     // line 4991
+            string tailText=tailBuf.ToString();
+            var detachedTail=new ICSharpCode.AvalonEdit.Document.TextDocument(tailText);
+            var dFence=detachedTail.GetLineByNumber(4982);
+            var dPre=detachedTail.GetLineByNumber(4985);
+            var dTbl1=detachedTail.GetLineByNumber(4989);
+            var dTbl2=detachedTail.GetLineByNumber(4990);
+            var dEnd=detachedTail.GetLineByNumber(4991);
+
+            long scans0=MarkdownLivePreview.DiagDetachedBlockScans;
+            bool dFenceCode1=MarkdownPlainText.IsBlockCodeAt(detachedTail,dFence.Offset);
+            string dFenceCopy1=MarkdownPlainText.ConvertSelection(detachedTail,dFence.Offset,dFence.Length,false);
+            long scans1=MarkdownLivePreview.DiagDetachedBlockScans;
+            bool dFenceCode2=MarkdownPlainText.IsBlockCodeAt(detachedTail,dFence.Offset);
+            string dFenceCopy2=MarkdownPlainText.ConvertSelection(detachedTail,dFence.Offset,dFence.Length,false);
+            long scans2=MarkdownLivePreview.DiagDetachedBlockScans;
+            bool dPreCode=MarkdownPlainText.IsBlockCodeAt(detachedTail,dPre.Offset);
+            string dPreCopy=MarkdownPlainText.ConvertSelection(detachedTail,dPre.Offset,dPre.Length,false);
+            bool dEndCode=MarkdownPlainText.IsBlockCodeAt(detachedTail,dEnd.Offset);
+            string dEndCopy=MarkdownPlainText.ConvertSelection(detachedTail,dEnd.Offset,dEnd.Length,true);
+            long scans3=MarkdownLivePreview.DiagDetachedBlockScans;
+            string dTblCopy=MarkdownPlainText.ConvertSelection(detachedTail,dTbl1.Offset,dTbl2.EndOffset-dTbl1.Offset,true);
+            string dFenceCopy3=MarkdownPlainText.ConvertSelection(detachedTail,dFence.Offset,dFence.Length,false);
+            string dPreCopy2=MarkdownPlainText.ConvertSelection(detachedTail,dPre.Offset,dPre.Length,false);
+            string dEndCopy2=MarkdownPlainText.ConvertSelection(detachedTail,dEnd.Offset,dEnd.Length,true);
+            long scans4=MarkdownLivePreview.DiagDetachedBlockScans;
+
+            assertCase("selcopy.direct.blockat-detached-results",
+                dFenceCode1&&dFenceCode2&&dPreCode&&!dEndCode&&
+                String.Equals(dFenceCopy1,"*code* **lit**",StringComparison.Ordinal)&&
+                String.Equals(dFenceCopy2,"*code* **lit**",StringComparison.Ordinal)&&
+                String.Equals(dFenceCopy3,"*code* **lit**",StringComparison.Ordinal)&&
+                String.Equals(dPreCopy,"*pre* **lit**",StringComparison.Ordinal)&&
+                String.Equals(dPreCopy2,"*pre* **lit**",StringComparison.Ordinal)&&
+                String.Equals(dEndCopy,"end bold",StringComparison.Ordinal)&&
+                String.Equals(dEndCopy2,"end bold",StringComparison.Ordinal)&&
+                String.Equals(dTblCopy,"t1\tt2\nt3\tt4",StringComparison.Ordinal),
+                "fence="+Md2TxtEscape(dFenceCopy1)+" pre="+Md2TxtEscape(dPreCopy)+" end="+Md2TxtEscape(dEndCopy)+" tbl="+Md2TxtEscape(dTblCopy));
+            assertCase("selcopy.direct.blockat-detached-scans",
+                (scans1-scans0)==dFence.LineNumber&&
+                (scans2-scans1)==0&&
+                (scans3-scans2)==(dEnd.LineNumber-dFence.LineNumber)&&
+                (scans4-scans3)==0,
+                "s1="+(scans1-scans0)+" s2="+(scans2-scans1)+" s3="+(scans3-scans2)+" s4="+(scans4-scans3));
+
+            var fmSpanDoc=new ICSharpCode.AvalonEdit.Document.TextDocument("---\ntitle: *x*\n---\n\n*body*");
+            var fmL2=fmSpanDoc.GetLineByNumber(2);
+            var fmL5=fmSpanDoc.GetLineByNumber(5);
+            string fmSpanPlain=MarkdownPlainText.ConvertSelection(fmSpanDoc,fmL2.Offset,fmL5.EndOffset-fmL2.Offset,true);
+            assertCase("selcopy.direct.blockat-frontmatter-span",String.Equals(fmSpanPlain,"title: *x*\n---\n\nbody",StringComparison.Ordinal),"got="+Md2TxtEscape(fmSpanPlain));
+
+            window.SetText(tailText);LongLineBench.Idle();
+            var aDoc=window.source.Document;
+            var aFence=aDoc.GetLineByNumber(4982);
+            var aPre=aDoc.GetLineByNumber(4985);
+            var aEnd=aDoc.GetLineByNumber(4991);
+            long attScans0=MarkdownLivePreview.DiagDetachedBlockScans;
+            window.source.Select(aFence.Offset,aFence.Length);
+            var attFenceData=new System.Windows.DataObject();
+            window.SourceCopying(window.source.TextArea,new System.Windows.DataObjectCopyingEventArgs(attFenceData,false));
+            string attFenceReadable=window.ReadableSelectionText();
+            window.source.Select(aPre.Offset,aPre.Length);
+            var attPreData=new System.Windows.DataObject();
+            window.SourceCopying(window.source.TextArea,new System.Windows.DataObjectCopyingEventArgs(attPreData,false));
+            string attPreReadable=window.ReadableSelectionText();
+            window.source.Select(aEnd.Offset,aEnd.Length);
+            var attEndData=new System.Windows.DataObject();
+            window.SourceCopying(window.source.TextArea,new System.Windows.DataObjectCopyingEventArgs(attEndData,false));
+            string attEndReadable=window.ReadableSelectionText();
+            long attScans1=MarkdownLivePreview.DiagDetachedBlockScans;
+            assertCase("selcopy.attached.blockat-large-results",
+                window.LivePreviewAttached&&
+                String.Equals(attFenceReadable,"*code* **lit**",StringComparison.Ordinal)&&
+                String.Equals(attPreReadable,"*pre* **lit**",StringComparison.Ordinal)&&
+                String.Equals(attEndReadable,"end bold",StringComparison.Ordinal)&&
+                MarkdownClipboard.GetKind(attFenceData)==MarkdownClipboard.PayloadKind.Literal&&
+                MarkdownClipboard.GetKind(attPreData)==MarkdownClipboard.PayloadKind.Literal,
+                "attached="+window.LivePreviewAttached+" fence="+Md2TxtEscape(attFenceReadable)+" pre="+Md2TxtEscape(attPreReadable)+" end="+Md2TxtEscape(attEndReadable));
+            assertCase("selcopy.attached.blockat-large-zero-detached-scans",attScans1==attScans0,"delta="+(attScans1-attScans0));
+        }finally{
+            if(window!=null){
+                try{window.saved=window.text;window.savedTextMode=window.PlainText;window.Close();}catch(Exception){}
+            }
+            ProbeDefaults.Live=oldLive;
+        }
+        passed=passCount;failed=failCount;
+    }
+    static bool HasHyperlink(System.Windows.Documents.FlowDocument doc){
+        if(doc==null)return false;
+        return HasHyperlinkBlocks(doc.Blocks);
+    }
+    static bool HasHyperlinkBlocks(System.Windows.Documents.BlockCollection blocks){
+        foreach(System.Windows.Documents.Block block in blocks){
+            var p=block as System.Windows.Documents.Paragraph;
+            if(p!=null&&HasHyperlinkInlines(p.Inlines))return true;
+            var sec=block as System.Windows.Documents.Section;
+            if(sec!=null&&HasHyperlinkBlocks(sec.Blocks))return true;
+        }
+        return false;
+    }
+    static bool HasHyperlinkInlines(System.Windows.Documents.InlineCollection inlines){
+        foreach(System.Windows.Documents.Inline inline in inlines){
+            if(inline is System.Windows.Documents.Hyperlink)return true;
+            var span=inline as System.Windows.Documents.Span;
+            if(span!=null&&HasHyperlinkInlines(span.Inlines))return true;
+        }
+        return false;
+    }
+    static void InspectRtf(string rtf,out string plainText,out bool hasItalic,out bool hasBold,out bool hasConsolas){
+        plainText="";hasItalic=false;hasBold=false;hasConsolas=false;
+        if(String.IsNullOrEmpty(rtf))return;
+        var doc=new System.Windows.Documents.FlowDocument();
+        using(var stream=new MemoryStream(Encoding.ASCII.GetBytes(rtf))){
+            new System.Windows.Documents.TextRange(doc.ContentStart,doc.ContentEnd).Load(stream,System.Windows.DataFormats.Rtf);
+        }
+        plainText=new System.Windows.Documents.TextRange(doc.ContentStart,doc.ContentEnd).Text.Replace("\r\n","\n").Replace('\r','\n').TrimEnd('\n');
+        InspectRtfBlocks(doc.Blocks,ref hasItalic,ref hasBold,ref hasConsolas);
+    }
+    static void InspectRtfBlocks(System.Windows.Documents.BlockCollection blocks,ref bool hasItalic,ref bool hasBold,ref bool hasConsolas){
+        foreach(System.Windows.Documents.Block block in blocks){
+            var p=block as System.Windows.Documents.Paragraph;
+            if(p!=null){
+                if(p.FontStyle==System.Windows.FontStyles.Italic)hasItalic=true;
+                if(p.FontWeight.ToOpenTypeWeight()>=600)hasBold=true;
+                if(p.FontFamily!=null&&p.FontFamily.Source.IndexOf("Consolas",StringComparison.OrdinalIgnoreCase)>=0)hasConsolas=true;
+                InspectRtfInlines(p.Inlines,ref hasItalic,ref hasBold,ref hasConsolas);
+            }else if(block is System.Windows.Documents.Section){
+                InspectRtfBlocks(((System.Windows.Documents.Section)block).Blocks,ref hasItalic,ref hasBold,ref hasConsolas);
+            }
+        }
+    }
+    static void InspectRtfInlines(System.Windows.Documents.InlineCollection inlines,ref bool hasItalic,ref bool hasBold,ref bool hasConsolas){
+        foreach(System.Windows.Documents.Inline inline in inlines){
+            var run=inline as System.Windows.Documents.Run;
+            if(run!=null){
+                if(run.FontStyle==System.Windows.FontStyles.Italic)hasItalic=true;
+                if(run.FontWeight.ToOpenTypeWeight()>=600)hasBold=true;
+                if(run.FontFamily!=null&&run.FontFamily.Source.IndexOf("Consolas",StringComparison.OrdinalIgnoreCase)>=0)hasConsolas=true;
+            }else if(inline is System.Windows.Documents.Span){
+                var span=(System.Windows.Documents.Span)inline;
+                if(span.FontStyle==System.Windows.FontStyles.Italic)hasItalic=true;
+                if(span.FontWeight.ToOpenTypeWeight()>=600)hasBold=true;
+                if(span.FontFamily!=null&&span.FontFamily.Source.IndexOf("Consolas",StringComparison.OrdinalIgnoreCase)>=0)hasConsolas=true;
+                InspectRtfInlines(span.Inlines,ref hasItalic,ref hasBold,ref hasConsolas);
+            }
         }
     }
     static string Md2TxtSnippet(string value,int at){

@@ -311,6 +311,9 @@ static class MermaidEngine {
                 // exit. The thread field stays set while disposing, so no second engine can start on
                 // a live runtime; work that arrived meanwhile starts a fresh thread instead.
                 engine.Dispose();
+                // The measurer's caches are read only on this thread; an idle engine lets them go too.
+                widths.Clear();
+                faces.Clear();
                 lock (gate) {
                     thread = null;
                     if (waiting.Count > 0) EnsureEngineLocked();

@@ -89,7 +89,7 @@ internal static class MermaidAbuseProbe {
     }
     static void CloseWindow(MainWindow window){
         if(window==null)return;
-        try{window.FlushDocumentChanges();window.saved=window.text;window.recoveredDocument=false;window.CaptureTab();foreach(var document in window.documents){document.Saved=document.Text;document.Recovered=false;}window.Close();}catch(Exception){}
+        try{window.FlushDocumentChanges();window.saved=window.text;window.savedTextMode=window.PlainText;window.recoveredDocument=false;window.CaptureTab();foreach(var document in window.documents){document.Saved=document.Text;document.Recovered=false;}window.Close();}catch(Exception){}
     }
     static TextDocument Doc(MainWindow window){return window.source.Document;}
     // The caret is placed with a real column so it never rests on a fence row: in the basic view a caret on a

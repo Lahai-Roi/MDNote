@@ -232,13 +232,6 @@ internal static class MarkdownCommandsProbe {
         };
     }
 
-    // The localized forms the live host passes (T("링크") / T("제목")).
-    static Func<TextDocument, int, int, CommandResult> LinkLabel(string url, string placeholder) {
-        return delegate(TextDocument document, int start, int length) {
-            return MarkdownCommands.InsertLink(document, start, length, url, placeholder);
-        };
-    }
-
     static Func<TextDocument, int, int, CommandResult> TableHead(int columns, string header) {
         return delegate(TextDocument document, int start, int length) {
             return MarkdownCommands.InsertTable(document, start, 0, columns, header);
@@ -709,7 +702,10 @@ internal static class MarkdownCommandsProbe {
 
         // InsertLink.
         Add(cases, "link selection", "«text»", "[«text»](https://e)", Link("https://e"));
-        Add(cases, "link empty selection", "‸", "[«링크»](u)", Link("u"));
+        // 11-29 user: no selection writes the address itself as the link, the caret after it.
+        Add(cases, "link empty selection writes the address as an autolink", "a ‸b", "a <https://e.test/x>‸b", Link("https://e.test/x"));
+        Add(cases, "link empty selection without a scheme writes [address](address)", "‸", "[u](u)‸", Link("u"));
+        Add(cases, "link empty selection with a space escapes the target", "‸", "[a b](a%20b)‸", Link("a b"));
         Add(cases, "link escapes url", "«x»", "[«x»](a%20b%29c)", Link("a b)c"));
         Add(cases, "link multi-line selection becomes one link per line", "«a\nb»", "«[a](u)\n[b](u)»", Link("u"));
         Add(cases, "link CRLF document", "«a»\r\nb", "[«a»](u)\r\nb", Link("u"));
@@ -919,9 +915,66 @@ internal static class MarkdownCommandsProbe {
         Add(cases, "task toggle sees a tab after the box", "- [ ]\t«a»", "«a»", ListAs(ListKind.Task));
 
         // The inserted placeholder text follows the UI language (bughunt 16): the host passes
-        // T("링크") / T("제목") into the command.
-        Add(cases, "link placeholder follows the UI language", "‸", "[«Talk»](u)", LinkLabel("u", "Talk"));
+        // T("제목") into the command. (A link without a selection shows its address, user 11-29.)
         Add(cases, "table header follows the UI language", "‸", "| «Title1» | Title2 |\n|---|---|", TableHead(2, "Title"));
+
+        // Finding #1 (r8): literal "```" inside YAML front matter, <pre>, <table>, or $$ must not
+        // flip fence parity for commands or pair with real fenced blocks below.
+        Add(cases, "front matter literal fence does not pair with code block below",
+            "---\ncode: ```\n---\n\n```js\n«x»\n```",
+            "---\ncode: ```\n---\n\n«x»", CodeBlock(""));
+        Add(cases, "front matter literal fence does not mark paragraph below as code",
+            "---\ncode: ```\n---\n\n«paragraph»",
+            "---\ncode: ```\n---\n\n# «paragraph»", Heading(1));
+        Add(cases, "front matter literal fence is not removed by DeleteFenceBlock",
+            "---\n``‸`\n---\n\nparagraph",
+            null,
+            delegate(TextDocument document, int start, int length) {
+                return MarkdownCommands.DeleteFenceBlock(document, start);
+            });
+        Add(cases, "DeleteFenceBlock returns null when detached (raw/Live)",
+            "---\nx: ```\n---\n\n```\ncode\n``‸`",
+            null,
+            delegate(TextDocument document, int start, int length) {
+                return MarkdownCommands.DeleteFenceBlock(document, start);
+            });
+        Add(cases, "DeleteFenceBlock pairs real closer after front matter literal fence",
+            "---\nx: ```\n---\n\n```\ncode\n``‸`",
+            "---\nx: ```\n---\n\ncode‸",
+            delegate(TextDocument document, int start, int length) {
+                return MarkdownCommands.DeleteFenceBlock(document, start, false);
+            });
+        Add(cases, "pre block literal fence does not pair with code block below",
+            "<pre>\n```\n</pre>\n\n```\n«x»\n```",
+            "<pre>\n```\n</pre>\n\n«x»", CodeBlock(""));
+        Add(cases, "pre block literal fence leaves paragraph editable for list toggle",
+            "<pre>\n```\n</pre>\n\n«paragraph»",
+            "<pre>\n```\n</pre>\n\n- «paragraph»", ListAs(ListKind.Bullet));
+        Add(cases, "html table literal fence leaves BelowCodeBlock accurate for image drop",
+            "<table>\n<tr><td>\n```\n</td></tr>\n</table>\n\n```\nco‸de\n```",
+            "<table>\n<tr><td>\n```\n</td></tr>\n</table>\n\n```\ncode\n```\n![a](p.png)‸",
+            Image("p.png", "a"));
+        Add(cases, "display math literal fence does not pair with code block below",
+            "$$\n```\n$$\n\n```\n«x»\n```",
+            "$$\n```\n$$\n\n«x»", CodeBlock(""));
+        Add(cases, "RemoveSelectionWithFences returns null when detached (raw/Live)",
+            "<table>\n```\n</table>\n\n«```js\nbo»dy\n```",
+            null,
+            delegate(TextDocument document, int start, int length) {
+                return MarkdownCommands.RemoveSelectionWithFences(document, start, length);
+            });
+        Add(cases, "RemoveSelectionWithFences ignores literal fence inside pre block",
+            "<pre>\n«```\n</pre>\n\np»aragraph",
+            null,
+            delegate(TextDocument document, int start, int length) {
+                return MarkdownCommands.RemoveSelectionWithFences(document, start, length, false);
+            });
+        Add(cases, "RemoveSelectionWithFences pairs real fence after html table literal fence",
+            "<table>\n```\n</table>\n\n«```js\nbo»dy\n```",
+            "<table>\n```\n</table>\n\n‸dy",
+            delegate(TextDocument document, int start, int length) {
+                return MarkdownCommands.RemoveSelectionWithFences(document, start, length, false);
+            });
 
         return cases;
     }

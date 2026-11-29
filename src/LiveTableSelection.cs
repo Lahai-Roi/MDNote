@@ -23,6 +23,7 @@ namespace MDNote {
 internal sealed class LiveTableSelectionLayer : FrameworkElement {
     readonly TextArea textArea;
     readonly TextView textView;
+    TextDocument subscribedDocument;
     UIElement replaced;
     bool disposed;
 
@@ -46,8 +47,8 @@ internal sealed class LiveTableSelectionLayer : FrameworkElement {
         textView.ScrollOffsetChanged += Invalidate;
         textView.VisualLinesChanged += Invalidate;
         textArea.SelectionChanged += Invalidate;
-        TextDocument document = textView.Document;
-        if (document != null) document.Changed += DocumentChanged;
+        subscribedDocument = textView.Document;
+        if (subscribedDocument != null) subscribedDocument.Changed += DocumentChanged;
     }
 
     UIElement DetachStockLayer() {
@@ -80,8 +81,7 @@ internal sealed class LiveTableSelectionLayer : FrameworkElement {
         textView.ScrollOffsetChanged -= Invalidate;
         textView.VisualLinesChanged -= Invalidate;
         textArea.SelectionChanged -= Invalidate;
-        TextDocument document = textView.Document;
-        if (document != null) document.Changed -= DocumentChanged;
+        if (subscribedDocument != null) { subscribedDocument.Changed -= DocumentChanged; subscribedDocument = null; }
         UIElementCollection layers = textView.Layers;
         int index = layers.IndexOf(this);
         if (index < 0) return;

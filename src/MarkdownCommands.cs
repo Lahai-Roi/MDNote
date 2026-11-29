@@ -77,12 +77,6 @@ internal static class MarkdownCommands {
         internal int BodyStart;
     }
 
-    struct FenceMark {
-        internal char Character;
-        internal int Length;
-        internal bool TailBlank;
-    }
-
     // One touched line of a multi-line inline command.
     sealed class InlinePlan {
         internal int S;
@@ -471,8 +465,10 @@ internal static class MarkdownCommands {
             }
             string changed = projected.GetText(2, projected.TextLength - 2);
             // A projected code delimiter must not turn the real line start into a block fence.
-            FenceMark fence;
-            if (pieceStart == line.Offset && TryFenceMark(changed, out fence)) return null;
+            char fenceChar;
+            int fenceLength;
+            bool fenceTailBlank;
+            if (pieceStart == line.Offset && MarkdownLivePreview.TryReadFence(changed, out fenceChar, out fenceLength, out fenceTailBlank)) return null;
             if (changed != original) result.Add(pieceStart, original.Length, changed);
             if (first < 0) first = pieceStart + delta + a - 2;
             last = pieceStart + delta + b - 2;
@@ -1407,108 +1403,14 @@ internal static class MarkdownCommands {
         return "\n";
     }
 
-    static bool TryFenceMark(string text, out FenceMark mark) {
-        mark = new FenceMark();
-        int i = 0;
-        while (i < text.Length && i < 3 && text[i] == ' ') i++;
-        if (i >= text.Length) return false;
-        char c = text[i];
-        if (c != '`' && c != '~') return false;
-        int start = i;
-        while (i < text.Length && text[i] == c) i++;
-        int length = i - start;
-        if (length < 3) return false;
-        mark.Character = c;
-        mark.Length = length;
-        // A closing fence may be followed only by spaces or tabs. A marker run with text after it
-        // ("```text") is an opening fence or, inside a block, plain code: it never ends the block.
-        // The live parser's ReadFence and the probe's own line parser read the same rule.
-        mark.TailBlank = true;
-        for (; i < text.Length; i++) {
-            if (text[i] != ' ' && text[i] != '\t') { mark.TailBlank = false; break; }
-        }
-        return true;
-    }
-
     static bool IsFenceLine(TextDocument document, DocumentLine line) {
-        FenceMark mark;
-        return TryFenceMark(LineText(document, line), out mark);
+        return MarkdownLivePreview.BlockAt(document, line, false, MarkdownLivePreview.CommandBlockScanLimit).IsFenceLine;
     }
 
     static bool IsInsideCode(TextDocument document, DocumentLine line) {
-        if (IsFenceLine(document, line)) return true;
-        FenceMark open;
-        return OpenFenceBefore(document, line, out open);
-    }
-
-    // The fence that is open at `line`, read from the lines above it with IsInsideCode's rule.
-    // A fence starting more than 400 lines above answers "not inside", never a guess.
-    static bool OpenFenceBefore(TextDocument document, DocumentLine line, out FenceMark open) {
-        DocumentLine openLine;
-        return OpenFenceBefore(document, line, out open, out openLine);
-    }
-
-    // The same answer plus the line that opened the block, so a toggle-off can take that line
-    // apart. The scan is bounded like the one-argument form.
-    static bool OpenFenceBefore(TextDocument document, DocumentLine line, out FenceMark open, out DocumentLine openLine) {
-        open = new FenceMark();
-        openLine = null;
-        List<FenceMark> fences = new List<FenceMark>();
-        List<DocumentLine> fenceLines = new List<DocumentLine>();
-        DocumentLine current = line.PreviousLine;
-        int scanned = 0;
-        while (current != null && scanned < 400) {
-            FenceMark mark;
-            if (TryFenceMark(LineText(document, current), out mark)) { fences.Add(mark); fenceLines.Add(current); }
-            current = current.PreviousLine;
-            scanned++;
-        }
-        // The opening fence may be more than 400 lines above; the brief treats a
-        // limited scan as "not inside code" rather than guessing.
-        if (current != null) return false;
-        return SimulateFences(fences, fenceLines, out open, out openLine);
-    }
-
-    // The same answer read from the whole document above the line, with no 400-line bound. A key
-    // that takes a fence pair apart needs the true partner (a block longer than the bound, or one
-    // that starts far above, must not pair its closing fence with the next block's opener), and
-    // it runs only at a fence boundary, so the longer read is paid rarely. Lines that cannot start
-    // a fence are skipped without reading their text.
-    static bool OpenFenceAbove(TextDocument document, DocumentLine line, out FenceMark open, out DocumentLine openLine) {
-        List<FenceMark> fences = new List<FenceMark>();
-        List<DocumentLine> fenceLines = new List<DocumentLine>();
-        for (DocumentLine current = line.PreviousLine; current != null; current = current.PreviousLine) {
-            if (!MayStartFence(document, current)) continue;
-            FenceMark mark;
-            if (TryFenceMark(LineText(document, current), out mark)) { fences.Add(mark); fenceLines.Add(current); }
-        }
-        return SimulateFences(fences, fenceLines, out open, out openLine);
-    }
-
-    // `fences` lists the fence lines above a line nearest first. Reads them top down, as the
-    // parser does, and answers whether a block is still open at the line and which one.
-    static bool SimulateFences(List<FenceMark> fences, List<DocumentLine> fenceLines, out FenceMark open, out DocumentLine openLine) {
-        open = new FenceMark();
-        openLine = null;
-        bool inside = false;
-        FenceMark opened = new FenceMark();
-        DocumentLine openedLine = null;
-        for (int i = fences.Count - 1; i >= 0; i--) {
-            FenceMark mark = fences[i];
-            if (!inside) {
-                inside = true;
-                opened = mark;
-                openedLine = fenceLines[i];
-            } else if (mark.Character == opened.Character && mark.Length >= opened.Length && mark.TailBlank) {
-                inside = false;
-                openedLine = null;
-            }
-        }
-        if (inside) {
-            open = opened;
-            openLine = openedLine;
-        }
-        return inside;
+        if (document == null || line == null) return false;
+        MarkdownLivePreview.LineBlockInfo info = MarkdownLivePreview.BlockAt(document, line, false, MarkdownLivePreview.CommandBlockScanLimit);
+        return !info.StateKnown || info.InFence;
     }
 
     // The lines of a selection a block command may rewrite. Fenced code is literal text, so its
@@ -1518,24 +1420,15 @@ internal static class MarkdownCommands {
         List<DocumentLine> all = TouchedLines(document, start, length);
         List<DocumentLine> editable = new List<DocumentLine>();
         if (all.Count == 0) return editable;
-        FenceMark open;
-        bool inside = OpenFenceBefore(document, all[0], out open);
-        for (int i = 0; i < all.Count; i++) {
+        MarkdownLivePreview.LineBlockInfo firstInfo = MarkdownLivePreview.BlockAt(document, all[0], false, MarkdownLivePreview.CommandBlockScanLimit);
+        if (!firstInfo.StateKnown) return editable;
+        if (!firstInfo.InFence) editable.Add(all[0]);
+        MarkdownLivePreview.BlockState cur = firstInfo.After;
+        for (int i = 1; i < all.Count; i++) {
             DocumentLine line = all[i];
-            FenceMark mark;
-            if (TryFenceMark(LineText(document, line), out mark)) {
-                // The fence line itself is structure; it also opens or closes the block that the
-                // following lines of the selection belong to.
-                if (!inside) {
-                    inside = true;
-                    open = mark;
-                } else if (mark.Character == open.Character && mark.Length >= open.Length && mark.TailBlank) {
-                    inside = false;
-                }
-                continue;
-            }
-            if (inside) continue;
-            editable.Add(line);
+            MarkdownLivePreview.BlockState before = cur;
+            cur = MarkdownLivePreview.Step(document, line, before);
+            if (before.Fence == '\0' && cur.Fence == '\0') editable.Add(line);
         }
         return editable;
     }
@@ -1555,17 +1448,22 @@ internal static class MarkdownCommands {
             at = secondEnd;
         }
         builder.Append(text, at, text.Length - at);
-        FenceMark mark;
-        return TryFenceMark(builder.ToString(), out mark);
+        char fenceChar;
+        int fenceLength;
+        bool fenceTailBlank;
+        return MarkdownLivePreview.TryReadFence(builder.ToString(), out fenceChar, out fenceLength, out fenceTailBlank);
     }
 
     static bool TouchesCode(TextDocument document, int start, int length) {
         List<DocumentLine> lines = TouchedLines(document, start, length);
         if (lines.Count == 0) return false;
-        DocumentLine first = lines[0];
-        if (IsInsideCode(document, first)) return true;
-        for (int i = 0; i < lines.Count; i++) {
-            if (IsFenceLine(document, lines[i])) return true;
+        MarkdownLivePreview.LineBlockInfo firstInfo = MarkdownLivePreview.BlockAt(document, lines[0], false, MarkdownLivePreview.CommandBlockScanLimit);
+        if (!firstInfo.StateKnown || firstInfo.InFence) return true;
+        MarkdownLivePreview.BlockState cur = firstInfo.After;
+        for (int i = 1; i < lines.Count; i++) {
+            MarkdownLivePreview.BlockState before = cur;
+            cur = MarkdownLivePreview.Step(document, lines[i], before);
+            if (before.Fence != '\0' || cur.Fence != '\0') return true;
         }
         return false;
     }
@@ -1573,32 +1471,20 @@ internal static class MarkdownCommands {
     // The insert point for a picture whose caret is in a fenced block (its fences included): the
     // end of the block's closing fence line, with `prefix` the line break that starts the
     // picture's own line there. -1 when the caret's block has no closing fence within the
-    // bounded scan (a block left open to the document's end) or the caret is in no block at all.
-    // The scans are the ones RemoveCodeBlock uses, bounded at 400 lines each way.
+    // bounded scan (a block left open to the document's end or exceeding CommandBlockScanLimit)
+    // or the caret is in no fenced block at all.
     static int BelowCodeBlock(TextDocument document, int caret, out string prefix) {
         prefix = string.Empty;
         if (caret < 0 || caret > document.TextLength) return -1;
         DocumentLine line = document.GetLineByOffset(caret);
         DocumentLine opener;
-        FenceMark open = new FenceMark();
-        if (IsFenceLine(document, line) && !OpenFenceBefore(document, line, out open)) {
-            opener = line;
-            TryFenceMark(LineText(document, line), out open);
-        } else if (!OpenFenceBefore(document, line, out open, out opener)) return -1;
-        if (opener == null) return -1;
-        DocumentLine current = opener.NextLine;
-        int scanned = 0;
-        while (current != null && scanned < 400) {
-            FenceMark mark;
-            if (TryFenceMark(LineText(document, current), out mark)
-                && mark.Character == open.Character && mark.Length >= open.Length && mark.TailBlank) {
-                prefix = NewlineFor(document, current);
-                return current.EndOffset;
-            }
-            current = current.NextLine;
-            scanned++;
-        }
-        return -1;
+        char fenceChar;
+        int fenceLength;
+        DocumentLine closer;
+        if (MarkdownLivePreview.TryFencePair(document, line, MarkdownLivePreview.CommandBlockScanLimit, out opener, out fenceChar, out fenceLength, out closer)
+            != MarkdownLivePreview.FenceStatus.Closed) return -1;
+        prefix = NewlineFor(document, closer);
+        return closer.EndOffset;
     }
 
     #region InlineSegments
@@ -2811,43 +2697,21 @@ internal static class MarkdownCommands {
     // The block a fence line belongs to: the opener it is (or the opener above it) and the
     // matching closing fence below. False when the line is not inside any block and is no fence,
     // when it is only a code line that starts with a marker run inside some other block, or when
-    // no closer follows (a fence still being typed). The fence grammar is RemoveCodeBlock's own;
-    // the reads are not bounded, so the partner is the true one (see OpenFenceAbove).
-    static bool FindFencePair(TextDocument document, DocumentLine line, out DocumentLine opener, out FenceMark open, out DocumentLine closer) {
-        opener = null;
-        closer = null;
-        open = new FenceMark();
-        DocumentLine openLine;
-        FenceMark above;
-        bool inside = OpenFenceAbove(document, line, out above, out openLine);
-        if (inside) {
-            open = above;
-            opener = openLine;
-        } else if (IsFenceLine(document, line)) {
-            // A fence line outside any block is an opener.
-            opener = line;
-            TryFenceMark(LineText(document, line), out open);
-        } else {
-            return false;
-        }
-        if (opener == null) return false;
-        for (DocumentLine current = opener.NextLine; current != null; current = current.NextLine) {
-            if (!MayStartFence(document, current)) continue;
-            FenceMark mark;
-            if (TryFenceMark(LineText(document, current), out mark)
-                && mark.Character == open.Character && mark.Length >= open.Length && mark.TailBlank) {
-                closer = current;
-                return true;
-            }
-        }
-        return false;
+    // Resolves the closed fenced block that `line` opens, closes, or sits inside, using MarkdownCodeMap's
+    // shared block state (BlockCache when live, bounded StepBlock walk when detached). Returns false when
+    // `line` is not in a fence, the fence is unclosed, or CommandBlockScanLimit is exceeded.
+    static bool FindFencePair(TextDocument document, DocumentLine line, out DocumentLine opener, out DocumentLine closer) {
+        char fenceChar;
+        int fenceLength;
+        return MarkdownLivePreview.TryFencePair(document, line, MarkdownLivePreview.CommandBlockScanLimit, out opener, out fenceChar, out fenceLength, out closer)
+            == MarkdownLivePreview.FenceStatus.Closed;
     }
 
     // Toggle-off for the code button: one complete fenced block around the caret or selection
     // loses its two fence lines (with their own line endings) and keeps every content line
     // byte for byte, as one command. A caret or selection that reaches outside the block, or a
-    // block whose closing fence the bounded scan cannot find, declines so the press cannot cut
-    // another block or a paragraph open. The lines around the caret are the only ones read.
+    // block whose closing fence cannot be found, declines so the press cannot cut
+    // another block or a paragraph open.
     static CommandResult RemoveCodeBlock(TextDocument document, int selectionStart, int selectionLength) {
         int selectionEnd = selectionStart + selectionLength;
         // 11-01 user: a mouse drag over the whole block also takes the empty line around it; the
@@ -2861,9 +2725,8 @@ internal static class MarkdownCommands {
         }
         DocumentLine first = document.GetLineByOffset(selectionStart);
         DocumentLine opener;
-        FenceMark open;
         DocumentLine closer;
-        if (!FindFencePair(document, first, out opener, out open, out closer)) return null;
+        if (!FindFencePair(document, first, out opener, out closer)) return null;
         if (selectionStart < opener.Offset) return null;
         int blockEnd = closer.Offset + closer.TotalLength;
         if (selectionEnd > blockEnd) return null;
@@ -2889,14 +2752,17 @@ internal static class MarkdownCommands {
     }
 
     // The key-side rule (11-06 forum report: the closing ``` could not be deleted): a fence pair
-    // is one structure, so a Backspace/Delete that would join a fence line with its neighbour or
-    // shorten its marker run takes BOTH fence lines and keeps every other line as ordinary text
-    // (the same text change the toolbar toggle-off makes). No lone fence is left behind to turn
-    // the rest of the document into code, and no key is silently swallowed. Null when the fence
-    // near the caret has no partner (an opening fence still being typed, shown as source), so the
-    // ordinary character delete runs there.
+    // is one structure in Basic view (HideMarkers), so a Backspace/Delete that would join a fence
+    // line with its neighbour or shorten its marker run takes BOTH fence lines and keeps every other
+    // line as ordinary text (the same text change the toolbar toggle-off makes). Live and raw (원문)
+    // views edit the source as-is and return null here.
     internal static CommandResult DeleteFenceBlock(TextDocument document, int offset) {
+        return DeleteFenceBlock(document, offset, true);
+    }
+
+    internal static CommandResult DeleteFenceBlock(TextDocument document, int offset, bool requireBasicView) {
         if (document == null || offset < 0 || offset > document.TextLength) return null;
+        if (requireBasicView && !MarkdownLivePreview.IsBasicView(document)) return null;
         DocumentLine line = document.GetLineByOffset(offset);
         int column = offset - line.Offset;
         // The line the key would damage: Backspace at a line start writes the line into the one
@@ -2914,9 +2780,8 @@ internal static class MarkdownCommands {
         }
         if (fence == null) return null;
         DocumentLine opener;
-        FenceMark open;
         DocumentLine closer;
-        if (!FindFencePair(document, fence, out opener, out open, out closer)) return null;
+        if (!FindFencePair(document, fence, out opener, out closer)) return null;
         CommandResult result = new CommandResult();
         AddFencePairRemoval(document, opener, closer, result);
         result.SelectionStart = MapCaretAfterEdits(result.Edits, offset);
@@ -2928,12 +2793,8 @@ internal static class MarkdownCommands {
     // True when this line is one end (opener or closer) of a closed block. A code line inside a
     // block may start with "```" too; it is not structure and a key may edit it freely.
     static bool IsFenceEnd(TextDocument document, DocumentLine line) {
-        if (line == null || !IsFenceLine(document, line)) return false;
-        DocumentLine opener;
-        FenceMark open;
-        DocumentLine closer;
-        if (!FindFencePair(document, line, out opener, out open, out closer)) return false;
-        return Object.ReferenceEquals(line, opener) || Object.ReferenceEquals(line, closer);
+        if (line == null) return false;
+        return MarkdownLivePreview.BlockAt(document, line, true, MarkdownLivePreview.CommandBlockScanLimit).IsHiddenFence;
     }
 
     // The two fence lines of a pair as one removal: each line takes its own line break. A closer
@@ -2958,31 +2819,71 @@ internal static class MarkdownCommands {
     // so the editor's own delete runs unchanged; a whole-block selection is ordinary text too,
     // because both fences are already inside it.
     internal static CommandResult RemoveSelectionWithFences(TextDocument document, int selectionStart, int selectionLength) {
+        return RemoveSelectionWithFences(document, selectionStart, selectionLength, true);
+    }
+
+    internal static CommandResult RemoveSelectionWithFences(TextDocument document, int selectionStart, int selectionLength, bool requireBasicView) {
         if (!Validate(document, selectionStart, selectionLength) || selectionLength <= 0) return null;
+        if (requireBasicView && !MarkdownLivePreview.IsBasicView(document)) return null;
         int start = selectionStart;
         int end = selectionStart + selectionLength;
         // Ctrl+A and any other whole-document selection already hold every fence.
         if (start == 0 && end >= document.TextLength) return null;
-        List<SourceEdit> removals = new List<SourceEdit>();
         DocumentLine first = document.GetLineByOffset(start);
         DocumentLine last = document.GetLineByOffset(end - 1);
+        // Zero-allocation pre-check across touched lines: selections with no fence-shaped line
+        // skip the upward block-state resolution.
+        bool anyFenceShape = false;
         for (DocumentLine line = first; line != null; line = line.NextLine) {
-            // The line's text, not its line break: the selection has to hold the marker
-            // characters, and a selection that ends at a line's start is not on that line.
-            if (end > line.Offset && start < line.EndOffset && MayStartFence(document, line)) {
+            if (end > line.Offset && start < line.EndOffset) {
+                char probeFence = '\0';
+                int probeLength = 0;
+                bool isFenceShape;
+                MarkdownLivePreview.StepFence(document, line, ref probeFence, ref probeLength, out isFenceShape);
+                if (isFenceShape) { anyFenceShape = true; break; }
+            }
+            if (Object.ReferenceEquals(line, last)) break;
+        }
+        if (!anyFenceShape) return null;
+        MarkdownLivePreview.LineBlockInfo firstInfo = MarkdownLivePreview.BlockAt(document, first, false, MarkdownLivePreview.CommandBlockScanLimit);
+        if (!firstInfo.StateKnown) return null;
+        List<SourceEdit> removals = new List<SourceEdit>();
+        MarkdownLivePreview.BlockState curAfter = firstInfo.Before;
+        for (DocumentLine line = first; line != null; line = line.NextLine) {
+            MarkdownLivePreview.BlockState before = curAfter;
+            MarkdownLivePreview.BlockState after = Object.ReferenceEquals(line, first)
+                ? firstInfo.After
+                : MarkdownLivePreview.Step(document, line, before);
+            curAfter = after;
+            if (before.Fence != '\0' && after.Fence == '\0') {
+                DocumentLine opener = before.FenceStart;
+                bool openerTouched = opener != null && end > opener.Offset && start < opener.EndOffset;
+                bool closerTouched = end > line.Offset && start < line.EndOffset;
+                if (opener != null && (openerTouched || closerTouched) && !(opener.Offset >= start && line.EndOffset <= end)) {
+                    AddFenceLineRemoval(document, opener, removals);
+                    AddFenceLineRemoval(document, line, removals);
+                }
+            }
+            if (Object.ReferenceEquals(line, last)) break;
+        }
+        if (curAfter.Fence != '\0' && curAfter.FenceStart != null) {
+            DocumentLine openLine = curAfter.FenceStart;
+            if (end > openLine.Offset && start < openLine.EndOffset) {
                 DocumentLine opener;
-                FenceMark open;
+                char fenceChar;
+                int fenceLength;
                 DocumentLine closer;
-                if (FindFencePair(document, line, out opener, out open, out closer)
-                    && (Object.ReferenceEquals(line, opener) || Object.ReferenceEquals(line, closer))
+                if (MarkdownLivePreview.TryFencePair(document, last, MarkdownLivePreview.CommandBlockScanLimit, out opener, out fenceChar, out fenceLength, out closer)
+                    == MarkdownLivePreview.FenceStatus.Closed
+                    && opener != null
                     && !(opener.Offset >= start && closer.EndOffset <= end)) {
                     AddFenceLineRemoval(document, opener, removals);
                     AddFenceLineRemoval(document, closer, removals);
                 }
             }
-            if (Object.ReferenceEquals(line, last)) break;
         }
         if (removals.Count == 0) return null;
+        removals.Sort(delegate(SourceEdit a, SourceEdit b) { return a.Offset.CompareTo(b.Offset); });
         removals.Add(new SourceEdit(start, selectionLength, string.Empty));
         removals.Sort(delegate(SourceEdit a, SourceEdit b) { return a.Offset.CompareTo(b.Offset); });
         CommandResult result = new CommandResult();
@@ -3002,18 +2903,6 @@ internal static class MarkdownCommands {
         result.SelectionLength = 0;
         result.SortEdits();
         return result;
-    }
-
-    // Only lines that can begin with a fence marker read their text for the pair scan: a large
-    // selection asks this cheap question of every line and materializes almost none of them.
-    static bool MayStartFence(TextDocument document, DocumentLine line) {
-        int at = line.Offset;
-        int end = line.EndOffset;
-        int spaces = 0;
-        while (at < end && spaces < 3 && document.GetCharAt(at) == ' ') { at++; spaces++; }
-        if (at >= end) return false;
-        char c = document.GetCharAt(at);
-        return c == '`' || c == '~';
     }
 
     static void AddFenceLineRemoval(TextDocument document, DocumentLine line, List<SourceEdit> removals) {
@@ -3043,13 +2932,19 @@ internal static class MarkdownCommands {
     #endregion
 
     #region InsertLink
-    internal static CommandResult InsertLink(TextDocument document, int selectionStart, int selectionLength, string url) {
-        return InsertLink(document, selectionStart, selectionLength, url, null);
+    // The Markdown for an address shown as itself (user 11-29: a link inserted without a selection
+    // and a web address pasted at a caret show the address, not a "링크" placeholder). An angle
+    // autolink "<address>" when the address is one (scheme or email, no space or "<"), otherwise
+    // "[address](address)" with the label escaped and the target escaped ("(" as %28 so the link
+    // syntax cannot end early). Single owner for the dialog and the paste.
+    internal static string AddressLink(string url) {
+        string address = url == null ? "" : url.Trim();
+        string angle = "<" + address + ">";
+        if (address.Length > 0 && MarkdownPlainText.AutolinkEnd(angle, 0) == angle.Length) return angle;
+        return "[" + EscapeLinkLabel(address) + "](" + EscapeUrl(address.Replace("(", "%28")) + ")";
     }
 
-    // placeholder is the host's localized "Link" label (T("링크")); null keeps the default, so the
-    // existing probes and tests are unchanged.
-    internal static CommandResult InsertLink(TextDocument document, int selectionStart, int selectionLength, string url, string placeholder) {
+    internal static CommandResult InsertLink(TextDocument document, int selectionStart, int selectionLength, string url) {
         if (!Validate(document, selectionStart, selectionLength)) return null;
         // A link around a fence line would replace its marker run and unbalance the block; the
         // block commands use the same guard.
@@ -3059,15 +2954,16 @@ internal static class MarkdownCommands {
         // the source; the command declines there instead of writing a link that renders
         // differently in each view.
         if (SelectionTouchesInlineCode(document, selectionStart, selectionLength)) return null;
-        string label = String.IsNullOrEmpty(placeholder) ? "링크" : placeholder;
         string target = EscapeUrl(url);
         CommandResult result = new CommandResult();
         if (selectionLength == 0) {
             // Structure (a delimiter row, a setext underline, a rule) is not a place for a link.
             if (!CaretInEditableText(document, selectionStart)) return null;
-            result.Add(selectionStart, 0, "[" + label + "](" + target + ")");
-            result.SelectionStart = selectionStart + 1;
-            result.SelectionLength = label.Length;
+            // No selection: the address itself is the link text, the caret goes after it.
+            string link = AddressLink(url);
+            result.Add(selectionStart, 0, link);
+            result.SelectionStart = selectionStart + link.Length;
+            result.SelectionLength = 0;
             result.SortEdits();
             return result;
         }
@@ -3096,7 +2992,8 @@ internal static class MarkdownCommands {
 
     static string EscapeUrl(string url) {
         string value = url ?? string.Empty;
-        return value.Replace(")", "%29").Replace(" ", "%20");
+        // An unbalanced "(" also ends a CommonMark link destination, so it is encoded like ")" (2.6.0).
+        return value.Replace("(", "%28").Replace(")", "%29").Replace(" ", "%20");
     }
 
     // A selected label's own "[" and "]" would end the label early ("a]b" became "[a]b](u)", which

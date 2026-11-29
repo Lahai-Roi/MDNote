@@ -10,28 +10,73 @@ namespace MDNote {
 // One command = one compound history entry; the editor's own undo stack stays disabled.
 public partial class MainWindow {
     bool LiveFormat {get{return CodeMode&&!PlainText&&editing&&!documentOperationBusy&&source!=null&&source.Visibility==System.Windows.Visibility.Visible;}}
+    sealed class LivePromptTarget {
+        internal DocumentTab Tab;
+        internal int SwitchGeneration;
+        internal SourceEditor Editor;
+        internal TextDocument Document;
+        internal object Version;
+        internal int SelectionStart;
+        internal int SelectionLength;
+    }
+    LivePromptTarget CaptureLivePromptTarget(){
+        if(!LiveFormat||activeDocument==null||source==null||source.Document==null)return null;
+        return new LivePromptTarget {
+            Tab=activeDocument,
+            SwitchGeneration=tabSwitchGeneration,
+            Editor=source,
+            Document=source.Document,
+            Version=source.Document.Version,
+            SelectionStart=source.SelectionStart,
+            SelectionLength=source.SelectionLength
+        };
+    }
+    bool IsLivePromptTargetCurrent(LivePromptTarget target,bool requireUnchangedVersion){
+        if(target==null||target.Tab==null||target.Editor==null||target.Document==null)return false;
+        if(!LiveFormat)return false;
+        if(target.SwitchGeneration!=tabSwitchGeneration)return false;
+        if(!documents.Contains(target.Tab)||!Object.ReferenceEquals(target.Tab,activeDocument))return false;
+        if(!Object.ReferenceEquals(target.Editor,source)||!Object.ReferenceEquals(target.Document,source.Document))return false;
+        if(requireUnchangedVersion&&target.Version!=null&&!Object.ReferenceEquals(target.Version,source.Document.Version))return false;
+        return !requireUnchangedVersion||(target.SelectionStart>=0&&target.SelectionLength>=0&&target.SelectionStart+target.SelectionLength<=target.Document.TextLength);
+    }
+    void ExecuteLiveCommandCore(TextDocument document,int selectionStart,int selectionLength,Func<TextDocument,int,int,CommandResult> command){
+        try{
+            FlushDocumentChanges();
+            CommandResult result=command(document,selectionStart,selectionLength);
+            if(result!=null)ApplyCommandResult(result);
+            source.Focus();
+            // A caret-only toggle on a run's inner closing edge stepped past the closer: the style
+            // ends here, so the next character is written outside and the button goes off.
+            // Inline code keeps its own documented edge rule (typing at a basic-mode code end goes inside, button off): not recorded.
+            if(result!=null&&!String.IsNullOrEmpty(result.SteppedPast)&&result.SteppedPast!="`"&&LivePreviewAttached&&livePreview!=null&&source!=null&&source.SelectionLength==0){
+                livePreview.NoteStyleEnded(source.CaretIndex,result.SteppedPast);
+                ApplyPendingImeStyle();
+                UpdateTools();
+                if(ImeTrace.Enabled)ImeTrace.Write("style ended "+result.SteppedPast+" at="+source.CaretIndex);
+            }
+        }catch(Exception ex){ReportCommandFailure(ex);}
+    }
     bool RunLiveCommand(Func<TextDocument,int,int,CommandResult> command){
         if(!LiveFormat)return false;
         // The command reads the selection only after a pending IME commit has landed (#7).
         var owner=source;var document=owner.Document;
         try{owner.RunAfterComposition(delegate{
             if(!LiveFormat||!Object.ReferenceEquals(owner,source)||!Object.ReferenceEquals(document,source.Document))return;
-            try{
-                FlushDocumentChanges();
-                CommandResult result=command(document,source.SelectionStart,source.SelectionLength);
-                if(result!=null)ApplyCommandResult(result);
-                source.Focus();
-                // A caret-only toggle on a run's inner closing edge stepped past the closer: the style
-                // ends here, so the next character is written outside and the button goes off.
-                // Inline code keeps its own documented edge rule (typing at a basic-mode code end goes inside, button off): not recorded.
-                if(result!=null&&!String.IsNullOrEmpty(result.SteppedPast)&&result.SteppedPast!="`"&&LivePreviewAttached&&livePreview!=null&&source!=null&&source.SelectionLength==0){
-                    livePreview.NoteStyleEnded(source.CaretIndex,result.SteppedPast);
-                    ApplyPendingImeStyle();
-                    UpdateTools();
-                    if(ImeTrace.Enabled)ImeTrace.Write("style ended "+result.SteppedPast+" at="+source.CaretIndex);
-                }
-            }catch(Exception ex){ReportCommandFailure(ex);}
+            ExecuteLiveCommandCore(document,source.SelectionStart,source.SelectionLength,command);
         });}catch(Exception ex){ReportCommandFailure(ex);}
+        return true;
+    }
+    bool RunLiveCommandOnTarget(LivePromptTarget target,Func<TextDocument,int,int,CommandResult> command){
+        if(!IsLivePromptTargetCurrent(target,true))return false;
+        if(target.Editor.ImeBusy){
+            try{target.Editor.RunAfterComposition(delegate{
+                if(!IsLivePromptTargetCurrent(target,true))return;
+                ExecuteLiveCommandCore(target.Document,target.SelectionStart,target.SelectionLength,command);
+            });}catch(Exception ex){ReportCommandFailure(ex);}
+            return true;
+        }
+        ExecuteLiveCommandCore(target.Document,target.SelectionStart,target.SelectionLength,command);
         return true;
     }
     static void ReportCommandFailure(Exception error){System.Diagnostics.Trace.TraceError("MDNote command rejected: {0}: {1}",error.GetType().Name,error.Message);}
@@ -344,16 +389,13 @@ public partial class MainWindow {
     // inside fenced code is inserted verbatim (no escaping). One paste = one history entry.
     bool LivePaste(System.Windows.IDataObject data,bool plain,string value){
         if(!LiveFormat)return false;
-        /* Basic view: a hidden fence line is structure. A paste over a selection that holds only one fence of a block is swallowed, or the partner fence would be left behind (the typing, Delete and Cut rule). */
-        if(LivePreviewAttached&&livePreview!=null&&livePreview.SelectionBreaksFence())return true;
-        /* A paste at a caret inside a table cell belongs at that caret. The hidden-marker paste snap
-           pulls a caret on a closing bold, span or backtick run's outer edge back inside the pair so pasted text
-           keeps the style, while the cell command below reads the selection before it inserts. When the
-           snap moved a caret that is a valid position in the cell's own text (other than a closer edge
-           kept by the rule below), put it back so the paste lands on the spot the user's caret was on. */
+        /* A paste at a caret inside a table cell belongs at that caret. The single guarded paste
+           pre-check enforces the fence-pair and table-delimiter invariants and widens hidden marker
+           endpoints / snaps the caret (PrepareHiddenPasteSelection). When the snap moved a caret
+           that is a valid position in the cell's own text (other than a closer edge kept by the
+           rule below), put it back so the paste lands on the spot the user's caret was on. */
         int pasteStart=source.SelectionStart,pasteLength=source.SelectionLength;
-        /* Ctrl+V does not go through ApplicationCommands.Paste, so the hidden-marker step runs here: an endpoint inside a marker moves to its edge. The pairs the selection cuts are not widened any more (2.3.1 D1); the markers it cut off are written back with the paste (RebalancedReplace). */
-        if(LivePreviewAttached&&livePreview!=null)livePreview.PrepareHiddenPasteSelection();
+        if(LivePreviewAttached&&livePreview!=null&&livePreview.PrepareGuardedPaste(pasteStart,pasteLength)==MarkdownLivePreview.GuardOutcome.Refused)return true;
         /* 2.3.1: a caret on a closing run's outer edge pastes like the paragraph does, inside the pair (the snap above), cell or not: a text put between two stacked closers broke "_" pairs and drew bold-italic after the pair. Any other snapped caret that is a valid cell position still goes back. */
         bool snappedInCell=pasteLength==0&&source.SelectionLength==0&&source.SelectionStart!=pasteStart&&CaretInCellText(source.Document,pasteStart);
         if(snappedInCell&&!PasteOnCloserEdge(pasteStart))source.Select(pasteStart,0);
@@ -361,11 +403,18 @@ public partial class MainWindow {
         else if(!snappedInCell&&pasteLength==0&&source.SelectionLength==0&&source.SelectionStart!=pasteStart&&PasteAfterClosingBacktick(pasteStart))source.Select(pasteStart,0);
         string markdown=plain?null:MarkdownClipboard.Get(data);
         if(markdown!=null)markdown=NormalizeLineEndings(markdown,documentNewline);
-        bool code=LivePreviewAttached&&livePreview.InCode(source.SelectionStart);
-        // An inline code span is code too: the P6 rule "anything pasted inside code is verbatim"
-        // covers it, or a formatted paste turns into "co**굵게**de" and the span draws the stars
-        // (code has no inline markup). LiveInlineCodeAt reads the same per-line cache, O(line).
-        if(!code&&LivePreviewAttached)code=LiveInlineCodeAt(source.SelectionStart);
+        MarkdownClipboard.PayloadKind payloadKind=MarkdownClipboard.GetKind(data);
+        // Single paste-target code classifier (MarkdownCodeMap.cs) shared with CapturePaste,
+        // working identically in Basic, Live and detached 원문 views.
+        bool code,selectionInCode;
+        ClassifyPasteTarget(out code,out selectionInCode);
+        // A web address pasted over selected text on one line becomes a link on that text, and at a caret a link showing the address (Ctrl+Shift+V keeps the plain paste).
+        // (MDNote's own copy of just that address qualifies too: its markdown form is the address itself.)
+        if(!plain&&!code&&(markdown==null||(value!=null&&String.Equals(markdown.Trim(),value.Trim(),StringComparison.Ordinal)))&&TryPasteUrlAsLinkCore(data,value,markdown!=null,selectionInCode)){source.Focus();return true;}
+        // Converted external spreadsheet TSV table (CapturePaste): never replaces verbatim paste inside code.
+        if(markdown==null&&!plain&&!code&&data.GetDataPresent(MarkdownClipboard.ExternalTableFormat)){
+            markdown=data.GetData(MarkdownClipboard.ExternalTableFormat) as string;
+        }
         if(markdown==null&&!plain&&!code&&data.GetDataPresent(System.Windows.DataFormats.Html)){
             string html=data.GetData(System.Windows.DataFormats.Html) as string;
             if(!String.IsNullOrEmpty(html)&&html.Length<8*1024*1024){softPasteLiteral=true;try{markdown=RelaxPasteBrackets(ClipboardMarkdown(html));}finally{softPasteLiteral=false;}}
@@ -386,12 +435,18 @@ public partial class MainWindow {
         // a Notepad copy used to write CRLF into an LF document) and the HTML/RTF conversions,
         // which join their lines with "\n" of their own.
         // 11-01 user: 서식 없이 붙여넣기 wrote the copied Markdown source back, so its quote, list
-        // and bold were drawn again. A plain paste writes the visible text: MDNote's own copy is
-        // rendered to text first, and every character that would start markup is escaped, so the
-        // pasted text shows exactly as copied without any style. Code keeps the verbatim rule.
+        // and bold were drawn again. A plain paste writes the visible text: MDNote's own copy stores
+        // its context-rendered plain text beside MDNote.Markdown (ConvertSegments, one path across
+        // literal, inline-cell, mixed fence+prose and block Markdown), then every character that would
+        // start markup is escaped so the pasted text shows exactly as copied without any style.
         if(markdown==null&&plain&&!code&&value!=null){
             string own=MarkdownClipboard.Get(data);
-            string visible=own!=null?MarkdownPlainText.Convert(MarkdownClipboard.CanonicalNewlines(own)):value;
+            string visible;
+            if(own==null)visible=value;
+            else if(payloadKind.HasPlainText)visible=MarkdownClipboard.CanonicalNewlines(payloadKind.PlainText);
+            else if(payloadKind==MarkdownClipboard.PayloadKind.Literal)visible=MarkdownClipboard.CanonicalNewlines(own);
+            else if(payloadKind==MarkdownClipboard.PayloadKind.InlineMarkdown)visible=MarkdownPlainText.ConvertInline(MarkdownClipboard.CanonicalNewlines(own),T("[이미지: "));
+            else visible=MarkdownPlainText.Convert(MarkdownClipboard.CanonicalNewlines(own),T("[이미지: "));
             markdown=NormalizeLineEndings(SoftLiteral(visible),documentNewline);
         }
         else if(markdown==null)markdown=value==null?null:NormalizeLineEndings(value,documentNewline);
@@ -416,16 +471,13 @@ public partial class MainWindow {
                 source.Select(header.Offset+headerInfo.Cells[headerInfo.Cells.Count-1].End,0);
             }
         }
-        // A selection that starts or ends on the delimiter row is structure too: replacing it
-        // would rewrite or remove the row and end the table, so the paste is swallowed. The
-        // caret-only case above moves into the header's last cell instead of refusing the paste.
-        if(LivePreviewAttached&&!wholeTables&&SelectionTouchesDelimiter())return true;
+        // Delimiter-row selection refusal already ran in livePreview.PrepareGuardedPaste above.
         /* 2.3.1: a formatted paste lands inside the caret line's emphasis pairs; the markers of the kinds that already enclose it would collide with the pair's own, so they are dropped from the pasted text (both views, point and selection, table cells too). */
         if(!plain&&!code)markdown=StripEnclosingStyles(markdown,source.SelectionStart);
         /* 11-09 user: a multi-line paste inside an inline pair (==, `, <span>) split the pair - the break landed between its markers and the
            tail drew raw "</span>==". An inline pair never crosses a line, so the block is inserted as its visible text and every line break
            is written as the enclosing pairs' closers + newline + openers, the same split Enter writes (MarkdownInlineSpans.Split). */
-        if(LivePreviewAttached&&livePreview!=null)markdown=SpanBalancedPaste(markdown,source.SelectionStart,source.SelectionLength,plain,code);
+        if(LivePreviewAttached&&livePreview!=null)markdown=SpanBalancedPaste(markdown,source.SelectionStart,source.SelectionLength,plain,code,payloadKind);
         // Stage 4: pasting into a table cell follows the basic view - the pasted lines become the
         // cell's paragraphs, saved as "<br>", and a cell-spanning selection keeps the "|"s.
         if(LivePreviewAttached&&!wholeTables){
@@ -458,6 +510,69 @@ public partial class MainWindow {
         CommandResult balanced=RebalancedReplace(markdown);
         if(balanced!=null){ApplyCommandResult(balanced,balancedSelectionStart,balancedSelectionLength);source.Focus();return true;}
         int at=source.SelectionStart;source.SelectedText=markdown;source.Select(at+markdown.Length,0);source.Focus();
+        return true;
+    }
+    // A web address pasted over selected text on one line makes that text a link ([text](address)); pasted at a caret it becomes a link
+    // showing the address itself (MarkdownCommands.AddressLink: "<address>"): one undo step, the caret after the link.
+    // Only a plain-text clipboard qualifies (an HTML copy of just that address too); images, files, RTF and anything else take the normal paste.
+    // Code, an existing link, a table delimiter row and a pipe in a table row are declined, and InsertLink's own refusals fall through the same way.
+    // ownCopy: the clipboard is MDNote's own copy of the address (its extra formats are ours, not another program's).
+    // The 원문 view (preview detached) uses the same document-based rules; only the drawn-link test needs the preview.
+    bool TryPasteUrlAsLink(System.Windows.IDataObject data,string value,bool ownCopy){
+        return TryPasteUrlAsLinkCore(data,value,ownCopy,null);
+    }
+    bool TryPasteUrlAsLinkCore(System.Windows.IDataObject data,string value,bool ownCopy,bool? precomputedRawCode){
+        if(value==null||source==null)return false;
+        int start=source.SelectionStart,length=source.SelectionLength;
+        if(length<0||length>2000||!LinkPasteRules.IsSingleWebAddress(value))return false;
+        string url=value.Trim();
+        if(!ownCopy){
+            if(data.GetDataPresent(System.Windows.DataFormats.Bitmap)||data.GetDataPresent(System.Windows.DataFormats.FileDrop)||data.GetDataPresent(System.Windows.DataFormats.Rtf))return false;
+            if(data.GetDataPresent(System.Windows.DataFormats.Html)&&!LinkPasteRules.HtmlIsOnlyAddress(data.GetData(System.Windows.DataFormats.Html) as string,url))return false;
+            // At a caret a browser's link copy keeps its own HTML conversion ("[page title](address)").
+            if(length==0&&data.GetDataPresent(System.Windows.DataFormats.Html))return false;
+        }
+        var document=source.Document;
+        var line=document.GetLineByOffset(start);
+        if(start+length>line.EndOffset)return false;
+        string selected=document.GetText(start,length);
+        if(length>0&&(selected.Trim().Length==0||SelectionTouchesDelimiter()))return false;
+        // A selection on a table's delimiter row is structure, in the source view too.
+        int tableFirst,tableLast;
+        bool inTable=MarkdownTableCommands.FindTable(document,line.Offset,out tableFirst,out tableLast);
+        if(inTable&&line.LineNumber==tableFirst+1)return false;
+        // A cell's text and address have no room for an unescaped "|" (it would split the row). Only a real table row: prose with a pipe is no cell.
+        if(inTable&&(url.IndexOf('|')>=0||MarkdownTableCommands.HasTablePipe(selected)))return false;
+        // The next three read the line text alone, so the 원문 view (no drawn links, no hidden markers) is covered too; a line too long to read cheaply takes the normal paste.
+        if(line.Length>20000)return false;
+        string lineText=document.GetText(line.Offset,line.Length);
+        int column=start-line.Offset;
+        /* Code stays verbatim in the 원문 view too: when not precomputed by LivePaste, classify both
+           selection endpoints in one shared walk via MarkdownCodeMap. */
+        if(!LivePreviewAttached&&(precomputedRawCode.HasValue?precomputedRawCode.Value:RawViewCodeSelection(document,start,length)))return false;
+        // Over (part of) an existing link, image or reference: a link inside a link is broken markup.
+        if(length>0&&LinkPasteRules.TouchesLinkOrReference(lineText,column,column+length))return false;
+        // A caret strictly inside a link construct (the characters on both sides belong to it) takes the normal paste too.
+        if(length==0&&LinkPasteRules.TouchesLinkOrReference(lineText,column-1,column)&&LinkPasteRules.TouchesLinkOrReference(lineText,column,column+1))return false;
+        // A selection that cuts an inline pair (**bold**, ==mark==, <span>..</span>) would trap half of it in the label: the normal paste writes the cut markers back (RebalancedReplace).
+        if(LinkPasteRules.CutsInlinePair(lineText,column,column+length))return false;
+        if(LivePreviewAttached&&livePreview!=null){
+            for(int offset=start;offset<start+length;offset++)if(livePreview.LinkAt(offset)!=null)return false;
+            if(length==0&&start>0&&livePreview.LinkAt(start-1)!=null&&livePreview.LinkAt(start)!=null)return false;
+        }
+        // A "(" in the address is written as %28: the link syntax ends at the first unmatched ")", and the target escapes every ")" already.
+        // At a caret the address itself becomes the link (MarkdownCommands.AddressLink, user 11-29); Ctrl+Shift+V keeps the plain address.
+        CommandResult link=MarkdownCommands.InsertLink(document,start,length,length==0?url:url.Replace("(","%28"));
+        if(link==null||link.Edits.Count!=1)return false;
+        SourceEdit edit=link.Edits[0];
+        if(edit.Offset!=start||edit.Length!=length)return false;
+        /* A "!" right before the selection would turn "[text](address)" into an image: the "!" becomes "\!" in the same undo step.
+           A "!" that already has an odd run of backslashes before it is literal text and stays. */
+        bool escapeBang=column>0&&lineText[column-1]=='!'&&edit.Text.StartsWith("[",StringComparison.Ordinal);
+        if(escapeBang){int slashes=0;for(int back=column-2;back>=0&&lineText[back]=='\\';back--)slashes++;escapeBang=slashes%2==0;}
+        if(escapeBang){link.Add(start-1,1,"\\!");link.SortEdits();}
+        link.SelectionStart=start+edit.Text.Length+(escapeBang?1:0);link.SelectionLength=0;
+        ApplyCommandResult(link,start,length);
         return true;
     }
     // The same rule as the toolbar's "inner same style of a link label is removed": a paste that lands
@@ -504,7 +619,7 @@ public partial class MainWindow {
     //   4. each line break is written as the enclosing pairs' closers + newline + openers, exactly the split Enter writes, so every line
     //      of the block sits inside the same pair set and the document's own markers stay balanced on each line.
     // Inline code is literal already (P6): only the backtick split is written there. Returns the text unchanged when the rule does not apply.
-    string SpanBalancedPaste(string markdown,int at,int length,bool plain,bool code){
+    string SpanBalancedPaste(string markdown,int at,int length,bool plain,bool code,MarkdownClipboard.PayloadKind payloadKind){
         if(String.IsNullOrEmpty(markdown)||!LivePreviewAttached||livePreview==null||source==null||source.Document==null)return markdown;
         string newline=String.IsNullOrEmpty(documentNewline)?"\n":documentNewline;
         if(markdown.IndexOf('\n')<0&&markdown.IndexOf('\r')<0)return markdown;
@@ -542,6 +657,9 @@ public partial class MainWindow {
         string text;
         if(code)text=markdown;   /* inline code is literal (P6): its backticks cannot be escaped, only the split is written */
         else if(plain)text=EscapeEquals(markdown);   /* the plain path already wrote the visible text (SoftLiteral) */
+        else if(payloadKind.HasPlainText)text=SpanPasteLiteral(MarkdownClipboard.CanonicalNewlines(payloadKind.PlainText));
+        else if(payloadKind==MarkdownClipboard.PayloadKind.Literal)text=SpanPasteLiteral(markdown);
+        else if(payloadKind==MarkdownClipboard.PayloadKind.InlineMarkdown)text=SpanPasteLiteral(DropPastedTags(MarkdownPlainText.ConvertInline(markdown,T("[이미지: "))));
         else text=SpanPasteLiteral(DropPastedTags(MarkdownPlainText.Convert(markdown,T("[이미지: "))));
         /* The converter drops the block's final newline; a pasted block that ended on one keeps its line break. */
         if(trailing&&text.Length>0&&text[text.Length-1]!='\n'&&text[text.Length-1]!='\r')text+="\n";
@@ -644,18 +762,6 @@ public partial class MainWindow {
         }
         return false;
     }
-    // A paste at a caret as one command result, only when it would leave an underscore pair against
-    // a word character (MarkdownLivePreview.PlanInsertRepair rewrites that pair with "*"). Null otherwise.
-    CommandResult RepairedInsert(int at,string markdown){
-        if(!LivePreviewAttached||livePreview==null||String.IsNullOrEmpty(markdown))return null;
-        int editStart,editLength,caret;string editText;
-        if(!livePreview.PlanInsertRepair(at,markdown,out editStart,out editLength,out editText,out caret))return null;
-        CommandResult result=new CommandResult();
-        if(editLength>0||editText.Length>0)result.Add(editStart,editLength,editText);
-        result.SelectionStart=caret;
-        result.SelectionLength=0;
-        return result;
-    }
     // True when the offset lies right after a hidden closing backtick run (an inline code span's end).
     bool PasteAfterClosingBacktick(int offset){
         if(!LivePreviewAttached||livePreview==null||source==null||source.Document==null)return false;
@@ -680,16 +786,13 @@ public partial class MainWindow {
         /* A closing backtick run is the user's own "code ends here": text pasted after it stays outside the span (TableCaretProbe cell paste, "`a`X"). */
         return !(inside<info.Text.Length&&info.Text[inside]=='`');
     }
-    // The paste as one command result: the replaced selection, the restored markers and the caret
-    // after the pasted text (MarkdownLivePreview.PlanSelectionReplace). Null when there is no
-    // selection or the rule does not apply (live view, code, table selection across cells), so the
-    // ordinary replacement runs.
+    // The paste as one command result through the live session's single guarded-replace planner
+    // (MarkdownLivePreview.Session.PlanGuardedReplace): handles both selection marker rebalancing
+    // and caret-point underscore repair. Null when the rule does not apply.
     CommandResult RebalancedReplace(string markdown){
         if(!LivePreviewAttached||livePreview==null||source==null||markdown==null)return null;
-        if(source.SelectionLength<=0)return RepairedInsert(source.SelectionStart,markdown);
         int editStart,editLength,caret;string editText;
-        int selectionStart=source.SelectionStart;
-        if(!livePreview.PlanSelectionReplace(selectionStart,selectionStart+source.SelectionLength,markdown,out editStart,out editLength,out editText,out caret))return null;
+        if(!livePreview.PlanGuardedReplace(source.SelectionStart,source.SelectionLength,markdown,out editStart,out editLength,out editText,out caret))return null;
         CommandResult result=new CommandResult();
         if(editLength>0||editText.Length>0)result.Add(editStart,editLength,editText);
         result.SelectionStart=caret;
@@ -697,22 +800,18 @@ public partial class MainWindow {
         return result;
     }
     // A paste inside one table cell is the cell command's single replacement of the selection;
-    // the markers that selection cut off are written back through the same plan (the result keeps
-    // the cell command's own text, so pipes and <br> are already escaped). Any other shape of cell
-    // result (a selection across cells, several edits) is applied as the cell command made it.
+    // the markers that selection cut off (or point underscore repairs) go through the same guarded
+    // planner while keeping the cell command's escaped text (pipes and <br>).
     CommandResult RebalancedCellPaste(CommandResult cell){
         if(cell==null||!LivePreviewAttached||livePreview==null||source==null)return cell;
         if(cell.Edits.Count!=1)return cell;
         SourceEdit edit=cell.Edits[0];
+        if(edit.Text==null)return cell;
         if(source.SelectionLength<=0){
-            // A point paste in a cell: only an underscore pair the text would break changes the edit.
-            if(edit.Length!=0||edit.Text==null)return cell;
-            CommandResult point=RepairedInsert(edit.Offset,edit.Text);
-            return point==null?cell:point;
-        }
-        if(edit.Offset!=source.SelectionStart||edit.Length!=source.SelectionLength||edit.Text==null)return cell;
+            if(edit.Length!=0)return cell;
+        }else if(edit.Offset!=source.SelectionStart||edit.Length!=source.SelectionLength)return cell;
         int editStart,editLength,caret;string editText;
-        if(!livePreview.PlanSelectionReplace(edit.Offset,edit.Offset+edit.Length,edit.Text,out editStart,out editLength,out editText,out caret))return cell;
+        if(!livePreview.PlanGuardedReplace(edit.Offset,edit.Length,edit.Text,out editStart,out editLength,out editText,out caret))return cell;
         CommandResult result=new CommandResult();
         if(editLength>0||editText.Length>0)result.Add(editStart,editLength,editText);
         result.SelectionStart=caret;
@@ -802,13 +901,22 @@ public partial class MainWindow {
         result.SelectionLength=0;
         return result;
     }
+    // Pure context-aware plain copy conversion for Ctrl+Shift+C and non-clipboard probes.
+    // Shares MarkdownClipboard.MaxCopyChars (256 KiB) with SourceCopying: larger selections fall back
+    // to raw selected text instead of running full context classification on the UI thread.
+    internal string ReadableSelectionText(){
+        if(source==null||source.Document==null||source.SelectionLength<=0)return "";
+        int start=source.SelectionStart,length=source.SelectionLength;
+        if(PlainText||length>MarkdownClipboard.MaxCopyChars)return source.Document.GetText(start,length);
+        bool extendPrefix=LivePreviewAttached&&!MarkdownPlainText.IsBlockCodeAt(source.Document,start);
+        return MarkdownPlainText.ConvertSelection(source.Document,start,length,extendPrefix,T("[이미지: "));
+    }
     // Ctrl+Shift+C (#21): copy the selection as readable text, in read and edit mode alike.
     // Handled at window level; before, only the live edit-mode key path knew the shortcut.
     internal bool CopyReadable(){
         if(System.Windows.Input.Keyboard.FocusedElement is System.Windows.Controls.TextBox)return false;
         if(source==null)return true;
-        string text=source.SelectedText;
-        if(text.Length>0&&!PlainText)text=MarkdownPlainText.Convert(text,T("[이미지: "));
+        string text=ReadableSelectionText();
         if(String.IsNullOrEmpty(text))return true;
         if(ClipboardRetry.TrySetText(text))return true;
         ShowStatusNotice(T("클립보드를 열 수 없습니다. 잠시 후 다시 복사하세요."));
@@ -1263,11 +1371,12 @@ public partial class MainWindow {
         if(whole!=null){
             /* SelectionCoversWholeTables also answers true when neither end lies in a table (a plain selection inside a paragraph). That is not a table delete: the editor's own command runs the hidden-marker rules (HiddenMarkerDelete / RebalanceSelection in the basic view), so a selection with no table at either end goes there instead of being removed here as plain text ("**a b**" minus "b" left "**a **"). */
             if(!SourceEdgeInTable(source.SelectionStart)&&!SourceEdgeInTable(source.SelectionStart+source.SelectionLength))return null;
-            // A selection that also touches a fence line takes both fence lines of that block with
-            // it (MarkdownCommands.RemoveSelectionWithFences, run by the editor's own delete path in
-            // both views); answering null here hands the key to that path instead of deleting the
-            // tables and leaving the partner fence behind.
+            // A selection that also touches (or would join text onto) a fence line takes both fence
+            // lines of that block with it (MarkdownLivePreview.Session.FenceSelectionDelete /
+            // SelectionBreaksFence, run by the editor's own delete path); answering null here hands
+            // the key to that path instead of deleting the tables and leaving a lone fence behind.
             if(MarkdownCommands.RemoveSelectionWithFences(source.Document,source.SelectionStart,source.SelectionLength)!=null)return null;
+            if(livePreview!=null&&livePreview.SelectionBreaksFence())return null;
             CommandResult edge=TableEdgeRebalance();
             return edge!=null?edge:whole;
         }
@@ -1334,17 +1443,26 @@ public partial class MainWindow {
     }
     void SourceCopying(object sender,System.Windows.DataObjectCopyingEventArgs e){
         if(e.IsDragDrop)return;
+        if(source==null||source.Document==null)return;
         // AvalonEdit's CutCopyWholeLine path raises Copying with an empty selection; copy the
         // same line it does so the private format also carries the list/task/quote prefix.
         int start=source.SelectionStart,length=source.SelectionLength;
-        if(length==0&&source.Options.CutCopyWholeLine&&source.Document!=null&&source.Document.TextLength>0){
+        if(length==0&&source.Options.CutCopyWholeLine&&source.Document.TextLength>0){
             DocumentLine line=source.Document.GetLineByOffset(Math.Min(source.CaretIndex,source.Document.TextLength));
             start=line.Offset;length=line.TotalLength;
         }
-        string markdown=MarkdownClipboard.LiveSelection(source.Document,start,length,LivePreviewAttached&&!PlainText&&!livePreview.InCode(start));
-        if(String.IsNullOrEmpty(markdown)||markdown.Length>256*1024)return;
+        if(length<=0||length>MarkdownClipboard.MaxCopyChars)return;
+        bool extendPrefix=LivePreviewAttached&&!PlainText&&!MarkdownPlainText.IsBlockCodeAt(source.Document,start);
+        string markdown=MarkdownClipboard.LiveSelection(source.Document,start,length,extendPrefix);
+        if(String.IsNullOrEmpty(markdown)||markdown.Length>MarkdownClipboard.MaxCopyChars)return;
         markdown=MarkdownClipboard.CanonicalNewlines(markdown);
-        MarkdownClipboard.Set(e.DataObject,markdown);
+        // Classify once via MarkdownPlainText.ClassifySelection (MarkdownCodeMap.cs) so clipboard
+        // PayloadKind, context-rendered plain text (for Ctrl+Shift+V), and RTF output share one decision.
+        List<MarkdownPlainText.SelectionSegment> segments=PlainText?null:MarkdownPlainText.ClassifySelection(source.Document,start,length,extendPrefix);
+        string imageLabel=T("[이미지: ");
+        string plainRendered=PlainText?markdown:MarkdownPlainText.ConvertSegments(segments,imageLabel);
+        MarkdownClipboard.PayloadKind payloadKind=MarkdownPlainText.SelectionPayloadKind(segments,PlainText,markdown).WithPlainText(plainRendered);
+        MarkdownClipboard.Set(e.DataObject,markdown,payloadKind);
         // The source paste command applies UnicodeText directly (Editor.cs PastingHandler),
         // so it must carry the same extended source as the private format.
         string unicode=markdown.Replace("\n","\r\n");
@@ -1353,10 +1471,8 @@ public partial class MainWindow {
         if(!LivePreviewAttached)return;
         try{
             // RTF cannot carry the pictures and controls: formulas, diagrams, check boxes and keys go as text.
-            System.Windows.Documents.FlowDocument document;
-            Markdown.RichCopy=true;
-            try{document=Markdown.Parse(markdown,fontSize,family,Brushes.Black,false,DocumentBasePath(),T("[이미지: "));}
-            finally{Markdown.RichCopy=false;}
+            System.Windows.Documents.FlowDocument document=Markdown.ParseSegmentsForRichCopy(
+                segments,fontSize,family,Brushes.Black,false,DocumentBasePath(),imageLabel);
             using(var stream=new MemoryStream()){
                 new System.Windows.Documents.TextRange(document.ContentStart,document.ContentEnd).Save(stream,System.Windows.DataFormats.Rtf);
                 e.DataObject.SetData(System.Windows.DataFormats.Rtf,System.Text.Encoding.ASCII.GetString(stream.ToArray()));
@@ -1565,7 +1681,8 @@ public partial class MainWindow {
         if(cleared!=null&&cleared.Edits.Count>0){
             foreach(SourceEdit edit in cleared.Edits){
                 result.Add(edit.Offset,edit.Length,edit.Text);
-                if(edit.Offset<insert.Offset)removedBeforeInsert+=edit.Length;
+                /* A cleared cell can write text back (the rebalanced "**" of a split pair): only the net shrink moves the drop point. */
+                if(edit.Offset<insert.Offset)removedBeforeInsert+=edit.Length-(edit.Text==null?0:edit.Text.Length);
             }
         }else{
             result.Add(start,length,string.Empty);
@@ -1577,11 +1694,16 @@ public partial class MainWindow {
         result.SelectionStart=target;
         result.SelectionLength=insert.Text.Length;
         source.ClearDragSource();
+        int lengthBefore=document.TextLength,lengthExpected=lengthBefore;
+        foreach(SourceEdit part in result.Edits)lengthExpected+=part.Text.Length-part.Length;
         ApplyCommandResult(result,start,length);
         // A failed command rolled the document back; leave the drop to AvalonEdit then, instead of
         // reporting a move that did not happen. The range is checked first: a rolled-back document
         // can be shorter than the moved block, and reading it would run past the text.
         var check=source.Document;
+        // A document that changed by exactly the edits' net length took the command: the drop is consumed even when the
+        // selection check below disagrees, because AvalonEdit's own insert would run a second move on the moved text (Neon r5 K6).
+        if(lengthExpected!=lengthBefore&&check.TextLength==lengthExpected)return true;
         if(target<0||target>check.TextLength||insert.Text.Length>check.TextLength-target)return false;
         return source.SelectionStart==target&&source.SelectionLength==insert.Text.Length&&check.GetText(target,insert.Text.Length)==insert.Text;
     }
@@ -1705,6 +1827,25 @@ public partial class MainWindow {
     // Exact inline-code membership at an offset, from the same per-line cache FormatAt reads.
     // The caret one step past a hidden closing run is outside the run even though it draws on the
     // pair's inside; the inner edges and every offset inside the markers are inside it.
+    // Single paste-target code classifier shared by CapturePaste (PasteSupport.cs) and LivePaste:
+    // backed by MarkdownLivePreview.ClassifyCodeEndpoints (MarkdownCodeMap.cs), which reads the
+    // attached BlockCache in O(1) when live and walks StepBlock once when detached (원문 view).
+    void ClassifyPasteTarget(out bool startCode,out bool anyCode){
+        startCode=false;anyCode=false;
+        if(source==null||source.Document==null)return;
+        int start=source.SelectionStart;
+        int end=source.SelectionLength>0?start+source.SelectionLength-1:start;
+        bool endCode;
+        MarkdownLivePreview.ClassifyCodeEndpoints(source.Document,start,end,out startCode,out endCode);
+        anyCode=startCode||endCode;
+    }
+    static bool RawViewCodeSelection(TextDocument document,int start,int length){
+        if(document==null)return false;
+        int end=length>0?start+length-1:start;
+        bool startCode,endCode;
+        MarkdownLivePreview.ClassifyCodeEndpoints(document,start,end,out startCode,out endCode);
+        return startCode||endCode;
+    }
     bool LiveInlineCodeAt(int offset){
         if(!LivePreviewAttached||source==null||source.Document==null)return false;
         var document=source.Document;
@@ -1889,7 +2030,7 @@ public partial class MainWindow {
     // The app's table size counts the header row; MarkdownCommands counts body rows only. The
     // header placeholder follows the UI language: both InsertTable paths take the same word, so
     // a grid written next to an existing table reads the same as one written anywhere else.
-    bool LiveTable(int columns,int rows){return RunLiveCommand(delegate(TextDocument d,int s,int l){
+    CommandResult ApplyLiveTableCommand(int columns,int rows,TextDocument d,int s,int l){
         // One row in the dialog is the header and its delimiter row only: what the command calls
         // rows is the body count, while the app's count includes the header.
         int body=Math.Max(0,rows-1);int at=Math.Min(s+l,d.TextLength);
@@ -1897,7 +2038,10 @@ public partial class MainWindow {
         // refuses it itself; the safe path below would write the grid into the fence).
         if(MarkdownStructuralInput.IsInsideFence(d,d.GetLineByOffset(at)))return null;
         if(!NearTable(d,at))return MarkdownCommands.InsertTable(d,at,body,columns,T("제목"));
-        return MarkdownTableCommands.InsertTableSafely(d,at,body,columns,T("제목"));});}
+        return MarkdownTableCommands.InsertTableSafely(d,at,body,columns,T("제목"));
+    }
+    bool LiveTable(int columns,int rows){return RunLiveCommand(delegate(TextDocument d,int s,int l){return ApplyLiveTableCommand(columns,rows,d,s,l);});}
+    bool LiveTableOnTarget(LivePromptTarget target,int columns,int rows){return RunLiveCommandOnTarget(target,delegate(TextDocument d,int s,int l){return ApplyLiveTableCommand(columns,rows,d,s,l);});}
     // The same condition InsertTableSafely tests before writing its own gap-separated grid.
     bool NearTable(TextDocument d,int at){
         int first,last;
@@ -1905,35 +2049,38 @@ public partial class MainWindow {
         var line=d.GetLineByOffset(at);var above=line.PreviousLine;
         return above!=null&&MarkdownTableCommands.FindTable(d,above.Offset,out first,out last)&&last==above.LineNumber;
     }
-    bool LiveColor(Color? color){
+    CommandResult ApplyLiveColorCommand(Color? color,TextDocument d,int s,int l){
         string css=color.HasValue?String.Format("#{0:X2}{1:X2}{2:X2}",color.Value.R,color.Value.G,color.Value.B):null;
-        return RunLiveCommand(delegate(TextDocument d,int s,int l){
-            CommandResult result=MarkdownCommands.SetSpanColor(d,s,l,css);
-            if(result==null&&!color.HasValue&&TypingStyleArmed&&typingArmed!=null){
-                int removed=typingArmed.RemoveAll(delegate(ArmedPair pair){return String.Equals(ArmedSpanProperty(pair.Open),"color",StringComparison.Ordinal);});
-                if(removed>0){
-                    if(typingArmed.Count==0)ClearTypingStyle();
-                    else{typingOpen=CombinedTypingOpen();typingClose=CombinedTypingClose();ApplyPendingImeStyle();}
-                    UpdateTools();
-                }
+        CommandResult result=MarkdownCommands.SetSpanColor(d,s,l,css);
+        if(result==null&&!color.HasValue&&TypingStyleArmed&&typingArmed!=null){
+            int removed=typingArmed.RemoveAll(delegate(ArmedPair pair){return String.Equals(ArmedSpanProperty(pair.Open),"color",StringComparison.Ordinal);});
+            if(removed>0){
+                if(typingArmed.Count==0)ClearTypingStyle();
+                else{typingOpen=CombinedTypingOpen();typingClose=CombinedTypingClose();ApplyPendingImeStyle();}
+                UpdateTools();
             }
-            return result;
-        });
+        }
+        return result;
     }
+    bool LiveColor(Color? color){return RunLiveCommand(delegate(TextDocument d,int s,int l){return ApplyLiveColorCommand(color,d,s,l);});}
+    bool LiveColorOnTarget(LivePromptTarget target,Color? color){return RunLiveCommandOnTarget(target,delegate(TextDocument d,int s,int l){return ApplyLiveColorCommand(color,d,s,l);});}
     bool LiveLink(){
         if(!LiveFormat)return false;
+        LivePromptTarget initial=CaptureLivePromptTarget();
         // The address dialog takes the keyboard away, and AvalonEdit cancels the IME composition
         // on that focus change (the same reason the Ctrl+K path commits first). The commit lands
         // in the document before the dialog opens; the dialog and the insert run after it.
         RunAfterCompositionOrNow(delegate{
-            if(!LiveFormat)return;
+            if(!IsLivePromptTargetCurrent(initial,false))return;
+            LivePromptTarget target=CaptureLivePromptTarget();
+            if(target==null)return;
             string url=Input(T("링크 주소"),"https://");
-            if(String.IsNullOrWhiteSpace(url)){source.Focus();return;}
-            RunLiveCommand(delegate(TextDocument d,int s,int l){
+            if(String.IsNullOrWhiteSpace(url)){if(IsLivePromptTargetCurrent(target,false))source.Focus();return;}
+            RunLiveCommandOnTarget(target,delegate(TextDocument d,int s,int l){
                 // The link command declines inside a fence, structure and inline code; say so instead
                 // of leaving the click unanswered (the notice sits next to the normal status and
                 // clears on the next caret move or after a few seconds).
-                CommandResult result=MarkdownCommands.InsertLink(d,s,l,url.Trim(),T("링크"));
+                CommandResult result=MarkdownCommands.InsertLink(d,s,l,url.Trim());
                 if(result==null)ShowStatusNotice(T("코드나 구조 안에는 링크를 넣을 수 없습니다"));
                 return result;
             });
@@ -1942,27 +2089,34 @@ public partial class MainWindow {
     }
     bool LiveImage(){
         if(!LiveFormat)return false;
+        LivePromptTarget initial=CaptureLivePromptTarget();
         // The file dialog is another keyboard owner: commit the composition before it opens,
         // exactly like the Ctrl+Shift+I path, so the composing syllable is not lost.
         RunAfterCompositionOrNow(delegate{
-            if(!LiveFormat)return;
+            if(!IsLivePromptTargetCurrent(initial,false))return;
+            LivePromptTarget target=CaptureLivePromptTarget();
+            if(target==null)return;
             var dialog=new Microsoft.Win32.OpenFileDialog {Filter=MarkdownCommands.ImageFileFilter};
-            if(dialog.ShowDialog(this)!=true){source.Focus();return;}
-            InsertLiveImageFile(dialog.FileName);
+            bool? chosen=RunModalDialog(delegate{return dialog.ShowDialog(this);});
+            if(chosen!=true){if(IsLivePromptTargetCurrent(target,false))source.Focus();return;}
+            InsertLiveImageFileOnTarget(dialog.FileName,target);
         });
         return true;
     }
     // The image button's insert half without the dialog: the reference rule is the shared one, so
     // the button and an Explorer drop write the same paths in this view and in the basic view.
-    internal bool InsertLiveImageFile(string file){
-        if(!LiveFormat)return false;
+    internal bool InsertLiveImageFile(string file){return InsertLiveImageFileOnTarget(file,null);}
+    bool InsertLiveImageFileOnTarget(string file,LivePromptTarget target){
+        if(target!=null){if(!IsLivePromptTargetCurrent(target,true))return false;}
+        else if(!LiveFormat)return false;
         /* The image button's file dialog takes the same staging rule as a drop (PasteSupport.cs
            ImageFilesForInsert): a picture outside the document's picture folder is staged in the shared
            temp folder first and the save moves it into <docname>\. */
         file=ImageFileForInsert(file);
         string reference=ImageLinkReference(file);
         string alt=Path.GetFileNameWithoutExtension(file);
-        return RunLiveCommand(delegate(TextDocument d,int s,int l){return MarkdownCommands.InsertImage(d,s+l,reference,alt);});
+        Func<TextDocument,int,int,CommandResult> command=delegate(TextDocument d,int s,int l){return MarkdownCommands.InsertImage(d,s+l,reference,alt);};
+        return target!=null?RunLiveCommandOnTarget(target,command):RunLiveCommand(command);
     }
     // Explorer drop on the source surface (live preview and 원문 편집). Images become one image
     // line per file at the hit position, applied as one history entry; a TXT document answers
@@ -2109,6 +2263,7 @@ public partial class MainWindow {
         /* ApplicationCommands.Paste in the basic view (menu, API) takes the same path as Ctrl+V: LivePaste, so the markers a selection cut off are restored and table cells paste alike. */
         if(livePreview!=null&&Object.ReferenceEquals(source==null?null:source.TextArea,area)){
             livePreview.HostPaste=delegate{return PasteClipboard(false);};
+            livePreview.HostCutCopy=TryCopySelectionForCut;
             livePreview.HasArmedTypingStyle=delegate{return TypingStyleArmed;};
         }
     }
@@ -2117,15 +2272,53 @@ public partial class MainWindow {
         owner.TextArea.PreviewMouseRightButtonDown-=LiveCodeMenuPointer;
         owner.TextArea.ContextMenuOpening-=LiveCodeMenuOpening;
         UnhookLiveTableCut(owner);
-        if(livePreview!=null)livePreview.HasArmedTypingStyle=null;
+        if(livePreview!=null){livePreview.HostCutCopy=null;livePreview.HasArmedTypingStyle=null;}
         if(Object.ReferenceEquals(owner.TextArea.ContextMenu,liveCodeMenu))owner.TextArea.ContextMenu=null;
         liveCodeMenu=null;
     }
     // Stage 4 cut: a selection that reaches across cells keeps the "|" delimiters (the basic
     // view's WPF table cannot lose a cell on cut either). The copied payload is the same
     // MarkdownClipboard projection Ctrl+C writes; only the selected text inside the cells goes.
-    // Probes capture the DataObject through LiveTableCutHook instead of the real clipboard.
+    // Probes capture the DataObject through LiveTableCutHook or CutClipboardWriterHook (which also
+    // lets a probe simulate clipboard write failure) instead of touching the real clipboard.
     internal static Action<System.Windows.DataObject> LiveTableCutHook;
+    internal static Func<System.Windows.DataObject,bool> CutClipboardWriterHook;
+    // Single success-reporting clipboard write shared by LiveTableCut and every Cut path in
+    // MarkdownLivePreview.Session (via HostCutCopy). Returns false and shows the clipboard-busy
+    // notice when the write fails, so a locked clipboard never turns Cut into a silent Delete.
+    internal bool TryCopySelectionForCut(){
+        if(source==null||source.Document==null)return false;
+        int start=source.SelectionStart,length=source.SelectionLength;
+        if(length<=0){
+            if(source.Options==null||!source.Options.CutCopyWholeLine||source.Document.TextLength<=0)return false;
+            DocumentLine line=source.Document.GetLineByOffset(Math.Min(source.CaretIndex,source.Document.TextLength));
+            start=line.Offset;length=line.TotalLength;
+        }
+        if(length<=0)return false;
+        var data=new System.Windows.DataObject();
+        SourceCopying(source.TextArea,new System.Windows.DataObjectCopyingEventArgs(data,false));
+        /* SourceCopying returns without setting anything for a selection over 256K (AvalonEdit's own Cut fills UnicodeText
+           first; this DataObject is new): an empty object on the clipboard plus the clear below deleted the text for nothing. */
+        if(!data.GetDataPresent(System.Windows.DataFormats.UnicodeText)){
+            string whole=MarkdownClipboard.CanonicalNewlines(source.Document.GetText(start,length)).Replace("\n","\r\n");
+            data.SetData(System.Windows.DataFormats.UnicodeText,whole);
+            data.SetData(System.Windows.DataFormats.Text,whole);
+        }
+        Func<System.Windows.DataObject,bool> writer=CutClipboardWriterHook;
+        if(writer!=null){
+            if(!writer(data)){ShowStatusNotice(T("클립보드를 열 수 없습니다. 잠시 후 다시 복사하세요."));return false;}
+            return true;
+        }
+        Action<System.Windows.DataObject> hook=LiveTableCutHook;
+        if(hook!=null){hook(data);return true;}
+        // A clipboard another process holds must not turn a cut into a silent delete.
+        System.Windows.DataObject cut=data;
+        if(!ClipboardRetry.Try(delegate{System.Windows.Clipboard.SetDataObject(cut,true);})){
+            ShowStatusNotice(T("클립보드를 열 수 없습니다. 잠시 후 다시 복사하세요."));
+            return false;
+        }
+        return true;
+    }
     System.Windows.Input.ExecutedRoutedEventHandler liveTableCutHandler;
     void HookLiveTableCut(ICSharpCode.AvalonEdit.Editing.TextArea area){
         if(area==null)return;
@@ -2140,6 +2333,7 @@ public partial class MainWindow {
     void LiveTableCut(object sender,System.Windows.Input.ExecutedRoutedEventArgs e){
         if(e.Handled||source==null||!Object.ReferenceEquals(sender,source.TextArea))return;
         if(e.Command!=System.Windows.Input.ApplicationCommands.Cut)return;
+        if(source.IsReadOnly){e.Handled=true;return;}
         if(!LiveFormat)return;
         int start=source.SelectionStart,length=source.SelectionLength;
         if(length<=0)return;
@@ -2159,15 +2353,7 @@ public partial class MainWindow {
         if(clear==null)return;
         if(clear.Edits.Count==0){e.Handled=true;source.Select(clear.SelectionStart,clear.SelectionLength);source.Focus();return;}
         e.Handled=true;
-        var data=new System.Windows.DataObject();
-        SourceCopying(source.TextArea,new System.Windows.DataObjectCopyingEventArgs(data,false));
-        Action<System.Windows.DataObject> hook=LiveTableCutHook;
-        if(hook!=null)hook(data);
-        else{
-            // A clipboard another process holds must not turn a cut into a silent delete.
-            System.Windows.DataObject cut=data;
-            if(!ClipboardRetry.Try(delegate{System.Windows.Clipboard.SetDataObject(cut,true);})){ShowStatusNotice(T("클립보드를 열 수 없습니다. 잠시 후 다시 복사하세요."));return;}
-        }
+        if(!TryCopySelectionForCut())return;
         ApplyCommandResult(clear);
         source.Focus();
     }

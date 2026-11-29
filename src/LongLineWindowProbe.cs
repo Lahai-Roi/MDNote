@@ -1153,7 +1153,7 @@ public partial class MainWindow {
         } finally {
             alwaysEditing=previousEditing;
             if(window!=null){
-                try { window.text=window.source.Document.Text; window.saved=window.text; } catch (Exception) { }
+                try { window.text=window.source.Document.Text; window.saved=window.text; window.savedTextMode=window.PlainText; } catch (Exception) { }
                 try { window.Close(); } catch (Exception) { }
                 LongLineBench.Idle();
             }
@@ -1260,7 +1260,7 @@ public partial class MainWindow {
         } finally {
             ProbeDefaults.Live = previousDefault;
             if (window != null) {
-                try { window.text = window.source.Document.Text; window.saved = window.text; } catch (Exception) { }
+                try { window.text = window.source.Document.Text; window.saved = window.text; window.savedTextMode = window.PlainText; } catch (Exception) { }
                 try { window.Close(); } catch (Exception) { }
                 LongLineBench.Idle();
             }
@@ -1571,7 +1571,7 @@ public partial class MainWindow {
         if (window == null) return null;
         try { window.CaptureTab(); } catch (Exception) { }
         try { foreach (DocumentTab state in window.documents) { state.Saved = state.Text; state.Recovered = false; } } catch (Exception) { }
-        try { window.saved = window.text; window.recoveredDocument = false; } catch (Exception) { }
+        try { window.saved = window.text; window.savedTextMode = window.PlainText; window.recoveredDocument = false; } catch (Exception) { }
         Exception error = null;
         try { if (window.IsLoaded) window.Close(); } catch (Exception ex) { error = ex; }
         LongLineBench.Idle();
@@ -1641,6 +1641,7 @@ public partial class MainWindow {
             prepared = SwapSessionWindowed(window);
             window.CaptureTab();
             window.saved = window.text;
+            window.savedTextMode = window.PlainText;
             window.recoveredDocument = false;
             window.Close();
         } catch (Exception ex) { thrown = ex; }

@@ -25,11 +25,11 @@ Right below each section of the plan, a **[Writing tip]** quote box explains the
 
 ## 1. When, Who, and Where
 
-**Saturday, Nov 7 to Tuesday, Nov 10**, traveling to *Osaka and Kyoto* with a friend. On day one, ~~go shopping right after landing~~ drop bags at the hotel first. Visit Kyoto on **Monday** to avoid the weekend crowd.
+**Sat, Nov 7 – Tue, Nov 10**, *Osaka & Kyoto* trip with a friend. Day 1: ~~go shopping right after landing~~ drop bags at the hotel first. Save Kyoto for **Monday** to skip the weekend crowds.
 
-Kyoto's autumn leaves peak[^1] from mid-November, so they will just be starting to turn. Since we have to ==head to the airport on the last morning==, we really only have **two and a half days** to explore. Don't pack too many stops into a single day!
+Kyoto's autumn leaves peak[^1] around mid-November, so colors should just be starting. Have to ==head to the airport on the last morning==, leaving only **two and a half days** on the ground—don't overpack the schedule!
 
-[^1]: It varies slightly each year, so check the autumn foliage forecast before leaving.
+[^1]: Shifts a bit each year; check the foliage forecast before leaving.
 
 ---
 
@@ -41,26 +41,26 @@ Kyoto's autumn leaves peak[^1] from mid-November, so they will just be starting 
 > ![Highlight](guide-mark.png) Wrap text with `==` like `==highlight==` to give it a yellow background, like "head to the airport on the last morning" above. You can also use the **Highlight** button or **Ctrl+Shift+H**.
 >
 > Put `[^1]` in the text and `[^1]: note` on its own line below to create a **footnote**. Hover over the number next to "peak" above to preview the note, and click ↩ at the end of the note to jump back to the text.
-
-Pressing Enter inside bold, italic, strikethrough, or inline code keeps the formatting on both lines after the line break.
+>
+> Pressing Enter inside bold, italic, strikethrough, or inline code keeps the formatting on both lines after the line break.
 
 ---
 
 ## 2. What to Pack
 
-Pack the **things you can't travel without** first, like your passport and phone.
+Start with the **must-haves**—passport and phone first.
 
-- Passport (check that it's valid through the return date)
+- Passport (valid through the return date)
 - Phone
-  - eSIM (activate before departure)
-  - Power bank (carry-on only, not allowed in checked luggage)
-  - Plug adapter (Japan uses Type A two-flat-pin outlets, 100V)
-- Payment methods
-  - 2 cards enabled for international payment
-  - 20,000–30,000 yen in cash
+  - eSIM (activate before flying)
+  - Power bank (carry-on only, no checked bags)
+  - Plug adapter (Japan: Type A flat two-pin, 100V)
+- Money & cards
+  - 2 cards enabled for overseas use
+  - 20,000–30,000 yen cash
   - Coin pouch (100- and 500-yen coins pile up fast)
-- Comfortable walking shoes
-- Folding umbrella and a light jacket (Kyoto mornings in November drop into single-digit °C)
+- Broken-in walking shoes
+- Folding umbrella, light jacket (chilly mornings & evenings in Nov Kyoto)
 
 ---
 
@@ -114,9 +114,9 @@ Pack the **things you can't travel without** first, like your passport and phone
 | Day 1 (11/7 Sat) | Arrive at Kansai | Check in, Dotonbori | Airport → Namba |
 | Day 2 (11/8 Sun) | Osaka Castle | Kuromon Market, Shinsaibashi | Osaka city |
 | Day 3 (11/9 Mon) | Fushimi Inari | Nishiki Market, Gion | Kyoto day trip |
-| Day 4 (11/10 Tue) | Check out | Depart from Kansai | Check tax-free refund |
+| Day 4 (11/10 Tue) | Check out | Depart from Kansai | Tax-free refund check |
 
-Keep only the main route in the table. Write detailed plans that might change separately below.
+Big picture only in the table—put flexible details separately below.
 
 ---
 
@@ -135,30 +135,46 @@ Keep only the main route in the table. Write detailed plans that might change se
 
 ## 6. Hotel & Getting Around
 
-Picked a business hotel near Namba Station—one train ride from the airport and easy access to Kyoto.
+Booked a business hotel near Namba Station—direct train from the airport and easy ride to Kyoto.
 
 ### 6-1. Hotel
 
-- 5-minute walk from Namba Station
-- 3 nights, no breakfast
-- Twin room for 2 guests
+- 5 min walk from Namba Station
+- 3 nights, room only (no breakfast)
+- Twin room (2 guests)
 
-#### Things to Check at Check-In
+#### Check-In Notes
 
-- Check-in at 15:00, check-out at 10:00 (varies between 10:00 and 11:00 by hotel, so double-check the booking confirmation)
-- If arriving early, leave bags at the front desk first
-- Osaka accommodation tax: 200 yen per person per night, paid separately at check-out
+- Check-in 15:00 / check-out 10:00 (some hotels do 10:00–11:00—recheck voucher)
+- Drop bags at the front desk if arriving early
+- Osaka accommodation tax: 200 yen/person/night, paid on site
 
 ### 6-2. Airport to Hotel
 
-- Nankai Rapi:t: about 35 min, 1,670 yen (all reserved seats)
-- Nankai Airport Express: about 45 min, 970 yen (good if traveling light)
+<table>
+  <tr>
+    <th>Route</th>
+    <th>Train</th>
+    <th>Time &amp; Fare</th>
+  </tr>
+  <tr>
+    <td rowspan="2">Kansai Airport → Namba</td>
+    <td>Nankai Rapi:t</td>
+    <td>~35 min, 1,670 yen (all reserved seats)</td>
+  </tr>
+  <tr>
+    <td>Nankai Airport Express</td>
+    <td>~45 min, 970 yen (fine if light on bags)</td>
+  </tr>
+</table>
 
-Fares are <span style="color:#B91C1C">estimated prices</span> looked up in October 2026, so check again at the station on the day.
+Fares are Oct 2026 <span style="color:#B91C1C">estimates</span>—double-check at the station on the day.
 
 ---
 
-> **[Writing tip]** ![A▾](guide-color.png) Text color is written like `<span style="color:#B91C1C">text</span>`. Replace `#B91C1C` with any color value you want.
+> **[Writing tip]** When you need merged cells, write an HTML table (`<table>`, `<tr>`, header cell `<th>`, data cell `<td>`) like the one above. `rowspan="2"` merges two rows vertically, and `colspan="2"` merges two columns horizontally. It is drawn as a table in basic, Live, and Read views, but it is view-only with no table editing toolbar—click the table or move the cursor into it to see and edit the raw HTML.
+>
+> ![A▾](guide-color.png) Text color is written like `<span style="color:#B91C1C">text</span>`. Replace `#B91C1C` with any color value you want.
 >
 > - Select text and pick a color from **Text color** to insert this tag automatically.
 > - Set the default text color for the entire document separately from the View menu.
@@ -167,26 +183,26 @@ Fares are <span style="color:#B91C1C">estimated prices</span> looked up in Octob
 
 ### 6-3. Kyoto Day Trip (11/9 Mon)
 
-Lots of walking all day, so comfortable shoes are a must. Fushimi Inari gets crowded from 10:00, so head out early.
+Walking all day—wear comfy shoes. Fushimi Inari gets packed after 10:00, so leave early.
 
-#### Day Plan
+#### Route for the Day
 
-1. Leave hotel at 7:00, Midosuji Line to Umeda → JR Special Rapid to Kyoto Station (about 1 hr)
-2. JR Nara Line to Inari Station, arrive at Fushimi Inari before 8:00
-   - Going all the way to the summit takes 2–3 hours round trip, so only go up to Yotsutsuji intersection
-   - Lunch at Nishiki Market
-3. Afternoon walk around Gion
-4. Return to Osaka in the evening (Hankyu Kyoto-Kawaramachi → Umeda)
+1. 7:00 leave hotel, Midosuji Line to Umeda → JR Special Rapid to Kyoto Station (~1 hr)
+2. Transfer to JR Nara Line for Inari Station, reach Fushimi Inari before 8:00
+   - Full summit loop takes 2–3 hrs; turn back at Yotsutsuji viewpoint
+   - Grab lunch at Nishiki Market
+3. Stroll around Gion in the afternoon
+4. Dinner, then back to Osaka (Hankyu Kyoto-Kawaramachi → Umeda)
 
 ##### Stop 1: Fushimi Inari
 
-- Fewer people before 8:00, great for photos
-- Climbing up to Yotsutsuji and back down takes about 1 to 1.5 hours
+- Quiet before 8:00, great for photos
+- ~1 to 1.5 hrs round trip up to Yotsutsuji
 
-###### Must-Know! Market & Alley Etiquette
+###### Market & Alley Reminders
 
-- No eating while walking in Nishiki Market—eat in front of the stall before moving on
-- Photography is prohibited in private alleys south of Gion (the main Hanamikoji street is fine)
+- No walking while eating in Nishiki Market—finish right by the stall first
+- No photos on private alleys in south Gion (main Hanamikoji street is fine)
 
 ---
 
@@ -216,7 +232,7 @@ Generous **per-person estimate**. Update with actual amounts each time we pay, s
 
 ## 8. Places to Visit
 
-Spots to drop by one by one if we have spare time.
+Backup spots if we end up with spare time.
 
 - Osaka
   | Place | Est. Time | Time of Day |
@@ -226,13 +242,13 @@ Spots to drop by one by one if we have spare time.
   | Dotonbori River Cruise | ~20 min | Evening |
 - Kyoto
   - Fushimi Inari (early morning)
-  - Street food at Nishiki Market
-  - Matcha dessert in Gion
+  - Nishiki Market snacks
+  - Matcha dessert spot in Gion
 - Souvenirs to Buy
-  - Snacks to share with family and friends
-  - Everyday pharmacy essentials
+  - Boxed snacks for friends & family
+  - Drugstore basics
 
-Kuromon Market prices can be steep for tourists, so always check the price tag before buying. Double-check restaurant hours and closing days on a map app before heading over!
+Kuromon Market has tourist markups—check price tags before buying. Check Google Maps for hours and closing days before heading to any restaurant!
 
 ---
 
@@ -274,6 +290,7 @@ Hotel booking number: `OSAKA-EXAMPLE-2026`. Tag confirmed items with `Booked` an
 
 > **[Writing tip]** ![link](guide-link.png) Write links as `[display text](URL)`. You can also select text and click **Link** to enter an address.
 >
+> - With text selected, pasting a single-line web address starting with `http://` or `https://` (Ctrl+V) turns it right into a `[text](URL)` link. To replace the text with the plain address instead, press **Ctrl+Shift+V** (Paste without formatting).
 > - While editing, hold **Ctrl** and click a link to open it. In Read mode, just click it directly.
 >
 > ![inline](guide-inline.png) Wrap text in backticks (`` ` ``) to style it as **inline code** like `Needs check`, which stands out while keeping the body font.
@@ -282,7 +299,7 @@ Hotel booking number: `OSAKA-EXAMPLE-2026`. Tag confirmed items with `Booked` an
 
 ## 11. Exchange Rate & Tax-Free Notes
 
-Quick mental math for converting yen to won while shopping, based on **100 JPY ≈ 850 KRW** (early October 2026).
+Quick mental math while shopping. Using **100 JPY ≈ 850 KRW** (early Oct 2026).
 
 ```text
 KRW = JPY × 8.5
@@ -290,7 +307,7 @@ e.g.) 1,000 JPY × 8.5 = ~8,500 KRW
 e.g.) 5,000 JPY × 8.5 = ~42,500 KRW
 ```
 
-Starting in November 2026, tax-free shopping charges the tax-included price upfront and refunds the tax after customs confirmation at departure. Keep receipts and purchased items unpacked until leaving the country.
+From Nov 2026, tax-free means paying tax-in at the store and claiming the refund after airport customs check. Keep receipts and tax-free items sealed until departure.
 
 ---
 
@@ -303,7 +320,7 @@ Starting in November 2026, tax-free shopping charges the tax-included price upfr
 
 ## 12. Route Map
 
-A quick route diagram to review with my friend.
+Quick route sketch to look over together.
 
 ![Route map](example-image.png)
 
@@ -319,7 +336,7 @@ A quick route diagram to review with my friend.
 
 ## 13. Kyoto Day Plan
 
-Change where to go depending on whether it rains.
+Pick stops based on the weather that morning.
 
 ```mermaid
 flowchart TD

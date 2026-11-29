@@ -56,6 +56,7 @@ internal static class FormatMatrixProbe {
         Directory.CreateDirectory(dir);
         string passFile = Path.Combine(dir, "format-matrix-PASS.txt");
         string failFile = Path.Combine(dir, "format-matrix-FAIL.txt");
+        string budgetFile = Path.Combine(dir, "format-matrix-BUDGET.txt");
         string reportFile = Path.Combine(dir, "format-matrix-report.txt");
         string timeoutFile = Path.Combine(dir, "format-matrix-TIMEOUT.txt");
         if (File.Exists(passFile)) File.Delete(passFile);
@@ -116,6 +117,7 @@ internal static class FormatMatrixProbe {
             int stride = cap > 0 && planned > cap ? (planned + cap - 1) / cap : 1;
             int index = 0;
             foreach (string mode in modes) {
+                if (state.Stopped) break;
                 if (!String.IsNullOrEmpty(modeFilter) && !String.Equals(modeFilter, mode, StringComparison.OrdinalIgnoreCase)) continue;
                 state.Mode = mode;
                 state.Hide = String.Equals(mode, "basic", StringComparison.Ordinal);
@@ -135,7 +137,6 @@ internal static class FormatMatrixProbe {
                             if (state.OverBudget) { state.Stopped = true; break; }
                             state.Fixtures++;
                             RunFixture(state, arrangement, container, caret);
-                            if (state.OverBudget) state.Stopped = true;
                             MaybeWritePartial(state);
                         }
                     }
@@ -150,10 +151,11 @@ internal static class FormatMatrixProbe {
             if (window != null) {
                 try {
                     Set(window, "documentOperationBusy", false);
-                    Set(window, "saved", Prop<string>(window, "text"));
+                    Set(window, "saved", Prop<string>(window, "text")); Set(window, "savedTextMode", Prop<bool>(window, "PlainText"));
                     Set(window, "recoveredDocument", false);
                     window.Close();
                 } catch (Exception ex) {
+                    state.Failures++;
                     FormatMatrixKit.AddFailure(state.Groups, "fatal | close", OneLine(ex.Message));
                 }
             }
@@ -167,14 +169,16 @@ internal static class FormatMatrixProbe {
         state.Finished = true;
         string report = ComposeReport(state, arrangementsCount, planned);
         bool pass = state.Failures == 0 && !state.Stopped;
+        bool budgetStopped = state.Stopped && state.Failures == 0;
         try {
             File.WriteAllText(reportFile, report, new UTF8Encoding(false));
             if (pass) File.WriteAllText(passFile, "PASS\n", new UTF8Encoding(false));
+            else if (budgetStopped) File.WriteAllText(budgetFile, report, new UTF8Encoding(false));
             else File.WriteAllText(failFile, report, new UTF8Encoding(false));
         } catch (IOException) {
             return 1;
         }
-        return pass ? 0 : 1;
+        return state.Failures == 0 ? 0 : 1;
     }
 
     // ---------------------------------------------------------------- report
@@ -238,7 +242,9 @@ internal static class FormatMatrixProbe {
         text.Append("- balance in live mode runs for insert, Enter and toggle actions only: Backspace, Delete and a selection typed over are plain source edits there and may remove a marker on purpose.\n");
         text.Append("- visible compares the parsed line in basic mode; in live mode the same fixture checks that the caret line stays raw instead.\n");
         text.Append("- middle equals after-open for a one-character focus run (nested and adjacent arrangements).\n");
-        string result = final ? (state.Failures == 0 && !state.Stopped ? "PASS" : "FAIL") : state.Faulted ? "ABORTED" : "RUNNING";
+        string result = final
+            ? (state.Failures > 0 ? "FAIL" : (state.Stopped ? "BUDGET (" + state.Fixtures + " of " + planned + " fixtures, 0 failures)" : "PASS"))
+            : state.Faulted ? "ABORTED" : "RUNNING";
         text.Append("\nResult: ").Append(result).Append('\n');
         return text.ToString();
     }

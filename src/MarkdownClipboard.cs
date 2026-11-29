@@ -10,10 +10,49 @@ namespace MDNote {
 // HTML/RTF that WPF and AvalonEdit add for other applications.
 internal static class MarkdownClipboard {
     internal const string Format="MDNote.Markdown";
+    internal const string KindFormat="MDNote.MarkdownKind";
+    internal const string PlainTextFormat="MDNote.PlainText";
+    internal const string ExternalTableFormat="MDNote.ExternalTable";
+    // Shared copy-conversion cap for both Ctrl+C (SourceCopying) and Ctrl+Shift+C (ReadableSelectionText):
+    // selections above 256 KiB skip context classification / Markdown rendering and fall back to raw text.
+    internal const int MaxCopyChars=256*1024;
+    internal struct PayloadKind : IEquatable<PayloadKind> {
+        const int KindBlock=0;
+        const int KindInline=1;
+        const int KindLiteral=2;
+        readonly int kind;
+        readonly string plainText;
+        PayloadKind(int kind,string plainText){this.kind=kind;this.plainText=plainText;}
+        internal static readonly PayloadKind BlockMarkdown=new PayloadKind(KindBlock,null);
+        internal static readonly PayloadKind InlineMarkdown=new PayloadKind(KindInline,null);
+        internal static readonly PayloadKind Literal=new PayloadKind(KindLiteral,null);
+        internal string PlainText{get{return plainText;}}
+        internal bool HasPlainText{get{return plainText!=null;}}
+        internal PayloadKind WithPlainText(string text){return new PayloadKind(kind,text);}
+        internal string Token{get{return kind==KindLiteral?"literal":kind==KindInline?"inline":"block";}}
+        internal static PayloadKind FromToken(string token,string plainText){
+            int code=String.Equals(token,"literal",StringComparison.Ordinal)?KindLiteral
+                :String.Equals(token,"inline",StringComparison.Ordinal)?KindInline:KindBlock;
+            return new PayloadKind(code,plainText);
+        }
+        public bool Equals(PayloadKind other){return kind==other.kind;}
+        public override bool Equals(object obj){return obj is PayloadKind&&Equals((PayloadKind)obj);}
+        public override int GetHashCode(){return kind;}
+        public override string ToString(){return kind==KindLiteral?"Literal":kind==KindInline?"InlineMarkdown":"BlockMarkdown";}
+        public static bool operator ==(PayloadKind a,PayloadKind b){return a.kind==b.kind;}
+        public static bool operator !=(PayloadKind a,PayloadKind b){return a.kind!=b.kind;}
+    }
     static readonly Regex LivePrefix=new Regex(@"^[ \t]*(?:(?:>[ \t]?)+[ \t]*)?(?:(?:[-+*]|\d+[.)])[ \t]+)?(?:\[[ xX]\][ \t]+)?(?:#{1,6}[ \t]+)?",RegexOptions.Compiled);
     internal static void Set(IDataObject data,string markdown){
+        Set(data,markdown,PayloadKind.BlockMarkdown);
+    }
+    internal static void Set(IDataObject data,string markdown,PayloadKind kind){
         if(data==null||String.IsNullOrEmpty(markdown))return;
-        try{data.SetData(Format,markdown);}catch(System.Runtime.InteropServices.ExternalException){}
+        try{
+            data.SetData(Format,markdown);
+            data.SetData(KindFormat,kind.Token);
+            if(kind.HasPlainText)data.SetData(PlainTextFormat,kind.PlainText);
+        }catch(System.Runtime.InteropServices.ExternalException){}
     }
     /* A drag or a probe reads through Get: an unreadable data object answers "no MDNote payload"
        and the caller falls back to its other formats. The paste reads through Read, where a busy
@@ -25,6 +64,19 @@ internal static class MarkdownClipboard {
     internal static string Read(IDataObject data){
         if(data==null)return null;
         return data.GetDataPresent(Format)?data.GetData(Format) as string:null;
+    }
+    internal static PayloadKind GetKind(IDataObject data){
+        try{return ReadKind(data);}
+        catch(System.Runtime.InteropServices.ExternalException){return PayloadKind.BlockMarkdown;}
+    }
+    internal static string GetPlainText(IDataObject data){
+        return GetKind(data).PlainText;
+    }
+    internal static PayloadKind ReadKind(IDataObject data){
+        if(data==null)return PayloadKind.BlockMarkdown;
+        string token=data.GetDataPresent(KindFormat)?data.GetData(KindFormat) as string:null;
+        string plainText=data.GetDataPresent(PlainTextFormat)?data.GetData(PlainTextFormat) as string:null;
+        return PayloadKind.FromToken(token,plainText);
     }
     internal static string CanonicalNewlines(string value){
         if(value==null)return null;

@@ -238,6 +238,7 @@ public partial class MainWindow {
                 window.CaptureTab();
                 foreach(DocumentTab state in window.documents){state.Saved=state.Text;state.Recovered=false;}
                 window.saved=window.text;
+                window.savedTextMode=window.PlainText;
                 window.recoveredDocument=false;
             }catch(Exception){}
         }

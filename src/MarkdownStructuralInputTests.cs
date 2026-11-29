@@ -125,6 +125,28 @@ internal static class MarkdownStructuralInputProbe {
                 if (sequenceDetail != null) report.Append(": ").Append(sequenceDetail);
                 report.Append('\n');
             }
+            cases++;
+            if (RunDetachedBlockCacheChecks(out sequenceDetail)) {
+                passed++;
+                report.Append("PASS sequence detached incremental block index stays O(1) after edits\n");
+            } else {
+                failed++;
+                all = false;
+                report.Append("FAIL sequence detached incremental block index stays O(1) after edits");
+                if (sequenceDetail != null) report.Append(": ").Append(sequenceDetail);
+                report.Append('\n');
+            }
+            cases++;
+            if (RunOneLineHtmlTableChecks(out sequenceDetail)) {
+                passed++;
+                report.Append("PASS sequence one-line HTML table BlockAt and WalkBlocks classification\n");
+            } else {
+                failed++;
+                all = false;
+                report.Append("FAIL sequence one-line HTML table BlockAt and WalkBlocks classification");
+                if (sequenceDetail != null) report.Append(": ").Append(sequenceDetail);
+                report.Append('\n');
+            }
             if (extra != null) {
                 report.Append("\n## Live view list autoformat\n");
                 Action<string, bool, string> extraCheck = delegate(string name, bool ok, string detail) {
@@ -225,13 +247,19 @@ internal static class MarkdownStructuralInputProbe {
         };
     }
 
+    static Func<TextDocument, int, int, CommandResult> BasicFenceBackspaceKey() {
+        return delegate(TextDocument document, int start, int length) {
+            return MarkdownStructuralInput.Backspace(document, start, true);
+        };
+    }
+
     // The host's Delete arm (LiveMarkdownCommands.SourceDelete) for a fence boundary: the gate
-    // asks whether the key touches a fence, then the pair of fence lines goes and the block's
-    // text stays. Null leaves the key to the editor's ordinary character delete.
+    // asks whether the key touches a fence (Basic view only), then the pair of fence lines goes
+    // and the block's text stays. Null leaves the key to the editor's ordinary character delete.
     static Func<TextDocument, int, int, CommandResult> FenceDeleteKey() {
         return delegate(TextDocument document, int start, int length) {
-            if (!MarkdownStructuralInput.DeleteAtFenceBoundary(document, start)) return null;
-            return MarkdownCommands.DeleteFenceBlock(document, start);
+            if (!MarkdownStructuralInput.DeleteAtFenceBoundary(document, start, true)) return null;
+            return MarkdownCommands.DeleteFenceBlock(document, start, false);
         };
     }
 
@@ -247,7 +275,7 @@ internal static class MarkdownStructuralInputProbe {
     // FenceSelectionDelete): the selected text and both fence lines of every block it touches.
     static Func<TextDocument, int, int, CommandResult> FenceSelectionKey() {
         return delegate(TextDocument document, int start, int length) {
-            return MarkdownCommands.RemoveSelectionWithFences(document, start, length);
+            return MarkdownCommands.RemoveSelectionWithFences(document, start, length, false);
         };
     }
 
@@ -644,13 +672,201 @@ internal static class MarkdownStructuralInputProbe {
             TextDocument document = new TextDocument(cases[i][0]);
             int caret = Int32.Parse(cases[i][1], CultureInfo.InvariantCulture);
             bool expected = cases[i][2] == "1";
-            bool actual = MarkdownStructuralInput.DeleteAtFenceBoundary(document, caret);
+            bool actual = MarkdownStructuralInput.DeleteAtFenceBoundary(document, caret, true);
             if (actual != expected) {
                 detail = "text=\"" + Escape(cases[i][0]) + "\" caret=" + cases[i][1]
                     + " expected=" + expected + " actual=" + actual;
                 return false;
             }
+            // Detached / raw views never pair-delete fences.
+            if (MarkdownStructuralInput.DeleteAtFenceBoundary(document, caret)) {
+                detail = "detached DeleteAtFenceBoundary should be false for text=\"" + Escape(cases[i][0]) + "\" caret=" + cases[i][1];
+                return false;
+            }
         }
+        detail = null;
+        return true;
+    }
+
+    static bool RunDetachedBlockCacheChecks(out string detail) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 89995; i++) sb.Append("line\n");
+        sb.Append("```\ncode\n```\n| a | b |\n| --- | --- |\n| 1 | 2 |\ntail");
+        TextDocument document = new TextDocument(sb.ToString());
+        int targetLine = 89997; // "code" inside closed fence
+        DocumentLine codeLine = document.GetLineByNumber(targetLine);
+        MarkdownLivePreview.LineBlockInfo first = MarkdownLivePreview.ContainerBlockAt(document, codeLine, MarkdownLivePreview.CommandBlockScanLimit);
+        if (!first.StateKnown || !first.InFence) {
+            detail = "expected cached fence at line " + targetLine + ", got known=" + first.StateKnown + " inFence=" + first.InFence;
+            return false;
+        }
+        long scansBefore = MarkdownLivePreview.DiagDetachedBlockScans;
+        document.Replace(codeLine.Offset, 0, "x");
+        MarkdownLivePreview.LineBlockInfo afterEdit = MarkdownLivePreview.ContainerBlockAt(document, document.GetLineByNumber(targetLine), MarkdownLivePreview.CommandBlockScanLimit);
+        long editScans = MarkdownLivePreview.DiagDetachedBlockScans - scansBefore;
+        if (!afterEdit.StateKnown || !afterEdit.InFence || editScans > 4) {
+            detail = "expected O(1) incremental re-scan after edit near line 90000, scans=" + editScans;
+            return false;
+        }
+        DocumentLine pipeLine = document.GetLineByNumber(89999);
+        MarkdownLivePreview.TableRowSnapshot snapshot = MarkdownLivePreview.SnapshotTableRows(document);
+        long snapBefore = MarkdownLivePreview.DiagDetachedBlockScans;
+        bool tableHit1 = snapshot.IsTableRow(document.GetLineByNumber(90001).Offset);
+        bool nonTable = snapshot.IsTableRow(document.GetLineByNumber(90002).Offset);
+        bool fencePipeFalse = snapshot.IsTableRow(pipeLine.PreviousLine.Offset);
+        long snapAfter = MarkdownLivePreview.DiagDetachedBlockScans;
+        bool repeatHit = snapshot.IsTableRow(document.GetLineByNumber(90000).Offset);
+        long repeatScans = MarkdownLivePreview.DiagDetachedBlockScans - snapAfter;
+        if (!tableHit1 || nonTable || fencePipeFalse || !repeatHit || (snapAfter - snapBefore) > 10 || repeatScans != 0) {
+            detail = "snapshot mismatch or rescan: hit=" + tableHit1 + " nonTable=" + nonTable + " fence=" + fencePipeFalse + " repeat=" + repeatHit + " delta=" + (snapAfter - snapBefore) + " repeatScans=" + repeatScans;
+            return false;
+        }
+        // Multi-line $$ math block in a detached document: inserting a blank line (Enter twice
+        // after "a") or breaking the closer must invalidate the opener above and drop InMath.
+        TextDocument mathDoc = new TextDocument("$$\na\n![p](C:\\temp\\pic.png)\n$$");
+        if (!MarkdownLivePreview.BlockAt(mathDoc, mathDoc.GetLineByNumber(3)).InMath ||
+            MarkdownLivePreview.ImageSpans(mathDoc).Count != 0) {
+            detail = "expected mathDoc line 3 to be InMath and ImageSpans empty before edit";
+            return false;
+        }
+        DocumentLine mathLineA = mathDoc.GetLineByNumber(2);
+        mathDoc.Insert(mathLineA.EndOffset, "\n\n");
+        MarkdownLivePreview.LineBlockInfo brokenMath = MarkdownLivePreview.BlockAt(mathDoc, mathDoc.GetLineByNumber(5));
+        List<MarkdownLivePreview.InlineImageSpan> recoveredImages = MarkdownLivePreview.ImageSpans(mathDoc);
+        if (brokenMath.InMath || brokenMath.Kind != MarkdownLivePreview.LineBlockKind.None || recoveredImages.Count != 1) {
+            detail = "after breaking math block with blank lines: inMath=" + brokenMath.InMath + " kind=" + brokenMath.Kind + " imgs=" + recoveredImages.Count;
+            return false;
+        }
+        TextDocument mathCloseDoc = new TextDocument("$$\na\nb\n$$");
+        if (!MarkdownLivePreview.BlockAt(mathCloseDoc, mathCloseDoc.GetLineByNumber(3)).InMath) {
+            detail = "expected mathCloseDoc line 3 InMath";
+            return false;
+        }
+        DocumentLine closerLine = mathCloseDoc.GetLineByNumber(4);
+        mathCloseDoc.Replace(closerLine.Offset, closerLine.Length, "plain");
+        MarkdownLivePreview.LineBlockInfo unclosedMath = MarkdownLivePreview.BlockAt(mathCloseDoc, mathCloseDoc.GetLineByNumber(3));
+        if (unclosedMath.InMath || unclosedMath.Kind != MarkdownLivePreview.LineBlockKind.None) {
+            detail = "after breaking $$ closer: inMath=" + unclosedMath.InMath + " kind=" + unclosedMath.Kind;
+            return false;
+        }
+        // Multiline <table> block in a detached document: breaking </table> invalidates opener above.
+        TextDocument htmlDoc = new TextDocument("<table>\n<tr><td>cell</td></tr>\n</table>\nafter");
+        if (!MarkdownLivePreview.BlockAt(htmlDoc, htmlDoc.GetLineByNumber(2)).InHtmlTable) {
+            detail = "expected htmlDoc line 2 InHtmlTable";
+            return false;
+        }
+        DocumentLine tableCloser = htmlDoc.GetLineByNumber(3);
+        htmlDoc.Replace(tableCloser.Offset, tableCloser.Length, "plain");
+        if (MarkdownLivePreview.BlockAt(htmlDoc, htmlDoc.GetLineByNumber(2)).InHtmlTable) {
+            detail = "after breaking </table>: line 2 remained InHtmlTable";
+            return false;
+        }
+        detail = null;
+        return true;
+    }
+
+    static bool RunOneLineHtmlTableChecks(out string detail) {
+        const string oneLine = "<table><tr><td>가</td><td>나</td></tr></table>";
+        string[] lines = new string[] {
+            oneLine,
+            "다음 문단",
+            oneLine,
+            "---",
+            "<table><tr><td>1</td></tr></table>",
+            "<table><tr><td>2</td></tr></table>",
+            oneLine + " tail",
+            "    " + oneLine,
+            "\t" + oneLine,
+            "```html",
+            oneLine,
+            "```",
+            "> quote",
+            oneLine
+        };
+        string text = string.Join("\n", lines);
+        TextDocument document = new TextDocument(text);
+
+        // BlockAt checks on TextDocument (DetachedBlockCache path).
+        MarkdownLivePreview.LineBlockInfo b1 = MarkdownLivePreview.BlockAt(document, document.GetLineByNumber(1));
+        MarkdownLivePreview.LineBlockInfo b2 = MarkdownLivePreview.BlockAt(document, document.GetLineByNumber(2));
+        MarkdownLivePreview.LineBlockInfo b3 = MarkdownLivePreview.BlockAt(document, document.GetLineByNumber(3));
+        MarkdownLivePreview.LineBlockInfo b4 = MarkdownLivePreview.BlockAt(document, document.GetLineByNumber(4));
+        MarkdownLivePreview.LineBlockInfo b5 = MarkdownLivePreview.BlockAt(document, document.GetLineByNumber(5));
+        MarkdownLivePreview.LineBlockInfo b6 = MarkdownLivePreview.BlockAt(document, document.GetLineByNumber(6));
+        MarkdownLivePreview.LineBlockInfo b7 = MarkdownLivePreview.BlockAt(document, document.GetLineByNumber(7));
+        MarkdownLivePreview.LineBlockInfo b8 = MarkdownLivePreview.BlockAt(document, document.GetLineByNumber(8));
+        MarkdownLivePreview.LineBlockInfo b9 = MarkdownLivePreview.BlockAt(document, document.GetLineByNumber(9));
+        MarkdownLivePreview.LineBlockInfo b11 = MarkdownLivePreview.BlockAt(document, document.GetLineByNumber(11));
+        MarkdownLivePreview.LineBlockInfo b14 = MarkdownLivePreview.BlockAt(document, document.GetLineByNumber(14));
+
+        if (!b1.InHtmlTable || b1.Kind != MarkdownLivePreview.LineBlockKind.NonInline || b1.After.HtmlTable != 0 || !b1.After.HtmlTableOne || b1.After.Setext) {
+            detail = "BlockAt line 1 mismatch: in=" + b1.InHtmlTable + " kind=" + b1.Kind + " after=" + b1.After.HtmlTable + " one=" + b1.After.HtmlTableOne + " setext=" + b1.After.Setext;
+            return false;
+        }
+        if (b2.InHtmlTable || b2.Kind != MarkdownLivePreview.LineBlockKind.None || b2.Before.HtmlTable != 0 || b2.Before.Setext) {
+            detail = "BlockAt line 2 (next paragraph) mismatch: in=" + b2.InHtmlTable + " kind=" + b2.Kind + " beforeTable=" + b2.Before.HtmlTable + " beforeSetext=" + b2.Before.Setext;
+            return false;
+        }
+        if (!b3.InHtmlTable || b4.InHtmlTable || b4.Before.Setext) {
+            detail = "BlockAt line 3/4 (table before ---) mismatch: b3=" + b3.InHtmlTable + " b4=" + b4.InHtmlTable + " b4Setext=" + b4.Before.Setext;
+            return false;
+        }
+        if (!b5.InHtmlTable || !b5.After.HtmlTableOne || !b6.InHtmlTable || !b6.After.HtmlTableOne) {
+            detail = "BlockAt consecutive one-line tables mismatch: b5=" + b5.InHtmlTable + "/" + b5.After.HtmlTableOne + " b6=" + b6.InHtmlTable + "/" + b6.After.HtmlTableOne;
+            return false;
+        }
+        if (b7.InHtmlTable || b7.Kind != MarkdownLivePreview.LineBlockKind.None) {
+            detail = "BlockAt trailing-text line 7 should not be InHtmlTable: in=" + b7.InHtmlTable + " kind=" + b7.Kind;
+            return false;
+        }
+        if (b8.InHtmlTable || b9.InHtmlTable) {
+            detail = "BlockAt 4-space/tab indented openers should not be InHtmlTable: b8=" + b8.InHtmlTable + " b9=" + b9.InHtmlTable;
+            return false;
+        }
+        if (b11.InHtmlTable || !b11.InFence || b14.InHtmlTable) {
+            detail = "BlockAt fence/quote context mismatch: b11=" + b11.InHtmlTable + "/" + b11.InFence + " b14=" + b14.InHtmlTable;
+            return false;
+        }
+
+        // WalkBlocks(string[]) and WalkBlocks(ITextSource) must agree line-for-line with BlockAt.
+        bool[] expectedInTable = new bool[] { true, false, true, false, true, true, false, false, false, false, false, false, false, false };
+        var arraySeen = new List<bool>();
+        MarkdownLivePreview.WalkBlocks(lines, 0, delegate(MarkdownLivePreview.ArrayBlockLine item) {
+            arraySeen.Add(item.Block.InHtmlTable);
+            return true;
+        });
+        var streamSeen = new List<bool>();
+        MarkdownLivePreview.WalkBlocks(document.CreateSnapshot(), System.Threading.CancellationToken.None, delegate(MarkdownLivePreview.StreamBlockLine item) {
+            streamSeen.Add(item.Block.InHtmlTable);
+        });
+        if (arraySeen.Count != expectedInTable.Length || streamSeen.Count != expectedInTable.Length) {
+            detail = "WalkBlocks count mismatch: array=" + arraySeen.Count + " stream=" + streamSeen.Count;
+            return false;
+        }
+        for (int i = 0; i < expectedInTable.Length; i++) {
+            if (arraySeen[i] != expectedInTable[i] || streamSeen[i] != expectedInTable[i]) {
+                detail = "WalkBlocks line " + (i + 1) + " mismatch: expected=" + expectedInTable[i] + " array=" + arraySeen[i] + " stream=" + streamSeen[i];
+                return false;
+            }
+        }
+
+        // Editing line 2 below a known one-line table to insert "</table>" must not mis-attribute line 1 as open.
+        TextDocument editDoc = new TextDocument(oneLine + "\nplain");
+        MarkdownLivePreview.LineBlockInfo beforeEdit1 = MarkdownLivePreview.BlockAt(editDoc, editDoc.GetLineByNumber(1));
+        MarkdownLivePreview.LineBlockInfo beforeEdit2 = MarkdownLivePreview.BlockAt(editDoc, editDoc.GetLineByNumber(2));
+        if (!beforeEdit1.InHtmlTable || beforeEdit2.InHtmlTable) {
+            detail = "editDoc initial mismatch: l1=" + beforeEdit1.InHtmlTable + " l2=" + beforeEdit2.InHtmlTable;
+            return false;
+        }
+        DocumentLine editLine2 = editDoc.GetLineByNumber(2);
+        editDoc.Replace(editLine2.Offset, editLine2.Length, "</table>");
+        MarkdownLivePreview.LineBlockInfo afterEdit1 = MarkdownLivePreview.BlockAt(editDoc, editDoc.GetLineByNumber(1));
+        MarkdownLivePreview.LineBlockInfo afterEdit2 = MarkdownLivePreview.BlockAt(editDoc, editDoc.GetLineByNumber(2));
+        if (!afterEdit1.InHtmlTable || afterEdit2.InHtmlTable) {
+            detail = "editDoc after inserting </table> on line 2: l1=" + afterEdit1.InHtmlTable + " l2=" + afterEdit2.InHtmlTable;
+            return false;
+        }
+
         detail = null;
         return true;
     }
@@ -939,23 +1155,25 @@ internal static class MarkdownStructuralInputProbe {
         Add(cases, "backspace in fence indent", "```\n  ‸a\n```", null, BackspaceKey());
         Add(cases, "backspace in fence list", "```\n- ‸a\n```", null, BackspaceKey());
         // 11-06 user (forum report: after inserting a code block the closing ``` could not be
-        // deleted). A key that would break a closed fence pair takes the block's two fence lines
-        // and keeps every other line as plain text, the same change the toolbar code button makes.
-        // A fence still being typed (an opening fence with no closer, drawn as source) keeps the
-        // ordinary character delete, and a code line that merely starts with a marker run is text.
+        // deleted). Basic-view key that would break a closed fence pair takes the block's two
+        // fence lines and keeps every other line as plain text; detached raw views leave all of
+        // these to the editor's ordinary character delete.
+        Add(cases, "detached raw backspace at first code line stays ordinary", "```\n‸code\n```", null, BackspaceKey());
+        Add(cases, "detached raw backspace at closing fence stays ordinary", "```\ncode\n```‸", null, BackspaceKey());
+        Add(cases, "detached raw backspace after closing fence stays ordinary", "```\ncode\n```\n‸below", null, BackspaceKey());
         Add(cases, "backspace at the first code line takes the fence pair", "```\n‸code\n```",
-            "‸code", BackspaceKey());
+            "‸code", BasicFenceBackspaceKey());
         Add(cases, "backspace at a line start right after a closing fence takes the pair",
-            "```\ncode\n```\n‸below", "code\n‸below", BackspaceKey());
+            "```\ncode\n```\n‸below", "code\n‸below", BasicFenceBackspaceKey());
         Add(cases, "backspace at the end of a closing fence takes the pair", "```\ncode\n```‸",
-            "code‸", BackspaceKey());
+            "code‸", BasicFenceBackspaceKey());
         Add(cases, "backspace at the end of an opening fence takes the pair", "```‸\ncode\n```",
-            "‸code", BackspaceKey());
+            "‸code", BasicFenceBackspaceKey());
         Add(cases, "backspace inside the closing fence run takes the pair", "```\ncode\n``‸`",
-            "code‸", BackspaceKey());
-        Add(cases, "backspace in an unclosed code block keeps the ordinary key", "```\n‸code", null, BackspaceKey());
+            "code‸", BasicFenceBackspaceKey());
+        Add(cases, "backspace in an unclosed code block keeps the ordinary key", "```\n‸code", null, BasicFenceBackspaceKey());
         Add(cases, "backspace at a code line after a fence-like code line keeps the ordinary key",
-            "```\n```inner\n‸code\n```", null, BackspaceKey());
+            "```\n```inner\n‸code\n```", null, BasicFenceBackspaceKey());
         Add(cases, "delete at the end of a code line takes the fence pair", "```\ncode‸\n```",
             "code‸", FenceDeleteKey());
         Add(cases, "delete at the end of a closing fence takes the fence pair", "```\ncode\n```‸\nnext",
@@ -966,21 +1184,21 @@ internal static class MarkdownStructuralInputProbe {
         // More shapes of the same rule: the empty block, tilde and longer closing runs, CRLF, text
         // above the opener, the opener's marker run, and blocks far from the top of the document.
         Add(cases, "backspace at the end of an empty block's closing fence takes the block", "```\n```‸",
-            "‸", BackspaceKey());
+            "‸", BasicFenceBackspaceKey());
         Add(cases, "backspace at the end of a tilde closing fence takes the pair", "~~~\ncode\n~~~‸",
-            "code‸", BackspaceKey());
+            "code‸", BasicFenceBackspaceKey());
         Add(cases, "backspace at the end of a longer closing fence takes the pair", "```\ncode\n````‸",
-            "code‸", BackspaceKey());
+            "code‸", BasicFenceBackspaceKey());
         Add(cases, "backspace at the end of a closing fence takes the pair CRLF", "```\r\ncode\r\n```‸",
-            "code‸", BackspaceKey());
+            "code‸", BasicFenceBackspaceKey());
         Add(cases, "backspace at an opening fence under text takes the pair", "text\n‸```\ncode\n```",
-            "text\n‸code", BackspaceKey());
+            "text\n‸code", BasicFenceBackspaceKey());
         Add(cases, "backspace at an opening fence under an empty line is left to the editor", "\n‸```\ncode\n```",
-            null, BackspaceKey());
+            null, BasicFenceBackspaceKey());
         Add(cases, "backspace at the end of a closing fence far down the document takes the pair",
-            Rows(450) + "```\ncode\n```‸", Rows(450) + "code‸", BackspaceKey());
+            Rows(450) + "```\ncode\n```‸", Rows(450) + "code‸", BasicFenceBackspaceKey());
         Add(cases, "backspace at the end of a block longer than the old scan bound takes the pair",
-            "```\n" + Rows(450) + "```‸", Rows(449) + "x‸", BackspaceKey());
+            "```\n" + Rows(450) + "```‸", Rows(449) + "x‸", BasicFenceBackspaceKey());
         Add(cases, "delete inside the opening fence run takes the pair", "`‸``\ncode\n```",
             "‸code", FenceDeleteKey());
         Add(cases, "delete before the opening fence takes the pair", "‸```\ncode\n```",

@@ -7,7 +7,7 @@ using System.Windows.Controls;
 using System.Windows.Documents;
 namespace MDNote {
 public partial class MainWindow {
-    sealed class DocumentTab {internal DocumentHistory History=new DocumentHistory();internal string RecoveryId=Guid.NewGuid().ToString("N"),RecoveryName,RecoveryOriginalPath;internal object RecoveryVersion;internal bool Recovered;internal string Path="",Text="",Saved="",Fingerprint,FingerprintPath;internal bool? TextMode;internal bool Editing,Preview=false;internal Encoding Encoding=new UTF8Encoding(false,true);internal string Newline="\n";internal TabItem Item;internal SourceEditor Source;internal byte[] OriginalBytes;internal EventHandler SourceLayout;internal string ViewSignature;internal SearchHighlight SourceHighlight;
+    sealed class DocumentTab {internal DocumentHistory History=new DocumentHistory();internal string RecoveryId=Guid.NewGuid().ToString("N"),RecoveryName,RecoveryOriginalPath;internal object RecoveryVersion,RecoveryCommittedVersion;internal bool Recovered;internal string Path="",Text="",Saved="",Fingerprint,FingerprintPath;internal SavedBaseline SavedBaseline;internal bool TextElided;internal bool? TextMode;internal bool Editing,Preview=false;internal Encoding Encoding=new UTF8Encoding(false,true);internal string Newline="\n";internal TabItem Item;internal SourceEditor Source;internal byte[] OriginalBytes;internal EventHandler SourceLayout;internal string ViewSignature;internal SearchHighlight SourceHighlight;
         // The tab's dirty state as it stood when CaptureTab last wrote Text/Saved, and the caption
         // last painted for it. Both let the every-keystroke caption pass stay O(1) per tab: a
         // background tab cannot be edited (only the active document is), so its cached dirty flag
@@ -19,16 +19,57 @@ public partial class MainWindow {
         internal string CaptionTip;
         // The file's last-write time and length as MDNote last saw them (FileChangeWatch.cs); null for an untitled tab.
         internal DiskStamp Stamp;
+        internal int? ExplicitCodePage;
+        internal string RestoredSessionFile;
+        internal bool SavedTextMode;
         }
     readonly TabControl documentTabs=new TabControl {Height=31,BorderThickness=new Thickness(0),Padding=new Thickness(0)};
     readonly List<DocumentTab> documents=new List<DocumentTab>();
     Encoding documentEncoding=new UTF8Encoding(false,true);string documentNewline="\n";
+    int? explicitCodePage;bool savedTextMode;
+    int documentDialogDepth;
+    internal bool IsDocumentDialogOpen {get{return documentDialogDepth>0||saveConfirmationDialog!=null;}}
+    internal static bool HasOpenDocumentDialog(Application app){
+        if(saveConfirmationDialog!=null)return true;
+        if(app==null)return false;
+        foreach(Window candidate in app.Windows){var editor=candidate as MainWindow;if(editor!=null&&editor.IsDocumentDialogOpen)return true;}
+        return false;
+    }
+    void BeginDocumentDialog(){documentDialogDepth++;}
+    void EndDocumentDialog(){
+        if(documentDialogDepth>0)documentDialogDepth--;
+        if(documentDialogDepth==0&&saveConfirmationDialog==null){
+            var app=Application.Current;
+            if(app!=null&&!app.Dispatcher.HasShutdownStarted)app.Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background,new Action(delegate{DocumentActivation.FlushDeferredDispatch(app);}));
+        }
+    }
+    internal int DocumentDialogDepth {get{return documentDialogDepth;}}
+    internal T RunModalDialog<T>(Func<T> show){return RunModalDialog(show,false);}
+    internal T RunModalDialog<T>(Func<T> show,bool requireSameTab){
+        if(show==null)return default(T);
+        DocumentTab expectedTab=requireSameTab?activeDocument:null;
+        SourceEditor expectedEditor=requireSameTab?source:null;
+        object expectedDoc=requireSameTab&&source!=null?source.Document:null;
+        BeginDocumentDialog();
+        try{
+            T result=show();
+            if(requireSameTab&&(fileOpenClosed||!Object.ReferenceEquals(expectedTab,activeDocument)||!Object.ReferenceEquals(expectedEditor,source)||(expectedDoc!=null&&(source==null||!Object.ReferenceEquals(expectedDoc,source.Document)))))return default(T);
+            return result;
+        }finally{EndDocumentDialog();}
+    }
+    internal void RunModalDialog(Action show){RunModalDialog(delegate{if(show!=null)show();return true;},false);}
+    internal async System.Threading.Tasks.Task<T> RunModalDialogAsync<T>(Func<System.Threading.Tasks.Task<T>> body){
+        if(body==null)return default(T);
+        BeginDocumentDialog();
+        try{return await body();}
+        finally{EndDocumentDialog();}
+    }
     // Only mixed-newline loads need a second, byte-exact representation for a clean save.
     byte[] documentOriginalBytes;
     bool surfacesReady;
     string ViewSignature {get{return fontSize+"|"+family+"|"+dark+"|"+customColor+"|"+linePercent;}}
     MenuItem openTabsOption;
-    DocumentTab activeDocument;bool switchingTabs,openInTabs=true;
+    DocumentTab activeDocument;bool switchingTabs,openInTabs=true;int tabSwitchGeneration;
     internal bool ContainsFile(string file){string full=System.IO.Path.GetFullPath(file);foreach(var document in documents)if(String.Equals(document==activeDocument?path:document.Path,full,StringComparison.OrdinalIgnoreCase))return true;return String.Equals(path,full,StringComparison.OrdinalIgnoreCase);}
     /* A path forwarded by Explorer or a second instance belongs to the window that already holds
        it: opening it here as well left two windows editing one file, so the later save was refused
@@ -83,7 +124,17 @@ public partial class MainWindow {
                    tab's own caret and scroll here, before its surface is released (bughunt4 item 10). */
                 int movedCaret=0;double movedTop=0;bool keepView=state.Source!=null&&state.Source.Document!=null;
                 if(keepView){movedCaret=Math.Max(0,Math.Min(state.Source.CaretIndex,state.Source.Document.TextLength));movedTop=state.Source.VerticalOffset;}
-                var window=new MainWindow();window.SetOpenInTabs(false);window.textMode=state.TextMode;window.path=state.Path;window.text=state.Text;window.saved=state.Saved;window.recoveredDocument=state.Recovered;window.documentFingerprint=state.Fingerprint;window.documentFingerprintPath=state.FingerprintPath;window.documentStamp=state.Stamp;window.documentEncoding=state.Encoding;window.documentNewline=state.Newline;window.documentOriginalBytes=state.OriginalBytes;window.editing=state.Editing;window.loading=true;window.preview.IsChecked=state.Preview;window.loading=false;window.activeDocument.History=state.History;window.activeDocument.RecoveryId=state.RecoveryId;window.activeDocument.RecoveryName=state.RecoveryName;window.activeDocument.RecoveryOriginalPath=state.RecoveryOriginalPath;window.activeDocument.RecoveryVersion=state.RecoveryVersion;window.Render();if(keepView)window.RestoreMovedTabView(movedCaret,movedTop);window.ribbonHost.Visibility=window.editing?Visibility.Visible:Visibility.Collapsed;window.LayoutMode();window.UpdateEditCaption();window.CaptureTab();window.Show();ReleaseTabSurfaces(state);documents.Remove(state);documentTabs.Items.Remove(state.Item);}}finally{switchingTabs=false;}Activate();
+                bool elided=state.TextElided&&state.Source!=null&&state.Source.Document!=null;
+                string movedText=elided?state.Source.Document.Text:state.Text;
+                var window=new MainWindow();window.SetOpenInTabs(false);window.textMode=state.TextMode;window.savedTextMode=state.SavedTextMode;window.path=state.Path;window.text=movedText;window.saved=state.SavedBaseline!=null?"":state.Saved;window.recoveredDocument=state.Recovered;window.documentFingerprint=state.Fingerprint;window.documentFingerprintPath=state.FingerprintPath;window.documentStamp=state.Stamp;window.documentEncoding=state.Encoding;window.explicitCodePage=state.ExplicitCodePage;window.documentNewline=state.Newline;window.documentOriginalBytes=state.OriginalBytes;window.editing=state.Editing;window.loading=true;window.preview.IsChecked=state.Preview;window.loading=false;window.activeDocument.History=state.History;window.activeDocument.RecoveryId=state.RecoveryId;window.activeDocument.RecoveryName=state.RecoveryName;window.activeDocument.RecoveryOriginalPath=state.RecoveryOriginalPath;window.activeDocument.RecoveryVersion=state.RecoveryVersion;window.activeDocument.RecoveryCommittedVersion=state.RecoveryCommittedVersion;window.activeDocument.RestoredSessionFile=state.RestoredSessionFile;state.RestoredSessionFile=null;window.Render();
+                if(state.SavedBaseline!=null){
+                    window.savedBaseline=(!state.Dirty&&window.source!=null&&window.source.Document!=null)?SavedBaseline.Capture(window.source.Document):new SavedBaseline(state.SavedBaseline.Snapshot,null);
+                    window.saved="";window.documentText="";window.bufferTextElided=true;window.sourceSnapshotDirty=state.Dirty&&!state.Recovered;
+                }else if(elided&&window.source!=null&&window.source.Document!=null){
+                    window.documentText="";window.bufferTextElided=true;window.sourceSnapshotDirty=state.Dirty&&!state.Recovered;
+                }
+                window.UpdateTitle();
+                if(keepView)window.RestoreMovedTabView(movedCaret,movedTop);window.ribbonHost.Visibility=window.editing?Visibility.Visible:Visibility.Collapsed;window.LayoutMode();window.UpdateEditCaption();window.CaptureTab();window.Show();ReleaseTabSurfaces(state);documents.Remove(state);documentTabs.Items.Remove(state.Item);}}finally{switchingTabs=false;}Activate();
     }
     /* Restores the caret and the top of the view a tab had before it was moved into this window.
        The scroll can only stick once the window has been laid out (before that the extent is empty
@@ -110,11 +161,36 @@ public partial class MainWindow {
         source.Select(offset,0);
         source.ScrollToVerticalOffset(Math.Max(0,top));
     }
+    static bool LineEndingsAlreadyMatch(string value,string newline){
+        if(newline=="\n")return value.IndexOf('\r')<0;
+        if(newline=="\r\n"){
+            for(int i=0;i<value.Length;i++){
+                char c=value[i];
+                if(c=='\r'){if(i+1>=value.Length||value[i+1]!='\n')return false;i++;}
+                else if(c=='\n')return false;
+            }
+            return true;
+        }
+        if(newline=="\r")return value.IndexOf('\n')<0;
+        return false;
+    }
     static string NormalizeLineEndings(string value,string newline){
-        /* An LF document with no CR is already normal: return the same instance (no 2 x size copy on open,
-           and callers' buffer==value checks stay O(1)). */
-        if(newline=="\n"&&value.IndexOf('\r')<0)return value;
-        return value.Replace("\r\n","\n").Replace("\r","\n").Replace("\n",newline);
+        /* Any already-normal LF, CRLF, or CR document keeps the same string instance (no copy,
+           and callers' buffer==value checks stay O(1)). Mixed endings normalize in one pass. */
+        if(LineEndingsAlreadyMatch(value,newline))return value;
+        var builder=new System.Text.StringBuilder();
+        int run=0;
+        for(int i=0;i<value.Length;i++){
+            char c=value[i];
+            if(c=='\r'||c=='\n'){
+                if(i>run)builder.Append(value,run,i-run);
+                builder.Append(newline);
+                if(c=='\r'&&i+1<value.Length&&value[i+1]=='\n')i++;
+                run=i+1;
+            }
+        }
+        if(value.Length>run)builder.Append(value,run,value.Length-run);
+        return builder.ToString();
     }
     /* One newline rule for every open. Line endings are counted, not probed by "contains": a single
        stray CR in an LF or CRLF document (an old-Mac paste, a terminal progress line) used to
@@ -132,8 +208,36 @@ public partial class MainWindow {
         return crlf>=lf?"\r\n":"\n";
     }
     internal static Action<string> AtomicWriteObserver=null;
-    static void WriteDocumentAtomic(string target,string value,Encoding encoding,byte[] originalBytes=null){string full=System.IO.Path.GetFullPath(target);string temp=System.IO.Path.Combine(System.IO.Path.GetDirectoryName(full),".mdnote-"+Guid.NewGuid().ToString("N")+".tmp");try{using(var stream=new FileStream(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None,65536,FileOptions.SequentialScan)){if(originalBytes!=null){stream.Write(originalBytes,0,originalBytes.Length);stream.Flush(true);}else using(var output=new StreamWriter(stream,encoding,16384,true)){output.Write(value);output.Flush();stream.Flush(true);}}if(Program.IsSelfTest&&AtomicWriteObserver!=null)AtomicWriteObserver("durable-temp");if(File.Exists(full))File.Replace(temp,full,null);else File.Move(temp,full);if(Program.IsSelfTest&&AtomicWriteObserver!=null)AtomicWriteObserver("committed");}finally{try{if(File.Exists(temp))File.Delete(temp);}catch(IOException){}catch(UnauthorizedAccessException){}}}
-    void CaptureTab(){if(activeDocument==null)return;SyncDocumentStamp();activeDocument.Stamp=documentStamp;if(surfacesReady){activeDocument.SourceHighlight=sourceHighlight;activeDocument.Source=source;activeDocument.ViewSignature=ViewSignature;}activeDocument.Recovered=recoveredDocument;activeDocument.Fingerprint=documentFingerprint;activeDocument.FingerprintPath=documentFingerprintPath;activeDocument.Encoding=documentEncoding;activeDocument.Newline=documentNewline;activeDocument.OriginalBytes=documentOriginalBytes;activeDocument.TextMode=textMode;activeDocument.Path=path;activeDocument.Text=text;activeDocument.Saved=saved;activeDocument.Dirty=HasUnsavedChanges;activeDocument.Editing=editing;activeDocument.Preview=preview.IsChecked==true;}
+    static void WriteDocumentAtomic(string target,string value,Encoding encoding,byte[] originalBytes=null,Action beforeReplace=null){WriteDocumentAtomic(target,value,encoding,originalBytes,delegate{if(beforeReplace!=null)beforeReplace();return false;});}
+    static void WriteDocumentAtomic(string target,string value,Encoding encoding,byte[] originalBytes,Func<bool> expectMissingBeforeReplace){string full=System.IO.Path.GetFullPath(target);string temp=System.IO.Path.Combine(System.IO.Path.GetDirectoryName(full),".mdnote-"+Guid.NewGuid().ToString("N")+".tmp");try{using(var stream=new FileStream(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None,65536,FileOptions.SequentialScan)){if(originalBytes!=null){stream.Write(originalBytes,0,originalBytes.Length);stream.Flush(true);}else using(var output=new StreamWriter(stream,encoding,16384,true)){output.Write(value);output.Flush();stream.Flush(true);}}if(Program.IsSelfTest&&AtomicWriteObserver!=null)AtomicWriteObserver("durable-temp");bool expectMissing=expectMissingBeforeReplace!=null&&expectMissingBeforeReplace();if(expectMissing){if(Program.IsSelfTest&&AtomicWriteObserver!=null)AtomicWriteObserver("before-move");try{File.Move(temp,full);}catch(IOException){if(File.Exists(full)){string actual=null;try{actual=FileVersion.Read(full);}catch(Exception){}throw new SaveConflictException(MainWindow.TranslatedText(MainWindow.SavedLanguage(),"파일을 연 뒤 다른 창이나 프로그램에서 내용이 변경되었습니다. 다른 이름으로 저장하여 두 버전을 보존해 주세요."),actual);}throw;}}else if(File.Exists(full))File.Replace(temp,full,null);else File.Move(temp,full);if(Program.IsSelfTest&&AtomicWriteObserver!=null)AtomicWriteObserver("committed");}finally{try{if(File.Exists(temp))File.Delete(temp);}catch(IOException){}catch(UnauthorizedAccessException){}}}
+    void CaptureTab(){
+        if(activeDocument==null)return;
+        SyncDocumentStamp();
+        SyncCleanFromSource();
+        activeDocument.Stamp=documentStamp;
+        if(surfacesReady){activeDocument.SourceHighlight=sourceHighlight;activeDocument.Source=source;activeDocument.ViewSignature=ViewSignature;}
+        activeDocument.Recovered=recoveredDocument;
+        activeDocument.Fingerprint=documentFingerprint;
+        activeDocument.FingerprintPath=documentFingerprintPath;
+        activeDocument.Encoding=documentEncoding;
+        activeDocument.ExplicitCodePage=explicitCodePage;
+        activeDocument.Newline=documentNewline;
+        activeDocument.OriginalBytes=documentOriginalBytes;
+        activeDocument.TextMode=textMode;
+        activeDocument.SavedTextMode=savedTextMode;
+        activeDocument.Path=path;
+        bool elideTabText=activeDocument.Source!=null&&activeDocument.Source.Document!=null&&(bufferTextElided||savedBaseline!=null||activeDocument.Source.Document.TextLength>=SavedBaseline.LargeThresholdChars);
+        if(elideTabText){
+            activeDocument.Text="";activeDocument.TextElided=true;bufferTextElided=true;documentText="";
+        }else{
+            activeDocument.Text=text;activeDocument.TextElided=false;
+        }
+        activeDocument.SavedBaseline=savedBaseline;
+        activeDocument.Saved=saved;
+        activeDocument.Dirty=HasUnsavedChanges;
+        activeDocument.Editing=editing;
+        activeDocument.Preview=preview.IsChecked==true;
+    }
     void RefreshTabCaption(){foreach(var state in documents)RefreshTabCaption(state);}
     /* A language switch re-captions every tab, not only the active one: a background tab keeps its
        captured path/text, while the active tab's live fields are the truth until CaptureTab.
@@ -151,21 +255,20 @@ public partial class MainWindow {
     void CreateTab(){
         /* The new tab detaches the editor that may still be composing (the Ctrl+N/Ctrl+T path). */
         CommitCompositionBeforeViewChange();
-        CaptureTab();var state=new DocumentTab {Editing=true,TextMode=newDocumentsText?(bool?)true:null};var item=new TabItem {Tag=state};state.Item=item;var header=new StackPanel {Orientation=Orientation.Horizontal};header.Children.Add(new TextBlock {Text=T("새 문서"),VerticalAlignment=VerticalAlignment.Center,MaxWidth=180,TextTrimming=TextTrimming.CharacterEllipsis});var close=new Button {Content="×",Padding=new Thickness(3,0,3,0),MinHeight=18,Margin=new Thickness(9,0,0,0),Focusable=false,ToolTip=T("탭 닫기 (Ctrl+W)")};close.Click+=delegate{CloseTab(state);};header.Children.Add(close);item.Header=header;documents.Add(state);/* A window that ends up holding a second document always shows the strip. "새 탭으로 보기" decides whether an open makes a new window or a new tab; it never decides that a tab the user cannot see or click is acceptable (the help document opened that way). */if(documents.Count>1&&documentTabs.Visibility!=Visibility.Visible)documentTabs.Visibility=Visibility.Visible;switchingTabs=true;documentTabs.Items.Add(item);documentTabs.SelectedItem=item;switchingTabs=false;SwitchTab(state);
+        CaptureTab();bool initialPlain=newDocumentsText;var state=new DocumentTab {Editing=true,TextMode=initialPlain?(bool?)true:null,SavedTextMode=initialPlain};var item=new TabItem {Tag=state};state.Item=item;var header=new StackPanel {Orientation=Orientation.Horizontal};header.Children.Add(new TextBlock {Text=T("새 문서"),VerticalAlignment=VerticalAlignment.Center,MaxWidth=180,TextTrimming=TextTrimming.CharacterEllipsis});var close=new Button {Content="×",Padding=new Thickness(3,0,3,0),MinHeight=18,Margin=new Thickness(9,0,0,0),Focusable=false,ToolTip=T("탭 닫기 (Ctrl+W)")};close.Click+=delegate{CloseTab(state);};header.Children.Add(close);item.Header=header;documents.Add(state);/* A window that ends up holding a second document always shows the strip. "새 탭으로 보기" decides whether an open makes a new window or a new tab; it never decides that a tab the user cannot see or click is acceptable (the help document opened that way). */if(documents.Count>1&&documentTabs.Visibility!=Visibility.Visible)documentTabs.Visibility=Visibility.Visible;switchingTabs=true;documentTabs.Items.Add(item);documentTabs.SelectedItem=item;switchingTabs=false;SwitchTab(state);
     }
-    // SearchCacheReset drops the map/matches/selection but keeps the document references, and the
-    // cache outlived a tab switch or close until the next search (a multi-megabyte FlowDocument /
-    // TextDocument stayed reachable). Search.cs is owned elsewhere in this round, so the three
-    // references are dropped here, next to the reset that should own them.
-    void DropSearchCache(){SearchCacheReset();searchCacheSource=null;searchCacheVersion=null;}
+    // One cache-release owner across tab switches, tab closes and document replacements so
+    // SearchCache, RawLfCache, ParallelSearch and VisibleText never hold a closed document.
+    void DropSearchCache(){SearchCacheReset();searchCacheSource=null;searchCacheVersion=null;searchCacheKey=new SearchProjectionKey();ClearProtectedActiveMatch();ClearRawLfCache();CancelParallelSearch();if(livePreview!=null)livePreview.ReleaseVisibleSearchCache();DisarmSearchSelectionCollapse();}
     void SwitchTab(DocumentTab state){
         /* The previous editor leaves the tree below and AvalonEdit cancels its IME composition from
            the resulting focus loss: finish the composition before anything captures or detaches the
            tab, the way every other surface change does (SwitchSurface/SetMode/SetLiveMode). */
         CommitCompositionBeforeViewChange();
         if(state==activeDocument)return;
+        tabSwitchGeneration++;
         FlushDocumentChanges();
-        CancelEditorRefresh();CaptureTab();CancelParallelSearch();DropSearchCache();activeDocument=state;loading=true;
+        CancelEditorRefresh();CaptureTab();DropSearchCache();activeDocument=state;loading=true;
         /* A tab that keeps its own editor already holds its text (only the active document is
            edited), so the render below must not write it again: AvalonEdit's Text setter puts the
            caret back on offset 0 and drops the selection, which lost the reading position of every
@@ -177,7 +280,12 @@ public partial class MainWindow {
            progress and the only cancel button invisible for the rest of the load; put it back above
            the tab that is shown now. */
         if(fileOpenOverlay!=null&&documentOperationBusy&&!area.Children.Contains(fileOpenOverlay))area.Children.Add(fileOpenOverlay);
-        recoveredDocument=state.Recovered;documentFingerprint=state.Fingerprint;documentFingerprintPath=state.FingerprintPath;documentStamp=state.Stamp;documentEncoding=state.Encoding;documentNewline=state.Newline;documentOriginalBytes=state.OriginalBytes;path=state.Path;textMode=state.TextMode;text=state.Text;saved=state.Saved;editing=state.Editing;preview.IsChecked=state.Preview;loading=false;
+        recoveredDocument=state.Recovered;documentFingerprint=state.Fingerprint;documentFingerprintPath=state.FingerprintPath;documentStamp=state.Stamp;documentEncoding=state.Encoding;explicitCodePage=state.ExplicitCodePage;documentNewline=state.Newline;documentOriginalBytes=state.OriginalBytes;path=state.Path;textMode=state.TextMode;savedTextMode=state.SavedTextMode;savedBaseline=state.SavedBaseline;saved=state.Saved;
+        if(state.TextElided&&reused){documentText="";bufferTextElided=true;sourceMirrorOutdated=false;sourceSnapshotDirty=state.Dirty&&!state.Recovered;}
+        else if(state.TextElided&&state.Source!=null&&state.Source.Document!=null){text=state.Source.Document.Text;bufferTextElided=false;}
+        else if(reused){documentText=state.Text??"";sourceSnapshotDirty=false;sourceMirrorOutdated=false;bufferTextElided=false;}
+        else{text=state.Text;bufferTextElided=false;}
+        editing=state.Editing;preview.IsChecked=state.Preview;loading=false;
         Theme();if(!cached)RenderSurface(!reused);else{ApplyWrap();UpdateTitle();}ribbonHost.Visibility=editing?Visibility.Visible:Visibility.Collapsed;editButton.Tag=editing?"Active":null;UpdateEditCaption();LayoutMode();/* LayoutMode attaches the new tab's live session; a tool refresh before that returns early while detached and leaves the previous tab's B/heading state lit. */UpdateTools();RefreshOutline();
         /* b53 #12: the search cache listener is bound to a viewer/source instance (Search.cs). This swap put a
            different pair in the fields, so the listener has to move with them or the count stops following edits. */
@@ -201,7 +309,7 @@ public partial class MainWindow {
        spans tabs keeps working. */
     void FocusActiveSource(){
         if(source==null)return;
-        if(query.IsKeyboardFocusWithin||replacement.IsKeyboardFocusWithin||sizes.IsKeyboardFocusWithin)return;
+        if((query!=null&&query.IsKeyboardFocusWithin)||(replacement!=null&&replacement.IsKeyboardFocusWithin)||sizes.IsKeyboardFocusWithin)return;
         source.Focus();
     }
     /* The strip's ScrollViewer lives in the TabControl template (Ui.Styles), so it is found by
@@ -218,11 +326,19 @@ public partial class MainWindow {
         var oldSource=state.Source??(state==activeDocument?source:null);
         /* A closed tab's editor stayed in StructuralInput's table-key set after its surface left
            the tree. Drop its Ctrl+[ / Ctrl+] hook and the set entry before it is detached. */
-        if(oldSource!=null)ForgetTableKeySource(oldSource);
+        if(oldSource!=null){
+            if(livePreview!=null&&Object.ReferenceEquals(livePreview.Editor,oldSource))DetachLivePreview(false);
+            var longLine=LongLineWindow.Find(oldSource);
+            if(longLine!=null){if(Object.ReferenceEquals(longLines,longLine))longLines=null;longLine.Dispose();}
+            var focusSurface=FocusSurface.Of(oldSource);
+            if(focusSurface!=null)focusSurface.Release();
+            oldSource.TextArea.Caret.Hide();
+            ForgetTableKeySource(oldSource);
+        }
         if(oldSource!=null&&state.SourceLayout!=null)oldSource.LayoutUpdated-=state.SourceLayout;
         ReleaseHighlight(state.SourceHighlight);
         bool previous=loading;loading=true;try{if(oldSource!=null)oldSource.Document=new ICSharpCode.AvalonEdit.Document.TextDocument();}finally{loading=previous;}
-        state.Source=null;state.SourceLayout=null;state.SourceHighlight=null;state.Text=state.Saved="";state.History=new DocumentHistory();state.OriginalBytes=null;state.RecoveryVersion=null;
+        state.Source=null;state.SourceLayout=null;state.SourceHighlight=null;state.Text=state.Saved="";state.SavedBaseline=null;state.TextElided=false;state.History=new DocumentHistory();state.OriginalBytes=null;state.RecoveryVersion=null;state.RecoveryCommittedVersion=null;
         /* The closed document's FlowDocument/TextDocument must not stay reachable through the search cache. */
         DropSearchCache();
     }
@@ -230,15 +346,21 @@ public partial class MainWindow {
         /* Ctrl+W and the tab's × unlock this editor: a live composition belongs in the document
            first, and the save prompt below must read the committed text. */
         CommitCompositionBeforeViewChange();
-        var previous=activeDocument;switchingTabs=true;documentTabs.SelectedItem=state.Item;switchingTabs=false;SwitchTab(state);if(!Confirm()){switchingTabs=true;documentTabs.SelectedItem=previous.Item;switchingTabs=false;SwitchTab(previous);/* SwitchTab returns at once for the tab that is still active, so the Cancel path must put the keyboard back in the body itself. */FocusActiveSource();return;}
+        var previous=activeDocument;
+        bool closeConfirmed=RunModalDialog(delegate{
+            switchingTabs=true;documentTabs.SelectedItem=state.Item;switchingTabs=false;SwitchTab(state);
+            if(!Confirm()){if(previous!=null&&documents.Contains(previous)){switchingTabs=true;documentTabs.SelectedItem=previous.Item;switchingTabs=false;SwitchTab(previous);}/* SwitchTab returns at once for the tab that is still active, so the Cancel path must put the keyboard back in the body itself. */FocusActiveSource();return false;}
+            return documents.Contains(state)&&Object.ReferenceEquals(state,activeDocument);
+        });
+        if(!closeConfirmed)return;
         /* SwitchTab returns at once when the tab was already active, so the live surface and its
            find-highlight adorner were never written to the tab. Without this capture the adorner
            stayed on the window's AdornerLayer after its editor left the tree, and ReleaseTabSurfaces
            below had nothing of the active tab's own to release (user, 2026-10-31). */
         CaptureTab();
         ForgetRecovery(state);CancelEditorRefresh();
-        int index=documents.IndexOf(state);ReleaseTabSurfaces(state);switchingTabs=true;documents.Remove(state);documentTabs.Items.Remove(state.Item);activeDocument=null;switchingTabs=false;
-        if(documents.Count==0){path="";text="";saved="";CreateTab();}
+        int index=documents.IndexOf(state);ReleaseTabSurfaces(state);tabSwitchGeneration++;switchingTabs=true;documents.Remove(state);documentTabs.Items.Remove(state.Item);activeDocument=null;switchingTabs=false;
+        if(documents.Count==0){path="";text="";ClearSavedState();CreateTab();}
         else{
             /* Closing a background tab returns to the tab the user was working in; closing the
                active tab activates the tab that took its index (its next neighbour), or the
@@ -250,7 +372,7 @@ public partial class MainWindow {
         }
         /* Back to one document with the option off: the strip returns to the single-document state instead of staying up from the 2+ rule. */if(!openInTabs&&documents.Count<2&&documentTabs.Visibility!=Visibility.Collapsed)documentTabs.Visibility=Visibility.Collapsed;
     }
-    bool ConfirmTabs(){CaptureTab();var previous=activeDocument;try{foreach(var state in new List<DocumentTab>(documents)){/* b50: iterate a copy, a forwarded open can add a tab while the prompt runs. b49: only dirty tabs need a prompt; switching (and re-rendering) clean or already active tabs delayed the close prompt */bool current=Object.ReferenceEquals(state,activeDocument);if(!current&&state.Text==state.Saved&&!state.Recovered)continue;if(!current){switchingTabs=true;documentTabs.SelectedItem=state.Item;switchingTabs=false;SwitchTab(state);}if(!Confirm())return false;}return true;}finally{/* Cancel (or a failed save) must not leave another tab showing; same restore as ConfirmTabsMinimized. */if(previous!=null&&documents.Contains(previous)&&!Object.ReferenceEquals(activeDocument,previous)){switchingTabs=true;documentTabs.SelectedItem=previous.Item;switchingTabs=false;SwitchTab(previous);}}}
+    bool ConfirmTabs(){return RunModalDialog(delegate{CaptureTab();var previous=activeDocument;try{foreach(var state in new List<DocumentTab>(documents)){/* b50: iterate a copy, a forwarded open can add a tab while the prompt runs. b49: only dirty tabs need a prompt; switching (and re-rendering) clean or already active tabs delayed the close prompt */if(!documents.Contains(state))continue;bool current=Object.ReferenceEquals(state,activeDocument);if(!current&&!TabHasUnsavedChanges(state))continue;if(!current){switchingTabs=true;documentTabs.SelectedItem=state.Item;switchingTabs=false;SwitchTab(state);}if(!Object.ReferenceEquals(state,activeDocument)||!Confirm())return false;}return true;}finally{/* Cancel (or a failed save) must not leave another tab showing; same restore as ConfirmTabsMinimized. */if(previous!=null&&documents.Contains(previous)&&!Object.ReferenceEquals(activeDocument,previous)){switchingTabs=true;documentTabs.SelectedItem=previous.Item;switchingTabs=false;SwitchTab(previous);}}});}
     readonly List<string> recentFiles=new List<string>();MenuItem recentMenu,recentClearItem,recentOffItem;bool recentOff;
     /* user 11-07 (a forum reader asked how to clear the history): the submenu carries two commands of
        its own below its entries - clear the list now, and stop recording it. Both are built once and
@@ -338,8 +460,8 @@ public partial class MainWindow {
         if(observer!=null){try{observer(message);}catch(Exception){}return;}
         try{MessageBox.Show(this,message,"MDNote");}catch(Exception){}
     }
-    void ShowAbout(){var dialog=new Window {Owner=this,Title=T("MDNote 정보"),Width=430,SizeToContent=SizeToContent.Height,ResizeMode=ResizeMode.NoResize,WindowStartupLocation=WindowStartupLocation.CenterOwner,ShowInTaskbar=false,Background=(System.Windows.Media.Brush)Resources["Paper"],Foreground=(System.Windows.Media.Brush)Resources["Ink"],FontFamily=FontFamily,FontSize=13};dialog.Resources.MergedDictionaries.Add(Resources);var panel=new StackPanel {Margin=new Thickness(24)};dialog.Content=panel;panel.Children.Add(new TextBlock {Text="MDNote",FontSize=24,FontWeight=FontWeights.SemiBold});panel.Children.Add(new TextBlock {Text=((System.Reflection.AssemblyInformationalVersionAttribute)Attribute.GetCustomAttribute(typeof(MainWindow).Assembly,typeof(System.Reflection.AssemblyInformationalVersionAttribute))).InformationalVersion,Margin=new Thickness(0,3,0,12)});panel.Children.Add(new TextBlock {Text=T("가벼운 Markdown / TXT 편집기"),Margin=new Thickness(0,0,0,18)});panel.Children.Add(new TextBlock {Text="Copyright (c) 2026 Lahai-Roi(shs7034)\nGNU General Public License v3.0",Margin=new Thickness(0,0,0,6)});/* 2.0: project page link */var repoLink=new System.Windows.Documents.Hyperlink(new System.Windows.Documents.Run("github.com/Lahai-Roi/MDNote")) {Foreground=(System.Windows.Media.Brush)Resources["Accent"]};repoLink.Click+=delegate{try{System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("https://github.com/Lahai-Roi/MDNote") {UseShellExecute=true});}catch(Exception){}};var repoText=new TextBlock {Margin=new Thickness(0,0,0,18)};repoText.Inlines.Add(repoLink);panel.Children.Add(repoText);var buttons=new WrapPanel {HorizontalAlignment=HorizontalAlignment.Right};panel.Children.Add(buttons);var license=new Button {Content=T("라이선스 보기")};license.Click+=delegate{ShowLicense(dialog);};buttons.Children.Add(license);var usage=new Button {Content=T("MDNote 사용법")};usage.Click+=delegate{dialog.Close();OpenAppUsage();};buttons.Children.Add(usage);/* b60 (user, 11-06): a centred label in the default button's 64 px MinWidth leaves ~9 px of empty surface on its left, so the gap between "MDNote 사용법" and the blue 확인 button read ~10 px smaller than the gap between 라이선스 보기 and MDNote 사용법. The extra 10 px left margin (style margin 2 + 10) brings that visible gap back to the same 24 px, leaving button sizes, order and the right-aligned row untouched. */var okay=new Button {Content=T("확인"),IsDefault=true,IsCancel=true,MinWidth=64,Margin=new Thickness(16,0,2,0)};okay.Click+=delegate{dialog.Close();};buttons.Children.Add(okay);/* 2.2.1 (user 11-06): the shared button template shrinks its label on hover/press (Ui.cs ScaleTransform 0.96/0.92); in this small dialog the label stayed blurry for a moment after the pointer left. A local RenderTransform outranks the template trigger, so these buttons keep their size and only change color. */dialog.Loaded+=delegate{foreach(var child in buttons.Children){var button=child as Button;if(button==null)continue;button.ApplyTemplate();var label=button.Template==null?null:button.Template.FindName("ButtonContent",button) as UIElement;if(label!=null)label.RenderTransform=System.Windows.Media.Transform.Identity;}};dialog.ShowDialog();}
-    void ShowLicense(Window owner){string file=System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"LICENSE");if(!File.Exists(file))return;string licenseText;try{licenseText=File.ReadAllText(file);}catch(IOException){return;}catch(UnauthorizedAccessException){return;}var dialog=new Window {Owner=owner,Title="GNU GPL v3 — MDNote",Width=700,Height=520,WindowStartupLocation=WindowStartupLocation.CenterOwner,Background=(System.Windows.Media.Brush)Resources["Paper"],Foreground=(System.Windows.Media.Brush)Resources["Ink"]};/* b56: Esc closes the license text like the link and custom-table prompts (bughunt-ui 27). */dialog.PreviewKeyDown+=delegate(object sender,System.Windows.Input.KeyEventArgs e){if(e.Key==System.Windows.Input.Key.Escape){dialog.Close();e.Handled=true;}};var box=new TextBox {Text=licenseText,IsReadOnly=true,TextWrapping=TextWrapping.Wrap,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,Padding=new Thickness(20),Background=dialog.Background,Foreground=dialog.Foreground,BorderThickness=new Thickness(0)};dialog.Content=box;dialog.ShowDialog();}
+    void ShowAbout(){var dialog=new Window {Owner=this,Title=T("MDNote 정보"),Width=430,SizeToContent=SizeToContent.Height,ResizeMode=ResizeMode.NoResize,WindowStartupLocation=WindowStartupLocation.CenterOwner,ShowInTaskbar=false,Background=(System.Windows.Media.Brush)Resources["Paper"],Foreground=(System.Windows.Media.Brush)Resources["Ink"],FontFamily=FontFamily,FontSize=13};dialog.Resources.MergedDictionaries.Add(Resources);var panel=new StackPanel {Margin=new Thickness(24)};dialog.Content=panel;panel.Children.Add(new TextBlock {Text="MDNote",FontSize=24,FontWeight=FontWeights.SemiBold});panel.Children.Add(new TextBlock {Text=((System.Reflection.AssemblyInformationalVersionAttribute)Attribute.GetCustomAttribute(typeof(MainWindow).Assembly,typeof(System.Reflection.AssemblyInformationalVersionAttribute))).InformationalVersion,Margin=new Thickness(0,3,0,12)});panel.Children.Add(new TextBlock {Text=T("가벼운 Markdown / TXT 편집기"),Margin=new Thickness(0,0,0,18)});panel.Children.Add(new TextBlock {Text="Copyright (c) 2026 Lahai-Roi(shs7034)\nGNU General Public License v3.0",Margin=new Thickness(0,0,0,6)});/* 2.0: project page link */var repoLink=new System.Windows.Documents.Hyperlink(new System.Windows.Documents.Run("github.com/Lahai-Roi/MDNote")) {Foreground=(System.Windows.Media.Brush)Resources["Accent"]};repoLink.Click+=delegate{try{System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("https://github.com/Lahai-Roi/MDNote") {UseShellExecute=true});}catch(Exception){}};var repoText=new TextBlock {Margin=new Thickness(0,0,0,18)};repoText.Inlines.Add(repoLink);panel.Children.Add(repoText);var buttons=new WrapPanel {HorizontalAlignment=HorizontalAlignment.Right};panel.Children.Add(buttons);var license=new Button {Content=T("라이선스 보기")};license.Click+=delegate{ShowLicense(dialog);};buttons.Children.Add(license);var usage=new Button {Content=T("MDNote 사용법")};usage.Click+=delegate{dialog.Close();OpenAppUsage();};buttons.Children.Add(usage);/* b60 (user, 11-06): a centred label in the default button's 64 px MinWidth leaves ~9 px of empty surface on its left, so the gap between "MDNote 사용법" and the blue 확인 button read ~10 px smaller than the gap between 라이선스 보기 and MDNote 사용법. The extra 10 px left margin (style margin 2 + 10) brings that visible gap back to the same 24 px, leaving button sizes, order and the right-aligned row untouched. */var okay=new Button {Content=T("확인"),IsDefault=true,IsCancel=true,MinWidth=64,Margin=new Thickness(16,0,2,0)};okay.Click+=delegate{dialog.Close();};buttons.Children.Add(okay);/* 2.2.1 (user 11-06): the shared button template shrinks its label on hover/press (Ui.cs ScaleTransform 0.96/0.92); in this small dialog the label stayed blurry for a moment after the pointer left. A local RenderTransform outranks the template trigger, so these buttons keep their size and only change color. */dialog.Loaded+=delegate{foreach(var child in buttons.Children){var button=child as Button;if(button==null)continue;button.ApplyTemplate();var label=button.Template==null?null:button.Template.FindName("ButtonContent",button) as UIElement;if(label!=null)label.RenderTransform=System.Windows.Media.Transform.Identity;}};RunModalDialog(delegate{dialog.ShowDialog();});}
+    void ShowLicense(Window owner){string file=System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"LICENSE");if(!File.Exists(file))return;string licenseText;try{licenseText=File.ReadAllText(file);}catch(IOException){return;}catch(UnauthorizedAccessException){return;}var dialog=new Window {Owner=owner,Title="GNU GPL v3 — MDNote",Width=700,Height=520,WindowStartupLocation=WindowStartupLocation.CenterOwner,Background=(System.Windows.Media.Brush)Resources["Paper"],Foreground=(System.Windows.Media.Brush)Resources["Ink"]};/* b56: Esc closes the license text like the link and custom-table prompts (bughunt-ui 27). */dialog.PreviewKeyDown+=delegate(object sender,System.Windows.Input.KeyEventArgs e){if(e.Key==System.Windows.Input.Key.Escape){dialog.Close();e.Handled=true;}};var box=new TextBox {Text=licenseText,IsReadOnly=true,TextWrapping=TextWrapping.Wrap,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,Padding=new Thickness(20),Background=dialog.Background,Foreground=dialog.Foreground,BorderThickness=new Thickness(0)};dialog.Content=box;RunModalDialog(delegate{dialog.ShowDialog();});}
     void OpenAppUsage(){string name=language=="ko"?"MDNote 사용법.md":"MDNote-guide."+language+".md";LoadFile(HelpFile(name));}
     void OpenUsage(){string name=language=="ko"?"마크다운 작성 예제.md":"example."+language+".md";LoadFile(HelpFile(name));}
     /* 2.0: the help documents and their pictures live in a help folder next to the exe; a copy without it keeps them beside the exe. */
@@ -352,7 +474,7 @@ public partial class MainWindow {
         string full;try{full=System.IO.Path.GetFullPath(name);}catch(Exception ex){MessageBox.Show(this,ex.Message,"MDNote");return;}
         if(!File.Exists(full)){MessageBox.Show(this,T("파일을 찾을 수 없습니다.\n")+full,"MDNote");return;}
         foreach(var state in documents)if(String.Equals(state==activeDocument?path:state.Path,full,StringComparison.OrdinalIgnoreCase)){switchingTabs=true;documentTabs.SelectedItem=state.Item;switchingTabs=false;SwitchTab(state);return;}
-        bool blank=path==""&&text==""&&saved==""&&!recoveredDocument;
+        bool blank=path==""&&IsActiveTextEmpty&&!HasSavedBaseline&&!recoveredDocument;
         if(!blank&&!openInTabs){var other=new MainWindow();other.SetOpenInTabs(false);other.LoadFile(full);other.Show();other.EnsureVisibleForeground();return;}
         if(!blank)CreateTab();LoadFileCore(full);if(String.Equals(path,full,StringComparison.OrdinalIgnoreCase))RememberRecent(full);CaptureTab();RefreshTabCaption();RefreshOutline();
     }

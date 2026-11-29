@@ -216,7 +216,7 @@ internal static class DropProbe {
         try{
             Call(window,"FlushDocumentChanges");
             string current=Prop<string>(window,"text");
-            SetField(window,"saved",current);
+            SetField(window,"saved",current);SetField(window,"savedTextMode",Prop<bool>(window,"PlainText"));
             SetField(window,"recoveredDocument",false);
             window.Close();
             Pump();
@@ -1198,7 +1198,8 @@ internal static class DropProbe {
             string afterSave=editor.Document.Text;
             Check(label+" save succeeded",saved,error);
             string movedA=Path.Combine(docFolder,"stage-a.png");
-            Check(label+" the linked picture moved into <docname>\\",File.Exists(movedA)&&SameBytes(picA,movedA)&&!File.Exists(Path.Combine(stage,"stage-a.png")),"moved="+File.Exists(movedA)+", still staged="+File.Exists(Path.Combine(stage,"stage-a.png")));
+            // Save copies the staged picture (Sol #6): the staged file stays so Undo back to the staging link still shows it.
+            Check(label+" the linked picture was copied into <docname>\\ and stays staged for undo",File.Exists(movedA)&&SameBytes(picA,movedA)&&File.Exists(Path.Combine(stage,"stage-a.png")),"copied="+File.Exists(movedA)+", still staged="+File.Exists(Path.Combine(stage,"stage-a.png")));
             Check(label+" the removed picture did not land in <docname>\\",!File.Exists(Path.Combine(docFolder,"stage-b.jpg"))&&FileCount(docFolder)==1,"files in <docname>\\ = "+FileCount(docFolder));
             Check(label+" the link is relative now",afterSave==afterA.Replace(markA,Markup("stage-a","memo/stage-a.png")),"text='"+Excerpt(afterSave)+"'");
             Check(label+" the file on disk holds the relative link",ReadDisk(docFile)==afterSave,"disk='"+Excerpt(ReadDisk(docFile))+"'");
@@ -1213,12 +1214,19 @@ internal static class DropProbe {
             File.Copy(OutsidePath,Path.Combine(docFolder,"unused.png"),true);
             string withExtras=editor.Document.Text+"\n![web](https://example.com/a.png)\n![beside](beside.png)\n";
             ResetEditor(window,withExtras);
+            editor.Select(editor.Document.TextLength,0);Pump();
+            editor.Document.Insert(editor.Document.TextLength,"seed undo\n");Pump();
+            string beforeAs=editor.Document.Text;
+            editor.Document.Insert(editor.Document.TextLength,"seed redo\n");Pump();
+            Call(window,"Undo");Pump();
+            DocumentHistory historyAs=Prop<DocumentHistory>(window,"History");
             string newDir=Path.Combine(OutDir,"stage-save-new");
             if(Directory.Exists(newDir))Directory.Delete(newDir,true);
             Directory.CreateDirectory(newDir);
             string newDoc=Path.Combine(newDir,"새글.md");
             string newFolder=Path.Combine(newDir,"새글");
             string oldDisk=ReadDisk(docFile);
+            Check("save as copy seeded real undo and redo before Save As",historyAs.CanUndo&&historyAs.CanRedo&&editor.Document.Text==beforeAs,"canUndo="+historyAs.CanUndo+", canRedo="+historyAs.CanRedo);
             bool savedAs=SaveWith(window,true,newDoc,out error);
             string afterAs=editor.Document.Text;
             label="save as copy";
@@ -1226,11 +1234,16 @@ internal static class DropProbe {
             string copiedA=Path.Combine(newFolder,"stage-a.png");
             Check(label+" copied the linked picture into the new <newname>\\",File.Exists(copiedA)&&SameBytes(picA,copiedA)&&FileCount(newFolder)==1,"copy="+File.Exists(copiedA)+", files="+FileCount(newFolder));
             Check(label+" left the old picture and folder as they were",File.Exists(movedA)&&File.Exists(Path.Combine(docFolder,"unused.png"))&&FileCount(docFolder)==2&&ReadDisk(docFile)==oldDisk,"old files="+FileCount(docFolder));
-            Check(label+" rewrote only the copied picture's link",afterAs==withExtras.Replace(Markup("stage-a","memo/stage-a.png"),Markup("stage-a","새글/stage-a.png")),"text='"+Excerpt(afterAs)+"'");
+            Check(label+" rewrote only the copied picture's link",afterAs==beforeAs.Replace(Markup("stage-a","memo/stage-a.png"),Markup("stage-a","새글/stage-a.png")),"text='"+Excerpt(afterAs)+"'");
             Check(label+" kept the web link and the unrelated relative link",afterAs.IndexOf("![web](https://example.com/a.png)",StringComparison.Ordinal)>=0&&afterAs.IndexOf("![beside](beside.png)",StringComparison.Ordinal)>=0,"text='"+Excerpt(afterAs)+"'");
             Check(label+" the new file on disk holds the new links",ReadDisk(newDoc)==afterAs,"disk='"+Excerpt(ReadDisk(newDoc))+"'");
+            /* 11-29 Sol r4 #5 (owner: clear it): the earlier undo steps hold links relative to the OLD folder, so a Save As
+               into another folder starts a fresh history; Ctrl+Z/Ctrl+Y change nothing and the tab stays clean. */
+            bool clearedBoth=!historyAs.CanUndo&&!historyAs.CanRedo;
             Call(window,"Undo");Pump();
-            Check(label+" the link rewrite is one undo step",editor.Document.Text==withExtras,Excerpt(editor.Document.Text));
+            Call(window,"Redo");Pump();
+            bool dirtyAs=Prop<bool>(window,"HasUnsavedChanges");
+            Check(label+" a Save As into another folder clears both undo and redo history (no undo back to old-folder links)",clearedBoth&&editor.Document.Text==afterAs&&!dirtyAs,"cleared="+clearedBoth+" text='"+Excerpt(editor.Document.Text)+"' dirty="+dirtyAs);
             SafeClose(window);window=null;
 
             /* A save that does not write (the target is open in another window) puts it all back. */
@@ -1262,6 +1275,233 @@ internal static class DropProbe {
             SafeClose(holder);
         }catch(Exception ex){Check("stage save run",false,ex.GetType().Name+": "+ex.Message);}
         finally{SafeClose(window);}
+    }
+    static void RunCrossFolderHistoryCases(){
+        MainWindow window=null,holder=null;
+        try{
+            string runTag=Guid.NewGuid().ToString("N").Substring(0,8);
+            string root=Path.Combine(OutDir,"cross-folder-history-"+runTag);
+            string srcDir=Path.Combine(root,"src");
+            string dstDir=Path.Combine(root,"dst");
+            string imgDir=Path.Combine(srcDir,"memo");
+            Directory.CreateDirectory(imgDir);
+            Directory.CreateDirectory(dstDir);
+            File.Copy(OutsidePath,Path.Combine(imgDir,"stage-a.png"),true);
+            string linkLine=Markup("stage-a","memo/stage-a.png")+"\n";
+            string initial=linkLine+"keep line\n";
+            string srcDoc=Path.Combine(srcDir,"memo.md");
+            File.WriteAllText(srcDoc,initial,new UTF8Encoding(false));
+
+            /* Case 1: delete the picture link, seed undo/redo, Save As into another folder -> Undo/Redo change nothing, tab clean. */
+            window=OpenDocument(srcDoc);
+            SourceEditor editor=Source(window);
+            editor.Document.Remove(0,linkLine.Length);Pump();
+            editor.Document.Insert(editor.Document.TextLength,"redo step\n");Pump();
+            Call(window,"Undo");Pump();
+            DocumentHistory history=Prop<DocumentHistory>(window,"History");
+            Check("cross-folder deleted link seeded undo/redo",history.CanUndo&&history.CanRedo&&editor.Document.Text=="keep line\n","canUndo="+history.CanUndo+", canRedo="+history.CanRedo);
+            string dstMd=Path.Combine(dstDir,"other.md");
+            string error;
+            bool savedDel=SaveWith(window,true,dstMd,out error);
+            bool delCleared=!history.CanUndo&&!history.CanRedo;
+            Call(window,"Undo");Pump();
+            Call(window,"Redo");Pump();
+            Check("cross-folder Save As after deleting link clears undo/redo and keeps tab clean",
+                savedDel&&delCleared&&editor.Document.Text=="keep line\n"&&!Prop<bool>(window,"HasUnsavedChanges"),
+                "saved="+savedDel+" cleared="+delCleared+" text='"+Excerpt(editor.Document.Text)+"' dirty="+Prop<bool>(window,"HasUnsavedChanges")+" "+error);
+            SafeClose(window);window=null;
+
+            /* Case 2: .txt Save As into another folder -> Undo/Redo change nothing, tab clean. */
+            window=OpenDocument(srcDoc);
+            editor=Source(window);
+            editor.Document.Insert(editor.Document.TextLength,"txt undo\n");Pump();
+            editor.Document.Insert(editor.Document.TextLength,"txt redo\n");Pump();
+            Call(window,"Undo");Pump();
+            history=Prop<DocumentHistory>(window,"History");
+            Check("cross-folder txt Save As seeded undo/redo",history.CanUndo&&history.CanRedo,"canUndo="+history.CanUndo+", canRedo="+history.CanRedo);
+            string dstTxt=Path.Combine(dstDir,"plain.txt");
+            bool savedTxt=SaveWith(window,true,dstTxt,out error);
+            string afterTxt=editor.Document.Text;
+            bool txtCleared=!history.CanUndo&&!history.CanRedo&&Prop<bool>(window,"PlainText");
+            Call(window,"Undo");Pump();
+            Call(window,"Redo");Pump();
+            Check("cross-folder .txt Save As clears undo/redo and keeps tab clean",
+                savedTxt&&txtCleared&&editor.Document.Text==afterTxt&&!Prop<bool>(window,"HasUnsavedChanges"),
+                "saved="+savedTxt+" cleared="+txtCleared+" plain="+Prop<bool>(window,"PlainText")+" dirty="+Prop<bool>(window,"HasUnsavedChanges")+" "+error);
+            SafeClose(window);window=null;
+
+            /* Case 3: same-folder rename still keeps the rewrite undo step. */
+            window=OpenDocument(srcDoc);
+            editor=Source(window);
+            string renamedDoc=Path.Combine(srcDir,"renamed.md");
+            bool savedSame=SaveWith(window,true,renamedDoc,out error);
+            string expectedSameAfter=Markup("stage-a","renamed/stage-a.png")+"\nkeep line\n";
+            history=Prop<DocumentHistory>(window,"History");
+            bool hasUndoSame=history.CanUndo&&editor.Document.Text==expectedSameAfter;
+            Call(window,"Undo");Pump();
+            bool undoneSame=editor.Document.Text==initial&&history.CanRedo;
+            Call(window,"Redo");Pump();
+            Check("same-folder Save As rename preserves rewrite undo/redo steps",
+                savedSame&&File.Exists(Path.Combine(srcDir,"renamed","stage-a.png"))&&hasUndoSame&&undoneSame&&editor.Document.Text==expectedSameAfter,
+                "saved="+savedSame+" hasUndo="+hasUndoSame+" undone="+undoneSame+" text='"+Excerpt(editor.Document.Text)+"' "+error);
+            SafeClose(window);window=null;
+
+            /* Case 4: refused cross-folder Save As clears nothing. */
+            string heldDoc=Path.Combine(dstDir,"held.md");
+            File.WriteAllText(heldDoc,"held\n",new UTF8Encoding(false));
+            holder=OpenDocument(heldDoc);
+            window=OpenDocument(srcDoc);
+            editor=Source(window);
+            editor.Document.Insert(editor.Document.TextLength,"keep undo\n");Pump();
+            editor.Document.Insert(editor.Document.TextLength,"keep redo\n");Pump();
+            Call(window,"Undo");Pump();
+            history=Prop<DocumentHistory>(window,"History");
+            string notice=null;
+            Action<string> oldNotice=MainWindow.SaveTargetInUseNotice;
+            MainWindow.SaveTargetInUseNotice=delegate(string message){notice=message;};
+            bool refusedSave;
+            try{refusedSave=SaveWith(window,true,heldDoc,out error);}finally{MainWindow.SaveTargetInUseNotice=oldNotice;}
+            bool keptHistory=history.CanUndo&&history.CanRedo;
+            Call(window,"Undo");Pump();
+            Check("refused cross-folder Save As keeps undo/redo intact",
+                !refusedSave&&notice!=null&&keptHistory&&editor.Document.Text==initial,
+                "saved="+refusedSave+" kept="+keptHistory+" text='"+Excerpt(editor.Document.Text)+"' "+error);
+        }catch(Exception ex){Check("cross-folder history run",false,ex.GetType().Name+": "+ex.Message);}
+        finally{SafeClose(window);SafeClose(holder);}
+    }
+    static MainWindow RestoreRecoveredDraftWindow(string originalPath,string draftBody,out string draftId){
+        draftId=Guid.NewGuid().ToString("N");
+        var record=new RecoveryRecord {Name=Path.GetFileName(originalPath),OriginalPath=originalPath,PlainText=false,CodePage=65001,Newline="\n"};
+        RecoveryStore.WriteAsync(draftId,record,new ICSharpCode.AvalonEdit.Document.StringTextSource(draftBody),null).GetAwaiter().GetResult();
+        if(RecoveryStore.LastError!=null)throw new InvalidOperationException("Recovered draft write failed",RecoveryStore.LastError);
+        RecoveryStore.ReleaseTestOwner();
+        RecoveryRecord listed=null;
+        foreach(var item in RecoveryStore.List())if(RecoveryStore.RecordId(item.File)==draftId){listed=item;break;}
+        if(listed==null)throw new InvalidOperationException("Recovered draft "+draftId+" was not listed");
+        MainWindow window=new MainWindow {ShowInTaskbar=false,ShowActivated=false,Width=900,Height=700,Left=-20000,Top=-20000};
+        window.Show();Pump();
+        Field<DispatcherTimer>(window,"recoveryTimer").Stop();
+        var previousContext=System.Threading.SynchronizationContext.Current;
+        System.Threading.SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(Dispatcher.CurrentDispatcher));
+        try{
+            var restore=(System.Threading.Tasks.Task)Call(window,"RestoreRecovery",listed);
+            var watch=Stopwatch.StartNew();
+            while(!restore.IsCompleted&&watch.ElapsedMilliseconds<10000){Dispatcher.CurrentDispatcher.Invoke(DispatcherPriority.Background,new Action(delegate{}));System.Threading.Thread.Sleep(1);}
+            restore.GetAwaiter().GetResult();
+        }finally{System.Threading.SynchronizationContext.SetSynchronizationContext(previousContext);}
+        if(!Field<bool>(window,"editing")){window.SetMode(true);Pump();}
+        return window;
+    }
+    static void RunRecoveredDraftSaveCases(){
+        MainWindow window=null;
+        string runTag=Guid.NewGuid().ToString("N").Substring(0,8);
+        string root=Path.Combine(OutDir,"recovered-draft-save-"+runTag);
+        string recRoot=Path.Combine(root,"recovery");
+        string oldRecoveryRoot=RecoveryStore.TestRoot;
+        string draftId=null;
+        try{
+            Directory.CreateDirectory(recRoot);
+            RecoveryStore.TestRoot=recRoot;
+            string dirA=Path.Combine(root,"A");
+            string dirB=Path.Combine(root,"B");
+            string folderA=Path.Combine(dirA,"memo");
+            Directory.CreateDirectory(folderA);
+            Directory.CreateDirectory(dirB);
+            string picA=Path.Combine(folderA,"p.png");
+            File.Copy(OutsidePath,picA,true);
+            DateTime picWriteUtc=File.GetLastWriteTimeUtc(picA);
+            string srcDoc=Path.Combine(dirA,"memo.md");
+            File.WriteAllText(srcDoc,"disk baseline\n",new UTF8Encoding(false));
+            string imgLine=Markup("p","memo/p.png")+"\n";
+            string draftBody=imgLine+"recovered draft body\n";
+
+            /* Case 1: Save As recovered draft (path="", RecoveryOriginalPath=A\memo.md) into B\memo.md -> copies A\memo\p.png into B\memo\p.png, keeps relative link working, clears undo+redo, tab clean. */
+            window=RestoreRecoveredDraftWindow(srcDoc,draftBody,out draftId);
+            SourceEditor editor=Source(window);
+            bool preState=Field<string>(window,"path")==""&&Field<bool>(window,"recoveredDocument")&&String.Equals((string)Call(window,"DocumentBasePath"),srcDoc,StringComparison.OrdinalIgnoreCase);
+            Check("recovered draft starts with empty path and RecoveryOriginalPath base",preState,"path='"+Field<string>(window,"path")+"' recovered="+Field<bool>(window,"recoveredDocument"));
+            editor.Document.Insert(editor.Document.TextLength,"seed undo\n");Pump();
+            string beforeB=editor.Document.Text;
+            editor.Document.Insert(editor.Document.TextLength,"seed redo\n");Pump();
+            Call(window,"Undo");Pump();
+            DocumentHistory historyB=Prop<DocumentHistory>(window,"History");
+            Check("recovered draft seeded undo/redo before Save As to B\\memo.md",historyB.CanUndo&&historyB.CanRedo&&editor.Document.Text==beforeB,"canUndo="+historyB.CanUndo+", canRedo="+historyB.CanRedo);
+            string dstB=Path.Combine(dirB,"memo.md");
+            string folderB=Path.Combine(dirB,"memo");
+            string copiedB=Path.Combine(folderB,"p.png");
+            string error;
+            bool savedB=SaveWith(window,true,dstB,out error);
+            bool clearedB=!historyB.CanUndo&&!historyB.CanRedo;
+            Call(window,"Undo");Pump();
+            Call(window,"Redo");Pump();
+            Check("recovered draft Save As into B\\memo.md copies picture, clears history, and stays clean",
+                savedB&&String.Equals(Field<string>(window,"path"),dstB,StringComparison.OrdinalIgnoreCase)&&!Field<bool>(window,"recoveredDocument")
+                &&File.Exists(copiedB)&&SameBytes(picA,copiedB)&&FileCount(folderB)==1&&File.Exists(picA)&&SameBytes(OutsidePath,picA)
+                &&editor.Document.Text==beforeB&&ReadDisk(dstB)==beforeB&&clearedB&&!Prop<bool>(window,"HasUnsavedChanges"),
+                "saved="+savedB+" copied="+File.Exists(copiedB)+" sameBytes="+(File.Exists(copiedB)&&SameBytes(picA,copiedB))+" cleared="+clearedB+" dirty="+Prop<bool>(window,"HasUnsavedChanges")+" "+error);
+            SafeClose(window);window=null;RecoveryStore.Remove(draftId);draftId=null;
+
+            /* Case 2: Save As recovered draft into B\other.md -> copies picture to B\other\p.png, rewrites link, clears history, tab clean. */
+            window=RestoreRecoveredDraftWindow(srcDoc,draftBody,out draftId);
+            editor=Source(window);
+            editor.Document.Insert(editor.Document.TextLength,"other undo\n");Pump();
+            string beforeOther=editor.Document.Text;
+            editor.Document.Insert(editor.Document.TextLength,"other redo\n");Pump();
+            Call(window,"Undo");Pump();
+            DocumentHistory historyOther=Prop<DocumentHistory>(window,"History");
+            string dstOther=Path.Combine(dirB,"other.md");
+            string folderOther=Path.Combine(dirB,"other");
+            string copiedOther=Path.Combine(folderOther,"p.png");
+            string expectedOther=beforeOther.Replace(Markup("p","memo/p.png"),Markup("p","other/p.png"));
+            bool savedOther=SaveWith(window,true,dstOther,out error);
+            bool clearedOther=!historyOther.CanUndo&&!historyOther.CanRedo;
+            Call(window,"Undo");Pump();
+            Call(window,"Redo");Pump();
+            Check("recovered draft Save As into B\\other.md copies picture, rewrites link, clears history, and stays clean",
+                savedOther&&File.Exists(copiedOther)&&SameBytes(picA,copiedOther)&&FileCount(folderOther)==1
+                &&editor.Document.Text==expectedOther&&ReadDisk(dstOther)==expectedOther&&clearedOther&&!Prop<bool>(window,"HasUnsavedChanges"),
+                "saved="+savedOther+" copied="+File.Exists(copiedOther)+" cleared="+clearedOther+" text='"+Excerpt(editor.Document.Text)+"' "+error);
+            SafeClose(window);window=null;RecoveryStore.Remove(draftId);draftId=null;
+
+            /* Case 3: Save recovered draft back into its original folder A\memo.md -> copies nothing, keeps memo/p.png and preserves undo/redo history; dropping A\memo\p.png uses relative link directly. */
+            window=RestoreRecoveredDraftWindow(srcDoc,draftBody,out draftId);
+            editor=Source(window);
+            editor.Select(editor.Document.TextLength,0);Pump();
+            Call(window,"InsertImageFilesAtCaret",new object[]{new string[]{picA}});Pump();
+            Check("recovered draft drop of A\\memo\\p.png writes relative link directly without staging",
+                editor.Document.Text.EndsWith(Markup("p","memo/p.png"),StringComparison.Ordinal),"text='"+Excerpt(editor.Document.Text)+"'");
+            Call(window,"Undo");Pump();
+            editor.Document.Insert(editor.Document.TextLength,"keep undo\n");Pump();
+            string beforeOrig=editor.Document.Text;
+            editor.Document.Insert(editor.Document.TextLength,"keep redo\n");Pump();
+            Call(window,"Undo");Pump();
+            DocumentHistory historyOrig=Prop<DocumentHistory>(window,"History");
+            string pickedDefault=null;
+            Func<string,string> oldPicker=MainWindow.SaveTargetPicker;
+            MainWindow.SaveTargetPicker=delegate(string name){pickedDefault=name;return srcDoc;};
+            bool savedOrig=false;string origError=null;
+            try{savedOrig=(bool)Call(window,"Save",false);}
+            catch(TargetInvocationException ex){origError=ex.InnerException!=null?ex.InnerException.GetType().Name+": "+ex.InnerException.Message:ex.Message;}
+            finally{MainWindow.SaveTargetPicker=oldPicker;Pump();}
+            bool keptOrigHistory=historyOrig.CanUndo&&historyOrig.CanRedo;
+            Call(window,"Undo");Pump();
+            bool undoWorked=editor.Document.Text==draftBody;
+            Call(window,"Redo");Pump();
+            bool redoWorked=editor.Document.Text==beforeOrig;
+            Check("recovered draft saved back to A\\memo.md copies nothing and preserves undo/redo history",
+                savedOrig&&String.Equals(pickedDefault,srcDoc,StringComparison.OrdinalIgnoreCase)
+                &&String.Equals(Field<string>(window,"path"),srcDoc,StringComparison.OrdinalIgnoreCase)&&!Field<bool>(window,"recoveredDocument")
+                &&FileCount(folderA)==1&&File.Exists(picA)&&File.GetLastWriteTimeUtc(picA)==picWriteUtc
+                &&ReadDisk(srcDoc)==beforeOrig&&keptOrigHistory&&undoWorked&&redoWorked,
+                "saved="+savedOrig+" default='"+Excerpt(pickedDefault)+"' files="+FileCount(folderA)+" kept="+keptOrigHistory+" undo="+undoWorked+" redo="+redoWorked+" "+origError);
+            SafeClose(window);window=null;RecoveryStore.Remove(draftId);draftId=null;
+        }catch(Exception ex){Check("recovered draft save run",false,ex.GetType().Name+": "+ex.Message);}
+        finally{
+            SafeClose(window);
+            if(draftId!=null)try{RecoveryStore.Remove(draftId);}catch(Exception){}
+            try{RecoveryStore.ReleaseTestOwner();}catch(Exception){}
+            RecoveryStore.TestRoot=oldRecoveryRoot;
+        }
     }
     static void WriteReport(){
         string marker=Path.Combine(OutDir,"drop-probe-"+(All?"PASS":"FAIL")+".txt");
@@ -1298,6 +1538,8 @@ internal static class DropProbe {
             RunWindowImage();
             RunUnsaved();
             RunStageSave();
+            RunCrossFolderHistoryCases();
+            RunRecoveredDraftSaveCases();
             RunOpenAsDocument();
         }catch(Exception ex){Check("probe run",false,ex.GetType().Name+": "+ex.Message);}
         MainWindow.ImageTempFolderOverride=null;

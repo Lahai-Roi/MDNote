@@ -133,22 +133,22 @@ internal sealed class LiveCodeHighlight : DocumentColorizingTransformer {
         }
         internal string LanguageFor(DocumentLine line) {
             if (line == null || isCodeBody == null || !isCodeBody(line)) { lastBody = null; return null; }
-            if (fence != null && lastBody != null && line.PreviousLine == lastBody && Alive(fence)) {
-                string current = FenceLanguage(document.GetText(fence.Offset, fence.Length));
-                if (current != null) { lastBody = line; return current; }
+            if (fence != null && lastBody != null &&
+                (line == lastBody || line.PreviousLine == lastBody || line.NextLine == lastBody) &&
+                Alive(fence) && !isCodeBody(fence)) {
+                lastBody = line;
+                return FenceLanguage(document.GetText(fence.Offset, fence.Length));
             }
             DocumentLine previous = line.PreviousLine;
             while (previous != null && isCodeBody(previous)) previous = previous.PreviousLine;
-            string found = previous == null ? null : FenceLanguage(document.GetText(previous.Offset, previous.Length));
-            if (found == null) { lastBody = null; return null; }
             fence = previous;
-            lastBody = line;
-            return found;
+            lastBody = previous == null ? null : line;
+            return previous == null ? null : FenceLanguage(document.GetText(previous.Offset, previous.Length));
         }
         // A whole-document replace detaches DocumentLine objects without IsDeleted, so the
         // cached fence is only trusted while the document still returns the same object.
         bool Alive(DocumentLine line) {
-            return line != null && !line.IsDeleted && line.LineNumber >= 1 && line.LineNumber <= document.LineCount &&
+            return document != null && line != null && !line.IsDeleted && line.LineNumber >= 1 && line.LineNumber <= document.LineCount &&
                 document.GetLineByNumber(line.LineNumber) == line;
         }
     }
@@ -156,7 +156,7 @@ internal sealed class LiveCodeHighlight : DocumentColorizingTransformer {
 // Thin wrappers over the basic view's tokenizer. Keep the rules themselves in CodeHighlight.cs:
 // these three fields are private members of the same partial class, so nothing is duplicated.
 public static partial class Markdown {
-    internal static Match NextCodeToken(string text, int start) { return codeTokens.Match(text, start); }
+    internal static Match NextCodeToken(string text, int start) { return CodeTokenRegex.Tokens.Match(text, start); }
     internal static bool IsCodeTokenKeyword(string word) { return codeKeywords.Contains(word); }
     internal static bool IsCodeTokenLanguage(string language) {
         if (language == null) return false;

@@ -32,7 +32,10 @@ internal static class MemoryProbe {
             Step("native modules");SampleModules();
             MeasureMode(false,"basic");
             MeasureTwoWindows();
+            MeasureWindowsCollected();
+            MeasureFrontMatterReleased();
             MeasureTenTabs();
+            MeasureLargeDocument(outRoot);
             report.Append("\n## loaded assemblies\n");
             foreach(var assembly in AppDomain.CurrentDomain.GetAssemblies())report.Append("- ").Append(assembly.GetName().Name).Append('\n');
             AppendGcSummary();
@@ -40,6 +43,7 @@ internal static class MemoryProbe {
         finally{ProbeDefaults.Live=oldLive;Program.IsSelfTest=oldSelf;}
         try{
             File.WriteAllText(Path.Combine(outRoot,"memory-probe.txt"),report.ToString(),new UTF8Encoding(false));
+            if(leakFailures>0){File.WriteAllText(Path.Combine(outRoot,"memory-FAIL.txt"),report.ToString(),new UTF8Encoding(false));return 1;}
             File.WriteAllText(Path.Combine(outRoot,"memory-PASS.txt"),report.ToString(),new UTF8Encoding(false));
         }catch(Exception){return 2;}
         return 0;
@@ -73,7 +77,25 @@ internal static class MemoryProbe {
     }
     static void CloseWindow(MainWindow window){
         if(window==null)return;
-        try{window.FlushDocumentChanges();window.saved=window.text;window.recoveredDocument=false;window.CaptureTab();foreach(var document in window.documents){document.Saved=document.Text;document.Recovered=false;}window.Close();}catch(Exception){}
+        try{
+            window.FlushDocumentChanges();
+            if(window.HasUnsavedChanges){
+                if(window.savedBaseline!=null&&window.source!=null&&window.source.Document!=null){
+                    window.savedBaseline=SavedBaseline.Capture(window.source.Document);
+                    window.sourceSnapshotDirty=false;
+                }else{
+                    window.saved=window.text;
+                }
+            }
+            window.savedTextMode=window.PlainText;
+            window.recoveredDocument=false;
+            window.CaptureTab();
+            foreach(var document in window.documents){
+                if(document.SavedBaseline==null&&!document.TextElided)document.Saved=document.Text;
+                document.Dirty=false;document.Recovered=false;
+            }
+            window.Close();
+        }catch(Exception){}
         LongLineBench.Idle();
     }
     // A second window in the same process: the first one is already warm, so the delta covers the
@@ -96,6 +118,55 @@ internal static class MemoryProbe {
             FullGcSample("two windows: both closed, after full GC");
         }finally{CloseWindow(second);CloseWindow(first);}
     }
+    // 2.6.0 leak checks. A closed window must be collectable (heading-button descriptor handlers used to root it)
+    // and the front-matter memo must not pin the last document string. Unlike the numbers above these are
+    // verdicts: a survivor is written as LEAK and the probe returns 1 instead of writing memory-PASS.txt.
+    static int leakFailures;
+    // NoInlining: the window locals must be dead when the caller collects, or a debug JIT keeps them alive.
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    static void OpenAndCloseTwoWindows(out WeakReference first,out WeakReference second){
+        MainWindow a=CreateLiveWindow();MainWindow b=CreateLiveWindow();
+        first=new WeakReference(a);second=new WeakReference(b);
+        Wait(1500);CloseWindow(b);CloseWindow(a);
+    }
+    static bool CollectUntilDead(WeakReference[] targets){
+        for(int round=0;round<6;round++){
+            Wait(500);GC.Collect();GC.WaitForPendingFinalizers();GC.Collect();
+            bool alive=false;for(int i=0;i<targets.Length;i++)if(targets[i].IsAlive)alive=true;
+            if(!alive)return true;
+        }
+        return false;
+    }
+    static void MeasureWindowsCollected(){
+        try{
+            WeakReference first,second;Step("collect check open and close");
+            OpenAndCloseTwoWindows(out first,out second);
+            bool dead=CollectUntilDead(new WeakReference[]{first,second});
+            if(!dead)leakFailures++;
+            report.Append("- ").Append(dead?"two windows opened and closed: both collected after full GC":"LEAK two windows opened and closed: a closed window is still alive after full GC (first alive="+first.IsAlive+", second alive="+second.IsAlive+")").Append('\n');
+        }catch(Exception ex){leakFailures++;report.Append("LEAK check EXCEPTION ").Append(ex.GetType().Name).Append(": ").Append(ex.Message).Append('\n');}
+    }
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    static void OpenAndCloseFrontMatterDocument(out WeakReference document,out WeakReference window){
+        var builder=new StringBuilder("---\ntitle: leak check\ntags: [a, b]\n---\n\n");
+        for(int i=0;i<60000;i++)builder.Append("Line ").Append(i.ToString(CultureInfo.InvariantCulture)).Append(" of the large front-matter document.\n");
+        string text=builder.ToString();builder=null;
+        document=new WeakReference(text);
+        MainWindow w=CreateLiveWindow();window=new WeakReference(w);
+        w.SetText(text);LongLineBench.Idle();
+        MarkdownLivePreview.FrontMatterEnd(text);MarkdownLivePreview.FrontMatterOffset(text);/* the status line asks the same way on every caret move */
+        Wait(1500);
+        text=null;CloseWindow(w);
+    }
+    static void MeasureFrontMatterReleased(){
+        try{
+            WeakReference document,window;Step("front matter release open and close");
+            OpenAndCloseFrontMatterDocument(out document,out window);
+            bool dead=CollectUntilDead(new WeakReference[]{document,window});
+            if(!dead)leakFailures++;
+            report.Append("- ").Append(dead?"large front-matter document opened and closed: text and window released after full GC":"LEAK large front-matter document opened and closed: still alive after full GC (text alive="+document.IsAlive+", window alive="+window.IsAlive+")").Append('\n');
+        }catch(Exception ex){leakFailures++;report.Append("LEAK check EXCEPTION ").Append(ex.GetType().Name).Append(": ").Append(ex.Message).Append('\n');}
+    }
     // Ten tabs in one window, each holding the same small document: the delta over the first tab is
     // what an extra tab (its own editor, preview and history) costs while the window itself stays put.
     static void MeasureTenTabs(){
@@ -116,6 +187,64 @@ internal static class MemoryProbe {
             FullGcSample("ten tabs: after full GC");
             LohCompactSample("ten tabs: after LOH compact");
         }finally{Step("ten tabs closing");CloseWindow(window);}
+    }
+    static string BuildLargeDocumentFixture(string markerImageName){
+        const string Block="## Section heading\r\nParagraph with **bold** and `code` and a link [item](https://example.com) in plain text.\r\n\r\n";
+        var builder=new StringBuilder();
+        for(int i=0;i<70000;i++)builder.Append(Block);
+        builder.Append("\r\n![probe](").Append(markerImageName).Append(")\r\n");
+        return builder.ToString();
+    }
+    static void MeasureLargeDocument(string outRoot){
+        MainWindow window=null;
+        string fixtureRoot=Path.Combine(outRoot,"large-8mb-fixture");
+        try{
+            string imgFolder=Path.Combine(fixtureRoot,"images");
+            Directory.CreateDirectory(imgFolder);
+            const string MarkerImage="large-probe-keep.png";
+            string markerPath=Path.Combine(imgFolder,MarkerImage);
+            File.WriteAllBytes(markerPath,new byte[]{0x89,0x50,0x4E,0x47,0x0D,0x0A,0x1A,0x0A});
+            DateTime stale=DateTime.UtcNow.AddDays(-10);
+            File.SetCreationTimeUtc(markerPath,stale);
+            File.SetLastWriteTimeUtc(markerPath,stale);
+            string largePath=Path.Combine(fixtureRoot,"large-8mb.md");
+            string generated=BuildLargeDocumentFixture(MarkerImage);
+            long fileBytes=new UTF8Encoding(false).GetByteCount(generated);
+            File.WriteAllText(largePath,generated,new UTF8Encoding(false));
+            generated=null;
+            Step("large 8MB create window");window=CreateLiveWindow();window.SetText("");window.saved="";window.recoveredDocument=false;LongLineBench.Idle();
+            long w0,p0,m0;Usage(out w0,out p0,out m0);
+            Sample("large 8MB ("+Mb(fileBytes)+" MB file): before open");
+            window.LoadFile(largePath);LongLineBench.Idle();
+            long wOpen,pOpen,mOpen;Usage(out wOpen,out pOpen,out mOpen);
+            Sample("large 8MB: after open");
+            report.Append("- large 8MB: open delta: working set=").Append(Mb(wOpen-w0))
+                .Append(", private=").Append(Mb(pOpen-p0))
+                .Append(", managed heap=").Append(Mb(mOpen-m0)).Append('\n');
+            window.CreateTab();window.SetText(SmallFixture);window.saved=SmallFixture;window.recoveredDocument=false;LongLineBench.Idle();
+            window.CycleTab(1);LongLineBench.Idle();
+            window.CycleTab(1);LongLineBench.Idle();
+            long wSwitch,pSwitch,mSwitch;Usage(out wSwitch,out pSwitch,out mSwitch);
+            Sample("large 8MB: after tab switch");
+            report.Append("- large 8MB: tab switch delta (vs before open): working set=").Append(Mb(wSwitch-w0))
+                .Append(", private=").Append(Mb(pSwitch-p0))
+                .Append(", managed heap=").Append(Mb(mSwitch-m0)).Append('\n');
+            ImageTempCleanup.RunProbeCleanup(window,imgFolder);
+            long wCleanup,pCleanup,mCleanup;Usage(out wCleanup,out pCleanup,out mCleanup);
+            Sample("large 8MB: after ImageTempCleanup");
+            report.Append("- large 8MB: cleanup delta: working set=").Append(Mb(wCleanup-wSwitch))
+                .Append(", private=").Append(Mb(pCleanup-pSwitch))
+                .Append(", managed heap=").Append(Mb(mCleanup-mSwitch))
+                .Append(" (marker kept=").Append(File.Exists(markerPath)?"yes":"no").Append(")\n");
+            long savedCopyBytes=(window.saved==null?0:(long)window.saved.Length*2L)+(window.documentText==null?0:(long)window.documentText.Length*2L);
+            foreach(var document in window.documents)savedCopyBytes+=(document.Saved==null?0:(long)document.Saved.Length*2L)+(document.Text==null?0:(long)document.Text.Length*2L);
+            long baselineChars=window.documents.Count>0&&window.documents[0].Source!=null&&window.documents[0].Source.Document!=null?(long)window.documents[0].Source.Document.TextLength*2L:fileBytes;
+            report.Append("- large 8MB: saved-copy bytes held=").Append(savedCopyBytes)
+                .Append(" (compactBaseline=").Append(window.savedBaseline!=null||(window.documents.Count>0&&window.documents[0].SavedBaseline!=null)?"yes":"no")
+                .Append(", uncompacted saved copy would be ").Append(Mb(baselineChars)).Append(" MB)\n");
+            FullGcSample("large 8MB: after full GC");
+            LohCompactSample("large 8MB: after LOH compact");
+        }finally{Step("large 8MB closing");CloseWindow(window);}
     }
     // The render stack is process-wide and stays loaded after the window closes, so listing here still
     // shows what the first live window pulled in: GDI+, the JIT, the WPF/Direct3D stack and drivers.

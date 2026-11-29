@@ -106,6 +106,8 @@ internal static class ModeSwitchAbuseProbe {
         bool oldLive = ProbeDefaults.Live;
         Dispatcher dispatcher = null;
         DispatcherUnhandledExceptionEventHandler handler = null;
+        System.Threading.SynchronizationContext previousSync = System.Threading.SynchronizationContext.Current;
+        bool syncInstalled = false;
         try {
             Program.IsSelfTest = true;
             oldHide = Static<bool>("hideMarkers");
@@ -113,6 +115,10 @@ internal static class ModeSwitchAbuseProbe {
             if (Application.Current == null) new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
             Application.Current.ShutdownMode = ShutdownMode.OnExplicitShutdown;
             dispatcher = Application.Current.Dispatcher;
+            if (!(previousSync is DispatcherSynchronizationContext)) {
+                System.Threading.SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(dispatcher));
+                syncInstalled = true;
+            }
             handler = delegate(object sender, DispatcherUnhandledExceptionEventArgs args) { NoteDispatcher(args); };
             dispatcher.UnhandledException += handler;
             Application.Current.DispatcherUnhandledException += handler;
@@ -123,10 +129,15 @@ internal static class ModeSwitchAbuseProbe {
                 }
                 if (budgetReached) break;
             }
+            if (!budgetReached) {
+                if (!RunLargeQueuedToggleDrop(reportBuilder)) all = false;
+                if (!CheckTxtToMdCaretEdgeCases(reportBuilder)) all = false;
+            }
         } catch (Exception ex) {
             all = false;
             reportBuilder.Append("\nFATAL: ").Append(OneLine(ex.ToString())).Append('\n');
         } finally {
+            try { if (syncInstalled) System.Threading.SynchronizationContext.SetSynchronizationContext(previousSync); } catch (Exception) { }
             try { if (dispatcher != null && handler != null) dispatcher.UnhandledException -= handler; } catch (Exception) { }
             try { if (Application.Current != null && handler != null) Application.Current.DispatcherUnhandledException -= handler; } catch (Exception) { }
             try { Static("hideMarkers", oldHide); } catch (Exception) { }
@@ -164,6 +175,370 @@ internal static class ModeSwitchAbuseProbe {
 
     static void RemoveFile(string path) {
         try { if (File.Exists(path)) File.Delete(path); } catch (Exception) { }
+    }
+
+    static void DrainBackgroundOperations(MainWindow window, int maxMilliseconds) {
+        var limit = Stopwatch.StartNew();
+        Pump();
+        while ((Field<bool>(window, "fileOpenRunning") || Field<bool>(window, "documentOperationBusy")) &&
+               limit.ElapsedMilliseconds < maxMilliseconds) {
+            System.Threading.Thread.Sleep(20);
+            Pump();
+        }
+        Pump();
+    }
+
+    static bool RunLargeQueuedToggleDrop(StringBuilder reportBuilder) {
+        currentSeed = 0;
+        currentMode = "live";
+        currentFixture = "large-queued-toggle-tabs";
+        currentStep = 1;
+        currentAction = "queued-txt-toggle";
+        stepNames.Clear();
+        dispatcherFailed = false;
+        MainWindow window = null;
+        int checksBefore = TotalChecks(), failuresBefore = failureEvents;
+        var timer = Stopwatch.StartNew();
+        bool ok = true;
+        try {
+            var builder = new StringBuilder(268 * 1024);
+            builder.Append("# Large Tab A\n\n");
+            while (builder.Length < 263 * 1024) builder.Append("**bold** line for queued mode conversion drop check.\n");
+            string largeText = builder.ToString();
+            string smallText = "# Tab B\n\n**Untouched** second tab.\n";
+
+            window = CreateWindow();
+            currentWindow = window;
+            window.SetText(largeText);
+            window.SetMode(true);
+            Invoke(window, "SetLiveMode", true);
+            Pump();
+            Set(window, "saved", largeText);
+            Set(window, "savedTextMode", false);
+
+            Invoke(window, "CreateTab");
+            window.SetText(smallText);
+            window.SetMode(true);
+            Invoke(window, "SetLiveMode", true);
+            Pump();
+            Set(window, "saved", smallText);
+            Set(window, "savedTextMode", false);
+            TabControl tabs = Field<TabControl>(window, "documentTabs");
+
+            // Queue a large (>= 256 KB) TXT toggle on Tab A, switch to Tab B before Background drains:
+            // the stale queued request must drop cleanly before changing any view on B or A.
+            tabs.SelectedIndex = 0;
+            Pump();
+            Bump(opCounts, "queued-txt-switch-drop");
+            Bump(checkCounts, "queued-toggle:drop-on-tab-switch");
+            Invoke(window, "ToggleTextMode");
+            tabs.SelectedIndex = 1;
+            DrainBackgroundOperations(window, 5000);
+
+            bool plainBAfter = Prop<bool>(window, "PlainText");
+            string textBAfter = DocText(window);
+            bool busyAfterDrop = Field<bool>(window, "documentOperationBusy");
+            tabs.SelectedIndex = 0;
+            Pump();
+            bool plainAAfterDrop = Prop<bool>(window, "PlainText");
+            string textAAfterDrop = DocText(window);
+            if (plainBAfter || !String.Equals(textBAfter, smallText, StringComparison.Ordinal) || busyAfterDrop ||
+                plainAAfterDrop || !String.Equals(textAAfterDrop, largeText, StringComparison.Ordinal)) {
+                FailOpen("queued-toggle:drop-on-tab-switch",
+                    "stale queued TXT toggle must drop cleanly: plainB=" + plainBAfter +
+                    ", bKept=" + String.Equals(textBAfter, smallText, StringComparison.Ordinal) +
+                    ", busy=" + busyAfterDrop +
+                    ", plainA=" + plainAAfterDrop +
+                    ", aKept=" + String.Equals(textAAfterDrop, largeText, StringComparison.Ordinal));
+                ok = false;
+            }
+
+            // Finding C: start a large TXT conversion from Read mode (+ Raw view), switch to Tab B
+            // right after the background Task.Run suspends, pump to abort, and verify returning to
+            // Tab A preserves Read mode and Raw view instead of leaving Tab A stuck in edit mode.
+            Bump(opCounts, "queued-txt-read-abort");
+            Bump(checkCounts, "queued-toggle:read-mode-abort-restores-view");
+            window.SetMode(false);
+            CheckBox previewBox = Field<CheckBox>(window, "preview");
+            previewBox.IsChecked = true;
+            Pump();
+            Set(window, "fileOpenUnlocked", false);
+            Set(window, "fileOpenLayoutReady", false);
+            System.Threading.Tasks.Task abortTask = (System.Threading.Tasks.Task)Invoke(
+                window, "ConvertTextModeAsync", System.Threading.CancellationToken.None, (bool?)false, (bool?)true);
+            tabs.SelectedIndex = 1;
+            var abortWait = Stopwatch.StartNew();
+            while (!abortTask.IsCompleted && abortWait.ElapsedMilliseconds < 8000) {
+                System.Threading.Thread.Sleep(20);
+                Pump();
+            }
+            Pump();
+            if (abortTask.IsFaulted && abortTask.Exception != null) throw abortTask.Exception.InnerException;
+            Invoke(window, "CompleteFileOpenUnlock", new object[] { null });
+            Pump();
+            tabs.SelectedIndex = 0;
+            Pump();
+            bool readPreserved = !Field<bool>(window, "editing");
+            bool previewPreserved = previewBox.IsChecked == true;
+            bool stayedMd = !Prop<bool>(window, "PlainText") && String.Equals(DocText(window), largeText, StringComparison.Ordinal);
+            bool unlocked = !Field<bool>(window, "documentOperationBusy");
+            if (!readPreserved || !previewPreserved || !stayedMd || !unlocked) {
+                FailOpen("queued-toggle:read-mode-abort-restores-view",
+                    "aborted Read-mode TXT conversion must restore inactive tab's Read/Raw view: editing=" + !readPreserved +
+                    ", preview=" + previewPreserved + ", stayedMd=" + stayedMd + ", busy=" + !unlocked);
+                ok = false;
+            }
+            window.SetMode(true);
+            Pump();
+
+            // Item 1 (r9): toggle Raw on while a busy TXT conversion runs in edit mode, then
+            // cancel: pre-commit abort must keep the user's Raw toggle instead of restoring old view.
+            Bump(opCounts, "queued-txt-cancel-preserves-raw");
+            Bump(checkCounts, "queued-toggle:cancel-preserves-raw");
+            previewBox.IsChecked = false;
+            Pump();
+            Set(window, "fileOpenUnlocked", false);
+            Set(window, "fileOpenLayoutReady", false);
+            using (var cancelCts = new System.Threading.CancellationTokenSource()) {
+                System.Threading.Tasks.Task cancelTask = (System.Threading.Tasks.Task)Invoke(
+                    window, "ConvertTextModeAsync", cancelCts.Token, (bool?)true, (bool?)false);
+                previewBox.IsChecked = true;
+                cancelCts.Cancel();
+                var cancelWait = Stopwatch.StartNew();
+                while (!cancelTask.IsCompleted && cancelWait.ElapsedMilliseconds < 8000) {
+                    System.Threading.Thread.Sleep(20);
+                    Pump();
+                }
+                Pump();
+                if (!cancelTask.IsCanceled && cancelTask.IsFaulted && cancelTask.Exception != null &&
+                    !(cancelTask.Exception.GetBaseException() is OperationCanceledException)) {
+                    throw cancelTask.Exception.InnerException;
+                }
+            }
+            Invoke(window, "CompleteFileOpenUnlock", new object[] { null });
+            Pump();
+            bool rawKept = previewBox.IsChecked == true;
+            bool stillMd = !Prop<bool>(window, "PlainText") && String.Equals(DocText(window), largeText, StringComparison.Ordinal);
+            bool cancelUnlocked = !Field<bool>(window, "documentOperationBusy");
+            if (!rawKept || !stillMd || !cancelUnlocked) {
+                FailOpen("queued-toggle:cancel-preserves-raw",
+                    "cancelling busy TXT conversion must keep user Raw toggle: rawKept=" + rawKept +
+                    ", stillMd=" + stillMd + ", busy=" + !cancelUnlocked);
+                ok = false;
+            }
+            previewBox.IsChecked = false;
+            Pump();
+
+            // Item 10 (r10): toggle Raw on during a large conversion and let the conversion finish
+            // naturally (no cancel): the view-state generation mismatch must abort commit, keep
+            // Raw checked, preserve text and unlock cleanly.
+            Bump(opCounts, "queued-txt-raw-toggle-abort");
+            Bump(checkCounts, "queued-toggle:raw-toggle-during-conversion");
+            Set(window, "fileOpenUnlocked", false);
+            Set(window, "fileOpenLayoutReady", false);
+            System.Threading.Tasks.Task rawAbortTask = (System.Threading.Tasks.Task)Invoke(
+                window, "ConvertTextModeAsync", System.Threading.CancellationToken.None, (bool?)true, (bool?)false);
+            previewBox.IsChecked = true;
+            var rawWait = Stopwatch.StartNew();
+            while (!rawAbortTask.IsCompleted && rawWait.ElapsedMilliseconds < 8000) {
+                System.Threading.Thread.Sleep(20);
+                Pump();
+            }
+            Pump();
+            if (rawAbortTask.IsFaulted && rawAbortTask.Exception != null) throw rawAbortTask.Exception.InnerException;
+            Invoke(window, "CompleteFileOpenUnlock", new object[] { null });
+            Pump();
+            bool rawAfterFinish = previewBox.IsChecked == true;
+            bool editAfterRaw = Field<bool>(window, "editing");
+            bool mdAfterRaw = !Prop<bool>(window, "PlainText") && String.Equals(DocText(window), largeText, StringComparison.Ordinal);
+            bool unlockedAfterRaw = !Field<bool>(window, "documentOperationBusy");
+            if (!rawAfterFinish || !editAfterRaw || !mdAfterRaw || !unlockedAfterRaw) {
+                FailOpen("queued-toggle:raw-toggle-during-conversion",
+                    "Raw toggle during TXT conversion must abort commit and preserve Raw: raw=" + rawAfterFinish +
+                    ", editing=" + editAfterRaw + ", stayedMd=" + mdAfterRaw + ", busy=" + !unlockedAfterRaw);
+                ok = false;
+            }
+            previewBox.IsChecked = false;
+            Pump();
+
+            // Item 10 (r10): switch tabs away and back (A -> B -> A) while a conversion is in flight
+            // or queued: tabSwitchGeneration changed, so both queued and post-await checks abort.
+            Bump(opCounts, "queued-txt-tab-bounce-abort");
+            Bump(checkCounts, "queued-toggle:tab-bounce-a-b-a-aborts");
+            Set(window, "fileOpenUnlocked", false);
+            Set(window, "fileOpenLayoutReady", false);
+            System.Threading.Tasks.Task bounceTask = (System.Threading.Tasks.Task)Invoke(
+                window, "ConvertTextModeAsync", System.Threading.CancellationToken.None, (bool?)true, (bool?)false);
+            tabs.SelectedIndex = 1;
+            tabs.SelectedIndex = 0;
+            var bounceWait = Stopwatch.StartNew();
+            while (!bounceTask.IsCompleted && bounceWait.ElapsedMilliseconds < 8000) {
+                System.Threading.Thread.Sleep(20);
+                Pump();
+            }
+            Pump();
+            if (bounceTask.IsFaulted && bounceTask.Exception != null) throw bounceTask.Exception.InnerException;
+            Invoke(window, "CompleteFileOpenUnlock", new object[] { null });
+            Pump();
+            Invoke(window, "ToggleTextMode");
+            tabs.SelectedIndex = 1;
+            tabs.SelectedIndex = 0;
+            DrainBackgroundOperations(window, 8000);
+            bool stayedMdAfterBounce = !Prop<bool>(window, "PlainText") && String.Equals(DocText(window), largeText, StringComparison.Ordinal);
+            bool editAfterBounce = Field<bool>(window, "editing") && previewBox.IsChecked != true;
+            bool unlockedAfterBounce = !Field<bool>(window, "documentOperationBusy");
+            if (!stayedMdAfterBounce || !editAfterBounce || !unlockedAfterBounce) {
+                FailOpen("queued-toggle:tab-bounce-a-b-a-aborts",
+                    "A->B->A tab bounce during TXT conversion must abort commit cleanly: stayedMd=" + stayedMdAfterBounce +
+                    ", edit=" + editAfterBounce + ", busy=" + !unlockedAfterBounce);
+                ok = false;
+            }
+
+            // Now queue the TXT toggle on Tab A without switching tabs: A converts and B stays untouched.
+            Bump(opCounts, "queued-txt-same-tab");
+            Bump(checkCounts, "queued-toggle:same-tab-converts");
+            Invoke(window, "ToggleTextMode");
+            DrainBackgroundOperations(window, 8000);
+            bool plainAConverted = Prop<bool>(window, "PlainText");
+            bool textAConverted = DocText(window).IndexOf("**bold**", StringComparison.Ordinal) < 0;
+            tabs.SelectedIndex = 1;
+            Pump();
+            bool plainBStillMd = !Prop<bool>(window, "PlainText");
+            bool textBStillMd = String.Equals(DocText(window), smallText, StringComparison.Ordinal);
+            if (!plainAConverted || !textAConverted || !plainBStillMd || !textBStillMd) {
+                FailOpen("queued-toggle:same-tab-converts",
+                    "active-tab large TXT toggle must convert A and leave B untouched: plainA=" + plainAConverted +
+                    ", aConverted=" + textAConverted + ", plainB=" + !plainBStillMd + ", bKept=" + textBStillMd);
+                ok = false;
+            }
+        } catch (Exception ex) {
+            FailOpen("queued-toggle:exception", "exception: " + OneLine(ex.ToString()));
+            ok = false;
+        } finally {
+            if (window != null) {
+                try {
+                    IList docs = (IList)Field<object>(window, "documents");
+                    Queue<MainWindow.SaveChoice> choices = Field<Queue<MainWindow.SaveChoice>>(window, "queuedSaveChoices");
+                    for (int i = 0; docs != null && i < docs.Count; i++) choices.Enqueue(MainWindow.SaveChoice.Discard);
+                } catch (Exception) { }
+            }
+            currentWindow = null;
+            CloseWindow(window);
+            timer.Stop();
+        }
+        int failedHere = failureEvents - failuresBefore;
+        int checksHere = TotalChecks() - checksBefore;
+        reportBuilder.Append("\n## large queued TXT toggle tab guard\n");
+        reportBuilder.Append("- checks: ").Append(checksHere).Append(", failures: ").Append(failedHere).Append('\n');
+        reportBuilder.Append("- run time: ").Append(timer.ElapsedMilliseconds).Append(" ms\n");
+        return ok && failedHere == 0 && !dispatcherFailed;
+    }
+
+    // Directed TXT -> MD caret mapping checks: whole-document fallback to FullLiteralMarkdown
+    // (seed 2 basic step 181 shape), escaped lines with leading spaces or decimal/ordered prefixes,
+    // markup closing after the caret, and CRLF line endings.
+    static bool CheckTxtToMdCaretEdgeCases(StringBuilder reportBuilder) {
+        currentSeed = 0;
+        currentMode = "basic";
+        currentFixture = "txt-to-md-caret-edges";
+        currentStep = 1;
+        currentAction = "txt:plain-to-md";
+        stepNames.Clear();
+        dispatcherFailed = false;
+        MainWindow window = null;
+        int checksBefore = TotalChecks(), failuresBefore = failureEvents;
+        var timer = Stopwatch.StartNew();
+        bool ok = true;
+        string[] names = new string[] {
+            "fallback-list",
+            "leading-spaces",
+            "decimal-prefix",
+            "ordered-prefix",
+            "markup-after-caret",
+            "crlf-fallback"
+        };
+        string[] inputs = new string[] {
+            "제목\n--\n- 반복 목록 3-1",
+            "  *bold*",
+            "1.5 *x*",
+            "1. *x*",
+            "hello *world*",
+            "제목\r\n--\r\n- 반복 목록 3-1"
+        };
+        int[] carets = new int[] {
+            inputs[0].IndexOf("-1", StringComparison.Ordinal),
+            2,
+            2,
+            2,
+            7,
+            inputs[5].IndexOf("-1", StringComparison.Ordinal)
+        };
+        string[] expectedAfterCaret = new string[] {
+            "&#45;1",
+            "&#42;bold&#42;",
+            "5 &#42;x&#42;",
+            " &#42;x&#42;",
+            "world&#42;",
+            "&#45;1"
+        };
+        try {
+            window = CreateWindow();
+            currentWindow = window;
+            window.SetText("");
+            window.SetMode(true);
+            Invoke(window, "SetLiveMode", false);
+            Pump();
+            for (int i = 0; i < names.Length; i++) {
+                currentStep = i + 1;
+                currentAction = "txt-caret:" + names[i];
+                Bump(opCounts, currentAction);
+                Bump(checkCounts, "caret:txt:edge");
+                if (!Prop<bool>(window, "PlainText")) { Invoke(window, "ToggleTextMode"); Pump(); }
+                window.SetText(inputs[i]);
+                Pump();
+                SourceEditor source = Source(window);
+                source.Select(carets[i], 0);
+                Pump();
+                Invoke(window, "FlushDocumentChanges");
+                Pump();
+                var ctx = new StepContext();
+                ctx.Window = window;
+                ctx.Kind = "txt";
+                ctx.Label = currentAction;
+                SnapshotPre(window, ctx);
+                Invoke(window, "ToggleTextMode");
+                Pump();
+                Invoke(window, "FlushDocumentChanges");
+                Pump();
+                window.UpdateLayout();
+                Pump();
+                SnapshotPost(window, ctx);
+                int expected = ExpectedTxtCaret(ctx);
+                string tail = ctx.PostCaret >= 0 && ctx.PostCaret <= ctx.PostText.Length ? ctx.PostText.Substring(ctx.PostCaret) : "<oob>";
+                bool textMatch = String.Equals(ctx.PostText, Literal(ctx.PreText), StringComparison.Ordinal);
+                bool caretMatch = ctx.PostCaret == expected && tail.StartsWith(expectedAfterCaret[i], StringComparison.Ordinal);
+                if (!textMatch || !caretMatch) {
+                    Fail(ctx, "caret:txt:edge",
+                        "caret=" + expected + " tailPrefix=[" + expectedAfterCaret[i] + "]",
+                        "caret=" + ctx.PostCaret + " tail=[" + OneLine(tail) + "]",
+                        names[i] + " textMatch=" + textMatch + "; " + CaretContext(ctx.PreText, ctx.PreCaret) + " -> " + CaretContext(ctx.PostText, ctx.PostCaret));
+                    ok = false;
+                }
+            }
+        } catch (Exception ex) {
+            FailOpen("caret:txt:edge", "exception: " + OneLine(ex.ToString()));
+            ok = false;
+        } finally {
+            currentWindow = null;
+            CloseWindow(window);
+            timer.Stop();
+        }
+        int failedHere = failureEvents - failuresBefore;
+        int checksHere = TotalChecks() - checksBefore;
+        reportBuilder.Append("\n## TXT->MD caret edge cases\n");
+        reportBuilder.Append("- checks: ").Append(checksHere).Append(", failures: ").Append(failedHere).Append('\n');
+        reportBuilder.Append("- run time: ").Append(timer.ElapsedMilliseconds).Append(" ms\n");
+        return ok && failedHere == 0 && !dispatcherFailed;
     }
 
     static bool RunSequence(int seed, bool liveMode, StringBuilder reportBuilder) {
@@ -360,14 +735,14 @@ internal static class ModeSwitchAbuseProbe {
             currentAction = kind;
             return Fail(ctx, "surface:source", "the source editor exists", "source is null", "");
         }
+        bool isSwitch = IsSwitchKind(kind);
+        if (isSwitch) EnsureCaretVisibleBaseline(window, ctx);
         SnapshotPre(window, ctx);
         ctx.Label = LabelFor(window, ctx);
         currentAction = ctx.Label;
         stepNames.Add(currentStep.ToString(CultureInfo.InvariantCulture) + " " + ctx.Label);
         if (stepNames.Count > 200) stepNames.RemoveAt(0);
         Bump(opCounts, ctx.Label);
-        bool isSwitch = IsSwitchKind(kind);
-        if (isSwitch) EnsureCaretVisibleBaseline(window, ctx);
         Exception error = null;
         try {
             Execute(window, random, ctx);
@@ -845,6 +1220,14 @@ internal static class ModeSwitchAbuseProbe {
                 Bump(checkCounts, "caret:view:snap");
                 return;
             }
+            // Read mode (and Basic mode) hide surplus table cells beyond the header's column count;
+            // if the caret sat inside hidden surplus cells before switching out of live edit mode,
+            // NormalizeTableCaret pulls it to the nearest visible boundary at the last drawn cell.
+            if (!ctx.PrePlain && !ctx.PostPlain && !ctx.PostRaw && (!ctx.PostEditing || ctx.PostHide) &&
+                SnapOutOfHiddenSurplusCell(ctx.Window, ctx.PreCaret) == ctx.PostCaret) {
+                Bump(checkCounts, "caret:view:snap");
+                return;
+            }
             string hint = ctx.PostHide && !ctx.PreHide
                 ? " The basic view (HideMarkers on) documents pulling a directly set caret to a visible hidden-marker boundary (MarkdownLivePreview.SnapHiddenCaret); this is still a source-offset change across the switch."
                 : "";
@@ -852,6 +1235,45 @@ internal static class ModeSwitchAbuseProbe {
                 ctx.Label + " moved the caret although the text did not change; " +
                 CaretContext(ctx.PreText, ctx.PreCaret) + " -> " + CaretContext(ctx.PostText, ctx.PostCaret) + hint);
         }
+    }
+
+    // Returns the last drawn cell's end boundary when `offset` sits inside hidden surplus cells of
+    // a row wider than the table header's column count; -1 otherwise (keeps non-surplus moves strict).
+    static int SnapOutOfHiddenSurplusCell(MainWindow window, int offset) {
+        MarkdownLivePreview.Session session = Session(window);
+        SourceEditor source = Source(window);
+        if (session == null || source == null || source.Document == null) return -1;
+        var document = source.Document;
+        if (offset < 0 || offset > document.TextLength) return -1;
+        DocumentLine line = document.GetLineByOffset(offset);
+        MarkdownLivePreview.LineInfo info = session.Info(line);
+        if (info == null || !info.Table || info.Delimiter || info.Cells == null || info.Cells.Count < 2) return -1;
+        DocumentLine start = info.TableStart;
+        if (start == null) {
+            start = line;
+            while (start.PreviousLine != null) {
+                MarkdownLivePreview.LineInfo prev = session.Info(start.PreviousLine);
+                if (prev == null || !prev.Table) break;
+                start = start.PreviousLine;
+            }
+        }
+        MarkdownLivePreview.LineInfo headerInfo = session.Info(start);
+        if (headerInfo == null || headerInfo.Cells == null || headerInfo.Cells.Count <= 0) return -1;
+        int cols = headerInfo.Cells.Count;
+        if (info.Cells.Count <= cols) return -1;
+        MarkdownLivePreview.Cell last = info.Cells[cols - 1];
+        int relative = offset - line.Offset;
+        int pipe = -1;
+        for (int p = last.End; p < info.Text.Length; p++) {
+            if (info.Text[p] == '|') { pipe = p; break; }
+        }
+        if (pipe < 0 || relative <= pipe) return -1;
+        if (last.Start == last.End) {
+            int p = last.End - 1;
+            while (p >= 0 && (info.Text[p] == ' ' || info.Text[p] == '\t')) p--;
+            if (p >= 0 && info.Text[p] == '|' && last.End - p - 1 >= 2) return line.Offset + last.End - 1;
+        }
+        return line.Offset + last.End;
     }
 
     static int ExpectedTxtCaret(StepContext ctx) {
@@ -864,14 +1286,49 @@ internal static class ModeSwitchAbuseProbe {
             if (plain > canonicalLength) plain = canonicalLength;
             return ActualSourceOffset(ctx.PostText, plain);
         }
-        string canonical = Canonical(ctx.PreText);
-        int caret = Math.Max(0, Math.Min(ctx.PreCaret, canonical.Length));
+        string pre = ctx.PreText ?? "";
+        int rawPre = Math.Max(0, Math.Min(ctx.PreCaret, pre.Length));
+        string canonical = Canonical(pre);
+        int caret = Canonical(pre.Substring(0, rawPre)).Length;
         int line = 0, lineStart = 0;
         for (int i = 0; i < caret; i++) if (canonical[i] == '\n') { line++; lineStart = i + 1; }
+        int lineEnd = canonical.IndexOf('\n', lineStart);
+        if (lineEnd < 0) lineEnd = canonical.Length;
+        string plainLine = canonical.Substring(lineStart, lineEnd - lineStart);
         var document = source.Document;
         DocumentLine target = document.GetLineByNumber(Math.Min(document.LineCount, line + 1));
-        int column = caret > lineStart ? Literal(canonical.Substring(lineStart, caret - lineStart)).Length : 0;
+        string postLine = document.GetText(target.Offset, target.Length);
+        int column = ExpectedLiteralColumn(plainLine, postLine, caret - lineStart);
         return target.Offset + Math.Min(column, target.Length);
+    }
+
+    // Independent visible-character mapping for TXT -> MD: walks `plainLine` up to `prefix`
+    // against the actual converted `postLine`, stepping over each HTML entity whose decoded
+    // character matches the plain character (or 1:1 when the line was kept verbatim).
+    static int ExpectedLiteralColumn(string plainLine, string postLine, int prefix) {
+        if (prefix <= 0) return 0;
+        if (String.Equals(postLine, plainLine, StringComparison.Ordinal)) return Math.Min(prefix, postLine.Length);
+        int limit = Math.Min(prefix, plainLine.Length);
+        int postAt = 0;
+        for (int i = 0; i < limit && postAt < postLine.Length; i++) {
+            char plainChar = plainLine[i];
+            if (postLine[postAt] == '&') {
+                int semi = postLine.IndexOf(';', postAt + 1, Math.Min(8, postLine.Length - postAt - 1));
+                if (semi > postAt + 1) {
+                    string decoded = MarkdownPlainText.DecodeEntity(postLine.Substring(postAt, semi - postAt + 1));
+                    if (decoded != null && decoded.Length == 1 && decoded[0] == plainChar) {
+                        postAt = semi + 1;
+                        continue;
+                    }
+                }
+            }
+            if (postLine[postAt] == plainChar) {
+                postAt++;
+                continue;
+            }
+            return postLine.Length;
+        }
+        return postAt;
     }
 
     // MarkdownLivePreview / TextMode's own rule (MainWindow.LivePlainCaret), reproduced here so a
@@ -1682,6 +2139,8 @@ internal static class ModeSwitchAbuseProbe {
             Invoke(window, "FlushDocumentChanges");
             Set(window, "documentOperationBusy", false);
             Set(window, "saved", Prop<string>(window, "text"));
+            // A TXT/MD switch now counts as unsaved (Sol #9); without this Close shows the save prompt on the hidden desktop.
+            Set(window, "savedTextMode", Prop<bool>(window, "PlainText"));
             Set(window, "recoveredDocument", false);
             window.Close();
         } catch (Exception) { }

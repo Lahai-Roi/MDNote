@@ -289,7 +289,7 @@ internal static class FindAbuseProbe {
         try {
             Invoke(window, "FlushDocumentChanges");
             Set(window, "documentOperationBusy", false);
-            Set(window, "saved", Prop<string>(window, "text"));
+            Set(window, "saved", Prop<string>(window, "text")); Set(window, "savedTextMode", Prop<bool>(window, "PlainText"));
             Set(window, "recoveredDocument", false);
             window.Close();
         } catch (Exception) { }
@@ -1271,23 +1271,37 @@ internal static class FindAbuseProbe {
         OpenFind(window);
         TypeQuery(window, "beta", false);
         TextBox box = QueryBox(window);
-        bool entered = RaiseKey(box, Key.Enter, false);
-        Pump(200);
-        Check("close-selection-enter", entered && source.SelectionStart == 6 && source.SelectionLength == 4 && source.SelectedText == "beta",
-            "Enter selects beta at 6,4", "handled=" + entered + ", selection=" + source.SelectionStart + "," + source.SelectionLength + " [" + OneLine(source.SelectedText) + "]", Excerpt(DocText(window), 6));
-        bool escaped = RaiseKey(box, Key.Escape, true);
-        Pump(200);
-        Check("close-selection-esc", !BarOpen(window) && escaped && source.SelectionStart == 6 && source.SelectionLength == 4 && source.SelectedText == "beta",
-            "Esc closes the bar and keeps beta selected", "closed=" + !BarOpen(window) + ", handled=" + escaped + ", selection=" + source.SelectionStart + "," + source.SelectionLength + " [" + OneLine(source.SelectedText) + "]", Excerpt(DocText(window), 6));
-        if (focusAvailable) {
-            Check("close-selection-focus", source.IsKeyboardFocusWithin && !box.IsKeyboardFocusWithin,
-                "keyboard in the editor", "editor=" + source.IsKeyboardFocusWithin + ", query=" + box.IsKeyboardFocusWithin, "(after Esc)");
-            bool left = RaiseKey(source.TextArea, Key.Left, true);
-            // The real route: an unhandled preview falls through to the editor's Left command.
-            if (!left) System.Windows.Documents.EditingCommands.MoveLeftByCharacter.Execute(null, source.TextArea);
-            Pump();
-            Check("close-selection-left", left && source.SelectionLength == 0 && source.CaretIndex == 6,
-                "Left collapses to beta's start (caret 6)", "handled=" + left + ", caret=" + source.CaretIndex + ", length=" + source.SelectionLength, Excerpt(DocText(window), 6));
+        ModifierKeys? previousModifiers = MainWindow.ShortcutModifiersProbe;
+        MainWindow.ShortcutModifiersProbe = ModifierKeys.None;
+        try {
+            bool entered = RaiseKey(box, Key.Enter, false);
+            Pump(200);
+            Check("close-selection-enter", entered && source.SelectionStart == 6 && source.SelectionLength == 4 && source.SelectedText == "beta",
+                "Enter selects beta at 6,4", "handled=" + entered + ", selection=" + source.SelectionStart + "," + source.SelectionLength + " [" + OneLine(source.SelectedText) + "]", Excerpt(DocText(window), 6));
+            bool escaped = RaiseKey(box, Key.Escape, true);
+            Pump(200);
+            Check("close-selection-esc", !BarOpen(window) && escaped && source.SelectionStart == 6 && source.SelectionLength == 4 && source.SelectedText == "beta",
+                "Esc closes the bar and keeps beta selected", "closed=" + !BarOpen(window) + ", handled=" + escaped + ", selection=" + source.SelectionStart + "," + source.SelectionLength + " [" + OneLine(source.SelectedText) + "]", Excerpt(DocText(window), 6));
+            if (focusAvailable) {
+                Check("close-selection-focus", source.IsKeyboardFocusWithin && !box.IsKeyboardFocusWithin,
+                    "keyboard in the editor", "editor=" + source.IsKeyboardFocusWithin + ", query=" + box.IsKeyboardFocusWithin, "(after Esc)");
+                int armedStart = Field<int>(window, "searchCollapseStart");
+                int armedLength = Field<int>(window, "searchCollapseLength");
+                bool textAreaFocus = source.TextArea.IsKeyboardFocusWithin;
+                bool imeBusy = source.ImeBusy;
+                bool imeActive = source.ImeCompositionActive();
+                bool left = RaiseKey(source.TextArea, Key.Left, true);
+                // The real route: an unhandled preview falls through to the editor's Left command.
+                if (!left) System.Windows.Documents.EditingCommands.MoveLeftByCharacter.Execute(null, source.TextArea);
+                Pump();
+                Check("close-selection-left", left && source.SelectionLength == 0 && source.CaretIndex == 6,
+                    "Left collapses to beta's start (caret 6)",
+                    "handled=" + left + ", caret=" + source.CaretIndex + ", length=" + source.SelectionLength +
+                    ", armed=" + armedStart + "," + armedLength + ", areaFocus=" + textAreaFocus + ", ime=" + imeBusy + "/" + imeActive,
+                    Excerpt(DocText(window), 6));
+            }
+        } finally {
+            MainWindow.ShortcutModifiersProbe = previousModifiers;
         }
     }
     // ---------------------------------------------------------------- reported bugs (bughunt2)

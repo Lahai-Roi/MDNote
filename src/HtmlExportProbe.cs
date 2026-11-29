@@ -129,6 +129,21 @@ static class HtmlExportProbe {
         Has("font-color",html,"<span style=\"color:blue;\">파랑</span>");
         Has("entities-escapes",html,"©"," &amp; ","*이스케이프*");
         Lacks("escapes-not-italic",html,"<em>이스케이프</em>");
+        // Sol r5 #4: real PUA U+E000..U+E01F and U+FDD0 survive HTML export instead of decoding to '!'/'~'.
+        string puaHtml=Norm(HtmlExporter.Convert("\uE000 \uE01F \\*esc\\* `\uE000 \\*` \uFDD0\uE000","","",null));
+        Has("pua-e000-preserved",puaHtml,"<p>\uE000 \uE01F *esc* <code>\uE000 \\*</code> \uFDD0\uE000</p>");
+        Lacks("pua-e000-not-bang",puaHtml,"<p>!");
+        // Opus r6 #5: inline <pre>...</pre> inside a paragraph restores protected escapes (keeping backslashes
+        // verbatim like line-only <pre> and never leaking U+FDD0 sentinels into HTML output).
+        string inlinePreHtml=Norm(HtmlExporter.Convert("foo <pre>a\\*b &amp; <x> \uE000 \uFDD0</pre> bar","","",null));
+        Has("inline-pre-escapes",inlinePreHtml,"<p>foo <pre>a\\*b &amp;amp; &lt;x&gt; \uE000 \uFDD0</pre> bar</p>");
+        Lacks("inline-pre-no-sentinel",inlinePreHtml,"\uFDD0\uE009");
+        string inlinePreAttrHtml=Norm(HtmlExporter.Convert("foo <pre title=\"a\\*b\">x\\*y</pre> bar","","",null));
+        Has("inline-pre-attr-escapes",inlinePreAttrHtml,"<p>foo <pre title=\"a\\*b\">x\\*y</pre> bar</p>");
+        Lacks("inline-pre-attr-no-sentinel",inlinePreAttrHtml,"\uFDD0");
+        string singlePreHtml=Norm(HtmlExporter.Convert("<pre>a\\*b &amp; <x> \uE000 \uFDD0</pre>","","",null));
+        Has("singleline-pre-escapes",singlePreHtml,"<pre>a\\*b &amp;amp; &lt;x&gt; \uE000 \uFDD0</pre>\n");
+        Lacks("singleline-pre-no-sentinel",singlePreHtml,"\uFDD0\uE009");
         Has("br-token",html,"둘째 줄<br>줄바꿈");
         /* 2.4.0: GitHub-allowed inline tags (<u>, <sup>, <kbd>…) pass through; anything else stays escaped */
         Has("raw-html-escaped",html,"a&lt;b","<u>밑줄</u>","&lt;script&gt;alert(1)&lt;/script&gt;");
@@ -270,6 +285,16 @@ static class HtmlExportProbe {
         Lacks("definition-silent",html,"ref.example.com</p>","[r1]:");
         Has("text-mode",HtmlExporter.Convert("a<b\r\n  c & d","","","ko",null,true),"<pre class=\"plain\">a&lt;b\n  c &amp; d</pre>");
         Has("empty-document",HtmlExporter.Convert("","","",null),"<article>\n</article>");
+        string preFenceHtml=Norm(HtmlExporter.Convert("<pre>\n```js\nalert(1)\n</pre>\n\nNormal paragraph\n\n```python\nx = 1\n```","","",null));
+        Has("r11-pre-fence-stays-literal",preFenceHtml,"<pre>\n```js\nalert(1)\n</pre>\n","<p>Normal paragraph</p>","<pre><code class=\"language-python\">x = 1</code></pre>");
+        Lacks("r11-pre-fence-no-code-tag",preFenceHtml,"<code class=\"language-js\">");
+        string mathFenceHtml=Norm(HtmlExporter.Convert("$$\n```\n$$\n\n# Heading After Math","","",null));
+        Has("r11-math-fence-stays-literal",mathFenceHtml,"<h1 id=\"heading-after-math\">Heading After Math</h1>");
+        Lacks("r11-math-fence-no-code-tag",mathFenceHtml,"<pre><code");
+        Has("r11-math-backtick-fence-still-code",Norm(HtmlExporter.Convert("```math\nx^2\n```","","",null)),"<pre><code class=\"language-math\">x^2</code></pre>");
+        string preRefTocHtml=Norm(HtmlExporter.Convert("<pre>\n[TOC]\n[secret]: https://hidden.invalid\n</pre>\n\n[secret]\n\n[visible]: https://visible.invalid\n\n[visible]","","",null));
+        Has("r11-pre-ignores-def-and-toc",preRefTocHtml,"<p>[secret]</p>","<a href=\"https://visible.invalid\">visible</a>");
+        Lacks("r11-pre-hides-toc-and-def",preRefTocHtml,"<nav class=\"toc\"","href=\"https://hidden.invalid\"");
 
         // ---- heading ids: the slug rule of the app's own "#heading" jump (AnchorRule.Slug on the heading's
         // visible text), first of equal headings keeps the plain slug, later ones get -1, -2, ... ----
@@ -441,7 +466,7 @@ static class HtmlExportProbe {
             Call(window,"FlushDocumentChanges");
             string current=((SourceEditor)Peek(window,"source")).Document.Text;
             typeof(MainWindow).GetField("text",Members).SetValue(window,current);
-            typeof(MainWindow).GetField("saved",Members).SetValue(window,current);
+            typeof(MainWindow).GetField("saved",Members).SetValue(window,current);typeof(MainWindow).GetField("savedTextMode",Members).SetValue(window,typeof(MainWindow).GetProperty("PlainText",Members).GetValue(window,null));
             typeof(MainWindow).GetField("recoveredDocument",Members).SetValue(window,false);
             typeof(MainWindow).GetField("sourceSnapshotDirty",Members).SetValue(window,false);
             var tabs=(System.Collections.IList)typeof(MainWindow).GetField("documents",Members).GetValue(window);
@@ -533,6 +558,74 @@ static class HtmlExportProbe {
             Pump();
             Check("saveas-html-own-file-refused",!result&&notice!=null&&Read(own)=="<p>원본</p>\n","result="+result+" notice="+notice);
         }finally{MainWindow.SaveTargetPicker=null;MainWindow.SaveTargetInUseNotice=null;CloseDocument(window);}
+
+        SaveAsConflictChecks(root,exportDir,md);
+    }
+    static void SaveAsConflictChecks(string root,string exportDir,string md){
+        string stamp=DateTime.Now.Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        string appeared=Path.Combine(exportDir,"appeared-"+stamp+".html");
+        string moveRace=Path.Combine(exportDir,"moverace-"+stamp+".html");
+        string changed=Path.Combine(exportDir,"changed-"+stamp+".html");
+        File.WriteAllText(changed,"V1_HTML\r\n",new UTF8Encoding(false));
+        MainWindow window=null;
+        try{
+            window=OpenDocument(md);
+
+            // Destination absent at dialog, created before commit -> blocked by conflict prompt, not overwritten.
+            HtmlExporter.WriteObserver=delegate(string phase){
+                if(phase=="durable-temp"&&!File.Exists(appeared))File.WriteAllText(appeared,"EXTERNAL_APPEARED\r\n",new UTF8Encoding(false));
+            };
+            MainWindow.SaveTargetPicker=delegate(string name){return appeared;};
+            MainWindow.ConflictPrompts=0;
+            MainWindow.ConflictAnswer=MessageBoxResult.No;
+            bool res1=(bool)Call(window,"Save",true);
+            Pump();
+            Check("saveas-html-absent-appeared-conflict",!res1&&MainWindow.ConflictPrompts==1&&(bool)Peek(window,"LastSaveReported")&&Read(appeared)=="EXTERNAL_APPEARED\r\n"&&Directory.GetFiles(exportDir,".mdnote-html-*.tmp").Length==0,
+                "res="+res1+" prompts="+MainWindow.ConflictPrompts+" disk="+Read(appeared));
+
+            // Destination absent until right before File.Move -> move fails and triggers conflict prompt.
+            HtmlExporter.WriteObserver=delegate(string phase){
+                if(phase=="before-move"&&!File.Exists(moveRace))File.WriteAllText(moveRace,"MOVE_RACE\r\n",new UTF8Encoding(false));
+            };
+            MainWindow.SaveTargetPicker=delegate(string name){return moveRace;};
+            MainWindow.ConflictPrompts=0;
+            MainWindow.ConflictAnswer=MessageBoxResult.No;
+            bool res2=(bool)Call(window,"Save",true);
+            Pump();
+            Check("saveas-html-before-move-conflict",!res2&&MainWindow.ConflictPrompts==1&&(bool)Peek(window,"LastSaveReported")&&Read(moveRace)=="MOVE_RACE\r\n"&&Directory.GetFiles(exportDir,".mdnote-html-*.tmp").Length==0,
+                "res="+res2+" prompts="+MainWindow.ConflictPrompts+" disk="+Read(moveRace));
+
+            // Destination existed at dialog (V1), changed to V2 before commit -> No leaves V2;
+            // next Save As starts from V2, changes to V3 before commit -> Yes retries and writes HTML.
+            bool racedOnce=false;
+            string racePayload="V2_EXTERNAL\r\n";
+            HtmlExporter.WriteObserver=delegate(string phase){
+                if(phase=="durable-temp"&&!racedOnce){racedOnce=true;File.WriteAllText(changed,racePayload,new UTF8Encoding(false));}
+            };
+            MainWindow.SaveTargetPicker=delegate(string name){return changed;};
+            MainWindow.ConflictPrompts=0;
+            MainWindow.ConflictAnswer=MessageBoxResult.No;
+            bool res3=(bool)Call(window,"Save",true);
+            Pump();
+            Check("saveas-html-existing-changed-no",!res3&&MainWindow.ConflictPrompts==1&&Read(changed)=="V2_EXTERNAL\r\n",
+                "res="+res3+" prompts="+MainWindow.ConflictPrompts+" disk="+Read(changed));
+
+            racePayload="V3_EXTERNAL\r\n";
+            racedOnce=false;
+            MainWindow.ConflictPrompts=0;
+            MainWindow.ConflictAnswer=MessageBoxResult.Yes;
+            bool res4=(bool)Call(window,"Save",true);
+            Pump();
+            string written=File.Exists(changed)?Read(changed):"";
+            Check("saveas-html-existing-changed-retry-yes",!res4&&(bool)Peek(window,"LastSaveCancelled")&&!(bool)Peek(window,"LastSaveReported")&&MainWindow.ConflictPrompts==1&&written.IndexOf("<h1 id=\"제목\">제목</h1>",StringComparison.Ordinal)>=0,
+                "res="+res4+" prompts="+MainWindow.ConflictPrompts+" hasTitle="+(written.IndexOf("<h1 id=\"제목\">제목</h1>",StringComparison.Ordinal)>=0));
+        }finally{
+            HtmlExporter.WriteObserver=null;
+            MainWindow.SaveTargetPicker=null;
+            MainWindow.ConflictAnswer=null;
+            MainWindow.ConflictPrompts=0;
+            CloseDocument(window);
+        }
     }
 }
 }

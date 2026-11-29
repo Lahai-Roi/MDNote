@@ -21,6 +21,40 @@ internal sealed class MathVisual {
     internal string Source, Message;
     internal double Height { get { return Ascent + Descent; } }
 }
+// 2.6.0 (memory): drops a static cache after it has gone unused for a whole interval. The timer exists only
+// while the cache is in use (the first Touch arms it, an eviction disarms it), so a session that never draws
+// math or a diagram creates no timer. Touch is two field reads on the hot path. UI thread only; a call from
+// another thread (probes, a worker) sets the flag but never arms, so that cache is simply never evicted.
+internal sealed class IdleEviction {
+    readonly Action evict;
+    readonly int seconds;
+    System.Windows.Threading.DispatcherTimer timer;
+    bool used;
+    // Probe counter: evictions run.
+    internal static int DiagEvictions;
+    internal IdleEviction(Action evict, int seconds) { this.evict = evict; this.seconds = seconds; }
+    internal bool Armed { get { return timer != null; } }
+    internal void Touch() {
+        used = true;
+        if (timer != null) return;
+        Application app = Application.Current;
+        if (app == null || !app.Dispatcher.CheckAccess()) return;
+        timer = new System.Windows.Threading.DispatcherTimer(System.Windows.Threading.DispatcherPriority.Background, app.Dispatcher);
+        timer.Interval = TimeSpan.FromSeconds(seconds);
+        timer.Tick += Tick;
+        timer.Start();
+    }
+    void Tick(object sender, EventArgs e) { CheckNow(); }
+    // One interval has passed: evict when the cache was not touched during it, else just start a new interval.
+    // Probes call this directly instead of waiting out the interval.
+    internal bool CheckNow() {
+        if (used) { used = false; return false; }
+        if (timer != null) { timer.Stop(); timer.Tick -= Tick; timer = null; }
+        DiagEvictions++;
+        try { evict(); } catch (Exception) { }
+        return true;
+    }
+}
 static class MathRender {
     // Lines after a block opener, the closer included. A block longer than this is not math.
     internal const int BlockLines = 80;
@@ -121,9 +155,14 @@ static class MathRender {
     const int VisualCapacity = 300;
     internal static int CachedVisuals { get { return visuals.Count; } }
     internal static void ClearCaches() { parsed.Clear(); visuals.Clear(); lru.Clear(); }
+    // Five minutes without a Check/Get (no formula laid out) empties both caches; a formula drawn again after
+    // that is parsed and built once more, the same work as its first sight. A document being read or edited
+    // keeps touching the cache, so its formulas are never evicted while in use.
+    internal static readonly IdleEviction Idle = new IdleEviction(ClearCaches, 300);
 
     // True when the source parses. A failed parse is remembered, so a redraw never parses it again.
     internal static bool Check(string latex) {
+        Idle.Touch();
         if (!LooksSafe(latex)) return false;
         object entry;
         if (parsed.TryGetValue(latex, out entry)) return entry != null;
@@ -147,6 +186,7 @@ static class MathRender {
     // The drawn formula for one (source, style, size, colour, text font). Never null; Error = the
     // caller shows the source text instead.
     internal static MathVisual Get(string latex, bool display, double size, Brush foreground, string family) {
+        Idle.Touch();
         if (size < 4) size = 4;
         if (size > 200) size = 200;
         Color color = ColorOf(foreground);

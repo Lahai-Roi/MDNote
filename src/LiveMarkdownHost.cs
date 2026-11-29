@@ -38,9 +38,14 @@ public partial class MainWindow {
         if(String.Equals(source.FontFamily.Source,wanted,StringComparison.Ordinal))return;
         source.FontFamily=new System.Windows.Media.FontFamily(wanted);
     }
+    int viewGeneration;
+    string lastViewStateKey;
+    string CurrentViewStateKey(){return (editing?"1":"0")+"|"+(PlainText?"1":"0")+"|"+(preview!=null&&preview.IsChecked==true?"1":"0")+"|"+(hideMarkers?"1":"0")+"|"+(wordWrap?"1":"0")+"|"+headingMarkStyle+"|"+ViewSignature;}
     // Called after layout, render, theme, font, wrap and line-spacing changes; cheap when nothing changed.
     void UpdateLivePreview(){
         if(source==null)return;
+        string viewKey=CurrentViewStateKey();
+        if(!String.Equals(viewKey,lastViewStateKey,StringComparison.Ordinal)){lastViewStateKey=viewKey;viewGeneration++;}
         // A tab switch leaves the previous document's heading list behind; drop it so a closed
         // document's text is not kept alive by the TOC cache (a publish for this tab fills it).
         if(tocData!=null&&source.Document!=null&&!Object.ReferenceEquals(tocData.Document,source.Document))tocData=null;
@@ -75,13 +80,15 @@ public partial class MainWindow {
         if(source==null||source.Document==null)return;
         JumpLiveAnchor(offset);
     }
-    /* A document edit while the live session holds a [TOC]: refresh the heading list the box
-       draws. The outline's own cheap rule (OutlineMayChange) decides whether this edit can change
-       a heading at all, so typing inside a paragraph costs a line read, not a document scan. */
+    /* A document edit while the live session is attached: refresh [TOC] and/or the outline
+       panel whenever the shared BlockCache reports a container transition or a heading edit.
+       Runs inside Session.DocumentChanged right after BlockCache is updated and before TextChanged. */
     void LivePreviewEdited(ICSharpCode.AvalonEdit.Document.DocumentChangeEventArgs change){
-        if(tocData==null||source==null||source.Document==null)return;
-        if(livePreview==null||!livePreview.TocSeen)return;
-        if(OutlineMayChange(source.Document,change))EnsureTocHeadingsSoon();
+        if(loading||source==null||source.Document==null||PlainText||livePreview==null)return;
+        bool changed=OutlineChangedWithLiveCache(source.Document,change);
+        if(!changed)return;
+        if(!sourceOutlineDirty)sourceOutlineDirty=true;
+        if(tocData!=null&&livePreview.TocSeen)EnsureTocHeadingsSoon();
     }
     // Ctrl+click targets: "#^id" jumps to the footnote definition, "ref:id" opens the URL of the
     // "[id]: url" definition (case-insensitive), "#heading" jumps to that heading (the basic
@@ -219,7 +226,7 @@ public partial class MainWindow {
         if(document==null||session==null||line==null||!Object.ReferenceEquals(document,session.Document))return null;
         var info=session.Info(line);
         if(info.Code||info.Heading==0)return null;
-        if(line.Length>OutlineParseLimit)return null;
+        if(line.Length>MarkdownLivePreview.CodeLineLimit)return null;
         int length=Math.Min(line.Length,OutlineHead);char[] buffer=new char[length];
         document.GetText(line.Offset,length).CopyTo(0,buffer,0,length);
         if(info.Setext)return OutlineParagraphRaw(buffer,length);
@@ -259,82 +266,62 @@ public partial class MainWindow {
         return String.Equals(document.GetText(at,marker.Length),marker,StringComparison.OrdinalIgnoreCase);
     }
     /* Offsets of the lines the "#anchor" rule calls a heading and whose label slugs to the target,
-       in document order. The scan reads a snapshot one chunk at a time and keeps the outline's line
-       grammar - fenced blocks, an ATX heading after any outer quote/list prefix, and the paragraph
-       a setext underline promotes - so a candidate is found by its raw text alone, without a parse
-       per line, and the answer matches the click on the live parse. A line over OutlineParseLimit
-       is skipped the way the click skips it. */
+       in document order. The scan streams the snapshot via MarkdownLivePreview.WalkBlocks (O(1)
+       ring-buffer memory) and keeps the outline's line grammar - skipping front matter, fences,
+       <pre>, HTML tables, $$ math and pipe tables, reading ATX headings after any outer quote/list
+       prefix, and the paragraph a setext underline promotes - so the answer matches the click on
+       the live parse. A line over MarkdownLivePreview.CodeLineLimit is skipped the same way. */
     static System.Collections.Generic.List<int> ScanAnchorOffsets(ICSharpCode.AvalonEdit.Document.ITextSource snapshot,string target,System.Threading.CancellationToken cancellation){
         var found=new System.Collections.Generic.List<int>();
-        int offset=0;char fence='\0';int fenceLength=0;
+        if(snapshot==null||target==null)return found;
         bool pending=false;int pendingOffset=0;char[] pendingText=null;int pendingLength=0;
-        using(var reader=snapshot.CreateReader()){
-            var line=new OutlineLine();var chunk=new char[8192];int count;bool previousCR=false;
-            Action consume=delegate{
-                cancellation.ThrowIfCancellationRequested();
-                bool fenceLine=line.Fence;char symbol=line.Marker;int length=line.MarkerLength;bool white=line.TailWhite,backtick=line.HasBacktick;
-                int lineLength=line.Length,headLength=line.HeadLength;char[] head=line.Head;line.Reset();
-                if(fence!='\0'){if(fenceLine&&symbol==fence&&length>=fenceLength&&white)fence='\0';pending=false;return;}
-                if(fenceLine&&!(symbol=='`'&&backtick)){fence=symbol;fenceLength=length;pending=false;return;}
-                if(lineLength>OutlineParseLimit){pending=false;return;}
-                int level,titleStart;
-                OutlineClassify(head,headLength,out level,out titleStart);
-                if(level>0){
-                    string raw=OutlineAtxRaw(head,headLength,titleStart);
-                    if(raw!=null&&String.Equals(target,AnchorRule.Slug(OutlineLabel(raw)),StringComparison.Ordinal))found.Add(offset);
-                    pending=false;return;
+        char[] head=new char[OutlineHead],spare=new char[OutlineHead];
+        MarkdownLivePreview.WalkBlocks(snapshot,cancellation,delegate(MarkdownLivePreview.StreamBlockLine entry){
+            MarkdownLivePreview.LineBlockInfo block=entry.Block;
+            if(block.InFrontMatter||block.InFence||block.InHtmlPre||block.InHtmlTable||block.InMath||block.InTable||entry.Length>MarkdownLivePreview.CodeLineLimit){pending=false;return;}
+            string lineText=entry.Text;
+            int headLength=lineText==null?0:Math.Min(lineText.Length,OutlineHead);
+            if(headLength>0)lineText.CopyTo(0,head,0,headLength);
+            int level,titleStart;
+            OutlineClassify(head,headLength,out level,out titleStart);
+            if(level>0){
+                string raw=OutlineAtxRaw(head,headLength,titleStart);
+                if(raw!=null&&String.Equals(target,AnchorRule.Slug(OutlineLabel(raw)),StringComparison.Ordinal))found.Add(entry.Offset);
+                pending=false;return;
+            }
+            if(OutlineUnderline(head,headLength)>0){
+                if(pending&&pendingText!=null){
+                    string promoted=OutlineParagraphRaw(pendingText,pendingLength);
+                    if(promoted!=null&&String.Equals(target,AnchorRule.Slug(OutlineLabel(promoted)),StringComparison.Ordinal))found.Add(pendingOffset);
                 }
-                if(OutlineUnderline(head,headLength)>0){
-                    if(pending&&pendingText!=null){
-                        string promoted=OutlineParagraphRaw(pendingText,pendingLength);
-                        if(promoted!=null&&String.Equals(target,AnchorRule.Slug(OutlineLabel(promoted)),StringComparison.Ordinal))found.Add(pendingOffset);
-                    }
-                    pending=false;return;
-                }
-                if(OutlineParagraph(head,headLength)){pending=true;pendingOffset=offset;pendingText=head;pendingLength=headLength;}
-                else pending=false;
-            };
-            int position=0;while((count=reader.Read(chunk,0,chunk.Length))>0){cancellation.ThrowIfCancellationRequested();for(int i=0;i<count;i++,position++){
-                char c=chunk[i];if(previousCR){previousCR=false;if(c=='\n'){offset=position+1;continue;}}
-                if(c=='\r'||c=='\n'){consume();offset=position+1;previousCR=c=='\r';}else line.Feed(c,fence=='\0');
-            }}consume();
-        }
+                pending=false;return;
+            }
+            if(block.Kind==MarkdownLivePreview.LineBlockKind.None&&OutlineParagraph(head,headLength)){
+                pending=true;pendingOffset=entry.Offset;pendingText=head;pendingLength=headLength;
+                char[] swap=head;head=spare;spare=swap;
+            }else pending=false;
+        });
         return found;
     }
     /* Offsets of the lines that can hold the definition the marker names: at most three leading
        spaces, then a "[" line whose head equals the marker (case-insensitive, the way the reference
-       link rule compares it). Fence lines are tracked so a "[^id]:" inside a code block is not a
-       definition, the same call the view's parse makes; the caller parses the found line to be sure. */
+       link rule compares it). WalkBlocks skips front matter, fences, <pre>, HTML tables, $$ math
+       and pipe tables so a "[^id]:" or "[id]:" inside them is never treated as a definition; the
+       caller confirms the found line on the UI thread. */
     static System.Collections.Generic.List<int> ScanDefinitionOffsets(ICSharpCode.AvalonEdit.Document.ITextSource snapshot,string marker,System.Threading.CancellationToken cancellation){
         var found=new System.Collections.Generic.List<int>();
-        if(marker==null||marker.Length==0)return found;
-        int offset=0;char fence='\0';int fenceLength=0;
-        using(var reader=snapshot.CreateReader()){
-            var line=new OutlineLine();var chunk=new char[8192];int count;bool previousCR=false;
-            Action consume=delegate{
-                cancellation.ThrowIfCancellationRequested();
-                bool fenceLine=line.Fence;char symbol=line.Marker;int length=line.MarkerLength;bool white=line.TailWhite,backtick=line.HasBacktick;
-                int headLength=line.HeadLength;char[] head=line.Head;line.Reset();
-                if(fence!='\0'){if(fenceLine&&symbol==fence&&length>=fenceLength&&white)fence='\0';return;}
-                if(fenceLine&&!(symbol=='`'&&backtick)){fence=symbol;fenceLength=length;return;}
-                int at=0;
-                while(at<headLength&&at<4&&(head[at]==' '||head[at]=='\t'))at++;
-                if(at>3||at>=headLength||head[at]!='[')return;
-                if(MarkerAt(head,at,headLength,marker))found.Add(offset);
-            };
-            int position=0;while((count=reader.Read(chunk,0,chunk.Length))>0){cancellation.ThrowIfCancellationRequested();for(int i=0;i<count;i++,position++){
-                char c=chunk[i];if(previousCR){previousCR=false;if(c=='\n'){offset=position+1;continue;}}
-                if(c=='\r'||c=='\n'){consume();offset=position+1;previousCR=c=='\r';}else line.Feed(c,fence=='\0');
-            }}consume();
-        }
+        if(snapshot==null||marker==null||marker.Length==0)return found;
+        MarkdownLivePreview.WalkBlocks(snapshot,cancellation,delegate(MarkdownLivePreview.StreamBlockLine entry){
+            MarkdownLivePreview.LineBlockInfo block=entry.Block;
+            if(block.InFrontMatter||block.InFence||block.InHtmlPre||block.InHtmlTable||block.InMath||block.InTable||block.Kind!=MarkdownLivePreview.LineBlockKind.None||entry.Length>MarkdownLivePreview.CodeLineLimit)return;
+            string text=entry.Text;
+            if(String.IsNullOrEmpty(text))return;
+            int at=0;
+            while(at<text.Length&&at<4&&(text[at]==' '||text[at]=='\t'))at++;
+            if(at>3||at>=text.Length||text[at]!='[')return;
+            if(text.Length-at>=marker.Length&&String.Compare(text,at,marker,0,marker.Length,StringComparison.OrdinalIgnoreCase)==0)found.Add(entry.Offset);
+        });
         return found;
-    }
-    // The marker at the line head, compared the way StartsWith(marker, OrdinalIgnoreCase) compares
-    // the line's own text.
-    static bool MarkerAt(char[] text,int start,int length,string marker){
-        if(marker==null||start<0||start+marker.Length>length)return false;
-        for(int i=0;i<marker.Length;i++){char a=text[start+i],b=marker[i];if(a==b)continue;if(Char.ToUpperInvariant(a)!=Char.ToUpperInvariant(b))return false;}
-        return true;
     }
     /* A link search on a large document reads a snapshot off the UI thread, so the window keeps
        drawing and only the found line is parsed, on the UI thread, when the answer is back. One
@@ -432,40 +419,181 @@ public partial class MainWindow {
     void DetachLivePreview(bool restoreLines){
         if(longLines!=null){longLines.Dispose();longLines=null;}
         var session=livePreview;livePreview=null;
+        if(session==null)return;
+        session.LinkActivated-=OpenLiveLink;session.TocJump-=LiveTocJump;session.Edited-=LivePreviewEdited;
+        session.HostPaste=null;session.HasArmedTypingStyle=null;
         SourceEditor owner=session.Editor;UnhookLiveCodeMenu(owner);session.Dispose();
         if(restoreLines&&owner==source)ApplySourceLines();
     }
-    // Source-surface outline refresh restarts a whole-document scan, so skip it for edits that
-    // cannot change headings. A change is judged on the lines it can reach: the edited line and the
-    // line below it (a setext underline); when a break was typed, also the line two below (an
-    // underline the break pushed down); when a break was removed, the two halves the join made. The
-    // heading marker is read the way the scan reads it, so a heading behind a list or quote prefix
-    // ("- ## x", "> # x") counts while "#tag" and a bullet line are ordinary text. Every read is one
-    // line, never the document.
+    // Outline/TOC invalidation: O(edited line) via live BlockCache container comparison (fence,
+    // <pre>, HTML table, math, front matter) plus single-line heading/setext checks.
+    struct OutlineBlockStamp {
+        internal bool Known;
+        internal int Flags;
+        internal char FenceChar;
+        internal int FenceLength;
+        internal bool Matches(OutlineBlockStamp other){
+            return Known&&other.Known&&Flags==other.Flags&&FenceChar==other.FenceChar&&FenceLength==other.FenceLength;
+        }
+    }
     bool sourceOutlineDirty=true;
+    ICSharpCode.AvalonEdit.Document.TextDocument outlineTrackedDocument;
+    bool outlinePreBlockValid,outlinePreRawValid;
+    int outlinePreFirstLine,outlinePreLastLine,outlinePreFrontMatterEnd,outlinePreRawLine,outlinePreRawMarker;
+    OutlineBlockStamp outlinePreFirstStamp,outlinePreLastStamp;
+    void HookOutlineDocument(){
+        ICSharpCode.AvalonEdit.Document.TextDocument next=source==null?null:source.Document;
+        if(Object.ReferenceEquals(outlineTrackedDocument,next))return;
+        UnhookOutlineDocument();
+        outlineTrackedDocument=next;
+        if(outlineTrackedDocument!=null)outlineTrackedDocument.Changing+=OutlineDocumentChanging;
+    }
+    void UnhookOutlineDocument(){
+        if(outlineTrackedDocument!=null){outlineTrackedDocument.Changing-=OutlineDocumentChanging;outlineTrackedDocument=null;}
+        outlinePreBlockValid=false;outlinePreRawValid=false;
+    }
+    static bool OutlineContainerActive(MarkdownLivePreview.LineBlockInfo info){
+        return info.InFrontMatter||info.InFence||info.InHtmlPre||MarkdownLivePreview.IsHtmlPre(info.After)||info.InHtmlTable||info.InMath;
+    }
+    static OutlineBlockStamp OutlineBlockStampOf(ICSharpCode.AvalonEdit.Document.TextDocument document,ICSharpCode.AvalonEdit.Document.DocumentLine line,out MarkdownLivePreview.LineBlockInfo info){
+        info=MarkdownLivePreview.ContainerBlockAt(document,line,MarkdownLivePreview.KeystrokeBlockScanLimit);
+        var stamp=new OutlineBlockStamp();
+        if(!info.StateKnown)return stamp;
+        stamp.Known=true;
+        stamp.FenceChar=info.FenceChar;
+        stamp.FenceLength=info.FenceLength;
+        stamp.Flags=
+            (info.InFrontMatter?1:0)|
+            (info.InFence?2:0)|
+            (info.IsFenceOpener?4:0)|
+            (info.IsFenceCloser?8:0)|
+            (info.InHtmlPre?16:0)|
+            (MarkdownLivePreview.IsHtmlPre(info.Before)?32:0)|
+            (MarkdownLivePreview.IsHtmlPre(info.After)?64:0)|
+            (info.InHtmlTable?128:0)|
+            (info.Before.HtmlTable>0?256:0)|
+            (info.After.HtmlTable>0?512:0)|
+            (info.InMath?1024:0)|
+            (info.Before.Math>0?2048:0)|
+            (info.After.Math>0?4096:0)|
+            (((int)info.Kind&3)<<13);
+        return stamp;
+    }
+    static int OutlineRawLineMarker(ICSharpCode.AvalonEdit.Document.TextDocument document,ICSharpCode.AvalonEdit.Document.DocumentLine line){
+        if(document==null||line==null||line.Length==0||line.Length>MarkdownLivePreview.CodeLineLimit)return 0;
+        string text=document.GetText(line);
+        char fc;int fl;bool ftb;
+        if(MarkdownLivePreview.TryReadFence(text,out fc,out fl,out ftb))return 1000+fl*8+(fc=='~'?1:0);
+        int tagStart;
+        InlineHtml.Tag tag=InlineHtml.BlockTagLine(text,out tagStart);
+        if(tag!=null&&tag.Name=="pre")return tag.Closing?2:1;
+        if(HtmlTableRender.IsTableOpener(text))return 3;
+        if(tag!=null&&tag.Name=="table")return tag.Closing?4:3;
+        string unusedMath;
+        if(MathRender.IsDollarLine(text)||MathRender.OneLineDisplay(text,out unusedMath))return 5;
+        if(line.LineNumber<=200&&(String.Equals(text,"---",StringComparison.Ordinal)||String.Equals(text,"...",StringComparison.Ordinal)))return 6;
+        return 0;
+    }
+    void OutlineDocumentChanging(object sender,ICSharpCode.AvalonEdit.Document.DocumentChangeEventArgs change){
+        outlinePreBlockValid=false;outlinePreRawValid=false;
+        var document=sender as ICSharpCode.AvalonEdit.Document.TextDocument;
+        if(document==null||change==null||loading||PlainText)return;
+        int firstNum=document.GetLineByOffset(Math.Min(change.Offset,document.TextLength)).LineNumber;
+        int lastNum=change.RemovalLength==0?firstNum:document.GetLineByOffset(Math.Min(change.Offset+change.RemovalLength,document.TextLength)).LineNumber;
+        var session=livePreview;
+        MarkdownLivePreview.BlockCache cache=session==null||session.IsDisposed||!Object.ReferenceEquals(session.Document,document)?null:session.BlocksCache;
+        if(cache!=null&&cache.IsCurrentFor(document)){
+            if(!cache.IsKnown(firstNum)||(lastNum!=firstNum&&!cache.IsKnown(lastNum)))return;
+            MarkdownLivePreview.LineBlockInfo preFirstInfo,preLastInfo;
+            outlinePreFirstStamp=OutlineBlockStampOf(document,document.GetLineByNumber(firstNum),out preFirstInfo);
+            outlinePreLastStamp=lastNum==firstNum?outlinePreFirstStamp:OutlineBlockStampOf(document,document.GetLineByNumber(lastNum),out preLastInfo);
+            outlinePreFirstLine=firstNum;
+            outlinePreLastLine=lastNum;
+            outlinePreFrontMatterEnd=cache.FrontMatter.EndLine;
+            outlinePreBlockValid=outlinePreFirstStamp.Known&&outlinePreLastStamp.Known;
+            return;
+        }
+        if(firstNum==lastNum){
+            outlinePreRawLine=firstNum;
+            outlinePreRawMarker=OutlineRawLineMarker(document,document.GetLineByNumber(firstNum));
+            outlinePreRawValid=true;
+        }
+    }
+    bool OutlineChangedWithLiveCache(ICSharpCode.AvalonEdit.Document.TextDocument document,ICSharpCode.AvalonEdit.Document.DocumentChangeEventArgs change){
+        bool hadPre=outlinePreBlockValid;
+        outlinePreBlockValid=false;
+        if(document==null||change==null||PlainText)return false;
+        var session=livePreview;
+        MarkdownLivePreview.BlockCache cache=session==null||session.IsDisposed||!Object.ReferenceEquals(session.Document,document)?null:session.BlocksCache;
+        if(cache==null||!cache.IsCurrentFor(document))return OutlineRawContainerChanged(document,change)||OutlineHeadingMayChange(document,change);
+        int newFirst=document.GetLineByOffset(Math.Min(change.Offset,document.TextLength)).LineNumber;
+        int newLast=change.InsertionLength==0?newFirst:document.GetLineByOffset(Math.Min(change.Offset+change.InsertionLength,document.TextLength)).LineNumber;
+        if(!hadPre||outlinePreFirstLine!=newFirst)return OutlineRawContainerChanged(document,change)||OutlineHeadingMayChange(document,change);
+        if(cache.FrontMatter.EndLine!=outlinePreFrontMatterEnd)return true;
+        MarkdownLivePreview.LineBlockInfo postFirstInfo;
+        OutlineBlockStamp postFirst=OutlineBlockStampOf(document,document.GetLineByNumber(newFirst),out postFirstInfo);
+        if(!outlinePreFirstStamp.Matches(postFirst))return true;
+        if(newLast!=newFirst){
+            if(newLast>outlinePreLastLine+1||OutlineMultilineChange(change))return true;
+            MarkdownLivePreview.LineBlockInfo postLastInfo;
+            OutlineBlockStamp postLast=OutlineBlockStampOf(document,document.GetLineByNumber(newLast),out postLastInfo);
+            if(!outlinePreLastStamp.Matches(postLast))return true;
+            if(OutlineContainerActive(postFirstInfo)&&OutlineContainerActive(postLastInfo))return false;
+            return OutlineHeadingMayChange(document,change);
+        }else if(outlinePreLastLine!=outlinePreFirstLine&&!outlinePreLastStamp.Matches(postFirst)){
+            return true;
+        }
+        if(OutlineContainerActive(postFirstInfo))return false;
+        return OutlineHeadingMayChange(document,change);
+    }
+    bool OutlineRawContainerChanged(ICSharpCode.AvalonEdit.Document.TextDocument document,ICSharpCode.AvalonEdit.Document.DocumentChangeEventArgs change){
+        bool hadRaw=outlinePreRawValid;
+        outlinePreRawValid=false;
+        if(OutlineMultilineChange(change))return true;
+        int firstNum=document.GetLineByOffset(Math.Min(change.Offset,document.TextLength)).LineNumber;
+        int lastNum=change.InsertionLength==0?firstNum:document.GetLineByOffset(Math.Min(change.Offset+change.InsertionLength,document.TextLength)).LineNumber;
+        int firstMarker=OutlineRawLineMarker(document,document.GetLineByNumber(firstNum));
+        if(lastNum!=firstNum){
+            if(lastNum>firstNum+1)return true;
+            int lastMarker=OutlineRawLineMarker(document,document.GetLineByNumber(lastNum));
+            if(hadRaw&&outlinePreRawLine==firstNum)return outlinePreRawMarker!=firstMarker||outlinePreRawMarker!=lastMarker;
+            return firstMarker!=0||lastMarker!=0;
+        }
+        if(hadRaw&&outlinePreRawLine==firstNum)return outlinePreRawMarker!=firstMarker;
+        return firstMarker!=0;
+    }
     bool OutlineMayChange(ICSharpCode.AvalonEdit.Document.TextDocument document,ICSharpCode.AvalonEdit.Document.DocumentChangeEventArgs change){
+        if(document==null||change==null)return false;
+        var session=livePreview;
+        if(session!=null&&!session.IsDisposed&&Object.ReferenceEquals(session.Document,document)){
+            MarkdownLivePreview.BlockCache cache=session.BlocksCache;
+            if(cache!=null&&cache.IsCurrentFor(document))return OutlineChangedWithLiveCache(document,change);
+            return false;
+        }
+        if(OutlineRawContainerChanged(document,change))return true;
+        return OutlineHeadingMayChange(document,change);
+    }
+    bool OutlineHeadingMayChange(ICSharpCode.AvalonEdit.Document.TextDocument document,ICSharpCode.AvalonEdit.Document.DocumentChangeEventArgs change){
         if(OutlineSensitive(change.InsertedText)||OutlineSensitive(change.RemovedText))return true;
         if(OutlineMultilineChange(change))return true;
         bool breaks=HasLineBreak(change.InsertedText)||HasLineBreak(change.RemovedText);
         int at=Math.Min(change.Offset,document.TextLength);
         var line=document.GetLineByOffset(at);
         if(OutlineLineShape(document,line)!=0||OutlineSetextPair(document,line))return true;
+        if(!breaks&&change.InsertionLength>0&&OutlineUnderlineBroken(document,line,change))return true;
         if(!breaks)return false;
-        /* A break typed at the end of a setext text line pushes its underline one line down, and a
-           break above a fence line moves which lines are code: the heading above is gone even though
-           this line's own next line is the empty one now. */
+        /* A break typed at the end of a setext text line pushes its underline one line down: the heading
+           above is gone even though this line's own next line is the empty one now. */
         var next=line.NextLine;
         if(change.InsertionLength>0&&next!=null&&next.NextLine!=null&&OutlineStructuralLine(document,next.NextLine)&&OutlineParagraphLine(document,line))return true;
         /* A removed break leaves the old second line as this line's tail and the old first line as
            its head, so a marker or underline either one owned is no longer a line of its own. */
         return change.InsertionLength==0&&OutlineJoinedLine(document,line,at);
     }
-    // Characters that can change a line's block shape by themselves: a heading, list or quote
-    // marker, a setext underline or a fence. A line break is not one of them; a break is answered
-    // by re-reading the lines it moved (above).
+    // Characters that can turn plain text into a heading, list/quote heading prefix, or setext underline.
     static bool OutlineSensitive(ICSharpCode.AvalonEdit.Document.ITextSource text){
         if(text.TextLength>256)return true;
-        for(int i=0;i<text.TextLength;i++){char c=text.GetCharAt(i);if(c=='#'||c=='`'||c=='~'||c=='='||c=='-'||c=='>')return true;}
+        for(int i=0;i<text.TextLength;i++){char c=text.GetCharAt(i);if(c=='#'||c=='='||c=='-'||c=='>')return true;}
         return false;
     }
     // A paste or a multi-line deletion can carry a heading anywhere inside its text, so it is not
@@ -474,41 +602,25 @@ public partial class MainWindow {
         return change.InsertedText.TextLength>2&&HasLineBreak(change.InsertedText)||change.RemovedText.TextLength>2&&HasLineBreak(change.RemovedText);
     }
     /* One line, read the way the scan reads it: its first OutlineHead characters, and never a line
-       longer than OutlineParseLimit (the scan skips those). The buffer is reused; every caller runs
-       on the UI thread inside the document-change callback. */
+       longer than MarkdownLivePreview.CodeLineLimit (the scan skips those). The buffer is reused;
+       every caller runs on the UI thread inside the document-change callback. */
     char[] outlineChangeHead=new char[OutlineHead];
     char[] OutlineLineHead(ICSharpCode.AvalonEdit.Document.TextDocument document,ICSharpCode.AvalonEdit.Document.DocumentLine line,out int length){
         length=0;
-        if(line==null||line.Length==0||line.Length>OutlineParseLimit)return null;
+        if(line==null||line.Length==0||line.Length>MarkdownLivePreview.CodeLineLimit)return null;
         length=Math.Min(line.Length,OutlineHead);
         document.GetText(line.Offset,length).CopyTo(0,outlineChangeHead,0,length);
         return outlineChangeHead;
     }
-    /* What a line's head is, read the same way the scan reads it. 0: ordinary text. 1: a heading
-       (ATX, also behind a list or quote prefix). 2: a setext underline, or a line that is only
-       whitespace and one "=" or "-" run and may have just stopped being one - a space typed inside
-       "====" takes the heading off the line above it and inserts no marker character. 3: a fence
-       line, whose run decides which later lines are code. */
+    /* What a line's heading/underline shape is: 0 ordinary text, 1 ATX heading, 2 setext underline or "=" / "-" run. */
     static int OutlineHeadShape(char[] head,int length){
         int level,titleStart;
         OutlineClassify(head,length,out level,out titleStart);
         if(level>0)return 1;
         if(OutlineUnderline(head,length)>0)return 2;
-        if(OutlineFenceStart(head,length))return 3;
         bool equals=false,dash=false;
         for(int i=0;i<length;i++){char c=head[i];if(c==' '||c=='\t')continue;if(c=='=')equals=true;else if(c=='-')dash=true;else return 0;if(equals&&dash)return 0;}
         return equals||dash?2:0;
-    }
-    // A line that looks like a code fence: up to three leading spaces, then three or more "`" or "~".
-    static bool OutlineFenceStart(char[] head,int length){
-        int p=0;
-        while(p<length&&p<4&&(head[p]==' '||head[p]=='\t'))p++;
-        if(p>3||p>=length)return false;
-        char marker=head[p];
-        if(marker!='`'&&marker!='~')return false;
-        int count=0;
-        while(p<length&&head[p]==marker){p++;count++;}
-        return count>=3;
     }
     int OutlineLineShape(ICSharpCode.AvalonEdit.Document.TextDocument document,ICSharpCode.AvalonEdit.Document.DocumentLine line){
         int length;char[] head=OutlineLineHead(document,line,out length);
@@ -521,6 +633,20 @@ public partial class MainWindow {
     bool OutlineParagraphLine(ICSharpCode.AvalonEdit.Document.TextDocument document,ICSharpCode.AvalonEdit.Document.DocumentLine line){
         int length;char[] head=OutlineLineHead(document,line,out length);
         return head!=null&&OutlineParagraph(head,length);
+    }
+    /* Text typed into a setext underline ("====" + "x") leaves a line that no longer reads as an underline, so the heading
+       above it is gone although neither the inserted text nor the new line carries a marker. The line as it was before
+       the change is rebuilt (head + removed text + tail, one line) and read as an underline under a paragraph line.
+       Only a line under a paragraph line pays for this, and a line over 256 characters is no underline in practice. */
+    bool OutlineUnderlineBroken(ICSharpCode.AvalonEdit.Document.TextDocument document,ICSharpCode.AvalonEdit.Document.DocumentLine line,ICSharpCode.AvalonEdit.Document.DocumentChangeEventArgs change){
+        var previous=line.PreviousLine;
+        if(previous==null||!OutlineParagraphLine(document,previous))return false;
+        int oldLength=line.Length-change.InsertionLength+change.RemovalLength;
+        if(oldLength<=0||oldLength>256)return false;
+        int before=change.Offset-line.Offset,after=line.EndOffset-(change.Offset+change.InsertionLength);
+        if(before<0||after<0||before+change.InsertionLength+after!=line.Length)return false;
+        string old=document.GetText(line.Offset,before)+change.RemovedText.Text+document.GetText(change.Offset+change.InsertionLength,after);
+        return OutlineUnderline(old.ToCharArray(),old.Length)>0;
     }
     // A paragraph line over an underline is a heading in the view and in the outline: editing the
     // paragraph's own text changes the heading's label.
@@ -563,11 +689,13 @@ public partial class MainWindow {
         string canonical=Canonical(plain);caret=Math.Max(0,Math.Min(caret,canonical.Length));
         int line=0,lineStart=0;for(int i=0;i<caret;i++)if(canonical[i]=='\n'){line++;lineStart=i+1;}
         var document=source.Document;var target=document.GetLineByNumber(Math.Min(document.LineCount,line+1));
-        // Within the line: the escaped length of the plain text before the caret.
+        // Within the line: a line LiteralMarkdown kept as typed maps one to one; an escaped one maps
+        // each character of the prefix under the full line's FullLiteralMarkdownLine rules.
         int lineEnd=canonical.IndexOf('\n',lineStart);if(lineEnd<0)lineEnd=canonical.Length;
-        // A line LiteralMarkdown kept as typed maps one to one; an escaped one by its escaped prefix.
-        bool kept=document.GetText(target.Offset,target.Length)==canonical.Substring(lineStart,lineEnd-lineStart);
-        int column=caret>lineStart?(kept?caret-lineStart:FullLiteralMarkdown(canonical.Substring(lineStart,caret-lineStart)).Length):0;
+        string plainLine=canonical.Substring(lineStart,lineEnd-lineStart);
+        bool kept=document.GetText(target.Offset,target.Length)==plainLine;
+        int prefix=caret-lineStart;
+        int column=prefix>0?(kept?prefix:FullLiteralMarkdownPrefixLength(plainLine,prefix)):0;
         source.CaretIndex=target.Offset+Math.Min(column,target.Length);
     }
     // Alt/F10 (and Alt+letter) enter the menu bar from the editing surface. This tunnelling
@@ -682,13 +810,11 @@ public partial class MainWindow {
         if(ImeTrace.Enabled)ImeTrace.Write("SetLiveMode live="+live+" hideMarkers="+hideMarkers+" focus="+FocusName());
         if(source!=null&&(source.ImeBusy||source.ImeCompositionActive()))FinishComposition();
         hideMarkers=!live;
-        var app=System.Windows.Application.Current;bool self=false;
-        if(app!=null)foreach(System.Windows.Window candidate in app.Windows){
-            var window=candidate as MainWindow;if(window==null)continue;
-            if(Object.ReferenceEquals(window,this))self=true;
+        UpdateLivePreview();
+        SyncOtherWindowPreferences(delegate(MainWindow window){
+            if(window.savedPreferences!=null){window.savedPreferences.HideMarkers=hideMarkers;window.lastPreferences=null;}
             window.UpdateLivePreview();
-        }
-        if(!self)UpdateLivePreview();
+        });
         UpdateLiveModeMenu();SavePreferences();
     }
     // One preference is shared by every window, including windows opened after the switch (they
@@ -714,13 +840,11 @@ public partial class MainWindow {
         if(style<0||style>2)style=0;
         if(source!=null&&(source.ImeBusy||source.ImeCompositionActive()))FinishComposition();
         headingMarkStyle=style;if(style!=2)headingMarkLast=style;
-        var app=System.Windows.Application.Current;bool self=false;
-        if(app!=null)foreach(System.Windows.Window candidate in app.Windows){
-            var window=candidate as MainWindow;if(window==null)continue;
-            if(Object.ReferenceEquals(window,this))self=true;
+        UpdateLivePreview();
+        SyncOtherWindowPreferences(delegate(MainWindow window){
+            if(window.savedPreferences!=null){window.savedPreferences.HeadingMarkStyle=headingMarkStyle;window.savedPreferences.HeadingMarkLast=headingMarkLast;window.lastPreferences=null;}
             window.UpdateLivePreview();
-        }
-        if(!self)UpdateLivePreview();
+        });
         UpdateHeadingMarksMenu();SavePreferences();
     }
     // The 제목 단계 표시 row itself: on it turns off, off it comes back at the last style.
@@ -747,6 +871,7 @@ public partial class MainWindow {
         foreach(object child in System.Windows.LogicalTreeHelper.GetChildren(node)){var element=child as System.Windows.DependencyObject;if(element!=null&&!(element is System.Windows.Controls.TreeViewItem))text.Append(OutlineText(element));}
         return text.ToString();
     }
+#if PROBES
     // Installed menu handlers, not only the pure heading transformer. Invoked by live-host-probe,
     // never by toolbar-shot (that renderer must not open a window or popup).
     static void VerifyLiveToolbarRegression(MainWindow window,Action<string,bool,string> check,string loadFile){
@@ -1455,6 +1580,7 @@ public partial class MainWindow {
         if(all)File.WriteAllText(Path.Combine(outDir,"live-host-probe-PASS.txt"),"PASS\n");
         return all?0:1;
     }
+#endif
 }
 // The basic view's in-document "#heading" rule, shared by the live jump and --commands-probe.
 // Workspace.cs:153 (NavigateDocumentLink): the hash is dropped and the rest is unescaped and

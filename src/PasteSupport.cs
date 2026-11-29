@@ -88,10 +88,11 @@ static bool ImageDirectlyInFolder(string file,string folder){
    form (PastedImageTempFile); every other picture follows the document's own path rule. */
 string ImageLinkReference(string file){
     if(ImageDirectlyInFolder(file,PastedImageTempFolder()))return MarkdownCommands.ImageReference("",file);
-    return MarkdownCommands.ImageReference(path,file);
+    return MarkdownCommands.ImageReference(DocumentBasePath(),file);
 }
 // True when both files hold the same bytes: a second copy of one picture is the same picture.
 static bool SameImageContent(string left,string right){
+    if(SamePicturePath(left,right))return true;
     try{
         var one=new FileInfo(left);var two=new FileInfo(right);
         if(one.Length!=two.Length)return false;
@@ -159,19 +160,21 @@ string ImageFileForInsert(string file){
            (MovePastedImagesToDocument), so a picture inserted and then deleted never lands there. */
         folder=PastedImageTempFolder();
         if(String.IsNullOrEmpty(folder))return full;
-        if(path==""){
+        string docPath=DocumentBasePath();
+        if(String.IsNullOrEmpty(docPath)){
             /* A picture already in the shared folder needs no copy. */
-            if(ImageInsideFolder(full,folder))return full;
+            if(ImageInsideFolder(full,folder)){if(ImageDirectlyInFolder(full,folder))RecordStagedImageForUndo(activeDocument,full);return full;}
         }else{
             /* Already staged (directly in the shared folder) or already inside the document's own
                picture folder: linked where it is. */
-            if(ImageDirectlyInFolder(full,folder))return full;
-            string own=PastedImageFolder(path);
+            if(ImageDirectlyInFolder(full,folder)){RecordStagedImageForUndo(activeDocument,full);return full;}
+            string own=PastedImageFolder(docPath);
             if(!String.IsNullOrEmpty(own)&&ImageInsideFolder(full,own))return full;
         }
         Directory.CreateDirectory(folder);
         string copied=CopiedImageFile(full,folder);
-        return copied==null?full:copied;
+        if(copied!=null){RecordStagedImageForUndo(activeDocument,copied);return copied;}
+        return full;
     }catch(Exception error){
         System.Diagnostics.Trace.TraceError("MDNote image copy: {0}: {1}",error.GetType().Name,error.Message);
         return full;
@@ -271,6 +274,7 @@ static BitmapSource BitmapSourceOf(object value){
         var images=PastedImagesOf(activeDocument);
         if(images!=null)images.Add(file);
     }
+    RecordStagedImageForUndo(activeDocument,file);
     /* The drop's insertion path: one command result, applied after a pending IME commit, so undo
        takes the picture out in one step and the live view draws it like any other image. The picture
        was taken, so the paste is answered either way: a caret the command declines (inside code or
@@ -328,176 +332,22 @@ static string OldFolderImage(string reference,string oldDir,string oldFolder){
         return full;
     }catch(Exception){return null;}
 }
-/* Where the text of a line begins once any indent (spaces and tabs) and any '>' blockquote markers
-   (each with one optional space) are skipped; end when nothing but blanks and markers is left (a
-   blank line). Any indent counts for a fence, not only up to three spaces (a fenced block inside a
-   list item is indented): reading a line as a fence can only skip an image move (the picture keeps
-   its absolute link and still displays), while missing a fence would rewrite code. */
-static int CodeLineContent(string body,int at,int end){
-    int i=at;
-    while(true){
-        while(i<end&&(body[i]==' '||body[i]=='\t'))i++;
-        if(i<end&&body[i]=='>'){i++;if(i<end&&body[i]==' ')i++;continue;}
-        return i;
-    }
-}
-/* A fence opener: three or more backticks or tildes; a backtick fence whose info string holds a
-   backtick is an inline span ("```x```"), not a fence. */
-static bool CodeFenceOpens(string body,int at,int end,out char marker,out int length){
-    marker='\0';length=0;
-    int i=CodeLineContent(body,at,end);
-    if(i<0||i>=end)return false;
-    char c=body[i];
-    if(c!='`'&&c!='~')return false;
-    int e=i;
-    while(e<end&&body[e]==c)e++;
-    if(e-i<3)return false;
-    if(c=='`'){for(int k=e;k<end;k++)if(body[k]=='`')return false;}
-    marker=c;length=e-i;
-    return true;
-}
-/* A fence closer: the same character, at least as long, and nothing but blanks after it. */
-static bool CodeFenceCloses(string body,int at,int end,char marker,int length){
-    int i=CodeLineContent(body,at,end);
-    if(i<0||i>=end||body[i]!=marker)return false;
-    int e=i;
-    while(e<end&&body[e]==marker)e++;
-    if(e-i<length)return false;
-    for(int k=e;k<end;k++)if(body[k]!=' '&&body[k]!='\t')return false;
-    return true;
-}
-/* The inline code spans of one paragraph. runs holds its backtick runs as (position, length)
-   pairs, already effective: MarkdownCodeRanges drops the first backtick of a run that an odd
-   number of backslashes escapes, so an opener and a closer compare the same way. A run opens at
-   its position and closes at the next run of exactly the same length. A run with no closer is
-   literal. cache keeps, per length, the first run found after the last search, so a paragraph is
-   read once for each distinct length. */
-static void CodeSpanFlush(List<int> runs,List<int> ranges){
-    int count=runs.Count/2;
-    if(count>=2){
-        var cache=new Dictionary<int,int>();
-        int i=0;
-        while(i<count){
-            int pos=runs[i*2],length=runs[i*2+1];
-            int found;
-            if(!cache.TryGetValue(length,out found)||(found!=Int32.MaxValue&&found<=i)){
-                found=Int32.MaxValue;
-                for(int j=i+1;j<count;j++)if(runs[j*2+1]==length){found=j;break;}
-                cache[length]=found;
-            }
-            if(found==Int32.MaxValue){i++;continue;}
-            ranges.Add(pos);
-            ranges.Add(runs[found*2]+runs[found*2+1]);
-            i=found+1;
-        }
-    }
-    runs.Clear();
-}
-/* The code of a Markdown body as sorted, non-overlapping [start,end) pairs in one flat list
-   (start0,end0,start1,end1,...): fenced blocks (opening line start to closing line end, an
-   unclosed fence to the end of the body) and inline code spans outside them (a span may cross a
-   line break but not a blank line). Indented code is not code here: lists indent pictures. One
-   linear pass; it runs once per save, never on a keystroke. */
-static List<int> MarkdownCodeRanges(string body){
-    var ranges=new List<int>();
-    if(String.IsNullOrEmpty(body))return ranges;
-    var runs=new List<int>();
-    int n=body.Length,at=0;
-    char fenceChar='\0';
-    int fenceLength=0,fenceStart=0;
-    while(at<n){
-        int end=at;
-        while(end<n&&body[end]!='\n'&&body[end]!='\r')end++;
-        int next=end;
-        if(next<n){
-            if(body[next]=='\r'&&next+1<n&&body[next+1]=='\n')next+=2;
-            else next++;
-        }
-        if(fenceChar!='\0'){
-            if(CodeFenceCloses(body,at,end,fenceChar,fenceLength)){
-                ranges.Add(fenceStart);
-                ranges.Add(end);
-                fenceChar='\0';
-            }
-            at=next;
-            continue;
-        }
-        char marker;
-        int length;
-        if(CodeFenceOpens(body,at,end,out marker,out length)){
-            CodeSpanFlush(runs,ranges);
-            fenceChar=marker;fenceLength=length;fenceStart=at;
-            at=next;
-            continue;
-        }
-        /* A line of only blanks and '>' markers ("> >  ") is blank: it ends the paragraph too. */
-        bool blank=CodeLineContent(body,at,end)>=end;
-        if(blank){
-            CodeSpanFlush(runs,ranges);
-        }else{
-            int i=at;
-            while(i<end){
-                if(body[i]!='`'){i++;continue;}
-                int e=i;
-                while(e<end&&body[e]=='`')e++;
-                int slashes=0;
-                for(int k=i-1;k>=at&&body[k]=='\\';k--)slashes++;
-                /* An escaped first backtick is literal: the run starts one later and one shorter (gone if it was alone). */
-                if((slashes&1)!=0){
-                    if(e-i>1){runs.Add(i+1);runs.Add(e-i-1);}
-                }else{runs.Add(i);runs.Add(e-i);}
-                i=e;
-            }
-        }
-        at=next;
-    }
-    if(fenceChar!='\0'){
-        ranges.Add(fenceStart);
-        ranges.Add(n);
-    }else CodeSpanFlush(runs,ranges);
-    return ranges;
-}
-/* Every image link of the body whose target names a file directly inside PastedImageTempFolder().
-   A document restored from a session (or a crash draft) has no per-tab list, so its first save
-   reads the document itself; this runs once per save, never on a keystroke. The token read is the
-   one the paste writes, "![label](target)": the label holds no ']' (ImageAlt drops brackets) and
-   the target is plain or wrapped in '<...>'. A token that cannot be read is left alone, and a
-   target outside the temp folder is never a pasted picture. A token inside a fenced code block or
-   an inline code span is code, literal text: it is neither read nor moved nor copied. */
-static void PastedImageLinks(string body,List<PastedImageLink> links,string oldDir,string oldFolder){
-    if(String.IsNullOrEmpty(body))return;
-    /* No "![" at all (a plain Ctrl+S): nothing to read, so the code ranges are not even built. */
+/* Every image link of the document whose target names a file inside PastedImageTempFolder() or
+   the old picture folder on Save As, tokenized via MarkdownLivePreview.ImageSpans (ParseInlineCore
+   on the shared block walk). A link inside front matter, code fences, <pre>, math/HTML tables,
+   backtick code spans, or unclosed syntax stays literal and is skipped. */
+static void PastedImageLinks(ICSharpCode.AvalonEdit.Document.TextDocument document,string body,List<PastedImageLink> links,string oldDir,string oldFolder){
+    if(String.IsNullOrEmpty(body)||document==null)return;
+    /* No "![" at all (a plain Ctrl+S): nothing to scan. */
     if(body.IndexOf("![",StringComparison.Ordinal)<0)return;
-    List<int> code=MarkdownCodeRanges(body);
-    int codeAt=0,at=0;
-    while(at<body.Length){
-        int open=body.IndexOf("![",at,StringComparison.Ordinal);
-        if(open<0)return;
-        at=open+2;
-        /* Code stays literal text: an "![" inside a fenced block or an inline code span is no link.
-           open only grows, so one moving index over the sorted ranges keeps this linear. */
-        while(codeAt<code.Count&&code[codeAt+1]<=open)codeAt+=2;
-        if(codeAt<code.Count&&code[codeAt]<=open){at=code[codeAt+1];continue;}
-        if(open>0&&body[open-1]=='\\')continue;   /* "\![x](y)" is literal text, not a picture */
-        int label=body.IndexOf(']',open+2);
-        if(label<0)return;
-        if(label+1>=body.Length||body[label+1]!='(')continue;
-        int start=label+2,end=-1;
-        bool angle=false;
-        if(start<body.Length&&body[start]=='<'){
-            int close=body.IndexOf('>',start+1);
-            if(close>0&&close+1<body.Length&&body[close+1]==')'){end=close+1;angle=true;}
-        }else{
-            int close=body.IndexOf(')',start);
-            if(close>=0)end=close;
-        }
-        if(end<0){at=start;continue;}
-        string raw=body.Substring(start,end-start);
+    List<MarkdownLivePreview.InlineImageSpan> spans=MarkdownLivePreview.ImageSpans(document);
+    for(int i=0;i<spans.Count;i++){
+        MarkdownLivePreview.InlineImageSpan span=spans[i];
+        string raw=span.Source;
         string file=PastedImageTempFile(raw);
         bool copy=false;
         if(file==null&&oldFolder!=null){file=OldFolderImage(raw,oldDir,oldFolder);copy=file!=null;}
-        if(file!=null)links.Add(new PastedImageLink(start,end-start,angle,file,copy));
-        at=end+1;
+        if(file!=null)links.Add(new PastedImageLink(span.Offset,span.Length,span.Angle,file,copy));
     }
 }
 /* The full path when the reference names a file directly inside the shared temp folder, else null.
@@ -586,6 +436,8 @@ sealed class PastedImageMoveState {
        when the save does not write (an identical file that was reused is not ours). */
     internal readonly List<string> Copied=new List<string>();
     internal readonly List<PastedImageUndo> Undo=new List<PastedImageUndo>();
+    internal List<DocumentHistory.Edit> Parts;
+    internal int BeforeCaret,AfterCaret,BeforeStart,BeforeLength,AfterStart,AfterLength;
 }
 /* One link span after a rewrite: Offset is the span in the rewritten text, Expected what the
    rewrite put there and Original the target text it replaced. */
@@ -600,8 +452,8 @@ sealed class PastedImageUndo {
    <olddir>\<oldname>\ into the new folder (the old file and folder stay as they are). A plain
    Ctrl+S with no staged picture costs one parse of the body. Only links the text still holds move: a picture that was pasted and then deleted or
    undone has no link and stays in the temp folder. Only parsed image links are rewritten, so a
-   path that merely appears in prose is left as text, and an image link inside a fenced code block
-   or an inline code span is skipped (MarkdownCodeRanges): its picture is not moved or copied. Every replacement is one
+   path that merely appears in prose is left as text, and an image link inside code
+   (MarkdownLivePreview.CodeRanges) is skipped: its picture is not moved or copied. Every replacement is one
    command; a staged picture that any OTHER open document (any tab of any window, saved or not)
    also links is COPIED instead of moved, so that document's link keeps working (user, 2026-11-04,
    TempImagesLinkedElsewhere); the state that can undo it goes back to SaveAsync, which uses it when the save itself
@@ -609,7 +461,7 @@ sealed class PastedImageUndo {
    reaches the file. A document restored from a session or a crash draft has no per-tab list; its
    own text links are read the same way, and a link to any file outside that folder is never
    touched. */
-PastedImageMoveState MovePastedImagesToDocument(string target){
+PastedImageMoveState MovePastedImagesToDocument(string target,string sourcePath){
     if(source==null||source.Document==null)return null;
     /* A clipboard picture has no place in a TXT document: the save that converts the document to
        .txt writes plain text, so the links are not rewritten there. */
@@ -617,18 +469,20 @@ PastedImageMoveState MovePastedImagesToDocument(string target){
     string folder=PastedImageFolder(target);
     if(String.IsNullOrEmpty(folder))return null;
     FlushDocumentChanges();
-    /* Save As of a saved document into another name or folder (user, 2026-11-03): the pictures the
-       text links from the OLD <olddir>\<oldname>\ are copied (never moved) beside the new file. The
-       old folder is only looked at when the target really differs and has its own picture folder. */
+    /* Save As of a saved document or recovered draft into another name or folder (user, 2026-11-03):
+       the pictures the text links from the OLD <olddir>\<oldname>\ are copied (never moved) beside
+       the new file. The old folder is only looked at when the effective source path differs from
+       target and has its own picture folder. */
+    string effectiveSource=sourcePath??"";
     string oldDir=null,oldFolder=null;
-    if(path.Length>0&&!SamePicturePath(path,target)){
-        oldFolder=PastedImageFolder(path);
-        try{oldDir=Path.GetDirectoryName(Path.GetFullPath(path));}catch(Exception){oldDir=null;}
+    if(effectiveSource.Length>0&&!SamePicturePath(effectiveSource,target)){
+        oldFolder=PastedImageFolder(effectiveSource);
+        try{oldDir=Path.GetDirectoryName(Path.GetFullPath(effectiveSource));}catch(Exception){oldDir=null;}
         if(String.IsNullOrEmpty(oldFolder)||String.IsNullOrEmpty(oldDir)||String.Equals(oldFolder.TrimEnd('\\'),folder.TrimEnd('\\'),StringComparison.OrdinalIgnoreCase)){oldFolder=null;oldDir=null;}
     }
     string body=source.Document.Text;
     var links=new List<PastedImageLink>();
-    PastedImageLinks(body,links,oldDir,oldFolder);
+    PastedImageLinks(source.Document,body,links,oldDir,oldFolder);
     if(links.Count==0)return null;
     /* The text is the truth: a link that is still there names a picture that still belongs to this
        document. The per-tab list described the same pastes, so it never decides a move. */
@@ -642,13 +496,19 @@ PastedImageMoveState MovePastedImagesToDocument(string target){
         string original=copySources[i];
         string destination;
         bool created;
+        Exception failure=null;
         try{
             Directory.CreateDirectory(folder);
             destination=CopiedImageFile(original,folder,out created);
-        }catch(IOException){continue;}
-        catch(UnauthorizedAccessException){continue;}
-        catch(ArgumentException){continue;}
-        if(destination==null)continue;
+        }catch(IOException ex){failure=ex;destination=null;created=false;}
+        catch(UnauthorizedAccessException ex){failure=ex;destination=null;created=false;}
+        catch(ArgumentException ex){failure=ex;destination=null;created=false;}
+        catch(NotSupportedException ex){failure=ex;destination=null;created=false;}
+        if(destination==null){
+            RestorePastedImagesAfterFailedSave(move);
+            string detail=failure!=null?": "+failure.Message:"";
+            throw new IOException(T("문서 이미지 폴더를 만들거나 이미지를 복사할 수 없습니다.")+" ("+folder+")"+detail,failure);
+        }
         if(created)move.Copied.Add(destination);
         string copyReference=MarkdownCommands.ImageReference(target,destination);
         for(int k=0;k<links.Count;k++){
@@ -660,33 +520,31 @@ PastedImageMoveState MovePastedImagesToDocument(string target){
             edits.Add(new SourceEdit(link.Offset,link.Length,text));
         }
     }
-    /* Staged pictures another open document also links stay in the temp folder (user, 2026-11-04):
-       they are copied, and only the ones nobody else links are moved. */
-    HashSet<string> shared=sources.Count==0?null:TempImagesLinkedElsewhere(sources);
+    /* Staged pictures stay in the temp folder on Save and are copied (never moved) beside the
+       document: one Undo after Save restores the staged path, and closed-window session drafts or
+       crash drafts on disk can still link it too. CopiedImageFile reuses a byte-identical file on
+       re-save after Undo; unreferenced staged files >7 days old are swept by ImageTempCleanup. */
     for(int i=0;i<sources.Count;i++){
         string old=sources[i];
+        RecordStagedImageForUndo(activeDocument,old);
         string oldReference=MarkdownCommands.ImageReference("",old);
-        string name=Path.GetFileName(old);
-        string destination=Path.Combine(folder,name);
-        bool keepStaged=shared!=null&&shared.Contains(old);
+        string destination;
+        bool created;
+        Exception failure=null;
         try{
             Directory.CreateDirectory(folder);
-            int number=1;
-            while(File.Exists(destination)){
-                number++;
-                destination=Path.Combine(folder,Path.GetFileNameWithoutExtension(name)+"-"+number.ToString(CultureInfo.InvariantCulture)+Path.GetExtension(name));
-            }
-            if(keepStaged)File.Copy(old,destination,false);
-            else File.Move(old,destination);
-        }catch(IOException){continue;}
-        catch(UnauthorizedAccessException){continue;}
-        catch(ArgumentException){continue;}
-        /* A copy leaves nothing to put back in the temp folder; a failed save only removes it. */
-        if(keepStaged)move.Copied.Add(destination);
-        else{
-            move.From.Add(old);
-            move.To.Add(destination);
+            destination=CopiedImageFile(old,folder,out created);
+        }catch(IOException ex){failure=ex;destination=null;created=false;}
+        catch(UnauthorizedAccessException ex){failure=ex;destination=null;created=false;}
+        catch(ArgumentException ex){failure=ex;destination=null;created=false;}
+        catch(NotSupportedException ex){failure=ex;destination=null;created=false;}
+        if(destination==null){
+            RestorePastedImagesAfterFailedSave(move);
+            string detail=failure!=null?": "+failure.Message:"";
+            throw new IOException(T("문서 이미지 폴더를 만들거나 이미지를 복사할 수 없습니다.")+" ("+folder+")"+detail,failure);
         }
+        /* A copy leaves nothing to put back in the temp folder; a failed save removes only newly created copies. */
+        if(created)move.Copied.Add(destination);
         string newReference=MarkdownCommands.ImageReference(target,destination);
         if(String.Equals(oldReference,newReference,StringComparison.Ordinal))continue;
         /* The target span as the text holds it (the '<...>' wrapper included when the paste wrote
@@ -713,47 +571,99 @@ PastedImageMoveState MovePastedImagesToDocument(string target){
            absolute path shifts it by the difference, counted only before the caret. */
         int shift=0;
         foreach(var edit in result.Edits)if(edit.Offset<caret)shift+=edit.Text.Length-edit.Length;
-        result.SelectionStart=Math.Max(0,Math.Min(caret+shift,source.Document.TextLength));
-        result.SelectionLength=0;
-        ApplyCommandResult(result);
+        var document=source.Document;
+        move.BeforeCaret=source.CaretIndex;
+        move.BeforeStart=source.SelectionStart;
+        move.BeforeLength=source.SelectionLength;
+        var parts=new List<DocumentHistory.Edit>();
+        foreach(var edit in result.Edits){
+            string inserted=edit.Text??"";
+            string removed=document.GetText(edit.Offset,edit.Length);
+            if(removed!=inserted)parts.Add(new DocumentHistory.Edit {At=edit.Offset,Removed=removed,Inserted=inserted});
+        }
+        var snapshot=document.CreateSnapshot();
+        bool wasLoading=loading,changed=false;
+        try{
+            loading=true;
+            if(parts.Count>0){
+                changed=true;
+                document.BeginUpdate();
+                try{
+                    foreach(var part in parts)document.Replace(part.At,part.Removed.Length,part.Inserted);
+                }finally{document.EndUpdate();}
+            }
+            int afterStart=Math.Max(0,Math.Min(caret+shift,document.TextLength));
+            source.Select(afterStart,0);
+            move.AfterStart=source.SelectionStart;
+            move.AfterLength=source.SelectionLength;
+            move.AfterCaret=source.CaretIndex;
+            move.Parts=parts;
+            if(parts.Count>0){sourceSnapshotDirty=true;sourceOutlineDirty=true;}
+        }catch(Exception){
+            loading=true;
+            try{if(changed)document.Text=snapshot.Text;source.Select(move.BeforeStart,move.BeforeLength);source.CaretIndex=move.BeforeCaret;}catch(Exception){}
+            RestorePastedImagesAfterFailedSave(move);
+            throw;
+        }finally{loading=wasLoading;}
+        UpdateTitle();RefreshOutline();UpdateTools();
     }
     return move.From.Count==0&&move.Copied.Count==0&&move.Undo.Count==0?null:move;
 }
-/* The staged pictures (full paths, from candidates) that another open document also links (user,
-   2026-11-04): every tab of every window of this process except the tab being saved, saved or
-   not. Each tab is read from its live editor buffer when it has one, else from the text it kept. The
-   same parser as the save (PastedImageLinks) reads it, so a link inside code is no link here
-   either. A tab that cannot be read counts as linking everything (a copy is the safe answer).
-   Runs on a save that has pictures to move, never on a keystroke. */
-HashSet<string> TempImagesLinkedElsewhere(List<string> candidates){
-    var found=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-    var wanted=new HashSet<string>(candidates,StringComparer.OrdinalIgnoreCase);
-    var windows=new List<MainWindow>();
-    windows.Add(this);
-    if(Application.Current!=null){
-        foreach(Window candidate in Application.Current.Windows){
-            MainWindow editor=candidate as MainWindow;
-            if(editor!=null&&!Object.ReferenceEquals(editor,this))windows.Add(editor);
+static string NormalizedFolder(string filePath){
+    if(String.IsNullOrEmpty(filePath))return null;
+    try{
+        string dir=Path.GetDirectoryName(Path.GetFullPath(filePath));
+        return String.IsNullOrEmpty(dir)?null:dir.TrimEnd('\\');
+    }catch(Exception){return null;}
+}
+string DocumentBaseFolder(){return NormalizedFolder(DocumentBasePath());}
+static bool FolderChangedTo(string baseFolder,string target){
+    if(String.IsNullOrEmpty(baseFolder))return false;
+    string targetFolder=NormalizedFolder(target);
+    return String.IsNullOrEmpty(targetFolder)||!String.Equals(baseFolder,targetFolder,StringComparison.OrdinalIgnoreCase);
+}
+void ClearHistoryForFolderChange(){
+    History.Clear();
+    History.SealTypingRun();
+    History.MarkSaved();
+    UpdateTitle();
+    UpdateTools();
+}
+void CommitPastedImageHistory(PastedImageMoveState move){
+    if(move==null||move.Parts==null||move.Parts.Count==0)return;
+    if(!Object.ReferenceEquals(move.Tab,activeDocument)||!Object.ReferenceEquals(move.Editor,source))return;
+    History.RecordChanges(move.Parts,move.BeforeCaret,move.AfterCaret,move.BeforeStart,move.BeforeLength,move.AfterStart,move.AfterLength);
+    History.SealTypingRun();
+    History.MarkSaved();
+    UpdateTitle();
+    UpdateTools();
+}
+readonly Dictionary<DocumentTab,HashSet<string>> stagedUndoImages=new Dictionary<DocumentTab,HashSet<string>>();
+void RecordStagedImageForUndo(DocumentTab tab,string file){
+    if(tab==null||String.IsNullOrEmpty(file))return;
+    string full;
+    try{full=Path.GetFullPath(file);}catch(Exception){return;}
+    HashSet<string> files;
+    if(!stagedUndoImages.TryGetValue(tab,out files)){files=new HashSet<string>(StringComparer.OrdinalIgnoreCase);stagedUndoImages.Add(tab,files);}
+    files.Add(full);
+}
+void AddUndoStagedImageTexts(List<string> into){
+    if(stagedUndoImages.Count==0)return;
+    var alive=new HashSet<DocumentTab>(documents);
+    List<DocumentTab> dead=null;
+    foreach(var pair in stagedUndoImages){
+        DocumentTab tab=pair.Key;
+        if(!alive.Contains(tab)){if(dead==null)dead=new List<DocumentTab>();dead.Add(tab);continue;}
+        DocumentHistory history=Object.ReferenceEquals(tab,activeDocument)?History:tab.History;
+        if(history==null||(!history.CanUndo&&!history.CanRedo))continue;
+        foreach(string file in pair.Value){
+            if(String.IsNullOrEmpty(file))continue;
+            into.Add(file);
+            string escaped=MarkdownCommands.ImageReference("",file);
+            if(!String.Equals(escaped,file,StringComparison.Ordinal))into.Add(escaped);
         }
     }
-    for(int w=0;w<windows.Count&&found.Count<wanted.Count;w++){
-        MainWindow window=windows[w];
-        var tabs=new List<DocumentTab>(window.documents);
-        for(int t=0;t<tabs.Count&&found.Count<wanted.Count;t++){
-            DocumentTab tab=tabs[t];
-            if(Object.ReferenceEquals(tab,activeDocument))continue;
-            try{
-                /* The live editor first: its buffer is newer than the text a tab last stored. */
-                string body;
-                if(Object.ReferenceEquals(tab,window.activeDocument))body=window.source!=null&&window.source.Document!=null?window.source.Document.Text:window.text;
-                else body=tab.Source!=null&&tab.Source.Document!=null?tab.Source.Document.Text:tab.Text;
-                var links=new List<PastedImageLink>();
-                PastedImageLinks(body,links,null,null);
-                for(int k=0;k<links.Count;k++)if(wanted.Contains(links[k].File))found.Add(links[k].File);
-            }catch(Exception){return wanted;}
-        }
-    }
-    return found;
+    if(dead!=null)foreach(var tab in dead)stagedUndoImages.Remove(tab);
 }
 // True when both names are the same file (full paths, case-insensitive).
 static bool SamePicturePath(string left,string right){
@@ -777,7 +687,8 @@ void RestorePastedImagesAfterFailedSave(PastedImageMoveState move){
     if(move.Undo.Count==0)return;
     if(!Object.ReferenceEquals(move.Tab,activeDocument)||!Object.ReferenceEquals(move.Editor,source))return;
     if(source==null||source.Document==null)return;
-    string body=source.Document.Text;
+    var document=source.Document;
+    string body=document.Text;
     var result=new CommandResult();
     var undo=new List<PastedImageUndo>();
     for(int i=0;i<move.Undo.Count;i++){
@@ -794,9 +705,30 @@ void RestorePastedImagesAfterFailedSave(PastedImageMoveState move){
     int caret=Math.Max(0,Math.Min(source.CaretIndex,body.Length));
     int shift=0;
     for(int i=0;i<undo.Count;i++)if(undo[i].Offset<caret)shift+=undo[i].Original.Length-undo[i].Expected.Length;
-    result.SelectionStart=Math.Max(0,Math.Min(caret+shift,source.Document.TextLength));
-    result.SelectionLength=0;
-    ApplyCommandResult(result);
+    int targetStart=undo.Count==move.Undo.Count?move.BeforeStart:Math.Max(0,Math.Min(caret+shift,document.TextLength));
+    int targetLength=undo.Count==move.Undo.Count?move.BeforeLength:0;
+    var snapshot=document.CreateSnapshot();
+    bool wasLoading=loading,changed=false;
+    try{
+        loading=true;
+        changed=true;
+        document.BeginUpdate();
+        try{
+            foreach(var edit in result.Edits)document.Replace(edit.Offset,edit.Length,edit.Text??"");
+        }finally{document.EndUpdate();}
+        int clampedStart=Math.Max(0,Math.Min(targetStart,document.TextLength));
+        int clampedLength=Math.Max(0,Math.Min(targetLength,document.TextLength-clampedStart));
+        source.Select(clampedStart,clampedLength);
+        if(undo.Count==move.Undo.Count)source.CaretIndex=Math.Max(0,Math.Min(move.BeforeCaret,document.TextLength));
+        sourceSnapshotDirty=true;
+        SyncCleanFromSource();
+        sourceOutlineDirty=true;
+    }catch(Exception){
+        loading=true;
+        try{if(changed)document.Text=snapshot.Text;}catch(Exception){}
+        throw;
+    }finally{loading=wasLoading;}
+    UpdateTitle();RefreshOutline();UpdateTools();
 }
 // The clipboard read at the key press can be refused: another program holding the clipboard open
 // answers CLIPBRD_E_CANT_OPEN for a few milliseconds. The read waits it out (ClipboardRetry), and
@@ -830,7 +762,7 @@ bool ShowClipboardBusy(){
 // clipboard the user has already replaced, and inserting under the composition is the document
 // write that kills the process. The snapshot is also what makes the paste show the content that
 // was on the clipboard when the key was pressed.
-sealed class PasteSnapshot {internal string Value,Markdown,Html,Rtf;internal bool HasHtml,HasRtf;}
+sealed class PasteSnapshot {internal string Value,Markdown,ExternalTable,Html,Rtf;internal MarkdownClipboard.PayloadKind MarkdownKind;internal bool HasHtml,HasRtf;}
 // Every format is read in its own ClipboardRetry step: the clipboard lock is taken per call, and
 // one refusal used to abort the rest of the read through a shared try/catch. A refused plain-text
 // read leaves nothing to paste, so it answers null and the caller names the failure; a refused
@@ -841,9 +773,14 @@ PasteSnapshot CapturePaste(IDataObject data,bool plain){
     if(!ClipboardRetry.Try(delegate{value=data.GetDataPresent(DataFormats.UnicodeText)?data.GetData(DataFormats.UnicodeText) as string:null;}))return null;
     snapshot.Value=value;
     /* 11-01: a plain paste needs MDNote's own source too, to write its visible text instead of the
-       Markdown the copy put in the text format (LivePaste). */
+       Markdown the copy put in the text format (LivePaste), plus its payload kind (BlockMarkdown /
+       InlineMarkdown / Literal) so literal code/TXT copies and single table cells are never mangled. */
     string markdown=null;
     if(ClipboardRetry.Try(delegate{markdown=MarkdownClipboard.Read(data);}))snapshot.Markdown=MarkdownClipboard.CanonicalNewlines(markdown);
+    if(snapshot.Markdown!=null){
+        MarkdownClipboard.PayloadKind kind=MarkdownClipboard.PayloadKind.BlockMarkdown;
+        if(ClipboardRetry.Try(delegate{kind=MarkdownClipboard.ReadKind(data);}))snapshot.MarkdownKind=kind;
+    }
     if(!plain){
         bool hasHtml=false;string html=null;
         if(ClipboardRetry.Try(delegate{hasHtml=data.GetDataPresent(DataFormats.Html);if(hasHtml)html=data.GetData(DataFormats.Html) as string;})&&hasHtml){
@@ -854,9 +791,9 @@ PasteSnapshot CapturePaste(IDataObject data,bool plain){
                    is written as a Markdown table here instead of one long line of text; the
                    HTML conversion itself now answers null, so every other failure falls through
                    to the RTF and then the plain text rather than inserting nothing. A code line
-                   keeps the copied text verbatim (P6). */
+                   keeps the copied text verbatim (P6), in both live and 원문 views. */
                 if(snapshot.Markdown==null&&PasteSpreadsheetRange(data)&&!PasteOnCodeLine()&&!PasteHtmlConvertible(html))
-                    snapshot.Markdown=MarkdownClipboard.CanonicalNewlines(PasteTextTable(snapshot.Value));
+                    snapshot.ExternalTable=MarkdownClipboard.CanonicalNewlines(PasteTextTable(snapshot.Value));
             }
         }
         bool hasRtf=false;string rtf=null;
@@ -871,7 +808,8 @@ PasteSnapshot CapturePaste(IDataObject data,bool plain){
 static IDataObject CapturedPasteData(PasteSnapshot snapshot,bool plain){
     var data=new DataObject();
     if(snapshot.Value!=null)data.SetData(DataFormats.UnicodeText,snapshot.Value);
-    if(snapshot.Markdown!=null)MarkdownClipboard.Set(data,snapshot.Markdown);
+    if(snapshot.Markdown!=null)MarkdownClipboard.Set(data,snapshot.Markdown,snapshot.MarkdownKind);
+    if(!plain&&snapshot.ExternalTable!=null)data.SetData(MarkdownClipboard.ExternalTableFormat,snapshot.ExternalTable);
     if(!plain&&snapshot.HasHtml)data.SetData(DataFormats.Html,snapshot.Html);
     if(!plain&&snapshot.HasRtf)data.SetData(DataFormats.Rtf,snapshot.Rtf);
     return data;
@@ -890,13 +828,14 @@ static bool PasteHtmlConvertible(string html){
     try{return !String.IsNullOrEmpty(ClipboardMarkdown(html));}
     catch(Exception){return false;}
 }
-// A fenced block and an inline code span take only the copied text (the P6 rule), so the table a
-// capture would add for a spreadsheet range must not replace it there.
+// A fenced block, front matter, <pre> and inline code span take only the copied text (the P6 rule),
+// so the table a capture would add for a spreadsheet range must not replace it there. Shares the
+// single MarkdownCodeMap-backed target classifier with LivePaste (attached or 원문 view alike).
 bool PasteOnCodeLine(){
     try{
-        if(!LivePreviewAttached||livePreview==null||source==null||source.Document==null)return false;
-        int offset=source.SelectionStart;
-        return livePreview.InCode(offset)||LiveInlineCodeAt(offset);
+        bool startCode,anyCode;
+        ClassifyPasteTarget(out startCode,out anyCode);
+        return startCode;
     }catch(Exception){return false;}   /* a paste must never fail on this probe */
 }
 // A spreadsheet range is also on the clipboard as tab-separated text. When its HTML converts to

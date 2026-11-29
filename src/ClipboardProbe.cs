@@ -43,7 +43,7 @@ static class ClipboardProbe {
     }
     static void CloseWindow(MainWindow window){
         if(window==null)return;
-        try{window.saved=window.text;window.Close();}catch(Exception){}
+        try{window.saved=window.text;window.savedTextMode=window.PlainText;window.Close();}catch(Exception){}
     }
     static void SetLive(MainWindow window,string text){Use(true,delegate{window.SetText(text);LongLineBench.Idle();});}
     static DataObject LiveCopy(MainWindow window,int start,int length){

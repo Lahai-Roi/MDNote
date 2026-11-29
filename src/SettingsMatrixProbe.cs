@@ -59,7 +59,7 @@ public partial class MainWindow {
             check("x8 document swap drops stale view settings",window.fontSize==24&&window.pendingViewSettings==null,"size="+window.fontSize+", queued="+(window.pendingViewSettings!=null));
         }finally{
             hideMarkers=oldHide;
-            if(window!=null){window.source.ResetCompositionSimulation();window.CaptureTab();foreach(var state in window.documents){state.Saved=state.Text;state.Recovered=false;}window.saved=window.text;window.Close();}
+            if(window!=null){window.source.ResetCompositionSimulation();window.CaptureTab();foreach(var state in window.documents){state.Saved=state.Text;state.Recovered=false;}window.saved=window.text;window.savedTextMode=window.PlainText;window.Close();}
         }
     }
     // Settings merge across windows (P1-3), the word-wrap save (P3-24) and the F-key focus rule
@@ -106,10 +106,26 @@ public partial class MainWindow {
         File.WriteAllText(legacy,"<?xml version=\"1.0\" encoding=\"utf-8\"?><MDNote font=\"Malgun Gothic\" size=\"16\" dark=\"false\" />",new UTF8Encoding(false));
         reread=ViewPreferences.Load(legacy,out unreadable);
         check("wrap: a file without the attribute keeps wrapping",!unreadable&&reread.WordWrap,"unreadable="+unreadable+", wrap="+reread.WordWrap);
+        // 2.6.0 startup: the GPU flag is read by a forward reader; it must answer what the DOM read answered.
+        string gpu=Path.Combine(folder,"settings-gpu.xml");
+        Action<string,string> put=delegate(string name,string xml){File.WriteAllText(Path.Combine(folder,name),xml,new UTF8Encoding(false));};
+        put("settings-gpu.xml",new ViewPreferences {GpuAcceleration=true}.Serialize());
+        bool gpuOn=ViewPreferences.LoadGpuAcceleration(gpu);
+        put("settings-gpu.xml",new ViewPreferences {GpuAcceleration=false}.Serialize());
+        bool gpuOff=ViewPreferences.LoadGpuAcceleration(gpu);
+        put("settings-gpu-two-roots.xml","<MDNote gpuAcceleration=\"true\"/><MDNote/>");
+        put("settings-gpu-wrong-root.xml","<Other gpuAcceleration=\"true\"/>");
+        put("settings-gpu-nested.xml","<MDNote><FunctionKey gpuAcceleration=\"true\"/></MDNote>");
+        put("settings-gpu-truncated.xml","<MDNote gpuAcceleration=\"true\"><FunctionKey ");
+        check("gpu flag: forward reader reads true, false, and refuses odd files",gpuOn&&!gpuOff&&!ViewPreferences.LoadGpuAcceleration(legacy)&&!ViewPreferences.LoadGpuAcceleration(Path.Combine(folder,"settings-gpu-two-roots.xml"))&&!ViewPreferences.LoadGpuAcceleration(Path.Combine(folder,"settings-gpu-wrong-root.xml"))&&!ViewPreferences.LoadGpuAcceleration(Path.Combine(folder,"settings-gpu-nested.xml"))&&!ViewPreferences.LoadGpuAcceleration(Path.Combine(folder,"settings-gpu-truncated.xml"))&&!ViewPreferences.LoadGpuAcceleration(Path.Combine(folder,"missing.xml")),"on="+gpuOn+", off="+gpuOff);
+        // The lazy "last saved text" equals what the load-time Serialize() gave: a saved copy serializes to its source.
+        var lazySource=new ViewPreferences {Language="ja",Dark=true,Size=18,Family="Yu Gothic UI",Recent=new List<string>{a,b},GpuAcceleration=true};
+        check("lazy last-saved text: a Copy() serializes the same as its source",lazySource.Copy().Serialize()==lazySource.Serialize(),"copy="+(lazySource.Copy().Serialize()==lazySource.Serialize()));
     }
     // F1..F12 must stay in a focused input field. The handler asks FunctionKeyFocus when a probe sets
     // it, so this runs without a real keyboard.
     static void VerifyFunctionKeyFocus(MainWindow window,Action<string,bool,string> check){
+        window.EnsureSearchBuilt();
         window.SetText("Body line\n");window.SetMode(true);window.source.CaretIndex=0;LongLineBench.Idle();
         check("keys: input fields own F-keys",FieldOwnsFunctionKey(window.query)&&FieldOwnsFunctionKey(window.sizes)&&FieldOwnsFunctionKey(new ComboBox())&&FieldOwnsFunctionKey(new TextBox())&&FieldOwnsFunctionKey(new ComboBoxItem()),"query="+FieldOwnsFunctionKey(window.query)+", sizeBox="+FieldOwnsFunctionKey(window.sizes)+", comboItem="+FieldOwnsFunctionKey(new ComboBoxItem()));
         check("keys: the editor does not",!FieldOwnsFunctionKey(window.source.TextArea)&&!FieldOwnsFunctionKey(window.source),"textArea="+FieldOwnsFunctionKey(window.source.TextArea)+", editor="+FieldOwnsFunctionKey(window.source));
@@ -207,10 +223,10 @@ public partial class MainWindow {
                     VerifyWrapPreference(window,delegate(string name,bool ok,string detail){line(ok,"wrap","-","-","-",name,detail);});
                 }
                 window.CaptureTab();foreach(var state in window.documents)state.Saved=state.Text;
-                window.saved=window.text;window.Close();window=null;LongLineBench.Idle();
+                window.saved=window.text;window.savedTextMode=window.PlainText;window.Close();window=null;LongLineBench.Idle();
             }
         }catch(Exception ex){all=false;rows.Append("EXCEPTION ").Append(ex).Append('\n');}
-        finally{if(window!=null){try{window.saved=window.text;window.Close();}catch(Exception){}}}
+        finally{if(window!=null){try{window.saved=window.text;window.savedTextMode=window.PlainText;window.Close();}catch(Exception){}}}
         rows.Append("Cases: ").Append(cases).Append("\nResult: ").Append(all?"PASS":"FAIL").Append('\n');
         try{
             string chosen=Path.Combine(folder,all?"settings-probe-PASS.txt":"settings-probe-FAIL.txt"),other=Path.Combine(folder,all?"settings-probe-FAIL.txt":"settings-probe-PASS.txt");

@@ -222,7 +222,7 @@ public partial class MainWindow {
             UserFixWatch.Mark("snapshot narrow"); Program.Snapshot(window, Path.Combine(outDir, "e-narrow.png")); UserFixWatch.Mark("snapshot narrow done");
             window.Width = 900; LongLineBench.Idle();
         } catch (Exception ex) { all = false; report.Append("EXCEPTION ").Append(ex).Append('\n'); }
-        finally { if (window != null) { window.saved = window.text; window.Close(); } ProbeDefaults.Live = old; try { File.Delete(file); } catch (IOException) { } }
+        finally { if (window != null) { window.saved = window.text; window.savedTextMode = window.PlainText; window.Close(); } ProbeDefaults.Live = old; try { File.Delete(file); } catch (IOException) { } }
         UserFixWatch.Mark("retest-controls"); VerifyRetestControls(outDir, check);
         UserFixWatch.Mark("selection-undo"); VerifySelectionUndo(outDir, check);
         UserFixWatch.Mark("save-close"); VerifySaveCloseDialogs(check);
@@ -321,7 +321,7 @@ public partial class MainWindow {
                 w.WindowState=System.Windows.WindowState.Minimized;LongLineBench.Idle();w.queuedSaveChoices.Enqueue(SaveChoice.Cancel);w.AskSave();
                 check("F6 "+mode+" minimized save owner restored before choice",w.WindowState==System.Windows.WindowState.Normal,"state="+w.WindowState);
             }catch(Exception ex){check("retest controls exception",false,ex.ToString());}
-            finally{if(w!=null){if(w.tablePickerMenu!=null)w.tablePickerMenu.IsOpen=false;w.saved=w.text;w.Close();}}
+            finally{if(w!=null){if(w.tablePickerMenu!=null)w.tablePickerMenu.IsOpen=false;w.saved=w.text;w.savedTextMode=w.PlainText;w.Close();}}
         }}finally{ProbeDefaults.Live=old;File.Delete(file);}
     }
     // One editing action = one undo step, and Ctrl+Z puts the replaced text and the previous
@@ -341,7 +341,7 @@ public partial class MainWindow {
             check("undo cases run on the TXT surface", window.PlainText && window.CodeMode && window.livePreview == null, "plain=" + window.PlainText + ", code=" + window.CodeMode);
             SelectionUndoCases(window, check, "txt");
         } catch (Exception ex) { check("selection undo exception", false, ex.ToString()); }
-        finally { if (window != null) { window.saved = window.text; window.Close(); } ProbeDefaults.Live = old; try { File.Delete(liveFile); } catch (IOException) { } try { File.Delete(plainFile); } catch (IOException) { } }
+        finally { if (window != null) { window.saved = window.text; window.savedTextMode = window.PlainText; window.Close(); } ProbeDefaults.Live = old; try { File.Delete(liveFile); } catch (IOException) { } try { File.Delete(plainFile); } catch (IOException) { } }
     }
     static void SelectionUndoCases(MainWindow window, Action<string, bool, string> check, string mode) {
         var area = window.source.TextArea;
@@ -540,7 +540,7 @@ public partial class MainWindow {
             VerifyMinimizedSaveClose(owner,check);
             if(owner.IsLoaded&&!owner.placementClosed){owner.WindowState=System.Windows.WindowState.Normal;LongLineBench.Idle();VerifyNormalSaveClose(owner,other,check);}
         }catch(Exception ex){check("F6 dialog exception",false,ex.ToString());}
-        finally{testDeferredClose=oldDeferred;closeRequests.Clear();foreach(var w in new[]{other,owner})if(w!=null&&!w.placementClosed){w.saved=w.text;w.Close();}}
+        finally{testDeferredClose=oldDeferred;closeRequests.Clear();foreach(var w in new[]{other,owner})if(w!=null&&!w.placementClosed){w.saved=w.text;w.savedTextMode=w.PlainText;w.Close();}}
     }
     // K1: a close that lands while an IME syllable is still in flight must wait for the commit.
     // Before the fix FinishComposition+Flush saw a clean tab and the window closed, losing the syllable.
@@ -564,7 +564,7 @@ public partial class MainWindow {
             string saved=File.Exists(file)?File.ReadAllText(file):"";
             check("K1 close waits for the pending IME commit",waited&&window.placementClosed&&saved.IndexOf("가")>=0,"waited="+waited+", closed="+window.placementClosed+", saved='"+saved+"'");
         }catch(Exception ex){check("K1 close composition exception",false,ex.ToString());}
-        finally{testDeferredClose=oldDeferred;if(window!=null&&!window.placementClosed){window.saved=window.text;window.Close();}ProbeDefaults.Live=oldLive;try{File.Delete(file);}catch(IOException){}}
+        finally{testDeferredClose=oldDeferred;if(window!=null&&!window.placementClosed){window.saved=window.text;window.savedTextMode=window.PlainText;window.Close();}ProbeDefaults.Live=oldLive;try{File.Delete(file);}catch(IOException){}}
     }
     // K2: cancelling an in-flight open inside the close batch must not pump the dispatcher. A callback
     // queued before the batch used to run from CancelOpenBeforeClose's DispatcherFrame while closingBatch
@@ -581,7 +581,7 @@ public partial class MainWindow {
             RetestWait(200);
             check("K2 close does not pump the dispatcher while an open cancels",!ranInsideBatch&&window.placementClosed,"inside="+ranInsideBatch+", closed="+window.placementClosed);
         }catch(Exception ex){check("K2 close open cancel exception",false,ex.ToString());}
-        finally{testDeferredClose=oldDeferred;if(window!=null&&!window.placementClosed){window.saved=window.text;window.Close();}ProbeDefaults.Live=oldLive;}
+        finally{testDeferredClose=oldDeferred;if(window!=null&&!window.placementClosed){window.saved=window.text;window.savedTextMode=window.PlainText;window.Close();}ProbeDefaults.Live=oldLive;}
     }
     // W2: after an IME composition ends the close must wait one more retry turn. The settle used to
     // be measured from when composing was first seen, so the 25 ms retry itself already looked
@@ -600,7 +600,7 @@ public partial class MainWindow {
             bool ready=window.PrepareCloseDeferral();
             check("W2 close waits one retry turn after the composition ends",first&&settle&&!ready,"first="+first+", settle="+settle+", ready="+ready);
         }catch(Exception ex){check("W2 composition settle exception",false,ex.ToString());}
-        finally{if(window!=null){window.ResetCloseDeferral();window.saved=window.text;window.Close();}}
+        finally{if(window!=null){window.ResetCloseDeferral();window.saved=window.text;window.savedTextMode=window.PlainText;window.Close();}}
     }
     // W1: a close that lands while a save prompt opened outside a close batch (Ctrl+W asks the same
     // way) is up must wait for that prompt. Running the batch underneath it stacked a second prompt
@@ -667,7 +667,7 @@ public partial class MainWindow {
             testDeferredClose=oldDeferred;closeRequests.Clear();
             System.Windows.Window stuck=saveConfirmationDialog;if(stuck!=null&&stuck.IsVisible)stuck.Close();
             stuck=FindSaveConfirmDialog(title);if(stuck!=null&&stuck.IsVisible)stuck.Close();
-            foreach(MainWindow window in new MainWindow[]{other,owner})if(window!=null&&!window.placementClosed){window.saved=window.text;window.Close();}
+            foreach(MainWindow window in new MainWindow[]{other,owner})if(window!=null&&!window.placementClosed){window.saved=window.text;window.savedTextMode=window.PlainText;window.Close();}
         }
     }
     // ---------------------------------------------------------------- b52 #12 / #13
@@ -709,7 +709,7 @@ public partial class MainWindow {
                         opened == "0 / 1" && added && addedAgain && removed,
                         "open='" + opened + "', +1='" + afterAdd + "', +2='" + afterAdd2 + "', -1='" + afterDelete + "'");
                 } catch (Exception ex) { check("#12 " + surface + " search update exception", false, ex.ToString()); }
-                finally { if (window != null) { try { if (window.searchHost.Visibility == System.Windows.Visibility.Visible) window.CloseSearch(); window.saved = window.text; window.Close(); } catch (Exception) { } window = null; } try { if (System.IO.File.Exists(file)) System.IO.File.Delete(file); } catch (IOException) { } }
+                finally { if (window != null) { try { if (window.searchHost.Visibility == System.Windows.Visibility.Visible) window.CloseSearch(); window.saved = window.text; window.savedTextMode = window.PlainText; window.Close(); } catch (Exception) { } window = null; } try { if (System.IO.File.Exists(file)) System.IO.File.Delete(file); } catch (IOException) { } }
             }
             ProbeDefaults.Live = false;
             VerifySearchCountAcrossTabs(check, dir);
@@ -751,7 +751,7 @@ public partial class MainWindow {
                 documents == 2 && opened == "0 / 1" && added && switched,
                 "tabs=" + documents + ", open='" + opened + "', +1='" + afterAdd + "', otherTab='" + afterSwitch + "'");
         } catch (Exception ex) { check("#12 tab search update exception", false, ex.ToString()); }
-        finally { if (window != null) { try { UserFixWatch.Mark("tab-cleanup close-search"); if (window.searchHost.Visibility == System.Windows.Visibility.Visible) window.CloseSearch(); UserFixWatch.Mark("tab-cleanup mark-saved"); foreach (var state in window.documents) { state.Saved = state.Text; } window.saved = window.text; UserFixWatch.Mark("tab-cleanup close"); window.Close(); UserFixWatch.Mark("tab-cleanup closed"); } catch (Exception) { } } try { if (System.IO.File.Exists(first)) System.IO.File.Delete(first); } catch (IOException) { } try { if (System.IO.File.Exists(second)) System.IO.File.Delete(second); } catch (IOException) { } }
+        finally { if (window != null) { try { UserFixWatch.Mark("tab-cleanup close-search"); if (window.searchHost.Visibility == System.Windows.Visibility.Visible) window.CloseSearch(); UserFixWatch.Mark("tab-cleanup mark-saved"); foreach (var state in window.documents) { state.Saved = state.Text; } window.saved = window.text; window.savedTextMode = window.PlainText; UserFixWatch.Mark("tab-cleanup close"); window.Close(); UserFixWatch.Mark("tab-cleanup closed"); } catch (Exception) { } } try { if (System.IO.File.Exists(first)) System.IO.File.Delete(first); } catch (IOException) { } try { if (System.IO.File.Exists(second)) System.IO.File.Delete(second); } catch (IOException) { } }
     }
     // Wrap off on the source surface, one long paragraph, matches far to the right of the viewport.
     // Find-next must bring the match inside the viewport on both axes. A line wider than the viewport
@@ -787,7 +787,7 @@ public partial class MainWindow {
                 + ", second=" + txtSecond + "/" + txtSecondVisible + " @" + txtSecondOffset.ToString("0") + ", viewport=" + window.source.ViewportWidth.ToString("0"));
             try { System.IO.File.Delete(txtFile); } catch (IOException) { }
         } catch (Exception ex) { check("#13 reveal exception", false, ex.ToString()); }
-        finally { if (window != null) { try { if (window.searchHost.Visibility == System.Windows.Visibility.Visible) window.CloseSearch(); window.saved = window.text; window.Close(); } catch (Exception) { } } }
+        finally { if (window != null) { try { if (window.searchHost.Visibility == System.Windows.Visibility.Visible) window.CloseSearch(); window.saved = window.text; window.savedTextMode = window.PlainText; window.Close(); } catch (Exception) { } } }
     }
     // The selection's own geometry, in the editor's client space: both ends must sit inside the viewport.
     static bool SearchMatchVisible(MainWindow window) {
@@ -926,7 +926,7 @@ public partial class MainWindow {
         } catch (Exception ex) { check("stand-in bar exception", false, ex.ToString()); }
         finally {
             FileOpenBarStandInSelfTest = old;
-            if (window != null) { try { window.SetFileOpenIndeterminate(false); window.saved = window.text; window.Close(); } catch (Exception) { } }
+            if (window != null) { try { window.SetFileOpenIndeterminate(false); window.saved = window.text; window.savedTextMode = window.PlainText; window.Close(); } catch (Exception) { } }
         }
     }
     static bool WaitForStandInStop(MainWindow window) {
@@ -1025,7 +1025,7 @@ public partial class MainWindow {
                 + ", clickable=" + clickable + ", menu=" + menuDetail + ", visible=" + visible + ", inMenu=" + listed
                 + ", lost=" + (lost == null ? "none" : lost) + ", clipped=" + (clipped == null ? "none" : clipped) + ", stripRest=" + stripRest);
         } catch (Exception ex) { check("toolbar overflow exception", false, ex.ToString()); }
-        finally { if (window != null) { try { if (window.ribbonOverflowMenu != null) window.ribbonOverflowMenu.IsOpen = false; window.saved = window.text; window.Close(); } catch (Exception) { } } }
+        finally { if (window != null) { try { if (window.ribbonOverflowMenu != null) window.ribbonOverflowMenu.IsOpen = false; window.saved = window.text; window.savedTextMode = window.PlainText; window.Close(); } catch (Exception) { } } }
     }
     static System.Windows.Controls.ScrollViewer FindScrollViewer(System.Windows.DependencyObject node) {
         for (int i = 0; i < System.Windows.Media.VisualTreeHelper.GetChildrenCount(node); i++) {
@@ -1091,7 +1091,7 @@ public partial class MainWindow {
             }
             check("5 live size box shows the heading's drawn size", all, detail);
         } catch (Exception ex) { check("5 heading size box exception", false, ex.ToString()); }
-        finally { if (window != null) { try { window.saved = window.text; window.Close(); } catch (Exception) { } } ProbeDefaults.Live = oldDefault; }
+        finally { if (window != null) { try { window.saved = window.text; window.savedTextMode = window.PlainText; window.Close(); } catch (Exception) { } } ProbeDefaults.Live = oldDefault; }
     }
     // ---------------------------------------- image files dropped from Explorer (2026-10-29)
     // One path rule for the image button and both views, and an all-image drop on a Markdown body
@@ -1215,7 +1215,7 @@ public partial class MainWindow {
             check("image drop exception", false, ex.ToString());
         } finally {
             MainWindow.ImageDropNotice = null;
-            if (window != null) { try { window.saved = window.text; window.Close(); } catch (Exception) { } }
+            if (window != null) { try { window.saved = window.text; window.savedTextMode = window.PlainText; window.Close(); } catch (Exception) { } }
             ProbeDefaults.Live = oldDefault;
         }
     }
@@ -1276,7 +1276,7 @@ public partial class MainWindow {
                         "dirty=" + dirty + ", marked=" + marked + ", editing=" + window.editing + ", unsaved=" + window.HasUnsavedChanges +
                         ", buffer='" + buffer.Replace("\n", "\\n") + "', title='" + window.Title + "', undo=" + window.History.CanUndo + ", caret=" + window.source.CaretIndex);
                     if (!plain) check("edit-exit discard " + view + " live view", window.LivePreviewAttached, "attached=" + window.LivePreviewAttached);
-                    window.saved = window.text; window.Close(); window = null;
+                    window.saved = window.text; window.savedTextMode = window.PlainText; window.Close(); window = null;
 
                     // (2) Never-saved document: discard returns to the empty initial text.
                     window = UserFixOpenViewWindow(live, plain);
@@ -1290,7 +1290,7 @@ public partial class MainWindow {
                         newDirty && !window.HasUnsavedChanges && !window.editing && newBuffer.Length == 0 && window.text.Length == 0 &&
                         !window.Title.StartsWith("*", StringComparison.Ordinal) && !UserFixTabMarked(window) && !window.History.CanUndo,
                         "dirty=" + newDirty + ", editing=" + window.editing + ", buffer='" + newBuffer.Replace("\n", "\\n") + "', title='" + window.Title + "'");
-                    window.saved = window.text; window.Close(); window = null;
+                    window.saved = window.text; window.savedTextMode = window.PlainText; window.Close(); window = null;
                 }
                 // (3) Cancel keeps the edits and stays in edit mode.
                 window = UserFixOpenViewWindow(live, false);
@@ -1302,7 +1302,7 @@ public partial class MainWindow {
                 check("edit-exit cancel " + view + " keeps the edits",
                     window.editing && window.HasUnsavedChanges && window.source.Document.Text == "cancel baseline\nXYZ",
                     "editing=" + window.editing + ", unsaved=" + window.HasUnsavedChanges + ", buffer='" + window.source.Document.Text.Replace("\n", "\\n") + "'");
-                window.saved = window.text; window.Close(); window = null;
+                window.saved = window.text; window.savedTextMode = window.PlainText; window.Close(); window = null;
 
                 // (4) The raw toggle and the edit-mode switch keep a visible caret line visible.
                 string tall = UserFixTallDocument();
@@ -1331,13 +1331,13 @@ public partial class MainWindow {
                 bool edit = UserFixCaretLineVisible(window, out editDetail);
                 check("edit mode keeps the caret line " + view, before && read && edit,
                     "before=" + before + " [" + beforeDetail + "], read=" + read + " [" + readDetail + "], edit=" + edit + " [" + editDetail + "]");
-                window.saved = window.text; window.Close(); window = null;
+                window.saved = window.text; window.savedTextMode = window.PlainText; window.Close(); window = null;
             }
         } catch (Exception ex) {
             check("edit-exit/view-switch exception", false, ex.ToString());
         } finally {
             hideMarkers = oldHide;
-            if (window != null) { try { window.saved = window.text; window.Close(); } catch (Exception) { } }
+            if (window != null) { try { window.saved = window.text; window.savedTextMode = window.PlainText; window.Close(); } catch (Exception) { } }
         }
     }
     static MainWindow UserFixOpenViewWindow(bool live, bool plain) {

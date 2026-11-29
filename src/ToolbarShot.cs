@@ -25,7 +25,7 @@ public partial class MainWindow {
         Ui.ToolbarText(root);var holder=new ContentControl {Content=root,FontFamily=Ui.LabelFamily,FontSize=Ui.LabelSize};holder.SetResourceReference(Control.ForegroundProperty,"Ink");return holder;
     }
     internal FrameworkElement ToolbarCaptionMeasure(int level){return HeadingCaptionBlock(level);}
-    internal TextBox[] ToolbarSearchFields(){return new TextBox[]{query,replacement};}
+    internal TextBox[] ToolbarSearchFields(){EnsureSearchBuilt();return new TextBox[]{query,replacement};}
     internal CheckBox ToolbarSourceToggle(){return preview;}
     internal FrameworkElement[] ToolbarHeadingParts(){return new FrameworkElement[]{headingButton,headingChevron,headingHover,headingSlot,sizes};}
     internal FrameworkElement[][] ToolbarSplitParts(){return new[]{new FrameworkElement[]{headingHover,headingButton,headingChevron},new FrameworkElement[]{saveHover,saveMain,saveChevron},new FrameworkElement[]{colorHover,colorMain,colorArrow},new FrameworkElement[]{listHover,listButton,listChevron}};}
@@ -35,6 +35,7 @@ public partial class MainWindow {
     internal void ToolbarShotState(){preview.IsChecked=true;OpenSearch(true);ToolbarHeadingLevel(1);boldButton.Tag="Active";ToolbarSizeCaption("32 px");}
     internal DependencyObject[] ToolbarTextRoots(){return new DependencyObject[]{root.Children[0],documentTabs,ribbonHost,tableToolsHost,searchHost,statusBar,saveMenu,headingMenu,colorPopup.Child};}
     internal void ToolbarSearchPrefillCheck(){
+        EnsureSearchBuilt();
         SetText("selected sample");SetMode(true);source.Select(0,8);query.Text="";OpenSearch(false);
         if(query.Text!="")throw new InvalidOperationException("Search must not pre-fill from the selection");
         source.Select(0,0);query.Text="kept query";OpenSearch(true);if(query.Text!="kept query")throw new InvalidOperationException("Opening search replaced an unselected query");
@@ -80,6 +81,7 @@ public partial class MainWindow {
         var holder=new ContentControl {Content=root,FontFamily=Ui.LabelFamily};holder.SetResourceReference(Control.ForegroundProperty,"Ink");return holder;
     }
     internal FrameworkElement ToolbarShotPrepare(bool darkMode){
+        EnsureTableToolsBuilt();
         SetDark(darkMode);
         SetMode(true);
         tableToolsHost.Visibility=Visibility.Visible;foreach(var action in tableActions)action.Visibility=Visibility.Visible;if(tableAlignDivider!=null)tableAlignDivider.Visibility=Visibility.Visible;

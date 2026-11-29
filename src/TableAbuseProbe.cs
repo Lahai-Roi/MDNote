@@ -597,7 +597,7 @@ internal static class TableAbuseProbe {
             DetachChanges(window);
             Invoke(window, "FlushDocumentChanges");
             Set(window, "documentOperationBusy", false);
-            Set(window, "saved", Prop<string>(window, "text"));
+            Set(window, "saved", Prop<string>(window, "text")); Set(window, "savedTextMode", Prop<bool>(window, "PlainText"));
             Set(window, "recoveredDocument", false);
             window.Close();
         } catch (Exception) { }

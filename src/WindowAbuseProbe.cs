@@ -449,6 +449,7 @@ internal static class WindowAbuseProbe {
                 SetTabField(tab,"Recovered",false);
             }
             SetField(window,"saved",text);
+            SetField(window,"savedTextMode",Prop<bool>(window,"PlainText"));
             SetField(window,"recoveredDocument",false);
         } catch (Exception) { }
     }
@@ -598,7 +599,9 @@ internal static class WindowAbuseProbe {
     }
     static bool TabDirty(MainWindow window,object tab) {
         if (Object.ReferenceEquals(tab,ActiveDocument(window))) return Prop<bool>(window,"HasUnsavedChanges");
-        return (bool)TabField(tab,"Recovered")||!String.Equals(TabString(tab,"Text"),TabString(tab,"Saved"),StringComparison.Ordinal);
+        bool? mode=(bool?)TabField(tab,"TextMode");
+        bool plain=mode.HasValue?mode.Value:String.Equals(Path.GetExtension(TabString(tab,"Path")),".txt",StringComparison.OrdinalIgnoreCase);
+        return (bool)TabField(tab,"Recovered")||plain!=(bool)TabField(tab,"SavedTextMode")||!String.Equals(TabString(tab,"Text"),TabString(tab,"Saved"),StringComparison.Ordinal);
     }
     static WinSnapshot Snap(MainWindow window) {
         var snap=new WinSnapshot();
@@ -701,10 +704,11 @@ internal static class WindowAbuseProbe {
         Check("buffer:mirror",step,String.Equals(buffer,mirror,StringComparison.Ordinal),"text mirror equals the buffer",Diff(buffer,mirror));
         string saved=(string)FieldObject(window,"saved");
         bool recovered=FieldBool(window,"recoveredDocument");
+        bool modeDirty=Prop<bool>(window,"PlainText")!=FieldBool(window,"savedTextMode");
         bool dirty=Prop<bool>(window,"HasUnsavedChanges");
-        bool want=recovered||!String.Equals(buffer,saved,StringComparison.Ordinal);
+        bool want=recovered||modeDirty||!String.Equals(buffer,saved,StringComparison.Ordinal);
         Check("dirty:buffer",step,dirty==want,"dirty flag follows the buffer vs saved","dirty="+dirty+", want="+want+
-            ", bufferLen="+buffer.Length+", savedLen="+saved.Length+", recovered="+recovered);
+            ", bufferLen="+buffer.Length+", savedLen="+saved.Length+", recovered="+recovered+", modeDirty="+modeDirty);
     }
     static void CheckDirtyMarkers(MainWindow window,string step) {
         bool dirty=Prop<bool>(window,"HasUnsavedChanges");
@@ -862,7 +866,9 @@ internal static class WindowAbuseProbe {
         text.Append(",preview=").Append(Field<CheckBox>(window,"preview").IsChecked==true);
         text.Append(",outline=").Append(Field<TreeView>(window,"outline").Visibility==Visibility.Visible);
         text.Append(",search=").Append(Field<Border>(window,"searchHost").Visibility==Visibility.Visible);
-        text.Append(",replace=").Append(Field<StackPanel>(window,"replaceRow").Visibility==Visibility.Visible);
+        // 2.6.0: the find bar's inside is built on first use (EnsureSearchBuilt), so replaceRow is null until then.
+        StackPanel replaceRow=Field<StackPanel>(window,"replaceRow");
+        text.Append(",replace=").Append(replaceRow!=null&&replaceRow.Visibility==Visibility.Visible);
         text.Append(",font=").Append(((double)FieldObject(window,"fontSize")).ToString("R",CultureInfo.InvariantCulture));
         text.Append(",custom=").Append(((System.Windows.Media.Color?)FieldObject(window,"customColor")).HasValue);
         text.Append(",docs=").Append(Documents(window).Count).Append('@').Append(Tabs(window).SelectedIndex);
@@ -1918,6 +1924,7 @@ internal static class WindowAbuseProbe {
             Call(window,"CreateTab");
             Call(window,"SetText",new object[] {"F text mode body\n"});
             SetField(window,"textMode",true);
+            SetField(window,"savedTextMode",true);
             Call(window,"Render");
             Call(window,"SetMode",new object[] {true});
             SetField(window,"saved",Buffer(window));
@@ -2420,6 +2427,7 @@ internal static class WindowAbuseProbe {
         Check("shortcut:effect",id,!String.Equals(Buffer(window),table,StringComparison.Ordinal),
             "the table shortcut changes the table","text=["+OneLine(Buffer(window))+"]");
         ResetBaseline(window,table,caret);
+        Call(window,"EnsureTableToolsBuilt");
         var actions=FieldObject(window,"tableActions") as IList;
         var button=actions==null||action>=actions.Count?null:actions[action] as Button;
         RunStep("shortcut:"+id+":toolbar",delegate { Press(button); Pump(); });
@@ -3023,6 +3031,129 @@ internal static class WindowAbuseProbe {
     }
 
     // ---------------------------------------------------------------- window scenario
+    static Button FindDefaultButton(DependencyObject root) {
+        return FindDefaultButton(root,new HashSet<DependencyObject>());
+    }
+    static Button FindDefaultButton(DependencyObject root,HashSet<DependencyObject> visited) {
+        if (root==null||!visited.Add(root)) return null;
+        var button=root as Button;
+        if (button!=null&&button.IsDefault) return button;
+        if (root is System.Windows.Media.Visual||root is System.Windows.Media.Media3D.Visual3D) {
+            int count=System.Windows.Media.VisualTreeHelper.GetChildrenCount(root);
+            for (int i=0;i<count;i++) {
+                Button found=FindDefaultButton(System.Windows.Media.VisualTreeHelper.GetChild(root,i),visited);
+                if (found!=null) return found;
+            }
+        }
+        if (root is FrameworkElement||root is FrameworkContentElement) {
+            foreach (object child in LogicalTreeHelper.GetChildren(root)) {
+                var dep=child as DependencyObject;
+                if (dep==null) continue;
+                Button found=FindDefaultButton(dep,visited);
+                if (found!=null) return found;
+            }
+        }
+        return null;
+    }
+    static ModalResult DriveInputPrompt(MainWindow owner,Action open,Action onOpenWhileModal,string acceptText) {
+        return DriveModal(owner,open,onOpenWhileModal,delegate(Window modal) {
+            if (acceptText!=null) {
+                var panel=modal.Content as StackPanel;
+                var box=panel!=null&&panel.Children.Count>0?panel.Children[0] as TextBox:null;
+                if (box!=null) box.Text=acceptText;
+                modal.DialogResult=true;
+            } else {
+                modal.Close();
+            }
+        });
+    }
+    static void CloseStrayModals(MainWindow owner,Window known) {
+        if (known!=null) {
+            try { if (known.IsLoaded||known.IsVisible) known.Close(); } catch (Exception) { }
+        }
+        if (Application.Current==null) return;
+        var open=new List<Window>();
+        foreach (Window candidate in Application.Current.Windows) open.Add(candidate);
+        for (int i=0;i<open.Count;i++) {
+            Window candidate=open[i];
+            if (Object.ReferenceEquals(candidate,owner)||candidate is MainWindow) continue;
+            try { if (candidate.IsLoaded||candidate.IsVisible) candidate.Close(); } catch (Exception) { }
+        }
+    }
+    static ModalResult DriveModal(MainWindow owner,Action open,Action onOpenWhileModal,Action<Window> finishModal) {
+        var result=new ModalResult();
+        int stage=0,ticks=0;
+        bool callbackRan=false;
+        DispatcherTimer timer=null;
+        timer=new DispatcherTimer(DispatcherPriority.Background);
+        timer.Interval=TimeSpan.FromMilliseconds(30);
+        timer.Tick+=delegate {
+            ticks++;
+            Window modal=null;
+            try {
+                if (Application.Current==null) return;
+                foreach (Window candidate in Application.Current.Windows) {
+                    if (Object.ReferenceEquals(candidate,owner)||candidate is MainWindow) continue;
+                    if (!candidate.IsLoaded||!candidate.IsVisible) continue;
+                    modal=candidate;
+                    break;
+                }
+                if (modal!=null) {
+                    if (!result.Saw) {
+                        result.Saw=true;
+                        result.Title=modal.Title;
+                    }
+                    if (stage==0) {
+                        stage=1;
+                        if (onOpenWhileModal!=null&&!callbackRan) {
+                            callbackRan=true;
+                            onOpenWhileModal();
+                        }
+                        return;
+                    }
+                    if (stage==1) {
+                        stage=2;
+                        if (finishModal!=null) finishModal(modal);
+                        else modal.Close();
+                        if (!modal.IsVisible) {
+                            result.Closed=true;
+                            timer.Stop();
+                        }
+                        return;
+                    }
+                    stage++;
+                    if (stage>=6) {
+                        if (result.Error==null) result.Error="modal did not close after finishModal";
+                        CloseStrayModals(owner,modal);
+                        result.Closed=!modal.IsVisible;
+                        timer.Stop();
+                    }
+                } else if (stage>=2) {
+                    result.Closed=true;
+                    timer.Stop();
+                } else if (ticks>60) {
+                    CloseStrayModals(owner,null);
+                    timer.Stop();
+                }
+            } catch (Exception ex) {
+                result.Error=ExceptionText(ex);
+                CloseStrayModals(owner,modal);
+                timer.Stop();
+            }
+        };
+        timer.Start();
+        try {
+            open();
+        } catch (Exception ex) {
+            result.Error=ExceptionText(ex);
+        } finally {
+            timer.Stop();
+        }
+        if (result.Saw&&!result.Closed) {
+            for (int i=0;i<10&&!result.Closed;i++) PumpMs(30);
+        }
+        return result;
+    }
     static void ScenarioWindows() {
         currentMode="live";
         MainWindow first=null,second=null,closer=null;
@@ -3187,6 +3318,299 @@ internal static class WindowAbuseProbe {
                 } finally {
                     CloseQuiet(holder);
                     CloseQuiet(receiver);
+                }
+            });
+
+            // Item 2: Ctrl+K (Input) / image / colour prompts hold the document-dialog guard so
+            // Explorer-forwarded opens wait until the prompt finishes, and bind the originating tab
+            // + document + selection before the prompt so a stale target drops instead of editing B.
+            MainWindow promptWin=NewWindow(900,700);
+            try {
+                object originTab=null,otherTab=null;
+                string originBefore="",otherBefore="";
+                RunStep("windows:prompt-defers-dispatch",delegate {
+                    Call(promptWin,"SetLiveMode",new object[] {true});
+                    Call(promptWin,"SetText",new object[] {"Click word\n"});
+                    Call(promptWin,"SetMode",new object[] {true});
+                    SetField(promptWin,"saved",Buffer(promptWin));
+                    Pump();
+                    Select(promptWin,6,4);
+                    originTab=ActiveDocument(promptWin);
+                    bool sawGuard=false,openedWhileModal=false;
+                    SetActivationWindow(promptWin);
+                    ModalResult modal=DriveInputPrompt(promptWin,
+                        delegate { Call(promptWin,"InsertLink"); },
+                        delegate {
+                            sawGuard=MainWindow.HasOpenDocumentDialog(Application.Current);
+                            DispatchFiles(new string[] {fixtureC});
+                            openedWhileModal=Documents(promptWin).Count>1||!Object.ReferenceEquals(ActiveDocument(promptWin),originTab);
+                        },
+                        "https://example.org/prompt-a");
+                    Pump();
+                    string originAfter=TabBufferFor(promptWin,originTab);
+                    object secondTab=Documents(promptWin).Count>1?Documents(promptWin)[1]:null;
+                    string secondAfter=secondTab==null?"":TabBufferFor(promptWin,secondTab);
+                    otherTab=secondTab;
+                    otherBefore=secondAfter;
+                    Check("window:prompt-dispatch","windows:prompt-defers-dispatch",
+                        modal.Saw&&modal.Closed&&modal.Error==null&&sawGuard&&!openedWhileModal&&
+                        Documents(promptWin).Count==2&&
+                        originAfter.IndexOf("https://example.org/prompt-a",StringComparison.Ordinal)>=0&&
+                        secondAfter.IndexOf("prompt-a",StringComparison.Ordinal)<0&&
+                        secondAfter.IndexOf("Gamma paragraph",StringComparison.Ordinal)>=0,
+                        "link prompt defers Explorer opens, applies URL to origin tab, then opens forwarded file",
+                        "saw="+modal.Saw+", closed="+modal.Closed+", err="+OneLine(modal.Error)+", guard="+sawGuard+
+                        ", earlyOpen="+openedWhileModal+", docs="+Documents(promptWin).Count+
+                        ", origin=["+OneLine(originAfter)+"], second=["+OneLine(secondAfter)+"]");
+                });
+
+                // Defense-in-depth: if the active tab still switches while the prompt is open,
+                // accept drops the stale target instead of writing into the newly active tab.
+                RunStep("windows:prompt-target-stale",delegate {
+                    SelectTab(promptWin,0); Pump();
+                    Call(promptWin,"SetText",new object[] {"First word\n"});
+                    Call(promptWin,"SetMode",new object[] {true});
+                    SetField(promptWin,"saved",Buffer(promptWin));
+                    Pump();
+                    Select(promptWin,6,4);
+                    originBefore=TabBufferFor(promptWin,originTab);
+                    ModalResult stale=DriveInputPrompt(promptWin,
+                        delegate { Call(promptWin,"InsertLink"); },
+                        delegate { SelectTab(promptWin,1); },
+                        "https://example.org/stale-wrong-tab");
+                    Pump();
+                    bool linkDropped=stale.Saw&&stale.Closed&&stale.Error==null&&
+                        Object.ReferenceEquals(ActiveDocument(promptWin),otherTab)&&
+                        String.Equals(TabBufferFor(promptWin,otherTab),otherBefore,StringComparison.Ordinal)&&
+                        String.Equals(TabBufferFor(promptWin,originTab),originBefore,StringComparison.Ordinal);
+                    // The image and colour prompts always capture a target first (LiveImage, DocumentColor); a null
+                    // target is the drop path's own "current tab" call, so the capture must come from an editable tab B.
+                    Call(promptWin,"SetMode",new object[] {true}); Pump();
+                    object capturedB=Call(promptWin,"CaptureLivePromptTarget");
+                    SelectTab(promptWin,0); Pump();
+                    bool imgDropped=capturedB!=null&&!(bool)Call(promptWin,"InsertLiveImageFileOnTarget",new object[] {Path.Combine(fixturesDir,"missing-image.png"),capturedB});
+                    bool colorDropped=!(bool)Call(promptWin,"LiveColorOnTarget",new object[] {capturedB,System.Windows.Media.Colors.Red});
+                    bool untouched=String.Equals(Buffer(promptWin),originBefore,StringComparison.Ordinal)&&
+                        String.Equals(TabBufferFor(promptWin,otherTab),otherBefore,StringComparison.Ordinal);
+                    Check("window:prompt-target-drop","windows:prompt-target-stale",
+                        linkDropped&&imgDropped&&colorDropped&&untouched,
+                        "stale prompt targets (link/image/color) drop silently when the active tab changed",
+                        "linkDropped="+linkDropped+", imgDropped="+imgDropped+", colorDropped="+colorDropped+
+                        ", origin=["+OneLine(Buffer(promptWin))+"], other=["+OneLine(TabBufferFor(promptWin,otherTab))+"]");
+                });
+
+                // Finding A: Ctrl+K with a pending IME commit in Tab A parks RunAfterCompositionOrNow.
+                // If the user switches to Tab B before it fires (or switches away and returns before
+                // the 500 ms timer), the stale shortcut never opens on Tab B or later on Tab A.
+                RunStep("windows:ime-parked-shortcut",delegate {
+                    Func<bool> oldKeyFocus=MainWindow.KeyboardCommandFocus;
+                    ModifierKeys? oldMods=MainWindow.ShortcutModifiersProbe;
+                    SourceEditor ed0=Source(promptWin);
+                    bool sawStrayModal=false;
+                    DispatcherTimer strayGuard=new DispatcherTimer(DispatcherPriority.Background);
+                    strayGuard.Interval=TimeSpan.FromMilliseconds(25);
+                    strayGuard.Tick+=delegate {
+                        if (Application.Current==null) return;
+                        foreach (Window candidate in Application.Current.Windows) {
+                            if (Object.ReferenceEquals(candidate,promptWin)||candidate is MainWindow) continue;
+                            if (!candidate.IsLoaded) continue;
+                            sawStrayModal=true;
+                            try { candidate.Close(); } catch (Exception) { }
+                        }
+                    };
+                    strayGuard.Start();
+                    try {
+                        MainWindow.KeyboardCommandFocus=delegate { return true; };
+                        MainWindow.ShortcutModifiersProbe=ModifierKeys.Control;
+                        ed0.SimulateImeCommit(1);
+                        RaiseKey(promptWin,Key.K);
+                        MethodInfo runParked=typeof(SourceEditor).GetMethod("RunParked",Members);
+                        if (runParked!=null) runParked.Invoke(ed0,null);
+                        SelectTab(promptWin,1);
+                        PumpMs(120);
+
+                        SelectTab(promptWin,0); Pump();
+                        ed0.ResetCompositionSimulation();
+                        ed0.SimulateImeCommit(1);
+                        RaiseKey(promptWin,Key.K);
+                        SelectTab(promptWin,1); Pump();
+                        SelectTab(promptWin,0); PumpMs(560);
+                    } finally {
+                        strayGuard.Stop();
+                        if (ed0!=null) ed0.ResetCompositionSimulation();
+                        MainWindow.KeyboardCommandFocus=oldKeyFocus;
+                        MainWindow.ShortcutModifiersProbe=oldMods;
+                    }
+                    Check("window:ime-parked-shortcut","windows:ime-parked-shortcut",
+                        !sawStrayModal&&
+                        String.Equals(TabBufferFor(promptWin,originTab),originBefore,StringComparison.Ordinal)&&
+                        String.Equals(TabBufferFor(promptWin,otherTab),otherBefore,StringComparison.Ordinal),
+                        "a pending-IME Ctrl+K shortcut parked on Tab A drops after a tab switch (immediate and after A->B->A)",
+                        "strayModal="+sawStrayModal+", origin=["+OneLine(TabBufferFor(promptWin,originTab))+"]");
+                });
+
+                // Finding B: custom table prompt binds target before dialog, drops on tab switch, and
+                // applies at the pre-dialog caret on accept while staying untouched on cancel.
+                RunStep("windows:table-prompt-target",delegate {
+                    SelectTab(promptWin,0); Pump();
+                    Select(promptWin,6,4);
+                    ModalResult tableStale=DriveModal(promptWin,
+                        delegate { Call(promptWin,"ShowCustomTable"); },
+                        delegate { SelectTab(promptWin,1); },
+                        delegate(Window tableModal) {
+                            Button insertBtn=FindDefaultButton(tableModal);
+                            if (insertBtn!=null) Press(insertBtn); else tableModal.Close();
+                        });
+                    Pump();
+                    bool tableDropped=tableStale.Saw&&tableStale.Closed&&tableStale.Error==null&&
+                        Object.ReferenceEquals(ActiveDocument(promptWin),otherTab)&&
+                        String.Equals(TabBufferFor(promptWin,otherTab),otherBefore,StringComparison.Ordinal)&&
+                        String.Equals(TabBufferFor(promptWin,originTab),originBefore,StringComparison.Ordinal);
+
+                    SelectTab(promptWin,0); Pump();
+                    Select(promptWin,0,0);
+                    ModalResult tableCancel=DriveModal(promptWin,
+                        delegate { Call(promptWin,"ShowCustomTable"); },
+                        null,
+                        delegate(Window tableModal) { tableModal.Close(); });
+                    Pump();
+                    bool tableCancelled=tableCancel.Saw&&tableCancel.Closed&&tableCancel.Error==null&&
+                        String.Equals(Buffer(promptWin),originBefore,StringComparison.Ordinal);
+
+                    ModalResult tableAccept=DriveModal(promptWin,
+                        delegate { Call(promptWin,"ShowCustomTable"); },
+                        null,
+                        delegate(Window tableModal) {
+                            Button insertBtn=FindDefaultButton(tableModal);
+                            if (insertBtn!=null) Press(insertBtn); else tableModal.Close();
+                        });
+                    Pump();
+                    string afterTableA=TabBufferFor(promptWin,originTab);
+                    string afterTableB=TabBufferFor(promptWin,otherTab);
+                    bool originHasTable=afterTableA.IndexOf("| 제목1 | 제목2 | 제목3 |",StringComparison.Ordinal)>=0&&
+                        afterTableA.IndexOf("|---|---|---|",StringComparison.Ordinal)>=0;
+                    Check("window:table-prompt-target","windows:table-prompt-target",
+                        tableDropped&&tableCancelled&&tableAccept.Saw&&tableAccept.Closed&&tableAccept.Error==null&&
+                        originHasTable&&
+                        String.Equals(afterTableB,otherBefore,StringComparison.Ordinal),
+                        "custom table prompt drops on tab switch, leaves buffer untouched on cancel, and inserts in origin tab on accept",
+                        "dropped="+tableDropped+", cancelled="+tableCancelled+", accepted="+(tableAccept.Saw&&tableAccept.Closed)+
+                        ", err="+OneLine(tableStale.Error)+"/"+OneLine(tableCancel.Error)+"/"+OneLine(tableAccept.Error)+
+                        ", originHasTable="+originHasTable+", origin=["+OneLine(afterTableA)+"]");
+                });
+            } finally {
+                SetActivationWindow(null);
+                try { ClearSaveChoices(promptWin); SaveChoices(promptWin,Documents(promptWin).Count,MainWindow.SaveChoice.Discard); } catch (Exception) { }
+                CloseQuiet(promptWin);
+            }
+
+            // Neon #13 + Item 4: unguarded modal dialogs (e.g. ShowAbout) now route through RunModalDialog,
+            // deferring Explorer activation until closed; and every RunModalDialog path restores depth to 0.
+            RunStep("windows:modal-about-defers-dispatch",delegate {
+                MainWindow aboutWin=NewWindow(900,700);
+                try {
+                    Call(aboutWin,"SetText",new object[] {"About guard check\n"});
+                    Call(aboutWin,"SetMode",new object[] {true});
+                    SetField(aboutWin,"saved",Buffer(aboutWin));
+                    Pump();
+                    bool sawGuard=false,openedWhileModal=false;
+                    string modalDeferredFile=WriteFixture("modal-deferred.md","# Modal deferred open\n\nOpened after dialog closes.\n");
+                    SetActivationWindow(aboutWin);
+                    ModalResult aboutModal=DriveModal(aboutWin,
+                        delegate { Call(aboutWin,"ShowAbout"); },
+                        delegate {
+                            sawGuard=MainWindow.HasOpenDocumentDialog(Application.Current);
+                            DispatchFiles(new string[] {modalDeferredFile});
+                            openedWhileModal=Documents(aboutWin).Count>1;
+                        },
+                        delegate(Window dialogWindow) { dialogWindow.Close(); });
+                    Pump();
+                    bool openedAfterClose=Documents(aboutWin).Count==2&&aboutWin.DocumentDialogDepth==0&&!MainWindow.HasOpenDocumentDialog(Application.Current);
+                    Check("window:modal-dialog-guard","windows:modal-about-defers-dispatch",
+                        aboutModal.Saw&&aboutModal.Closed&&aboutModal.Error==null&&sawGuard&&!openedWhileModal&&openedAfterClose,
+                        "ShowAbout holds DocumentDialog guard during ShowDialog, defers DispatchFiles, then flushes cleanly",
+                        "saw="+aboutModal.Saw+", closed="+aboutModal.Closed+", err="+OneLine(aboutModal.Error)+
+                        ", sawGuard="+sawGuard+", openedWhileModal="+openedWhileModal+", docsAfter="+Documents(aboutWin).Count+
+                        ", depthAfter="+aboutWin.DocumentDialogDepth);
+                } finally {
+                    SetActivationWindow(null);
+                    try { ClearSaveChoices(aboutWin); SaveChoices(aboutWin,Documents(aboutWin).Count,MainWindow.SaveChoice.Discard); } catch (Exception) { }
+                    CloseQuiet(aboutWin);
+                }
+            });
+
+            RunStep("windows:modal-dialog-depth-guard",delegate {
+                MainWindow depthWin=NewWindow(900,700);
+                try {
+                    Call(depthWin,"SetText",new object[] {"Tab 1\n"});
+                    Call(depthWin,"CreateTab");
+                    Call(depthWin,"SetText",new object[] {"Tab 2\n"});
+                    Pump();
+                    SelectTab(depthWin,0);
+                    Pump();
+
+                    int sawDepthNormal=-1;
+                    int normalVal=depthWin.RunModalDialog<int>(delegate { sawDepthNormal=depthWin.DocumentDialogDepth; return 42; });
+                    bool normalOk=normalVal==42&&sawDepthNormal==1&&depthWin.DocumentDialogDepth==0;
+
+                    int sawDepthAction=-1;
+                    depthWin.RunModalDialog(delegate { sawDepthAction=depthWin.DocumentDialogDepth; });
+                    bool actionOk=sawDepthAction==1&&depthWin.DocumentDialogDepth==0;
+
+                    int sawDepthEarly=-1;
+                    bool earlyResult=depthWin.RunModalDialog<bool>(delegate { sawDepthEarly=depthWin.DocumentDialogDepth; return false; });
+                    bool earlyOk=!earlyResult&&sawDepthEarly==1&&depthWin.DocumentDialogDepth==0;
+
+                    int sawDepthThrow=-1;
+                    bool caughtSync=false;
+                    try {
+                        depthWin.RunModalDialog<int>(delegate { sawDepthThrow=depthWin.DocumentDialogDepth; throw new InvalidOperationException("stub error"); });
+                    } catch (InvalidOperationException) { caughtSync=true; }
+                    bool throwOk=caughtSync&&sawDepthThrow==1&&depthWin.DocumentDialogDepth==0;
+
+                    int nestedOuter1=-1,nestedInner=-1,nestedOuter2=-1;
+                    bool caughtNested=false;
+                    depthWin.RunModalDialog(delegate {
+                        nestedOuter1=depthWin.DocumentDialogDepth;
+                        try {
+                            depthWin.RunModalDialog<int>(delegate { nestedInner=depthWin.DocumentDialogDepth; throw new InvalidOperationException("inner"); });
+                        } catch (InvalidOperationException) { caughtNested=true; }
+                        nestedOuter2=depthWin.DocumentDialogDepth;
+                    });
+                    bool nestedOk=caughtNested&&nestedOuter1==1&&nestedInner==2&&nestedOuter2==1&&depthWin.DocumentDialogDepth==0;
+
+                    string keptTab=depthWin.RunModalDialog<string>(delegate { return "kept"; },true);
+                    string switchedTab=depthWin.RunModalDialog<string>(delegate { SelectTab(depthWin,1); return "stale"; },true);
+                    bool sameTabOk=keptTab=="kept"&&switchedTab==null&&depthWin.DocumentDialogDepth==0;
+
+                    int asyncSawOk=-1,asyncSawErr=-1;
+                    System.Threading.Tasks.Task<string> asyncOkTask=depthWin.RunModalDialogAsync<string>(async delegate {
+                        asyncSawOk=depthWin.DocumentDialogDepth;
+                        await System.Threading.Tasks.Task.Delay(10);
+                        return depthWin.DocumentDialogDepth==1?"ok":"bad";
+                    });
+                    var asyncWait=Stopwatch.StartNew();
+                    while (!asyncOkTask.IsCompleted&&asyncWait.ElapsedMilliseconds<4000) { Thread.Sleep(10); Pump(); }
+                    bool asyncNormalOk=asyncOkTask.IsCompleted&&!asyncOkTask.IsFaulted&&asyncOkTask.Result=="ok"&&asyncSawOk==1&&depthWin.DocumentDialogDepth==0;
+
+                    System.Threading.Tasks.Task<bool> asyncThrowTask=depthWin.RunModalDialogAsync<bool>(async delegate {
+                        asyncSawErr=depthWin.DocumentDialogDepth;
+                        await System.Threading.Tasks.Task.Delay(10);
+                        throw new InvalidOperationException("async stub");
+                    });
+                    asyncWait.Restart();
+                    while (!asyncThrowTask.IsCompleted&&asyncWait.ElapsedMilliseconds<4000) { Thread.Sleep(10); Pump(); }
+                    bool asyncThrowOk=asyncThrowTask.IsFaulted&&asyncSawErr==1&&depthWin.DocumentDialogDepth==0;
+
+                    Check("window:modal-dialog-depth","windows:modal-dialog-depth-guard",
+                        normalOk&&actionOk&&earlyOk&&throwOk&&nestedOk&&sameTabOk&&asyncNormalOk&&asyncThrowOk,
+                        "every RunModalDialog / RunModalDialogAsync path restores DocumentDialogDepth to 0",
+                        "normal="+normalOk+" action="+actionOk+" early="+earlyOk+" throw="+throwOk+
+                        " nested="+nestedOk+" sameTab="+sameTabOk+" asyncOk="+asyncNormalOk+" asyncThrow="+asyncThrowOk+
+                        " depth="+depthWin.DocumentDialogDepth);
+                } finally {
+                    try { ClearSaveChoices(depthWin); SaveChoices(depthWin,Documents(depthWin).Count,MainWindow.SaveChoice.Discard); } catch (Exception) { }
+                    CloseQuiet(depthWin);
                 }
             });
 

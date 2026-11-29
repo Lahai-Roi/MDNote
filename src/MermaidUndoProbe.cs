@@ -93,7 +93,7 @@ internal static class MermaidUndoProbe {
     }
     static void CloseWindow(MainWindow window){
         if(window==null)return;
-        try{window.FlushDocumentChanges();window.saved=window.text;window.recoveredDocument=false;window.CaptureTab();foreach(var document in window.documents){document.Saved=document.Text;document.Recovered=false;}window.Close();}catch(Exception){}
+        try{window.FlushDocumentChanges();window.saved=window.text;window.savedTextMode=window.PlainText;window.recoveredDocument=false;window.CaptureTab();foreach(var document in window.documents){document.Saved=document.Text;document.Recovered=false;}window.Close();}catch(Exception){}
     }
     static void MoveCaret(MainWindow window,int line,int column){
         TextDocument document=window.source.Document;

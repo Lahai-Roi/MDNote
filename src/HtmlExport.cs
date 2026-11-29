@@ -34,7 +34,7 @@ public partial class MainWindow {
     /* Save As, HTML file type (SaveAsync): converts the open document on a worker thread behind the wait
        cursor and writes target. Nothing is shown after a success; a failure shows the one error box the
        save paths use and sets LastSaveFailure/LastSaveReported. The document itself is not touched. */
-    async System.Threading.Tasks.Task ExportHtmlToAsync(string target){
+    async System.Threading.Tasks.Task ExportHtmlToAsync(string target,string expectedVersion=null){
         if(htmlExporting)return;
         string markdown=text;bool plain=PlainText;string documentPath=DocumentBasePath();
         string lang=language,label=T("[이미지: ");
@@ -44,8 +44,10 @@ public partial class MainWindow {
         try{
             await System.Threading.Tasks.Task.Run(delegate{
                 string html=HtmlExporter.Convert(markdown,documentPath,target,lang,label,plain);
-                HtmlExporter.WriteFile(target,html);
+                HtmlExporter.WriteFile(target,html,expectedVersion);
             });
+        }catch(SaveConflictException){
+            throw;
         }catch(Exception ex){
             LastSaveReported=true;LastSaveFailure=T("HTML 파일을 저장하지 못했습니다.\n")+ex.Message;
             if(!Program.IsSelfTest){EnsureVisibleForeground();MessageBox.Show(this,LastSaveFailure,"MDNote");}
@@ -89,7 +91,7 @@ internal static class HtmlExporter {
         ".table-wrap{overflow-x:auto;margin:.6em 0 1em}\n"+
         "table{border-collapse:collapse}\n"+
         "th,td{border:1px solid #c5ccd6;padding:6px 10px;text-align:left;vertical-align:top}\n"+
-        "th{background:#eef1f5}\n"+
+        "th,thead td{background:#eef1f5}\n"+
         "img{max-width:min(100%,700px);max-height:700px}img:not([height]){height:auto}img[height]:not([width]){width:auto}\n"+
         "kbd{font-family:Consolas,monospace;background:#eef0f3;border:1px solid #bac1ca;border-radius:3px}small{font-size:.85em}sup,sub{font-size:.75em}abbr,dfn{text-decoration:underline dotted}tt,samp,var{font-family:Consolas,monospace;background:#eef0f3}\n"+
         "hr{border:0;border-top:1px solid #d9dde3;margin:1.6em 0}\n"+
@@ -154,7 +156,50 @@ internal static class HtmlExporter {
     }
     // UTF-8 without a BOM: the <meta charset> says UTF-8 and a BOM would only show in some mail clients.
     internal static byte[] Encode(string html){return new UTF8Encoding(false).GetBytes(html);}
-    internal static void WriteFile(string path,string html){File.WriteAllBytes(path,Encode(html));}
+    internal static Action<string> WriteObserver=null;
+    internal static void WriteFile(string path,string html){WriteFile(path,html,null);}
+    internal static void WriteFile(string path,string html,string expectedVersion){
+        string full=Path.GetFullPath(path);
+        ValidateExportTarget(full,expectedVersion);
+        string dir=Path.GetDirectoryName(full);
+        string temp=Path.Combine(dir,".mdnote-html-"+Guid.NewGuid().ToString("N")+".tmp");
+        byte[] bytes=Encode(html);
+        try{
+            using(var stream=new FileStream(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None,65536,FileOptions.SequentialScan)){
+                int split=bytes.Length>1?bytes.Length/2:bytes.Length;
+                if(split>0)stream.Write(bytes,0,split);
+                if(Program.IsSelfTest&&WriteObserver!=null)WriteObserver("writing-temp");
+                if(bytes.Length>split)stream.Write(bytes,split,bytes.Length-split);
+                stream.Flush(true);
+            }
+            if(Program.IsSelfTest&&WriteObserver!=null)WriteObserver("durable-temp");
+            ValidateExportTarget(full,expectedVersion);
+            if(String.Equals(expectedVersion,"missing",StringComparison.Ordinal)){
+                if(Program.IsSelfTest&&WriteObserver!=null)WriteObserver("before-move");
+                try{File.Move(temp,full);}
+                catch(IOException){
+                    if(File.Exists(full)){
+                        string actual=null;
+                        try{actual=FileVersion.Read(full);}catch(Exception){}
+                        throw new SaveConflictException(MainWindow.TranslatedText(MainWindow.SavedLanguage(),"파일을 연 뒤 다른 창이나 프로그램에서 내용이 변경되었습니다. 다른 이름으로 저장하여 두 버전을 보존해 주세요."),actual);
+                    }
+                    throw;
+                }
+            }else if(File.Exists(full))File.Replace(temp,full,null);
+            else File.Move(temp,full);
+            if(Program.IsSelfTest&&WriteObserver!=null)WriteObserver("committed");
+        }finally{
+            try{if(File.Exists(temp))using(new FileStream(temp,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete,1,FileOptions.DeleteOnClose)){}}
+            catch(IOException){}
+            catch(UnauthorizedAccessException){}
+        }
+    }
+    static void ValidateExportTarget(string full,string expectedVersion){
+        if(expectedVersion==null)return;
+        string actual=FileVersion.Read(full);
+        if(!String.Equals(actual,expectedVersion,StringComparison.Ordinal))
+            throw new SaveConflictException(MainWindow.TranslatedText(MainWindow.SavedLanguage(),"파일을 연 뒤 다른 창이나 프로그램에서 내용이 변경되었습니다. 다른 이름으로 저장하여 두 버전을 보존해 주세요."),actual);
+    }
 
     // One heading row of the in-page [TOC]: the id WriteHeading gave it (identical in the trial
     // pass that collects the rows and in the real render, which assigns ids in document order)
@@ -248,37 +293,23 @@ internal static class HtmlExporter {
         }
     }
 
-    // ---- backslash escapes (copied from Markdown.ProtectEscapes/RestoreEscapes: that class owns
-    // WPF statics, this file stays free of them) ----
-    const string EscapablePunctuation="!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
-    internal static string ProtectEscapes(string value){
-        if(value.IndexOf('\\')<0)return value;
-        var result=new StringBuilder(value.Length);
-        for(int i=0;i<value.Length;i++){char c=value[i];if(c=='\\'&&i+1<value.Length){int index=EscapablePunctuation.IndexOf(value[i+1]);if(index>=0){result.Append((char)(0xE000+index));i++;continue;}}result.Append(c);}
-        return result.ToString();
-    }
-    static string RestoreEscapes(string value){return RestoreEscapeMarks(value,false);}
-    static string RestoreCodeEscapes(string value){return RestoreEscapeMarks(value,true);}
-    static string RestoreEscapeMarks(string value,bool code){
-        bool marked=false;foreach(char c in value)if(c>=0xE000&&c<=0xE01F){marked=true;break;}
-        if(!marked)return value;
-        var result=new StringBuilder(value.Length+8);
-        for(int i=0;i<value.Length;i++){char c=value[i];if(c>=0xE000&&c<=0xE01F){if(code)result.Append('\\');result.Append(EscapablePunctuation[c-0xE000]);}else result.Append(c);}
-        return result.ToString();
-    }
+    // ---- backslash escapes (delegated to MarkdownPlainText's single WPF-free reversible codec) ----
+    internal static string ProtectEscapes(string value){return MarkdownPlainText.ProtectEscapes(value);}
+    static string RestoreEscapes(string value){return MarkdownPlainText.RestoreEscapes(value);}
+    static string RestoreCodeEscapes(string value){return MarkdownPlainText.RestoreCodeEscapes(value);}
     // CommonMark code-span padding (Markdown.UnpadCode).
     static string UnpadCode(string value){return value.Length>=2&&value.StartsWith(" ")&&value.EndsWith(" ")&&value.Trim(' ').Length>0?value.Substring(1,value.Length-2):value;}
-    // Whether any line outside a fence is a lone "[TOC]": only such a page pays for the heading
-    // trial render that the nav's anchors need.
+    // Whether any line outside literal blocks (fences, <pre>, <table>, $$) is a lone "[TOC]": only such
+    // a page pays for the heading trial render that the nav's anchors need.
     static bool HasTocLine(string[] lines){
-        char marker='\0';int length=0;
-        for(int i=0;i<lines.Length;i++){
-            string line=lines[i];char fm;int fc;int fi;
-            if(marker!='\0'){if(ClosingFence(line,marker,length))marker='\0';continue;}
-            if(FenceOpen(line,out fm,out fc,out fi)){marker=fm;length=fc;continue;}
-            if(MarkdownPlainText.TocLine(line))return true;
-        }
-        return false;
+        bool found=false;
+        MarkdownLivePreview.WalkBlocks(lines,0,delegate(MarkdownLivePreview.ArrayBlockLine entry){
+            MarkdownLivePreview.LineBlockInfo block=entry.Block;
+            if(block.InFence||block.InHtmlPre||block.InHtmlTable||block.InMath||block.Kind!=MarkdownLivePreview.LineBlockKind.None)return true;
+            if(MarkdownPlainText.TocLine(lines[entry.Index])){found=true;return false;}
+            return true;
+        });
+        return found;
     }
 
     // ---- block scanners (copies of the private MarkdownPlainText helpers; same rules, see there) ----
@@ -300,29 +331,6 @@ internal static class HtmlExporter {
             if(Char.ToLowerInvariant(a)!=Char.ToLowerInvariant(b))return false;
         }
         return true;
-    }
-    static bool Fence(string line,out char marker,out int count,out int info){
-        marker='\0';count=0;info=line.Length;
-        int at=0;while(at<3&&at<line.Length&&Space(line[at]))at++;
-        if(at>=line.Length)return false;
-        char c=line[at];
-        if(c!='`'&&c!='~')return false;
-        int end=at;while(end<line.Length&&line[end]==c)end++;
-        if(end-at<3)return false;
-        marker=c;count=end-at;info=end;
-        return true;
-    }
-    static bool FenceOpen(string line,out char marker,out int count,out int info){
-        if(!Fence(line,out marker,out count,out info))return false;
-        return !(marker=='`'&&line.IndexOf('`',info)>=0);   // a backtick in the info string disables the fence
-    }
-    static bool ClosingFence(string line,char marker,int count){
-        int at=0;while(at<3&&at<line.Length&&Space(line[at]))at++;
-        if(at>=line.Length||line[at]!=marker)return false;
-        int end=at;while(end<line.Length&&line[end]==marker)end++;
-        if(end-at<count)return false;
-        while(end<line.Length&&Space(line[end]))end++;
-        return end==line.Length;
     }
     static bool TryDefinition(string line,out string id,out string body,out bool note){
         id=null;body=null;note=false;
@@ -409,9 +417,9 @@ internal static class HtmlExporter {
         // unless that body is blank, a heading, a rule, a list item or a fence line (or inside a fence).
         internal void Line(string body){
             while(true){string inner;if(!QuoteLine(body,out inner))break;body=inner;}   // nested "> > text"
-            int info;
-            if(fence){paragraph=false;if(ClosingFence(body,fenceMarker,fenceCount))fence=false;return;}
-            if(FenceOpen(body,out fenceMarker,out fenceCount,out info)){fence=true;paragraph=false;return;}
+            char fm;int fl;bool tb;
+            if(fence){paragraph=false;if(MarkdownLivePreview.TryReadFence(body,out fm,out fl,out tb)&&fm==fenceMarker&&fl>=fenceCount&&tb)fence=false;return;}
+            if(MarkdownLivePreview.TryReadFence(body,out fenceMarker,out fenceCount,out tb)){fence=true;paragraph=false;return;}
             paragraph=BodyParagraph(body);
         }
         static bool BodyParagraph(string body){
@@ -430,8 +438,8 @@ internal static class HtmlExporter {
         static bool StartsBlock(string[] lines,int index){
             string line=lines[index];
             if(WhiteOnly(line,0))return true;   // a blank line closes the quote
-            char marker;int count,info,level;string rest;
-            if(FenceOpen(line,out marker,out count,out info))return true;
+            char marker;int count,level;bool tailBlank;string rest;
+            if(MarkdownLivePreview.TryReadFence(line,out marker,out count,out tailBlank))return true;
             if(MarkdownPlainText.AtxHeading(line,out level,out rest))return true;
             if(HorizontalRule(line))return true;
             if(SetextUnderline(line,out level))return true;
@@ -481,21 +489,16 @@ internal static class HtmlExporter {
 
     // ---- reference definitions and footnotes (MarkdownPlainText.ScanReferences / ExpandReferences) ----
     static void ScanReferences(string[] lines,Context context){
-        char marker='\0';int length=0;
-        for(int i=0;i<lines.Length;i++){
-            string line=lines[i];
-            char fenceMarker;int fenceCount;int fenceInfo;
-            if(marker!='\0'){
-                if(Fence(line,out fenceMarker,out fenceCount,out fenceInfo)&&fenceMarker==marker&&fenceCount>=length&&WhiteOnly(line,fenceInfo))marker='\0';
-                continue;
-            }
-            if(FenceOpen(line,out fenceMarker,out fenceCount,out fenceInfo)){marker=fenceMarker;length=fenceCount;continue;}
+        MarkdownLivePreview.WalkBlocks(lines,0,delegate(MarkdownLivePreview.ArrayBlockLine entry){
+            MarkdownLivePreview.LineBlockInfo block=entry.Block;
+            if(block.InFence||block.InHtmlPre||block.InHtmlTable||block.InMath||block.Kind!=MarkdownLivePreview.LineBlockKind.None)return true;
             string id,body;bool note;
-            if(TryDefinition(line,out id,out body,out note)){
+            if(TryDefinition(lines[entry.Index],out id,out body,out note)){
                 if(note){if(!context.Notes.ContainsKey(id))context.Notes[id]=context.Notes.Count+1;}
                 else context.Links[id]=body;
             }
-        }
+            return true;
+        });
     }
     static string ExpandReferences(string value,Context context){
         if(value.Length==0)return value;
@@ -874,7 +877,7 @@ internal static class HtmlExporter {
     sealed class BlockWriter {
         sealed class Level {internal int Indent,Content;internal bool Ordered,Task;}
         // Soft: the open item's body is plain inline text, so a continuation line joins it with a <br>.
-        sealed class State {internal readonly List<Level> Levels=new List<Level>();internal bool Paragraph,Soft,HtmlPre;}
+        sealed class State {internal readonly List<Level> Levels=new List<Level>();internal bool Paragraph,Soft;}
         readonly Context context;readonly StringBuilder sb;readonly bool quiet;
         // quiet: a trial rendering (the title text) that must not mark footnote references as used.
         internal BlockWriter(Context context,StringBuilder sb,bool quiet=false){this.context=context;this.sb=sb;this.quiet=quiet;}
@@ -910,19 +913,37 @@ internal static class HtmlExporter {
         // Emits one document's blocks in order, the way MarkdownPlainText.Render reads them; quotes recurse.
         internal void Render(string[] lines,int depth){
             var s=new State();
+            var blockState=new MarkdownLivePreview.BlockState();
             for(int i=0;i<lines.Length;i++){
                 string line=lines[i];
-                char fenceMarker;int fenceCount;int fenceInfo;
-                if(FenceOpen(line,out fenceMarker,out fenceCount,out fenceInfo)){
+                int lineStart=i;
+                MarkdownLivePreview.LineBlockInfo blockInfo;
+                blockState=MarkdownLivePreview.StepBlock(lines,i,0,blockState,out blockInfo);
+                // Body lines inside an open multiline <pre> stay literal and escaped (single-line
+                // <pre>...</pre> has !IsHtmlPre(Before) and goes to SingleLineBlock below).
+                if(blockInfo.InHtmlPre&&MarkdownLivePreview.IsHtmlPre(blockInfo.Before)){
+                    AppendEscaped(sb,line,0,line.Length,false);sb.Append('\n');
+                    continue;
+                }
+                char mathFenceChar='\0';int mathFenceLen=0;bool mathFenceTail=false;
+                bool mathFenceOpen=!blockInfo.InFence&&blockInfo.InMath&&blockInfo.Before.Math==0&&blockInfo.After.Math>0
+                    &&MarkdownLivePreview.TryReadFence(line,out mathFenceChar,out mathFenceLen,out mathFenceTail);
+                if(blockInfo.IsFenceOpener||mathFenceOpen){
                     Flush(s);CloseLists(s);
-                    string info=line.Substring(fenceInfo);
+                    char openerChar=blockInfo.IsFenceOpener?blockInfo.FenceChar:mathFenceChar;
+                    int openerLen=blockInfo.IsFenceOpener?blockInfo.FenceLength:mathFenceLen;
+                    int fenceStart=0;while(fenceStart<line.Length&&line[fenceStart]==' ')fenceStart++;
+                    string info=line.Substring(fenceStart+openerLen);
                     string language=CodeLanguage(info);
                     // A mermaid fence collects its lines first and becomes one figure; when the engine
                     // cannot draw it the same lines are written as the code block it always was.
                     if(MermaidOutput.IsMermaidInfo(info)){
                         var code=new StringBuilder();
                         bool codeFirst=true;
-                        while(++i<lines.Length&&!ClosingFence(lines[i],fenceMarker,fenceCount)){
+                        while(++i<lines.Length){
+                            MarkdownLivePreview.LineBlockInfo innerInfo;
+                            blockState=MarkdownLivePreview.StepBlock(lines,i,0,blockState,out innerInfo);
+                            if(blockInfo.IsFenceOpener?innerInfo.IsFenceCloser:blockState.Math==0)break;
                             if(!codeFirst)code.Append('\n');
                             codeFirst=false;
                             code.Append(lines[i]);
@@ -942,7 +963,10 @@ internal static class HtmlExporter {
                     if(language.Length>0)sb.Append(" class=\"language-").Append(language).Append('"');
                     sb.Append('>');
                     bool first=true;
-                    while(++i<lines.Length&&!ClosingFence(lines[i],fenceMarker,fenceCount)){
+                    while(++i<lines.Length){
+                        MarkdownLivePreview.LineBlockInfo innerInfo;
+                        blockState=MarkdownLivePreview.StepBlock(lines,i,0,blockState,out innerInfo);
+                        if(blockInfo.IsFenceOpener?innerInfo.IsFenceCloser:blockState.Math==0)break;
                         if(!first)sb.Append('\n');
                         first=false;
                         AppendEscaped(sb,lines[i],0,lines[i].Length,false);
@@ -951,22 +975,13 @@ internal static class HtmlExporter {
                     continue;
                 }
                 // GitHub-allowed block HTML passes through with the allowed attributes only; its
-                // content is ordinary Markdown. A tag-only <pre> body stays literal and escaped.
+                // content is ordinary Markdown.
                 int htmlTagStart;
                 InlineHtml.Tag htmlTag=InlineHtml.BlockTagLine(line,out htmlTagStart);
-                if(s.HtmlPre){
-                    if(htmlTag!=null&&htmlTag.Name=="pre"&&htmlTag.Closing){
-                        WriteHtmlOpen(line,htmlTag);sb.Append('\n');s.HtmlPre=false;
-                    }else{
-                        AppendEscaped(sb,line,0,line.Length,false);sb.Append('\n');
-                    }
-                    continue;
-                }
                 if(htmlTag!=null){
                     Flush(s);CloseLists(s);
                     WriteHtmlOpen(line,htmlTag);
                     sb.Append('\n');
-                    if(htmlTag.Name=="pre")s.HtmlPre=!htmlTag.Closing;
                     continue;
                 }
                 InlineHtml.Tag htmlOpen;
@@ -978,6 +993,18 @@ internal static class HtmlExporter {
                     else AppendInline(htmlBody);
                     sb.Append("</").Append(htmlOpen.Name).Append(">\n");
                     continue;
+                }
+                if(depth==0&&blockInfo.InHtmlTable&&blockInfo.Before.HtmlTable==0){
+                    int htmlTableClose=blockInfo.After.HtmlTableOne?i:i+blockInfo.After.HtmlTable;
+                    if(htmlTableClose>=i&&htmlTableClose<lines.Length){
+                        string htmlTableSource=HtmlTableModel.JoinSource(lines,i,htmlTableClose);
+                        HtmlTableModel htmlTable=htmlTableSource!=null?HtmlTableModel.Parse(htmlTableSource):null;
+                        if(htmlTable!=null){
+                            Flush(s);CloseLists(s);WriteHtmlTable(htmlTable);i=htmlTableClose;
+                            if(i>lineStart)blockState=MarkdownLivePreview.AdvanceBlocks(lines,lineStart+1,i,0,blockState);
+                            continue;
+                        }
+                    }
                 }
                 if(WhiteOnly(line,0)){Flush(s);continue;}   // a blank line ends the paragraph, not the list
                 // A lone "[TOC]" (top level): the page's own table of contents, in place.
@@ -991,6 +1018,7 @@ internal static class HtmlExporter {
                         sb.Append("<p class=\"footnote\" id=\"fn-").Append(key).Append("\"><a href=\"#fnref-").Append(key).Append("\">").Append(key).Append(".</a> ");
                         AppendInline(definitionBody);
                         sb.Append("</p>\n");
+                        if(i>lineStart)blockState=MarkdownLivePreview.AdvanceBlocks(lines,lineStart+1,i,0,blockState);
                     }
                     continue;   // a plain reference definition leaves no output
                 }
@@ -1010,6 +1038,7 @@ internal static class HtmlExporter {
                     }
                     if(body)sb.Append("</tbody>\n");
                     sb.Append("</table></div>\n");
+                    if(i>lineStart)blockState=MarkdownLivePreview.AdvanceBlocks(lines,lineStart+1,i,0,blockState);
                     continue;
                 }
                 string headingBody;int headingLevel;
@@ -1025,10 +1054,12 @@ internal static class HtmlExporter {
                         WriteHeading(headingLevel,line.TrimStart(' ','\t'));
                         while(s.Levels.Count>setextClose+1)Pop(s);
                         i++;
+                        blockState=MarkdownLivePreview.AdvanceBlocks(lines,lineStart+1,i,0,blockState);
                         continue;
                     }
                     Flush(s);CloseLists(s);WriteHeading(headingLevel,line.TrimStart(' ','\t'));   // the heading's text carries no source indentation ("   b" over a column-0 "===")
                     i++;
+                    blockState=MarkdownLivePreview.AdvanceBlocks(lines,lineStart+1,i,0,blockState);
                     continue;
                 }
                 if(HorizontalRule(line)){Flush(s);CloseLists(s);sb.Append("<hr>\n");continue;}
@@ -1052,6 +1083,7 @@ internal static class HtmlExporter {
                         else break;
                     }
                     WriteQuote(quote.ToString(),depth,false);
+                    if(i>lineStart)blockState=MarkdownLivePreview.AdvanceBlocks(lines,lineStart+1,i,0,blockState);
                     continue;
                 }
                 string indent;bool ordered;string number;bool task;bool checkedBox;string listBody;int contentColumn;
@@ -1081,6 +1113,7 @@ internal static class HtmlExporter {
                         var itemQuote=new StringBuilder(firstQuote);string nextItemQuote;
                         while(i+1<lines.Length&&MarkdownPlainText.ItemQuoteLine(lines[i+1],contentColumn)&&QuoteLine(lines[i+1],out nextItemQuote)){i++;itemQuote.Append('\n').Append(nextItemQuote);}
                         WriteQuote(itemQuote.ToString(),depth,true);
+                        if(i>lineStart)blockState=MarkdownLivePreview.AdvanceBlocks(lines,lineStart+1,i,0,blockState);
                     }else ListItemBody(listBody,depth);
                     s.Soft=!MarkdownPlainText.AtxHeading(listBody,out headingLevel,out headingBody)&&!(listBody.Length>0&&listBody[0]=='>');
                     continue;
@@ -1184,7 +1217,7 @@ internal static class HtmlExporter {
         /* "<name ...>" for a GitHub-allowed block tag. Only align, open, width, height, src, alt,
            href and title survive; every other attribute is dropped, and a closing tag is written
            as "</name>". Values are entity-decoded and escaped again, so the page shows them. */
-        void WriteHtmlOpen(string value,InlineHtml.Tag tag){
+        void WriteHtmlOpen(string value,InlineHtml.Tag tag,bool restoreEscapes=false){
             sb.Append('<');
             if(tag.Closing){sb.Append('/').Append(tag.Name).Append('>');return;}
             sb.Append(tag.Name);
@@ -1193,7 +1226,10 @@ internal static class HtmlExporter {
                     if(!HtmlAttributeAllowed(attribute.Key))continue;
                     string name=attribute.Key.ToLowerInvariant();
                     if(attribute.Value==null)sb.Append(' ').Append(name);
-                    else AppendAttribute(sb,name,MarkdownPlainText.DecodeEntities(attribute.Value));
+                    else{
+                        string rawValue=restoreEscapes?RestoreCodeEscapes(attribute.Value):attribute.Value;
+                        AppendAttribute(sb,name,MarkdownPlainText.DecodeEntities(rawValue));
+                    }
                 }
             }
             sb.Append('>');
@@ -1220,6 +1256,63 @@ internal static class HtmlExporter {
                 sb.Append("</").Append(tag).Append('>');
             }
             sb.Append("</tr>\n");
+        }
+        void WriteHtmlTable(HtmlTableModel model){
+            sb.Append("<div class=\"table-wrap\"><table>\n");
+            if(model.Caption!=null&&model.Caption.Length>0){
+                sb.Append("<caption>");
+                WriteHtmlTableRuns(model.Caption);
+                sb.Append("</caption>\n");
+            }
+            bool inHead=false,inBody=false;
+            for(int r=0;r<model.Rows.Length;r++){
+                HtmlTableRow row=model.Rows[r];
+                if(row.InHead){
+                    if(inBody){sb.Append("</tbody>\n");inBody=false;}
+                    if(!inHead){sb.Append("<thead>\n");inHead=true;}
+                }else{
+                    if(inHead){sb.Append("</thead>\n");inHead=false;}
+                    if(!inBody){sb.Append("<tbody>\n");inBody=true;}
+                }
+                sb.Append("<tr>");
+                for(int c=0;c<row.Cells.Length;c++){
+                    HtmlTableCell cell=row.Cells[c];
+                    string tag=cell.IsTh?"th":"td";
+                    sb.Append('<').Append(tag);
+                    if(cell.ColSpan>1)sb.Append(" colspan=\"").Append(cell.ColSpan.ToString(CultureInfo.InvariantCulture)).Append('"');
+                    if(cell.RowSpan>1)sb.Append(" rowspan=\"").Append(cell.RowSpan.ToString(CultureInfo.InvariantCulture)).Append('"');
+                    if(cell.Align!=HtmlTableAlign.None){
+                        string alignName=cell.Align==HtmlTableAlign.Center?"center":cell.Align==HtmlTableAlign.Right?"right":"left";
+                        sb.Append(" style=\"text-align:").Append(alignName).Append('"');
+                    }else if(cell.IsTh){
+                        sb.Append(" style=\"text-align:center\"");
+                    }
+                    sb.Append('>');
+                    WriteHtmlTableRuns(cell.Runs);
+                    sb.Append("</").Append(tag).Append('>');
+                }
+                sb.Append("</tr>\n");
+            }
+            if(inHead)sb.Append("</thead>\n");
+            if(inBody)sb.Append("</tbody>\n");
+            sb.Append("</table></div>\n");
+        }
+        void WriteHtmlTableRuns(HtmlTableRun[] runs){
+            if(runs==null)return;
+            for(int i=0;i<runs.Length;i++){
+                HtmlTableRun run=runs[i];
+                if(run.Break){sb.Append("<br>");continue;}
+                if(string.IsNullOrEmpty(run.Text))continue;
+                if(run.Bold)sb.Append("<strong>");
+                if(run.Italic)sb.Append("<em>");
+                if(run.Strike)sb.Append("<s>");
+                if(run.Code)sb.Append("<code>");
+                AppendEscaped(sb,run.Text,0,run.Text.Length,false);
+                if(run.Code)sb.Append("</code>");
+                if(run.Strike)sb.Append("</s>");
+                if(run.Italic)sb.Append("</em>");
+                if(run.Bold)sb.Append("</strong>");
+            }
         }
         // class="language-x" from the first word of the fence's info string; only characters that are
         // safe in a class name survive.
@@ -1322,8 +1415,11 @@ internal static class HtmlExporter {
             // A block tag inside a paragraph (a one-line "<h2>…</h2>", "<p align=..>", …) passes
             // through the same way as its tag-only form, with the allowed attributes only.
             if(InlineHtml.BlockName(name)){
-                WriteHtmlOpen(value,tag);
-                if(name=="pre")AppendEscaped(sb,content,0,content.Length,false);
+                WriteHtmlOpen(value,tag,true);
+                if(name=="pre"){
+                    string preBody=RestoreCodeEscapes(content);
+                    AppendEscaped(sb,preBody,0,preBody.Length,false);
+                }
                 else Inline(content,depth+1);
                 sb.Append("</").Append(name).Append('>');
                 return;

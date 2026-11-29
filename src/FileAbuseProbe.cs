@@ -336,6 +336,7 @@ internal static class FileAbuseProbe {
             try { Invoke(window, "CaptureTab"); } catch (Exception) { }
             string value = GetText(window);
             SetField(window, "saved", value);
+            SetField(window, "savedTextMode", GetPlainText(window));
             SetField(window, "recoveredDocument", false);
             object documents = null;
             try { documents = FieldValue(window, "documents"); } catch (Exception) { }
@@ -1637,7 +1638,7 @@ internal static class FileAbuseProbe {
             string before = GetText(window);
             Check("cancel-view-setup", !GetEditing(window) && preview.IsChecked == true && !GetPlainText(window),
                 "read mode, Markdown, raw view on", "editing=" + GetEditing(window) + ", preview=" + (preview.IsChecked == true) + ", plain=" + GetPlainText(window));
-            System.Threading.Tasks.Task task = (System.Threading.Tasks.Task)Invoke(window, "ConvertTextModeAsync", cancellation.Token);
+            System.Threading.Tasks.Task task = (System.Threading.Tasks.Task)Invoke(window, "ConvertTextModeAsync", cancellation.Token, null, null);
             cancellation.Cancel();
             try {
                 WaitTask(task, 60000);
@@ -1680,7 +1681,7 @@ internal static class FileAbuseProbe {
             string before = GetText(window);
             Check("busy-setup", GetPlainText(window) && GetEditing(window) && !Source(window).IsReadOnly, "TXT mode, editing, writable",
                 "plain=" + GetPlainText(window) + ", editing=" + GetEditing(window) + ", readOnly=" + Source(window).IsReadOnly);
-            System.Threading.Tasks.Task task = (System.Threading.Tasks.Task)Invoke(window, "ConvertTextModeAsync", System.Threading.CancellationToken.None);
+            System.Threading.Tasks.Task task = (System.Threading.Tasks.Task)Invoke(window, "ConvertTextModeAsync", System.Threading.CancellationToken.None, null, null);
             Check("busy-before-first-await", Field<bool>(window, "documentOperationBusy"), "documentOperationBusy=true at the first await", "documentOperationBusy=false");
             Check("busy-readonly", Source(window).IsReadOnly, "the editor is read-only while the conversion runs", "IsReadOnly=false");
             Invoke(window, "ToggleTextModeNow");

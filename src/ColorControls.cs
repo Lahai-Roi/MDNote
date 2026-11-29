@@ -26,17 +26,26 @@ public partial class MainWindow {
         var main=colorMain=new Button {Width=16,Focusable=false,ToolTip=T("마지막 글자색 적용")};
         main.Content=Ui.ColorGlyph(colorSwatch);main.Click+=delegate{if(lastColorNone)ClearTextColor();else SetTextColor(lastTextColor);};
         var arrow=colorArrow=new Button {Focusable=false,ToolTip=T("글자색 선택")};var split=colorHover=Ui.SplitButton(main,arrow,28);/* 2026-10-28 user: the palette opens under the whole A ▾ button, not under its arrow. */Ui.Dropdown(split,colorPopup);
-        var panel=new StackPanel {Margin=new Thickness(8)};panel.Children.Add(new TextBlock {Text=T("글자색"),FontWeight=FontWeights.SemiBold,Margin=new Thickness(3,0,0,7)});
-        var none=new Button {Content=T("색 없음 (기본색)"),HorizontalContentAlignment=HorizontalAlignment.Left,Focusable=false,Margin=new Thickness(0,0,0,5)};none.Click+=delegate{ChooseNoColor();};panel.Children.Add(none);
-        var colors=new UniformGrid {Columns=8};panel.Children.Add(colors);
-        foreach(string value in TextColorValues){Color selected=(Color)ColorConverter.ConvertFromString(value);var button=new Button {Width=25,Height=25,Padding=new Thickness(3),Margin=new Thickness(0),Focusable=false,ToolTip=value};var face=new Border {Width=17,Height=17,Background=new SolidColorBrush(selected),BorderBrush=Brushes.LightGray,BorderThickness=new Thickness(.5)};button.Content=face;button.Click+=delegate{ChooseTextColor(selected);};colors.Children.Add(button);colorSwatchFaces.Add(face);}
-        var custom=new Button {Content=T("다른 색…"),Margin=new Thickness(0,7,0,0),HorizontalContentAlignment=HorizontalAlignment.Left,Focusable=false};custom.Click+=delegate{colorPopup.IsOpen=false;ChooseCustomTextColor();};panel.Children.Add(custom);
-        var surface=new Border {Child=panel,CornerRadius=new CornerRadius(5),BorderThickness=new Thickness(1)};surface.Resources.MergedDictionaries.Add(Resources);surface.SetResourceReference(Border.BackgroundProperty,"Paper");surface.SetResourceReference(Border.BorderBrushProperty,"Line");surface.SetResourceReference(TextBlock.ForegroundProperty,"Ink");colorPopup.Child=surface;arrow.Click+=delegate{if(LiveFormat){if(!colorPopup.IsOpen)colorKeyboardMode=false;colorPopup.IsOpen=!colorPopup.IsOpen;}};colorPopup.Closed+=delegate{colorKeyboardMode=false;ClearColorKeyboardSelection();};group.Children.Add(split);
+        arrow.Click+=delegate{if(LiveFormat){if(!colorPopup.IsOpen){EnsureColorPopupBuilt();colorKeyboardMode=false;}colorPopup.IsOpen=!colorPopup.IsOpen;}};
+        colorPopup.Opened+=delegate{EnsureColorPopupBuilt();};
+        colorPopup.Closed+=delegate{colorKeyboardMode=false;ClearColorKeyboardSelection();};
+        group.Children.Add(split);
         /* b56: Esc closes the palette. The swatches are Focusable=false and the popup never takes the
            keyboard, so the window is the only place that sees the key. Registered here, in the ribbon
            pass, the handler runs before the find bar's (BuildSearchBar subscribes later): an open
            palette closes first and a find bar that is also open keeps the same Esc for itself. */
         PreviewKeyDown+=ColorPopupEscape;
+    }
+    void EnsureColorPopupBuilt(){
+        if(colorPopup.Child!=null)return;
+        var panel=new StackPanel {Margin=new Thickness(8)};panel.Children.Add(new TextBlock {Text=T("글자색"),FontWeight=FontWeights.SemiBold,Margin=new Thickness(3,0,0,7)});
+        var none=new Button {Content=T("색 없음 (기본색)"),HorizontalContentAlignment=HorizontalAlignment.Left,Focusable=false,Margin=new Thickness(0,0,0,5)};none.Click+=delegate{ChooseNoColor();};panel.Children.Add(none);
+        var colors=new UniformGrid {Columns=8};panel.Children.Add(colors);
+        foreach(string value in TextColorValues){Color selected=(Color)ColorConverter.ConvertFromString(value);var button=new Button {Width=25,Height=25,Padding=new Thickness(3),Margin=new Thickness(0),Focusable=false,ToolTip=value};var face=new Border {Width=17,Height=17,Background=new SolidColorBrush(selected),BorderBrush=Brushes.LightGray,BorderThickness=new Thickness(.5)};button.Content=face;button.Click+=delegate{ChooseTextColor(selected);};colors.Children.Add(button);colorSwatchFaces.Add(face);}
+        var custom=new Button {Content=T("다른 색…"),Margin=new Thickness(0,7,0,0),HorizontalContentAlignment=HorizontalAlignment.Left,Focusable=false};custom.Click+=delegate{colorPopup.IsOpen=false;ChooseCustomTextColor();};panel.Children.Add(custom);
+        var surface=new Border {Child=panel,CornerRadius=new CornerRadius(5),BorderThickness=new Thickness(1)};surface.Resources.MergedDictionaries.Add(Resources);surface.SetResourceReference(Border.BackgroundProperty,"Paper");surface.SetResourceReference(Border.BorderBrushProperty,"Line");surface.SetResourceReference(TextBlock.ForegroundProperty,"Ink");
+        Ui.ToolbarText(surface,FontFamily);TranslateTree(surface);
+        colorPopup.Child=surface;
     }
     void ColorPopupEscape(object sender,KeyEventArgs e){
         if(e.Handled||!colorPopup.IsOpen)return;
@@ -58,6 +67,7 @@ public partial class MainWindow {
     void OpenColorPaletteFromKeyboard(){
         if(!LiveFormat)return;
         if(colorPopup.IsOpen){colorPopup.IsOpen=false;return;}
+        EnsureColorPopupBuilt();
         colorKeyboardMode=true;colorKeyboardIndex=TextColorIndex(lastTextColor);colorPopup.IsOpen=true;ShowColorKeyboardSelection();
     }
     int TextColorIndex(Color color){
@@ -77,25 +87,44 @@ public partial class MainWindow {
     /* b56: black is a real colour. It used to double as the "no colour" value, so the first palette
        swatch (#000000) and a pure black in the custom dialog cleared the colour span instead, and dark
        mode painted that text in the default ink. Only "색 없음 (기본색)" clears now. */
-    void ChooseTextColor(Color color){lastTextColor=color;lastColorNone=false;colorSwatch.Background=new SolidColorBrush(color);colorPopup.IsOpen=false;SetTextColor(color);}
+    void RecordTextColorChoice(Color color){lastTextColor=color;lastColorNone=false;colorSwatch.Background=new SolidColorBrush(color);colorPopup.IsOpen=false;}
+    void ChooseTextColor(Color color){RecordTextColorChoice(color);SetTextColor(color);}
     void ChooseNoColor(){lastColorNone=true;lastTextColor=Colors.Black;colorSwatch.Background=Brushes.Black;colorPopup.IsOpen=false;ClearTextColor();}
     /* b56: the picker is shared by the palette popup and the toolbar overflow menu; the caller closes whichever
        surface opened it before the modal dialog takes the mouse. */
     internal void ChooseCustomTextColor(){
-        using(var dialog=new Forms.ColorDialog()){
-            dialog.Color=System.Drawing.Color.FromArgb(lastTextColor.R,lastTextColor.G,lastTextColor.B);
-            if(dialog.ShowDialog()==Forms.DialogResult.OK)ChooseTextColor(Color.FromRgb(dialog.Color.R,dialog.Color.G,dialog.Color.B));
-        }
+        CommitCompositionForKeyboardCommand();
+        if(!LiveFormat)return;
+        LivePromptTarget initial=CaptureLivePromptTarget();
+        RunAfterCompositionOrNow(delegate{
+            if(!IsLivePromptTargetCurrent(initial,false))return;
+            /* 11-29 Sol r4 #2: a forwarded file open waits while the dialog is up, and the colour goes only into the tab and
+               buffer the dialog was opened for (no target outside the live format: the colour command does nothing there). */
+            LivePromptTarget target=CaptureLivePromptTarget();
+            if(target==null)return;
+            using(var dialog=new Forms.ColorDialog()){
+                dialog.Color=System.Drawing.Color.FromArgb(lastTextColor.R,lastTextColor.G,lastTextColor.B);
+                Forms.DialogResult picked=RunModalDialog(delegate{return dialog.ShowDialog();});
+                if(picked!=Forms.DialogResult.OK){
+                    if(IsLivePromptTargetCurrent(target,false))source.Focus();
+                    return;
+                }
+                if(!IsLivePromptTargetCurrent(target,true))return;
+                Color chosen=Color.FromRgb(dialog.Color.R,dialog.Color.G,dialog.Color.B);
+                RecordTextColorChoice(chosen);
+                LiveColorOnTarget(target,chosen);
+            }
+        });
     }
-    /* The toggle swaps its caption (수정 <-> 수정중). The 78 px box is the Korean width the user confirmed and
+    /* The toggle swaps its caption (수정 <-> 수정 중). The 78 px box is the Korean width the user confirmed and
        every Korean/Japanese/Chinese caption fits it, but English "Editing" is one pixel wider, so the whole
        command row (and the menu after it) moved by that pixel when the mode changed. Measure both captions
        with this button's own chrome and keep the widest: 78 px stays for the CJK captions (their two
        captions both fit) and English gets the one extra pixel in read mode as well. */
     void UpdateEditCaption(){
-        string caption=editing?T("수정중"):T("수정");double widest=0;
+        string caption=editing?T("수정 중"):T("수정");double widest=0;
         editButton.MinWidth=0;
-        foreach(string text in new[]{T("수정"),T("수정중")}){
+        foreach(string text in new[]{T("수정"),T("수정 중")}){
             editButton.Content=EditCaptionRow(text);
             editButton.Measure(new Size(Double.PositiveInfinity,Double.PositiveInfinity));
             widest=Math.Max(widest,editButton.DesiredSize.Width);

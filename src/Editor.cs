@@ -31,10 +31,10 @@ public partial class MainWindow : Window {
        uses). While it does, the right-docked 원문 toggle used to float over the row's clipped last
        button, so the button read as covered by it. The toggle now leads the row whenever the row
        overflows and stays at the right edge when everything fits; the overflow itself is unchanged. */
-    ScrollViewer ribbonScroll;Border ribbonPreviewHost;int ribbonDockKey=int.MinValue;
+    ScrollViewer ribbonScroll;Border ribbonPreviewHost;
     readonly ComboBox sizes=new ComboBox {IsEditable=true,IsTextSearchEnabled=false,StaysOpenOnEdit=true,Width=76,Margin=new Thickness(2,0,0,0),VerticalAlignment=VerticalAlignment.Center};/* b52: the right-aligned size text leaves its spare width on the left, so the box starts 2 px from its neighbour instead of 4 */
-    readonly TextBox query=new TextBox {Width=220,Margin=new Thickness(8,4,6,4)};
-    readonly StackPanel search=new StackPanel {Orientation=Orientation.Horizontal,Visibility=Visibility.Collapsed};
+    TextBox query;
+    StackPanel search;
     string path="",saved="",sizeText="";
     bool editing,loading,dark,wordWrap=true,updatingTools;
     /* 보기 > GPU 가속 사용 (2.4.0 memory study, user 2026-11-09): the setting itself is static
@@ -63,7 +63,7 @@ public partial class MainWindow : Window {
         /* An activation is also when this window's icon stroke is re-applied: another window's theme
            pass leaves the icons here alone now (Ui.SetIconTheme), and icons this window built after
            that pass must still come back at this window's own weight. */
-        Content=root;Activated+=delegate{DocumentActivation.ActiveWindow=this;UpdateUndoRedoTools();Ui.ReapplyIconTheme(dark,this);CheckExternalChanges();};Closed+=delegate{if(DocumentActivation.ActiveWindow==this)DocumentActivation.ActiveWindow=null;};
+        Content=root;Activated+=delegate{DocumentActivation.ActiveWindow=this;UpdateUndoRedoTools();Ui.ReapplyIconTheme(dark,this);CheckExternalChanges();};Closed+=delegate{if(DocumentActivation.ActiveWindow==this)DocumentActivation.ActiveWindow=null;frontMatterCacheDoc=null;frontMatterCacheWatchEnd=-1;};
         /* The undo/redo buttons follow the document's history, never keyboard focus: a menu, the
            find field or another window taking focus used to leave them looking disabled until the
            next edit, so every focus change re-reads CanUndo/CanRedo (user, 2026-10-30). */
@@ -78,7 +78,7 @@ public partial class MainWindow : Window {
         var saveAs=new MenuItem {Header="다른 이름으로 저장…",InputGestureText="Ctrl+Shift+S"};saveAs.Click+=delegate{SaveFromUi(true);};saveMenu.Items.Add(saveAs);
         saveArrow.Click+=delegate{saveMenu.Background=Ui.Brush("#F0F0F0");saveMenu.Foreground=Ui.Brush("#202020");saveMenu.IsOpen=true;};commands.Children.Add(saveSplit);
         /* order (user, 2026-10-24): new · open · save | find · replace | edit · dark | menus; the TXT toggle now lives at the status bar's right end (TextMode.cs); each divider centred by BalanceDivider */var divider=Ui.Divider();commands.Children.Add(divider);quickFind=CommandIcon("find","찾기 열기/닫기 (Ctrl+F)",delegate{ToggleSearch(false);});quickReplace=CommandIcon("replace","바꾸기 열기/닫기 (Ctrl+H)",delegate{ToggleSearch(true);});commands.Children.Add(quickFind);commands.Children.Add(quickReplace);var toggleDivider=Ui.Divider();commands.Children.Add(toggleDivider);
-        SetupCommandIcon(editButton,"edit","수정 시작 / 종료 · Ctrl+E",Toggle);commands.Children.Add(editButton);
+        SetupCommandIcon(editButton,"edit","수정 시작/종료 · Ctrl+E",Toggle);commands.Children.Add(editButton);
         Ui.ToggleChrome(editButton,false);editButton.MinWidth=78;editButton.Padding=new Thickness(6,0,10,0);quickDark=CommandIcon("dark","다크 모드 켜기/끄기",delegate{SetDark(!dark);});commands.Children.Add(quickDark);Ui.ToggleChrome(quickDark,true);quickDark.Content=Ui.ToggleIcon("dark");var menuDivider=Ui.Divider();commands.Children.Add(menuDivider);
         var menu=topMenu=new Menu {Background=Brushes.Transparent,VerticalAlignment=VerticalAlignment.Center,Height=28,Padding=new Thickness(0),FontSize=13};menu.SetResourceReference(Menu.ForegroundProperty,"Ink");DockPanel.SetDock(menu,Dock.Left);var menuStyle=new Style(typeof(MenuItem),(Style)Resources[typeof(MenuItem)]);menuStyle.Setters.Add(new Setter(Control.ForegroundProperty,new System.Windows.DynamicResourceExtension("Ink")));var highlighted=new Trigger {Property=MenuItem.IsHighlightedProperty,Value=true};highlighted.Setters.Add(new Setter(Control.ForegroundProperty,new System.Windows.DynamicResourceExtension("Ink")));menuStyle.Triggers.Add(highlighted);menuStyle.Setters.Add(new Setter(HeightProperty,28.0));menuStyle.Setters.Add(new Setter(Control.PaddingProperty,new Thickness(8,0,8,0)));menuStyle.Setters.Add(new Setter(Control.VerticalContentAlignmentProperty,VerticalAlignment.Center));menuStyle.Setters.Add(new Setter(Control.FontWeightProperty,FontWeights.Normal));menu.ItemContainerStyle=menuStyle;top.Children.Add(menu);
         // A left press on the menu bar is the earliest point where the menu can steal focus: the
@@ -94,7 +94,7 @@ public partial class MainWindow : Window {
         // nothing is composing: the handler returns after two cheap IMM checks.
         menu.PreviewMouseMove+=delegate(object sender,System.Windows.Input.MouseEventArgs args){CommitCompositionForMenu("menu hover");};
         var file=AddMenu(menu,"파일(_F)");var continueItem=continueSessionToggle=new MenuItem {Header="이전 세션 계속하기",IsCheckable=true,IsChecked=continueSession};continueItem.Click+=delegate{SetContinueSession(continueItem.IsChecked);};file.Items.Add(continueItem);file.Items.Add(new Separator());Item(file,"새로 만들기","Ctrl+N",NewFile);Item(file,"열기…","Ctrl+O",delegate{RunAfterCompositionOrNow(OpenDialog);});Item(file,T("저장"),"Ctrl+S",delegate{SaveFromUi(false);});Item(file,"다른 이름으로 저장…","Ctrl+Shift+S",delegate{SaveFromUi(true);});file.Items.Add(new Separator());Item(file,"인쇄…","Ctrl+P",Print);file.Items.Add(new Separator());Item(file,"끝내기","Alt+F4",Close);
-        var edit=AddMenu(menu,"편집(_E)");Item(edit,"수정 시작/종료","Ctrl+E",Toggle);edit.Items.Add(new Separator());Item(edit,"실행 취소","Ctrl+Z",Undo);Item(edit,"다시 실행","Ctrl+Y",Redo);edit.Items.Add(new Separator());Item(edit,"모두 선택","Ctrl+A",delegate{source.SelectAll();});Item(edit,"복사","Ctrl+C",delegate{source.Copy();});Item(edit,"잘라내기","Ctrl+X",delegate{if(editing)source.Cut();});Item(edit,"붙여넣기","Ctrl+V",delegate{PasteClipboard(false);});Item(edit,"서식 없이 붙여넣기","Ctrl+Shift+V",delegate{PasteClipboard(true);});Item(edit,"이미지 삽입…","Ctrl+Shift+I",delegate{RunAfterCompositionOrNow(InsertImage);});edit.Items.Add(new Separator());Item(edit,"찾기…","Ctrl+F",delegate{ToggleSearch(false);});Item(edit,"바꾸기…","Ctrl+H",delegate{ToggleSearch(true);});
+        var edit=AddMenu(menu,"편집(_E)");Item(edit,"수정 시작/종료","Ctrl+E",Toggle);edit.Items.Add(new Separator());Item(edit,"실행 취소","Ctrl+Z",Undo);Item(edit,"다시 실행","Ctrl+Y",Redo);edit.Items.Add(new Separator());Item(edit,"모두 선택","Ctrl+A",delegate{source.SelectAll();});Item(edit,"복사","Ctrl+C",delegate{source.Copy();});Item(edit,"서식 없이 복사","Ctrl+Shift+C",delegate{CopyReadable();});Item(edit,"잘라내기","Ctrl+X",delegate{if(editing)source.Cut();});Item(edit,"붙여넣기","Ctrl+V",delegate{PasteClipboard(false);});Item(edit,"서식 없이 붙여넣기","Ctrl+Shift+V",delegate{PasteClipboard(true);});Item(edit,"이미지 삽입…","Ctrl+Shift+I",delegate{RunAfterCompositionOrNow(InsertImage);});edit.Items.Add(new Separator());Item(edit,"찾기…","Ctrl+F",delegate{ToggleSearch(false);});Item(edit,"바꾸기…","Ctrl+H",delegate{ToggleSearch(true);});Item(edit,"줄 번호로 이동…","Ctrl+G",delegate{RunAfterCompositionOrNow(ShowGoToLine);});
         var view=AddMenu(menu,"보기(_V)");
         /* The panel's own toggles keep one group, in the order the reader asked for (user, 2026-11-09, second pass):
            자동 줄바꿈, 제목 단계 표시, 목차. */
@@ -122,7 +122,7 @@ public partial class MainWindow : Window {
            padding is the same window-edge inset the 원문 and 목차 toggles keep. The bar is exactly tall
            enough for the 22 px toggle at the text's unchanged 4 px top/bottom padding. */
         var statusRow=new DockPanel {LastChildFill=true};textBadge=new Border {Child=new TextBlock {Text="TXT",FontSize=10.5,FontWeight=FontWeights.Bold,VerticalAlignment=VerticalAlignment.Center},Padding=new Thickness(6,0,6,0),CornerRadius=new CornerRadius(3),Margin=new Thickness(0,0,10,0),Visibility=Visibility.Collapsed,VerticalAlignment=VerticalAlignment.Center};textBadge.SetResourceReference(Border.BackgroundProperty,"Accent");((TextBlock)textBadge.Child).SetResourceReference(TextBlock.ForegroundProperty,"Paper");DockPanel.SetDock(textBadge,Dock.Left);statusRow.Children.Add(textBadge);statusRow.Children.Add(status);var bar=statusBar=new Border {Child=statusRow,Padding=new Thickness(14,4,Ui.RightEdge,4),BorderThickness=new Thickness(0,1,0,0)};bar.SetResourceReference(Border.BorderBrushProperty,"Line");DockPanel.SetDock(bar,Dock.Bottom);root.Children.Add(bar);
-        BuildSearchBar();BuildTableTools();CompactTableToolbar();
+        BuildSearchBar();BuildTableTools();
         area.SetResourceReference(Grid.BackgroundProperty,"Canvas");root.Children.Add(new AdornerDecorator {Child=area,UseLayoutRounding=true,SnapsToDevicePixels=true});
         SetupSurfaces();surfacesReady=true;SetupInteractionLayout();SetupRecovery(file);SetupAutoUpdateCheck();
         CommandManager.AddPreviewExecutedHandler(this,delegate(object sender,ExecutedRoutedEventArgs args){if(source.IsKeyboardFocusWithin&&(args.Command==ApplicationCommands.Undo||args.Command==ApplicationCommands.Redo)){RestoreEditorHistory(args.Command==ApplicationCommands.Redo);args.Handled=true;}else if(source!=null&&(Object.ReferenceEquals(args.Source,source.TextArea)||source.IsKeyboardFocusWithin)&&(args.Command==EditingCommands.MoveDownByPage||args.Command==EditingCommands.MoveUpByPage)){/* the page handler reveals the caret from the height tree's estimates; verify once after the frame's layout (QueueCaretRowVisible). args.Source is the command's target, so a probe or a menu that executes it without keyboard focus is covered too. */QueueCaretRowVisible();}});CommandManager.AddPreviewCanExecuteHandler(this,delegate(object sender,CanExecuteRoutedEventArgs args){if(source.IsKeyboardFocusWithin&&(args.Command==ApplicationCommands.Undo||args.Command==ApplicationCommands.Redo)){args.CanExecute=editing&&(args.Command==ApplicationCommands.Undo?History.CanUndo:History.CanRedo);args.Handled=true;}});PreviewMouseDown+=PreviewCommitComposition;PreviewKeyDown+=Keys;PreviewKeyDown+=MenuKeyCommitComposition;PreviewMouseWheel+=delegate(object s,MouseWheelEventArgs e){if((Keyboard.Modifiers&ModifierKeys.Control)!=0){Zoom(e.Delta>0?1:-1);e.Handled=true;}};
@@ -160,9 +160,9 @@ public partial class MainWindow : Window {
     void SetupSurfaces(){
         // One editing surface: the AvalonEdit source, with the live preview drawn over it.
         /* Pin every text-rendering switch the editor could change on its own: Display formatting, ClearType (not Auto) and Fixed hinting (Auto lets WPF drop to Animated hinting, a different glyph weight, whenever it sees motion above the text), on a pixel-aligned host (UseLayoutRounding) so Display-mode text never sits on a fractional origin. */TextOptions.SetTextFormattingMode(source,TextFormattingMode.Display);TextOptions.SetTextRenderingMode(source,TextRenderingMode.ClearType);TextOptions.SetTextHintingMode(source,TextHintingMode.Fixed);RenderOptions.SetClearTypeHint(source,ClearTypeHint.Enabled);area.UseLayoutRounding=true;area.SnapsToDevicePixels=true;
-        source.AcceptsReturn=true;source.AcceptsTab=true;source.FontFamily=new FontFamily("Consolas, Malgun Gothic");source.FontSize=15;source.BorderThickness=new Thickness(0,EditorScrollInset,0,EditorScrollInset);source.Padding=new Thickness(8,0,16,0);source.Loaded+=delegate(object sender,RoutedEventArgs args){ApplySourceInset((SourceEditor)sender);};source.TextArea.PreviewKeyDown+=SourceStructuralKeys;DataObject.AddCopyingHandler(source.TextArea,SourceCopying);DataObject.AddSettingDataHandler(source.TextArea,SourceSettingData);source.TextArea.PreviewDrop+=SourcePreviewDrop;source.TextArea.TextEntering+=SourceTextEntering;source.TextArea.TextEntering+=SourceNewlineEntering;source.AddHandler(ScrollViewer.ScrollChangedEvent,new ScrollChangedEventHandler(delegate(object sender,ScrollChangedEventArgs args){/* The inset margin is part of TextView's viewport, so the ScrollViewer clamps the offset and raises this event for its own clamp (VerticalChange == -ViewportHeightChange); recomputing the inset there ping-pongs forever. A real resize near the document end can carry that same signature, so the echo still skips the inset here but posts one re-check after the frame's layout (QueueSourceInsetRecheck); FollowDocumentEnd stays skipped for every echo. */var editor=(SourceEditor)sender;/* The inset is measured from TextView's own extent and viewport, and those only mean something once this frame's measure and arrange are valid; read earlier (during a layout, a document swap or a mode switch) they describe the previous frame, so the margin below is computed from stale numbers. That case gets the same single re-check the echo below gets (QueueSourceInsetRecheck), posted to run after the frame's layout. */if(!SourceInsetGeometryReady(editor)){insetRecheckSpent=false;QueueSourceInsetRecheck(editor);return;}if(args.VerticalChange!=0&&Math.Abs(args.VerticalChange+args.ViewportHeightChange)<=0.5&&Math.Abs(args.ViewportHeightChange)<=24.5){QueueSourceInsetRecheck(editor);return;}insetRecheckSpent=false;ApplySourceInset(editor);FollowDocumentEnd(editor,args);}));source.VerticalScrollBarVisibility=ScrollBarVisibility.Auto;
+        source.AcceptsReturn=true;source.AcceptsTab=true;source.FontFamily=new FontFamily("Consolas, Malgun Gothic");source.FontSize=15;source.BorderThickness=new Thickness(0,EditorScrollInset,0,EditorScrollInset);source.Padding=new Thickness(8,0,16,0);source.Loaded+=delegate(object sender,RoutedEventArgs args){ApplySourceInset((SourceEditor)sender);};source.TextArea.PreviewKeyDown+=SourceStructuralKeys;source.TextArea.PreviewKeyDown+=LineMoveKeys;DataObject.AddCopyingHandler(source.TextArea,SourceCopying);DataObject.AddSettingDataHandler(source.TextArea,SourceSettingData);source.TextArea.PreviewDrop+=SourcePreviewDrop;source.TextArea.TextEntering+=SourceTextEntering;source.TextArea.TextEntering+=SourceNewlineEntering;source.AddHandler(ScrollViewer.ScrollChangedEvent,new ScrollChangedEventHandler(delegate(object sender,ScrollChangedEventArgs args){/* The inset margin is part of TextView's viewport, so the ScrollViewer clamps the offset and raises this event for its own clamp (VerticalChange == -ViewportHeightChange); recomputing the inset there ping-pongs forever. A real resize near the document end can carry that same signature, so the echo still skips the inset here but posts one re-check after the frame's layout (QueueSourceInsetRecheck); FollowDocumentEnd stays skipped for every echo. */var editor=(SourceEditor)sender;/* The inset is measured from TextView's own extent and viewport, and those only mean something once this frame's measure and arrange are valid; read earlier (during a layout, a document swap or a mode switch) they describe the previous frame, so the margin below is computed from stale numbers. That case gets the same single re-check the echo below gets (QueueSourceInsetRecheck), posted to run after the frame's layout. */if(!SourceInsetGeometryReady(editor)){insetRecheckSpent=false;QueueSourceInsetRecheck(editor);return;}if(args.VerticalChange!=0&&Math.Abs(args.VerticalChange+args.ViewportHeightChange)<=0.5&&Math.Abs(args.ViewportHeightChange)<=24.5){QueueSourceInsetRecheck(editor);return;}insetRecheckSpent=false;ApplySourceInset(editor);FollowDocumentEnd(editor,args);}));source.VerticalScrollBarVisibility=ScrollBarVisibility.Auto;
         area.Children.Add(source);/* a surface that comes back from Collapsed re-applies the current wrap setting (Editor.cs:SurfaceShown) */source.IsVisibleChanged+=delegate(object shownSender,System.Windows.DependencyPropertyChangedEventArgs shownArgs){if(shownArgs.NewValue is bool&&(bool)shownArgs.NewValue&&Object.ReferenceEquals(shownSender,source))SurfaceShown();};source.PreviewMouseWheel+=FastScroll;
-        var sourceSurface=source;source.TextArea.Caret.PositionChanged+=delegate{if(!loading&&Object.ReferenceEquals(sourceSurface,source)){caretClearanceTries=0;QueueCaretClearance();}};source.ContentDelta+=delegate(object sender,ICSharpCode.AvalonEdit.Document.DocumentChangeEventArgs change){/* a line break moves the caret's line through the height tree; verify the caret row once after the layout. Commands apply their edits with loading=true, so this check stays outside that guard (History below does not). */if(LineStructureChanged(change,sourceSurface.Document.TextLength))QueueCaretRowVisible();if(!loading&&CodeMode&&Object.ReferenceEquals(sourceSurface,source)){History.RecordDelta(change.Offset,change.RemovedText.Text,change.InsertedText.Text);sourceSnapshotDirty=true;if(!sourceOutlineDirty&&!PlainText)sourceOutlineDirty=OutlineMayChange(source.Document,change);}};source.TextChanged+=delegate{if(!loading&&CodeMode&&Object.ReferenceEquals(sourceSurface,source)){UpdateTitle();if(sourceOutlineDirty)RefreshOutline();}};source.SelectionChanged+=delegate{if(!loading){RefreshSearch();RefreshCaretStatus();if(LiveFormat)UpdateTools();}};EventHandler sourceLayout=delegate{if(Object.ReferenceEquals(sourceSurface,source)){/* a new tab or document must recompute the insets even when its gutter bucket matches the old one */if(!Object.ReferenceEquals(insetSurface,source)||!Object.ReferenceEquals(insetDocument,source.Document)){insetSurface=source;insetDocument=source.Document;insetBucket=-1;insetRecheckPending=false;insetRecheckSpent=false;}textGutter.InvalidateIfChanged();/* insets depend only on the gutter width class and visibility; recompute on change, not every layout pass */double dpiKey=VisualTreeHelper.GetDpi(this).PixelsPerDip;int bucket=(source.Document.LineCount>99999?2:0)+(textGutter.Visibility==Visibility.Visible?1:0);if(bucket!=insetBucket||dpiKey!=insetDpi){insetBucket=bucket;insetDpi=dpiKey;ApplyPageInsets();}}};source.LayoutUpdated+=sourceLayout;if(activeDocument!=null)activeDocument.SourceLayout=sourceLayout;source.DocumentChanged+=delegate{if(Object.ReferenceEquals(sourceSurface,source)){pendingViewSettings=null;if(!Object.ReferenceEquals(insetDocument,source.Document)){insetDocument=source.Document;insetBucket=-1;}}};
+        var sourceSurface=source;source.TextArea.Caret.PositionChanged+=delegate{if(!loading&&Object.ReferenceEquals(sourceSurface,source)){caretClearanceTries=0;QueueCaretClearance();}};source.ContentDelta+=delegate(object sender,ICSharpCode.AvalonEdit.Document.DocumentChangeEventArgs change){/* a line break moves the caret's line through the height tree; verify the caret row once after the layout. Commands apply their edits with loading=true, so this check stays outside that guard (History below does not). */if(Object.ReferenceEquals(sourceSurface,source)&&frontMatterCacheWatchEnd>=0&&change.Offset<=frontMatterCacheWatchEnd)frontMatterCacheWatchEnd=-1;if(LineStructureChanged(change,sourceSurface.Document.TextLength))QueueCaretRowVisible();if(!loading&&CodeMode&&Object.ReferenceEquals(sourceSurface,source)){History.RecordDelta(change.Offset,change.RemovedText.Text,change.InsertedText.Text);sourceSnapshotDirty=true;if(!sourceOutlineDirty&&!PlainText)sourceOutlineDirty=OutlineMayChange(source.Document,change);}};source.TextChanged+=delegate{if(!loading&&CodeMode&&Object.ReferenceEquals(sourceSurface,source)){UpdateTitle();if(sourceOutlineDirty)RefreshOutline();}};source.SelectionChanged+=delegate{if(!loading){RefreshSearch();RefreshCaretStatusSoon();if(LiveFormat)UpdateTools();}};EventHandler sourceLayout=delegate{if(Object.ReferenceEquals(sourceSurface,source)){/* a new tab or document must recompute the insets even when its gutter bucket matches the old one */if(!Object.ReferenceEquals(insetSurface,source)||!Object.ReferenceEquals(insetDocument,source.Document)){insetSurface=source;insetDocument=source.Document;insetBucket=-1;insetRecheckPending=false;insetRecheckSpent=false;}textGutter.InvalidateIfChanged();/* insets depend only on the gutter width class and visibility; recompute on change, not every layout pass */double dpiKey=VisualTreeHelper.GetDpi(this).PixelsPerDip;int bucket=(source.Document.LineCount>99999?2:0)+(textGutter.Visibility==Visibility.Visible?1:0);if(bucket!=insetBucket||dpiKey!=insetDpi){insetBucket=bucket;insetDpi=dpiKey;ApplyPageInsets();}}};source.LayoutUpdated+=sourceLayout;if(activeDocument!=null)activeDocument.SourceLayout=sourceLayout;source.DocumentChanged+=delegate{if(Object.ReferenceEquals(sourceSurface,source)){pendingViewSettings=null;frontMatterCacheWatchEnd=-1;if(!Object.ReferenceEquals(insetDocument,source.Document)){insetDocument=source.Document;insetBucket=-1;}}};
         DataObject.AddPastingHandler(source,delegate(object sender,DataObjectPastingEventArgs e){bool present=false;ClipboardRetry.Try(delegate{present=e.SourceDataObject.GetDataPresent(DataFormats.UnicodeText);});if(present)e.FormatToApply=DataFormats.UnicodeText;else e.CancelCommand();});
     }
     // N8: a live IME syllable must commit at the pre-click caret. The window's tunnelling handler
@@ -210,7 +210,7 @@ public partial class MainWindow : Window {
         MarkdownLivePreview.Session.SafeBringCaretToView(source.TextArea);
     }
     void BuildRibbon(){
-        formatBar.Orientation=Orientation.Horizontal;var scrollHost=new Grid();ribbonScroll=Ui.SlimHorizontal(formatBar,scrollHost);var scrollHostWatch=scrollHost;scrollHostWatch.LayoutUpdated+=delegate{ApplyRibbonToggleDock();};var ribbonLayout=new DockPanel {LastChildFill=true};ribbonHost.Child=ribbonLayout;var previewHost=ribbonPreviewHost=new Border {Child=preview,Padding=new Thickness(0,4,14,4)};DockPanel.SetDock(previewHost,Dock.Right);ribbonLayout.Children.Add(previewHost);ribbonLayout.Children.Add(scrollHost);ribbonHost.BorderThickness=new Thickness(0,0,0,1);ribbonHost.SetResourceReference(Border.BackgroundProperty,"Ribbon");ribbonHost.SetResourceReference(Border.BorderBrushProperty,"Line");DockPanel.SetDock(ribbonHost,Dock.Top);root.Children.Add(ribbonHost);
+        formatBar.Orientation=Orientation.Horizontal;var scrollHost=new Grid();ribbonScroll=Ui.SlimHorizontal(formatBar,scrollHost);var ribbonLayout=new DockPanel {LastChildFill=true};ribbonHost.Child=ribbonLayout;var previewHost=ribbonPreviewHost=new Border {Child=preview,Padding=new Thickness(0,4,14,4)};DockPanel.SetDock(previewHost,Dock.Right);ribbonLayout.Children.Add(previewHost);ribbonLayout.Children.Add(scrollHost);ribbonHost.BorderThickness=new Thickness(0,0,0,1);ribbonHost.SetResourceReference(Border.BackgroundProperty,"Ribbon");ribbonHost.SetResourceReference(Border.BorderBrushProperty,"Line");DockPanel.SetDock(ribbonHost,Dock.Top);root.Children.Add(ribbonHost);
         StackPanel group;Ui.Group(formatBar,"편집",Ui.RibbonDividerGap,out group);var undo=undoButton=ActionButton(group,"",Undo);undo.Content=Ui.GridIcon("undo");undo.ToolTip="실행 취소 (Ctrl+Z)";var redo=redoButton=ActionButton(group,"",Redo);redo.Content=Ui.GridIcon("redo");redo.ToolTip="다시 실행 (Ctrl+Y)";
         /* b39 order (Docs-like): style, inline, list, block, insert; the groups are created in bar order first, then filled */
         StackPanel styleGroup,textGroup,listGroup,blockGroup,insertGroup;var paragraphGroup=Ui.Group(formatBar,"문단",Ui.RibbonDividerGap,out styleGroup);paragraphGroup.Tag="CompactStart";Ui.Group(formatBar,"글자",Ui.RibbonDividerGap,out textGroup);Ui.Group(formatBar,"목록",Ui.RibbonDividerGap,out listGroup);Ui.Group(formatBar,"블록",Ui.RibbonDividerGap,out blockGroup);Ui.Group(formatBar,"삽입",Ui.RibbonDividerGap,out insertGroup);
@@ -228,15 +228,8 @@ public partial class MainWindow : Window {
         preview.Style=(Style)Resources["FormatViewToggle"];preview.Margin=new Thickness(0);preview.Checked+=delegate{SwitchSurface();};preview.Unchecked+=delegate{SwitchSurface();};preview.ToolTip=SourceToggleTip();CompactRibbon(formatBar);Ui.NormalizeBarIcons(formatBar);formatBar.Margin=new Thickness(7,0,7,0);preview.MinHeight=22;preview.Height=22;preview.FontSize=Ui.LabelSize;sizes.FontSize=Ui.LabelSize;sizes.MinHeight=28;sizes.Height=28;sizes.Width=60;sizes.Margin=new Thickness(-4,0,1,0);/* 2026-10-28 user: 3 px closer to the heading arrow *//* reads like the other dropdowns ("H2 제목 ˅"): no box at rest */sizes.BorderBrush=Brushes.Transparent;sizes.Background=Brushes.Transparent;
     }
     readonly List<UIElement> formatControls=new List<UIElement>();
-    void ApplyRibbonToggleDock(){
-        var scroll=ribbonScroll;if(scroll==null||ribbonPreviewHost==null)return;
-        int key=(int)scroll.ScrollableWidth*4096+(int)scroll.ActualWidth;
-        if(key==ribbonDockKey)return;
-        ribbonDockKey=key;
-        /* 2.0.1 (user, 11-02): the Source toggle stays at the right end; a narrow row folds it into » (UpdateRibbonOverflow) instead of moving it left. */
-        Dock dock=Dock.Right;
-        if(DockPanel.GetDock(ribbonPreviewHost)!=dock)DockPanel.SetDock(ribbonPreviewHost,dock);
-    }
+    /* 2.6.0: ApplyRibbonToggleDock and its LayoutUpdated hook are gone. The Source toggle stays docked Right (2.0.1, user 11-02: a narrow row
+       folds it into » by UpdateRibbonOverflow instead of moving it left) and the dock is set once where the row is built, so the per-layout call never changed anything. */
     void SetupButton(Button b,string name,Action action){b.Content=name;b.ToolTip=name;b.MinHeight=26;b.Focusable=false;b.Click+=delegate{action();};}
     void SetupCommandIcon(Button button,string icon,string description,Action action){SetupButton(button,"",action);button.Content=Ui.Icon(icon);Ui.TopSquare(button);button.ToolTip=description;System.Windows.Automation.AutomationProperties.SetName(button,T(description));}
     Button CommandIcon(string icon,string description,Action action){var button=new Button();SetupCommandIcon(button,icon,description,action);return button;}
@@ -275,7 +268,7 @@ public partial class MainWindow : Window {
        CPU drawing. ProcessRenderMode covers windows created later; every open window also needs its own
        HwndTarget mode, or the surface it already shows keeps drawing the old way. Like 집중 모드 this is
        one setting for every window: the other windows' check marks follow without saving again. */
-    void SetGpuAcceleration(bool value){if(gpuAcceleration==value)return;gpuAcceleration=value;ApplyGpuAcceleration();SavePreferences();}
+    void SetGpuAcceleration(bool value){if(gpuAcceleration==value)return;gpuAcceleration=value;ApplyGpuAcceleration();SavePreferences();SyncOtherWindowBaselines(delegate(ViewPreferences baseline){baseline.GpuAcceleration=value;});}
     static void ApplyGpuAcceleration(){
         RenderMode mode=gpuAcceleration?RenderMode.Default:RenderMode.SoftwareOnly;
         RenderOptions.ProcessRenderMode=mode;
@@ -287,7 +280,7 @@ public partial class MainWindow : Window {
             if(source!=null)source.CompositionTarget.RenderMode=mode;
         }
     }
-    public void SetText(string value){viewTransition=false;viewTransitionVersion++;ClearTransitionMask();CancelEditorRefresh();History.Clear();text=value;Render();}
+    public void SetText(string value){viewTransition=false;viewTransitionVersion++;ClearTransitionMask();CancelEditorRefresh();History.Clear();savedTextMode=PlainText;text=value;Render();}
     // The source's ink is created frozen: an unfrozen brush defeats glyph-run sharing and makes a
     // long line re-format on every layout pass.
     internal static SolidColorBrush FrozenBrush(Color value){var brush=new SolidColorBrush(value);brush.Freeze();return brush;}
@@ -300,11 +293,37 @@ public partial class MainWindow : Window {
        the write so the two can never drift apart. */
     void RenderSurface(bool replaceText){
         if(applyingLoadedFile)MeasureFileOpen("render-start");FlushDocumentChanges();loading=true;try{
-            source.FontSize=fontSize;source.Foreground=customColor.HasValue?FrozenBrush(customColor.Value):Foreground;source.FontFamily=new FontFamily(family);ApplySourceLines();if(replaceText||source.Document==null||source.Document.TextLength!=text.Length)source.Text=text;sourceMirrorOutdated=false;if(applyingLoadedFile)MeasureFileOpen("render-source-done");
+            source.FontSize=fontSize;source.Foreground=customColor.HasValue?FrozenBrush(customColor.Value):Foreground;source.FontFamily=new FontFamily(family);ApplySourceLines();if(replaceText||sourceMirrorOutdated||source.Document==null||(!sourceSnapshotDirty&&!bufferTextElided&&source.Document.TextLength!=text.Length))source.Text=text;sourceMirrorOutdated=false;if(applyingLoadedFile)MeasureFileOpen("render-source-done");
             ApplySourceLines();ApplyWrapSurfaceFlags();ApplyPageInsets();
         }finally{loading=false;}UpdateLivePreview();UpdateTitle();UpdateTools();RefreshOutline();SavePreferences();if(applyingLoadedFile)MeasureFileOpen("render-done");
     }
     void UpdateTitle(){UpdateUndoRedoTools();Title=(HasUnsavedChanges?"* ":"")+(path==""?(activeDocument!=null&&activeDocument.RecoveryName!=null?activeDocument.RecoveryName:T("새 문서")):System.IO.Path.GetFileName(path))+" — MDNote";UpdateStatusText();RefreshSearch();RefreshTabCaption();/* the 파일 tab follows a path change (open, Save As, tab switch) without scanning while it is not the visible tab */FolderTabPathChanged();}
+    WeakReference frontMatterCacheDoc;int frontMatterCacheOffset,frontMatterCacheWatchEnd=-1;
+    int StatusFrontMatterLength(int documentLength){
+        var doc=source==null?null:source.Document;
+        if(doc==null)return MarkdownLivePreview.FrontMatterOffset(text);
+        if(frontMatterCacheWatchEnd>=0&&frontMatterCacheDoc!=null&&Object.ReferenceEquals(frontMatterCacheDoc.Target,doc))return frontMatterCacheOffset;
+        int offset;
+        if(LivePreviewAttached){
+            int endLine=livePreview.FrontMatterEnd;
+            if(endLine<=0)offset=0;
+            else if(endLine<=doc.LineCount){
+                var line=doc.GetLineByNumber(endLine);
+                offset=line.Length==3?line.EndOffset+line.DelimiterLength:MarkdownLivePreview.FrontMatterOffset(doc);
+            }else offset=MarkdownLivePreview.FrontMatterOffset(doc);
+        }else offset=MarkdownLivePreview.FrontMatterOffset(doc);
+        int watchEnd;
+        if(offset>0){
+            watchEnd=(doc.GetCharAt(offset-1)=='\n'||doc.GetCharAt(offset-1)=='\r')?offset-1:offset;
+        }else{
+            bool opener=doc.TextLength>=3&&doc.GetCharAt(0)=='-'&&doc.GetCharAt(1)=='-'&&doc.GetCharAt(2)=='-'&&(doc.TextLength==3||doc.GetCharAt(3)=='\r'||doc.GetCharAt(3)=='\n');
+            watchEnd=opener?doc.GetLineByNumber(Math.Min(200,doc.LineCount)).EndOffset:(doc.LineCount>=1?doc.GetLineByNumber(1).EndOffset:0);
+        }
+        frontMatterCacheDoc=new WeakReference(doc);
+        frontMatterCacheOffset=offset;
+        frontMatterCacheWatchEnd=watchEnd;
+        return offset;
+    }
     /* The status line: mode, zoom, caret, length and encoding, with a transient notice (a replace
        run's count, a refused link) leading the line while one is showing. P2-3: the message used to
        replace the whole line, taking the caret position, zoom and encoding away until the next
@@ -313,9 +332,10 @@ public partial class MainWindow : Window {
     void UpdateStatusText(){
         /* The character count leaves out YAML front matter, the way the outline, print and HTML
            export do. The shared rule reads only line 1 when the document has no front matter. */
-        int documentLength=sourceSnapshotDirty?source.Document.TextLength:text.Length;
-        int frontMatterLength=PlainText?0:(sourceSnapshotDirty?MarkdownLivePreview.FrontMatterOffset(source.Document):MarkdownLivePreview.FrontMatterOffset(text));
+        int documentLength=source!=null&&source.Document!=null?source.Document.TextLength:text.Length;
+        int frontMatterLength=PlainText?0:StatusFrontMatterLength(documentLength);
         if(frontMatterLength>documentLength)frontMatterLength=documentLength;
+        statusFrontMatterLength=frontMatterLength;
         status.Text=(statusNotice==null?"":statusNotice+"   ·   ")+(editing?(PlainText?T("TXT 편집"):!LivePreviewWanted?T("원문 편집"):T("수정")):T("읽기"))+"   ·   "+Math.Round(fontSize/16*100)+"%   ·   ["+CaretStatus()+"]   "+(documentLength-frontMatterLength).ToString("N0")+T("자")+"   ·   "+EncodingCaption(documentEncoding);
         if(historyResetNoticeTimer!=null&&historyResetNoticeTimer.IsEnabled)status.Text=T("실행 취소 기록이 문서와 맞지 않아 초기화했습니다");
     }
@@ -498,7 +518,7 @@ public partial class MainWindow : Window {
         if(!applyingLoadedFile){RestoreView(bookmark);if(keepCaret)QueueKeepCaretLineVisible();}else MeasureFileOpen("set-mode-done");
     }
     void LayoutMode(){editButton.ToolTip=EditToggleTip();preview.ToolTip=SourceToggleTip();UpdateTextModeMenu();UpdateGutter();UpdateOutlineMode();source.IsReadOnly=!editing||documentOperationBusy;preview.IsEnabled=!PlainText;source.Visibility=Visibility.Visible;foreach(UIElement c in formatControls)c.IsEnabled=LiveFormat;UpdateCodeAvailability();UpdateTableTools();ribbonHost.Visibility=editing&&!PlainText?Visibility.Visible:Visibility.Collapsed;UpdateLivePreview();ApplyPageInsets();/* a file open or a save's conversion sets documentOperationBusy here: the find bar's replace buttons follow that state at once */RefreshReplaceButtonState();UpdateUndoRedoTools();}
-    async void Toggle(){if(documentOperationBusy)return;/* Switching modes re-renders the surface, the same view-level write a toolbar command makes: wait for a live composition's store to be released. */if(imeComposing||StoreGuardLive()){source.RunAfterComposition(delegate{Toggle();});return;}if(!editing){SetMode(true);if(!editing)return;}else if(!HasUnsavedChanges)SetMode(false);else await ApplyEditExitAsync(AskSave());}
+    async void Toggle(){if(documentOperationBusy)return;/* Switching modes re-renders the surface, the same view-level write a toolbar command makes: wait for a live composition's store to be released. */if(imeComposing||StoreGuardLive()){source.RunAfterComposition(delegate{Toggle();});return;}if(!editing){SetMode(true);if(!editing)return;}else if(!HasUnsavedChanges)SetMode(false);else{var tab=activeDocument;var doc=source==null?null:source.Document;var choice=AskSave();if(!Object.ReferenceEquals(tab,activeDocument)||(doc!=null&&(source==null||!Object.ReferenceEquals(doc,source.Document))))return;await ApplyEditExitAsync(choice);}}
     // 버리기 on the edit-exit prompt promises the last saved state, so the buffer itself has to go
     // back: the old path only rewound the `text` mirror, and the visible source kept the typed
     // text while the dirty flag it feeds cleared the * and • marks. The rewrite goes through
@@ -507,26 +527,48 @@ public partial class MainWindow : Window {
     // the discard: SetText (file load, tab switch) clears it for the same wholesale replacement,
     // and an entry over the discarded span would let Ctrl+Z bring back exactly the text the
     // prompt just threw away.
-    void DiscardEditExitChanges(){
+    bool DiscardEditExitChanges(){
         /* A session-restored tab's save point is the recovered text itself, and that text never
            reached its file: the discard drops this edit session's changes, not the recovered text,
            so the tab has to stay modified. Clearing the mark here dropped the * and closing then
            discarded the text with no prompt and no draft. A crash-restored tab (an empty save
            point) really does revert to it and keeps the old behaviour. */
-        bool keepRecovered=recoveredDocument&&saved.Length>0;
+        if(savedBaseline!=null&&(savedBaseline.Snapshot==null||source==null||source.Document==null)){
+            ShowStatusNotice(T("마지막 저장 상태를 복원할 수 없어 편집 상태를 유지합니다."));
+            return false;
+        }
+        bool keepRecovered=recoveredDocument&&HasSavedBaseline;
         recoveredDocument=keepRecovered;
+        bool formatChanged=PlainText!=savedTextMode;
+        if(formatChanged)textMode=savedTextMode;
         int caret=source==null?0:source.CaretIndex;
         CancelEditorRefresh();
         History.Clear();
-        text=saved;
-        Render();
+        if(savedBaseline!=null){
+            loading=true;
+            try{source.Document.Replace(0,source.Document.TextLength,savedBaseline.Snapshot);}
+            finally{loading=false;}
+            source.BreakTypingRun();
+            documentText="";sourceSnapshotDirty=false;sourceMirrorOutdated=false;bufferTextElided=true;
+            savedBaseline.DirtyVersion=null;
+            savedBaseline.CleanVersion=new WeakReference(source.Document.Version);
+            RenderSurface(false);
+        }else{
+            text=saved;
+            Render();
+            if(saved.Length>=SavedBaseline.LargeThresholdChars&&source!=null&&source.Document!=null&&source.Document.TextLength==saved.Length){documentText="";sourceSnapshotDirty=false;sourceMirrorOutdated=false;bufferTextElided=true;}
+        }
+        if(!keepRecovered)History.MarkSaved();
+        if(formatChanged){LayoutMode();UpdateTextModeMenu();}
         if(source!=null){if(caret>source.Document.TextLength)caret=source.Document.TextLength;if(caret<0)caret=0;source.Select(caret,0);}
         if(!keepRecovered)ForgetRecovery(activeDocument);
+        CaptureTab();
+        return true;
     }
-    internal bool ApplyEditExit(SaveChoice choice){if(!HasUnsavedChanges){SetMode(false);return true;}if(choice==SaveChoice.Cancel)return false;if(choice==SaveChoice.Save&&!Save(false))return false;if(choice==SaveChoice.Discard)DiscardEditExitChanges();SetMode(false);return true;}
+    internal bool ApplyEditExit(SaveChoice choice){if(!HasUnsavedChanges){SetMode(false);return true;}if(choice==SaveChoice.Cancel)return false;if(choice==SaveChoice.Save&&!Save(false))return false;if(choice==SaveChoice.Discard&&!DiscardEditExitChanges())return false;SetMode(false);return true;}
     // The command path awaits the save so a large format-changing write finishes (and the overlay
     // closes) before the edit session ends; the synchronous entry point above stays for the tests.
-    async System.Threading.Tasks.Task<bool> ApplyEditExitAsync(SaveChoice choice){if(!HasUnsavedChanges){SetMode(false);return true;}if(choice==SaveChoice.Cancel)return false;if(choice==SaveChoice.Save&&!(await SaveTaskOnDispatcher(false)))return false;if(choice==SaveChoice.Discard)DiscardEditExitChanges();SetMode(false);return true;}
+    async System.Threading.Tasks.Task<bool> ApplyEditExitAsync(SaveChoice choice){var tab=activeDocument;var doc=source==null?null:source.Document;if(!HasUnsavedChanges){SetMode(false);return true;}if(choice==SaveChoice.Cancel)return false;if(choice==SaveChoice.Save&&!(await SaveTaskOnDispatcher(false)))return false;if(!Object.ReferenceEquals(tab,activeDocument)||(doc!=null&&(source==null||!Object.ReferenceEquals(doc,source.Document))))return false;if(choice==SaveChoice.Discard&&!DiscardEditExitChanges())return false;SetMode(false);return true;}
     void Undo(){RestoreEditorHistory(false);UpdateTools();}
     void Redo(){RestoreEditorHistory(true);UpdateTools();}
     void ToggleFormat(string kind){if(LiveInline(kind))return;}
@@ -631,9 +673,25 @@ public partial class MainWindow : Window {
     void Heading(){LiveHeading(2);}
     void Bullets(){ToggleListStyle(false);}
     void Quote(){LiveQuote();}
-    void DocumentColor(){if(!LiveFormat)return;using(var d=new Forms.ColorDialog()){if(d.ShowDialog()==Forms.DialogResult.OK)SetTextColor(Color.FromRgb(d.Color.R,d.Color.G,d.Color.B));}}
+    void DocumentColor(){
+        if(!LiveFormat)return;
+        LivePromptTarget initial=CaptureLivePromptTarget();
+        RunAfterCompositionOrNow(delegate{
+            if(!IsLivePromptTargetCurrent(initial,false))return;
+            LivePromptTarget target=CaptureLivePromptTarget();
+            if(target==null)return;
+            using(var d=new Forms.ColorDialog()){
+                Forms.DialogResult picked=RunModalDialog(delegate{return d.ShowDialog();});
+                if(picked!=Forms.DialogResult.OK){
+                    if(IsLivePromptTargetCurrent(target,false))source.Focus();
+                    return;
+                }
+                LiveColorOnTarget(target,Color.FromRgb(d.Color.R,d.Color.G,d.Color.B));
+            }
+        });
+    }
     void InsertLink(){LiveLink();}
-    string Input(string title,string initial){var dialog=new Window {Owner=this,Title=title,Width=400,SizeToContent=SizeToContent.Height,ResizeMode=ResizeMode.NoResize,WindowStartupLocation=WindowStartupLocation.CenterOwner,Background=(Brush)Resources["Paper"],Foreground=(Brush)Resources["Ink"]};/* b56: Esc closes the link/text prompt like the shortcut window (user, 2026-10-30); ShowDialog returns false and the caller puts the caret back in the body. */dialog.PreviewKeyDown+=delegate(object sender,KeyEventArgs e){if(e.Key==Key.Escape){dialog.Close();e.Handled=true;}};dialog.Resources.MergedDictionaries.Add(Resources);var panel=new StackPanel {Margin=new Thickness(20)};dialog.Content=panel;var box=new TextBox {Text=initial,Padding=new Thickness(8),Margin=new Thickness(0,0,0,16)};panel.Children.Add(box);var okay=new Button {Content=T("확인"),IsDefault=true,HorizontalAlignment=HorizontalAlignment.Right};okay.Click+=delegate{dialog.DialogResult=true;};panel.Children.Add(okay);dialog.Loaded+=delegate{box.Focus();box.SelectAll();};TranslateTree(dialog);return dialog.ShowDialog()==true?box.Text:null;}
+    string Input(string title,string initial){var dialog=new Window {Owner=this,Title=title,Width=400,SizeToContent=SizeToContent.Height,ResizeMode=ResizeMode.NoResize,WindowStartupLocation=WindowStartupLocation.CenterOwner,Background=(Brush)Resources["Paper"],Foreground=(Brush)Resources["Ink"]};/* b56: Esc closes the link/text prompt like the shortcut window (user, 2026-10-30); ShowDialog returns false and the caller puts the caret back in the body. */dialog.PreviewKeyDown+=delegate(object sender,KeyEventArgs e){if(e.Key==Key.Escape){dialog.Close();e.Handled=true;}};dialog.Resources.MergedDictionaries.Add(Resources);var panel=new StackPanel {Margin=new Thickness(20)};dialog.Content=panel;var box=new TextBox {Text=initial,Padding=new Thickness(8),Margin=new Thickness(0,0,0,16)};panel.Children.Add(box);var okay=new Button {Content=T("확인"),IsDefault=true,HorizontalAlignment=HorizontalAlignment.Right};okay.Click+=delegate{dialog.DialogResult=true;};panel.Children.Add(okay);dialog.Loaded+=delegate{box.Focus();box.SelectAll();};TranslateTree(dialog);return RunModalDialog(delegate{return dialog.ShowDialog()==true?box.Text:null;});}
     void SetWrap(bool value){SetWrapNow(value);}
     void ApplyWrap(){ApplyWrapSurfaceFlags();}
     // The per-surface half of the wrap setting: the source's wrapping and scroll bar policy.
@@ -727,57 +785,65 @@ public partial class MainWindow : Window {
         if(!minimized)PrepareSaveOwner();
         if(Program.IsSelfTest&&queuedSaveChoices.Count>0)return queuedSaveChoices.Dequeue();SaveChoice choice=SaveChoice.Cancel;
         var dialog=BuildSaveDialog(documentName==null?DocumentPromptName(null):documentName,delegate(SaveChoice value){choice=value;},minimized);
-        if(!minimized){dialog.Loaded+=delegate{dialog.Activate();SetForegroundWindow(new System.Windows.Interop.WindowInteropHelper(dialog).Handle);};ShowSaveConfirmation(dialog);return choice;}
-        // b50: a minimized owner must not be restored before the prompt. An owned window of a minimized
-        // owner stays hidden, so show it unowned and topmost on the monitor that holds the restored window.
-        Rect restore=RestoreBounds;Rect work=UsablePlacement(restore)?WorkAreaFor(restore):SystemParameters.WorkArea;
-        if(!(work.Width>0)||!(work.Height>0))work=new Rect(0,0,SystemParameters.PrimaryScreenWidth,SystemParameters.PrimaryScreenHeight);
-        /* Measure the content before showing so the first frame is already centred (no move after Loaded).
-           The 40px adds the caption bar and frame that SizeToContent puts around the content. */
-        var content=(FrameworkElement)dialog.Content;content.Measure(new Size(480,double.PositiveInfinity));
-        Rect start=CenteredPlacement(work,new Size(480,content.DesiredSize.Height+40));dialog.Left=start.Left;dialog.Top=start.Top;dialog.Topmost=true;
-        dialog.Loaded+=delegate{
-            /* Raise it once, then stop being topmost. */
-            dialog.Activate();IntPtr handle=new System.Windows.Interop.WindowInteropHelper(dialog).Handle;if(handle!=IntPtr.Zero)SetForegroundWindow(handle);
-            dialog.Topmost=false;
-        };
-        dialog.ContentRendered+=delegate{closeTraceRendered=System.Diagnostics.Stopwatch.GetTimestamp();};
-        var previous=saveConfirmationDialog;saveConfirmationDialog=dialog;closeTraceShow=System.Diagnostics.Stopwatch.GetTimestamp();
-        // K3: a close queued while this prompt was open is processed once the prompt is answered.
-        try{dialog.ShowDialog();}finally{saveConfirmationDialog=previous;ResumeDeferredCloses();}
-        return choice;
+        return RunModalDialog(delegate{
+            if(!minimized){dialog.Loaded+=delegate{dialog.Activate();SetForegroundWindow(new System.Windows.Interop.WindowInteropHelper(dialog).Handle);};ShowSaveConfirmation(dialog);return choice;}
+            // b50: a minimized owner must not be restored before the prompt. An owned window of a minimized
+            // owner stays hidden, so show it unowned and topmost on the monitor that holds the restored window.
+            Rect restore=RestoreBounds;Rect work=UsablePlacement(restore)?WorkAreaFor(restore):SystemParameters.WorkArea;
+            if(!(work.Width>0)||!(work.Height>0))work=new Rect(0,0,SystemParameters.PrimaryScreenWidth,SystemParameters.PrimaryScreenHeight);
+            /* Measure the content before showing so the first frame is already centred (no move after Loaded).
+               The 40px adds the caption bar and frame that SizeToContent puts around the content. */
+            var content=(FrameworkElement)dialog.Content;content.Measure(new Size(480,double.PositiveInfinity));
+            Rect start=CenteredPlacement(work,new Size(480,content.DesiredSize.Height+40));dialog.Left=start.Left;dialog.Top=start.Top;dialog.Topmost=true;
+            dialog.Loaded+=delegate{
+                /* Raise it once, then stop being topmost. */
+                dialog.Activate();IntPtr handle=new System.Windows.Interop.WindowInteropHelper(dialog).Handle;if(handle!=IntPtr.Zero)SetForegroundWindow(handle);
+                dialog.Topmost=false;
+            };
+            dialog.ContentRendered+=delegate{closeTraceRendered=System.Diagnostics.Stopwatch.GetTimestamp();};
+            var previous=saveConfirmationDialog;saveConfirmationDialog=dialog;closeTraceShow=System.Diagnostics.Stopwatch.GetTimestamp();
+            // K3: a close queued while this prompt was open is processed once the prompt is answered.
+            try{dialog.ShowDialog();}finally{saveConfirmationDialog=previous;ResumeDeferredCloses();}
+            return choice;
+        });
     }
     // b50: minimized window close asks each dirty tab in turn without restoring the window or switching
     // the visible tab. A tab is switched (invisibly) only when the user saves it, and the window is
     // restored only when that save needs a Save As dialog.
     async System.Threading.Tasks.Task<bool> ConfirmTabsMinimized(){
         if(TryCloseWithSession())return true;
-        CaptureTab();var previous=activeDocument;
-        try{
-            foreach(var state in new List<DocumentTab>(documents)){
-                bool current=Object.ReferenceEquals(state,activeDocument);
-                bool dirty=current?HasUnsavedChanges:(state.Recovered||state.Text!=state.Saved);
-                if(!dirty)continue;
-                SaveChoice answer=AskSaveCore(DocumentPromptName(state),WindowState==WindowState.Minimized);
-                if(answer==SaveChoice.Cancel)return false;
-                if(answer==SaveChoice.Discard)continue;
-                if(!current){switchingTabs=true;documentTabs.SelectedItem=state.Item;switchingTabs=false;SwitchTab(state);}
-                if(WindowState==WindowState.Minimized&&(path==""||FormatMismatch(path,PlainText)))EnsureVisibleForeground();
-                if(!(await SaveTaskOnDispatcher(false)))return false;
+        return await RunModalDialogAsync(async delegate{
+            CaptureTab();var previous=activeDocument;
+            try{
+                foreach(var state in new List<DocumentTab>(documents)){
+                    if(!documents.Contains(state))continue;
+                    bool current=Object.ReferenceEquals(state,activeDocument);
+                    bool dirty=TabHasUnsavedChanges(state);
+                    if(!dirty)continue;
+                    var expectedDoc=current?(source==null?null:source.Document):(state.Source==null?null:state.Source.Document);
+                    SaveChoice answer=AskSaveCore(DocumentPromptName(state),WindowState==WindowState.Minimized);
+                    if(!documents.Contains(state))return false;
+                    if(answer==SaveChoice.Cancel)return false;
+                    if(answer==SaveChoice.Discard)continue;
+                    if(!Object.ReferenceEquals(state,activeDocument)){switchingTabs=true;documentTabs.SelectedItem=state.Item;switchingTabs=false;SwitchTab(state);}
+                    if(!Object.ReferenceEquals(state,activeDocument)||(expectedDoc!=null&&(source==null||!Object.ReferenceEquals(expectedDoc,source.Document))))return false;
+                    if(WindowState==WindowState.Minimized&&(path==""||FormatMismatch(path,PlainText)))EnsureVisibleForeground();
+                    if(!(await SaveTaskOnDispatcher(false)))return false;
+                }
+                return true;
+            }finally{
+                if(previous!=null&&!Object.ReferenceEquals(activeDocument,previous)&&documents.Contains(previous)){switchingTabs=true;documentTabs.SelectedItem=previous.Item;switchingTabs=false;SwitchTab(previous);}
             }
-            return true;
-        }finally{
-            if(previous!=null&&!Object.ReferenceEquals(activeDocument,previous)&&documents.Contains(previous)){switchingTabs=true;documentTabs.SelectedItem=previous.Item;switchingTabs=false;SwitchTab(previous);}
-        }
+        });
     }
-    bool Confirm(){if(!HasUnsavedChanges)return true;var answer=AskSave();if(answer==SaveChoice.Discard)return true;if(answer!=SaveChoice.Save)return false;if(Save(false))return true;/* A save refused while a file is opening or saving must not fail silently after the prompt closed: same box as SaveFromUi. */if(!Program.IsSelfTest&&!LastSaveCancelled&&!LastSaveReported){EnsureVisibleForeground();MessageBox.Show(this,LastSaveFailure??T("저장할 수 없습니다.\n"),"MDNote");}return false;}
+    bool Confirm(){if(!HasUnsavedChanges)return true;return RunModalDialog(delegate{var tab=activeDocument;var doc=source==null?null:source.Document;var answer=AskSave();if(!Object.ReferenceEquals(tab,activeDocument)||(doc!=null&&(source==null||!Object.ReferenceEquals(doc,source.Document))))return false;if(answer==SaveChoice.Discard)return true;if(answer!=SaveChoice.Save)return false;if(Save(false))return true;/* A save refused while a file is opening or saving must not fail silently after the prompt closed: same box as SaveFromUi. */if(!Program.IsSelfTest&&!LastSaveCancelled&&!LastSaveReported){EnsureVisibleForeground();MessageBox.Show(this,LastSaveFailure??T("저장할 수 없습니다.\n"),"MDNote");}return false;});}
     // Awaitable counterparts used by the close batch (WindowPlacement.ProcessWindowCloses). The
     // synchronous Confirm/ConfirmTabs in Workspace.cs stay for the self-test close path.
-    async System.Threading.Tasks.Task<bool> ConfirmAsync(){if(!HasUnsavedChanges)return true;var answer=AskSave();if(answer==SaveChoice.Discard)return true;if(answer!=SaveChoice.Save)return false;if(await SaveTaskOnDispatcher(false))return true;if(!Program.IsSelfTest&&!LastSaveCancelled&&!LastSaveReported){EnsureVisibleForeground();MessageBox.Show(this,LastSaveFailure??T("저장할 수 없습니다.\n"),"MDNote");}return false;}
-    async System.Threading.Tasks.Task<bool> ConfirmTabsAsync(){/* 이전 세션 계속하기: the option answers the close for the whole window at once, before any tab is switched, so the prompt never opens and the session's first document is the one that was on screen. */if(TryCloseWithSession())return true;CaptureTab();var previous=activeDocument;try{foreach(var state in new List<DocumentTab>(documents)){bool current=Object.ReferenceEquals(state,activeDocument);if(!current&&state.Text==state.Saved&&!state.Recovered)continue;if(!current){switchingTabs=true;documentTabs.SelectedItem=state.Item;switchingTabs=false;SwitchTab(state);}if(!(await ConfirmAsync()))return false;}return true;}finally{if(previous!=null&&documents.Contains(previous)&&!Object.ReferenceEquals(activeDocument,previous)){switchingTabs=true;documentTabs.SelectedItem=previous.Item;switchingTabs=false;SwitchTab(previous);}}}
-    void NewFile(){if(fileOpenRunning)CancelFileOpen();if(!openInTabs){if(path==""&&text==""&&saved==""&&!recoveredDocument){SetMode(true);return;}var window=new MainWindow();window.SetOpenInTabs(false);window.Show();window.EnsureVisibleForeground();window.SetMode(true);return;}CreateTab();SetMode(true);}
-    void OpenDialog(){var d=new Microsoft.Win32.OpenFileDialog {Multiselect=true,Filter=T("Markdown / 텍스트|*.md;*.markdown;*.txt|모든 파일|*.*")};if(d.ShowDialog(this)==true)foreach(string selected in d.FileNames)LoadFile(selected);}
-    void LoadFileCore(string name){try{Encoding encoding;string fingerprint;byte[] originalBytes;string value=ReadTextFileVersion(name,out encoding,out fingerprint,out originalBytes);bool plain=String.Equals(System.IO.Path.GetExtension(name),".txt",StringComparison.OrdinalIgnoreCase);/* One normalization, one length: the size decisions below and ApplyLoadedFile's buffer (and its basic-view flag) must agree on a body just past the limit, where a file whose detected newline is CRLF is shorter on disk than in the buffer if it also holds bare LF breaks. */string newline=DetectNewline(value);string buffer=NormalizeLineEndings(value,newline);if(buffer==value)originalBytes=null;ApplyLoadedFile(name,value,encoding,fingerprint,originalBytes,buffer,newline);}catch(Exception ex){if(Program.IsSelfTest)throw;EnsureVisibleForeground();MessageBox.Show(this,T("파일을 열 수 없습니다.\n")+ex.Message,"MDNote");}}
+    async System.Threading.Tasks.Task<bool> ConfirmAsync(){if(!HasUnsavedChanges)return true;return await RunModalDialogAsync(async delegate{var tab=activeDocument;var doc=source==null?null:source.Document;var answer=AskSave();if(!Object.ReferenceEquals(tab,activeDocument)||(doc!=null&&(source==null||!Object.ReferenceEquals(doc,source.Document))))return false;if(answer==SaveChoice.Discard)return true;if(answer!=SaveChoice.Save)return false;if(await SaveTaskOnDispatcher(false))return true;if(!Program.IsSelfTest&&!LastSaveCancelled&&!LastSaveReported){EnsureVisibleForeground();MessageBox.Show(this,LastSaveFailure??T("저장할 수 없습니다.\n"),"MDNote");}return false;});}
+    async System.Threading.Tasks.Task<bool> ConfirmTabsAsync(){/* 이전 세션 계속하기: the option answers the close for the whole window at once, before any tab is switched, so the prompt never opens and the session's first document is the one that was on screen. */if(TryCloseWithSession())return true;return await RunModalDialogAsync(async delegate{CaptureTab();var previous=activeDocument;try{foreach(var state in new List<DocumentTab>(documents)){if(!documents.Contains(state))continue;bool current=Object.ReferenceEquals(state,activeDocument);if(!current&&!TabHasUnsavedChanges(state))continue;if(!current){switchingTabs=true;documentTabs.SelectedItem=state.Item;switchingTabs=false;SwitchTab(state);}if(!Object.ReferenceEquals(state,activeDocument)||!(await ConfirmAsync()))return false;}return true;}finally{if(previous!=null&&documents.Contains(previous)&&!Object.ReferenceEquals(activeDocument,previous)){switchingTabs=true;documentTabs.SelectedItem=previous.Item;switchingTabs=false;SwitchTab(previous);}}});}
+    void NewFile(){if(fileOpenRunning)CancelFileOpen();if(!openInTabs){if(path==""&&IsActiveTextEmpty&&!HasSavedBaseline&&!recoveredDocument){/* the reused blank note is clean: typed-then-erased text left the snapshot flag set (HasUnsavedChanges reads it) */documentText="";sourceSnapshotDirty=false;bufferTextElided=false;ClearSavedState();savedTextMode=PlainText;SetMode(true);return;}var window=new MainWindow();window.SetOpenInTabs(false);window.Show();window.EnsureVisibleForeground();window.SetMode(true);return;}CreateTab();SetMode(true);}
+    void OpenDialog(){var d=new Microsoft.Win32.OpenFileDialog {Multiselect=true,Filter=T("Markdown / 텍스트|*.md;*.markdown;*.txt|모든 파일|*.*")};bool? opened=RunModalDialog(delegate{return d.ShowDialog(this);});if(opened==true)foreach(string selected in d.FileNames)LoadFile(selected);}
+    void LoadFileCore(string name){try{Encoding encoding;string fingerprint;byte[] originalBytes;string newline;bool alreadyNormalized;string value=ReadTextFileForOpen(name,null,out encoding,out fingerprint,out originalBytes,out newline,out alreadyNormalized);bool plain=String.Equals(System.IO.Path.GetExtension(name),".txt",StringComparison.OrdinalIgnoreCase);/* One normalization, one length: the size decisions below and ApplyLoadedFile's buffer (and its basic-view flag) must agree on a body just past the limit, where a file whose detected newline is CRLF is shorter on disk than in the buffer if it also holds bare LF breaks. */string buffer=alreadyNormalized?value:NormalizeLineEndings(value,newline);if(alreadyNormalized)originalBytes=null;else value=null;ApplyLoadedFile(name,value,encoding,fingerprint,originalBytes,buffer,newline);}catch(Exception ex){if(Program.IsSelfTest)throw;EnsureVisibleForeground();MessageBox.Show(this,T("파일을 열 수 없습니다.\n")+ex.Message,"MDNote");}}
     bool Save(bool saveAs){System.Threading.Tasks.Task<bool> task=SaveTaskOnDispatcher(saveAs);if(task.IsCompleted)return task.GetAwaiter().GetResult();return WaitForSaveTask(task);}
     // One implementation for both entry points: the synchronous Save above pumps when the save is
     // a large format-changing conversion; the menu, Ctrl+S and the close batch await this method.
@@ -807,21 +873,40 @@ public partial class MainWindow : Window {
     // A save that is holding its file dialog until a counted IME result lands. A second press
     // while that wait runs is answered as "not saved, no box": the first press owns the dialog.
     bool saveWaitingForIme;
+    void CompleteSavePostWrite(bool saved,DocumentTab saveTab,PastedImageMoveState movedPictures,bool folderChanged,bool choose){
+        /* Nothing was written: the tab is still untitled and must not be left pointing at
+           pictures that left the temp folder for a file that was never made. */
+        if(!saved)RestorePastedImagesAfterFailedSave(movedPictures);
+        /* The history belongs to the saved tab (DocumentTab.History), not to whichever tab is in
+           front now: a tab switch during the write must not keep the old-folder undo steps there. */
+        else if(folderChanged){if(Object.ReferenceEquals(saveTab,activeDocument))ClearHistoryForFolderChange();else if(saveTab!=null){saveTab.History.Clear();saveTab.History.SealTypingRun();saveTab.History.MarkSaved();}}
+        else CommitPastedImageHistory(movedPictures);
+        /* The write binds the document to `target` (DocumentEncoding.WriteConvertedToPath sets
+           path), so the folder relative image links resolve against has changed. The rewrite
+           above ran while the tab was still untitled, and a live session resolves against the
+           folder it was last given: without this hand-over the pictures the move just placed
+           stayed placeholders until the view was rebuilt for another reason (a reopen). Only a
+           save that could pick a path (the first save, a Save As) runs it; an ordinary Ctrl+S
+           keeps its path, and Update returns at once when the folder did not actually change. */
+        if(saved&&(choose||movedPictures!=null||folderChanged))RefreshLiveDocumentPath();
+        if(!saved)LastSaveFailure=T("문서가 저장되지 않았습니다.")+Environment.NewLine+T("저장이 취소되었거나 다른 작업 때문에 중단되었습니다.");
+    }
     /* The path the conflict prompt's "yes" approved travels as the retry save's own parameter: a
        window field would stay set while that save waits for the IME, so a second Ctrl+S in the same
        window could overwrite an external edit without asking (one prompt per save, UI bug hunt 4
        item 3). Only the retry call below passes it. */
-    async System.Threading.Tasks.Task<bool> SaveAsync(bool saveAs,string approvedPath=null){
+    async System.Threading.Tasks.Task<bool> SaveAsync(bool saveAs,string approvedPath=null,string approvedVersion=null){
         LastSaveFailure=null;LastSaveCancelled=false;LastSaveReported=false;
         if(documentOperationBusy||saveInProgress){LastSaveFailure=T("저장할 수 없습니다.\n");return false;}
-        FinishComposition();string target=path;/* A recovered draft has path="" until its first save: the original file decides the default name and filter. */string modePath=path.Length==0&&recoveredDocument&&activeDocument!=null?activeDocument.RecoveryOriginalPath??"":path;bool mismatch=FormatMismatch(modePath,PlainText);bool choose=saveAs||target==""||mismatch;bool retry=false;string approved=approvedPath;
+        FinishComposition();string target=path;/* A recovered draft has path="" until its first save: capture one effective source path (DocumentBasePath) for mode/mismatch check, picture-folder resolution and folder-change history clearing. */string sourcePath=DocumentBasePath();bool mismatch=FormatMismatch(sourcePath,PlainText);bool choose=saveAs||target==""||mismatch;bool retry=false;string approved=approvedPath;string approvedVer=approvedVersion;
+        DocumentTab saveTab=activeDocument;
+        var saveDoc=source==null?null:source.Document;
         /* The Save As / native dialog is a modal window: a counted IME result still on its way
            would land in its file name box instead of the body. Wait for the commit first, on the
            same path a parked command uses (its 500 ms bound is the fallback). */
         if(choose&&source!=null&&source.ImeBusy){
             if(saveWaitingForIme){LastSaveCancelled=true;return false;}
             saveWaitingForIme=true;
-            DocumentTab saveTab=activeDocument;
             try{
                 var ready=new System.Threading.Tasks.TaskCompletionSource<bool>();
                 /* The composition timer's 500 ms release runs the parked completion; the extra
@@ -834,14 +919,16 @@ public partial class MainWindow : Window {
             }finally{saveWaitingForIme=false;}
             /* The wait yields to the dispatcher: a tab switch during it must not make this save
                write another tab's text to the path that was chosen for this one. */
-            if(!Object.ReferenceEquals(saveTab,activeDocument)){LastSaveCancelled=true;return false;}
+            if(!Object.ReferenceEquals(saveTab,activeDocument)||(saveDoc!=null&&(source==null||!Object.ReferenceEquals(saveDoc,source.Document)))){LastSaveCancelled=true;return false;}
         }
         /* The first save's picture move, when it ran: a save that does not write puts the pictures
            and their absolute links back (the failure paths below call this too). */
         PastedImageMoveState movedPictures=null;
-        try{
-            Encoding encoding=documentEncoding;
+        bool saveOutcome=await RunModalDialogAsync(async delegate{
+            try{
+                Encoding encoding=documentEncoding;
             bool exportHtml=false;
+            string destPath=null,destVersion=null;
             if(choose){
                 EnsureVisibleForeground();
                 /* Save As starts in the document's own folder with the document's own file name (a
@@ -865,16 +952,40 @@ public partial class MainWindow : Window {
                     exportHtml=selected.Html;
                     if(!exportHtml&&selected.Encoding!=NativeSaveDialog.KeepEncoding)encoding=StrictEncoding(selected.Encoding);
                 }
+                if(!Object.ReferenceEquals(saveTab,activeDocument)||(saveDoc!=null&&(source==null||!Object.ReferenceEquals(saveDoc,source.Document)))){LastSaveCancelled=true;return false;}
                 /* 2.2.0: the HTML file type of this dialog is an export, not a save. The document keeps its
                    path, title, type, encoding, dirty mark, recent list, external-change stamp and recovery
                    state, and no overwrite question or picture move runs for the .html file; the save
                    reports "not saved, no box" so a close prompt does not treat it as saved. */
                 if(exportHtml){
                     target=HtmlExportTarget(target);
-                    await ExportHtmlToAsync(target);
+                    string htmlVersion=null;
+                    bool alreadyApproved=approved!=null&&approvedVer!=null&&SameFullPath(target,approved);
+                    if(alreadyApproved){
+                        htmlVersion=approvedVer;
+                    }else{
+                        try{htmlVersion=FileVersion.Read(target);}
+                        catch(IOException){htmlVersion=File.Exists(target)?"":"missing";}
+                        catch(UnauthorizedAccessException){htmlVersion=File.Exists(target)?"":"missing";}
+                    }
+                    await ExportHtmlToAsync(target,htmlVersion);
                     LastSaveCancelled=true;
                     return false;
                 }
+                /* S#2: capture the chosen Save As destination's disk version at overwrite confirmation
+                   time (for any path other than the open document's own path, or an already-approved
+                   retry target) so an external write before commit still triggers a conflict. */
+                try{
+                    string fullDest=System.IO.Path.GetFullPath(target);
+                    bool isOwnOpen=documentFingerprint!=null&&documentFingerprintPath!=null&&SameFullPath(fullDest,documentFingerprintPath);
+                    bool alreadyApproved=approved!=null&&approvedVer!=null&&SameFullPath(fullDest,approved);
+                    if(!isOwnOpen&&!alreadyApproved){
+                        destPath=fullDest;
+                        try{destVersion=FileVersion.Read(fullDest);}
+                        catch(IOException){if(File.Exists(fullDest))destVersion="";}
+                        catch(UnauthorizedAccessException){if(File.Exists(fullDest))destVersion="";}
+                    }
+                }catch(Exception){}
             }
             /* Every save (user, 2026-11-03): the pictures the text links from the shared temp folder
                move into <docname>\ beside the target and their links become relative before the
@@ -882,21 +993,20 @@ public partial class MainWindow : Window {
                document also copies the pictures it links from the old <docname>\ (PasteSupport.cs
                MovePastedImagesToDocument). Without staged or old-folder pictures it only parses. */
             // 2.2.0: another program changed this file while MDNote stayed in front (FileChangeWatch.cs).
-            if(!ConfirmOverwriteExternalChange(target)){LastSaveCancelled=true;return false;}
-            movedPictures=MovePastedImagesToDocument(target);
-            bool saved=await SaveToPathAsyncCore(target,encoding,choose,approved);
-            /* Nothing was written: the tab is still untitled and must not be left pointing at
-               pictures that left the temp folder for a file that was never made. */
-            if(!saved)RestorePastedImagesAfterFailedSave(movedPictures);
-            /* The write binds the document to `target` (DocumentEncoding.WriteConvertedToPath sets
-               path), so the folder relative image links resolve against has changed. The rewrite
-               above ran while the tab was still untitled, and a live session resolves against the
-               folder it was last given: without this hand-over the pictures the move just placed
-               stayed placeholders until the view was rebuilt for another reason (a reopen). Only a
-               save that could pick a path (the first save, a Save As) runs it; an ordinary Ctrl+S
-               keeps its path, and Update returns at once when the folder did not actually change. */
-            if(saved&&(choose||movedPictures!=null))RefreshLiveDocumentPath();
-            if(!saved)LastSaveFailure=T("문서가 저장되지 않았습니다.")+Environment.NewLine+T("저장이 취소되었거나 다른 작업 때문에 중단되었습니다.");
+            string overwritePath,overwriteVersion;
+            if(!ConfirmOverwriteExternalChange(target,out overwritePath,out overwriteVersion,approved,approvedVer)){LastSaveCancelled=true;return false;}
+            if(overwritePath!=null&&overwriteVersion!=null){approved=overwritePath;approvedVer=overwriteVersion;}
+            if(!Object.ReferenceEquals(saveTab,activeDocument)||(saveDoc!=null&&(source==null||!Object.ReferenceEquals(saveDoc,source.Document)))){LastSaveCancelled=true;return false;}
+            bool folderChanged=FolderChangedTo(NormalizedFolder(sourcePath),target);
+            movedPictures=MovePastedImagesToDocument(target,sourcePath);
+            bool postWriteHandled=false;
+            Action<bool> finishSavePostWrite=delegate(bool writeSaved){
+                if(postWriteHandled)return;
+                postWriteHandled=true;
+                CompleteSavePostWrite(writeSaved,saveTab,movedPictures,folderChanged,choose);
+            };
+            bool saved=await SaveToPathAsyncCore(target,encoding,choose,approved,approvedVer,destPath,destVersion,finishSavePostWrite);
+            finishSavePostWrite(saved);
             return saved;
         }catch(SaveTargetInUseException ex){
             RestorePastedImagesAfterFailedSave(movedPictures);
@@ -907,13 +1017,11 @@ public partial class MainWindow : Window {
             if(Program.IsSelfTest)throw;
             EnsureVisibleForeground();MessageBox.Show(this,ex.Message,"MDNote");return false;
         }catch(SaveConflictException ex){RestorePastedImagesAfterFailedSave(movedPictures);if(Program.IsSelfTest&&!ConflictAnswer.HasValue)throw;ConflictPrompts++;MessageBoxResult answer=ConflictAnswer.HasValue?ConflictAnswer.Value:MessageBoxResult.No;if(!ConflictAnswer.HasValue){EnsureVisibleForeground();answer=MessageBox.Show(this,ex.Message+"\n\n"+T("다른 이름으로 저장하시겠습니까?"),"MDNote",MessageBoxButton.YesNo,MessageBoxImage.Warning);}if(answer==MessageBoxResult.Yes){
-            /* A retry that already carried the approval for this exact file and met the conflict
-               again is a write the open queue could not approve: a format-changing conversion of a
-               large document writes inside DrainFileOpens, which has no approved path. Retrying it
-               would prompt for the same file forever, so this save stops and SaveFromUi shows the
-               reason once. */
-            if(approvedPath!=null&&String.Equals(System.IO.Path.GetFullPath(target),approvedPath,StringComparison.OrdinalIgnoreCase)){LastSaveFailure=ex.Message;return false;}
-            retry=true;approved=documentFingerprintPath;ConflictRetrySawBusy=documentOperationBusy||fileOpenRunning;}
+            if(!Object.ReferenceEquals(saveTab,activeDocument)||(saveDoc!=null&&(source==null||!Object.ReferenceEquals(saveDoc,source.Document)))){LastSaveCancelled=true;return false;}
+            string conflictPath;try{conflictPath=System.IO.Path.GetFullPath(target);}catch(Exception){conflictPath=documentFingerprintPath;}
+            string conflictVersion=ex.ObservedVersion;
+            if(approvedPath!=null&&approvedVersion!=null&&String.Equals(System.IO.Path.GetFullPath(target),approvedPath,StringComparison.OrdinalIgnoreCase)&&String.Equals(conflictVersion,approvedVersion,StringComparison.Ordinal)){LastSaveFailure=ex.Message;return false;}
+            retry=true;approved=conflictPath;approvedVer=conflictVersion;ConflictRetrySawBusy=documentOperationBusy||fileOpenRunning;}
             else{LastSaveReported=true;return false;}
         }catch(EncoderFallbackException){
             RestorePastedImagesAfterFailedSave(movedPictures);
@@ -923,7 +1031,7 @@ public partial class MainWindow : Window {
             RestorePastedImagesAfterFailedSave(movedPictures);
             if(Program.IsSelfTest)throw;
             LastSaveReported=true;MessageBox.Show(this,T("저장할 수 없습니다.\n")+ex.Message,"MDNote");return false;
-        }if(retry)return await RetrySaveOnDispatcher(approved);return false;}
+        }return false;});if(retry)return await RetrySaveOnDispatcher(approved,approvedVer);return saveOutcome;}
     // Menu/toolbar/keyboard entry point: the handler returns at once and the save continues; the
     // overlay and documentOperationBusy keep a second save from starting while it runs.
     async void SaveFromUi(bool saveAs){
@@ -936,8 +1044,8 @@ public partial class MainWindow : Window {
             if(!Program.IsSelfTest){EnsureVisibleForeground();MessageBox.Show(this,T("저장할 수 없습니다.\n")+error.Message,"MDNote");}
         }
     }
-    void ChooseFont(){using(var d=new Forms.FontDialog()){try{d.Font=new System.Drawing.Font(family,(float)(fontSize*72/96));}catch(ArgumentException){/* GDI+ refuses a family without a Regular face: open the dialog on its default */}if(d.ShowDialog()==Forms.DialogResult.OK){SetBaseFont(d.Font.Name,d.Font.SizeInPoints*96/72);}}}
-    void ChooseColor(){using(var d=new Forms.ColorDialog()){if(d.ShowDialog()==Forms.DialogResult.OK){customColor=Color.FromRgb(d.Color.R,d.Color.G,d.Color.B);RenderPreservingView();}}}
+    void ChooseFont(){using(var d=new Forms.FontDialog()){try{d.Font=new System.Drawing.Font(family,(float)(fontSize*72/96));}catch(ArgumentException){/* GDI+ refuses a family without a Regular face: open the dialog on its default */}if(RunModalDialog(delegate{return d.ShowDialog()==Forms.DialogResult.OK;})){SetBaseFont(d.Font.Name,d.Font.SizeInPoints*96/72);}}}
+    void ChooseColor(){using(var d=new Forms.ColorDialog()){if(RunModalDialog(delegate{return d.ShowDialog()==Forms.DialogResult.OK;})){customColor=Color.FromRgb(d.Color.R,d.Color.G,d.Color.B);RenderPreservingView();}}}
     /* A keyboard command that opens a dialog, a popup or another control takes the keyboard away from
        the body, and AvalonEdit cancels the IME composition from its LostKeyboardFocus handler before
        the new surface exists (vendor ImeSupport.cs). The mouse and menu paths commit first
@@ -961,12 +1069,23 @@ public partial class MainWindow : Window {
     // document; RunAfterComposition commits now and bounds the wait at its 500 ms limit.
     void RunAfterCompositionOrNow(Action action){
         SourceEditor owner=source;
-        if(owner!=null&&owner.Visibility==Visibility.Visible&&owner.ImeBusy){owner.RunAfterComposition(action);return;}
+        if(owner!=null&&owner.Visibility==Visibility.Visible&&owner.ImeBusy){
+            DocumentTab expectedTab=activeDocument;
+            int expectedSwitch=tabSwitchGeneration;
+            ICSharpCode.AvalonEdit.Document.TextDocument expectedDoc=owner.Document;
+            owner.RunAfterComposition(delegate{
+                if(tabSwitchGeneration!=expectedSwitch||expectedTab==null||!documents.Contains(expectedTab)||
+                   !Object.ReferenceEquals(expectedTab,activeDocument)||!Object.ReferenceEquals(owner,source)||
+                   (expectedDoc!=null&&!Object.ReferenceEquals(expectedDoc,owner.Document)))return;
+                action();
+            });
+            return;
+        }
         action();
     }
     // Find/replace/size fields keep their own clipboard, undo and character shortcuts; window commands still apply.
     static bool FieldOwnsKey(IInputElement focused,Key key){return focused is TextBox&&(key==Key.V||key==Key.Z||key==Key.Y||key==Key.B||key==Key.I||key==Key.K);}
-    void Keys(object sender,KeyEventArgs e){long probe=BenchProbeStart();try{/* An IME-owned key (VK_PROCESSKEY) belongs to the composition: it must never run a window shortcut or ask for a commit, or the word is committed mid-reading and the raw letter lands in front of the pending syllable. */if(e.Key==Key.ImeProcessed)return;ModifierKeys modifiers=ShortcutModifiersProbe.HasValue?ShortcutModifiersProbe.Value:Keyboard.Modifiers;bool ctrl=(modifiers&ModifierKeys.Control)!=0;bool shift=(modifiers&ModifierKeys.Shift)!=0;if(ctrl){if(FieldOwnsKey(Keyboard.FocusedElement,e.Key))return;switch(e.Key){case Key.Z:RestoreEditorHistory(shift);break;case Key.Y:RestoreEditorHistory(true);break;case Key.C:if(!shift||!CopyReadable())return;break;case Key.N:CommitCompositionForKeyboardCommand();NewFile();break;case Key.T:CommitCompositionForKeyboardCommand();NewFile();break;case Key.W:if(activeDocument!=null){CommitCompositionForKeyboardCommand();CloseTab(activeDocument);}break;case Key.Tab:CommitCompositionForKeyboardCommand();CycleTab(shift?-1:1);break;case Key.O:CommitCompositionForKeyboardCommand();RunAfterCompositionOrNow(OpenDialog);break;case Key.S:SaveFromUi(shift);break;case Key.P:Print();break;case Key.E:Toggle();break;case Key.F:CommitCompositionForKeyboardCommand();ToggleSearch(false);break;case Key.H:CommitCompositionForKeyboardCommand();if(shift&&!(Keyboard.FocusedElement is TextBox))ToggleFormat("highlight");else ToggleSearch(true);break;case Key.V:PasteClipboard(shift);break;case Key.K:CommitCompositionForKeyboardCommand();RunAfterCompositionOrNow(InsertLink);break;case Key.B:ToggleFormat("bold");break;case Key.I:if(shift){CommitCompositionForKeyboardCommand();RunAfterCompositionOrNow(InsertImage);}else ToggleFormat("italic");break;case Key.Add:case Key.OemPlus:Zoom(2);break;case Key.Subtract:case Key.OemMinus:Zoom(-2);break;case Key.D0:case Key.NumPad0:SetBaseFont(family,16);break;default:return;}e.Handled=true;}else if(e.Key==Key.Escape&&search.Visibility==Visibility.Visible){CloseSearch();e.Handled=true;}}finally{BenchProbeEnd("key",probe);}}
+    void Keys(object sender,KeyEventArgs e){long probe=BenchProbeStart();try{/* An IME-owned key (VK_PROCESSKEY) belongs to the composition: it must never run a window shortcut or ask for a commit, or the word is committed mid-reading and the raw letter lands in front of the pending syllable. */if(e.Key==Key.ImeProcessed)return;ModifierKeys modifiers=ShortcutModifiersProbe.HasValue?ShortcutModifiersProbe.Value:Keyboard.Modifiers;bool ctrl=(modifiers&ModifierKeys.Control)!=0;bool shift=(modifiers&ModifierKeys.Shift)!=0;if(ctrl){if(FieldOwnsKey(Keyboard.FocusedElement,e.Key))return;switch(e.Key){case Key.Z:RestoreEditorHistory(shift);break;case Key.Y:RestoreEditorHistory(true);break;case Key.C:if(!shift||!CopyReadable())return;break;case Key.N:CommitCompositionForKeyboardCommand();NewFile();break;case Key.T:CommitCompositionForKeyboardCommand();NewFile();break;case Key.W:if(activeDocument!=null){CommitCompositionForKeyboardCommand();CloseTab(activeDocument);}break;case Key.Tab:CommitCompositionForKeyboardCommand();CycleTab(shift?-1:1);break;case Key.O:CommitCompositionForKeyboardCommand();RunAfterCompositionOrNow(OpenDialog);break;case Key.S:SaveFromUi(shift);break;case Key.P:Print();break;case Key.E:Toggle();break;case Key.F:CommitCompositionForKeyboardCommand();ToggleSearch(false);break;case Key.G:if(shift)return;CommitCompositionForKeyboardCommand();RunAfterCompositionOrNow(ShowGoToLine);break;case Key.H:CommitCompositionForKeyboardCommand();if(shift&&!(Keyboard.FocusedElement is TextBox))ToggleFormat("highlight");else ToggleSearch(true);break;case Key.V:PasteClipboard(shift);break;case Key.K:CommitCompositionForKeyboardCommand();RunAfterCompositionOrNow(InsertLink);break;case Key.B:ToggleFormat("bold");break;case Key.I:if(shift){CommitCompositionForKeyboardCommand();RunAfterCompositionOrNow(InsertImage);}else ToggleFormat("italic");break;case Key.Add:case Key.OemPlus:Zoom(2);break;case Key.Subtract:case Key.OemMinus:Zoom(-2);break;case Key.D0:case Key.NumPad0:SetBaseFont(family,16);break;default:return;}e.Handled=true;}else if(e.Key==Key.Escape&&searchHost.Visibility==Visibility.Visible){CloseSearch();e.Handled=true;}}finally{BenchProbeEnd("key",probe);}}
 }
 }
 

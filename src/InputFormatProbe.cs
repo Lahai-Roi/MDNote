@@ -8,6 +8,7 @@ using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
+using ICSharpCode.AvalonEdit.Document;
 namespace MDNote {
 // Generated text only. Drive routed input and the actual combo/button handlers, then read
 // the saved Markdown from disk (not a pending-style flag or a command's own result).
@@ -142,12 +143,13 @@ internal static class InputFormatProbeRunner {
             VerifyReleaseFixes(window,check);
             VerifyOverlapFormatting(window,check);
             VerifyHighlightToggles(window,check);
+            VerifyFenceDeletes(window,check);
             // The picker polling and save-dialog ownership checks do not use the removed rich
             // surface; the source-only window still runs their product paths.
             VerifyPickerTimer(window,check);VerifySaveDialog(window,check);
-            FieldSet(window,"saved",Property<string>(window,"text"));window.Close();window=null;
+            FieldSet(window,"saved",Property<string>(window,"text"));FieldSet(window,"savedTextMode",Property<bool>(window,"PlainText"));window.Close();window=null;
         }catch(Exception ex){check("exception",false,ex.ToString());}
-        finally{if(window!=null){FieldSet(window,"imeComposing",false);FieldSet(window,"saved",Property<string>(window,"text"));window.Close();}ProbeDefaults.Live=old;}
+        finally{if(window!=null){FieldSet(window,"imeComposing",false);FieldSet(window,"saved",Property<string>(window,"text"));FieldSet(window,"savedTextMode",Property<bool>(window,"PlainText"));window.Close();}ProbeDefaults.Live=old;}
         foreach(string state in new[]{"PASS","FAIL"}){string file=Path.Combine(outDir,"inputformat-probe-"+state+".txt");if(File.Exists(file))File.Delete(file);}
         File.WriteAllText(Path.Combine(outDir,"inputformat-probe-"+(all?"PASS":"FAIL")+".txt"),report.ToString(),new UTF8Encoding(false));return all?0:1;
     }
@@ -652,6 +654,547 @@ internal static class InputFormatProbeRunner {
                 "tasked=["+Flat(tasked)+"] removed=["+Flat(removed)+"]");
         }
         Call(window,"SetLiveMode",true);Pump();
+    }
+    // 2.5.3 hidden code-fence deletion in Basic view: Backspace, Delete, Ctrl+Backspace,
+    // Ctrl+Delete, selection delete and Cut (no clipboard) must all obey the single fence-pair
+    // rule (both fences removed, content kept; blank lines outside a block remove only the blank
+    // line), while Live view and raw-source view stay unchanged.
+    static void VerifyFenceDeletes(MainWindow window,Action<string,bool,string> check){
+        var editor=Field<SourceEditor>(window,"source");
+        var previewBox=Field<CheckBox>(window,"preview");
+        try{
+            Call(window,"SetLiveMode",false);Pump();
+            Reset(window,"a\nb");Pump();
+            string nl=editor.Document.Text.IndexOf('\r')>=0?"\r\n":"\n";
+            // Bug A: select all content lines, delete to leave an empty content line, then Delete.
+            {
+                string doc="```text"+nl+"line1"+nl+"line2"+nl+"```"+nl+"after";
+                Reset(window,doc);
+                int cStart=doc.IndexOf("line1",StringComparison.Ordinal);
+                int cLen=("line1"+nl+"line2").Length;
+                editor.Select(cStart,cLen);Pump();
+                FenceProbeKey(window,Key.Delete);
+                string emptyBlock="```text"+nl+nl+"```"+nl+"after";
+                string afterClear=editor.Document.Text;
+                int emptyOffset=editor.CaretOffset;
+                FenceProbeKey(window,Key.Delete);
+                string afterDel=editor.Document.Text;
+                var session=Field<MarkdownLivePreview.Session>(window,"livePreview");
+                int afterIdx=afterDel.IndexOf("after",StringComparison.Ordinal);
+                bool afterPlain=session!=null&&afterIdx>=0&&!session.InCode(afterIdx);
+                Call(window,"Undo");Pump();
+                string afterUndo=editor.Document.Text;
+                check("basic fence Bug A: select content -> Delete -> Delete removes both fences",
+                    afterClear==emptyBlock&&afterDel==nl+"after"&&afterPlain&&afterUndo==emptyBlock,
+                    "clear=["+Flat(afterClear)+"] at="+emptyOffset+" del=["+Flat(afterDel)+"] plain="+afterPlain+" undo=["+Flat(afterUndo)+"]");
+            }
+            // Bug A at EOF: empty only content line + Delete removes both fences cleanly.
+            {
+                string doc="```text"+nl+nl+"```";
+                Reset(window,doc);
+                editor.Select(editor.Document.GetLineByNumber(2).Offset,0);Pump();
+                FenceProbeKey(window,Key.Delete);
+                check("basic fence: empty only content line at EOF Delete removes both fences",
+                    editor.Document.Text==""&&editor.CaretOffset==0,
+                    "text=["+Flat(editor.Document.Text)+"] caret="+editor.CaretOffset);
+            }
+            // Empty last content line with code above + Delete removes both fences and keeps caret on empty line.
+            {
+                string doc="```text"+nl+"code"+nl+nl+"```"+nl+"after";
+                Reset(window,doc);
+                editor.Select(editor.Document.GetLineByNumber(3).Offset,0);Pump();
+                FenceProbeKey(window,Key.Delete);
+                string want="code"+nl+nl+"after";
+                int wantCaret=("code"+nl).Length;
+                check("basic fence: empty last content line Delete removes both fences",
+                    editor.Document.Text==want&&editor.CaretOffset==wantCaret,
+                    "text=["+Flat(editor.Document.Text)+"] caret="+editor.CaretOffset+"/"+wantCaret);
+            }
+            // Non-empty last content line + Delete removes both fences and keeps content + caret.
+            {
+                string doc="```text"+nl+"code"+nl+"```"+nl+"after";
+                Reset(window,doc);
+                editor.Select(editor.Document.GetLineByNumber(2).EndOffset,0);Pump();
+                FenceProbeKey(window,Key.Delete);
+                string want="code"+nl+"after";
+                check("basic fence: non-empty last content line Delete removes both fences",
+                    editor.Document.Text==want&&editor.CaretOffset==4,
+                    "text=["+Flat(editor.Document.Text)+"] caret="+editor.CaretOffset);
+            }
+            // Bug B: start of first content line + Backspace removes both fences and keeps caret at text start.
+            {
+                string doc="before"+nl+"```text"+nl+"code"+nl+"```"+nl+"after";
+                Reset(window,doc);
+                editor.Select(editor.Document.GetLineByNumber(3).Offset,0);Pump();
+                FenceProbeKey(window,Key.Back);
+                string want="before"+nl+"code"+nl+"after";
+                int wantCaret=("before"+nl).Length;
+                check("basic fence Bug B: first content line Backspace removes both fences",
+                    editor.Document.Text==want&&editor.CaretOffset==wantCaret,
+                    "text=["+Flat(editor.Document.Text)+"] caret="+editor.CaretOffset+"/"+wantCaret);
+            }
+            // Empty first content line with more content below + Backspace removes both fences.
+            {
+                string doc="```text"+nl+nl+"code"+nl+"```";
+                Reset(window,doc);
+                editor.Select(editor.Document.GetLineByNumber(2).Offset,0);Pump();
+                FenceProbeKey(window,Key.Back);
+                string want=nl+"code";
+                check("basic fence: empty first content line Backspace removes both fences",
+                    editor.Document.Text==want&&editor.CaretOffset==0,
+                    "text=["+Flat(editor.Document.Text)+"] caret="+editor.CaretOffset);
+            }
+            // Empty only content line + Backspace (with text below and at EOF) removes both fences (never unclosed).
+            {
+                string doc="before"+nl+"```text"+nl+nl+"```"+nl+"after";
+                Reset(window,doc);
+                editor.Select(editor.Document.GetLineByNumber(3).Offset,0);Pump();
+                FenceProbeKey(window,Key.Back);
+                string want="before"+nl+nl+"after";
+                var session=Field<MarkdownLivePreview.Session>(window,"livePreview");
+                int afterIdx=editor.Document.Text.IndexOf("after",StringComparison.Ordinal);
+                bool afterPlain=session!=null&&afterIdx>=0&&!session.InCode(afterIdx);
+                check("basic fence: empty only content line Backspace removes both fences",
+                    editor.Document.Text==want&&afterPlain,
+                    "text=["+Flat(editor.Document.Text)+"] plain="+afterPlain);
+            }
+            {
+                string doc="```text"+nl+nl+"```";
+                Reset(window,doc);
+                editor.Select(editor.Document.GetLineByNumber(2).Offset,0);Pump();
+                FenceProbeKey(window,Key.Back);
+                check("basic fence: empty only content line at EOF Backspace removes both fences",
+                    editor.Document.Text==""&&editor.CaretOffset==0,
+                    "text=["+Flat(editor.Document.Text)+"] caret="+editor.CaretOffset);
+            }
+            // Empty line ABOVE opening fence + Delete removes only the blank line (never deletes opener alone).
+            {
+                string doc="before"+nl+nl+"```text"+nl+"code"+nl+"```"+nl+"after";
+                Reset(window,doc);
+                editor.Select(editor.Document.GetLineByNumber(2).Offset,0);Pump();
+                FenceProbeKey(window,Key.Delete);
+                string want="before"+nl+"```text"+nl+"code"+nl+"```"+nl+"after";
+                check("basic fence: empty line above opener Delete removes only blank line",
+                    editor.Document.Text==want,
+                    "text=["+Flat(editor.Document.Text)+"] want=["+Flat(want)+"]");
+            }
+            // Empty line BELOW closing fence + Backspace / Ctrl+Backspace keeps closing fence intact.
+            {
+                string doc="```text"+nl+"code"+nl+"```"+nl+nl+"after";
+                string want="```text"+nl+"code"+nl+"```"+nl+"after";
+                Reset(window,doc);
+                editor.Select(editor.Document.GetLineByNumber(4).Offset,0);Pump();
+                FenceProbeKey(window,Key.Back);
+                string afterBack=editor.Document.Text;
+                Reset(window,doc);
+                editor.Select(editor.Document.GetLineByNumber(4).Offset,0);Pump();
+                EditingCommands.DeletePreviousWord.Execute(null,editor.TextArea);Pump();
+                string afterWordBack=editor.Document.Text;
+                check("basic fence: empty line below closer Backspace and Ctrl+Backspace keep closer",
+                    afterBack==want&&afterWordBack==want,
+                    "back=["+Flat(afterBack)+"] wordBack=["+Flat(afterWordBack)+"]");
+            }
+            // Ctrl+Backspace reaching opener (start of first content line, empty only line, after spaces).
+            {
+                string doc="```text"+nl+"code"+nl+"```";
+                Reset(window,doc);
+                editor.Select(editor.Document.GetLineByNumber(2).Offset,0);Pump();
+                EditingCommands.DeletePreviousWord.Execute(null,editor.TextArea);Pump();
+                check("basic fence: Ctrl+Backspace at first content line removes both fences",
+                    editor.Document.Text=="code"&&editor.CaretOffset==0,
+                    "text=["+Flat(editor.Document.Text)+"] caret="+editor.CaretOffset);
+            }
+            {
+                string doc="```text"+nl+nl+"```"+nl+"after";
+                Reset(window,doc);
+                editor.Select(editor.Document.GetLineByNumber(2).Offset,0);Pump();
+                EditingCommands.DeletePreviousWord.Execute(null,editor.TextArea);Pump();
+                check("basic fence: Ctrl+Backspace on empty only line removes both fences",
+                    editor.Document.Text==nl+"after",
+                    "text=["+Flat(editor.Document.Text)+"]");
+            }
+            {
+                string doc="```text"+nl+"  code"+nl+"```"+nl+"after";
+                Reset(window,doc);
+                editor.Select(editor.Document.GetLineByNumber(2).Offset+2,0);Pump();
+                EditingCommands.DeletePreviousWord.Execute(null,editor.TextArea);Pump();
+                var session=Field<MarkdownLivePreview.Session>(window,"livePreview");
+                int afterIdx=editor.Document.Text.IndexOf("after",StringComparison.Ordinal);
+                bool afterPlain=session!=null&&afterIdx>=0&&!session.InCode(afterIdx);
+                bool balanced=editor.Document.Text=="  code"+nl+"after"||editor.Document.Text=="```text"+nl+"code"+nl+"```"+nl+"after";
+                check("basic fence: Ctrl+Backspace after leading spaces never corrupts opener",
+                    balanced&&afterPlain,
+                    "text=["+Flat(editor.Document.Text)+"] plain="+afterPlain);
+            }
+            // Ctrl+Delete reaching closer (end of last line, empty only line) vs word still on line.
+            {
+                string doc="```text"+nl+"code"+nl+"```"+nl+"after";
+                Reset(window,doc);
+                editor.Select(editor.Document.GetLineByNumber(2).EndOffset,0);Pump();
+                EditingCommands.DeleteNextWord.Execute(null,editor.TextArea);Pump();
+                check("basic fence: Ctrl+Delete at last content line removes both fences",
+                    editor.Document.Text=="code"+nl+"after",
+                    "text=["+Flat(editor.Document.Text)+"]");
+            }
+            {
+                string doc="```text"+nl+nl+"```"+nl+"after";
+                Reset(window,doc);
+                editor.Select(editor.Document.GetLineByNumber(2).Offset,0);Pump();
+                EditingCommands.DeleteNextWord.Execute(null,editor.TextArea);Pump();
+                check("basic fence: Ctrl+Delete on empty only line removes both fences",
+                    editor.Document.Text==nl+"after",
+                    "text=["+Flat(editor.Document.Text)+"]");
+            }
+            {
+                string doc="```text"+nl+"code"+nl+"```";
+                Reset(window,doc);
+                editor.Select(editor.Document.GetLineByNumber(2).Offset,0);Pump();
+                EditingCommands.DeleteNextWord.Execute(null,editor.TextArea);Pump();
+                check("basic fence: Ctrl+Delete at word start deletes only word and keeps fences",
+                    editor.Document.Text=="```text"+nl+nl+"```",
+                    "text=["+Flat(editor.Document.Text)+"]");
+            }
+            // Whole-block selection deletes block normally.
+            {
+                string doc="before"+nl+"```text"+nl+"code"+nl+"```"+nl+"after";
+                Reset(window,doc);
+                int s=doc.IndexOf("```text",StringComparison.Ordinal);
+                int e=doc.LastIndexOf("```",StringComparison.Ordinal)+3;
+                editor.Select(s,e-s);Pump();
+                FenceProbeKey(window,Key.Delete);
+                check("basic fence: whole-block selection deletes block normally",
+                    editor.Document.Text=="before"+nl+nl+"after",
+                    "text=["+Flat(editor.Document.Text)+"]");
+            }
+            {
+                string doc="before"+nl+"```text"+nl+"code"+nl+"```"+nl+"after";
+                Reset(window,doc);
+                editor.Select(2,doc.Length-5);Pump();
+                FenceProbeKey(window,Key.Delete);
+                check("basic fence: selection from text above to text below deletes block normally",
+                    editor.Document.Text=="beter",
+                    "text=["+Flat(editor.Document.Text)+"]");
+            }
+            // Partial-fence and boundary-joining selections: Delete, Backspace and no-clipboard Cut.
+            {
+                string doc="```text"+nl+"code"+nl+"```"+nl+"after";
+                int deStart=doc.IndexOf("de",StringComparison.Ordinal);
+                int closeStart=doc.LastIndexOf("```",StringComparison.Ordinal);
+                // S1: ends at closing fence column 0 with non-empty prefix "co".
+                Reset(window,doc);editor.Select(deStart,closeStart-deStart);Pump();FenceProbeKey(window,Key.Delete);
+                string s1Del=editor.Document.Text;
+                Reset(window,doc);editor.Select(deStart,closeStart-deStart);Pump();FenceProbeKey(window,Key.Back);
+                string s1Back=editor.Document.Text;
+                Reset(window,doc);editor.Select(deStart,closeStart-deStart);Pump();FenceProbeCut(window);
+                string s1Cut=editor.Document.Text;
+                check("basic fence: selection joining text onto closer removes both fences",
+                    s1Del=="coafter"&&s1Back=="coafter"&&s1Cut=="coafter",
+                    "del=["+Flat(s1Del)+"] back=["+Flat(s1Back)+"] cut=["+Flat(s1Cut)+"]");
+                // Direct single-fence selection + Cut.
+                Reset(window,doc);editor.Select(deStart,closeStart+3-deStart);Pump();FenceProbeCut(window);
+                check("basic fence: Cut over closing fence removes both fences",
+                    editor.Document.Text=="coafter",
+                    "cut=["+Flat(editor.Document.Text)+"]");
+            }
+            {
+                // S2: ends at opening fence column 0 with non-empty prefix "bef".
+                string doc="before"+nl+"```text"+nl+"code"+nl+"```"+nl+"after";
+                int openStart=doc.IndexOf("```text",StringComparison.Ordinal);
+                string want="befcode"+nl+"after";
+                Reset(window,doc);editor.Select(3,openStart-3);Pump();FenceProbeKey(window,Key.Delete);
+                string s2Del=editor.Document.Text;
+                Reset(window,doc);editor.Select(3,openStart-3);Pump();FenceProbeCut(window);
+                string s2Cut=editor.Document.Text;
+                check("basic fence: selection joining text onto opener removes both fences",
+                    s2Del==want&&s2Cut==want,
+                    "del=["+Flat(s2Del)+"] cut=["+Flat(s2Cut)+"] want=["+Flat(want)+"]");
+            }
+            {
+                // S3: starts at closing fence end and ends mid-line on "after".
+                string doc="```text"+nl+"code"+nl+"```"+nl+"after";
+                int closeEnd=doc.LastIndexOf("```",StringComparison.Ordinal)+3;
+                int afEnd=doc.IndexOf("ter",StringComparison.Ordinal);
+                string want="code"+nl+"ter";
+                Reset(window,doc);editor.Select(closeEnd,afEnd-closeEnd);Pump();FenceProbeKey(window,Key.Delete);
+                string s3Del=editor.Document.Text;
+                Reset(window,doc);editor.Select(closeEnd,afEnd-closeEnd);Pump();FenceProbeCut(window);
+                string s3Cut=editor.Document.Text;
+                check("basic fence: selection joining tail onto closer removes both fences",
+                    s3Del==want&&s3Cut==want,
+                    "del=["+Flat(s3Del)+"] cut=["+Flat(s3Cut)+"] want=["+Flat(want)+"]");
+            }
+            {
+                // S4: starts at opening fence end and ends mid-line on "code".
+                string doc="```text"+nl+"code"+nl+"```"+nl+"after";
+                int openEnd="```text".Length;
+                int coEnd=doc.IndexOf("de",StringComparison.Ordinal);
+                string want="de"+nl+"after";
+                Reset(window,doc);editor.Select(openEnd,coEnd-openEnd);Pump();FenceProbeKey(window,Key.Delete);
+                string s4Del=editor.Document.Text;
+                Reset(window,doc);editor.Select(openEnd,coEnd-openEnd);Pump();FenceProbeCut(window);
+                string s4Cut=editor.Document.Text;
+                check("basic fence: selection joining content onto opener removes both fences",
+                    s4Del==want&&s4Cut==want,
+                    "del=["+Flat(s4Del)+"] cut=["+Flat(s4Cut)+"] want=["+Flat(want)+"]");
+            }
+            // Selection strictly inside content leaves both fences intact.
+            {
+                string doc="```text"+nl+"line1"+nl+"line2"+nl+"```";
+                Reset(window,doc);
+                editor.Select(doc.IndexOf("line1",StringComparison.Ordinal),("line1"+nl+"line2").Length);Pump();
+                FenceProbeKey(window,Key.Delete);
+                check("basic fence: selection strictly inside content keeps both fences",
+                    editor.Document.Text=="```text"+nl+nl+"```",
+                    "text=["+Flat(editor.Document.Text)+"]");
+            }
+            // Two consecutive code blocks: Backspace at block 2's first line (non-empty or empty) removes only block 2's fences.
+            {
+                string doc="```"+nl+"a"+nl+"```"+nl+"```"+nl+"b"+nl+"```";
+                Reset(window,doc);
+                editor.Select(editor.Document.GetLineByNumber(5).Offset,0);Pump();
+                FenceProbeKey(window,Key.Back);
+                string want="```"+nl+"a"+nl+"```"+nl+"b";
+                string emptyDoc="```"+nl+"a"+nl+"```"+nl+"```"+nl+nl+"```";
+                Reset(window,emptyDoc);
+                editor.Select(editor.Document.GetLineByNumber(5).Offset,0);Pump();
+                FenceProbeKey(window,Key.Back);
+                string wantEmpty="```"+nl+"a"+nl+"```"+nl;
+                check("basic fence: consecutive blocks Backspace removes only block 2 fences",
+                    editor.Document.Text==wantEmpty,
+                    "emptyText=["+Flat(editor.Document.Text)+"] wantEmpty=["+Flat(wantEmpty)+"]");
+                Reset(window,doc);
+                editor.Select(editor.Document.GetLineByNumber(5).Offset,0);Pump();
+                FenceProbeKey(window,Key.Back);
+                check("basic fence: consecutive blocks non-empty Backspace removes only block 2 fences",
+                    editor.Document.Text==want,
+                    "text=["+Flat(editor.Document.Text)+"] want=["+Flat(want)+"]");
+            }
+            // Unclosed fence keeps existing ordinary behavior.
+            {
+                string doc="```text"+nl+"code";
+                Reset(window,doc);
+                editor.Select(editor.Document.GetLineByNumber(2).Offset,0);Pump();
+                FenceProbeKey(window,Key.Back);
+                check("basic fence: unclosed fence keeps existing Backspace behavior",
+                    editor.Document.Text=="```textcode",
+                    "text=["+Flat(editor.Document.Text)+"]");
+            }
+            // Literal "```" inside front matter / <pre> / <table> / $$ must not flip fence parity in
+            // Backspace/Enter structural input or Basic-view fence deletion below them.
+            {
+                string doc="---"+nl+"code: ```"+nl+"---"+nl+nl+"```js"+nl+"code"+nl+"```";
+                Reset(window,doc);
+                editor.Select(editor.Document.GetLineByNumber(6).Offset,0);Pump();
+                FenceProbeKey(window,Key.Back);
+                string want="---"+nl+"code: ```"+nl+"---"+nl+nl+"code";
+                check("basic fence after front matter literal fence removes only real fences",
+                    editor.Document.Text==want,
+                    "text=["+Flat(editor.Document.Text)+"] want=["+Flat(want)+"]");
+            }
+            {
+                string[] containers={
+                    "---"+nl+"x: ```"+nl+"---",
+                    "<pre>"+nl+"```"+nl+"</pre>",
+                    "<table>"+nl+"<tr><td>"+nl+"```"+nl+"</td></tr>"+nl+"</table>",
+                    "$$"+nl+"```"+nl+"$$"
+                };
+                string[] names={"front matter","pre","table","math"};
+                for(int i=0;i<containers.Length;i++){
+                    string doc=containers[i]+nl+nl+"- item";
+                    Reset(window,doc);
+                    DocumentLine listLine=editor.Document.GetLineByNumber(editor.Document.LineCount);
+                    bool inside=MarkdownStructuralInput.IsInsideFence(editor.Document,listLine);
+                    MarkdownLivePreview.LineBlockInfo info=MarkdownLivePreview.BlockAt(editor.Document,listLine);
+                    CommandResult enterResult=MarkdownStructuralInput.Enter(editor.Document,listLine.EndOffset,0);
+                    string cont=enterResult==null||enterResult.Edits.Count==0?null:enterResult.Edits[enterResult.Edits.Count-1].Text.TrimStart('\r','\n');
+                    check("structural input ignores literal fence inside "+names[i],
+                        !inside&&info.StateKnown&&!info.InFence&&cont=="- ",
+                        "inside="+inside+" known="+info.StateKnown+" inFence="+info.InFence+" cont=["+cont+"]");
+                }
+            }
+            // <pre> with a lone ``` inside must stay literal <pre> code (never open a fence or leak
+            // past </pre>) on BOTH attached BlockCache/ParseLine and detached BlockAt/WalkBlocks.
+            {
+                string doc="<pre>"+nl+"```"+nl+"</pre>"+nl+"paragraph";
+                Reset(window,doc);
+                var session=Field<MarkdownLivePreview.Session>(window,"livePreview");
+                DocumentLine attachedPreCode=editor.Document.GetLineByNumber(2);
+                DocumentLine attachedPara=editor.Document.GetLineByNumber(4);
+                var attachedPreInfo=MarkdownLivePreview.BlockAt(editor.Document,attachedPreCode);
+                var attachedParaInfo=MarkdownLivePreview.BlockAt(editor.Document,attachedPara);
+                var attachedLineInfo=session!=null?session.Info(attachedPreCode):null;
+                bool attachedOk=session!=null&&attachedLineInfo!=null
+                    &&attachedLineInfo.HtmlInPre&&attachedLineInfo.Code&&!attachedLineInfo.FenceLine
+                    &&!session.InCode(attachedPara.Offset)
+                    &&attachedPreInfo.InHtmlPre&&!attachedPreInfo.InFence&&!attachedPreInfo.IsFenceLine
+                    &&!attachedParaInfo.InHtmlPre&&!attachedParaInfo.InFence&&attachedParaInfo.Kind==MarkdownLivePreview.LineBlockKind.None;
+                var detached=new ICSharpCode.AvalonEdit.Document.TextDocument(doc);
+                var detachedPreInfo=MarkdownLivePreview.BlockAt(detached,detached.GetLineByNumber(2));
+                var detachedParaInfo=MarkdownLivePreview.BlockAt(detached,detached.GetLineByNumber(4));
+                bool streamOk=false,streamPreSeen=false;
+                MarkdownLivePreview.WalkBlocks(detached,System.Threading.CancellationToken.None,delegate(MarkdownLivePreview.StreamBlockLine sLine){
+                    if(sLine.LineNumber==2)streamPreSeen=sLine.Block.InHtmlPre&&!sLine.Block.InFence&&!sLine.Block.IsFenceLine;
+                    if(sLine.LineNumber==4)streamOk=streamPreSeen&&!sLine.Block.InHtmlPre&&!sLine.Block.InFence&&sLine.Block.Kind==MarkdownLivePreview.LineBlockKind.None;
+                });
+                bool detachedOk=detachedPreInfo.InHtmlPre&&!detachedPreInfo.InFence&&!detachedPreInfo.IsFenceLine
+                    &&!detachedParaInfo.InHtmlPre&&!detachedParaInfo.InFence&&detachedParaInfo.Kind==MarkdownLivePreview.LineBlockKind.None
+                    &&streamOk;
+                check("pre with lone fence stays literal and closes on </pre> (attached and detached)",
+                    attachedOk&&detachedOk,
+                    "attached="+attachedOk+" detached="+detachedOk+" stream="+streamOk);
+            }
+            // Detached BlockAt hits KeystrokeBlockScanLimit explicitly as Unknown (never silently Unclosed).
+            {
+                var sb=new StringBuilder();
+                sb.Append("```text");
+                for(int i=0;i<MarkdownLivePreview.KeystrokeBlockScanLimit+50;i++)sb.Append(nl).Append("line");
+                var bigDoc=new ICSharpCode.AvalonEdit.Document.TextDocument(sb.ToString());
+                DocumentLine line1=bigDoc.GetLineByNumber(1);
+                DocumentLine tail=bigDoc.GetLineByNumber(bigDoc.LineCount);
+                MarkdownLivePreview.LineBlockInfo tailInfo=MarkdownLivePreview.BlockAt(bigDoc,tail);
+                MarkdownLivePreview.LineBlockInfo pairInfo=MarkdownLivePreview.BlockAt(bigDoc,line1,true,MarkdownLivePreview.KeystrokeBlockScanLimit);
+                check("bounded detached BlockAt reports Unknown instead of silently Unclosed",
+                    !tailInfo.StateKnown&&tailInfo.Fence==MarkdownLivePreview.FenceStatus.Unknown
+                    &&pairInfo.StateKnown&&pairInfo.IsFenceOpener&&pairInfo.Fence==MarkdownLivePreview.FenceStatus.Unknown,
+                    "tailKnown="+tailInfo.StateKnown+" tailFence="+tailInfo.Fence+" openerFence="+pairInfo.Fence);
+            }
+            // Live view (HideMarkers = false) edits raw source: Backspace on an empty code-block line
+            // deletes only that line break and keeps the closing fence so the rest of the document
+            // never turns into code.
+            Call(window,"SetLiveMode",true);Pump();
+            {
+                string doc="hello"+nl+"```python"+nl+nl+"```"+nl+"after";
+                Reset(window,doc);
+                var session=Field<MarkdownLivePreview.Session>(window,"livePreview");
+                editor.Select(editor.Document.GetLineByNumber(3).Offset,0);Pump();
+                FenceProbeKey(window,Key.Back);
+                int afterIdx=editor.Document.Text.IndexOf("after",StringComparison.Ordinal);
+                bool afterPlain=session!=null&&afterIdx>=0&&!session.InCode(afterIdx);
+                check("live fence: empty block Backspace deletes one newline and keeps closing fence",
+                    editor.Document.Text=="hello"+nl+"```python"+nl+"```"+nl+"after"&&afterPlain,
+                    "text=["+Flat(editor.Document.Text)+"] afterPlain="+afterPlain);
+            }
+            {
+                string doc="hello"+nl+"```python"+nl+"code"+nl+"```";
+                Reset(window,doc);
+                editor.Select(editor.Document.GetLineByNumber(3).Offset,0);Pump();
+                FenceProbeKey(window,Key.Back);
+                check("live fence: first nonblank code line Backspace edits raw newline without dropping fences",
+                    editor.Document.Text=="hello"+nl+"```pythoncode"+nl+"```",
+                    "text=["+Flat(editor.Document.Text)+"]");
+            }
+            {
+                string doc="```text"+nl+"code"+nl+"```";
+                Reset(window,doc);
+                editor.Select(editor.Document.GetLineByNumber(1).EndOffset,0);Pump();
+                FenceProbeKey(window,Key.Delete);
+                check("live fence: opener end Delete edits raw newline without dropping fences",
+                    editor.Document.Text=="```textcode"+nl+"```",
+                    "text=["+Flat(editor.Document.Text)+"]");
+            }
+            {
+                string doc="```text"+nl+"code"+nl+"```";
+                int openEnd="```text".Length;
+                int coEnd=doc.IndexOf("de",StringComparison.Ordinal);
+                Reset(window,doc);
+                editor.Select(openEnd,coEnd-openEnd);Pump();
+                FenceProbeKey(window,Key.Delete);
+                string selDel=editor.Document.Text;
+                Reset(window,doc);
+                editor.Select(openEnd,coEnd-openEnd);Pump();
+                FenceProbeCut(window);
+                string selCut=editor.Document.Text;
+                check("live fence: selection Delete and Cut across opener edit raw text without dropping closer",
+                    selDel=="```textde"+nl+"```"&&selCut=="```textde"+nl+"```",
+                    "del=["+Flat(selDel)+"] cut=["+Flat(selCut)+"]");
+            }
+            {
+                string doc=nl+"```text"+nl+"code"+nl+"```";
+                Reset(window,doc);
+                editor.Select(0,0);Pump();
+                FenceProbeKey(window,Key.Delete);
+                check("live fence: empty line before opener Delete removes only newline",
+                    editor.Document.Text=="```text"+nl+"code"+nl+"```",
+                    "text=["+Flat(editor.Document.Text)+"]");
+            }
+            // Raw-source view (원문 view, preview detached) stays raw on closed fence Backspace & Delete.
+            FieldSet(window,"loading",true);previewBox.IsChecked=true;FieldSet(window,"loading",false);
+            Call(window,"SwitchSurface");Pump();
+            {
+                string doc="hello"+nl+"```python"+nl+"code"+nl+"```";
+                Reset(window,doc);
+                bool detached=Field<MarkdownLivePreview.Session>(window,"livePreview")==null;
+                editor.Select(editor.Document.GetLineByNumber(3).Offset,0);Pump();
+                FenceProbeKey(window,Key.Back);
+                check("raw view: first nonblank line inside closed code block Backspace keeps both fences",
+                    detached&&editor.Document.Text=="hello"+nl+"```pythoncode"+nl+"```",
+                    "detached="+detached+" text=["+Flat(editor.Document.Text)+"]");
+            }
+            {
+                string doc="```text"+nl+nl+"```"+nl+"after";
+                Reset(window,doc);
+                bool detached=Field<MarkdownLivePreview.Session>(window,"livePreview")==null;
+                editor.Select(editor.Document.GetLineByNumber(2).Offset,0);Pump();
+                FenceProbeKey(window,Key.Delete);
+                check("raw view: empty line Delete deletes only newline",
+                    detached&&editor.Document.Text=="```text"+nl+"```"+nl+"after",
+                    "detached="+detached+" text=["+Flat(editor.Document.Text)+"]");
+            }
+            // #10: Detached incremental block cache stays O(1) near line 90,000 + single-pass TableRowSnapshot.
+            {
+                var hugeSb=new StringBuilder();
+                for(int i=0;i<89995;i++)hugeSb.Append("row").Append(nl);
+                hugeSb.Append("```python").Append(nl).Append("code").Append(nl).Append("```").Append(nl)
+                    .Append("| h1 | h2 |").Append(nl).Append("| --- | --- |").Append(nl).Append("| a | b |");
+                Reset(window,hugeSb.ToString());
+                DocumentLine fenceBody=editor.Document.GetLineByNumber(89997);
+                editor.Select(fenceBody.Offset,0);Pump();
+                FenceProbeKey(window,Key.Back);
+                long scansAfterFirst=MarkdownLivePreview.DiagDetachedBlockScans;
+                editor.Document.Insert(editor.Document.GetLineByNumber(89996).EndOffset," ");
+                FenceProbeKey(window,Key.Back);
+                long scansDelta=MarkdownLivePreview.DiagDetachedBlockScans-scansAfterFirst;
+                var snap=MarkdownLivePreview.SnapshotTableRows(editor.Document);
+                long snapStart=MarkdownLivePreview.DiagDetachedBlockScans;
+                bool bodyRow=snap.IsTableRow(editor.Document.GetLineByNumber(editor.Document.LineCount).Offset);
+                bool nonRow=snap.IsTableRow(editor.Document.GetLineByNumber(1).Offset);
+                long snapCost=MarkdownLivePreview.DiagDetachedBlockScans-snapStart;
+                bool secondQueryFree=snap.IsTableRow(editor.Document.GetLineByNumber(editor.Document.LineCount).Offset)
+                    &&MarkdownLivePreview.DiagDetachedBlockScans==(snapStart+snapCost);
+                check("raw view: Backspace near line 90,000 is incremental and TableRowSnapshot reuses cache",
+                    scansDelta<=6&&bodyRow&&!nonRow&&snapCost<=6&&secondQueryFree,
+                    "scansDelta="+scansDelta+" bodyRow="+bodyRow+" nonRow="+nonRow+" snapCost="+snapCost+" secondFree="+secondQueryFree);
+            }
+        }finally{
+            FieldSet(window,"loading",true);previewBox.IsChecked=false;FieldSet(window,"loading",false);
+            Call(window,"SwitchSurface");
+            Call(window,"SetLiveMode",true);Pump();
+        }
+    }
+    static void FenceProbeKey(MainWindow window,Key key){
+        var editor=Field<SourceEditor>(window,"source");
+        PresentationSource source=PresentationSource.FromVisual(editor);
+        var args=new KeyEventArgs(Keyboard.PrimaryDevice,source,0,key){RoutedEvent=Keyboard.PreviewKeyDownEvent};
+        editor.TextArea.RaiseEvent(args);
+        if(!args.Handled)(key==Key.Back?EditingCommands.Backspace:EditingCommands.Delete).Execute(null,editor.TextArea);
+        Pump();
+    }
+    // Drives the session's Cut path through the single guarded edit owner (TryGuardedReplace with
+    // EditOrigin.Cut) without touching the system clipboard: CutClipboardWriterHook intercepts the
+    // session's clipboard write.
+    static void FenceProbeCut(MainWindow window){
+        var editor=Field<SourceEditor>(window,"source");
+        var session=Field<MarkdownLivePreview.Session>(window,"livePreview");
+        if(session!=null){
+            Func<System.Windows.DataObject,bool> prevHook=MainWindow.CutClipboardWriterHook;
+            MainWindow.CutClipboardWriterHook=delegate(System.Windows.DataObject data){return true;};
+            MarkdownLivePreview.GuardOutcome outcome;
+            try{outcome=session.TryGuardedReplace(editor.SelectionStart,editor.SelectionLength,string.Empty,MarkdownLivePreview.EditOrigin.Cut);}
+            finally{MainWindow.CutClipboardWriterHook=prevHook;}
+            Pump();
+            if(outcome!=MarkdownLivePreview.GuardOutcome.PassThrough)return;
+        }
+        if(editor.SelectionLength>0){editor.SelectedText="";Pump();}
     }
     static bool EvenStars(string text){int n=0;for(int i=0;i<text.Length;i++)if(text[i]=='*')n++;return n%2==0;}
     static bool EvenTildes(string text){int n=0;for(int i=0;i<text.Length;i++)if(text[i]=='~')n++;return n%2==0;}

@@ -6,11 +6,15 @@ using System.Windows.Media;
 
 namespace MDNote {
 public partial class MainWindow {
-    internal FlowDocument CreatePrintDocument(double width,double height){
+    internal FlowDocument CreatePrintDocument(double width,double height){return CreatePrintDocument(width,height,text,PlainText,DocumentBasePath());}
+    /* Print() takes the text, the mode and the image base once, before any dialog, and builds both the
+       preview and the printed document from them: a file another window or Explorer opens while a
+       dialog is up must not change what is printed (Neon r5 K8). */
+    internal FlowDocument CreatePrintDocument(double width,double height,string snapshotText,bool snapshotPlain,string snapshotBase){
         if(Double.IsNaN(width)||Double.IsInfinity(width)||width<160)width=793.7;
         if(Double.IsNaN(height)||Double.IsInfinity(height)||height<160)height=1122.5;
         // Build a separate light document: printing never resizes the active editor.
-        var document=PlainText?PlainPrintDocument(text):Markdown.Parse(text,16,family,Brushes.Black,false,DocumentBasePath(),T("[이미지: "));
+        var document=snapshotPlain?PlainPrintDocument(snapshotText):Markdown.Parse(snapshotText,16,family,Brushes.Black,false,snapshotBase,T("[이미지: "));
         InlineCodeBackground.RestorePrintBackground(document.Blocks);document.Background=Brushes.White;document.PagePadding=new Thickness(32);
         document.PageWidth=width;document.PageHeight=height;document.ColumnWidth=width;document.ColumnGap=0;
         ((IDocumentPaginatorSource)document).DocumentPaginator.PageSize=new Size(width,height);
@@ -38,13 +42,13 @@ public partial class MainWindow {
        printer's printable area), paged by a FlowDocumentPageViewer that keeps the document's
        PageWidth/PageHeight, so what it shows is what the print path below lays out. The default
        printer's area is read without showing a dialog; with no printer it is A4 at 96 dpi. */
-    bool ShowPrintPreview(){
+    bool ShowPrintPreview(string snapshotText,bool snapshotPlain,string snapshotBase){
         double width=793.7,height=1122.5;
         try{var probe=new PrintDialog();if(probe.PrintableAreaWidth>=160&&probe.PrintableAreaHeight>=160){width=probe.PrintableAreaWidth;height=probe.PrintableAreaHeight;}}catch(Exception){}
         FlowDocument document;
         var previousCursor=System.Windows.Input.Mouse.OverrideCursor;
         System.Windows.Input.Mouse.OverrideCursor=System.Windows.Input.Cursors.Wait;
-        try{document=CreatePrintDocument(width,height);}finally{System.Windows.Input.Mouse.OverrideCursor=previousCursor;}
+        try{document=CreatePrintDocument(width,height,snapshotText,snapshotPlain,snapshotBase);}finally{System.Windows.Input.Mouse.OverrideCursor=previousCursor;}
         var viewer=new FlowDocumentPageViewer {Document=document,Background=new SolidColorBrush(Color.FromRgb(0xDD,0xDD,0xDD))};
         var preview=new Window {Title=T("인쇄 미리 보기"),Owner=this,Width=Math.Max(640,ActualWidth*0.8),Height=Math.Max(520,ActualHeight*0.85),MinWidth=420,MinHeight=360,WindowStartupLocation=WindowStartupLocation.CenterOwner,ShowInTaskbar=false,Background=Background,Foreground=Foreground};
         preview.Resources.MergedDictionaries.Add(Resources);
@@ -89,14 +93,21 @@ public partial class MainWindow {
             /* The Windows 11 print dialog shows "this app does not support print preview" for a
                WPF PrintDialog, so the preview comes first (user decision 2026-11-01). 인쇄… there
                continues into the unchanged path below; closing it prints nothing. */
-            if(!ShowPrintPreview())return;
-            if(!PrintReady())return;
-            var dialog=new PrintDialog {UserPageRangeEnabled=false,SelectedPagesEnabled=false,CurrentPageEnabled=false};
-            if(dialog.ShowDialog()!=true)return;
+            string snapshotText=text;bool snapshotPlain=PlainText;string snapshotBase=DocumentBasePath();string snapshotPath=path;
+            PrintDialog dialog=null;
+            /* Both modal dialogs hold the document-dialog guard, so an Explorer double-click or a
+               second instance is queued until they close instead of opening a file behind them. */
+            bool printConfirmed=RunModalDialog(delegate{
+                if(!ShowPrintPreview(snapshotText,snapshotPlain,snapshotBase))return false;
+                if(!PrintReady())return false;
+                dialog=new PrintDialog {UserPageRangeEnabled=false,SelectedPagesEnabled=false,CurrentPageEnabled=false};
+                return dialog.ShowDialog()==true;
+            });
+            if(!printConfirmed)return;
             /* A queued open/save may have started while the modal dialog pumped the dispatcher. */
             if(!PrintReady())return;
-            string title=path==""?"MDNote 문서":System.IO.Path.GetFileName(path);
-            bool large=PrintLarge();
+            string title=snapshotPath==""?"MDNote 문서":System.IO.Path.GetFileName(snapshotPath);
+            bool large=snapshotText.Length>=PrintProgressTextLength;
             System.Threading.CancellationTokenSource printCancel=null;
             System.Threading.CancellationToken printToken=System.Threading.CancellationToken.None;
             try {
@@ -114,7 +125,7 @@ public partial class MainWindow {
                 }
                 if(large)await Dispatcher.InvokeAsync(new Action(delegate{}),System.Windows.Threading.DispatcherPriority.Background);
                 if(printToken.IsCancellationRequested)return;
-                var document=CreatePrintDocument(dialog.PrintableAreaWidth,dialog.PrintableAreaHeight);
+                var document=CreatePrintDocument(dialog.PrintableAreaWidth,dialog.PrintableAreaHeight,snapshotText,snapshotPlain,snapshotBase);
                 if(large){
                     fileOpenLabel.Text=T("페이지 계산 중…");
                     SetFileOpenProgress(70);

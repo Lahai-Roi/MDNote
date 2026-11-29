@@ -348,7 +348,7 @@ internal static class ImeAbuseProbe {
         try{
             Invoke(window,"FlushDocumentChanges");
             SetField(window,"documentOperationBusy",false);
-            SetField(window,"saved",Prop<string>(window,"text"));
+            SetField(window,"saved",Prop<string>(window,"text"));SetField(window,"savedTextMode",Prop<bool>(window,"PlainText"));
             SetField(window,"recoveredDocument",false);
             window.Close();
         }catch(Exception){}

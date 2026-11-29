@@ -1567,19 +1567,27 @@ internal static class NoRevealProbe {
             Check(ref all, report, p + "Enter after ```a`b writes no block", !handled && editor.Document.Text.Replace("\r", "") == "```a`b\n",
                 "handled=" + handled + " text=[" + Flat(editor.Document.Text) + "]");
 
-            // Backspace on the empty body takes back what Enter wrote, in one step.
+            // Backspace on the empty body: in basic (HideMarkers) mode the single fence-pair rule
+            // removes both hidden fence lines; in live mode it edits raw source (deletes only the
+            // empty line break so the closing fence stays paired and never orphans the opener).
             editor.Text = "hello\n```python"; Pump(editor);
             editor.Select(editor.Document.TextLength, 0); Pump(editor);
             FenceProbeEnter(editor);
             history.Clear();
             Press(editor, EditingCommands.Backspace);
-            Check(ref all, report, p + "Backspace in the empty block returns to ```python",
-                editor.Document.Text == "hello\n```python" && editor.CaretOffset == 15 && session.Raw(editor.Document.GetLineByNumber(2)),
-                "text=[" + Flat(editor.Document.Text) + "] caret=" + editor.CaretOffset);
-            Press(editor, EditingCommands.Backspace);
-            Check(ref all, report, p + "the next Backspace deletes one info character",
-                editor.Document.Text == "hello\n```pytho" && editor.CaretOffset == 14,
-                "text=[" + Flat(editor.Document.Text) + "] caret=" + editor.CaretOffset);
+            if (session.Options.HideMarkers) {
+                Check(ref all, report, p + "Backspace in the empty block removes both fences",
+                    editor.Document.Text == "hello\n" && editor.CaretOffset == 6,
+                    "text=[" + Flat(editor.Document.Text) + "] caret=" + editor.CaretOffset);
+            } else {
+                Check(ref all, report, p + "Backspace in the empty block deletes one newline and keeps closer",
+                    editor.Document.Text == "hello\n```python\n```" && editor.CaretOffset == 15 && session.Raw(editor.Document.GetLineByNumber(2)),
+                    "text=[" + Flat(editor.Document.Text) + "] caret=" + editor.CaretOffset);
+                Press(editor, EditingCommands.Backspace);
+                Check(ref all, report, p + "the next Backspace deletes one info character",
+                    editor.Document.Text == "hello\n```pytho\n```" && editor.CaretOffset == 14,
+                    "text=[" + Flat(editor.Document.Text) + "] caret=" + editor.CaretOffset);
+            }
         } finally {
             editor.ContentDelta -= recorder;
         }
@@ -1681,7 +1689,7 @@ internal static class NoRevealProbe {
             ProbeStaticSet("hideMarkers", oldHide);
             ProbeDefaults.Live = oldDefault;
             if (window != null) {
-                try { ProbeSet(window, "documentOperationBusy", false); ProbeSet(window, "saved", ProbeProp<string>(window, "text")); ProbeCall(window, "CaptureTab"); window.Close(); }
+                try { ProbeSet(window, "documentOperationBusy", false); ProbeSet(window, "saved", ProbeProp<string>(window, "text")); ProbeSet(window, "savedTextMode", ProbeProp<bool>(window, "PlainText")); ProbeCall(window, "CaptureTab"); window.Close(); }
                 catch (Exception) { }
             }
         }
@@ -1913,7 +1921,7 @@ internal static class NoRevealProbe {
             ProbeStaticSet("hideMarkers", oldHide);
             ProbeDefaults.Live = oldDefault;
             if (window != null) {
-                try { ProbeSet(window, "documentOperationBusy", false); ProbeSet(window, "saved", ProbeProp<string>(window, "text")); ProbeCall(window, "CaptureTab"); window.Close(); }
+                try { ProbeSet(window, "documentOperationBusy", false); ProbeSet(window, "saved", ProbeProp<string>(window, "text")); ProbeSet(window, "savedTextMode", ProbeProp<bool>(window, "PlainText")); ProbeCall(window, "CaptureTab"); window.Close(); }
                 catch (Exception) { }
             }
         }
@@ -1996,6 +2004,7 @@ internal static class NoRevealProbe {
             window.SetMode(true);
             ProbePump();
             SourceEditor source = ProbeField<SourceEditor>(window, "source");
+            ProbeCall(window, "EnsureSearchBuilt"); // 2.6.0: the find bar is built on first use
             TextBox query = ProbeField<TextBox>(window, "query");
             TextBox replacement = ProbeField<TextBox>(window, "replacement");
             TextBlock count = ProbeField<TextBlock>(window, "matchCount");
@@ -2136,7 +2145,7 @@ internal static class NoRevealProbe {
             ProbeStaticSet("hideMarkers", oldHide);
             ProbeDefaults.Live = oldDefault;
             if (window != null) {
-                try { ProbeProp<string>(window, "text"); ProbeSet(window, "documentOperationBusy", false); ProbeSet(window, "saved", ProbeProp<string>(window, "text")); ProbeCall(window, "CaptureTab"); window.Close(); }
+                try { ProbeProp<string>(window, "text"); ProbeSet(window, "documentOperationBusy", false); ProbeSet(window, "saved", ProbeProp<string>(window, "text")); ProbeSet(window, "savedTextMode", ProbeProp<bool>(window, "PlainText")); ProbeCall(window, "CaptureTab"); window.Close(); }
                 catch (Exception) { }
             }
         }
@@ -2202,7 +2211,7 @@ internal static class NoRevealProbe {
             ProbeStaticSet("hideMarkers", oldHide);
             ProbeDefaults.Live = oldDefault;
             if (window != null) {
-                try { ProbeSet(window, "documentOperationBusy", false); ProbeSet(window, "saved", ProbeProp<string>(window, "text")); ProbeCall(window, "CaptureTab"); window.Close(); }
+                try { ProbeSet(window, "documentOperationBusy", false); ProbeSet(window, "saved", ProbeProp<string>(window, "text")); ProbeSet(window, "savedTextMode", ProbeProp<bool>(window, "PlainText")); ProbeCall(window, "CaptureTab"); window.Close(); }
                 catch (Exception) { }
             }
         }
@@ -2235,6 +2244,7 @@ internal static class NoRevealProbe {
             window.SetMode(true);
             ProbePump();
             MarkdownLivePreview.Session session = ProbeField<MarkdownLivePreview.Session>(window, "livePreview");
+            ProbeCall(window, "EnsureSearchBuilt"); // 2.6.0: the find bar is built on first use
             TextBox query = ProbeField<TextBox>(window, "query");
             int[] offsets = null;
             var clock = System.Diagnostics.Stopwatch.StartNew();
@@ -2261,7 +2271,7 @@ internal static class NoRevealProbe {
             report.Append("- visible map measurement failed: ").Append(ex.GetType().Name).Append(": ").Append(ex.Message).Append('\n');
         } finally {
             if (window != null) {
-                try { ProbeSet(window, "documentOperationBusy", false); ProbeSet(window, "saved", ProbeProp<string>(window, "text")); ProbeSet(window, "recoveredDocument", false); window.Close(); }
+                try { ProbeSet(window, "documentOperationBusy", false); ProbeSet(window, "saved", ProbeProp<string>(window, "text")); ProbeSet(window, "savedTextMode", ProbeProp<bool>(window, "PlainText")); ProbeSet(window, "recoveredDocument", false); window.Close(); }
                 catch (Exception) { }
             }
         }

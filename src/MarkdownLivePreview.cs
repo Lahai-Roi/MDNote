@@ -340,7 +340,7 @@ internal static partial class MarkdownLivePreview {
     }
 
     static readonly double[] HeadingScale = { 1, 2, 1.6, 1.3, 1.15, 1.1, 1.06 };
-    const int ParseLimit = 16384;
+    internal const int ParseLimit = 16384;
     const int MaxSpans = 256;
     static readonly FontFamily CodeFamily = new FontFamily("Consolas, Malgun Gothic");
     // The live code block's copy button (Ui holds the same Lucide data as the ribbon keys "copy"/"copied").
@@ -618,29 +618,9 @@ internal static partial class MarkdownLivePreview {
         if (ReadList(text, p, out prefix)) return false;
         return true;
     }
-    // A line with no ">" of its own directly after a quote's paragraph line continues that
-    // quote: CommonMark's lazy continuation. A blank line and any block start end it.
+    // LazyQuoteLine and StartsBlock share one generic implementation in MarkdownCodeMap.cs.
     static bool LazyQuoteLine(string text, BlockState before, TextDocument document, DocumentLine line) {
-        if (before.Quote <= 0 || !before.QuoteParagraph) return false;
-        int bodyStart;
-        if (QuoteMarkers(text, out bodyStart) > 0) return false;
-        return !StartsBlock(text, document, line);
-    }
-    // The line begins a block of its own; a lazy quote continuation stops before it.
-    static bool StartsBlock(string text, TextDocument document, DocumentLine line) {
-        int p = 0, columns = 0;
-        while (p < text.Length && (text[p] == ' ' || text[p] == '\t')) { columns += text[p] == '\t' ? 4 : 1; p++; }
-        if (p >= text.Length) return true;   // a blank line closes the quote
-        if (columns <= 3 && FenceStart(text, p)) return true;
-        if (AtxStart(text, p)) return true;
-        if (IsRule(text, p, columns)) return true;
-        if (SetextUnderlineLevel(text) > 0) return true;
-        ListPrefix prefix;
-        if (ReadList(text, out prefix)) return true;
-        if (columns <= 3 && HasTablePipe(text) && NextIsDelimiter(document, line)) return true;
-        bool note; int idStart, idEnd, colon, bodyStart;
-        if (columns <= 3 && DefinitionLine(text, p, out note, out idStart, out idEnd, out colon, out bodyStart)) return true;
-        return false;
+        return LazyQuoteLineAt(text, before, new DocumentLineSource(document, line));
     }
     // "```" / "~~~" at the first non-blank character (the fence shape ReadFence reads).
     static bool FenceStart(string text, int start) {
@@ -649,7 +629,14 @@ internal static partial class MarkdownLivePreview {
         char marker = text[p];
         int count = 0;
         while (p < text.Length && text[p] == marker) { count++; p++; }
-        return count >= 3;
+        if (count < 3) return false;
+        if (marker == '`') {
+            while (p < text.Length) {
+                if (text[p] == '`') return false;
+                p++;
+            }
+        }
+        return true;
     }
     static ListState NextList(string text, int start, DocumentLine line, ListState previous) {
         ListPrefix prefix; if (!ReadList(text, start, out prefix)) return null;
@@ -775,6 +762,7 @@ internal static partial class MarkdownLivePreview {
     internal struct BlockState : IEquatable<BlockState> {
         internal char Fence;
         internal int FenceLength;
+        internal DocumentLine FenceStart;
         internal bool Table;
         internal DocumentLine TableStart;
         internal int TableColumns;
@@ -822,9 +810,16 @@ internal static partial class MarkdownLivePreview {
         // the opener line. Lines inside are formula source: no fence, list or table state.
         internal int Math;
         internal DocumentLine MathStart;
+        // An open multiline <table>...</table> block (closing line included, 0 = none),
+        // plus HtmlTableOne when the line itself is a complete one-line <table>...</table> block.
+        internal int HtmlTable;
+        internal DocumentLine HtmlTableStart;
+        internal bool HtmlTableOne;
         public bool Equals(BlockState other) {
-            return Fence == other.Fence && FenceLength == other.FenceLength && Table == other.Table && TableStart == other.TableStart && TableColumns == other.TableColumns &&
+            return Fence == other.Fence && FenceLength == other.FenceLength && FenceStart == other.FenceStart &&
+                Table == other.Table && TableStart == other.TableStart && TableColumns == other.TableColumns &&
                 Math == other.Math && MathStart == other.MathStart &&
+                HtmlTable == other.HtmlTable && HtmlTableStart == other.HtmlTableStart && HtmlTableOne == other.HtmlTableOne &&
                 ListGap == other.ListGap && Setext == other.Setext && Quote == other.Quote && QuoteParagraph == other.QuoteParagraph &&
                 Alert == other.Alert && AlertLevel == other.AlertLevel &&
                 ItemQuote == other.ItemQuote && ItemAlert == other.ItemAlert && ItemAlertLevel == other.ItemAlertLevel &&
@@ -1034,7 +1029,15 @@ internal static partial class MarkdownLivePreview {
         readonly CompressingTreeList<BlockState> states = new CompressingTreeList<BlockState>(delegate(BlockState a, BlockState b) { return a.Equals(b); });
         readonly CompressingTreeList<bool> valid = new CompressingTreeList<bool>(delegate(bool a, bool b) { return a == b; });
         readonly WeakLineTracker tracker;
+        ITextSourceVersion version;
         int firstInvalid;
+        internal bool SawHtmlTableOpener;
+        // Cached table end per (document.Version, TableStart), invalidated automatically when version changes.
+        ITextSourceVersion tableExtentVersion;
+        DocumentLine tableExtentStart;
+        int tableExtentLast;
+        int tableExtentLimit;
+        bool tableExtentUnknown;
 
         internal BlockCache(TextDocument document) {
             this.document = document;
@@ -1042,14 +1045,59 @@ internal static partial class MarkdownLivePreview {
             Reset();
             tracker = WeakLineTracker.Register(document, this);
         }
+        internal bool IsCurrentFor(TextDocument doc) {
+            return doc != null && Object.ReferenceEquals(document, doc) &&
+                version != null && Object.ReferenceEquals(version, doc.Version) &&
+                valid.Count == doc.LineCount + 1;
+        }
+        internal bool TryGetTableEnd(DocumentLine tableStart, int maxScanLines, out int lastLine, out bool unknown) {
+            lastLine = 0;
+            unknown = true;
+            if (document == null || tableStart == null || !IsCurrentFor(document)) return false;
+            int limit = maxScanLines > 0 ? maxScanLines : MarkdownLivePreview.CommandBlockScanLimit;
+            if (Object.ReferenceEquals(tableExtentVersion, version) &&
+                Object.ReferenceEquals(tableExtentStart, tableStart) &&
+                (!tableExtentUnknown || limit <= tableExtentLimit)) {
+                lastLine = tableExtentLast;
+                unknown = tableExtentUnknown;
+                return true;
+            }
+            DocumentLine last = tableStart;
+            DocumentLine next = tableStart.NextLine;
+            int steps = 0;
+            bool truncated = false;
+            while (next != null && steps < limit) {
+                if (!After(next.LineNumber).Table) break;
+                last = next;
+                steps++;
+                next = next.NextLine;
+            }
+            if (next != null && steps >= limit && After(next.LineNumber).Table) truncated = true;
+            tableExtentVersion = version;
+            tableExtentStart = tableStart;
+            tableExtentLast = last.LineNumber;
+            tableExtentLimit = limit;
+            tableExtentUnknown = truncated;
+            lastLine = tableExtentLast;
+            unknown = tableExtentUnknown;
+            return true;
+        }
+        internal void StampVersion(ITextSourceVersion current) { version = current; }
         void Reset() {
             FrontMatter.Reset();
+            SawHtmlTableOpener = false;
+            tableExtentVersion = null;
+            tableExtentStart = null;
+            tableExtentLast = 0;
+            tableExtentLimit = 0;
+            tableExtentUnknown = false;
             states.Clear();
             states.InsertRange(0, document.LineCount + 1, new BlockState());
             valid.Clear();
             valid.Add(true);
             valid.InsertRange(1, document.LineCount, false);
             firstInvalid = 1;
+            version = document.Version;
         }
         internal void Invalidate(int number) {
             number = Math.Max(1, number);
@@ -1087,122 +1135,11 @@ internal static partial class MarkdownLivePreview {
             }
         }
         BlockState Scan(DocumentLine line, BlockState before) {
-            // Front matter is not Markdown: no fence, list, quote, setext or table state may leak
-            // out of it into the body below (a "```" in a YAML value would otherwise turn the rest
-            // of the document into code).
-            if (FrontMatter.EndLine > 0 && line.LineNumber <= FrontMatter.EndLine) return new BlockState();
-            // Inside a display-math block every line is formula source up to the closer.
-            if (before.Math > 0) return HtmlCarry(before, before.Math == 1 ? new BlockState() : new BlockState { Math=before.Math - 1, MathStart=before.MathStart });
-            char fence;
-            int length;
-            bool tailBlank;
-            ReadFence(document, line, out fence, out length, out tailBlank);
-            if (before.Fence != '\0') {
-                if (fence == before.Fence && length >= before.FenceLength && tailBlank) return HtmlCarry(before, new BlockState());
-                return before;
-            }
-            int math = MathOpen(document, line, before);
-            if (math > 0) return HtmlCarry(before, new BlockState { Math=math, MathStart=line });
-            if (length >= 3) return HtmlCarry(before, new BlockState { Fence=fence, FenceLength=length });
-            string text = ShortText(document, line);
-            // Block HTML state: carried through code and math lines above, read from the text here.
-            int htmlDepth = before.HtmlDepth, htmlSince = before.HtmlSince;
-            long htmlKinds = before.HtmlKinds, htmlNumbers = before.HtmlNumbers;
-            HtmlScanLine(text, line.LineNumber, ref htmlDepth, ref htmlKinds, ref htmlNumbers, ref htmlSince);
-            bool pipe = HasTablePipe(text);
-            bool table = pipe && (before.Table || NextIsDelimiter(document, line));
-            // Block quote state for the next line. A line opens a quote with its ">" markers;
-            // its paragraph state lets the next line continue the quote lazily when that line
-            // cannot start a block of its own (CommonMark: "&gt; foo" then "bar" is one quote).
-            int quoteBody;
-            int quote = QuoteMarkers(text, out quoteBody);
-            // A line with no content of its own does not end a list (CommonMark keeps the list
-            // container open), so "1." items separated by blank lines keep counting 1, 2, 3.
-            // A ">" line whose body is blank is the same for the list inside that quote (the
-            // print and TXT renderers recurse on the stripped quote body and see a blank line
-            // there), but only while the quote itself continues. A truly blank line inside a
-            // quote closes the quote, and the print side reads two separate lists there.
-            bool blank = (before.Quote <= 0 && BlankLine(text)) ||
-                (quote > 0 && quote == before.Quote && BlankLine(text, quoteBody));
-            int tableColumns=0;
-            if (table) {
-                if (before.Table) tableColumns=before.TableColumns;
-                else for (int p=0;p<text.Length&&(text[p]==' '||text[p]=='\t');p++) tableColumns+=text[p]=='\t' ? 4 : 1;
-            }
-            // A table nested in a list item does not end the list: its rows carry no marker of
-            // their own, so the item's state carries over and the list item after the table keeps
-            // its depth (and its number). Every other line keeps the ordinary rule that a line
-            // without a marker ends the run. A table after a blank line is that other block.
-            ListState list = table ? before.ListGap ? null : before.List
-                : blank ? before.List : NextList(text, ListScanStart(text), line, before.List);
-            // A line with no marker that is indented to an open item's content column is that item's
-            // continuation paragraph (CommonMark), so the list stays open and the item after it nests
-            // or numbers as usual. A lazy line after a quote paragraph is not one. O(the line's indent).
-            if (list == null && !table && !blank && before.List != null && (before.Quote <= 0 || quote > 0))
-                list = ContinuationList(text, ListScanStart(text), before.List, before.Setext && quote == 0 && SetextUnderlineLevel(text) > 0);
-            // A quote line indented to an open item's content column is a quote inside that item, so
-            // the list stays open and, like "- > text", the line leaves the block's Quote at 0. The
-            // item's quote keeps its own state (ItemQuote, ItemAlert): a line right under another quote
-            // line of the same item joins that quote (so "[!NOTE]" there is plain text and an alert
-            // above colours this line's bar); any other line opens a quote of its own.
-            int itemQuote = 0, itemAlertLevel = 0;
-            AlertKind itemAlert = AlertKind.None;
-            if (list == null && !table && !blank && quote > 0 && before.Quote <= 0) {
-                list = QuoteContinuationList(text, before.List);
-                if (list != null) {
-                    bool join = Object.ReferenceEquals(list, before.List);
-                    int above = join ? before.ItemQuote : 0;
-                    itemQuote = quote;
-                    int itemEnd, itemTitle; string itemWord;
-                    if (quote > above) itemAlert = MarkdownPlainText.AlertMarker(text, quoteBody, out itemEnd, out itemTitle, out itemWord);
-                    if (itemAlert != AlertKind.None) itemAlertLevel = quote;
-                    else if (join && before.ItemAlert != AlertKind.None && quote >= before.ItemAlertLevel) { itemAlert = before.ItemAlert; itemAlertLevel = before.ItemAlertLevel; }
-                    quote = 0;
-                }
-            }
-            // "- > text" (also "- > [!NOTE]" and after a task box): the item's own line opens the item's quote.
-            if (itemQuote == 0 && quote == 0 && !table && !blank && list != null) {
-                ListPrefix itemPrefix;
-                if (ReadList(text, 0, out itemPrefix)) {
-                    int at = itemPrefix.Body, levels = 0;
-                    while (at < text.Length && text[at] == '>' && levels < 6) {
-                        at++; levels++;
-                        if (at < text.Length && (text[at] == ' ' || text[at] == '\t')) at++;
-                    }
-                    if (levels > 0) {
-                        itemQuote = levels;
-                        int itemEnd, itemTitle; string itemWord;
-                        itemAlert = MarkdownPlainText.AlertMarker(text, at, out itemEnd, out itemTitle, out itemWord);
-                        if (itemAlert != AlertKind.None) itemAlertLevel = levels;
-                    }
-                }
-            }
-            bool listGap = blank && list != null;
-            bool quoteParagraph = false, lazy = false;
-            if (quote > 0) quoteParagraph = QuoteBodyParagraph(text, quoteBody);
-            else if (!table && LazyQuoteLine(text, before, document, line)) {
-                quote = before.Quote;
-                quoteParagraph = true;
-                lazy = true;
-            }
-            // GitHub alert / Obsidian callout: the line that opens a quote level with "[!TYPE]" makes that
-            // level an alert (its first content, so "> a" then "> [!NOTE]" is plain text). The state
-            // is inherited by every following line of the quote, lazy ones too, until a line with
-            // fewer markers than the alert's level leaves it. O(marker length), no scan of the quote.
-            AlertKind alert = AlertKind.None;
-            int alertLevel = 0;
-            if (quote > 0) {
-                int alertEnd, alertTitle; string alertWord;
-                if (!lazy && !table && quote > before.Quote) alert = MarkdownPlainText.AlertMarker(text, quoteBody, out alertEnd, out alertTitle, out alertWord);
-                if (alert != AlertKind.None) alertLevel = quote;
-                else if (before.Alert != AlertKind.None && quote >= before.AlertLevel) { alert = before.Alert; alertLevel = before.AlertLevel; }
-            }
-            return new BlockState { Table=table, TableStart=table ? before.Table ? before.TableStart : line : null,
-                TableColumns=tableColumns,List=list,ListGap=listGap,
-                Setext=!table && line.Length <= ParseLimit && SetextText(text, before.Setext),
-                Quote=quote, QuoteParagraph=quoteParagraph, Alert=alert, AlertLevel=alertLevel,
-                ItemQuote=itemQuote, ItemAlert=itemAlert, ItemAlertLevel=itemAlertLevel,
-                HtmlDepth=htmlDepth, HtmlKinds=htmlKinds, HtmlNumbers=htmlNumbers, HtmlSince=htmlSince };
+            bool sawHtmlTable;
+            string unusedText;
+            BlockState next = StepBlock(document, line, before, FrontMatter.EndLine, out sawHtmlTable, out unusedText);
+            if (sawHtmlTable) SawHtmlTableOpener = true;
+            return next;
         }
         public void BeforeRemoveLine(DocumentLine line) {
             int number = line.LineNumber;
@@ -1281,21 +1218,29 @@ internal static partial class MarkdownLivePreview {
     // A text string: the cheap opener test first, so only a document that really starts with the
     // delimiter pays for the source wrapper. The status line asks on every caret move, and a
     // string is immutable, so the last answer is reused until the edit hands over a new instance.
-    static string frontMatterMemoText;
-    static int frontMatterMemoEnd, frontMatterMemoOffset;
+    // 2.6.0: the memo holds the string weakly (it used to pin the last whole document, up to tens of MB, after its
+    // window closed) and as one immutable object, so the end line and offset always belong to the same text.
+    sealed class FrontMatterMemo {
+        internal WeakReference<string> Text; internal int End, Offset;
+    }
+    static volatile FrontMatterMemo frontMatterMemo;
+    static FrontMatterMemo FrontMatterMemoFor(string text) {
+        FrontMatterMemo memo = frontMatterMemo;
+        string cached;
+        if (memo != null && memo.Text.TryGetTarget(out cached) && Object.ReferenceEquals(text, cached)) return memo;
+        int endLine;
+        int offset = ScanFrontMatter(new StringTextSource(text), out endLine);
+        memo = new FrontMatterMemo { Text = new WeakReference<string>(text), End = endLine, Offset = offset };
+        frontMatterMemo = memo;
+        return memo;
+    }
     internal static int FrontMatterEnd(string text) {
         if (!IsFrontMatterOpener(text)) return 0;
-        if (Object.ReferenceEquals(text, frontMatterMemoText)) return frontMatterMemoEnd;
-        int endLine;
-        frontMatterMemoOffset = ScanFrontMatter(new StringTextSource(text), out endLine);
-        frontMatterMemoEnd = endLine;
-        frontMatterMemoText = text;
-        return endLine;
+        return FrontMatterMemoFor(text).End;
     }
     internal static int FrontMatterOffset(string text) {
         if (!IsFrontMatterOpener(text)) return 0;
-        FrontMatterEnd(text);
-        return frontMatterMemoOffset;
+        return FrontMatterMemoFor(text).Offset;
     }
     // The same rule over already-split lines (print, HTML export).
     internal static int FrontMatterEnd(string[] lines) {
@@ -1341,41 +1286,9 @@ internal static partial class MarkdownLivePreview {
         return 0;
     }
 
-    // The number of lines that follow a display-math opener, the closer included, or 0 when the
-    // line opens nothing: a line that is exactly "$$", or a "```math" fence, whose closer (a "$$"
-    // line / the matching fence) comes within MathRender.BlockLines lines with no blank line in
-    // between. The look-ahead is bounded, so the scan of one opener never reads more than that.
+    // MathOpen shares one generic implementation in MarkdownCodeMap.cs.
     static int MathOpen(TextDocument document, DocumentLine line, BlockState before) {
-        if (before.Fence != '\0' || before.Math > 0 || before.Quote > 0) return 0;
-        if (line.Length < 2 || line.Length > 64 || line.Offset + line.Length > document.TextLength) return 0;
-        int p = 0;
-        while (p < line.Length && p < 4 && document.GetCharAt(line.Offset + p) == ' ') p++;
-        if (p > 3 || p >= line.Length) return 0;
-        char first = document.GetCharAt(line.Offset + p);
-        if (first != '$' && first != '`' && first != '~') return 0;
-        string text = ShortText(document, line);
-        char marker = '\0';
-        int markerLength = 0;
-        bool dollar = MathRender.IsDollarLine(text);
-        if (!dollar && !MathRender.IsMathFence(text, out marker, out markerLength)) return 0;
-        MathRender.Seen = true;
-        int count = 0;
-        for (DocumentLine next = line.NextLine; next != null && count < MathRender.BlockLines; next = next.NextLine) {
-            count++;
-            if (next.Length > ParseLimit) return 0;
-            string value = ShortText(document, next);
-            if (BlankLine(value)) return 0;
-            if (dollar) {
-                if (MathRender.IsDollarLine(value)) return count;
-            } else {
-                char other;
-                int otherLength;
-                bool otherBlank;
-                ReadFence(document, next, out other, out otherLength, out otherBlank);
-                if (other == marker && otherLength >= markerLength && otherBlank) return count;
-            }
-        }
-        return 0;
+        return MathOpenAt(new DocumentLineSource(document, line), before);
     }
     // The formula source of an opener that MathOpen accepted: the lines between the opener and
     // the closer, trimmed and joined with spaces (TeX reads a line break as a blank).
@@ -1389,37 +1302,13 @@ internal static partial class MarkdownLivePreview {
         }
         return source.ToString();
     }
-
+    // ReadFence and NextIsDelimiter share generic implementations in MarkdownCodeMap.cs.
     static void ReadFence(TextDocument document, DocumentLine line, out char fence, out int length, out bool tailBlank) {
-        fence = '\0';
-        length = 0;
-        tailBlank = false;
-        int p = 0;
-        while (p < line.Length && p < 4 && document.GetCharAt(line.Offset + p) == ' ') p++;
-        if (p > 3 || p >= line.Length) return;
-        char c = document.GetCharAt(line.Offset + p);
-        if (c != '`' && c != '~') return;
-        int start = p;
-        while (p < line.Length && document.GetCharAt(line.Offset + p) == c) p++;
-        if (p - start < 3) return;
-        fence = c;
-        length = p - start;
-        tailBlank = true;
-        while (p < line.Length) {
-            char t = document.GetCharAt(line.Offset + p++);
-            if (t != ' ' && t != '\t') { tailBlank = false; break; }
-        }
+        ReadFenceAt(new DocumentLineSource(document, line), 0, out fence, out length, out tailBlank);
     }
 
     static bool NextIsDelimiter(TextDocument document, DocumentLine line) {
-        DocumentLine next = line.NextLine;
-        if (next == null || next.Length > ParseLimit) return false;
-        string delimiter = ShortText(document, next);
-        if (!IsDelimiter(delimiter)) return false;
-        // GFM: the delimiter row has exactly as many cells as the header row. A short one-dash
-        // row (`-|`) under a wider header is not a table, so it must not turn "text" plus the
-        // next pipe line into one.
-        return SplitCells(ShortText(document, line)).Count == SplitCells(delimiter).Count;
+        return NextIsDelimiterAt(new DocumentLineSource(document, line));
     }
 
     // A delimiter row: cells of optional spaces, an optional leading colon, one or more dashes
@@ -1465,25 +1354,9 @@ internal static partial class MarkdownLivePreview {
         }
         return found;
     }
-    static bool IsInCodeSpan(string text, int index) {
-        if (text == null || index < 0 || index >= text.Length) return false;
-        int budget = text.Length * 3;
-        for (int p = 0; p < text.Length; p++) {
-            if (p > index) break;
-            if (text[p] == '\\') { p++; continue; }
-            if (text[p] == '`') {
-                int run = 1;
-                while (p + run < text.Length && text[p + run] == '`') run++;
-                int close = FindCodeEnd(text, p + run, run, ref budget);
-                if (close >= 0) {
-                    if (p + run <= index && index < close) return true;
-                    p = close + run - 1;
-                } else {
-                    p = p + run - 1;
-                }
-            }
-        }
-        return false;
+    internal static bool IsInCodeSpan(string text, int index) {
+        if (text == null || index < 0 || index >= text.Length || text.IndexOf('`') < 0) return false;
+        return ParseInlineCore(null, text, 0, false, null, null, 0, false, false, index);
     }
     internal static bool IsOnlySpaceBeforePipeAfterOddBackslash(string text, int cellEnd, int relative, int innerEnd) {
         if (text == null || relative != innerEnd || relative - 1 != cellEnd || innerEnd < 0 || innerEnd >= text.Length) return false;
@@ -1705,6 +1578,8 @@ internal static partial class MarkdownLivePreview {
         internal bool MathOne;
         // An opening fence whose info word is "mermaid" (MermaidRender.cs draws the block as a diagram).
         internal bool Mermaid;
+        // An opening "<table" line (HtmlTableRender.cs draws the block as a grid).
+        internal bool HtmlTable;
         // The line holds at least one inline formula.
         internal bool MathInline;
         // A table row only: the inline formulas of the row the caret or a selection touches, as ",<start>,<start>,"
@@ -1930,8 +1805,9 @@ internal static partial class MarkdownLivePreview {
         static BitmapSource DecodeFile(string path) {
             // Everything here, including metadata and file IO, runs on a worker.
             if (new FileInfo(path).Length > 64L * 1024 * 1024) return null;
-            byte[] bytes = File.ReadAllBytes(path);
-            using (var stream = new MemoryStream(bytes, false)) {
+            // 2.6.0: read the file as a stream instead of copying it whole into a byte array first (a
+            // large image no longer needs a second full-size buffer on the large object heap).
+            using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
                 BitmapDecoder decoder = BitmapDecoder.Create(stream, BitmapCreateOptions.DelayCreation, BitmapCacheOption.None);
                 if (decoder.Frames.Count == 0) return null;
                 int width = decoder.Frames[0].PixelWidth, height = decoder.Frames[0].PixelHeight;
@@ -3475,6 +3351,27 @@ internal static partial class MarkdownLivePreview {
         public override TextEmbeddedObjectMetrics Format(double remainingParagraphWidth) { return new TextEmbeddedObjectMetrics(width,height,baseline); }
     }
 
+    // Origin of an edit routed through Session.TryGuardedReplace so every entry point
+    // (Backspace/Delete/WordDelete/Cut, Typing, Paste, Date/Time insert, IME composition start)
+    // enforces structural and hidden-marker invariants in one canonical order.
+    internal enum EditOrigin {
+        Backspace,
+        Delete,
+        WordBackspace,
+        WordDelete,
+        Cut,
+        Typing,
+        Paste,
+        DateTime,
+        ImeStartComposition
+    }
+
+    internal enum GuardOutcome {
+        PassThrough,
+        Applied,
+        Refused
+    }
+
     internal sealed partial class Session : IDisposable {
         internal readonly SourceEditor Editor;
         internal readonly TextView View;
@@ -3501,6 +3398,7 @@ internal static partial class MarkdownLivePreview {
         // session attached, so every measurement re-checks (see EnsureFormatter).
         TextFormattingMode formatterMode;
         readonly BlockCache blocks;
+        internal BlockCache BlocksCache { get { return blocks; } }
         readonly Dictionary<DocumentLine, LineInfo> lines = new Dictionary<DocumentLine, LineInfo>();
         DocumentLine previousRowLine;
         RowLayout previousRow;
@@ -3558,6 +3456,7 @@ internal static partial class MarkdownLivePreview {
         int hoverOffset=-1;
         bool hoverCtrl,hoverReadOnly;
         bool linkCursorSet;
+        bool linkHand;
         object oldLinkCursor;
         internal int LinkHoverChecks;
         // In-document [TOC]: the heading list the outline last published. The session swaps it
@@ -3747,7 +3646,12 @@ internal static partial class MarkdownLivePreview {
             View.ElementGenerators.Add(fill);
             View.LineTransformers.Add(transformer);
             // Stage 5: fenced code bodies get the basic view's token colours (LiveCodeHighlight.cs).
-            codeColors = new LiveCodeHighlight(Document, delegate(DocumentLine line) { return blocks.Before(line.LineNumber).Fence != '\0' && blocks.After(line.LineNumber).Fence != '\0'; }, delegate { return Options.Dark; });
+            codeColors = new LiveCodeHighlight(delegate(DocumentLine line) {
+                int number = line.LineNumber;
+                BlockState before = blocks.Before(number);
+                if (before.Fence == '\0' || blocks.After(number).Fence == '\0' || before.FenceStart == null) return null;
+                return LiveCodeHighlight.FenceLanguage(ShortText(Document, before.FenceStart));
+            }, delegate { return Options.Dark; });
             View.LineTransformers.Add(codeColors);
             View.BackgroundRenderers.Add(renderer);
             selection = LiveTableSelectionLayer.Install(Editor.TextArea);
@@ -3761,6 +3665,7 @@ internal static partial class MarkdownLivePreview {
             // Attached before the editor's own press handling: a click on the copy icon is taken
             // here, so no caret is placed and no selection starts.
             Editor.TextArea.PreviewMouseLeftButtonDown += CodeCopyMouseDown;
+            Editor.TextArea.PreviewMouseLeftButtonDown += HtmlTableMouseDown;
             Editor.TextArea.PreviewMouseLeftButtonDown += TextAreaPreviewMouseDown;
             Editor.TextArea.PreviewMouseLeftButtonUp += TextAreaPreviewMouseUp;
             Editor.TextArea.PreviewMouseMove += TableCaretDrag;
@@ -3772,17 +3677,12 @@ internal static partial class MarkdownLivePreview {
             CommandManager.AddPreviewExecutedHandler(Editor.TextArea,TableCaretNavigation);
             CommandManager.AddPreviewExecutedHandler(Editor.TextArea,HiddenRunLeft);
             CommandManager.AddPreviewExecutedHandler(Editor.TextArea,DocumentStartHome);
-            CommandManager.AddPreviewExecutedHandler(Editor.TextArea,MultiCellDelete);
-            CommandManager.AddPreviewExecutedHandler(Editor.TextArea,HiddenMarkerDelete);
-            CommandManager.AddPreviewExecutedHandler(Editor.TextArea,HiddenPasteWiden);
-            Editor.TextArea.TextEntering += MultiCellEntering;
-            Editor.TextArea.TextEntering += HiddenSelectionEntering;
+            CommandManager.AddPreviewExecutedHandler(Editor.TextArea,GuardedCommandExecuted);
+            Editor.TextArea.TextEntering += GuardedTextEntering;
             Editor.TextArea.TextEntering += HiddenCloseTypingEntering;
             Editor.TextArea.TextEntering += HiddenCloseSpaceEntering;
-            Editor.TextArea.TextEntering += TableRowEntering;
-            Editor.TextArea.TextEntering += TablePipeTyping;
+            Editor.TextArea.TextEntering += GuardedCaretEntering;
             Editor.TextArea.TextEntering += TableGapEntering;
-            Editor.TextArea.TextEntering += HiddenFenceEntering;
             Editor.TextArea.PreviewMouseLeftButtonDown += MermaidMouseDown;
             Editor.TextArea.PreviewMouseLeftButtonDown += FenceRowMouseDown;
             Editor.TextArea.PreviewMouseLeftButtonDown += MathEndMouseDown;
@@ -3798,6 +3698,7 @@ internal static partial class MarkdownLivePreview {
             Editor.CaretGuardChangedForTable = CaretGuardChanged;
             Editor.CellClamp = ClampCommitOffset;
             Editor.CommitTextInserter = InsertCloseSpaceCommit;
+            Editor.GuardedSelectionClear = ClearSelectionForImeGuarded;
             Editor.PressHandledElsewhere = PressClaimed;
             Editor.TableOffsetAt = TableOffsetAtPoint;
             AttachTableCaret();
@@ -3813,6 +3714,7 @@ internal static partial class MarkdownLivePreview {
             View.ScrollOffsetChanged += ViewScrollOffsetChanged;
             View.PreviewMouseMove += LinkMouseMove;
             View.MouseLeave += LinkMouseLeave;
+            Editor.PreviewKeyDown += LinkModifierChanged;
             Editor.PreviewKeyUp += LinkModifierChanged;
             HookComposition();
             // A composition string inside a table cell is drawn as cell text (CellText, LiveTableCaret.cs): the editor tells the session when it changes.
@@ -4225,25 +4127,8 @@ internal static partial class MarkdownLivePreview {
         // run of non-blank lines and tests only lines that start with '$', '`' or '~'.
         HashSet<DocumentLine> MathInvalidate(DocumentLine edited) {
             if (!MathRender.Seen || edited == null) return null;
-            List<DocumentLine> path = null;
-            int farthest = 0;
-            DocumentLine at = edited.PreviousLine;
-            for (int walked = 0; at != null && walked <= MathRender.BlockLines; walked++, at = at.PreviousLine) {
-                if (at.Length == 0) break;
-                if (path == null) path = new List<DocumentLine>();
-                path.Add(at);
-                if (at.Length > 64) continue;
-                int p = 0;
-                while (p < at.Length && p < 4 && Document.GetCharAt(at.Offset + p) == ' ') p++;
-                if (p >= at.Length) break;
-                char first = Document.GetCharAt(at.Offset + p);
-                if (first != '$' && first != '`' && first != '~') continue;
-                string text = ShortText(Document, at);
-                char marker; int markerLength;
-                if (!MathRender.IsDollarLine(text) && !MathRender.IsMathFence(text, out marker, out markerLength)) continue;
-                blocks.Invalidate(at.LineNumber);
-                farthest = path.Count;
-            }
+            List<DocumentLine> path = new List<DocumentLine>();
+            int farthest = InvalidateMathLookback(Document, edited, blocks, null, ref path);
             if (farthest == 0) return null;
             var dirty = new HashSet<DocumentLine>();
             for (int i = 0; i < farthest; i++) { dirty.Add(path[i]); lines.Remove(path[i]); }
@@ -4272,36 +4157,158 @@ internal static partial class MarkdownLivePreview {
         // "한글 검색 구간" in "한글 **검색** 구간" and maps the hit back to the source. The walk is
         // O(document) and runs only when a search asks for it; SourceSearch.cs caches the result by
         // document version and reuses it while the query changes.
+        internal struct VisibleProjectionKey {
+            internal TextDocument Document;
+            internal object Version;
+            internal bool HideMarkers;
+            internal bool ReadOnly;
+            internal bool EditorReadOnly;
+
+            internal bool SameAs(VisibleProjectionKey other) {
+                return Object.ReferenceEquals(Document, other.Document) &&
+                    Object.ReferenceEquals(Version, other.Version) &&
+                    HideMarkers == other.HideMarkers &&
+                    ReadOnly == other.ReadOnly &&
+                    EditorReadOnly == other.EditorReadOnly;
+            }
+        }
+        internal sealed class VisibleProjection {
+            internal string Text;
+            internal int[] SourceStarts;
+            internal int[] SourceEnds;
+            internal bool[] Protected;
+            internal int[] SourceOrder;
+            internal List<HtmlTableVisibleMap> HtmlMaps;
+        }
         internal bool SearchHiddenMarkup { get { return Options.HideMarkers || Options.ReadOnly || Editor.IsReadOnly; } }
-        object visibleVersion;
+        internal VisibleProjectionKey ProjectionKey() {
+            return new VisibleProjectionKey {
+                Document = Document,
+                Version = Document == null ? null : Document.Version,
+                HideMarkers = Options.HideMarkers,
+                ReadOnly = Options.ReadOnly,
+                EditorReadOnly = Editor != null && Editor.IsReadOnly
+            };
+        }
+        VisibleProjectionKey visibleKey;
+        VisibleProjection visibleProjection;
         string visibleSource;
         int[] visibleOffsets;
-        bool visibleHidden;
-        internal string VisibleText(out int[] sourceOffsets) {
-            object version = Document.Version;
-            if (visibleSource != null && Object.ReferenceEquals(visibleVersion, version) && visibleHidden == SearchHiddenMarkup) {
-                sourceOffsets = visibleOffsets;
-                return visibleSource;
-            }
-            var text = new StringBuilder(Document.TextLength);
-            var offsets = new List<int>(Document.TextLength);
-            foreach (DocumentLine line in Document.Lines) {
-                AppendVisibleLine(line, text, offsets);
+        List<HtmlTableVisibleMap> visibleHtmlMaps;
+        internal void ReleaseVisibleSearchCache() {
+            visibleKey = new VisibleProjectionKey();
+            visibleProjection = null;
+            visibleSource = null;
+            visibleOffsets = null;
+            visibleHtmlMaps = null;
+        }
+        internal VisibleProjection VisibleProjectionNow() {
+            VisibleProjectionKey key = ProjectionKey();
+            if (visibleProjection != null && visibleKey.SameAs(key)) return visibleProjection;
+            int capacity = Document == null ? 0 : Document.TextLength;
+            var text = new StringBuilder(capacity);
+            var starts = new List<int>(capacity);
+            var ends = new List<int>(capacity);
+            var prot = new List<bool>(capacity);
+            bool hasProt = false;
+            bool hasOutOfOrder = false;
+            List<HtmlTableVisibleMap> maps = null;
+            for (DocumentLine line = Document.GetLineByNumber(1); line != null; line = line.NextLine) {
+                LineInfo info = Info(line);
+                DocumentLine blockOpener = HtmlTableBlockOpener(line, info);
+                HtmlTableVisibleMap htmlMap;
+                if (blockOpener != null && Object.ReferenceEquals(blockOpener, line) &&
+                    HtmlTableTryBuildVisibleMap(blockOpener, out htmlMap)) {
+                    if (maps == null) maps = new List<HtmlTableVisibleMap>();
+                    maps.Add(htmlMap);
+                    if (htmlMap.OutOfOrder) hasOutOfOrder = true;
+                    if (htmlMap.Text.Length > 0) {
+                        text.Append(htmlMap.Text);
+                        starts.AddRange(htmlMap.SourceStarts);
+                        ends.AddRange(htmlMap.SourceEnds);
+                        prot.AddRange(htmlMap.Protected);
+                        if (!hasProt && htmlMap.Protected != null) {
+                            for (int pi = 0; pi < htmlMap.Protected.Length; pi++) {
+                                if (htmlMap.Protected[pi]) { hasProt = true; break; }
+                            }
+                        }
+                    }
+                    line = htmlMap.Closer;
+                } else {
+                    AppendVisibleLine(line, info, text, starts, ends, prot);
+                }
                 // A line break is drawn but is not a character of the line: one marker keeps a query
-                // from joining two lines, and it maps at the line's own delimiter.
-                if (line.NextLine != null) { text.Append('\n'); offsets.Add(line.EndOffset); }
+                // from joining two lines, and it maps to the line's own delimiter span.
+                if (line.NextLine != null) {
+                    text.Append('\n');
+                    starts.Add(line.EndOffset);
+                    ends.Add(line.EndOffset + line.DelimiterLength);
+                    prot.Add(false);
+                }
             }
-            visibleVersion = version; visibleSource = text.ToString(); visibleOffsets = offsets.ToArray(); visibleHidden = SearchHiddenMarkup;
-            sourceOffsets = visibleOffsets;
-            return visibleSource;
+            int[] sourceStartsArr = starts.ToArray();
+            int[] sourceOrder = null;
+            if (!hasOutOfOrder) {
+                for (int i = 1; i < sourceStartsArr.Length; i++) {
+                    if (sourceStartsArr[i] < sourceStartsArr[i - 1]) { hasOutOfOrder = true; break; }
+                }
+            }
+            if (hasOutOfOrder && sourceStartsArr.Length > 0) {
+                sourceOrder = new int[sourceStartsArr.Length];
+                for (int i = 0; i < sourceOrder.Length; i++) sourceOrder[i] = i;
+                Array.Sort(sourceOrder, delegate(int a, int b) {
+                    int cmp = sourceStartsArr[a].CompareTo(sourceStartsArr[b]);
+                    return cmp != 0 ? cmp : a.CompareTo(b);
+                });
+            }
+            var projection = new VisibleProjection {
+                Text = text.ToString(),
+                SourceStarts = sourceStartsArr,
+                SourceEnds = ends.ToArray(),
+                Protected = hasProt ? prot.ToArray() : null,
+                SourceOrder = sourceOrder,
+                HtmlMaps = maps
+            };
+            visibleKey = key;
+            visibleProjection = projection;
+            visibleSource = projection.Text;
+            visibleOffsets = projection.SourceStarts;
+            visibleHtmlMaps = maps;
+            return projection;
+        }
+        internal string VisibleText(out int[] sourceOffsets) {
+            VisibleProjection projection = VisibleProjectionNow();
+            sourceOffsets = projection.SourceStarts;
+            return projection.Text;
+        }
+        static HtmlTableVisibleMap FindHtmlMapAt(List<HtmlTableVisibleMap> maps, int offset) {
+            if (maps == null || maps.Count == 0) return null;
+            int lo = 0, hi = maps.Count - 1, hit = -1;
+            while (lo <= hi) {
+                int mid = lo + ((hi - lo) >> 1);
+                if (maps[mid].OpenerOffset <= offset) { hit = mid; lo = mid + 1; }
+                else hi = mid - 1;
+            }
+            if (hit < 0) return null;
+            HtmlTableVisibleMap map = maps[hit];
+            return offset < map.CloserEndOffset ? map : null;
+        }
+        DocumentLine HtmlTableBlockOpener(DocumentLine line, LineInfo info) {
+            if (line == null || info == null) return null;
+            if (info.HtmlTable) return line;
+            if (info.Before.HtmlTable > 0) return info.Before.HtmlTableStart;
+            return null;
+        }
+        bool IsHtmlTableBlockLine(DocumentLine line, LineInfo info) {
+            DocumentLine opener = HtmlTableBlockOpener(line, info);
+            return opener != null && HtmlTableIsValidBlock(opener);
         }
         // One line's visible characters. Replacement runs hold the markup the surface hides
         // (emphasis pairs, "# ", "> ", list prefixes, "[", "](url)", image spans, table pipes,
         // entities) and are skipped. A table row's cell gap and a <br> still separate what the eye
         // sees, so each keeps one character whose offset points at the run. Folded lines (a table
         // delimiter row, a setext underline, a hidden reference definition) draw nothing at all.
-        void AppendVisibleLine(DocumentLine line, StringBuilder text, List<int> offsets) {
-            LineInfo info = Info(line);
+        void AppendVisibleLine(DocumentLine line, LineInfo info, StringBuilder text, List<int> starts, List<int> ends, List<bool> prot) {
             if (info.Delimiter || info.SetextUnderline > 0 || (Options.HideMarkers && info.RefDefinition)) return;
             // A line past the parse limit keeps only its block state; its characters are all visible.
             string value = info.Text.Length == line.Length ? info.Text : Document.GetText(line);
@@ -4309,16 +4316,73 @@ internal static partial class MarkdownLivePreview {
             foreach (Replacement replacement in info.Replacements) {
                 if (replacement.Start >= value.Length) break;
                 int start = replacement.Start;
-                if (start > at) for (int i = at; i < start; i++) { text.Append(value[i]); offsets.Add(line.Offset + i); }
+                if (start > at) for (int i = at; i < start; i++) { text.Append(value[i]); int off = line.Offset + i; starts.Add(off); ends.Add(off + 1); prot.Add(false); }
                 int end = Math.Min(value.Length, start + replacement.Length);
                 if (end > at) at = end;
-                if (replacement.Kind == ReplacementKind.Column) { text.Append(' '); offsets.Add(line.Offset + start); }
-                else if (replacement.Kind == ReplacementKind.LineBreak) { text.Append('\n'); offsets.Add(line.Offset + start); }
+                if (replacement.Kind == ReplacementKind.Column) { text.Append(' '); starts.Add(line.Offset + start); ends.Add(line.Offset + end); prot.Add(false); }
+                else if (replacement.Kind == ReplacementKind.LineBreak) { text.Append('\n'); starts.Add(line.Offset + start); ends.Add(line.Offset + end); prot.Add(false); }
                 else if (replacement.Kind == ReplacementKind.Glyph && replacement.Label != null) {
-                    for (int i = 0; i < replacement.Label.Length; i++) { text.Append(replacement.Label[i]); offsets.Add(line.Offset + start); }
+                    for (int i = 0; i < replacement.Label.Length; i++) { text.Append(replacement.Label[i]); starts.Add(line.Offset + start); ends.Add(line.Offset + end); prot.Add(false); }
                 }
             }
-            for (int i = at; i < value.Length; i++) { text.Append(value[i]); offsets.Add(line.Offset + i); }
+            for (int i = at; i < value.Length; i++) { text.Append(value[i]); int off = line.Offset + i; starts.Add(off); ends.Add(off + 1); prot.Add(false); }
+        }
+        // A zero-width regex match (^, $, \b, a lookaround) is a place, not a range (Sol 12: Basic view counted
+        // it and then refused every one). The text goes in at that source offset, as in the source view; the
+        // marker pairs around it are left alone and an empty replacement writes nothing. Only a place that
+        // lies strictly inside a structure run (the visible map never points there, but a stale one might)
+        // is refused, and the caller counts it as skipped.
+        static bool LineCoveredByReplacements(LineInfo info) {
+            if (info == null || info.Replacements == null || info.Replacements.Count == 0) return false;
+            string text = info.Text;
+            if (text == null || text.Length == 0) return false;
+            bool hasInk = false;
+            for (int i = 0; i < text.Length; i++) {
+                if (text[i] == ' ' || text[i] == '\t') continue;
+                hasInk = true;
+                bool covered = false;
+                foreach (Replacement item in info.Replacements) {
+                    if (item.Kind != ReplacementKind.Hidden && item.Kind != ReplacementKind.Math && item.Kind != ReplacementKind.Image) continue;
+                    if (i >= item.Start && i < item.Start + item.Length) { covered = true; break; }
+                }
+                if (!covered) return false;
+            }
+            return hasInk;
+        }
+        bool IsProtectedZeroWidthRow(DocumentLine line, LineInfo info, bool hideMarkers) {
+            return info.Delimiter || info.SetextUnderline > 0 || info.FenceLine || info.FrontMatterFence ||
+                info.MathCount > 0 || info.MathRemaining > 0 || info.Toc || info.AlertHead ||
+                (hideMarkers && info.RefDefinition) || LineCoveredByReplacements(info) ||
+                IsHtmlTableBlockLine(line, info);
+        }
+        internal bool IsZeroWidthProtectedRow(int offset) {
+            if (Document == null || offset < 0 || offset > Document.TextLength) return false;
+            DocumentLine line = Document.GetLineByOffset(offset);
+            return IsProtectedZeroWidthRow(line, Info(line), Options.HideMarkers);
+        }
+        bool InsertVisibleAt(DocumentLine line, LineInfo info, int at, string replacement) {
+            if (replacement.Length == 0) return true;
+            // A folded/structural line (table delimiter row, setext underline, fence, front-matter delimiter,
+            // folded math, hidden reference definition, valid HTML table) draws nothing in the visible text,
+            // but its line break still has a place in the visible text: ^ and $ land there and writing would corrupt it.
+            if (IsProtectedZeroWidthRow(line, info, Options.HideMarkers)) return false;
+            int start = at - line.Offset;
+            // A table row keeps its pipes: text goes in only between the first and the last one of the row (before
+            // the leading pipe or after the trailing one it would add a cell or a stray text after the row).
+            if (info.Table) {
+                string row = Document.GetText(line);
+                int first = row.IndexOf('|'), last = row.LastIndexOf('|');
+                if (first < 0 || start <= first || start > last) return false;
+            }
+            foreach (Replacement run in info.Replacements) {
+                if (run.Length <= 0) continue;
+                if (start <= run.Start || start >= run.Start + run.Length) continue;
+                return false;
+            }
+            Editor.BeginChange();
+            try { Document.Replace(at, 0, replacement); }
+            finally { Editor.EndChange(); }
+            return true;
         }
         // Find/Replace on the visible text. The replacement takes the formatting of the match's
         // first visible character: the marker pairs around that character stay (a closing run the
@@ -4328,21 +4392,319 @@ internal static partial class MarkdownLivePreview {
         // through the typing path). Returns false for a match that holds structure this cannot
         // rewrite safely (table pipe, image, <br>, entity, structural prefix); the caller reports
         // those and leaves the text alone.
-        internal bool ReplaceVisible(int from, int to, string replacement) {
-            if (from < 0 || to <= from || to > Document.TextLength) return false;
+        // When a visible match starts on an escaped pipe (`\|`), ReplaceVisible deletes the hidden
+        // backslash together with `|` so the escape prefix is never left orphaned. Callers that
+        // inspect preceding backslashes before calling ReplaceVisible (Find/Replace table-cell
+        // escaping) must read from this adjusted start, not from the `|` itself.
+        internal int VisibleReplaceStart(int from, int to) {
+            if (Document == null || from <= 0 || to <= from || to > Document.TextLength) return from;
             DocumentLine line = Document.GetLineByOffset(from);
-            if (to > line.EndOffset) return false;
-            LineInfo info = Info(line);
-            int start = from - line.Offset, end = to - line.Offset;
+            if (to > line.EndOffset) return from;
+            return VisibleReplaceStart(line, Info(line), from, to);
+        }
+        int VisibleReplaceStart(DocumentLine line, LineInfo info, int from, int to) {
+            if (to <= from || line == null || info == null) return from;
+            int start = from - line.Offset;
             if (start > 0 && start < line.Length && Document.GetCharAt(line.Offset + start) == '|' && Document.GetCharAt(line.Offset + start - 1) == '\\') {
                 foreach (Replacement run in info.Replacements) {
-                    if (run.Kind == ReplacementKind.Hidden && !run.Prefix && run.Length == 1 && run.Start == start - 1) {
-                        start--;
-                        from = line.Offset + start;
-                        break;
-                    }
+                    if (run.Kind == ReplacementKind.Hidden && !run.Prefix && run.Length == 1 && run.Start == start - 1)
+                        return line.Offset + start - 1;
                 }
             }
+            return from;
+        }
+        sealed class HtmlTableUnitEdit {
+            internal int Start;
+            internal int End;
+            internal string RawReplacement;
+        }
+        sealed class HtmlTableWorkingState {
+            internal StringBuilder ProposedSource;
+            internal string[] ExpectedUnitTexts;
+            internal List<HtmlTableUnitEdit>[] UnitEdits;
+            internal int MinAppliedOffset = int.MaxValue;
+        }
+        bool replaceBatchActive;
+        HtmlTableVisibleMap replaceBatchHtmlMap;
+        List<HtmlTableVisibleMap> replaceBatchHtmlMaps;
+        Dictionary<HtmlTableVisibleMap, HtmlTableWorkingState> replaceBatchStates;
+        int replaceBatchMinAppliedOffset = int.MaxValue;
+        internal void BeginVisibleReplaceBatch() {
+            replaceBatchActive = true;
+            replaceBatchHtmlMap = null;
+            replaceBatchHtmlMaps = (Document != null && visibleProjection != null && visibleKey.SameAs(ProjectionKey())) ? visibleProjection.HtmlMaps : null;
+            replaceBatchStates = null;
+            replaceBatchMinAppliedOffset = int.MaxValue;
+        }
+        internal void EndVisibleReplaceBatch() {
+            replaceBatchActive = false;
+            replaceBatchHtmlMap = null;
+            replaceBatchHtmlMaps = null;
+            replaceBatchStates = null;
+            replaceBatchMinAppliedOffset = int.MaxValue;
+        }
+        static string CollapseCellReplacementNewlines(string value) {
+            if (string.IsNullOrEmpty(value)) return string.Empty;
+            if (value.IndexOf('\r') < 0 && value.IndexOf('\n') < 0) return value;
+            var sb = new StringBuilder(value.Length);
+            for (int i = 0; i < value.Length; i++) {
+                char c = value[i];
+                if (c == '\r' || c == '\n') {
+                    sb.Append(' ');
+                    if (c == '\r' && i + 1 < value.Length && value[i + 1] == '\n') i++;
+                } else sb.Append(c);
+            }
+            return sb.ToString();
+        }
+        static string NormalizeExpectedUnitText(string origText, List<HtmlTableUnitEdit> edits) {
+            var sb = new StringBuilder(origText ?? string.Empty);
+            if (edits != null && edits.Count > 0) {
+                var sorted = new List<HtmlTableUnitEdit>(edits);
+                sorted.Sort(delegate(HtmlTableUnitEdit x, HtmlTableUnitEdit y) {
+                    int cmp = y.Start.CompareTo(x.Start);
+                    return cmp != 0 ? cmp : y.End.CompareTo(x.End);
+                });
+                for (int i = 0; i < sorted.Count; i++) {
+                    HtmlTableUnitEdit ed = sorted[i];
+                    if (ed.Start < 0 || ed.End < ed.Start || ed.End > sb.Length) return null;
+                    string insert = CollapseCellReplacementNewlines(ed.RawReplacement);
+                    sb.Remove(ed.Start, ed.End - ed.Start);
+                    sb.Insert(ed.Start, insert);
+                }
+            }
+            // Match HtmlTableModel.Parser's whitespace collapse & edge trim within each <br> line.
+            string raw = sb.ToString();
+            var norm = new StringBuilder(raw.Length);
+            bool atLineStart = true;
+            bool pendingSpace = false;
+            for (int i = 0; i < raw.Length; i++) {
+                char c = raw[i];
+                if (c == '\n') {
+                    pendingSpace = false;
+                    norm.Append('\n');
+                    atLineStart = true;
+                    continue;
+                }
+                if (c == ' ' || c == '\t' || c == '\r') {
+                    if (!atLineStart) pendingSpace = true;
+                    continue;
+                }
+                if (pendingSpace) { norm.Append(' '); pendingSpace = false; }
+                atLineStart = false;
+                norm.Append(c);
+            }
+            return norm.ToString();
+        }
+        static int FindUnitIndex(HtmlTableVisibleMap map, int row, int cell) {
+            if (map.UnitRows == null) return -1;
+            for (int i = 0; i < map.UnitRows.Length; i++) {
+                if (map.UnitRows[i] == row && map.UnitCells[i] == cell) return i;
+            }
+            return -1;
+        }
+        static bool VerifyProposedHtmlTable(HtmlTableVisibleMap map, HtmlTableWorkingState state,
+            HtmlTableModel prop, int targetUnit, string candidateUnitExpected) {
+            HtmlTableModel orig = map.Model;
+            if (orig == null || prop == null) return false;
+            if (prop.ColumnCount != orig.ColumnCount) return false;
+            if (orig.Rows == null || prop.Rows == null || prop.Rows.Length != orig.Rows.Length) return false;
+            if (orig.Caption == null) {
+                if (prop.Caption != null) return false;
+            } else {
+                int capUnit = FindUnitIndex(map, -1, -1);
+                string expCap = capUnit == targetUnit
+                    ? candidateUnitExpected
+                    : (capUnit >= 0 && state.ExpectedUnitTexts != null && state.ExpectedUnitTexts[capUnit] != null
+                        ? state.ExpectedUnitTexts[capUnit]
+                        : HtmlTableModel.RunsPlainText(orig.Caption));
+                int origBreaks = HtmlTableModel.RunsBreakCount(orig.Caption);
+                if (prop.Caption == null) {
+                    if (origBreaks != 0 || expCap.Length != 0) return false;
+                } else {
+                    if (HtmlTableModel.RunsBreakCount(prop.Caption) != origBreaks) return false;
+                    if (!string.Equals(HtmlTableModel.RunsPlainText(prop.Caption), expCap, StringComparison.Ordinal)) return false;
+                }
+            }
+            for (int r = 0; r < orig.Rows.Length; r++) {
+                HtmlTableRow origRow = orig.Rows[r];
+                HtmlTableRow propRow = prop.Rows[r];
+                if (propRow.InHead != origRow.InHead) return false;
+                if (origRow.Cells == null || propRow.Cells == null || propRow.Cells.Length != origRow.Cells.Length) return false;
+                for (int c = 0; c < origRow.Cells.Length; c++) {
+                    HtmlTableCell oc = origRow.Cells[c];
+                    HtmlTableCell pc = propRow.Cells[c];
+                    if (pc.Row != oc.Row || pc.Col != oc.Col ||
+                        pc.ColSpan != oc.ColSpan || pc.RowSpan != oc.RowSpan ||
+                        pc.IsTh != oc.IsTh || pc.IsHeader != oc.IsHeader || pc.Align != oc.Align)
+                        return false;
+                    if (HtmlTableModel.RunsBreakCount(pc.Runs) != HtmlTableModel.RunsBreakCount(oc.Runs))
+                        return false;
+                    int cellUnit = FindUnitIndex(map, r, c);
+                    string expectedText = cellUnit == targetUnit
+                        ? candidateUnitExpected
+                        : (cellUnit >= 0 && state.ExpectedUnitTexts != null && state.ExpectedUnitTexts[cellUnit] != null
+                            ? state.ExpectedUnitTexts[cellUnit]
+                            : HtmlTableModel.RunsPlainText(oc.Runs));
+                    if (!string.Equals(HtmlTableModel.RunsPlainText(pc.Runs), expectedText, StringComparison.Ordinal))
+                        return false;
+                }
+            }
+            return true;
+        }
+        static bool TryPlanHtmlTableReplace(HtmlTableVisibleMap map, int from, int to, string replacement,
+            out int finalEnd, out string finalReplacement, out int unitId, out int unitLocalStart, out int unitLocalEnd) {
+            finalEnd = to;
+            finalReplacement = replacement;
+            unitId = -1;
+            unitLocalStart = 0;
+            unitLocalEnd = 0;
+            if (map == null || map.SourceStarts == null || map.SourceStarts.Length == 0) return false;
+            if (from < map.OpenerOffset || to <= from || to > map.CloserEndOffset) return false;
+            int count = map.SourceStarts.Length;
+            int[] order = map.SourceOrder;
+            int lo = 0, hi = count - 1, posA = -1;
+            while (lo <= hi) {
+                int mid = lo + ((hi - lo) >> 1);
+                int tok = order != null ? order[mid] : mid;
+                if (map.SourceStarts[tok] <= from) { posA = mid; lo = mid + 1; }
+                else hi = mid - 1;
+            }
+            if (posA < 0) return false;
+            while (posA > 0 && map.SourceStarts[order != null ? order[posA - 1] : posA - 1] == from) posA--;
+            int a = order != null ? order[posA] : posA;
+            if (map.SourceStarts[a] != from) return false;
+            if (a > 0 && map.SourceStarts[a - 1] < from && map.SourceEnds[a - 1] > from) return false;
+            lo = 0; hi = count - 1;
+            int posB = -1;
+            while (lo <= hi) {
+                int mid = lo + ((hi - lo) >> 1);
+                int tok = order != null ? order[mid] : mid;
+                if (map.SourceStarts[tok] < to) { posB = mid; lo = mid + 1; }
+                else hi = mid - 1;
+            }
+            if (posB < 0) return false;
+            int b = order != null ? order[posB] : posB;
+            if (b < a || to > map.SourceEnds[b] || to < map.MinCoverEnds[b]) return false;
+            if (b + 1 < count && map.SourceEnds[b] == map.SourceEnds[b + 1] && map.SourceStarts[b + 1] < map.SourceEnds[b])
+                return false;
+            unitId = map.UnitIds != null ? map.UnitIds[a] : -1;
+            if (unitId < 0) return false;
+            for (int i = a; i <= b; i++) {
+                if (map.Protected[i]) return false;
+                if (map.UnitIds[i] != unitId) return false;
+                if (i < b) {
+                    bool sameMulti = map.SourceEnds[i] == map.SourceEnds[i + 1] && map.SourceStarts[i + 1] < map.SourceEnds[i];
+                    if (!sameMulti && map.SourceEnds[i] != map.SourceStarts[i + 1]) return false;
+                }
+            }
+            if (map.SourceEnds[b] > finalEnd) finalEnd = map.SourceEnds[b];
+            finalReplacement = HtmlTableModel.HtmlEscapeCellText(replacement);
+            int unitTokenStart = map.UnitTokenStarts[unitId];
+            unitLocalStart = a - unitTokenStart;
+            unitLocalEnd = (b + 1) - unitTokenStart;
+            return true;
+        }
+        HtmlTableWorkingState GetHtmlTableWorkingState(HtmlTableVisibleMap map) {
+            if (replaceBatchActive) {
+                if (replaceBatchStates == null) replaceBatchStates = new Dictionary<HtmlTableVisibleMap, HtmlTableWorkingState>();
+                HtmlTableWorkingState existing;
+                if (replaceBatchStates.TryGetValue(map, out existing)) return existing;
+                int unitCount = map.UnitTexts == null ? 0 : map.UnitTexts.Length;
+                var created = new HtmlTableWorkingState {
+                    ProposedSource = new StringBuilder(map.Source ?? string.Empty),
+                    ExpectedUnitTexts = unitCount > 0 ? new string[unitCount] : null,
+                    UnitEdits = unitCount > 0 ? new List<HtmlTableUnitEdit>[unitCount] : null,
+                    MinAppliedOffset = int.MaxValue
+                };
+                replaceBatchStates[map] = created;
+                return created;
+            }
+            int uCount = map.UnitTexts == null ? 0 : map.UnitTexts.Length;
+            string currentSrc = map.Source ?? Document.GetText(map.OpenerOffset, map.CloserEndOffset - map.OpenerOffset);
+            return new HtmlTableWorkingState {
+                ProposedSource = new StringBuilder(currentSrc),
+                ExpectedUnitTexts = uCount > 0 ? new string[uCount] : null,
+                UnitEdits = uCount > 0 ? new List<HtmlTableUnitEdit>[uCount] : null,
+                MinAppliedOffset = int.MaxValue
+            };
+        }
+        bool TryApplyHtmlTableReplace(HtmlTableVisibleMap map, int from, int to, string replacement) {
+            int finalEnd;
+            string finalReplacement;
+            int unitId, uStart, uEnd;
+            if (!TryPlanHtmlTableReplace(map, from, to, replacement, out finalEnd, out finalReplacement, out unitId, out uStart, out uEnd))
+                return false;
+            if (replaceBatchActive && finalEnd > replaceBatchMinAppliedOffset)
+                return false;
+            HtmlTableWorkingState state = GetHtmlTableWorkingState(map);
+            int relFrom = from - map.OpenerOffset;
+            int relEnd = finalEnd - map.OpenerOffset;
+            if (relFrom < 0 || relEnd < relFrom || relEnd > state.ProposedSource.Length) return false;
+            if (replaceBatchActive && finalEnd > state.MinAppliedOffset) return false;
+            var candidate = new StringBuilder(state.ProposedSource.ToString());
+            candidate.Remove(relFrom, relEnd - relFrom);
+            candidate.Insert(relFrom, finalReplacement);
+            string proposedSrc = candidate.ToString();
+            HtmlTableVisibleMap propMap;
+            if (!HtmlTableModel.ParseVisible(proposedSrc, 0, out propMap) || propMap == null || propMap.Model == null)
+                return false;
+            var unitEdits = state.UnitEdits[unitId] != null ? new List<HtmlTableUnitEdit>(state.UnitEdits[unitId]) : new List<HtmlTableUnitEdit>(1);
+            unitEdits.Add(new HtmlTableUnitEdit { Start = uStart, End = uEnd, RawReplacement = replacement });
+            string candidateExpected = NormalizeExpectedUnitText(map.UnitTexts[unitId], unitEdits);
+            if (candidateExpected == null) return false;
+            if (!VerifyProposedHtmlTable(map, state, propMap.Model, unitId, candidateExpected))
+                return false;
+            Editor.BeginChange();
+            try { Document.Replace(from, finalEnd - from, finalReplacement); }
+            finally { Editor.EndChange(); }
+            if (replaceBatchActive) {
+                state.ProposedSource = candidate;
+                state.UnitEdits[unitId] = unitEdits;
+                state.ExpectedUnitTexts[unitId] = candidateExpected;
+                if (from < state.MinAppliedOffset) state.MinAppliedOffset = from;
+                if (from < replaceBatchMinAppliedOffset) replaceBatchMinAppliedOffset = from;
+            }
+            return true;
+        }
+        internal bool ReplaceVisible(int from, int to, string replacement) {
+            if (from < 0 || to < from || to > Document.TextLength) return false;
+            if (to == from) {
+                if (replaceBatchActive && replaceBatchHtmlMap != null &&
+                    from >= replaceBatchHtmlMap.OpenerOffset &&
+                    from <= Math.Min(replaceBatchMinAppliedOffset, replaceBatchHtmlMap.CloserEndOffset))
+                    return false;
+                DocumentLine zeroLine = Document.GetLineByOffset(from);
+                if (to > zeroLine.EndOffset) return false;
+                if (!InsertVisibleAt(zeroLine, Info(zeroLine), from, replacement)) return false;
+                if (replaceBatchActive && from < replaceBatchMinAppliedOffset) replaceBatchMinAppliedOffset = from;
+                return true;
+            }
+            if (replaceBatchActive) {
+                HtmlTableVisibleMap batchMap = replaceBatchHtmlMap;
+                if (batchMap == null || from < batchMap.OpenerOffset || to > batchMap.CloserEndOffset) {
+                    batchMap = FindHtmlMapAt(replaceBatchHtmlMaps, from);
+                    if (batchMap != null) replaceBatchHtmlMap = batchMap;
+                }
+                if (batchMap != null && from >= batchMap.OpenerOffset &&
+                    to <= replaceBatchMinAppliedOffset && to <= batchMap.CloserEndOffset) {
+                    return TryApplyHtmlTableReplace(batchMap, from, to, replacement);
+                }
+            }
+            DocumentLine line = Document.GetLineByOffset(from);
+            LineInfo info = Info(line);
+            DocumentLine htmlOpener = HtmlTableBlockOpener(line, info);
+            if (htmlOpener != null) {
+                HtmlTableVisibleMap htmlMap = null;
+                if (Document != null && visibleProjection != null && visibleKey.SameAs(ProjectionKey()) && visibleProjection.HtmlMaps != null)
+                    htmlMap = FindHtmlMapAt(visibleProjection.HtmlMaps, from);
+                if (htmlMap != null || HtmlTableTryBuildVisibleMap(htmlOpener, out htmlMap)) {
+                    if (replaceBatchActive) replaceBatchHtmlMap = htmlMap;
+                    return TryApplyHtmlTableReplace(htmlMap, from, to, replacement);
+                }
+            }
+            if (to > line.EndOffset) return false;
+            from = VisibleReplaceStart(line, info, from, to);
+            int start = from - line.Offset, end = to - line.Offset;
             if (replacement.Length==0) {
                 // Empty inner pairs expose their enclosing pair in turn (**text** inside a span).
                 // Expand before planning edits so the outer tags disappear in the same rewrite.
@@ -4374,16 +4736,17 @@ internal static partial class MarkdownLivePreview {
                 Replacement open, close;
                 bool hasClose = FindMarker(info, part.Start + part.Length, out close);
                 if (holds) {
-                    if (replacement.Length > 0) {
+                    bool keepClose = replacement.Length > 0 || HasVisibleInRange(info, part.Start, start);
+                    if (keepClose) {
                         if (hasClose && close.Start >= start && close.Start + close.Length <= end) {
                             bool seen = false;
                             foreach (Replacement item in kept) if (item.Start == close.Start && item.Length == close.Length) { seen = true; break; }
                             if (!seen) kept.Add(close);
                         }
-                    } else {
-                        // The span loses all of its text: the pair goes too, or "****" stays behind.
-                        if (part.Start == start && FindMarkerEndingAt(info, part.Start, out open)) AddVisibleEdit(offsets, lengths, texts, line.Offset + open.Start, open.Length);
-                        if (part.Start + part.Length == end && hasClose) AddVisibleEdit(offsets, lengths, texts, line.Offset + close.Start, close.Length);
+                    } else if (!HasVisibleInRange(info, end, part.Start + part.Length)) {
+                        // The span loses all of its text: the pair goes too, or "****" / "====" stays behind.
+                        if (FindMarkerEndingAt(info, part.Start, out open)) AddVisibleEdit(offsets, lengths, texts, line.Offset + open.Start, open.Length);
+                        if (hasClose && close.Start >= end) AddVisibleEdit(offsets, lengths, texts, line.Offset + close.Start, close.Length);
                     }
                 } else if (hasClose && close.Start >= end) {
                     // The pair opens inside the match and would close after it: the opening run is
@@ -4409,12 +4772,53 @@ internal static partial class MarkdownLivePreview {
                throws out of a partial rewrite, which would leave this match half written. */
             for (int i = 0; i < offsets.Count; i++)
                 if (offsets[i] < 0 || lengths[i] < 0 || offsets[i] + lengths[i] > Document.TextLength) return false;
+            if (info.Table && !info.Delimiter && offsets.Count > 0 && info.Text != null) {
+                int pOld = (offsets[0] - line.Offset) + lengths[0];
+                while (pOld < info.Text.Length && info.Text[pOld] == '\\') pOld++;
+                if (pOld < info.Text.Length && info.Text[pOld] == '|') {
+                    var preview = new StringBuilder(info.Text);
+                    int totalDelta = 0;
+                    for (int i = 0; i < offsets.Count; i++) {
+                        int local = offsets[i] - line.Offset;
+                        preview.Remove(local, lengths[i]);
+                        preview.Insert(local, texts[i]);
+                        totalDelta += texts[i].Length - lengths[i];
+                    }
+                    int pNew = pOld + totalDelta;
+                    if (pNew >= 0 && pNew < preview.Length && preview[pNew] == '|') {
+                        bool wasOdd = MarkdownTableCommands.HasOddTrailingBackslashes(info.Text.Substring(0, pOld));
+                        bool nowOdd = MarkdownTableCommands.HasOddTrailingBackslashes(preview.ToString(0, pNew));
+                        if (wasOdd != nowOdd) texts[0] = texts[0] + "\\";
+                    }
+                }
+            }
             Editor.BeginChange();
             try { for (int i = 0; i < offsets.Count; i++) Document.Replace(offsets[i], lengths[i], texts[i]); }
             finally { Editor.EndChange(); }
+            if (replaceBatchActive) {
+                for (int i = 0; i < offsets.Count; i++) {
+                    if (offsets[i] < replaceBatchMinAppliedOffset) replaceBatchMinAppliedOffset = offsets[i];
+                }
+            }
             return true;
         }
         // A hidden marker run that closes a pair at this position, and one that opens a pair here.
+        static bool HasVisibleInRange(LineInfo info, int from, int to) {
+            if (info == null || info.Text == null) return false;
+            int end = Math.Min(to, info.Text.Length);
+            for (int p = Math.Max(0, from); p < end; p++) {
+                if (info.Text[p] == ' ' || info.Text[p] == '\t') continue;
+                bool hidden = false;
+                foreach (Replacement run in info.Replacements) {
+                    if (run.Kind == ReplacementKind.Hidden && run.Length > 0 && p >= run.Start && p < run.Start + run.Length) {
+                        hidden = true;
+                        break;
+                    }
+                }
+                if (!hidden) return true;
+            }
+            return false;
+        }
         static bool FindMarker(LineInfo info, int at, out Replacement run) {
             foreach (Replacement candidate in info.Replacements) {
                 if (candidate.Kind != ReplacementKind.Hidden || candidate.Prefix || candidate.Length <= 0) continue;
@@ -4467,7 +4871,7 @@ internal static partial class MarkdownLivePreview {
         // below it, so none of them can take another folded line.
         bool MergeHost(DocumentLine line) {
             LineInfo info = Info(line);
-            if (info.Table || info.Delimiter || info.SetextUnderline > 0) return false;
+            if (info.Table || info.Delimiter || info.SetextUnderline > 0 || HtmlTableNoMerge(line, info)) return false;
             return !(info.Setext && HideDelimiter(line));
         }
         // The run bounds of the last fold decision, valid while the active (caret/selection)
@@ -4561,18 +4965,22 @@ internal static partial class MarkdownLivePreview {
         void ClearMathSections() {
             foreach (CollapsedLineSection section in mathSections.Values) if (section.IsCollapsed) section.Uncollapse();
             mathSections.Clear();
+            HtmlTableForgetTop();
+            MermaidForgetTop();
         }
-        // Before an edit: every fold the edit touches (or sits next to) is released, so the height
-        // tree never calls a changed line collapsed.
-        void PrepareMathSections(DocumentLine first, DocumentLine last) {
+        // Before an edit: every fold the edit touches (or sits next to when changing line structure)
+        // is released, so the height tree never calls a changed line collapsed. An in-line edit
+        // strictly on end+1 does not touch the collapsed range and keeps the fold intact.
+        void PrepareMathSections(DocumentLine first, DocumentLine last, bool lineBreak) {
             if (mathSections.Count == 0) return;
             int from = first.LineNumber, to = last.LineNumber;
+            int afterDelta = first == last && !lineBreak ? 0 : 1;
             List<DocumentLine> release = null;
             foreach (KeyValuePair<DocumentLine, CollapsedLineSection> item in mathSections) {
                 CollapsedLineSection section = item.Value;
                 if (item.Key.IsDeleted || !section.IsCollapsed || section.Start == null || section.End == null) { if (release == null) release = new List<DocumentLine>(); release.Add(item.Key); continue; }
                 int start = item.Key.LineNumber, end = section.End.LineNumber;
-                if (to >= start - 1 && from <= end + 1) { if (release == null) release = new List<DocumentLine>(); release.Add(item.Key); }
+                if (to >= start - 1 && from <= end + afterDelta) { if (release == null) release = new List<DocumentLine>(); release.Add(item.Key); }
             }
             if (release == null) return;
             foreach (DocumentLine opener in release) {
@@ -4630,7 +5038,8 @@ internal static partial class MarkdownLivePreview {
                 // HeadingMarks changes the heading prefix/setext element widths and the marks drawn, so the
                 // visible visual lines are rebuilt (View.Redraw), not the whole document.
                 bool markersChanged = next.HideMarkers != markersWereHidden;
-                bool reveal = next.ReadOnly != Options.ReadOnly || markersChanged || next.HeadingMarks != Options.HeadingMarks || next.HeadingHash != Options.HeadingHash;
+                bool readOnlyChanged = next.ReadOnly != Options.ReadOnly;
+                bool reveal = readOnlyChanged || markersChanged || next.HeadingMarks != Options.HeadingMarks || next.HeadingHash != Options.HeadingHash;
                 bool markersTurnedOn = next.HideMarkers && !markersWereHidden;
                 markersWereHidden = next.HideMarkers;
                 Options = next;
@@ -4638,7 +5047,10 @@ internal static partial class MarkdownLivePreview {
                 ApplyHideMarkersInteraction(markersTurnedOn);
                 // A block tag line carries a muted source style only in Basic (the hidden run is
                 // the same in both modes), so the cached LineInfos of the two modes cannot be shared.
-                if (markersChanged) { lines.Clear(); previousRowLine = null; previousRow = null; }
+                // A table row's layout (info.Row: raw or formatted, its drawn cell count) also depends on
+                // ReadOnly - read mode hides the surplus cells edit mode shows - so a row cached in one
+                // mode is wrong in the other and the read-mode caret clamp would read it (11-29 Sol r9 #7).
+                if (markersChanged || readOnlyChanged) { lines.Clear(); previousRowLine = null; previousRow = null; }
                 if (reveal) { ClearReferenceSections(); View.Redraw(); }
                 // The outline published a new heading list: the [TOC] element redraws from it
                 // (its height changes, so the visual lines must be rebuilt).
@@ -4807,6 +5219,7 @@ internal static partial class MarkdownLivePreview {
             }
             // A mermaid block the caret entered or left unfolds / folds here; its lines join the redraw below.
             if (mermaid != null) MermaidCaretMoved();
+            if (htmlTables != null) HtmlTableCaretMoved();
             // Publish a deferred grid only after its active row has been left. Quiet
             // typing is not permission to rewrap the row underneath an IME window.
             if (nextCaret!=oldCaretLine) {
@@ -4827,6 +5240,7 @@ internal static partial class MarkdownLivePreview {
                 LineInfo first=Info(line.FirstDocumentLine);
                 if (!changed && touchChanged && (number==oldTouchLine || number==mathTouchLine)) changed=true;
                 if (!changed && mermaid != null && MermaidFlipped(number)) changed=true;
+                if (!changed && htmlTables != null && HtmlTableFlipped(number)) changed=true;
                 if (!changed && (first.MathCount>0 || first.MathRemaining>0 || first.MathOne)) {
                     // A display formula is raw as a whole: every line of the block flips together.
                     int blockFirst, blockLast;
@@ -4886,7 +5300,7 @@ internal static partial class MarkdownLivePreview {
             // the old height of a preceding line. Work stays within the changed viewport.
             foreach (DocumentLine line in changedLines) View.GetOrConstructVisualLine(line);
             // A mermaid flip's anchor settle (MermaidAnchorSettle) is the last word on this move's scroll.
-            if (!above || mermaidAnchorWork != null) return;
+            if (!above || mermaidAnchorWork != null || htmlTableAnchorWork != null) return;
             View.EnsureVisualLines();
             double after = View.GetVisualTopByDocumentLine(anchorNumber) - View.VerticalOffset;
             if (Math.Abs(after - before) <= 0.5) return;
@@ -5264,13 +5678,27 @@ internal static partial class MarkdownLivePreview {
         // has no visual column, so a word never contains a marker. A table row is one
         // combined element whose caret walk crosses cells, so its word comes from the
         // cell's own visible text and is clamped to the cell.
+        internal bool IsHiddenCaretRow(DocumentLine line) {
+            if (disposed || line == null || line.IsDeleted) return false;
+            LineInfo info = Info(line);
+            if (info == null) return false;
+            if (info.Delimiter || info.SetextUnderline > 0) return true;
+            if (Options.HideMarkers && (info.RefDefinition || info.FenceLine || info.FrontMatterFence)) return true;
+            return false;
+        }
+        internal bool IsCollapsedLine(DocumentLine line) {
+            if (disposed || line == null || line.IsDeleted || View == null || Editor.Document != Document || View.Document != Document) return false;
+            VisualLine visual = View.GetOrConstructVisualLine(line);
+            return visual != null && visual.FirstDocumentLine != line;
+        }
         internal bool WordAtPoint(Point point,out int start,out int end) {
             start=end=0;
             if (disposed) return false;
             View.EnsureVisualLines();
             Point documentPoint=point+View.ScrollOffset;
             if (documentPoint.Y<0) documentPoint.Y=0;
-            if (documentPoint.Y>View.ActualHeight) documentPoint.Y=View.ActualHeight;
+            double maxY=View.ScrollOffset.Y+View.ActualHeight;
+            if (View.ActualHeight>0 && documentPoint.Y>maxY) documentPoint.Y=maxY;
             VisualLine line=View.GetVisualLineFromVisualTop(documentPoint.Y);
             if (line==null) return false;
             TableRowElement projection=null;
@@ -6445,6 +6873,10 @@ internal static partial class MarkdownLivePreview {
                     ? MarkdownInlineSpans.Rebalance(cellSpans,cellText,wa-cell.Start,wb-cell.Start,cellInsert,out caretRel)
                     : cellText.Substring(0,wa-cell.Start)+cellInsert+cellText.Substring(wb-cell.Start);
                 if (cellSpans.Count==0) caretRel=(wa-cell.Start)+cellInsert.Length;
+                if (cell.End<info.Text.Length && info.Text[cell.End]=='|' && MarkdownTableCommands.HasOddTrailingBackslashes(rebalanced)) {
+                    rebalanced+="\\";
+                    if (caretRel>=rebalanced.Length-1) caretRel=rebalanced.Length;
+                }
                 int head=0, headMax=Math.Min(cellText.Length,rebalanced.Length);
                 while (head<headMax && rebalanced[head]==cellText[head]) head++;
                 int tail=0, tailMax=Math.Min(cellText.Length,rebalanced.Length)-head;
@@ -6483,47 +6915,9 @@ internal static partial class MarkdownLivePreview {
             } finally { Document.EndUpdate(); }
             return caret;
         }
-        void MultiCellEntering(object sender,TextCompositionEventArgs e) {
-            if (disposed || e.Handled || e.Text==null || e.Text.Length==0) return;
-            if (Editor.Document != Document) return;
-            // The delimiter row is structure in basic mode and live mode alike: a selection that
-            // starts or ends on it must not be replaced by typed text, or the table loses the row
-            // (and with it its columns). The caret-line check below only covers the caret itself;
-            // the selection endpoint can sit on the row while the caret is on another line.
-            if (SelectionTouchesDelimiter()) { Editor.EndTypingRun(); e.Handled=true; return; }
-            // Basic view: a hidden fence line is the same kind of structure. Typing over a
-            // selection that only covers one fence of a block would leave the partner behind, so
-            // the input is kept out unless the selection holds the block's both fences.
-            if (SelectionBreaksFence()) { Editor.EndTypingRun(); e.Handled=true; return; }
-            if (e.Text=="\r" || e.Text=="\n" || e.Text=="\r\n") return;
-            // A selection that covers whole tables is ordinary text: the typed character replaces
-            // the whole block through the editor's own path, pipes included.
-            ISegment whole=Editor.TextArea.Selection.SurroundingSegment;
-            if (whole!=null && whole.Length>0 && MarkdownTableCommands.SelectionCoversWholeTables(Document,whole.Offset,whole.Length)) return;
-            // The delimiter row is structure: text typed there (a pipe included) would stop the
-            // table. Alignment and columns come from the table tool row, so the input is kept out.
-            // A handled input raises no TextEntered, so the typing-run marker is cleared here as
-            // well: the swallowed key must not leave the next edit marked as typing.
-            DocumentLine typingLine=Document.GetLineByOffset(Math.Min(Editor.CaretOffset,Document.TextLength));
-            LineInfo typingInfo=Info(typingLine);
-            if (typingInfo.Table && typingInfo.Delimiter) { Editor.EndTypingRun(); e.Handled=true; return; }
-            string typed=CellTypedText(e.Text);
-            int blockStart,blockEnd;string blockText;
-            if (MultiCellSelectionBlock(out blockStart,out blockEnd,out blockText)) {
-                typed=MultiCellTypedText(e.Text,typed,blockStart,blockEnd,true);
-                int caret=ReplaceMultiCellBlock(typed,blockStart,blockEnd);
-                if (caret<0) caret=InsertTypedAtBlockEdge(typed,blockStart);
-                if (caret>=0) e.Handled=true;
-                return;
-            }
-            int start,end;string selected;
-            if (!MultiCellSelection(out start,out end,out selected)) return;
-            typed=MultiCellTypedText(e.Text,typed,start,end,false);
-            int placed=ReplaceMultiCell(typed);
-            if (placed<0) placed=InsertCellTextAtSelection(typed,start,start+ (end>start ? end-start : 0));
-            if (placed<0) return;
-            e.Handled=true;
-        }
+        // Replaced by the unified guarded edit owner (TryGuardedReplace via GuardedTextEntering /
+        // GuardedCaretEntering). MultiCellTypedText below remains the shared pipe/backslash cell
+        // text helper for multi-cell typing.
         string MultiCellTypedText(string rawText,string fallbackTyped,int rangeStart,int rangeEnd,bool multiLine) {
             if (string.IsNullOrEmpty(rawText) || (rawText.IndexOf('|')<0 && !rawText.EndsWith("\\",StringComparison.Ordinal)))
                 return fallbackTyped;
@@ -6680,6 +7074,11 @@ internal static partial class MarkdownLivePreview {
         }
         // Clears every selected cell's text across the block and inserts at the first cell.
         int ReplaceMultiCellBlock(string insert,int start,int end) {
+            bool unusedCopyFailed;
+            return ReplaceMultiCellBlock(insert,start,end,false,out unusedCopyFailed);
+        }
+        int ReplaceMultiCellBlock(string insert,int start,int end,bool copyFirst,out bool copyFailed) {
+            copyFailed=false;
             // Whole tables are ordinary text (the caller's own path replaces them).
             if (MarkdownTableCommands.SelectionCoversWholeTables(Document,start,end-start)) return -1;
             DocumentLine first=Document.GetLineByOffset(Math.Min(start,Document.TextLength));
@@ -6697,6 +7096,7 @@ internal static partial class MarkdownLivePreview {
                 if (line==last) break;
             }
             if (edits.Count==0 && caret<0) return -1;
+            if (copyFirst && !TryCopyForCut()) { copyFailed=true; return -1; }
             if (caret<0) caret=start;
             Document.BeginUpdate();
             try {
@@ -6764,52 +7164,132 @@ internal static partial class MarkdownLivePreview {
             if (Editor.TextArea.Selection is ICSharpCode.AvalonEdit.Editing.RectangleSelection) return false;
             ISegment segment=Editor.TextArea.Selection.SurroundingSegment;
             if (segment==null || segment.Length<=0) return false;
-            int start=Math.Max(0,Math.Min(segment.Offset,Document.TextLength));
-            int end=Math.Max(start,Math.Min(segment.EndOffset,Document.TextLength));
+            return RangeBreaksFence(segment.Offset,segment.EndOffset,true,false);
+        }
+        // Single fence-pair check for a document range [start, end). Raw-text prefilter ("```" /
+        // "~~~") skips Info(line) on non-fence lines, keeping large selections fast.
+        bool RangeBreaksFence(int start,int end,bool adjustBoundary,bool bothViews) {
+            if (disposed || Document == null) return false;
+            if (!bothViews && !Options.HideMarkers) return false;
+            if (start<0) start=0;
+            if (end>Document.TextLength) end=Document.TextLength;
+            if (end<=start) return false;
             if (start==0 && end>=Document.TextLength) return false;
+            if (adjustBoundary) BoundaryAdjustedFenceSelection(start,end,out start,out end);
             DocumentLine first=Document.GetLineByOffset(start);
             DocumentLine last=Document.GetLineByOffset(Math.Max(start,end-1));
-            // Walking the selection's own lines is O(that range); every fence is a line the walk
-            // sees, and a fence pair never nests, so one pass answers both fences of each block.
             bool openerInside=false;
             for (DocumentLine line=first;line!=null;line=line.NextLine) {
-                LineInfo info=Info(line);
-                // The line's text, not its line break: the selection has to hold the marker
-                // characters themselves, and a selection that ends at a line's start is not on it.
                 bool touched=end>line.Offset && start<line.EndOffset;
-                if (touched && info.FenceLine) {
-                    bool whole=line.Offset>=start && line.EndOffset<=end;
-                    if (info.Before.Fence=='\0') {
-                        // Opening fence: its partner is the next fence line, later in this walk.
-                        if (!whole) return true;
-                        openerInside=true;
-                    } else {
-                        // Closing fence: only a block whose opener was selected whole counts.
-                        if (!openerInside || !whole) return true;
-                        openerInside=false;
+                if (touched && line.Length>=3) {
+                    string raw=Document.GetText(line.Offset,line.Length);
+                    if (raw.IndexOf("```",StringComparison.Ordinal)>=0 || raw.IndexOf("~~~",StringComparison.Ordinal)>=0) {
+                        LineInfo info=Info(line);
+                        if (info.FenceLine) {
+                            bool whole=line.Offset>=start && line.EndOffset<=end;
+                            if (info.Before.Fence=='\0') {
+                                if (!whole) return true;
+                                openerInside=true;
+                            } else {
+                                if (!openerInside || !whole) return true;
+                                openerInside=false;
+                            }
+                        }
                     }
                 }
                 if (line==last) break;
             }
-            // An opening fence at the selection's end has no partner inside it.
             return openerInside;
+        }
+        // Read-only guard for EditOrigin.DateTime (both Basic and Live views): delimiter row,
+        // unpaired fence lines, and partial boundary inline code/emphasis pairs.
+        bool EvaluateDateTimeGuard(int start,int end) {
+            if (start==0 && end>=Document.TextLength) return false;
+            bool tables=MarkdownTableCommands.SelectionCoversWholeTables(Document,start,end-start);
+            bool opener=false;
+            DocumentLine first=Document.GetLineByOffset(start);
+            DocumentLine last=Document.GetLineByOffset(end);
+            for (DocumentLine line=first;line!=null;line=line.NextLine) {
+                string raw=Document.GetText(line.Offset,line.Length);
+                bool fenceish=raw.IndexOf("```",StringComparison.Ordinal)>=0 || raw.IndexOf("~~~",StringComparison.Ordinal)>=0;
+                bool rowish=!tables && raw.IndexOf('|')>=0 && raw.IndexOf('-')>=0;
+                if (fenceish || rowish) {
+                    LineInfo info=Info(line);
+                    if (info.Delimiter && !tables) return true;
+                    if (info.FenceLine && end>line.Offset && start<line.EndOffset) {
+                        bool whole=line.Offset>=start && line.EndOffset<=end;
+                        if (info.Before.Fence=='\0') { if (!whole) return true; opener=true; }
+                        else { if (!opener || !whole) return true; opener=false; }
+                    }
+                }
+                if (line==last) break;
+            }
+            if (opener) return true;
+            for (int pass=0;pass<2;pass++) {
+                DocumentLine line=pass==0 ? first : last;
+                if (pass==1 && line==first) break;
+                int from=Math.Max(start,line.Offset)-line.Offset;
+                int to=Math.Min(end,line.EndOffset)-line.Offset;
+                if (to<=from || (from==0 && to==line.Length)) continue;
+                LineInfo info=Info(line);
+                if (info.Code || info.FenceLine) continue;
+                string text=Document.GetText(line.Offset,line.Length);
+                if (MainWindow.DateTimeCutsCodeSpan(text,from,to) || LinkPasteRules.CutsInlinePair(text,from,to)) return true;
+            }
+            return false;
+        }
+        bool IsReadOnlySurface { get { return Options.ReadOnly || Editor.IsReadOnly; } }
+        // Single success-reporting clipboard write for every Cut path owned by the live session.
+        // Delegates to the host window's TryCopySelectionForCut (HostCutCopy) when attached, reusing
+        // its DataObject/SourceCopying/ClipboardRetry/notice path; falls back to ClipboardRetry.TrySetText
+        // for a bare unhosted editor. Deletion commits ONLY when this returns true.
+        bool TryCopyForCut() {
+            if (HostCutCopy != null) return HostCutCopy();
+            if (Editor.Document != Document) return false;
+            int start, length;
+            ReadCurrentEditRange(out start, out length);
+            if (length <= 0) {
+                if (Editor.Options == null || !Editor.Options.CutCopyWholeLine || Document.TextLength <= 0) return false;
+                DocumentLine line = Document.GetLineByOffset(start);
+                start = line.Offset;
+                length = line.TotalLength;
+            }
+            if (length <= 0) return false;
+            string text = Document.GetText(start, length).Replace("\r\n", "\n").Replace('\r', '\n').Replace("\n", "\r\n");
+            if (!ClipboardRetry.TrySetText(text)) {
+                Action<string> notice = Options == null ? null : Options.Notice;
+                Func<string, string> translate = Options == null ? null : Options.Translate;
+                if (notice != null) notice(translate == null ? "클립보드를 열 수 없습니다. 잠시 후 다시 복사하세요." : translate("클립보드를 열 수 없습니다. 잠시 후 다시 복사하세요."));
+                return false;
+            }
+            return true;
+        }
+        void RestoreCutSelection(int origStart, int origEnd, int origCaret) {
+            if (origStart < 0 || origEnd <= origStart || origEnd > Document.TextLength) return;
+            bool caretAtStart = origCaret <= origStart;
+            Editor.TextArea.Selection = caretAtStart
+                ? ICSharpCode.AvalonEdit.Editing.Selection.Create(Editor.TextArea, origEnd, origStart)
+                : ICSharpCode.AvalonEdit.Editing.Selection.Create(Editor.TextArea, origStart, origEnd);
+            Editor.TextArea.Caret.Offset = caretAtStart ? origStart : origEnd;
+            RevalidateCaretColumn(Editor.TextArea);
         }
         // A table selection that is not a cell block: the header row plus its delimiter row, both
         // whole. The host's cut rule clears the selected cells and keeps every line; Delete reached
         // through the editor's own command (a probe, a command invocation) must answer the same way
         // instead of handing the whole run to a raw text replacement.
-        bool ClearTableSelectionCells() {
+        GuardOutcome ClearTableSelectionCells(bool copyFirst) {
             ISegment segment=Editor.TextArea.Selection.SurroundingSegment;
-            if (segment==null || segment.Length<=0) return false;
+            if (segment==null || segment.Length<=0) return GuardOutcome.PassThrough;
             int start=Math.Max(0,Math.Min(segment.Offset,Document.TextLength));
             int length=Math.Max(0,Math.Min(segment.Length,Document.TextLength-start));
-            if (length<=0) return false;
+            if (length<=0) return GuardOutcome.PassThrough;
             DocumentLine line=Document.GetLineByOffset(start);
             LineInfo info=Info(line);
-            if (!info.Table || info.Delimiter || info.Cells==null || info.Cells.Count==0) return false;
-            if (!MarkdownTableCommands.SpansCellBoundary(Document,start,length,info.Cells)) return false;
+            if (!info.Table || info.Delimiter || info.Cells==null || info.Cells.Count==0) return GuardOutcome.PassThrough;
+            if (!MarkdownTableCommands.SpansCellBoundary(Document,start,length,info.Cells)) return GuardOutcome.PassThrough;
             CommandResult clear=MarkdownTableCommands.ClearCellSelection(Document,start,length,info.Cells);
-            if (clear==null || clear.Edits.Count==0) return false;
+            if (clear==null || clear.Edits.Count==0) return GuardOutcome.PassThrough;
+            if (copyFirst && !TryCopyForCut()) return GuardOutcome.Refused;
             tableCaretGuarded=true;
             Document.BeginUpdate();
             try {
@@ -6823,7 +7303,35 @@ internal static partial class MarkdownLivePreview {
                 tableCaretGuarded=false;
             }
             RevalidateCaretColumn(Editor.TextArea);
-            return true;
+            return GuardOutcome.Applied;
+        }
+        // Cross-table-boundary selection (table -> paragraph below, or paragraph above -> table):
+        // clears affected cells and selected paragraph text while keeping pipes and line breaks,
+        // so EditingCommands.Delete (including IME pre-composition clear) obeys the same guard
+        // as SourceCellSelectionDelete.
+        GuardOutcome ClearBoundaryTableSelection(bool copyFirst) {
+            ISegment segment=Editor.TextArea.Selection.SurroundingSegment;
+            if (segment==null || segment.Length<=0) return GuardOutcome.PassThrough;
+            int start=Math.Max(0,Math.Min(segment.Offset,Document.TextLength));
+            int length=Math.Max(0,Math.Min(segment.Length,Document.TextLength-start));
+            if (length<=0) return GuardOutcome.PassThrough;
+            CommandResult clear=MarkdownTableCommands.ClearBoundarySelection(Document,start,length);
+            if (clear==null || clear.Edits.Count==0) return GuardOutcome.PassThrough;
+            if (copyFirst && !TryCopyForCut()) return GuardOutcome.Refused;
+            tableCaretGuarded=true;
+            Document.BeginUpdate();
+            try {
+                foreach (SourceEdit edit in clear.Edits) Document.Replace(edit.Offset,edit.Length,edit.Text);
+                int caret=Math.Max(0,Math.Min(clear.SelectionStart,Document.TextLength));
+                Editor.TextArea.Caret.Offset=caret;
+                if (Editor.TextArea.Selection!=null && !Editor.TextArea.Selection.IsEmpty)
+                    Editor.TextArea.Selection=ICSharpCode.AvalonEdit.Editing.Selection.Create(Editor.TextArea,caret,caret);
+            } finally {
+                Document.EndUpdate();
+                tableCaretGuarded=false;
+            }
+            RevalidateCaretColumn(Editor.TextArea);
+            return GuardOutcome.Applied;
         }
         // A Delete/Backspace over a selection that holds only part of a fenced block: the
         // selected text and both fence lines of every block it touches go as one history step,
@@ -6831,27 +7339,34 @@ internal static partial class MarkdownLivePreview {
         // The caret side of the same rule lives in MarkdownStructuralInput (keys); this is the
         // editor's own selection delete, in both view modes (11-06 user: the closing ``` of a
         // block could not be deleted).
-        bool FenceSelectionDelete(bool copyFirst) {
-            if (Editor.TextArea.Selection is ICSharpCode.AvalonEdit.Editing.RectangleSelection) return false;
+        GuardOutcome FenceSelectionDelete(bool copyFirst) {
+            if (Editor.TextArea.Selection is ICSharpCode.AvalonEdit.Editing.RectangleSelection) return GuardOutcome.PassThrough;
             ISegment segment = Editor.TextArea.Selection.SurroundingSegment;
-            if (segment == null || segment.Length <= 0) return false;
+            if (segment == null || segment.Length <= 0) return GuardOutcome.PassThrough;
+            int origStart = segment.Offset, origEnd = segment.EndOffset, origCaret = Editor.CaretOffset;
             // Only a fence-touching selection takes this path; the ordinary delete's hidden-marker
             // widening must not run for a table or delimiter selection, so it happens here, after
             // the fence answer is known. Widening only moves an endpoint inside a hidden marker
             // out to that marker's edge, which never takes a fence line in or out.
-            if (MarkdownCommands.RemoveSelectionWithFences(Document, segment.Offset, segment.Length) == null) return false;
+            int queryStart, queryEnd;
+            BoundaryAdjustedFenceSelection(segment.Offset, segment.EndOffset, out queryStart, out queryEnd);
+            if (MarkdownCommands.RemoveSelectionWithFences(Document, queryStart, queryEnd - queryStart) == null) return GuardOutcome.PassThrough;
             WidenHiddenSelection();
             WidenEmptyPair();
             WidenHiddenPairs();
             segment = Editor.TextArea.Selection.SurroundingSegment;
-            if (segment == null || segment.Length <= 0) return false;
-            CommandResult result = MarkdownCommands.RemoveSelectionWithFences(Document, segment.Offset, segment.Length);
-            if (result == null || result.Edits.Count == 0) return false;
+            if (segment == null || segment.Length <= 0) return GuardOutcome.PassThrough;
+            BoundaryAdjustedFenceSelection(segment.Offset, segment.EndOffset, out queryStart, out queryEnd);
+            CommandResult result = MarkdownCommands.RemoveSelectionWithFences(Document, queryStart, queryEnd - queryStart);
+            if (result == null || result.Edits.Count == 0) return GuardOutcome.PassThrough;
             // A cut copies what the user selected (the fence lines taken along are structure, not
-            // clipboard text), then removes the same range plus the pair.
-            if (copyFirst) Editor.Copy();
+            // clipboard text), then removes the same range plus the pair only after the copy succeeds.
+            if (copyFirst && !TryCopyForCut()) {
+                RestoreCutSelection(origStart, origEnd, origCaret);
+                return GuardOutcome.Refused;
+            }
             ApplyFenceResult(result);
-            return true;
+            return GuardOutcome.Applied;
         }
         // One history step: the fence command's removals, then the caret where the command put it
         // (set after the update, so no caret listener reads a half-edited document).
@@ -6869,213 +7384,479 @@ internal static partial class MarkdownLivePreview {
                 Editor.TextArea.Selection = ICSharpCode.AvalonEdit.Editing.Selection.Create(Editor.TextArea, caret, caret);
             RevalidateCaretColumn(Editor.TextArea);
         }
-        void MultiCellDelete(object sender,ExecutedRoutedEventArgs e) {
-            if (disposed || e.Handled) return;
-            ICommand command=e.Command;
-            if (command!=EditingCommands.Backspace && command!=EditingCommands.Delete && command!=ApplicationCommands.Delete && command!=ApplicationCommands.Paste) return;
-            // A delete over a selection that holds only one fence of a block removes the
-            // selected text and both fence lines (FenceSelectionDelete), so no key is swallowed
-            // there and no lone fence is left behind. Paste keeps the older wall below:
-            // replacing a lone fence with pasted text would leave its partner behind too.
-            if (!Editor.TextArea.Selection.IsEmpty) {
-                if (command==ApplicationCommands.Paste) {
-                    if (SelectionBreaksFence()) { e.Handled=true; return; }
-                } else {
-                    bool breaksFence=SelectionBreaksFence();
-                    if (!SelectionTouchesDelimiter() && FenceSelectionDelete(false)) { e.Handled=true; return; }
-                    if (breaksFence) { e.Handled=true; return; }
+        // Single guarded edit owner for the live session: enforces fence-pair, table delimiter,
+        // multi-cell/boundary table, pipe/backslash-parity, and hidden inline-marker invariants
+        // once, in one canonical order, for every edit entry point (Delete/Backspace/WordDelete/Cut,
+        // Typing, Paste, Date/Time insert, and IME pre-composition clear).
+        internal GuardOutcome TryGuardedReplace(int start, int length, string text, EditOrigin origin) {
+            if (disposed || Document == null || Editor.Document != Document) return GuardOutcome.PassThrough;
+            if (start < 0 || length < 0 || start > Document.TextLength || start + length > Document.TextLength) return GuardOutcome.PassThrough;
+            if (origin == EditOrigin.DateTime) {
+                return length > 0 && EvaluateDateTimeGuard(start, start + length) ? GuardOutcome.Refused : GuardOutcome.PassThrough;
+            }
+            if (Options.Busy) return GuardOutcome.PassThrough;
+            // Single read-only gate for every mutating edit entry before any selection or document change.
+            if (IsReadOnlySurface) return GuardOutcome.Refused;
+            bool isRect = Editor.TextArea.Selection is ICSharpCode.AvalonEdit.Editing.RectangleSelection;
+            if (!isRect) {
+                int curStart, curLen;
+                ReadCurrentEditRange(out curStart, out curLen);
+                if (curStart != start || curLen != length) {
+                    if (length == 0) {
+                        if (Editor.TextArea.Selection != null && !Editor.TextArea.Selection.IsEmpty)
+                            Editor.TextArea.Selection = ICSharpCode.AvalonEdit.Editing.Selection.Create(Editor.TextArea, start, start);
+                        Editor.TextArea.Caret.Offset = start;
+                    } else {
+                        Editor.TextArea.Selection = ICSharpCode.AvalonEdit.Editing.Selection.Create(Editor.TextArea, start, start + length);
+                        Editor.TextArea.Caret.Offset = start + length;
+                    }
                 }
             }
-            // A selection that covers whole tables is ordinary text: Delete, Backspace and Paste
-            // replace those lines through the editor's own path, so the cell-clearing and
-            // delimiter rules below must not intercept it.
-            ISegment whole=Editor.TextArea.Selection.SurroundingSegment;
-            if (whole!=null && whole.Length>0 && MarkdownTableCommands.SelectionCoversWholeTables(Document,whole.Offset,whole.Length)) return;
-            // The delimiter row is structure: a selection that starts or ends on it must not be
-            // removed (Delete/Backspace) or replaced (Paste). The key is swallowed, so the
-            // header keeps its delimiter row and the table keeps its columns.
-            if (SelectionTouchesDelimiter()) { e.Handled=true; return; }
-            int start,end;string selected;
-            bool rowNewline=command!=ApplicationCommands.Paste;
-            if (!MultiCellSelection(out start,out end,out selected,rowNewline)) {
-                // A selection that spans several rows of one table keeps its cell structure too
-                // (Backspace/Delete clear the selected cell text, never a separator pipe).
-                int blockStart,blockEnd;string blockText;
-                if (command!=ApplicationCommands.Paste) {
-                    if (MultiCellSelectionBlock(out blockStart,out blockEnd,out blockText) && ReplaceMultiCellBlock(null,blockStart,blockEnd)>=0) { e.Handled=true; return; }
-                    // Header plus delimiter selected whole: neither rule above takes it (the
-                    // block rule needs the selection to stop at the delimiter's start), yet the
-                    // lines are a table selection. Clearing the cells is what the host's cut
-                    // rule does, so Delete answers the same way here.
-                    if (ClearTableSelectionCells()) e.Handled=true;
-                } else if (MultiCellSelectionBlock(out blockStart,out blockEnd,out blockText)) {
-                    string blockInsert;
-                    if (!ClipboardRetry.TryGetText(out blockInsert)) blockInsert=null;
-                    if (blockInsert==null) return;
-                    blockInsert=NormalizeInputNewline(blockInsert.Replace("\r\n","\n").Replace('\r','\n'));
-                    LineInfo blockInfo=Info(Document.GetLineByOffset(Math.Min(blockStart,Document.TextLength)));
-                    blockInsert=MarkdownTableCommands.CellInsertText(Document,blockStart,0,blockInsert,blockInfo.Cells);
-                    if (ReplaceMultiCellBlock(blockInsert,blockStart,blockEnd)<0 && !string.IsNullOrEmpty(blockInsert))
-                        InsertTypedAtBlockEdge(blockInsert,blockStart);
-                    e.Handled=true;
-                }
-                return;
-            }
-            string insert=null;
-            if (command==ApplicationCommands.Paste) {
-                if (!ClipboardRetry.TryGetText(out insert)) insert=null;
-                if (insert==null) return;
-                insert=NormalizeInputNewline(insert.Replace("\r\n","\n").Replace('\r','\n'));
-                LineInfo startInfo=Info(Document.GetLineByOffset(Math.Min(start,Document.TextLength)));
-                insert=MarkdownTableCommands.CellInsertText(Document,start,0,insert,startInfo.Cells);
-            }
-            if (ReplaceMultiCell(insert,rowNewline)<0 && command==ApplicationCommands.Paste && !string.IsNullOrEmpty(insert))
-                InsertCellTextAtSelection(insert,start,end);
-            e.Handled=true;
+            return length > 0
+                ? GuardSelectionEdit(start, length, text, origin, isRect)
+                : GuardCaretEdit(start, text, origin, isRect);
         }
-        // With Settings.HideMarkers, unselected inline emphasis/code markers are transparent
-        // to Backspace/Delete: the visible character on that side goes instead. Structural
-        // prefixes, links, <br> and images retain their whole-unit deletion. A selection that
-        // partly covers a marker is widened here, so no half marker is ever left behind.
-        void HiddenMarkerDelete(object sender, ExecutedRoutedEventArgs e) {
-            if (disposed || e.Handled || Options.Busy || Editor.Document != Document) return;
-            ICommand command = e.Command;
-            bool back = command == EditingCommands.Backspace;
-            bool forward = command == EditingCommands.Delete || command == ApplicationCommands.Delete;
-            // A cut removes the same selection a Backspace/Delete would, so the empty-pair rule
-            // below covers it too; the copied payload is what the widened selection holds.
-            bool cut = command == ApplicationCommands.Cut;
-            // Ctrl+Backspace / Ctrl+Delete ask the visual line for a word boundary, so their range
-            // starts or ends on a zero-width marker run the caret rules above never look at. They
-            // take the same route as the plain keys: the structural walls first, then whole pairs.
-            bool wordBack = command == EditingCommands.DeletePreviousWord;
-            bool wordForward = command == EditingCommands.DeleteNextWord;
-            if (!back && !forward && !cut && !wordBack && !wordForward) return;
+        GuardOutcome GuardSelectionEdit(int start, int length, string text, EditOrigin origin, bool isRect) {
+            bool isCut = origin == EditOrigin.Cut;
+            bool isDelete = origin == EditOrigin.Backspace || origin == EditOrigin.Delete ||
+                origin == EditOrigin.WordBackspace || origin == EditOrigin.WordDelete ||
+                isCut || origin == EditOrigin.ImeStartComposition;
+            bool isTyping = origin == EditOrigin.Typing;
+            bool isPaste = origin == EditOrigin.Paste;
+            if (isTyping && string.IsNullOrEmpty(text)) return GuardOutcome.PassThrough;
+            bool isNewline = isTyping && (text == "\r" || text == "\n" || text == "\r\n");
+
+            // 1. Fence-pair invariant: Delete/Backspace/WordDelete/Cut/IME remove both fences with
+            //    the selection; Typing and Paste refuse selections that break one fence of a block.
+            if (!isRect) {
+                if (isDelete) {
+                    bool breaksFence = SelectionBreaksFence();
+                    if (!SelectionTouchesDelimiter()) {
+                        GuardOutcome fenceOutcome = FenceSelectionDelete(isCut);
+                        if (fenceOutcome != GuardOutcome.PassThrough) return fenceOutcome;
+                    }
+                    if (breaksFence) return GuardOutcome.Refused;
+                } else if (isTyping || isPaste) {
+                    if (SelectionBreaksFence()) {
+                        if (isTyping) Editor.EndTypingRun();
+                        return GuardOutcome.Refused;
+                    }
+                }
+            }
+
+            // 2. Whole-table bypass: selections covering whole tables are ordinary text.
+            bool wholeTables = MarkdownTableCommands.SelectionCoversWholeTables(Document, start, length);
+
+            // 3. Table delimiter row invariant: never delete or overwrite part of a delimiter row.
+            if (!wholeTables && SelectionTouchesDelimiter()) {
+                if (isTyping) Editor.EndTypingRun();
+                return GuardOutcome.Refused;
+            }
+
+            // 4. Multi-cell / multi-row / header+delimiter / cross-boundary table selection rules.
+            if (!wholeTables) {
+                if (isTyping && !isNewline) {
+                    DocumentLine typingLine = Document.GetLineByOffset(Math.Min(Editor.CaretOffset, Document.TextLength));
+                    LineInfo typingInfo = Info(typingLine);
+                    if (typingInfo.Table && typingInfo.Delimiter) { Editor.EndTypingRun(); return GuardOutcome.Refused; }
+                    string typed = CellTypedText(text);
+                    int blockStart, blockEnd; string blockText;
+                    if (MultiCellSelectionBlock(out blockStart, out blockEnd, out blockText)) {
+                        typed = MultiCellTypedText(text, typed, blockStart, blockEnd, true);
+                        int caret = ReplaceMultiCellBlock(typed, blockStart, blockEnd);
+                        if (caret < 0) caret = InsertTypedAtBlockEdge(typed, blockStart);
+                        if (caret >= 0) return GuardOutcome.Applied;
+                    }
+                    int mStart, mEnd; string mSelected;
+                    if (MultiCellSelection(out mStart, out mEnd, out mSelected)) {
+                        typed = MultiCellTypedText(text, typed, mStart, mEnd, false);
+                        int placed = ReplaceMultiCell(typed);
+                        if (placed < 0) placed = InsertCellTextAtSelection(typed, mStart, mStart + (mEnd > mStart ? mEnd - mStart : 0));
+                        if (placed >= 0) return GuardOutcome.Applied;
+                    }
+                } else if (isDelete) {
+                    int mStart, mEnd; string mSelected;
+                    if (MultiCellSelection(out mStart, out mEnd, out mSelected, true)) {
+                        if (mEnd > mStart && isCut && !TryCopyForCut()) return GuardOutcome.Refused;
+                        ReplaceMultiCell(null, true);
+                        return GuardOutcome.Applied;
+                    }
+                    int blockStart, blockEnd; string blockText;
+                    if (MultiCellSelectionBlock(out blockStart, out blockEnd, out blockText)) {
+                        bool copyFailed;
+                        if (ReplaceMultiCellBlock(null, blockStart, blockEnd, isCut, out copyFailed) >= 0)
+                            return GuardOutcome.Applied;
+                        if (copyFailed) return GuardOutcome.Refused;
+                    }
+                    GuardOutcome clearCells = ClearTableSelectionCells(isCut);
+                    if (clearCells != GuardOutcome.PassThrough) return clearCells;
+                    GuardOutcome clearBoundary = ClearBoundaryTableSelection(isCut);
+                    if (clearBoundary != GuardOutcome.PassThrough) return clearBoundary;
+                } else if (isPaste) {
+                    int mStart, mEnd; string mSelected;
+                    if (MultiCellSelection(out mStart, out mEnd, out mSelected, false)) {
+                        string insert = text;
+                        if (insert == null && !ClipboardRetry.TryGetText(out insert)) insert = null;
+                        if (insert != null) {
+                            insert = NormalizeInputNewline(insert.Replace("\r\n", "\n").Replace('\r', '\n'));
+                            LineInfo startInfo = Info(Document.GetLineByOffset(Math.Min(mStart, Document.TextLength)));
+                            insert = MarkdownTableCommands.CellInsertText(Document, mStart, 0, insert, startInfo.Cells);
+                            if (ReplaceMultiCell(insert, false) < 0 && !string.IsNullOrEmpty(insert))
+                                InsertCellTextAtSelection(insert, mStart, mEnd);
+                            return GuardOutcome.Applied;
+                        }
+                    }
+                    int blockStart, blockEnd; string blockText;
+                    if (MultiCellSelectionBlock(out blockStart, out blockEnd, out blockText)) {
+                        string blockInsert = text;
+                        if (blockInsert == null && !ClipboardRetry.TryGetText(out blockInsert)) blockInsert = null;
+                        if (blockInsert != null) {
+                            blockInsert = NormalizeInputNewline(blockInsert.Replace("\r\n", "\n").Replace('\r', '\n'));
+                            LineInfo blockInfo = Info(Document.GetLineByOffset(Math.Min(blockStart, Document.TextLength)));
+                            blockInsert = MarkdownTableCommands.CellInsertText(Document, blockStart, 0, blockInsert, blockInfo.Cells);
+                            if (ReplaceMultiCellBlock(blockInsert, blockStart, blockEnd) < 0 && !string.IsNullOrEmpty(blockInsert))
+                                InsertTypedAtBlockEdge(blockInsert, blockStart);
+                            return GuardOutcome.Applied;
+                        }
+                    }
+                }
+            }
+
+            // 5. Single-cell table pipe and backslash-before-pipe parity.
+            if (!wholeTables && !isRect) {
+                if (isDelete) {
+                    GuardOutcome pipeDel = TableCellSelectionPipeGuard(isCut);
+                    if (pipeDel != GuardOutcome.PassThrough) return pipeDel;
+                }
+                if (isTyping && !isNewline) {
+                    GuardOutcome pipeOutcome = GuardTablePipeTyping(start, length, text);
+                    if (pipeOutcome != GuardOutcome.PassThrough) return pipeOutcome;
+                }
+            }
+
+            // 6. Hidden inline-marker widening and MarkdownInlineSpans.Rebalance.
+            if (!isRect) {
+                if (isDelete) {
+                    int origStart = start, origEnd = start + length, origCaret = Editor.CaretOffset;
+                    WidenHiddenSelection();
+                    WidenEmptyPair();
+                    bool copyFailed = false;
+                    if (Options.HideMarkers && RebalanceSelection(string.Empty, false, isCut, out copyFailed)) return GuardOutcome.Applied;
+                    if (copyFailed) {
+                        RestoreCutSelection(origStart, origEnd, origCaret);
+                        return GuardOutcome.Refused;
+                    }
+                    WidenHiddenPairs();
+                    if (isCut) {
+                        if (!TryCopyForCut()) {
+                            RestoreCutSelection(origStart, origEnd, origCaret);
+                            return GuardOutcome.Refused;
+                        }
+                        if (Editor.TextArea.Selection != null && !Editor.TextArea.Selection.IsEmpty) {
+                            Editor.TextArea.Selection.ReplaceSelectionWithText(string.Empty);
+                            SafeBringCaretToView(Editor.TextArea);
+                        }
+                        return GuardOutcome.Applied;
+                    }
+                    return GuardOutcome.PassThrough;
+                }
+                if (isTyping && Options.HideMarkers) {
+                    WidenHiddenSelection();
+                    if (text.IndexOf('\n') < 0 && text.IndexOf('\r') < 0 && RebalanceSelection(text, true, false)) return GuardOutcome.Applied;
+                    WidenHiddenPairs();
+                    return GuardOutcome.PassThrough;
+                }
+                if (isPaste && Options.HideMarkers) {
+                    if (text == null && HostPaste != null && !hostPasting) {
+                        hostPasting = true;
+                        try { HostPaste(); }
+                        finally { hostPasting = false; }
+                        return GuardOutcome.Applied;
+                    }
+                    PrepareHiddenPaste();
+                    return GuardOutcome.PassThrough;
+                }
+            }
+            return GuardOutcome.PassThrough;
+        }
+        GuardOutcome GuardCaretEdit(int offset, string text, EditOrigin origin, bool isRect) {
+            if (origin == EditOrigin.Typing) {
+                if (string.IsNullOrEmpty(text)) return GuardOutcome.PassThrough;
+                bool isNewline = text == "\r" || text == "\n" || text == "\r\n";
+                DocumentLine line = Document.GetLineByOffset(offset);
+                LineInfo info = Info(line);
+                // 1. Delimiter row is structure: non-newline typed text is kept out.
+                if (!isNewline && info.Table && info.Delimiter) { Editor.EndTypingRun(); return GuardOutcome.Refused; }
+                // 2. Table row leading/trailing pipe caret clamp (keeps input inside the row's cells).
+                if (info.Table && !info.Delimiter && info.Cells != null && info.Cells.Count > 0) {
+                    int rel = offset - line.Offset;
+                    if (rel <= RowPipeIndex(Document, line)) {
+                        offset = line.Offset + CellCaretStart(info.Cells[0]);
+                        Editor.TextArea.Caret.Offset = offset;
+                    } else {
+                        int lastInnerStart, lastInnerEnd;
+                        CellBounds(info.Cells, info.Cells.Count - 1, out lastInnerStart, out lastInnerEnd);
+                        if (lastInnerEnd < info.Text.Length && info.Text[lastInnerEnd] == '|' && rel > lastInnerEnd) {
+                            offset = line.Offset + CellEdge(info.Cells[info.Cells.Count - 1], false);
+                            Editor.TextArea.Caret.Offset = offset;
+                        }
+                    }
+                }
+                // 3. Table pipe ("|") and trailing backslash ("\\") parity escaping.
+                if (!isRect) {
+                    GuardOutcome pipeOutcome = GuardTablePipeTyping(offset, 0, text);
+                    if (pipeOutcome != GuardOutcome.PassThrough) return pipeOutcome;
+                }
+                // 4. Hidden fence / front-matter fence caret redirect (Basic view).
+                if (Options.HideMarkers) {
+                    DocumentLine fenceLine = Document.GetLineByOffset(Math.Max(0, Math.Min(offset, Document.TextLength)));
+                    LineInfo fenceInfo = Info(fenceLine);
+                    if ((fenceInfo.FenceLine || fenceInfo.FrontMatterFence) && !Raw(fenceLine) && !EditableFence(fenceLine)) {
+                        int target = fenceInfo.FrontMatterFence
+                            ? FrontMatterCaretTarget(fenceLine, lastActiveLine <= fenceLine.LineNumber)
+                            : FenceCaretTarget(fenceLine, lastActiveLine <= fenceLine.LineNumber);
+                        if (target == Editor.CaretOffset) return GuardOutcome.Refused;
+                        Editor.TextArea.Caret.Offset = target;
+                        RevalidateCaretColumn(Editor.TextArea);
+                    }
+                }
+                return GuardOutcome.PassThrough;
+            }
+            if (origin == EditOrigin.Paste) {
+                if (!isRect && Options.HideMarkers) {
+                    if (text == null && HostPaste != null && !hostPasting) {
+                        hostPasting = true;
+                        try { HostPaste(); }
+                        finally { hostPasting = false; }
+                        return GuardOutcome.Applied;
+                    }
+                    PrepareHiddenPaste();
+                }
+                return GuardOutcome.PassThrough;
+            }
+            if (isRect) return GuardOutcome.PassThrough;
+            bool back = origin == EditOrigin.Backspace;
+            bool forward = origin == EditOrigin.Delete;
+            bool wordBack = origin == EditOrigin.WordBackspace;
+            bool wordForward = origin == EditOrigin.WordDelete;
+            bool cut = origin == EditOrigin.Cut;
+            if (!back && !forward && !wordBack && !wordForward && !cut) return GuardOutcome.PassThrough;
             bool backKey = back || wordBack;
             bool forwardKey = forward || wordForward;
-            if (Editor.TextArea.Selection is ICSharpCode.AvalonEdit.Editing.RectangleSelection) return;
-            // A selection that holds only part of a fenced block: Delete/Backspace/Cut take both
-            // fence lines with it (FenceSelectionDelete, both views), so the partner fence is not
-            // left behind and the rest of the document cannot become code. A cut puts the selected
-            // text on the clipboard first.
-            if (!Editor.TextArea.Selection.IsEmpty) {
-                if (!SelectionTouchesDelimiter() && FenceSelectionDelete(cut)) { e.Handled = true; return; }
-                if (SelectionBreaksFence()) { e.Handled = true; return; }
-                if ((backKey || forwardKey || cut) && TableCellSelectionPipeGuard(cut)) { e.Handled = true; return; }
-            }
-            // 11-04: Backspace on the only, empty line of a code block takes the block away.
-            if (back && Editor.TextArea.Selection.IsEmpty && EmptyFenceBlockBackspace()) { e.Handled = true; return; }
-            // H3, both view modes: a text delete inside a table row never leaves the caret's own
-            // cell. DeleteInCell/BackspaceInCell answer the cell ends, the separator pipe and the
-            // padding run; this check covers every position they leave to the editor (a marker's
-            // inner edge, the padding after a typed space, a cell that starts with hidden markup)
-            // by asking for the exact range the key would remove.
-            if (Editor.TextArea.Selection.IsEmpty && (backKey || forwardKey) && TableCellWall(backKey, wordBack || wordForward)) { e.Handled = true; return; }
-            // The delimiter row is structure in both view modes. A folded delimiter is drawn as
-            // part of its header and a text delete on that hidden line turns into AvalonEdit's
-            // collapsed-section step (one Backspace removed the whole row in the probe); live
-            // mode reveals the caret line, where a delete joins the row to its neighbour or eats
-            // one of its dashes. Both remove the table's delimiter (or a column), and typed text
-            // there is already kept out (MultiCellEntering), so the key does nothing here too.
-            if (Editor.TextArea.Selection.IsEmpty && (backKey || forwardKey)) {
+
+            if ((backKey || forwardKey) && TableCellWall(backKey, wordBack || wordForward)) return GuardOutcome.Applied;
+            if (backKey || forwardKey) {
                 DocumentLine caretLine = Document.GetLineByOffset(Math.Min(Editor.CaretOffset, Document.TextLength));
                 LineInfo caretInfo = Info(caretLine);
-                if (caretInfo.Delimiter && caretLine.PreviousLine != null) { e.Handled = true; return; }
-                // A Backspace at the start of the line directly under a folded delimiter row: the
-                // join asks AvalonEdit to step over a line its height tree has collapsed, which
-                // removes the folded row (and with it the table's delimiter). That line break is
-                // structure; the key does nothing here.
+                if (caretInfo.Delimiter && caretLine.PreviousLine != null) return GuardOutcome.Refused;
                 if (backKey && caretLine.PreviousLine != null && Editor.TextArea.Caret.Offset == caretLine.Offset) {
                     DocumentLine previous = caretLine.PreviousLine;
                     LineInfo previousInfo = Info(previous);
-                    if (previousInfo.Delimiter && previous.PreviousLine != null && HideDelimiter(previous.PreviousLine)) { e.Handled = true; return; }
+                    if (previousInfo.Delimiter && previous.PreviousLine != null && HideDelimiter(previous.PreviousLine)) return GuardOutcome.Refused;
                 }
-                // The mirror case: Delete at the end of a header row joins the folded delimiter row
-                // into it, so the table loses its delimiter. That line break is structure too.
                 if (forwardKey && caretLine.NextLine != null && Editor.TextArea.Caret.Offset == caretLine.EndOffset) {
                     LineInfo nextInfo = Info(caretLine.NextLine);
-                    if (nextInfo.Delimiter && HideDelimiter(caretLine)) { e.Handled = true; return; }
+                    if (nextInfo.Delimiter && HideDelimiter(caretLine)) return GuardOutcome.Refused;
                 }
             }
-            // H2/H3: a table row's pipes are structure. An escaped "\|" is one unit in both
-            // modes, and an unescaped cell separator is never removed by a text delete.
-            if (Editor.TextArea.Selection.IsEmpty && !cut && (backKey || forwardKey) && TablePipeDelete(backKey)) { e.Handled = true; return; }
-            // A selection that starts or ends on the delimiter row is structure too: a cut would
-            // take the row's text with it and leave the header without its delimiter.
-            if (!Editor.TextArea.Selection.IsEmpty && SelectionTouchesDelimiter()) { e.Handled = true; return; }
-            // The basic view draws a front matter delimiter as nothing; a key that joins it with a
-            // neighbour line would dissolve the box silently, so that line break is structure too.
-            if (Options.HideMarkers && Editor.TextArea.Selection.IsEmpty && !cut && (backKey || forwardKey) && FrontMatterJoinDelete(backKey)) { e.Handled = true; return; }
-            // A fence line is structure like the delimiter row (task F2): a delete that joins a
-            // hidden fence line with a neighbour or shortens its marker run changes the range the
-            // block covers. 11-06 user: the pair is one unit, so the key takes both fence lines and
-            // keeps the block's text (the toolbar toggle-off's change) instead of being swallowed.
-            // A fence the view shows as source, or one with no closer, keeps the ordinary delete.
-            if (Editor.TextArea.Selection.IsEmpty && !cut && FenceStructureDelete(backKey, forwardKey)) {
-                CommandResult fenceBlock = MarkdownCommands.DeleteFenceBlock(Document, Math.Max(0, Math.Min(Editor.CaretOffset, Document.TextLength)));
-                if (fenceBlock != null && fenceBlock.Edits.Count > 0) { ApplyFenceResult(fenceBlock); e.Handled = true; return; }
+            if (!cut && (backKey || forwardKey) && TablePipeDelete(backKey, wordBack || wordForward)) return GuardOutcome.Applied;
+            if (Options.HideMarkers && !cut && (backKey || forwardKey) && FrontMatterJoinDelete(backKey)) return GuardOutcome.Refused;
+            if (Options.HideMarkers) {
+                GuardOutcome fenceDel = TryHiddenFenceDelete(backKey, forwardKey, wordBack || wordForward, cut);
+                if (fenceDel != GuardOutcome.PassThrough) return fenceDel;
             }
-            // J4: a selection that covers an inline pair's whole visible text takes both hidden
-            // markers with it, so a cut of "링크" from "**링크**" never leaves "****". The pair is
-            // one unit in both modes (project rule: live and basic behave the same). A selection
-            // that cuts only one side of a pair keeps the unselected side (2.3.1 D1): the markers the
-            // selection cut off are written back in the same update (RebalanceSelection), so only the
-            // selected characters go and no half marker is left as literal text. A cut copies the
-            // selected text first. The live view and the lines the rule does not read (table
-            // selections that leave a cell, code) keep the older whole-pair widening below.
-            if (!Editor.TextArea.Selection.IsEmpty) {
-                WidenHiddenSelection();
-                WidenEmptyPair();
-                if (Options.HideMarkers && RebalanceSelection(string.Empty, false, cut)) { e.Handled = true; return; }
-                WidenHiddenPairs();
-                return;
+            if (!cut && (wordBack || wordForward) && WordDeleteKeepsPair(wordBack)) return GuardOutcome.Applied;
+            if (cut) {
+                if (Editor.Options == null || !Editor.Options.CutCopyWholeLine || Document.TextLength <= 0) return GuardOutcome.PassThrough;
+                DocumentLine cutLine = Document.GetLineByOffset(Math.Min(Editor.CaretOffset, Document.TextLength));
+                if (cutLine.TotalLength <= 0) return GuardOutcome.PassThrough;
+                LineInfo cutInfo = Info(cutLine);
+                if (cutInfo.Delimiter && cutLine.PreviousLine != null) return GuardOutcome.Refused;
+                if (Options.HideMarkers && cutInfo.Header && cutLine.NextLine != null && Info(cutLine.NextLine).Delimiter && HideDelimiter(cutLine)) return GuardOutcome.Refused;
+                if (!TryCopyForCut()) return GuardOutcome.Refused;
+                RemoveRangeKeepingCaret(cutLine.Offset, cutLine.TotalLength, cutLine.Offset);
+                return GuardOutcome.Applied;
             }
-            // Live view: the caret line is source, but a word delete that takes a pair's whole text
-            // still takes the pair (the J4 rule above), so "a **굵게|** b" + Ctrl+Backspace never leaves "****".
-            if (!cut && (wordBack || wordForward) && WordDeleteKeepsPair(wordBack)) { e.Handled = true; return; }
             if (!Options.HideMarkers) {
-                if (!cut && (wordBack || wordForward) && LiveWordEmptyPairDelete(wordBack)) { e.Handled = true; return; }
-                if (!cut && Editor.SelectionLength == 0 && LiveTableCellDelete(back, wordBack, wordForward)) { e.Handled = true; return; }
-                return;
+                if ((wordBack || wordForward) && LiveWordEmptyPairDelete(wordBack)) return GuardOutcome.Applied;
+                if (Editor.SelectionLength == 0 && LiveTableCellDelete(back, wordBack, wordForward)) return GuardOutcome.Applied;
+                return GuardOutcome.PassThrough;
             }
-            if (cut) return;
-            if (forwardKey && HiddenEscapeForwardDelete(wordForward)) { e.Handled = true; return; }
-            if (wordBack || wordForward) { if (WordMarkerDelete(wordBack)) e.Handled = true; return; }
-            if (HiddenTextDelete(back) || HiddenUnitDelete(back)) e.Handled = true;
+            if (forwardKey && HiddenEscapeForwardDelete(wordForward)) return GuardOutcome.Applied;
+            if (wordBack || wordForward) return WordMarkerDelete(wordBack) ? GuardOutcome.Applied : GuardOutcome.PassThrough;
+            if (HiddenTextDelete(back) || HiddenUnitDelete(back)) return GuardOutcome.Applied;
+            return GuardOutcome.PassThrough;
         }
-        bool TableCellSelectionPipeGuard(bool cut) {
-            if (disposed || Options.ReadOnly || Editor.IsReadOnly || Editor.Document != Document || Editor.TextArea.Selection.IsEmpty) return false;
+        // Single-cell table pipe ("|") and trailing backslash ("\\") guard for Typing (both caret
+        // and single-cell selection). Enforces GFM cell pipe escaping and backslash-before-pipe
+        // parity in O(edited line).
+        GuardOutcome GuardTablePipeTyping(int start, int length, string text) {
+            if (string.IsNullOrEmpty(text)) return GuardOutcome.PassThrough;
+            bool pipe = text.IndexOf('|') >= 0;
+            bool backslash = text.EndsWith("\\", StringComparison.Ordinal);
+            if (!pipe && !backslash) return GuardOutcome.PassThrough;
+            if (start < 0 || start > Document.TextLength || start + length > Document.TextLength) return GuardOutcome.PassThrough;
+            DocumentLine line = Document.GetLineByOffset(start);
+            if (length > 0 && Document.GetLineByOffset(start + length).LineNumber != line.LineNumber) return GuardOutcome.PassThrough;
+            LineInfo info = Info(line);
+            if (info.Table && info.Delimiter) return pipe ? GuardOutcome.Refused : GuardOutcome.PassThrough;
+            if (!info.Table || info.Cells == null || info.Cells.Count == 0) return GuardOutcome.PassThrough;
+            int relative = start - line.Offset;
+            int cell = TypingCellAt(info, relative);
+            if (cell < 0) {
+                int firstInnerStart, firstInnerEnd, lastInnerStart, lastInnerEnd;
+                CellBounds(info.Cells, 0, out firstInnerStart, out firstInnerEnd);
+                CellBounds(info.Cells, info.Cells.Count - 1, out lastInnerStart, out lastInnerEnd);
+                if (relative < firstInnerStart || (lastInnerEnd < info.Text.Length && info.Text[lastInnerEnd] == '|' && relative > lastInnerEnd))
+                    return GuardOutcome.Refused;
+                return GuardOutcome.PassThrough;
+            }
+            int innerStart, innerEnd;
+            CellBounds(info.Cells, cell, out innerStart, out innerEnd);
+            if (length > 0 && start + length - line.Offset > innerEnd) return GuardOutcome.PassThrough;
+            if (!pipe && backslash) {
+                if (info.Text == null) return GuardOutcome.PassThrough;
+                int relStart = relative, relEnd = relStart + length;
+                if (relStart < 0 || relEnd > info.Text.Length) return GuardOutcome.PassThrough;
+                int trailing = 0;
+                for (int q = text.Length - 1; q >= 0 && text[q] == '\\'; q--) trailing++;
+                int newBefore = trailing;
+                if (trailing == text.Length) {
+                    for (int q = relStart - 1; q >= 0 && info.Text[q] == '\\'; q--) newBefore++;
+                }
+                if (MarkdownTableCommands.NeedsTrailingBackslashBeforePipe(Document, line.Offset, line.Offset + line.Length, start + length, newBefore)) {
+                    Document.BeginUpdate();
+                    try {
+                        Document.Replace(start, length, text + "\\");
+                        Editor.Select(start + text.Length + 1, 0);
+                    } finally { Document.EndUpdate(); }
+                    return GuardOutcome.Applied;
+                }
+                return GuardOutcome.PassThrough;
+            }
+            string insert = MarkdownTableCommands.CellInsertText(Document, start, length, text, info.Cells);
+            Document.BeginUpdate();
+            try {
+                Document.Replace(start, length, insert);
+                Editor.Select(start + insert.Length, 0);
+            } finally { Document.EndUpdate(); }
+            return GuardOutcome.Applied;
+        }
+        void ReadCurrentEditRange(out int start, out int length) {
+            if (Editor.TextArea.Selection != null && !Editor.TextArea.Selection.IsEmpty) {
+                ISegment segment = Editor.TextArea.Selection.SurroundingSegment;
+                if (segment != null && segment.Length > 0) {
+                    start = Math.Max(0, Math.Min(segment.Offset, Document.TextLength));
+                    length = Math.Max(0, Math.Min(segment.Length, Document.TextLength - start));
+                    return;
+                }
+            }
+            start = Math.Max(0, Math.Min(Editor.CaretOffset, Document.TextLength));
+            length = 0;
+        }
+        void GuardedCommandExecuted(object sender, ExecutedRoutedEventArgs e) {
+            if (disposed || e.Handled || Editor.Document != Document) return;
+            EditOrigin origin;
+            ICommand command = e.Command;
+            if (command == EditingCommands.Backspace) origin = EditOrigin.Backspace;
+            else if (command == EditingCommands.Delete || command == ApplicationCommands.Delete) origin = EditOrigin.Delete;
+            else if (command == EditingCommands.DeletePreviousWord) origin = EditOrigin.WordBackspace;
+            else if (command == EditingCommands.DeleteNextWord) origin = EditOrigin.WordDelete;
+            else if (command == ApplicationCommands.Cut) origin = EditOrigin.Cut;
+            else if (command == ApplicationCommands.Paste) origin = EditOrigin.Paste;
+            else return;
+            if (IsReadOnlySurface) { e.Handled = true; return; }
+            int start, length;
+            ReadCurrentEditRange(out start, out length);
+            if (TryGuardedReplace(start, length, null, origin) != GuardOutcome.PassThrough) e.Handled = true;
+        }
+        void GuardedTextEntering(object sender, TextCompositionEventArgs e) {
+            if (disposed || e.Handled || e.Text == null || e.Text.Length == 0 || Editor.Document != Document) return;
+            if (IsReadOnlySurface) { e.Handled = true; return; }
+            if (Editor.TextArea.Selection.IsEmpty) return;
+            int start, length;
+            ReadCurrentEditRange(out start, out length);
+            if (length <= 0) return;
+            if (TryGuardedReplace(start, length, e.Text, EditOrigin.Typing) != GuardOutcome.PassThrough) e.Handled = true;
+        }
+        void GuardedCaretEntering(object sender, TextCompositionEventArgs e) {
+            if (disposed || e.Handled || e.Text == null || e.Text.Length == 0 || Editor.Document != Document) return;
+            if (IsReadOnlySurface) { e.Handled = true; return; }
+            if (!Editor.TextArea.Selection.IsEmpty) return;
+            int offset = Math.Max(0, Math.Min(Editor.CaretOffset, Document.TextLength));
+            if (TryGuardedReplace(offset, 0, e.Text, EditOrigin.Typing) != GuardOutcome.PassThrough) e.Handled = true;
+        }
+        // Host paste pre-check & endpoint preparation (LiveMarkdownCommands.LivePaste): runs the
+        // same structural refusal invariants as TryGuardedReplace(..., EditOrigin.Paste) (read-only,
+        // fence-pair, and table delimiter row) before clipboard conversion, then widens hidden marker
+        // endpoints or snaps the caret (PrepareHiddenPasteSelection).
+        internal GuardOutcome PrepareGuardedPaste(int start, int length) {
+            if (disposed || Document == null || Editor.Document != Document || Options.Busy) return GuardOutcome.PassThrough;
+            if (IsReadOnlySurface) return GuardOutcome.Refused;
+            if (start < 0 || length < 0 || start > Document.TextLength || start + length > Document.TextLength) return GuardOutcome.PassThrough;
+            bool isRect = Editor.TextArea.Selection is ICSharpCode.AvalonEdit.Editing.RectangleSelection;
+            if (length > 0) {
+                if (!isRect && SelectionBreaksFence()) return GuardOutcome.Refused;
+                if (!MarkdownTableCommands.SelectionCoversWholeTables(Document, start, length) && SelectionTouchesDelimiter())
+                    return GuardOutcome.Refused;
+            }
+            PrepareHiddenPasteSelection();
+            return GuardOutcome.PassThrough;
+        }
+        // Planning form of the guarded edit owner for host commands that wrap the edit in a
+        // CommandResult (LiveMarkdownCommands.RebalancedReplace / RebalancedCellPaste): handles
+        // both selection rebalancing (length > 0) and caret-point underscore repair (length == 0).
+        internal bool PlanGuardedReplace(int start, int length, string inserted, out int editStart, out int editLength, out string editText, out int caret) {
+            editStart = start; editLength = 0; editText = string.Empty; caret = start;
+            if (disposed || Document == null || inserted == null) return false;
+            if (start < 0 || length < 0 || start > Document.TextLength || start + length > Document.TextLength) return false;
+            if (length == 0) return PlanInsertRepair(start, inserted, out editStart, out editLength, out editText, out caret);
+            return PlanSelectionReplace(start, start + length, inserted, out editStart, out editLength, out editText, out caret);
+        }
+        bool ClearSelectionForImeGuarded(int start, int length) {
+            if (disposed || Editor.Document != Document || length <= 0) return false;
+            if (Options.Busy) return true;
+            Editor.EndTypingRun();
+            GuardOutcome outcome = TryGuardedReplace(start, length, string.Empty, EditOrigin.ImeStartComposition);
+            if (outcome == GuardOutcome.PassThrough && !Editor.TextArea.Selection.IsEmpty) {
+                Editor.TextArea.Selection.ReplaceSelectionWithText(string.Empty);
+                SafeBringCaretToView(Editor.TextArea);
+            }
+            return true;
+        }
+        GuardOutcome TableCellSelectionPipeGuard(bool cut) {
+            if (disposed || Editor.Document != Document || Editor.TextArea.Selection.IsEmpty) return GuardOutcome.PassThrough;
             ISegment segment = Editor.TextArea.Selection.SurroundingSegment;
-            if (segment == null || segment.Length <= 0) return false;
+            if (segment == null || segment.Length <= 0) return GuardOutcome.PassThrough;
             int start = segment.Offset, end = segment.EndOffset;
             DocumentLine line = Document.GetLineByOffset(start);
-            if (end > line.EndOffset) return false;
+            if (end > line.EndOffset) return GuardOutcome.PassThrough;
             LineInfo info = Info(line);
-            if (info == null || !info.Table || info.Delimiter || info.Code || info.Cells == null || info.Cells.Count == 0) return false;
-            if (info.Text == null || info.Text.Length != line.Length) return false;
+            if (info == null || !info.Table || info.Delimiter || info.Code || info.Cells == null || info.Cells.Count == 0) return GuardOutcome.PassThrough;
+            if (info.Text == null || info.Text.Length != line.Length) return GuardOutcome.PassThrough;
             int relStart = start - line.Offset, relEnd = end - line.Offset;
-            if (relStart < 0 || relEnd <= relStart || relEnd > info.Text.Length) return false;
+            if (relStart < 0 || relEnd <= relStart || relEnd > info.Text.Length) return GuardOutcome.PassThrough;
             int cell = OwningCellAt(info.Cells, relStart);
-            if (cell < 0 || cell != OwningCellAt(info.Cells, relEnd)) return false;
+            if (cell < 0 || cell != OwningCellAt(info.Cells, relEnd)) return GuardOutcome.PassThrough;
             Cell span = info.Cells[cell];
             int innerStart, innerEnd;
             CellBounds(info.Cells, cell, out innerStart, out innerEnd);
             bool closed = innerEnd < info.Text.Length && info.Text[innerEnd] == '|';
             if (closed && relEnd == innerEnd && relEnd > span.End && relStart >= span.End) {
                 if (IsOnlySpaceBeforePipeAfterOddBackslash(info.Text, span.End, innerEnd, innerEnd)) {
-                    if (cut) Editor.Copy();
+                    if (cut && !TryCopyForCut()) return GuardOutcome.Refused;
                     int caret = Math.Max(0, Math.Min(line.Offset + relStart, Document.TextLength));
                     Editor.TextArea.Caret.Offset = caret;
                     Editor.TextArea.Selection = ICSharpCode.AvalonEdit.Editing.Selection.Create(Editor.TextArea, caret, caret);
                     RevalidateCaretColumn(Editor.TextArea);
                     SafeBringCaretToView(Editor.TextArea);
-                    return true;
+                    return GuardOutcome.Applied;
                 }
                 if (relStart == span.End && innerEnd > span.End + 1) {
                     int bs = 0;
                     for (int q = span.End - 1; q >= innerStart && info.Text[q] == '\\'; q--) bs++;
                     if ((bs & 1) == 1) {
-                        if (cut) Editor.Copy();
+                        if (cut && !TryCopyForCut()) return GuardOutcome.Refused;
                         relEnd = innerEnd - 1;
                         bool guarded = tableCaretGuarded;
                         tableCaretGuarded = true;
@@ -7091,7 +7872,7 @@ internal static partial class MarkdownLivePreview {
                         }
                         RevalidateCaretColumn(Editor.TextArea);
                         SafeBringCaretToView(Editor.TextArea);
-                        return true;
+                        return GuardOutcome.Applied;
                     }
                 }
             }
@@ -7102,8 +7883,25 @@ internal static partial class MarkdownLivePreview {
                 for (int q = p - 1; q >= 0 && info.Text[q] == '\\'; q--) oldRun++;
                 int newRun = p - relEnd;
                 for (int q = relStart - 1; q >= 0 && info.Text[q] == '\\'; q--) newRun++;
-                if (oldRun > 0 && ((oldRun ^ newRun) & 1) != 0) {
-                    if (cut) Editor.Copy();
+                if (((oldRun ^ newRun) & 1) != 0) {
+                    if (oldRun == 0) {
+                        if (cut && !TryCopyForCut()) return GuardOutcome.Refused;
+                        bool guarded = tableCaretGuarded;
+                        tableCaretGuarded = true;
+                        try {
+                            using (Document.RunUpdate()) {
+                                Document.Replace(line.Offset + relStart, relEnd - relStart, "\\");
+                                int caret = Math.Max(0, Math.Min(line.Offset + relStart + 1, Document.TextLength));
+                                Editor.TextArea.Caret.Offset = caret;
+                                Editor.TextArea.Selection = ICSharpCode.AvalonEdit.Editing.Selection.Create(Editor.TextArea, caret, caret);
+                            }
+                        } finally {
+                            tableCaretGuarded = guarded;
+                        }
+                        RevalidateCaretColumn(Editor.TextArea);
+                        SafeBringCaretToView(Editor.TextArea);
+                        return GuardOutcome.Applied;
+                    }
                     if (oldRun == 1 && relEnd == p && p + 1 <= innerEnd) {
                         relEnd = p + 1;
                     } else if (relStart > span.Start && info.Text[relStart - 1] == '\\') {
@@ -7114,6 +7912,7 @@ internal static partial class MarkdownLivePreview {
                         relEnd--;
                     }
                     if (relEnd > relStart) {
+                        if (cut && !TryCopyForCut()) return GuardOutcome.Refused;
                         bool guarded = tableCaretGuarded;
                         tableCaretGuarded = true;
                         try {
@@ -7128,11 +7927,11 @@ internal static partial class MarkdownLivePreview {
                         }
                         RevalidateCaretColumn(Editor.TextArea);
                         SafeBringCaretToView(Editor.TextArea);
-                        return true;
+                        return GuardOutcome.Applied;
                     }
                 }
             }
-            return false;
+            return GuardOutcome.PassThrough;
         }
         bool HiddenEscapeForwardDelete(bool word) {
             if (!Options.HideMarkers || Options.ReadOnly || Editor.IsReadOnly || Editor.Document != Document || !Editor.TextArea.Selection.IsEmpty) return false;
@@ -7245,78 +8044,168 @@ internal static partial class MarkdownLivePreview {
             if (next==null) return false;
             return Info(next).FrontMatterFence||Info(line).FrontMatterFence;
         }
-        // True when this delete would rewrite a hidden fence line: joining it with a neighbour or
-        // removing one of its marker characters. A fence line is structure like a delimiter row,
-        // and the no-reveal mode keeps it invisible, so the key must not end the block silently
-        // (an opening fence that gains a neighbour line keeps that text as its info string; a
-        // closing fence that stops closing turns the rest of the document into code). The caller
-        // then takes the whole pair away (MarkdownCommands.DeleteFenceBlock). A blank neighbour
-        // may still be joined: the fence keeps its own text and its tail.
-        bool FenceStructureDelete(bool back,bool forward) {
-            if (Editor.Document != Document) return false;
-            int offset=Math.Max(0,Math.Min(Editor.CaretOffset,Document.TextLength));
-            DocumentLine line=Document.GetLineByOffset(offset);
-            LineInfo info=Info(line);
-            if (back && offset==line.Offset) {
-                DocumentLine previous=line.PreviousLine;
-                if (previous==null) return false;
-                LineInfo previousInfo=Info(previous);
-                bool currentFence=info.FenceLine, previousFence=previousInfo.FenceLine;
-                if (!currentFence && !previousFence) return false;
-                // Two fence markers merged by the join become one longer run: the empty block
-                // between them disappears and the new run opens a different block.
-                if (currentFence && previousFence) return true;
-                string joined=currentFence ? previousInfo.Text : info.Text;
-                return FenceOtherVisible(joined);
-            }
-            if (forward && offset==line.EndOffset) {
-                DocumentLine next=line.NextLine;
-                if (next==null) return false;
-                LineInfo nextInfo=Info(next);
-                bool currentFence=info.FenceLine, nextFence=nextInfo.FenceLine;
-                if (!currentFence && !nextFence) return false;
-                if (currentFence && nextFence) return true;
-                string joined=currentFence ? nextInfo.Text : info.Text;
-                return FenceOtherVisible(joined);
-            }
-            // Inside the fence's own marker run a delete shortens the run below three characters
-            // (or shortens a longer closing run below the opener's length).
+        // Basic view (HideMarkers): single owner for empty-selection Backspace, Delete,
+        // Ctrl+Backspace, Ctrl+Delete and whole-line Cut near or on a closed hidden fence line.
+        // Removing a fence always takes its partner in one undo step (keeping content lines);
+        // blank lines outside a closed block remove only the blank line; word deletes that would
+        // cross into a hidden fence while characters remain on the caret line clamp to the line
+        // edge; unclosed fences (EditableFence) keep ordinary editing.
+        GuardOutcome TryHiddenFenceDelete(bool back, bool forward, bool word, bool cut) {
+            if (Editor.Document != Document) return GuardOutcome.PassThrough;
+            int offset = Math.Max(0, Math.Min(Editor.CaretOffset, Document.TextLength));
+            DocumentLine line = Document.GetLineByOffset(offset);
+            LineInfo info = Info(line);
             if (info.FenceLine) {
-                string text=info.Text;
-                int column=offset-line.Offset;
-                int runStart=0;
-                while (runStart<text.Length && (text[runStart]==' ' || text[runStart]=='\t')) runStart++;
-                if (runStart<text.Length) {
-                    char marker=text[runStart];
-                    int runEnd=runStart;
-                    while (runEnd<text.Length && text[runEnd]==marker) runEnd++;
-                    if (back && column>runStart && column<=runEnd) return true;
-                    if (forward && column>=runStart && column<runEnd) return true;
+                if (EditableFence(line)) return GuardOutcome.PassThrough;
+                if (cut && (Editor.Options == null || !Editor.Options.CutCopyWholeLine)) return GuardOutcome.PassThrough;
+                return DeleteFencePairFor(line, offset) ? GuardOutcome.Applied : GuardOutcome.PassThrough;
+            }
+            if (cut) {
+                if (Editor.Options == null || !Editor.Options.CutCopyWholeLine) return GuardOutcome.PassThrough;
+                if (info.Before.Fence != '\0' && line.PreviousLine != null && line.NextLine != null) {
+                    LineInfo prevInfo = Info(line.PreviousLine);
+                    LineInfo nextInfo = Info(line.NextLine);
+                    if (prevInfo.FenceLine && prevInfo.Before.Fence == '\0' && !EditableFence(line.PreviousLine) &&
+                        nextInfo.FenceLine && nextInfo.Before.Fence != '\0') {
+                        if (line.Length == 0) return DeleteFencePairFor(line.PreviousLine, offset) ? GuardOutcome.Applied : GuardOutcome.PassThrough;
+                        if (!TryCopyForCut()) return GuardOutcome.Refused;
+                        RemoveRangeKeepingCaret(line.Offset, line.Length, line.Offset);
+                        return GuardOutcome.Applied;
+                    }
                 }
+                return GuardOutcome.PassThrough;
+            }
+            if (back) {
+                DocumentLine prev = line.PreviousLine;
+                if (prev == null) return GuardOutcome.PassThrough;
+                LineInfo prevInfo = Info(prev);
+                if (!prevInfo.FenceLine || EditableFence(prev)) return GuardOutcome.PassThrough;
+                if (offset > line.Offset) {
+                    if (!word) return GuardOutcome.PassThrough;
+                    int step = WordStepOffset(true, line);
+                    if (step < line.Offset) {
+                        RemoveRangeKeepingCaret(line.Offset, offset - line.Offset, line.Offset);
+                        return GuardOutcome.Applied;
+                    }
+                    return GuardOutcome.PassThrough;
+                }
+                // Caret at column 0 directly below a closed fence line.
+                // Below a closing fence on a blank line: remove only the blank line, keeping the block intact.
+                if (prevInfo.Before.Fence != '\0' && !RangeHasVisible(line.Offset, line.EndOffset)) {
+                    if (line.DelimiterLength > 0) {
+                        RemoveRangeKeepingCaret(line.Offset, line.TotalLength, line.Offset);
+                    } else if (prev.DelimiterLength > 0) {
+                        RemoveRangeKeepingCaret(prev.EndOffset, line.EndOffset - prev.EndOffset, prev.EndOffset);
+                    }
+                    return GuardOutcome.Applied;
+                }
+                return DeleteFencePairFor(prev, offset) ? GuardOutcome.Applied : GuardOutcome.PassThrough;
+            }
+            if (forward) {
+                DocumentLine next = line.NextLine;
+                if (next == null) return GuardOutcome.PassThrough;
+                LineInfo nextInfo = Info(next);
+                if (!nextInfo.FenceLine || EditableFence(next)) return GuardOutcome.PassThrough;
+                if (offset < line.EndOffset) {
+                    if (!word) return GuardOutcome.PassThrough;
+                    int step = WordStepOffset(false, line);
+                    if (step < 0 || step > line.EndOffset) {
+                        RemoveRangeKeepingCaret(offset, line.EndOffset - offset, offset);
+                        return GuardOutcome.Applied;
+                    }
+                    return GuardOutcome.PassThrough;
+                }
+                // Caret at line end directly above a closed fence line.
+                // Above an opening fence on a blank line: remove only the blank line, keeping the block intact.
+                if (nextInfo.Before.Fence == '\0' && !RangeHasVisible(line.Offset, line.EndOffset)) {
+                    if (line.DelimiterLength > 0) {
+                        RemoveRangeKeepingCaret(line.Offset, line.TotalLength, line.Offset);
+                        return GuardOutcome.Applied;
+                    }
+                }
+                return DeleteFencePairFor(next, offset) ? GuardOutcome.Applied : GuardOutcome.PassThrough;
+            }
+            return GuardOutcome.PassThrough;
+        }
+        bool DeleteFencePairFor(DocumentLine fence, int originalCaret) {
+            if (fence == null || fence.Length <= 0) return false;
+            // Offset strictly inside the fence line (column 1) so DeleteFenceBlock always targets
+            // `fence` itself rather than an adjacent fence line from a neighbouring block.
+            int probe = fence.Offset + (fence.Length > 1 ? 1 : 0);
+            CommandResult fenceBlock = MarkdownCommands.DeleteFenceBlock(Document, probe);
+            if (fenceBlock == null || fenceBlock.Edits.Count == 0) return false;
+            fenceBlock.SelectionStart = MapOffsetAfterRemovals(fenceBlock.Edits, originalCaret);
+            fenceBlock.SelectionLength = 0;
+            ApplyFenceResult(fenceBlock);
+            return true;
+        }
+        // Basic view: when a selection starts at the end of a closed hidden fence line or ends at
+        // its column 0, deleting it merges neighbouring text onto the fence (or leaves adjacent
+        // empty fences). Nudge the query endpoint one character into that fence so both
+        // SelectionBreaksFence and RemoveSelectionWithFences apply the single fence-pair rule
+        // without mutating the editor selection (Cut still copies only the user's selection).
+        void BoundaryAdjustedFenceSelection(int start, int end, out int queryStart, out int queryEnd) {
+            queryStart = start;
+            queryEnd = end;
+            if (!Options.HideMarkers || start < 0 || end <= start || end > Document.TextLength) return;
+            DocumentLine firstLine = Document.GetLineByOffset(start);
+            DocumentLine endLine = Document.GetLineByOffset(end);
+            if (Object.ReferenceEquals(firstLine, endLine)) return;
+            if (end == endLine.Offset && endLine.Length > 0) {
+                LineInfo endInfo = Info(endLine);
+                if (endInfo.FenceLine && !EditableFence(endLine)) {
+                    bool emptyBlockBetweenFences = start == firstLine.Offset && endInfo.Before.Fence != '\0' &&
+                        firstLine.PreviousLine != null && Info(firstLine.PreviousLine).FenceLine &&
+                        Info(firstLine.PreviousLine).Before.Fence == '\0';
+                    if (start > firstLine.Offset || emptyBlockBetweenFences) queryEnd = end + 1;
+                }
+            }
+            if (start == firstLine.EndOffset && firstLine.Length > 0) {
+                LineInfo firstInfo = Info(firstLine);
+                if (firstInfo.FenceLine && !EditableFence(firstLine)) {
+                    bool emptyBlockAfterOpener = firstInfo.Before.Fence == '\0' &&
+                        endLine.NextLine != null && Info(endLine.NextLine).FenceLine &&
+                        Info(endLine.NextLine).Before.Fence != '\0';
+                    if (RangeHasVisible(end, endLine.EndOffset) || emptyBlockAfterOpener) queryStart = start - 1;
+                }
+            }
+        }
+        bool RangeHasVisible(int start, int end) {
+            if (start < 0 || end > Document.TextLength || end <= start) return false;
+            for (int i = start; i < end; i++) {
+                char c = Document.GetCharAt(i);
+                if (c != ' ' && c != '\t') return true;
             }
             return false;
         }
-        // 11-04: the empty block "```", "", "```" (what Enter after "```" or the code button writes) has
-        // its caret on the blank body line. Backspace there used to join that line into the hidden
-        // opening fence, which left two adjacent fences with no caret stop and swallowed the next
-        // typed text. 11-05 (the block is now written by Enter after "```python"): Backspace in the
-        // empty block takes back what that Enter wrote, the body line and the closing fence, in
-        // one undo step; the caret goes to the end of the opening line ("```python"), which is then
-        // an unclosed fence the basic view shows as source (EditableFence), so a further Backspace
-        // deletes its characters one by one.
-        bool EmptyFenceBlockBackspace() {
-            int offset=Math.Max(0,Math.Min(Editor.CaretOffset,Document.TextLength));
-            DocumentLine line=Document.GetLineByOffset(offset);
-            if (offset!=line.Offset || line.Length!=0) return false;
-            DocumentLine previous=line.PreviousLine, next=line.NextLine;
-            if (previous==null || next==null) return false;
-            LineInfo opener=Info(previous), closer=Info(next);
-            if (!opener.FenceLine || opener.Before.Fence!='\0') return false;
-            if (!closer.FenceLine || closer.Before.Fence=='\0') return false;
-            int start=previous.EndOffset;
-            Document.Remove(start,next.EndOffset-start);
-            Editor.Select(start,0);
-            return true;
+        static int MapOffsetAfterRemovals(List<SourceEdit> edits, int position) {
+            int target = position;
+            for (int i = 0; i < edits.Count; i++) {
+                SourceEdit edit = edits[i];
+                if (edit.Offset < target && edit.Offset + edit.Length >= target) target = edit.Offset;
+            }
+            int shift = 0;
+            for (int i = 0; i < edits.Count; i++) {
+                SourceEdit edit = edits[i];
+                if (edit.Offset + edit.Length <= target) shift += edit.Length - edit.Text.Length;
+            }
+            return Math.Max(0, target - shift);
+        }
+        void RemoveRangeKeepingCaret(int start, int length, int caret) {
+            if (length <= 0 || start < 0 || start + length > Document.TextLength) return;
+            Editor.EndTypingRun();
+            Document.BeginUpdate();
+            try {
+                Document.Remove(start, length);
+            } finally {
+                Document.EndUpdate();
+            }
+            int clamped = Math.Max(0, Math.Min(caret, Document.TextLength));
+            Editor.TextArea.Caret.Offset = clamped;
+            if (Editor.TextArea.Selection != null && !Editor.TextArea.Selection.IsEmpty)
+                Editor.TextArea.Selection = ICSharpCode.AvalonEdit.Editing.Selection.Create(Editor.TextArea, clamped, clamped);
+            RevalidateCaretColumn(Editor.TextArea);
+            SafeBringCaretToView(Editor.TextArea);
         }
         static bool FenceOtherVisible(string text) {
             if (text==null) return false;
@@ -7326,7 +8215,8 @@ internal static partial class MarkdownLivePreview {
         // H3: Backspace/Delete at a table row's separator pipe does nothing, so a burst of keys
         // cannot delete the neighbour cell's delimiter and change the column count. H2: the two
         // characters of an escaped "\|" are one unit and go together in one undo step.
-        bool TablePipeDelete(bool back) {
+        bool TablePipeDelete(bool back) { return TablePipeDelete(back, false); }
+        bool TablePipeDelete(bool back,bool word) {
             if (Editor.Document != Document) return false;
             int offset=Editor.CaretOffset;
             if (offset<0 || offset>Document.TextLength) return false;
@@ -7364,20 +8254,22 @@ internal static partial class MarkdownLivePreview {
                 return true;
             }
             if (!info.Table || info.Delimiter) return false;
-            int target=back ? relative-1 : relative;
-            if (text!=null && target>=0 && target<text.Length && text[target]=='\\') {
-                int runStart=target;
-                while (runStart>0 && text[runStart-1]=='\\') runStart--;
-                int runEnd=target+1;
-                while (runEnd<text.Length && text[runEnd]=='\\') runEnd++;
-                if (runEnd<text.Length && text[runEnd]=='|' && runEnd-runStart>=2) {
-                    int delStart=back ? Math.Max(runStart,target-1) : Math.Min(target,runEnd-2);
-                    Document.BeginUpdate();
-                    try {
-                        Document.Remove(line.Offset+delStart,2);
-                        Editor.TextArea.Caret.Offset=line.Offset+delStart;
-                    } finally { Document.EndUpdate(); }
-                    return true;
+            if (!word) {
+                int target=back ? relative-1 : relative;
+                if (text!=null && target>=0 && target<text.Length && text[target]=='\\') {
+                    int runStart=target;
+                    while (runStart>0 && text[runStart-1]=='\\') runStart--;
+                    int runEnd=target+1;
+                    while (runEnd<text.Length && text[runEnd]=='\\') runEnd++;
+                    if (runEnd<text.Length && text[runEnd]=='|' && runEnd-runStart>=2) {
+                        int delStart=back ? Math.Max(runStart,target-1) : Math.Min(target,runEnd-2);
+                        Document.BeginUpdate();
+                        try {
+                            Document.Remove(line.Offset+delStart,2);
+                            Editor.TextArea.Caret.Offset=line.Offset+delStart;
+                        } finally { Document.EndUpdate(); }
+                        return true;
+                    }
                 }
             }
             // The row's own line break is structure too: Backspace at the row's start or
@@ -7388,15 +8280,51 @@ internal static partial class MarkdownLivePreview {
             if (back) { if (relative==0) return line.PreviousLine!=null; }
             else if (relative==text.Length) return line.NextLine!=null;
             int next=TextUtilities.GetNextCaretPosition(Document,offset,back ? LogicalDirection.Backward : LogicalDirection.Forward,CaretPositioningMode.Normal);
-            if (next<0 || Math.Abs(next-offset)!=1) return false;
-            int pipe=Math.Min(offset,next)-line.Offset;
-            if (pipe<0 || pipe>=text.Length || text[pipe]!='|') return false;
-            // Only a pipe the renderer reads as a column separator is structure (under GFM, every
-            // unescaped pipe including inside a code span); an escaped "\|" pair is cell text and
-            // may be deleted.
-            var pipes=new List<int>();
-            TablePipes(text,pipes);
-            return pipes.Contains(pipe);
+            if (!word && next>=0 && Math.Abs(next-offset)==1) {
+                int pipe=Math.Min(offset,next)-line.Offset;
+                if (pipe>=0 && pipe<text.Length && text[pipe]=='|') {
+                    // Only a pipe the renderer reads as a column separator is structure (under GFM, every
+                    // unescaped pipe including inside a code span); an escaped "\|" pair is cell text and
+                    // may be deleted.
+                    var pipes=new List<int>();
+                    TablePipes(text,pipes);
+                    if (pipes.Contains(pipe)) return true;
+                }
+            }
+            if (text!=null && text.Length==line.Length && info.Cells!=null && info.Cells.Count>0) {
+                int stepOffset=line.Offset+(word ? relative : probe);
+                int stepEnd;
+                if (word) {
+                    try { stepEnd=WordStepOffset(back,line); }
+                    catch (Exception) { return false; }
+                    if (stepEnd<line.Offset || stepEnd>line.EndOffset || stepEnd==stepOffset) return false;
+                } else {
+                    if ((back && probe==0) || (!back && probe==text.Length)) return false;
+                    stepEnd=TextUtilities.GetNextCaretPosition(Document,stepOffset,back ? LogicalDirection.Backward : LogicalDirection.Forward,CaretPositioningMode.Normal);
+                    if (stepEnd<0) return false;
+                }
+                int delStart=Math.Min(stepOffset,stepEnd)-line.Offset;
+                int delEnd=Math.Max(stepOffset,stepEnd)-line.Offset;
+                if (delStart>=0 && delEnd>delStart && delEnd<=text.Length && InCellEdges(info,delStart,delEnd)) {
+                    int p=delEnd;
+                    while (p<text.Length && text[p]=='\\') p++;
+                    if (p<text.Length && text[p]=='|') {
+                        int oldRun=0;
+                        for (int q=p-1;q>=0 && text[q]=='\\';q--) oldRun++;
+                        int newRun=p-delEnd;
+                        for (int q=delStart-1;q>=0 && text[q]=='\\';q--) newRun++;
+                        if (((oldRun^newRun)&1)!=0) {
+                            Document.BeginUpdate();
+                            try {
+                                Document.Replace(line.Offset+delStart,delEnd-delStart,"\\");
+                                Editor.TextArea.Caret.Offset=line.Offset+delStart+1;
+                            } finally { Document.EndUpdate(); }
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
         }
         // The cell wall of H3 for the editor's own Delete/Backspace: the key must only remove text
         // inside the caret's own cell. DeleteInCell/BackspaceInCell answer the cell ends and the
@@ -8222,28 +9150,8 @@ internal static partial class MarkdownLivePreview {
             if (close.Start + 2 + length >= text.Length) return false;
             return String.Compare(text, name, text, close.Start + 2, length, StringComparison.OrdinalIgnoreCase) == 0;
         }
-        // Stage 3c: typing over a selection that only partly covers a marker never leaves half of
-        // it. 2.3.1 (D1): the markers the selection cut off are written back around the typed text
-        // (RebalanceSelection), so only the selected characters change and the typed text takes the
-        // format of the first selected one. The replacement, the restored markers and the caret are
-        // one document update, the HiddenCloseSpaceEntering pattern: the input is consumed here.
-        // SourceEditor.ImeResultEntering ran before this handler and has already taken this text
-        // out of any counted IME result (a handled TextEntering raises no TextEntered), so a
-        // composition result that lands here keeps ImeBusy and the result count consistent.
-        // A line break typed over the selection (and the table/structure lines the rule does not
-        // read) keep the older whole-pair widening, which then lets the editor insert as before.
-        void HiddenSelectionEntering(object sender, TextCompositionEventArgs e) {
-            if (disposed || e.Handled || !Options.HideMarkers || Options.Busy) return;
-            if (e.Text == null || e.Text.Length == 0) return;
-            if (Editor.TextArea.Selection.IsEmpty) return;
-            if (Editor.TextArea.Selection is ICSharpCode.AvalonEdit.Editing.RectangleSelection) return;
-            WidenHiddenSelection();
-            if (e.Text.IndexOf('\n') < 0 && e.Text.IndexOf('\r') < 0 && RebalanceSelection(e.Text, true, false)) {
-                e.Handled = true;
-                return;
-            }
-            WidenHiddenPairs();
-        }
+        // Selection typing marker widening & rebalancing now live in the single guarded edit owner
+        // (TryGuardedReplace -> GuardSelectionEdit via GuardedTextEntering).
         // The one spot where "before the closing **" and "after it" draw the same: an empty
         // selection on the edge of a hidden closing run. A non-blank character typed there takes
         // the style the toolbar shows at that spot (11-05 user decision, replacing the 11-01 rule
@@ -8782,104 +9690,8 @@ internal static partial class MarkdownLivePreview {
             }
             return true;
         }
-        // A character typed in front of the row's leading pipe would be written outside the
-        // table and drop the row out of it. That position belongs to the first cell, so the
-        // caret steps into that cell before the input lands; the padding after the pipe is the
-        // first cell itself (an empty cell's own stop is its following pipe), so it stays.
-        void TableRowEntering(object sender,TextCompositionEventArgs e) {
-            if (disposed || e.Handled || Options.Busy) return;
-            if (e.Text==null || e.Text.Length==0) return;
-            if (!Editor.TextArea.Selection.IsEmpty) return;
-            var caret=Editor.TextArea.Caret;
-            if (caret.Line<1 || caret.Line>Document.LineCount) return;
-            DocumentLine line=Document.GetLineByNumber(caret.Line);
-            LineInfo info=Info(line);
-            if (!info.Table || info.Delimiter || info.Cells==null || info.Cells.Count==0) return;
-            int rel=caret.Offset-line.Offset;
-            if (rel<=RowPipeIndex(Document,line)) {
-                caret.Offset=line.Offset+CellCaretStart(info.Cells[0]);
-                return;
-            }
-            int lastInnerStart,lastInnerEnd;
-            CellBounds(info.Cells,info.Cells.Count-1,out lastInnerStart,out lastInnerEnd);
-            if (lastInnerEnd<info.Text.Length && info.Text[lastInnerEnd]=='|' && rel>lastInnerEnd)
-                caret.Offset=line.Offset+CellEdge(info.Cells[info.Cells.Count-1],false);
-        }
-        // H1: a "|" typed inside a table row's cell is cell text, not a new column, so it is
-        // written as "\|" in one undo step (even inside a `code` span, matching GFM and
-        // MarkdownTableCommands.CellInsertText); the caret stays after it. Outside a row the
-        // key is the editor's own input. A selection that stays inside one cell is replaced whole.
-        void TablePipeTyping(object sender,TextCompositionEventArgs e) {
-            if (disposed || e.Handled || Options.Busy || Editor.IsReadOnly || Editor.Document != Document) return;
-            bool pipe=e.Text!=null && e.Text.IndexOf('|')>=0;
-            bool backslash=e.Text!=null && e.Text.EndsWith("\\",StringComparison.Ordinal);
-            if (!pipe && !backslash) return;
-            if (!pipe && Options.ReadOnly) return;
-            if (Editor.TextArea.Selection is ICSharpCode.AvalonEdit.Editing.RectangleSelection) return;
-            int start,length;
-            if (Editor.TextArea.Selection.IsEmpty) { start=Editor.CaretOffset;length=0; }
-            else {
-                ISegment segment=Editor.TextArea.Selection.SurroundingSegment;
-                if (segment==null || segment.Length<=0) return;
-                start=segment.Offset;length=segment.Length;
-                int firstLine=Document.GetLineByOffset(start).LineNumber;
-                int lastLine=Document.GetLineByOffset(Math.Min(segment.EndOffset,Document.TextLength)).LineNumber;
-                if (firstLine!=lastLine) return;
-            }
-            if (start<0 || start>Document.TextLength) return;
-            DocumentLine line=Document.GetLineByOffset(start);
-            LineInfo info=Info(line);
-            // The delimiter row is structure, not cell text: an inserted pipe would end the
-            // table. Column edits come from the table tool row, so the key is swallowed.
-            if (info.Table && info.Delimiter) { if (pipe) e.Handled=true; return; }
-            if (!info.Table || info.Cells==null || info.Cells.Count==0) return;
-            int relative=start-line.Offset;
-            // A caret in the padding around a cell (after a separator pipe or before one) still
-            // writes that cell's text: the space typed at a cell's end, or the offset a delete
-            // that emptied the cell left, is the cell's own. Without this a "|" typed there
-            // became a new column.
-            int cell=TypingCellAt(info,relative);
-            if (cell<0) {
-                if (pipe || backslash) {
-                    int firstInnerStart,firstInnerEnd,lastInnerStart,lastInnerEnd;
-                    CellBounds(info.Cells,0,out firstInnerStart,out firstInnerEnd);
-                    CellBounds(info.Cells,info.Cells.Count-1,out lastInnerStart,out lastInnerEnd);
-                    if (relative<firstInnerStart || (lastInnerEnd<info.Text.Length && info.Text[lastInnerEnd]=='|' && relative>lastInnerEnd))
-                        e.Handled=true;
-                }
-                return;
-            }
-            int innerStart,innerEnd;
-            CellBounds(info.Cells,cell,out innerStart,out innerEnd);
-            if (length>0 && start+length-line.Offset>innerEnd) return;
-            if (!pipe && backslash) {
-                if (info.Text==null) return;
-                int relStart=relative, relEnd=relStart+length;
-                if (relStart<0 || relEnd>info.Text.Length) return;
-                int trailing=0;
-                for (int q=e.Text.Length-1;q>=0 && e.Text[q]=='\\';q--) trailing++;
-                int newBefore=trailing;
-                if (trailing==e.Text.Length) {
-                    for (int q=relStart-1;q>=0 && info.Text[q]=='\\';q--) newBefore++;
-                }
-                if (MarkdownTableCommands.NeedsTrailingBackslashBeforePipe(Document,line.Offset,line.Offset+line.Length,start+length,newBefore)) {
-                    Document.BeginUpdate();
-                    try {
-                        Document.Replace(start,length,e.Text+"\\");
-                        Editor.Select(start+e.Text.Length+1,0);
-                    } finally { Document.EndUpdate(); }
-                    e.Handled=true;
-                }
-                return;
-            }
-            string insert=MarkdownTableCommands.CellInsertText(Document,start,length,e.Text,info.Cells);
-            Document.BeginUpdate();
-            try {
-                Document.Replace(start,length,insert);
-                Editor.Select(start+insert.Length,0);
-            } finally { Document.EndUpdate(); }
-            e.Handled=true;
-        }
+        // Table row pipe edge clamping and cell "|" / trailing "\\" escaping now live in the single
+        // guarded edit owner (TryGuardedReplace -> GuardCaretEdit / GuardTablePipeTyping).
         // fix13: a paragraph written directly under a table row is read back as one more row by
         // other Markdown parsers (the live view draws it as a paragraph), and text written directly
         // above a header row joins the table's own block. The empty line between the table and the
@@ -9210,7 +10022,8 @@ internal static partial class MarkdownLivePreview {
             // Inside a fenced block the line is code or that block's closing fence.
             LineInfo info=Info(line);
             if (!info.FenceLine || info.Before.Fence!='\0') return false;
-            if (FenceCloserBelow(line,marker,run)!=0) return false;
+            LineBlockInfo block=BlockAt(Document,line,true,KeystrokeBlockScanLimit);
+            if (!block.IsFenceOpener || block.Fence!=FenceStatus.Unclosed) return false;
             string newline=LineNewline(line);
             Editor.EndTypingRun();
             Document.BeginUpdate();
@@ -9221,28 +10034,13 @@ internal static partial class MarkdownLivePreview {
             Editor.TextArea.Caret.BringCaretToView();
             return true;
         }
-        // 1 when a closing fence for this run follows within the bounded scan, 0 when the block
-        // runs open to the document's end, -1 when the scan stopped before the end. Read only on
-        // Enter at an opening fence and for the caret's own fence line (EditableFence, cached per
-        // document version), reading the first characters of each following line.
-        int FenceCloserBelow(DocumentLine line,char marker,int run) {
-            DocumentLine next=line.NextLine;
-            int scanned=0;
-            while (next!=null) {
-                if (++scanned>400) return -1;
-                char fence;int length;bool tailBlank;
-                ReadFence(Document,next,out fence,out length,out tailBlank);
-                if (fence==marker && length>=run && tailBlank) return 1;
-                next=next.NextLine;
-            }
-            return 0;
-        }
         // An opening fence that no line below closes is the line being typed ("```" and then its
         // info string, before Enter writes the block). It is not structure yet: the basic view
-        // shows it as source while the caret is on it (Raw) and every hidden-fence caret rule
-        // leaves the caret on it, so typed or pasted text goes on that line, never on the line
-        // above. A scan that stops before the document's end counts as open here (showing one
-        // fence line as source is harmless; hiding the line being typed is the bug).
+        // shows it as source while the caret is on it (Raw) and every hidden-fence caret/delete
+        // rule leaves the caret on it, so typed or pasted text goes on that line. Uses the shared
+        // MarkdownCodeMap.BlockAt query (bounded to KeystrokeBlockScanLimit = 2000 lines, cached
+        // per document version); FenceStatus.Unknown (truncated past the bound) is NOT treated as
+        // unclosed so long closed blocks are never opened to fence-corrupting edits.
         DocumentLine editableFenceLine;
         object editableFenceVersion;
         bool editableFenceAnswer;
@@ -9253,54 +10051,18 @@ internal static partial class MarkdownLivePreview {
             bool answer=false;
             LineInfo info=Info(line);
             if (info.FenceLine && info.Before.Fence=='\0') {
-                char fence;int length;bool tailBlank;
-                ReadFence(Document,line,out fence,out length,out tailBlank);
-                answer=fence!='\0' && FenceCloserBelow(line,fence,length)!=1;
+                LineBlockInfo block=BlockAt(Document,line,true,KeystrokeBlockScanLimit);
+                answer=block.IsFenceOpener && block.Fence==FenceStatus.Unclosed;
             }
             editableFenceLine=line;editableFenceVersion=version;editableFenceAnswer=answer;
             return answer;
         }
-        // The no-reveal mode draws a fence line as nothing but keeps the height of a text line,
-        // so a click in that blank band can name an offset inside the fence's own source.
-        // SnapHiddenCaret normally moves the caret out first; this is the last guard for an
-        // offset set while a press froze the reveal set or by a path without caret
-        // notifications. The input is redirected to the neighbouring line the caret came from,
-        // and swallowed when the document holds nothing but the fence.
-        void HiddenFenceEntering(object sender,TextCompositionEventArgs e) {
-            if (disposed || e.Handled || !Options.HideMarkers || Options.Busy || Editor.IsReadOnly) return;
-            if (e.Text==null || e.Text.Length==0) return;
-            if (!Editor.TextArea.Selection.IsEmpty) return;
-            int offset=Math.Max(0,Math.Min(Editor.CaretOffset,Document.TextLength));
-            DocumentLine line=Document.GetLineByOffset(offset);
-            LineInfo info=Info(line);
-            if (!info.FenceLine && !info.FrontMatterFence) return;
-            if (Raw(line) || EditableFence(line)) return;
-            int target=info.FrontMatterFence?FrontMatterCaretTarget(line,lastActiveLine<=line.LineNumber):FenceCaretTarget(line,lastActiveLine<=line.LineNumber);
-            if (target==Editor.CaretOffset) { e.Handled=true; return; }
-            Editor.TextArea.Caret.Offset=target;
-            RevalidateCaretColumn(Editor.TextArea);
-        }
-        void HiddenPasteWiden(object sender, ExecutedRoutedEventArgs e) {
-            if (disposed || e.Handled || !Options.HideMarkers || Options.Busy) return;
-            if (e.Command != ApplicationCommands.Paste) return;
-            // A paste over a selection that holds only one fence line of a block is swallowed:
-            // replacing it would leave the partner fence behind (the typing and delete rules).
-            if (SelectionBreaksFence()) { e.Handled = true; return; }
-            // The window's own paste (LivePaste) writes the markers the selection cut off back with
-            // the text (2.3.1 D1). A menu or API ApplicationCommands.Paste goes through it too, so
-            // both paths use one rule; a bare editor without a host keeps the older widening below.
-            if (HostPaste != null && !hostPasting) {
-                hostPasting = true;
-                try { HostPaste(); }
-                finally { hostPasting = false; }
-                e.Handled = true;
-                return;
-            }
-            PrepareHiddenPaste();
-        }
+        // Hidden-fence caret redirect and ApplicationCommands.Paste guarding now live in the
+        // single guarded edit owner (TryGuardedReplace via GuardedCaretEntering / GuardedCommandExecuted).
         // Set by the window (LiveMarkdownHost) so ApplicationCommands.Paste in the basic view runs the
         // host paste (formats, tables, restored markers). It must not call back into the command.
         internal Func<bool> HostPaste;
+        internal Func<bool> HostCutCopy;
         internal Func<bool> HasArmedTypingStyle;
         bool hostPasting;
         // Stage 3d: a selection follows the single-line rule however many lines it spans, and a
@@ -9472,6 +10234,8 @@ internal static partial class MarkdownLivePreview {
             if (touched && (lastInfo.Code || lastInfo.Delimiter || lastInfo.SetextUnderline > 0 || lastInfo.FenceLine)) return false;
             bool table = firstInfo.Table || (touched && lastInfo.Table);
             int widenedStart, widenedEnd;
+            bool tablePipeClosed = false;
+            int tableInnerEnd = -1;
             if (table) {
                 // Inside one cell only: the row's pipes, padding and cell walls stay with the table
                 // rules, and a "|" typed here is TablePipeTyping's (it escapes it).
@@ -9486,6 +10250,8 @@ internal static partial class MarkdownLivePreview {
                     int innerStart, innerEnd;
                     CellBounds(firstInfo.Cells, owning, out innerStart, out innerEnd);
                     bool closed = innerEnd < firstInfo.Text.Length && firstInfo.Text[innerEnd] == '|';
+                    tablePipeClosed = closed;
+                    tableInnerEnd = innerEnd;
                     if (closed && cellEnd == innerEnd && (cellEnd > cellSpan.End || (cellSpan.Start == cellSpan.End && innerEnd - innerStart >= 2))) {
                         char beforePipe = firstInfo.Text[innerEnd - 1];
                         if (beforePipe == ' ' || beforePipe == '\t') cellEnd = innerEnd - 1;
@@ -9535,6 +10301,17 @@ internal static partial class MarkdownLivePreview {
             } else relativeEnd = firstLength;
             int relativeCaret;
             string result = MarkdownInlineSpans.Rebalance(spans, text, relativeStart, relativeEnd, inserted, out relativeCaret);
+            if (table && tablePipeClosed && tableInnerEnd >= 0) {
+                int newPipe = tableInnerEnd + (result.Length - firstText.Length);
+                if (newPipe > 0 && newPipe < result.Length && result[newPipe] == '|') {
+                    int bs = 0;
+                    for (int q = newPipe - 1; q >= 0 && result[q] == '\\'; q--) bs++;
+                    if ((bs & 1) != 0) {
+                        result = result.Insert(newPipe, "\\");
+                        if (relativeCaret >= newPipe) relativeCaret++;
+                    }
+                }
+            }
             // The result replaces the first line (through the last touched line); only the span
             // between the common head and the common tail is written.
             int head = 0, headMax = Math.Min(firstLength, result.Length);
@@ -9597,10 +10374,16 @@ internal static partial class MarkdownLivePreview {
         // Applies PlanSelectionReplace to the editor's selection as ONE document update (one undo
         // step) with the caret after the new text. `typed` ends the typing run afterwards, the same
         // way HiddenCloseSpaceEntering does, so the typed text is its own step. `copyFirst` puts the
-        // selected text on the clipboard before it goes (a cut). False when the rule does not apply
+        // selected text on the clipboard through TryCopyForCut before it goes (a cut); if the write
+        // fails, `copyFailed` is set true and nothing is removed. False when the rule does not apply
         // and nothing was changed.
         internal bool RebalanceSelection(string inserted, bool typed, bool copyFirst) {
-            if (disposed || Options.Busy || Options.ReadOnly || Editor.IsReadOnly || Editor.Document != Document) return false;
+            bool unusedCopyFailed;
+            return RebalanceSelection(inserted, typed, copyFirst, out unusedCopyFailed);
+        }
+        bool RebalanceSelection(string inserted, bool typed, bool copyFirst, out bool copyFailed) {
+            copyFailed = false;
+            if (disposed || Options.Busy || IsReadOnlySurface || Editor.Document != Document) return false;
             var selection = Editor.TextArea.Selection;
             if (selection == null || selection.IsEmpty || selection is ICSharpCode.AvalonEdit.Editing.RectangleSelection) return false;
             ISegment segment = selection.SurroundingSegment;
@@ -9608,7 +10391,7 @@ internal static partial class MarkdownLivePreview {
             int editStart, editLength, caret;
             string editText;
             if (!PlanSelectionReplace(segment.Offset, segment.EndOffset, inserted, out editStart, out editLength, out editText, out caret)) return false;
-            if (copyFirst) Editor.Copy();
+            if (copyFirst && !TryCopyForCut()) { copyFailed = true; return false; }
             // A table cell edit moves the caret inside the update like the other cell commands do,
             // so the table caret rules stay out of it (they read the half-edited row otherwise).
             bool guarded = false;
@@ -9906,6 +10689,18 @@ internal static partial class MarkdownLivePreview {
         // own element, the same rule FindTagClose uses while parsing. `back` has the meaning the
         // emphasis path gives it: the marker is an opening tag and the answer is its closing tag,
         // or (back off) the marker is a closing tag and the answer is its opener.
+        static bool MatchesTagRun(string text, Replacement run, bool closing, string name) {
+            if (closing) {
+                return run.Start + 2 + name.Length < text.Length &&
+                    text[run.Start + 2 + name.Length] == '>' &&
+                    run.Length == name.Length + 3;
+            }
+            if (run.Start + 1 + name.Length >= text.Length) return false;
+            char next = text[run.Start + 1 + name.Length];
+            if (next != ' ' && next != '\t' && next != '>') return false;
+            if (text[run.Start + run.Length - 1] != '>') return false;
+            return next != '>' || run.Length == name.Length + 2;
+        }
         static int TagPartner(LineInfo info, Replacement marker, bool back) {
             string text = info.Text;
             if (marker.Start < 0 || marker.Start + 1 >= text.Length || text[marker.Start] != '<') return -1;
@@ -9914,15 +10709,7 @@ internal static partial class MarkdownLivePreview {
             string name = TagNameAt(text, marker.Start + (closing ? 2 : 1));
             if (name == null) return -1;
             // The run must be the tag itself, so text that only starts like one never pairs.
-            if (closing) {
-                if (marker.Start + 2 + name.Length >= text.Length || text[marker.Start + 2 + name.Length] != '>') return -1;
-                if (marker.Length != name.Length + 3) return -1;
-            } else {
-                if (marker.Start + 1 + name.Length >= text.Length) return -1;
-                char next = text[marker.Start + 1 + name.Length];
-                if (next != ' ' && next != '\t') return -1;
-                if (text[marker.Start + marker.Length - 1] != '>') return -1;
-            }
+            if (!MatchesTagRun(text, marker, closing, name)) return -1;
             int depth = 0;
             // An opening tag looks forward for its closer; a closing tag looks back for its opener.
             int step = back ? 1 : -1;
@@ -9934,15 +10721,7 @@ internal static partial class MarkdownLivePreview {
                 bool candidateClosing = text[candidate.Start + 1] == '/';
                 string candidateName = TagNameAt(text, candidate.Start + (candidateClosing ? 2 : 1));
                 if (candidateName == null || String.Compare(candidateName, name, StringComparison.OrdinalIgnoreCase) != 0) continue;
-                if (candidateClosing) {
-                    if (candidate.Start + 2 + candidateName.Length >= text.Length || text[candidate.Start + 2 + candidateName.Length] != '>') continue;
-                    if (candidate.Length != candidateName.Length + 3) continue;
-                } else {
-                    if (candidate.Start + 1 + candidateName.Length >= text.Length) continue;
-                    char after = text[candidate.Start + 1 + candidateName.Length];
-                    if (after != ' ' && after != '\t') continue;
-                    if (text[candidate.Start + candidate.Length - 1] != '>') continue;
-                }
+                if (!MatchesTagRun(text, candidate, candidateClosing, candidateName)) continue;
                 if (back) {
                     // Forward: a nested opener deepens, and the first closer at depth 0 answers.
                     if (!candidateClosing) { depth++; continue; }
@@ -10469,10 +11248,15 @@ internal static partial class MarkdownLivePreview {
                 else ClearRuleTyping();
             }
             PrepareReferences(first, last);
-            PrepareMathSections(first, last);
+            bool mathLineBreak = first != last || e.Offset + e.RemovalLength > first.EndOffset ||
+                (e.InsertionLength > 0 && (e.InsertedText.IndexOf('\n', 0, e.InsertionLength) >= 0 || e.InsertedText.IndexOf('\r', 0, e.InsertionLength) >= 0));
+            PrepareMathSections(first, last, mathLineBreak);
             // A whole-document replace is a load, not typing: its blocks may be scanned as they are laid out.
             if (e.Offset != 0 || e.RemovalLength != Document.TextLength) MermaidEditing();
             if (mermaid != null) MermaidChanging(first, last);
+            if (e.Offset != 0 || e.RemovalLength != Document.TextLength) HtmlTableEditing();
+            HtmlTablePrepareInvalidate(first, last);
+            if (htmlTables != null) HtmlTableChanging(first, last);
             // Only sections touching this edit need release. A newline elsewhere must not
             // walk every table the reader has visited; the height tree tracks shifted lines.
             if(first.PreviousLine!=null)PrepareDelimiter(first.PreviousLine,false);
@@ -10527,6 +11311,8 @@ internal static partial class MarkdownLivePreview {
             if (!frozen) ReadActive(out caretLine, out selectionStart, out selectionEnd);
             tableIdle.Stop();
             tables.Clear();
+            if (mermaid != null) MermaidRebuilt();
+            if (htmlTables != null) HtmlTableRebuilt();
             lines.Clear();previousRowLine=null;previousRow=null;
             visible = new VisualLine[0];
         }
@@ -10606,10 +11392,13 @@ internal static partial class MarkdownLivePreview {
                     View.Redraw();
                 }
             }
+            blocks.StampVersion(Document.Version);
             ClearCodeCopyHover();
             DocumentLine edited=Document.GetLineByNumber(number),previous=edited.PreviousLine;LineInfo preceding;
             HashSet<DocumentLine> mathDirty=MathInvalidate(edited);
+            HashSet<DocumentLine> htmlTableDirty=HtmlTableInvalidate(edited, lastNumber);
             if (mermaid != null) MermaidChanged(number, lastNumber);
+            if (htmlTables != null) HtmlTableChanged(number, lastNumber);
             // Only the two next-line lookaheads (a table header's delimiter row and a setext
             // underline) can change on the preceding line. Without its own pipe or heading the
             // header flag is false either way, and an underline needs "=" / "-" first, so
@@ -10639,6 +11428,7 @@ internal static partial class MarkdownLivePreview {
                     DocumentLine first=line.FirstDocumentLine;
                     bool changed=line.LastDocumentLine.LineNumber>=number && first.LineNumber<=lastNumber;
                     if (!changed && mathDirty!=null && mathDirty.Contains(first)) changed=true;
+                    if (!changed && htmlTableDirty!=null && htmlTableDirty.Contains(first)) changed=true;
                     LineInfo cached;
                     if (!changed && line.LastDocumentLine.LineNumber>=number-1) {
                         if (!lines.TryGetValue(first,out cached)) changed=true;
@@ -10658,6 +11448,7 @@ internal static partial class MarkdownLivePreview {
                             bool underline=SetextUnderlineLevel(cached.Text)>0;
                             changed=before.Fence!=old.Fence || before.FenceLength!=old.FenceLength ||
                                 before.Math!=old.Math || before.MathStart!=old.MathStart ||
+                                before.HtmlTable!=old.HtmlTable || before.HtmlTableStart!=old.HtmlTableStart ||
                                 before.Table!=old.Table || before.TableStart!=old.TableStart ||
                                 cached.Table && (before.TableColumns!=old.TableColumns || !before.Equals(old)) ||
                                 underline && before.Setext!=old.Setext ||
@@ -10706,6 +11497,10 @@ internal static partial class MarkdownLivePreview {
                     foreach (VisualLine line in visible)
                         if (!line.IsDisposed && !line.FirstDocumentLine.IsDeleted && mathDirty.Contains(line.FirstDocumentLine)) View.Redraw(line);
                 }
+                if (htmlTableDirty != null) {
+                    foreach (VisualLine line in visible)
+                        if (!line.IsDisposed && !line.FirstDocumentLine.IsDeleted && htmlTableDirty.Contains(line.FirstDocumentLine)) View.Redraw(line);
+                }
                 // An undo applies a column command's parts top-down, so the last edit can land
                 // on a body row: no header/delimiter measurement republishes the grid there.
                 RepublishEditedTableGrid(number);
@@ -10721,17 +11516,25 @@ internal static partial class MarkdownLivePreview {
             if (editedHandler!=null) editedHandler(e);
         }
         void EditorDocumentChanged(object sender, EventArgs e) { Dispose(); }
+        // 2.6.0: scratch collections reused by every layout pass (they were new per pass); emptied right after use so
+        // they never keep a deleted line alive. Nothing between the fill and the clear can reach this method again.
+        readonly HashSet<DocumentLine> visibleKeepScratch = new HashSet<DocumentLine>();
+        readonly List<DocumentLine> visibleRemoveScratch = new List<DocumentLine>();
         void VisualLinesChanged(object sender, EventArgs e) {
             if (disposed || !View.VisualLinesValid) return;
             visible = new VisualLine[View.VisualLines.Count];
-            var keep = new HashSet<DocumentLine>();
+            var keep = visibleKeepScratch;
+            keep.Clear();
             for (int i = 0; i < visible.Length; i++) {
                 visible[i] = View.VisualLines[i];
                 keep.Add(visible[i].FirstDocumentLine);
             }
-            var remove = new List<DocumentLine>();
+            var remove = visibleRemoveScratch;
+            remove.Clear();
             foreach (DocumentLine line in lines.Keys) if (!keep.Contains(line)) remove.Add(line);
             foreach (DocumentLine line in remove) lines.Remove(line);
+            keep.Clear();
+            remove.Clear();
             images.RefreshVisible();
             if (SyncVisibleReferences()) View.Redraw();
             RepairFrontMatter();
@@ -10744,6 +11547,7 @@ internal static partial class MarkdownLivePreview {
             // cached parse here (and a document without a block pays the same).
             MermaidSeeTop();
             MermaidPreRender();
+            HtmlTableSeeTop();
             if (keyboardLayer != null) keyboardLayer.InvalidateVisual();
             // A command/paste can place the caret before the layout that exposes its row (H7).
             QueueCaretGuard();
@@ -12111,6 +12915,13 @@ internal static partial class MarkdownLivePreview {
         // The hand cursor only where a click would follow the link: always in read mode, and in
         // edit mode only while Ctrl is held. Restores whatever local cursor value the view had.
         void SetLinkCursor(bool hand) {
+            linkHand = hand;
+            ApplyHoverCursor();
+        }
+        // Single owner of the view's hover cursor: a hand over a followable link or over a code
+        // block's painted copy button (it is no WPF element, so it never gets a cursor of its own).
+        void ApplyHoverCursor() {
+            bool hand = linkHand || codeCopyOnIcon;
             if (hand) {
                 if (linkCursorSet) return;
                 oldLinkCursor = View.ReadLocalValue(FrameworkElement.CursorProperty);
@@ -12135,6 +12946,11 @@ internal static partial class MarkdownLivePreview {
         void LinkMouseLeave(object sender,MouseEventArgs e) {
             hoverOffset=-1; HideLinkTip(); SetLinkCursor(false); ClearCodeCopyHover();
         }
+        bool IsFoldedMermaidOpener(DocumentLine opener) {
+            if (opener==null||opener.IsDeleted) return false;
+            LineInfo info=Info(opener);
+            return info!=null&&info.Mermaid&&MermaidFoldedPicture(opener)!=null;
+        }
         // The fenced block under the pointer from the block cache: the topmost code line of the run
         // is the opening fence, and the first fence line below it closes the block (none = the block
         // runs to the document's end). At most O(block) lines, and only when the pointer enters a new block.
@@ -12155,7 +12971,7 @@ internal static partial class MarkdownLivePreview {
                 }
             }
             LineInfo topInfo=Info(top);
-            if (!topInfo.FenceLine||topInfo.Before.Fence!='\0') return false;
+            if (!topInfo.FenceLine||topInfo.Before.Fence!='\0'||IsFoldedMermaidOpener(top)) return false;
             int close=0;
             for (DocumentLine at=top.NextLine;at!=null;at=at.NextLine) {
                 LineInfo atInfo=Info(at);
@@ -12166,34 +12982,63 @@ internal static partial class MarkdownLivePreview {
             last=close>0?close:Document.LineCount;
             return true;
         }
-        // The copy icon of the block whose first content row is this line, in TextView-local pixels:
-        // a 16 px glyph inset 6 px from the row's top-right, with its 22 x 22 hover square centred
-        // on it (the square is the click target, so a 1 px miss still copies).
-        bool CodeCopyIconRect(int firstContentLine,out Rect rect) {
-            rect=Rect.Empty;
-            if (!View.VisualLinesValid) return false;
-            double width=View.ActualWidth;
-            if (width<=0) return false;
+        // Two fenced blocks with no blank line between them leave an unshaded strip at the top of
+        // the second opener row (user 11-29). Shared by BlockRenderer.Draw and CodeCopyGeometry so
+        // the shaded box and the copy button always agree on the opener band.
+        internal double CodeOpenerGap(VisualLine row) {
+            if (row==null||row.IsDisposed||row.FirstDocumentLine.IsDeleted) return 0;
+            LineInfo info=Info(row.FirstDocumentLine);
+            if (info==null||!info.Code||!info.FenceLine||info.Before.Fence!='\0') return 0;
+            DocumentLine above=row.FirstDocumentLine.PreviousLine;
+            LineInfo aboveInfo=above==null?null:Info(above);
+            if (aboveInfo!=null&&aboveInfo.Code&&aboveInfo.FenceLine&&aboveInfo.Before.Fence!='\0')
+                return Math.Min(6,row.Height/3);
+            return 0;
+        }
+        // Single geometry owner for the copy button of the block whose opening fence is `openerLine`,
+        // in TextView-local pixels (shared by hit-testing in CodeCopyIconRect and painting in
+        // DrawCodeCopy). Keeps the 22 x 22 hover square and 16 px glyph vertically centred inside
+        // the shaded opener band [VisualTop + gap, VisualTop + Height], clamping smoothly on short
+        // rows and returning false for folded Mermaid diagrams.
+        internal bool CodeCopyGeometry(int openerLine,double width,out Rect iconBox,out Rect square) {
+            iconBox=Rect.Empty;
+            square=Rect.Empty;
+            if (!View.VisualLinesValid||width<=0||openerLine<1||openerLine>Document.LineCount) return false;
+            if (IsFoldedMermaidOpener(Document.GetLineByNumber(openerLine))) return false;
             foreach (VisualLine visual in View.VisualLines) {
-                if (visual.IsDisposed||visual.FirstDocumentLine.LineNumber!=firstContentLine) continue;
-                double top=visual.VisualTop-View.VerticalOffset;
-                rect=new Rect(width-6-16-3,top+6-3,22,22);
+                if (visual.IsDisposed||visual.FirstDocumentLine.LineNumber!=openerLine) continue;
+                double gap=CodeOpenerGap(visual);
+                double bandTop=visual.VisualTop-View.VerticalOffset+gap;
+                double bandHeight=Math.Max(0,visual.Height-gap);
+                double squareSize=Math.Min(22,bandHeight);
+                if (squareSize<4) return false;
+                double iconSize=Math.Min(16,Math.Max(0,squareSize-2));
+                if (iconSize<=0) return false;
+                double squareX=Math.Max(0,width-3-squareSize);
+                double squareY=bandTop+(bandHeight-squareSize)/2;
+                double pad=(squareSize-iconSize)/2;
+                square=new Rect(squareX,squareY,squareSize,squareSize);
+                iconBox=new Rect(squareX+pad,squareY+pad,iconSize,iconSize);
                 return true;
             }
             return false;
+        }
+        internal bool CodeCopyIconRect(int openerLine,out Rect rect) {
+            Rect iconBox;
+            return CodeCopyGeometry(openerLine,View.ActualWidth,out iconBox,out rect);
         }
         void SetCodeCopyHover(int opener,bool onIcon) {
             if (codeCopyOpener==opener&&codeCopyOnIcon==onIcon) return;
             if (opener<0) { codeCopyFirst=codeCopyLast=-1;codeCopyFlash=-1; }
             else if (opener!=codeCopyOpener) codeCopyFlash=-1;
             codeCopyOpener=opener;codeCopyOnIcon=onIcon;
-            if (!disposed) View.InvalidateVisual();
+            if (!disposed) { View.InvalidateVisual();ApplyHoverCursor(); }
         }
         void ClearCodeCopyHover() {
             if (codeCopyOpener<0&&!codeCopyOnIcon) return;
             codeCopyFirst=codeCopyLast=codeCopyOpener=-1;
             codeCopyOnIcon=false;codeCopyFlash=-1;
-            if (!disposed) View.InvalidateVisual();
+            if (!disposed) { View.InvalidateVisual();ApplyHoverCursor(); }
         }
         void UpdateCodeCopyHover(Point point,int offset) {
             if (disposed) return;
@@ -12205,9 +13050,11 @@ internal static partial class MarkdownLivePreview {
                 int first,last;
                 if (!CodeBlockAt(line,out first,out last)) { SetCodeCopyHover(-1,false);return; }
                 codeCopyFirst=first;codeCopyLast=last;opener=first;
+            } else if (opener<1||opener>Document.LineCount||IsFoldedMermaidOpener(Document.GetLineByNumber(opener))) {
+                SetCodeCopyHover(-1,false);return;
             }
             Rect rect;
-            bool onIcon=CodeCopyIconRect(opener+1,out rect)&&rect.Contains(point);
+            bool onIcon=CodeCopyIconRect(opener,out rect)&&rect.Contains(point);
             SetCodeCopyHover(opener,onIcon);
         }
         // A press on the icon copies the block's content lines and nothing else: the editor's own
@@ -12265,6 +13112,7 @@ internal static partial class MarkdownLivePreview {
         // Ctrl pressed or released without moving: the hand cursor follows the modifier even
         // when the pointer stays on the same offset (the deferred call reads the settled state).
         void LinkModifierChanged(object sender,KeyEventArgs e) {
+            if (e.IsRepeat) return;
             if (e.Key!=Key.LeftCtrl && e.Key!=Key.RightCtrl) return;
             if (hoverOffset<0) return;
             View.Dispatcher.BeginInvoke(DispatcherPriority.Input,new Action(delegate {
@@ -12354,6 +13202,7 @@ internal static partial class MarkdownLivePreview {
             Editor.TextArea.SelectionChanged -= ActiveChanged;
             View.PreviewMouseMove -= LinkMouseMove;
             View.MouseLeave -= LinkMouseLeave;
+            Editor.PreviewKeyDown -= LinkModifierChanged;
             Editor.PreviewKeyUp -= LinkModifierChanged;
             if (codeCopyTimer != null) { codeCopyTimer.Stop(); codeCopyTimer.Tick -= CodeCopyTick; codeCopyTimer = null; }
             codeCopyFirst=codeCopyLast=codeCopyOpener=-1;codeCopyOnIcon=false;codeCopyFlash=-1;
@@ -12376,19 +13225,16 @@ internal static partial class MarkdownLivePreview {
             CommandManager.RemovePreviewExecutedHandler(Editor.TextArea,TableCaretNavigation);
             CommandManager.RemovePreviewExecutedHandler(Editor.TextArea,HiddenRunLeft);
             CommandManager.RemovePreviewExecutedHandler(Editor.TextArea,DocumentStartHome);
-            CommandManager.RemovePreviewExecutedHandler(Editor.TextArea,MultiCellDelete);
-            CommandManager.RemovePreviewExecutedHandler(Editor.TextArea,HiddenMarkerDelete);
-            CommandManager.RemovePreviewExecutedHandler(Editor.TextArea,HiddenPasteWiden);
-            Editor.TextArea.TextEntering -= MultiCellEntering;
-            Editor.TextArea.TextEntering -= HiddenSelectionEntering;
+            CommandManager.RemovePreviewExecutedHandler(Editor.TextArea,GuardedCommandExecuted);
+            Editor.TextArea.TextEntering -= GuardedTextEntering;
             Editor.TextArea.TextEntering -= HiddenCloseTypingEntering;
             Editor.TextArea.TextEntering -= HiddenCloseSpaceEntering;
-            Editor.TextArea.TextEntering -= TableRowEntering;
-            Editor.TextArea.TextEntering -= TablePipeTyping;
+            Editor.TextArea.TextEntering -= GuardedCaretEntering;
             Editor.TextArea.TextEntering -= TableGapEntering;
-            Editor.TextArea.TextEntering -= HiddenFenceEntering;
             Editor.TextArea.PreviewMouseLeftButtonDown -= MermaidMouseDown;
             MermaidDispose();
+            Editor.TextArea.PreviewMouseLeftButtonDown -= HtmlTableMouseDown;
+            HtmlTableDispose();
             Editor.TextArea.PreviewMouseLeftButtonDown -= FenceRowMouseDown;
             Editor.TextArea.PreviewMouseLeftButtonDown -= MathEndMouseDown;
             Editor.TextArea.TextEntering -= RuleTypingEntering;
@@ -12411,6 +13257,7 @@ internal static partial class MarkdownLivePreview {
             Editor.CaretGuardChangedForTable = null;
             Editor.CellClamp = null;
             Editor.CommitTextInserter = null;
+            Editor.GuardedSelectionClear = null;
             Editor.PressHandledElsewhere = null;
             Editor.TableOffsetAt = null;
             Editor.ImeStringChanged = null;
@@ -12495,26 +13342,27 @@ internal static partial class MarkdownLivePreview {
             return info;
         }
         string mathOne;
-        if (before.Fence == '\0' && before.Quote == 0 && line.Length > 4 && line.Length <= ParseLimit && MathRender.OneLineDisplay(info.Text, out mathOne)) {
+        if (TryOneLineMath(before, line.Length, info.Text, out mathOne)) {
             info.MathOne = true;
             MathRender.Seen = true;
             info.MathLatex = mathOne;
             info.Replacements.Add(new Replacement { Start=0, Length=line.Length, Kind=ReplacementKind.Math, Level=1, Source=mathOne });
             return info;
         }
-        char fence;
-        int fenceLength;
-        bool tailBlank;
-        ReadFence(document, line, out fence, out fenceLength, out tailBlank);
-        info.FenceLine = before.Fence == '\0' ? fenceLength >= 3 : fence == before.Fence && fenceLength >= before.FenceLength && tailBlank;
-        info.Code = before.Fence != '\0' || info.FenceLine;
-        if (info.Code) {
-            if (info.FenceLine) {
-                info.Hide(0, line.Length);
-                // Only an opening fence line is tested, on its own text.
-                if (before.Fence == '\0' && line.Length <= 64 && MermaidRender.IsMermaidFence(info.Text)) info.Mermaid = true;
+        if (!HtmlHas(before, HtmlPre)) {
+            char fence = before.Fence;
+            int fenceLength = before.FenceLength;
+            bool fenceLine;
+            info.Code = StepFence(document, line, ref fence, ref fenceLength, out fenceLine);
+            info.FenceLine = fenceLine;
+            if (info.Code) {
+                if (info.FenceLine) {
+                    info.Hide(0, line.Length);
+                    // Only an opening fence line is tested, on its own text.
+                    if (before.Fence == '\0' && line.Length <= 64 && MermaidRender.IsMermaidFence(info.Text)) info.Mermaid = true;
+                }
+                return info;
             }
-            return info;
         }
         // Oversized lines remain editable native text; block state still propagates.
         if (line.Length > ParseLimit) return info;
@@ -12529,11 +13377,13 @@ internal static partial class MarkdownLivePreview {
         info.HtmlListKind = HtmlListOf(before, out listNumber);
         info.HtmlListNumber = listNumber;
         info.HtmlIndentEm = 0.9 * (info.HtmlQuote + info.HtmlDetailDepth);
+        if (before.HtmlTable > 0) return info;
         int blockTagStart;
         InlineHtml.Tag blockTag = InlineHtml.BlockTagLine(text, out blockTagStart);
         // Inside <pre> every line is literal code except the closer, which is structure.
         bool htmlPreClose = blockTag != null && blockTag.Name == "pre" && blockTag.Closing;
         if (info.HtmlInPre && !htmlPreClose) { info.Code = true; return info; }
+        if (before.Quote <= 0 && HtmlTableRender.IsTableOpener(text)) { info.HtmlTable = true; return info; }
         if (blockTag != null) {
             if (blockTag.Name == "hr") {
                 info.Rule = true;
@@ -12638,8 +13488,8 @@ internal static partial class MarkdownLivePreview {
         // is an ordinary data row. Treating it as a header folded the row below it away
         // (StrutGenerator collapses a header's next line) while that line's own Delimiter
         // stayed false, so one line disappeared and the visible row took header styling.
-        info.Header = !before.Table && HasTablePipe(text) && NextIsDelimiter(document, line);
-        info.Table = before.Table && HasTablePipe(text) || info.Header;
+        info.Table = IsTableRowState(document, line, text, before.Table);
+        info.Header = !before.Table && info.Table;
         info.TableStart = info.Table ? before.Table ? before.TableStart : line : null;
         if (info.Table) {
             // Every row inherits the header's list context, never its own leading spaces.
@@ -13156,368 +14006,7 @@ internal static partial class MarkdownLivePreview {
         return info;
     }
     static void ParseInline(LineInfo info, int start, Session session) {
-        string text = info.Text;
-        int budget = text.Length * 4;
-        Dictionary<int, InlineHtml.Tag> html = InlineHtml.Parse(text);
-        int[] nextPipe = null;
-        if (info.Table) {
-            nextPipe = new int[text.Length + 1];
-            nextPipe[text.Length] = text.Length;
-            bool[] isPipe = new bool[text.Length];
-            for (int p = 0; p < text.Length; p++) {
-                if (text[p] == '\\') { p++; continue; }
-                if (text[p] == '|') isPipe[p] = true;
-            }
-            for (int p = text.Length - 1; p >= 0; p--)
-                nextPipe[p] = isPipe[p] ? p : nextPipe[p + 1];
-        }
-        int[] opens = { -1, -1, -1, -1, -1, -1 };
-        string[] tokens = { "**", "__", "*", "_", "~~", "==" };
-        Style[] styles = { Style.Bold, Style.Bold, Style.Italic, Style.Italic, Style.Strike, Style.Highlight };
-        // A link label owns its own inline markup (GFM parses emphasis, code and tags inside
-        // "[...]"), so the scan walks the label's text and then skips the hidden "](url)" tail
-        // whole: a marker inside the URL must never pair with the line. The opening state is
-        // saved around the label so an unclosed marker inside it cannot pair past the link.
-        int linkResume = -1, linkSkip = -1;
-        int[] linkOpens = null;
-        for (int i = start; i < text.Length && info.Styles.Count < MaxSpans && budget > 0; ) {
-            if (linkResume >= 0 && i >= linkResume) {
-                if (linkOpens != null) { Array.Copy(linkOpens, opens, opens.Length); linkOpens = null; }
-                i = linkSkip; linkResume = -1; linkSkip = -1;
-                continue;
-            }
-            budget--;
-            char c = text[i];
-            // #20: escapes display as the character they stand for (`\*` → *, `&#45;` → -),
-            // as in any CommonMark viewer. Text pasted or converted by the rich path uses both.
-            if (c == '\\') {
-                // A backslash at the line's end is a hard line break: the character itself is
-                // markup and hides, like an escaped punctuation mark (the line renderer already
-                // turns the break itself into the line's own newline).
-                if (i + 1 >= text.Length) info.Hide(i, 1);
-                else if (text[i + 1] < 128 && char.IsPunctuation(text[i + 1]) || "$+<=>^`|~".IndexOf(text[i + 1]) >= 0) info.Hide(i, 1);
-                i += Math.Min(2, text.Length - i);
-                continue;
-            }
-            if (c == '&') {
-                int semicolon = text.IndexOf(';', i + 1, Math.Min(10, text.Length - i - 1));
-                string decoded = semicolon > i + 1 ? DecodeEntity(text.Substring(i, semicolon + 1 - i)) : null;
-                if (decoded != null) {
-                    info.Replacements.Add(new Replacement { Start=i, Length=semicolon + 1 - i, Kind=ReplacementKind.Glyph, Label=decoded });
-                    i = semicolon + 1;
-                    continue;
-                }
-            }
-            if (c == '`') {
-                int run = 1;
-                while (i + run < text.Length && text[i + run] == '`') run++;
-                int close = FindCodeEnd(text, i + run, run, ref budget);
-                // A code span that starts inside a link label but closes past the label's "]" is
-                // not this label's markup: the label walk continues at "]"(linkResume) and would
-                // re-walk the hidden "](url)" tail if the jump went past it. Leave the backtick
-                // as literal text and let the walk reach the label end.
-                // Under GFM, an unescaped pipe splits a table cell even inside a code span, so
-                // backticks in different cells cannot pair across a cell pipe.
-                if (close >= 0 && !(linkResume >= 0 && close >= linkResume) && !(info.Table && nextPipe[i + run] < close)) {
-                    info.Hide(i, run);
-                    info.Hide(close, run);
-                    // CommonMark strips one space from each end when a code span both starts and
-                    // ends with one and is not all spaces, exactly the basic view's UnpadCode:
-                    // "` code `" shows "code".
-                    if (close - i - run >= 2 && text[i + run] == ' ' && text[close - 1] == ' ' && !OnlySpaces(text, i + run, close)) {
-                        info.Hide(i + run, 1);
-                        info.Hide(close - 1, 1);
-                    }
-                    // Inside a table cell, an odd backslash run before "|" escapes the pipe for the
-                    // table parser (GFM); hide only the single "\" immediately before "|".
-                    if (info.Table) {
-                        int contentStart = i + run;
-                        for (int p = contentStart; p < close; p++) {
-                            if (text[p] == '|' && p > contentStart && text[p - 1] == '\\') {
-                                int bs = 0;
-                                for (int q = p - 1; q >= contentStart && text[q] == '\\'; q--) bs++;
-                                if ((bs & 1) == 1) info.Hide(p - 1, 1);
-                            }
-                        }
-                    }
-                    info.AddStyle(i + run, close - i - run, Style.Code, null);
-                    i = close + run;
-                    continue;
-                }
-                i += run;
-                continue;
-            }
-            if (c == '$') {
-                // Inline math "$x$" (MathRender.InlineEnd holds the rules). The span is skipped whole, so
-                // emphasis markers inside a formula ("x_i * y_j") never pair with the text around it.
-                // "$$" is never inline. A table row draws it in the cell (CellText / CellMathRun), but a span that
-                // holds a column pipe belongs to no cell, so it stays source; "\|" is the cell's escape for a pipe.
-                if (i + 1 < text.Length && text[i + 1] == '$') { i += 2; continue; }
-                int mathClose = MathRender.InlineEnd(text, i, ref budget);
-                if (mathClose > i + 1 && info.Table && nextPipe[i + 1] < mathClose) mathClose = -1;
-                if (mathClose > i + 1 && !(linkResume >= 0 && mathClose >= linkResume)) {
-                    string mathSource = text.Substring(i + 1, mathClose - i - 1);
-                    if (info.Table && mathSource.IndexOf("\\|", StringComparison.Ordinal) >= 0) mathSource = mathSource.Replace("\\|", "|");
-                    info.Replacements.Add(new Replacement { Start=i, Length=mathClose + 1 - i, Kind=ReplacementKind.Math, Source=mathSource });
-                    info.MathInline = true;
-                    MathRender.Seen = true;
-                    i = mathClose + 1;
-                    continue;
-                }
-                i++;
-                continue;
-            }
-            if (c == '!' && Matches(text, i, "![")) {
-                // The image's "](" must follow its own label: a later "](" (the next link on
-                // the line) is not this picture's target.
-                int labelEnd = Find(text, "]", i + 2, ref budget);
-                int middle = labelEnd >= 0 && Matches(text, labelEnd, "](") ? labelEnd : -1;
-                int close = middle < 0 ? -1 : ImageEnd(text, middle + 2, ref budget);
-                if (close >= 0 && !(info.Table && nextPipe[i + 2] < close)) {
-                    // A table row gets the same replacement: CellText turns it into one image
-                    // object inside the cell (the projection has no element for a cell), and
-                    // AddTableStops drops it when the span crosses a column separator.
-                    string alt = text.Substring(i + 2, middle - i - 2);
-                    string src = ImageSource(text.Substring(middle + 2, close - middle - 2));
-                    if (info.Table) { alt = UnescapeTablePipes(alt); src = UnescapeTablePipes(src); }
-                    info.Replacements.Add(new Replacement {
-                        Start=i, Length=close + 1 - i, Kind=ReplacementKind.Image,
-                        Label=alt, Source=src
-                    });
-                    i = close + 1;
-                    continue;
-                }
-            }
-            if (c == '[' && i + 2 < text.Length && text[i + 1] == '^' && linkResume < 0) {
-                // Footnote reference [^id]; a definition "[^id]:" stays plain text.
-                int note = Find(text, "]", i + 2, ref budget);
-                if (note > i + 2 && (note + 1 >= text.Length || text[note + 1] != ':') && !(info.Table && nextPipe[i + 2] < note)) {
-                    info.Hide(i, 2);
-                    info.Hide(note, 1);
-                    info.AddStyle(i + 2, note - i - 2, Style.Link | Style.Superscript | Style.HtmlSup, null);/* 2.5.0: drawn at the <sup> height like the definition number */
-                    if (info.Links == null) info.Links = new List<LinkPart>();
-                    info.Links.Add(new LinkPart { Start=i, Length=note + 1 - i, Url="#^" + text.Substring(i + 2, note - i - 2) });
-                    i = note + 1;
-                    continue;
-                }
-            }
-            if (c == '[' && (i == 0 || text[i - 1] != '!') && linkResume < 0) {
-                // Reference link [text][id] (or [text][]): the label stays, "][id]" is hidden.
-                int labelEnd = LinkLabelEnd(text, i, ref budget);
-                if (labelEnd > i + 1 && labelEnd + 1 < text.Length && text[labelEnd + 1] == '[') {
-                    int idEnd = Find(text, "]", labelEnd + 2, ref budget);
-                    if (idEnd >= 0 && !(info.Table && nextPipe[i + 1] < idEnd)) {
-                        info.Hide(i, 1);
-                        info.Hide(labelEnd, idEnd + 1 - labelEnd);
-                        info.AddStyle(i + 1, labelEnd - i - 1, Style.Link, null);
-                        // The host resolves "ref:<id>" against the "[id]: url" definition on click.
-                        string id = text.Substring(labelEnd + 2, idEnd - labelEnd - 2).Trim();
-                        if (id.Length == 0) id = text.Substring(i + 1, labelEnd - i - 1);
-                        if (info.Table) id = UnescapeTablePipes(id);
-                        if (info.Links == null) info.Links = new List<LinkPart>();
-                        info.Links.Add(new LinkPart { Start=i, Length=idEnd + 1 - i, Url="ref:" + id });
-                        // The label keeps its own inline markup; "][id]" is skipped whole.
-                        linkOpens = (int[])opens.Clone();
-                        linkResume = labelEnd; linkSkip = idEnd + 1;
-                        i++;
-                        continue;
-                    }
-                }
-                // The inline link's "](" must follow this label directly. Searching for a later
-                // "](" made a bracketed label swallow the image next to it: "[tip] ![icon](x)"
-                // turned into one link over the image's "](" and the emphasis around the label
-                // was never paired (its markers stayed visible).
-                int middle = labelEnd > i + 1 && Matches(text, labelEnd, "](") ? labelEnd : -1;
-                // The target ends at its matching ")", not the first one: a destination with a
-                // balanced pair ("..._(동음이의)") and a quoted title hold ")" characters of their
-                // own (the same scan an image target uses).
-                int close = middle < 0 ? -1 : ImageEnd(text, middle + 2, ref budget);
-                if (close >= 0 && !(info.Table && nextPipe[i + 1] < close)) {
-                    info.Hide(i, 1);
-                    info.Hide(middle, close + 1 - middle);
-                    info.AddStyle(i + 1, middle - i - 1, Style.Link, null);
-                    if (info.Links == null) info.Links = new List<LinkPart>();
-                    // The optional title ("url \"title\"", "url 'title'", "<url>") is not part of
-                    // the destination, so Ctrl+click opens the URL alone.
-                    string url = ImageSource(text.Substring(middle + 2, close - middle - 2));
-                    if (info.Table) url = UnescapeTablePipes(url);
-                    info.Links.Add(new LinkPart { Start=i, Length=close + 1 - i, Url=url });
-                    // GFM parses the label's inline content ("[**bold**](url)" is bold link
-                    // text). Walk the label here; the hidden "](url)" tail is skipped whole at
-                    // linkResume, and the saved opening state keeps an unclosed marker inside
-                    // the label from pairing with text after the link.
-                    linkOpens = (int[])opens.Clone();
-                    linkResume = middle; linkSkip = close + 1;
-                    i++;
-                    continue;
-                }
-                // A shortcut reference link "[label]" is a link when the document defines that
-                // label ("[label]: url"): GitHub renders the label, not the brackets. The id set
-                // is the session's cached definition scan; before its first scan the text stays
-                // literal, exactly like an undefined id.
-                if (labelEnd > i + 1 &&
-                    (labelEnd + 1 >= text.Length || text[labelEnd + 1] != '(' && text[labelEnd + 1] != '[')) {
-                    string shortcut = ReferenceLabel(text.Substring(i + 1, labelEnd - i - 1));
-                    if (info.Table) shortcut = UnescapeTablePipes(shortcut);
-                    if (shortcut.Length > 0 && !(info.Table && nextPipe[i + 1] < labelEnd) && session != null && session.ReferenceLabelDefined(shortcut)) {
-                        info.Hide(i, 1);
-                        info.Hide(labelEnd, 1);
-                        info.AddStyle(i + 1, labelEnd - i - 1, Style.Link, null);
-                        if (info.Links == null) info.Links = new List<LinkPart>();
-                        info.Links.Add(new LinkPart { Start=i, Length=labelEnd + 1 - i, Url="ref:" + shortcut });
-                        // The label keeps its own inline markup, like every other link label.
-                        linkOpens = (int[])opens.Clone();
-                        linkResume = labelEnd; linkSkip = labelEnd + 1;
-                        i++;
-                        continue;
-                    }
-                }
-            }
-            if (c == '<') {
-                InlineHtml.Tag tag;
-                if (html.TryGetValue(i, out tag) && (linkResume < 0 || tag.CloseEnd <= linkResume) && !(info.Table && nextPipe[i] < tag.CloseEnd)) {
-                    if (tag.Name == "span" || tag.Name == "font") {
-                        string rawTag = text.Substring(i, tag.End - i);
-                        Brush color = SpanColor(rawTag); double em;
-                        double size = SpanSize(rawTag, out em);
-                        if (tag.Name == "font" || color != null || size > 0 || em > 0) {
-                            info.Hide(i, tag.End - i); info.Hide(tag.CloseStart, tag.CloseEnd - tag.CloseStart);
-                            info.AddStyle(tag.End, tag.CloseStart - tag.End, Style.None, color, size, em);
-                            i = tag.End; continue;
-                        }
-                    } else if (tag.Name == "img" || tag.Name == "picture") {
-                        InlineHtml.Tag image = tag.Name == "img" ? tag : InlineHtml.PictureImage(html, tag);
-                        if (image != null) {
-                            string src = InlineHtml.Attribute(text, image, "src");
-                            string alt = InlineHtml.Attribute(text, image, "alt");
-                            if (info.Table) { src = UnescapeTablePipes(src); alt = UnescapeTablePipes(alt); }
-                            info.Replacements.Add(new Replacement { Start=i, Length=tag.CloseEnd - i, Kind=ReplacementKind.Image,
-                                Source=src, Label=alt,
-                                ImageWidth=InlineHtml.Dimension(text, image, "width"), ImageHeight=InlineHtml.Dimension(text, image, "height") });
-                            i = tag.CloseEnd; continue;
-                        }
-                    } else if (tag.Name == "br" || tag.Name == "wbr") {
-                        info.Replacements.Add(new Replacement { Start=i, Length=tag.End - i,
-                            Kind=tag.Name == "br" ? ReplacementKind.LineBreak : ReplacementKind.Glyph, Label="​" });
-                        i = tag.End; continue;
-                    } else {
-                        if (tag.Name == "q") {
-                            info.Replacements.Add(new Replacement { Start=i, Length=tag.End - i, Kind=ReplacementKind.Glyph, Label="“" });
-                            info.Replacements.Add(new Replacement { Start=tag.CloseStart, Length=tag.CloseEnd - tag.CloseStart, Kind=ReplacementKind.Glyph, Label="”" });
-                        } else if (tag.Name == "kbd") {
-                            // The key box's padding is real layout space, one side on each tag, so
-                            // TextTop..TextBottom box grows outside the glyphs (DrawKeyboardRange)
-                            // and the following text starts past it instead of under the box.
-                            info.HidePad(i, tag.End - i, KeyboardPadEm);
-                            info.HidePad(tag.CloseStart, tag.CloseEnd - tag.CloseStart, KeyboardPadEm);
-                        } else {
-                            info.Hide(i, tag.End - i); info.Hide(tag.CloseStart, tag.CloseEnd - tag.CloseStart);
-                        }
-                        Style style = HtmlStyle(tag.Name);
-                        info.AddStyle(tag.End, tag.CloseStart - tag.End, style, null);
-                        if (tag.Name == "a") {
-                            string href = InlineHtml.Attribute(text, tag, "href");
-                            if (info.Table) href = UnescapeTablePipes(href);
-                            if (!string.IsNullOrEmpty(href)) {
-                                if (info.Links == null) info.Links = new List<LinkPart>();
-                                info.Links.Add(new LinkPart { Start=i, Length=tag.CloseEnd - i, Url=href });
-                            }
-                        }
-                        if (tag.Name == "abbr" || tag.Name == "dfn" || tag.Name == "time") {
-                            string hint = InlineHtml.Attribute(text, tag, tag.Name == "time" ? "datetime" : "title");
-                            if (info.Table) hint = UnescapeTablePipes(hint);
-                            if (!string.IsNullOrEmpty(hint)) {
-                                if (info.Hints == null) info.Hints = new List<HintPart>();
-                                info.Hints.Add(new HintPart { Start=tag.End, Length=tag.CloseStart - tag.End, Text=hint });
-                            }
-                        }
-                        // HTML code has the same literal content rule as a Markdown code span.
-                        if (InlineHtml.Code(tag.Name)) {
-                            if (info.Table) {
-                                int contentStart = tag.End;
-                                for (int p = contentStart; p < tag.CloseStart; p++) {
-                                    if (text[p] == '|' && p > contentStart && text[p - 1] == '\\') {
-                                        int bs = 0;
-                                        for (int q = p - 1; q >= contentStart && text[q] == '\\'; q--) bs++;
-                                        if ((bs & 1) == 1) info.Hide(p - 1, 1);
-                                    }
-                                }
-                            }
-                            i = tag.CloseEnd;
-                        } else {
-                            i = tag.End;
-                        }
-                        continue;
-                    }
-                }
-                InlineHtml.Tag literal = InlineHtml.Read(text, i);
-                if (literal != null && !(info.Table && nextPipe[i] < literal.End)) { i = literal.End; continue; }
-                int lineBreak = LineBreakEnd(text, i);
-                if (lineBreak > i) {
-                    // The caret line keeps the raw tag; every other line breaks, like the
-                    // hidden markup around it. Bounded to the tag, never a scan.
-                    info.Replacements.Add(new Replacement { Start=i, Length=lineBreak - i, Kind=ReplacementKind.LineBreak });
-                    i = lineBreak;
-                    continue;
-                }
-                // An HTML comment that closes on this same line is markup, not text (GitHub
-                // hides it). A comment spanning lines is a block this line parser does not
-                // track, so it stays literal like every other raw tag.
-                if (Matches(text, i, "<!--")) {
-                    int comment = Find(text, "-->", i + 4, ref budget);
-                    if (comment >= 0 && !(info.Table && nextPipe[i + 4] < comment)) { info.Hide(i, comment + 3 - i); i = comment + 3; continue; }
-                }
-                // CommonMark angle autolink (<https://…>, <mailto:…>, <a@b.c>): the brackets are
-                // markup, and the target opens like a written link.
-                int autolink = AutolinkEnd(text, i);
-                if (autolink > i && !(info.Table && nextPipe[i + 1] < autolink - 1)) {
-                    string address = text.Substring(i + 1, autolink - i - 2);
-                    if (info.Table) address = UnescapeTablePipes(address);
-                    // An email autolink opens as a mail link (CommonMark's own destination).
-                    if (address.IndexOf(':') < 0) address = "mailto:" + address;
-                    info.Hide(i, 1);
-                    info.Hide(autolink - 1, 1);
-                    info.AddStyle(i + 1, autolink - i - 2, Style.Link, null);
-                    if (info.Links == null) info.Links = new List<LinkPart>();
-                    info.Links.Add(new LinkPart { Start=i, Length=autolink - i, Url=address });
-                    i = autolink;
-                    continue;
-                }
-            }
-            // An emoji shortcode ":name:" draws its character (Basic and Live off the caret line;
-            // a revealed caret line keeps the source like every other marker). Inline code,
-            // fenced code, front matter, link destinations and HTML tag attributes are skipped
-            // above, and the flank rule in MarkdownPlainText.EmojiAt keeps a word or URL literal.
-            if (c == ':') {
-                int emojiEnd;
-                if (MarkdownPlainText.EmojiAt(text, i, out emojiEnd)) {
-                    info.Replacements.Add(new Replacement { Start=i, Length=emojiEnd - i, Kind=ReplacementKind.Glyph,
-                        Label=EmojiShortcodes.Lookup(text.Substring(i + 1, emojiEnd - i - 2)), Emoji=true });
-                    i = emojiEnd;
-                    continue;
-                }
-            }
-            if (info.Table && c == '|') {
-                for (int t = 0; t < opens.Length; t++) opens[t] = -1;
-                i++;
-                continue;
-            }
-            int kind = -1;
-            for (int t = 0; t < tokens.Length; t++) if (Matches(text, i, tokens[t])) { kind = t; break; }
-            if (kind < 0) { i++; continue; }
-            int length = tokens[kind].Length;
-            if (c == '_' && i > 0 && i + length < text.Length && char.IsLetterOrDigit(text[i - 1]) && char.IsLetterOrDigit(text[i + length])) { i += length; continue; }
-            if (opens[kind] < 0) {
-                if (i + length < text.Length && !char.IsWhiteSpace(text[i + length])) opens[kind] = i;
-            } else if (i > opens[kind] + length && !char.IsWhiteSpace(text[i - 1])) {
-                int open = opens[kind];
-                info.Hide(open, length);
-                info.Hide(i, length);
-                info.AddStyle(open + length, i - open - length, styles[kind], null);
-                opens[kind] = -1;
-            }
-            i += length;
-        }
+        ParseInlineCore(info, info.Text, start, info.Table, session, null, 0, false, true, -1);
     }
 
     internal static Style HtmlStyle(string name) {
@@ -13839,6 +14328,7 @@ internal static partial class MarkdownLivePreview {
             if (info.MathCount > 0) session.PrepareMath(line, !raw);
             // A mermaid block does the same once its diagram is ready (nothing runs without one).
             if (info.Mermaid || session.MermaidBlockCount > 0) session.PrepareMermaid(line, info);
+            if (info.HtmlTable || session.HtmlTableBlockCount > 0) session.PrepareHtmlTable(line, info);
             // A line drawn as nothing at all: a table delimiter row, a setext underline, or a
             // reference definition line while the caret is elsewhere (no-reveal mode).
             bool hiddenLine = (info.Delimiter || info.SetextUnderline>0) && !raw;
@@ -13885,6 +14375,7 @@ internal static partial class MarkdownLivePreview {
         // line's start stop, so caret and hit-testing stay on the visible text.
         internal static bool AlignOrIndent(Session session, DocumentLine line, LineInfo info) {
             return (info.HtmlAlign > 0 || info.HtmlIndentEm > 0) && !info.HtmlTagLine && !info.Code && !info.Table && !info.Delimiter &&
+                (!info.HtmlTable || !session.HtmlTableCanShow(line)) &&
                 info.SetextUnderline == 0 && !info.RefDefinition && info.MathCount == 0 && info.MathRemaining == 0 &&
                 line.Length > 0 && !session.Raw(line);
         }
@@ -13993,6 +14484,7 @@ internal static partial class MarkdownLivePreview {
                     return line.EndOffset;
                 return stop;
             }
+            if (info.HtmlTable && startOffset <= line.Offset && session.HtmlTableCanShow(line)) return line.Offset;
             while (index < info.Replacements.Count && line.Offset + info.Replacements[index].Start < startOffset) index++;
             int next = index < info.Replacements.Count ? line.Offset + info.Replacements[index].Start : -1;
             // A folded setext underline joins the heading line (see ConstructElement): the
@@ -14037,6 +14529,11 @@ internal static partial class MarkdownLivePreview {
             // line keeps the zero height its strut reported. The caret line is never here.
             if(!raw && info.RefDefinition && session.HideReference(info, line))return new InvisibleElement(line.Length,0);
             if (info.Row!=null) return new TableRowElement(info,info.Row);
+            if (!raw && info.HtmlTable && offset == line.Offset) {
+                HtmlTableElement htmlTable = session.HtmlTableCreateElement(line);
+                if (htmlTable != null) return htmlTable;
+                if (index >= info.Replacements.Count || line.Offset + info.Replacements[index].Start > offset) return null;
+            }
             if (raw) {
                 RawStop stop = rawStops[index++];
                 if (stop.ListPrefix) {
@@ -14053,6 +14550,7 @@ internal static partial class MarkdownLivePreview {
                 }
                 return new RawImageElement(session.ImageObject(stop.Image));
             }
+            if (index >= info.Replacements.Count) return null;
             Replacement replacement = info.Replacements[index++];
             // Stage 3a: on a line whose leading markup is hidden, the leading run has no caret
             // stop of its own. Only the no-reveal mode takes part; the raw reveal keeps every
@@ -14525,6 +15023,8 @@ internal static partial class MarkdownLivePreview {
         public override TextRun CreateTextRun(int column, ITextRunConstructionContext context) { return new MarkerRun(TextRunProperties, width, label, right, number); }
     }
     internal sealed class MarkerRun : InvisibleRun {
+        // 2.6.0: a fixed family, so one Typeface serves every bullet (it was created per run).
+        static readonly Typeface DiscFace = new Typeface("Wingdings");
         readonly FormattedText text;
         readonly double width;
         readonly bool right;
@@ -14535,7 +15035,7 @@ internal static partial class MarkdownLivePreview {
             long started=System.Diagnostics.Stopwatch.GetTimestamp();
             bool disc=label=="•";
             text = new FormattedText(disc ? "\u009f" : label, properties.CultureInfo, FlowDirection.LeftToRight,
-                disc ? new Typeface("Wingdings") : properties.Typeface, properties.FontRenderingEmSize, properties.ForegroundBrush);
+                disc ? DiscFace : properties.Typeface, properties.FontRenderingEmSize, properties.ForegroundBrush);
             DiagMarkers++; DiagMarkerTicks+=System.Diagnostics.Stopwatch.GetTimestamp()-started;
             // Keep FlowDocument's .75em marker/body gap, but fit the ink inside
             // TextView's clip. The shared 1..999 slot also applies on revealed lines;
@@ -14992,28 +15492,22 @@ internal static partial class MarkdownLivePreview {
             return hoverBrush;
         }
         // The copy button of the fenced block the pointer is over: a 16 px icon at the top-right of
-        // the block's first content row (inset 6 px), the Hover square (22 x 22) under the pointer,
-        // and the check mark the icon holds for 1.2 s after a copy. Background layer only, so the
-        // button is never part of printing, HTML export or TXT conversion.
+        // the block's opening fence row (inset 6 px; Session.CodeCopyIconRect says why that row),
+        // the Hover square (22 x 22) under the pointer, and the check mark the icon holds for 1.2 s
+        // after a copy. Background layer only, so the button is never part of printing, HTML export
+        // or TXT conversion.
         void DrawCodeCopy(TextView textView, DrawingContext drawingContext, double width) {
             int opener = session.CodeCopyOpener;
             if (opener <= 0) return;
-            int firstContent = opener + 1;
-            VisualLine row = null;
-            foreach (VisualLine line in textView.VisualLines) {
-                if (!line.IsDisposed && line.FirstDocumentLine.LineNumber == firstContent) { row = line; break; }
-            }
-            if (row == null) return;
-            double top = row.VisualTop - textView.VerticalOffset;
-            Rect iconBox = new Rect(width - 6 - 16, top + 6, 16, 16);
-            Rect square = new Rect(iconBox.X - 3, iconBox.Y - 3, 22, 22);
+            Rect iconBox, square;
+            if (!session.CodeCopyGeometry(opener, width, out iconBox, out square)) return;
             if (session.CodeCopyOnIcon) {
                 Brush hover = HoverBrush();
                 if (hover != null) drawingContext.DrawRoundedRectangle(hover, null, square, 4, 4);
             }
             Geometry glyph = session.CodeCopyCheck ? CopyCheckGeometry : CopyIconGeometry;
             drawingContext.PushTransform(new TranslateTransform(iconBox.X, iconBox.Y));
-            drawingContext.PushTransform(new ScaleTransform(16 / 24.0, 16 / 24.0));
+            drawingContext.PushTransform(new ScaleTransform(iconBox.Width / 24.0, iconBox.Height / 24.0));
             drawingContext.DrawGeometry(null, copyPen, glyph);
             drawingContext.Pop();
             drawingContext.Pop();
@@ -15126,8 +15620,12 @@ internal static partial class MarkdownLivePreview {
                 LineInfo info = session.Info(line.FirstDocumentLine);
                 double y = line.VisualTop - textView.VerticalOffset;
                 if (info.Code) {
+                    // Two blocks with no blank line between them (closing fence, then the next opening
+                    // fence) would read as one shaded box: the opening row leaves a strip at its top
+                    // unshaded so the boundary shows (user 11-29). The blocks stay two, as in the source.
+                    double gap = session.CodeOpenerGap(line);
                     // A drawn mermaid diagram sits on the page, not on the code block shade.
-                    if (!info.Mermaid || session.MermaidFoldedPicture(line.FirstDocumentLine) == null) drawingContext.DrawRectangle(session.Colors.Code, null, new Rect(0, y, width, line.Height));
+                    if (!info.Mermaid || session.MermaidFoldedPicture(line.FirstDocumentLine) == null) drawingContext.DrawRectangle(session.Colors.Code, null, new Rect(0, y + gap, width, Math.Max(0, line.Height - gap)));
                 }
                 // Front matter shares the code block's shade, lighter (60% of the same brush).
                 else if (info.FrontMatter) {
@@ -15160,13 +15658,13 @@ internal static partial class MarkdownLivePreview {
                 }
                 // Block HTML containers: <blockquote> content keeps the quote's bar and its
                 // 0.9 em indent; <details> content gets the thinner muted group bar.
-                if (info.HtmlQuote > 0 && !raw) {
+                if (info.HtmlQuote > 0 && !raw && (!info.HtmlTable || !session.HtmlTableCanShow(line.FirstDocumentLine))) {
                     for (int bar = 0; bar < info.HtmlQuote; bar++) {
                         double x = session.Options.FontSize * (0.9 * bar + 0.23) - textView.HorizontalOffset;
                         drawingContext.DrawLine(quote, new Point(x, y), new Point(x, y + line.Height));
                     }
                 }
-                if (info.HtmlDetailDepth > 0 && !raw) {
+                if (info.HtmlDetailDepth > 0 && !raw && (!info.HtmlTable || !session.HtmlTableCanShow(line.FirstDocumentLine))) {
                     for (int bar = 0; bar < info.HtmlDetailDepth; bar++) {
                         double x = session.Options.FontSize * (0.9 * (info.HtmlQuote + bar) + 0.23) - textView.HorizontalOffset;
                         drawingContext.DrawLine(detailsBar, new Point(x, y), new Point(x, y + line.Height));

@@ -35,6 +35,7 @@ internal static class UiFixProbe {
         Progress("start");
         var report=new StringBuilder();
         report.Append("# UiFixProbe\n\n- Timestamp: ").Append(DateTime.Now.ToString("o",System.Globalization.CultureInfo.InvariantCulture)).Append('\n');
+        oldWaitMs=0;actualWaitMs=0;keptWaitMs=0;
         bool all=true;
         if(Application.Current==null)new Application {ShutdownMode=ShutdownMode.OnExplicitShutdown};
         /* The app always runs its async UI work inside a dispatcher operation; this probe is called
@@ -62,11 +63,11 @@ internal static class UiFixProbe {
                 Progress("a1-window-made");
                 Call(tabsOn,"SetOpenInTabs",true);
                 tabsOn.LoadFile(markdown);
-                Pump(800);
+                WaitUntil(delegate{var ed=FieldValue<SourceEditor>(tabsOn,"source");return tabsOn.OpenDocumentCount==1&&ed!=null&&ed.Document.TextLength>0;},800,"a1 markdown load",ref all,report);
                 Progress("a1-loaded");
                 Check(ref all,report,"a1 one document before the help open",tabsOn.OpenDocumentCount==1,"documents="+tabsOn.OpenDocumentCount);
                 Call(tabsOn,"OpenAppUsage");
-                Pump(1600);
+                WaitUntil(delegate{var tabs=TabControlOf(tabsOn);return tabsOn.OpenDocumentCount>=2&&tabsOn.ContainsFile(help)&&tabs!=null&&tabs.Visibility==Visibility.Visible&&tabs.ActualHeight>=24&&tabs.Items.Count==tabsOn.OpenDocumentCount;},1600,"a1 help opened as second tab",ref all,report);
                 Progress("a1-opened");
                 int count=tabsOn.OpenDocumentCount;
                 Check(ref all,report,"a1 help opened as a second tab in the same window",count>=2&&tabsOn.ContainsFile(help),"documents="+count+" helpInWindow="+tabsOn.ContainsFile(help));
@@ -77,23 +78,19 @@ internal static class UiFixProbe {
                 MainWindow tabsOff=NewWindow();
                 Call(tabsOff,"SetOpenInTabs",false);
                 tabsOff.LoadFile(markdown);
-                Pump(800);
+                WaitUntil(delegate{var tabs=TabControlOf(tabsOff);return tabsOff.OpenDocumentCount==1&&tabs!=null&&tabs.Visibility==Visibility.Collapsed;},800,"a2 markdown load",ref all,report);
                 Progress("a2-loaded");
                 Check(ref all,report,"a2 one document with the option off",tabsOff.OpenDocumentCount==1&&TabControlOf(tabsOff).Visibility==Visibility.Collapsed,"documents="+tabsOff.OpenDocumentCount+" visibility="+TabControlOf(tabsOff).Visibility);
                 Call(tabsOff,"OpenAppUsage");
-                Pump(1800);
-                MainWindow helpWindow=null;
-                foreach(Window candidate in Application.Current.Windows){
-                    var editor=candidate as MainWindow;
-                    if(editor!=null&&!Object.ReferenceEquals(editor,tabsOff)&&editor.ContainsFile(help))helpWindow=editor;
-                }
+                WaitUntil(delegate{return FindHelpWindow(tabsOff,help)!=null;},1800,"a2 help opened in own window",ref all,report);
+                MainWindow helpWindow=FindHelpWindow(tabsOff,help);
                 Check(ref all,report,"a2 option off opens the help in its own window",helpWindow!=null&&tabsOff.OpenDocumentCount==1,"helpWindow="+(helpWindow!=null)+" documentsInFirst="+tabsOff.OpenDocumentCount);
                 CheckStrip(ref all,report,"a2 first",tabsOff);
                 if(helpWindow!=null)CheckStrip(ref all,report,"a2 help",helpWindow);
 
                 // a3: the invariant behind the async open - a second document in an option-off window shows the strip.
                 Call(tabsOff,"CreateTab");
-                Pump(400);
+                WaitUntil(delegate{var tabs=TabControlOf(tabsOff);return tabsOff.OpenDocumentCount==2&&tabs!=null&&tabs.Visibility==Visibility.Visible&&tabs.ActualHeight>=24&&tabs.Items.Count==2;},400,"a3 second tab strip visible",ref all,report);
                 Check(ref all,report,"a3 second document in an option-off window",tabsOff.OpenDocumentCount==2,"documents="+tabsOff.OpenDocumentCount);
                 Check(ref all,report,"a3 strip is visible with the option off",TabControlOf(tabsOff).Visibility==Visibility.Visible,"visibility="+TabControlOf(tabsOff).Visibility);
                 CheckStrip(ref all,report,"a3",tabsOff);
@@ -102,7 +99,7 @@ internal static class UiFixProbe {
                 var documents=(IList)FieldOf(tabsOff,"documents");
                 object last=documents[documents.Count-1];
                 Call(tabsOff,"CloseTab",last);
-                Pump(500);
+                WaitUntil(delegate{var tabs=TabControlOf(tabsOff);return tabsOff.OpenDocumentCount==1&&tabs!=null&&tabs.Visibility==Visibility.Collapsed;},500,"a4 tab strip collapsed",ref all,report);
                 Check(ref all,report,"a4 one document after closing the second tab",tabsOff.OpenDocumentCount==1,"documents="+tabsOff.OpenDocumentCount);
                 Check(ref all,report,"a4 strip collapses for a single option-off document",TabControlOf(tabsOff).Visibility==Visibility.Collapsed,"visibility="+TabControlOf(tabsOff).Visibility);
             }
@@ -111,15 +108,15 @@ internal static class UiFixProbe {
             // b: the find field during a Korean composition.
             MainWindow findWindow=NewWindow();
             findWindow.LoadFile(plain);
-            Pump(800);
+            WaitUntil(delegate{var ed=FieldValue<SourceEditor>(findWindow,"source");return findWindow.OpenDocumentCount==1&&ed!=null&&ed.Document.TextLength>0;},800,"b plain load",ref all,report);
             Call(findWindow,"ShowSearch");
-            Pump(500);
+            WaitUntil(delegate{var q=FieldOf(findWindow,"query") as TextBox;return q!=null&&q.IsVisible;},500,"b ShowSearch visible",ref all,report);
             TextBox box=(TextBox)FieldOf(findWindow,"query");
             Check(ref all,report,"b0 find field exists",box!=null,"box="+(box!=null));
             if(box!=null){
                 box.Text="목";
                 box.CaretIndex=box.Text.Length;
-                Pump(600);
+                WaitUntil(delegate{var th=FieldValue<SearchHighlight>(findWindow,"sourceHighlight");return Total(CountOf(findWindow))=="2"&&th!=null&&th.GeometryCount>=2;},600,"b1 committed syllable search",ref all,report);
                 string before=CountOf(findWindow);
                 Check(ref all,report,"b1 count for the committed first syllable",Total(before)=="2","count="+before+" text="+box.Text);
                 SearchHighlight typingHighlight=FieldValue<SearchHighlight>(findWindow,"sourceHighlight");
@@ -129,14 +126,14 @@ internal static class UiFixProbe {
                 Check(ref all,report,"b1 every visible match is highlighted while typing",typingExtras==2&&typingRects>=2&&typingStart<0,"extras="+typingExtras+" rectangles="+typingRects+" currentStart="+typingStart);
                 Progress("b1-checked");
                 Raise(box,TextCompositionManager.PreviewTextInputStartEvent,"록");
-                Pump(700);
+                WaitUntil(delegate{return Total(CountOf(findWindow))=="1";},700,"b2 composing StartEvent search",ref all,report);
                 Check(ref all,report,"b2 composing syllable is not in the field text",box.Text=="목","text="+box.Text);
                 string composingQuery=(string)Call(findWindow,"QueryText");
                 Check(ref all,report,"b2 query text holds the composing syllable",String.Equals(composingQuery,"목록"),"query="+composingQuery);
                 string composing=CountOf(findWindow);
                 Check(ref all,report,"b2 count follows the composing text before commit",Total(composing)=="1","count="+composing);
                 Raise(box,TextCompositionManager.PreviewTextInputUpdateEvent,"록");
-                Pump(700);
+                WaitUntil(delegate{var t=FieldValue<DispatcherTimer>(findWindow,"searchRefreshTimer");var ch=FieldValue<SearchHighlight>(findWindow,"sourceHighlight");return (t==null||!t.IsEnabled)&&Total(CountOf(findWindow))=="1"&&ch!=null&&ch.GeometryCount>=1;},700,"b2 composing UpdateEvent highlight",ref all,report);
                 string updated=CountOf(findWindow);
                 Check(ref all,report,"b2 update keeps the count on the composed word",Total(updated)=="1"&&box.Text=="목","count="+updated+" text="+box.Text);
                 SearchHighlight composingHighlight=FieldValue<SearchHighlight>(findWindow,"sourceHighlight");
@@ -145,7 +142,7 @@ internal static class UiFixProbe {
                 int composingStart=composingHighlight==null?-2:composingHighlight.SourceStart;
                 Check(ref all,report,"b2 composing matches are highlighted before commit",composingExtras==1&&composingRects>=1&&composingStart<0,"extras="+composingExtras+" rectangles="+composingRects+" currentStart="+composingStart);
                 Call(findWindow,"Find");
-                Pump(600);
+                WaitUntil(delegate{return CountOf(findWindow).StartsWith("1 / ",StringComparison.Ordinal);},600,"b3 Find current match",ref all,report);
                 string found=CountOf(findWindow);
                 SearchHighlight highlight=FieldValue<SearchHighlight>(findWindow,"sourceHighlight");
                 if(highlight==null)highlight=FieldValue<SearchHighlight>(findWindow,"bodyHighlight");
@@ -154,7 +151,7 @@ internal static class UiFixProbe {
                 Check(ref all,report,"b3 find selects the composed match",found.StartsWith("1 / ",StringComparison.Ordinal)&&Total(found)=="1","count="+found);
                 Check(ref all,report,"b3 highlight covers the composed match",length==2&&rectangles>=1,"sourceLength="+length+" rectangles="+rectangles);
                 box.Text="목록";
-                Pump(600);
+                WaitUntil(delegate{var t=FieldValue<DispatcherTimer>(findWindow,"searchRefreshTimer");string comp=FieldOf(findWindow,"searchComposing") as string;return (t==null||!t.IsEnabled)&&String.IsNullOrEmpty(comp)&&Total(CountOf(findWindow))=="1";},600,"b4 committed word search",ref all,report);
                 string committed=(string)Call(findWindow,"QueryText");
                 Check(ref all,report,"b4 commit keeps one copy of the word",String.Equals(committed,"목록"),"query="+committed);
                 Check(ref all,report,"b4 committed count is unchanged",Total(CountOf(findWindow))=="1","count="+CountOf(findWindow));
@@ -163,7 +160,7 @@ internal static class UiFixProbe {
                 FieldSet(findWindow,"searchComposing","");FieldSet(findWindow,"searchComposingStart",-1);
                 Check(ref all,report,"b5 committed characters are not added twice",String.Equals(guarded,"목록"),"query="+guarded);
                 box.Text="목";box.CaretIndex=box.Text.Length;
-                Pump(500);
+                WaitUntil(delegate{return Total(CountOf(findWindow))=="2";},500,"b5 reset query to 목",ref all,report);
                 FieldSet(findWindow,"searchComposing","록");FieldSet(findWindow,"searchComposingStart",1);
                 string inserted=(string)Call(findWindow,"QueryText");
                 FieldSet(findWindow,"searchComposing","");FieldSet(findWindow,"searchComposingStart",-1);
@@ -222,6 +219,7 @@ internal static class UiFixProbe {
             }
             System.Threading.SynchronizationContext.SetSynchronizationContext(previousContext);
         }
+        report.Append("\nWait summary: oldFixed=").Append(oldWaitMs).Append(" ms, actual=").Append(actualWaitMs).Append(" ms, keptFixed=").Append(keptWaitMs).Append(" ms\n");
         File.WriteAllText(Path.Combine(dir,"uifix-report.txt"),report.ToString(),new UTF8Encoding(false));
         if(all){
             File.WriteAllText(passPath,"uifix-probe PASS\n"+DateTime.Now.ToString("o",System.Globalization.CultureInfo.InvariantCulture)+"\n",new UTF8Encoding(false));
@@ -231,7 +229,8 @@ internal static class UiFixProbe {
         return 1;
     }
     static void VerifyCompositionCommands(MainWindow window,TextBox box,ref bool all,StringBuilder report){
-        Call(window,"SetText","목록 목");Call(window,"ShowReplace");Pump(300);
+        Call(window,"SetText","목록 목");Call(window,"ShowReplace");
+        WaitUntil(delegate{var sh=FieldValue<Border>(window,"searchHost");var rr=FieldValue<StackPanel>(window,"replaceRow");return sh!=null&&sh.Visibility==Visibility.Visible&&rr!=null&&rr.Visibility==Visibility.Visible;},300,"review5 ShowReplace visible",ref all,report);
         var source=(SourceEditor)FieldOf(window,"source");
         box.Text="";box.CaretIndex=0;
         FieldSet(window,"searchComposing","목");FieldSet(window,"searchComposingStart",0);
@@ -292,14 +291,18 @@ internal static class UiFixProbe {
         // now abandons it when no composition string is left in the context.
         Call(window,"SetText","가나다");
         source.Select(0,0);
-        Call(window,"ShowSearch");Pump(300);
+        Call(window,"ShowSearch");
+        WaitUntil(delegate{var sh=FieldValue<Border>(window,"searchHost");return sh!=null&&sh.Visibility==Visibility.Visible;},300,"review5 ShowSearch visible",ref all,report);
         source.SimulateImeComposition();
-        Call(window,"CloseSearch");Pump(300);
+        Call(window,"CloseSearch");
+        WaitUntil(delegate{var sh=FieldValue<Border>(window,"searchHost");return sh!=null&&sh.Visibility!=Visibility.Visible;},300,"review5 CloseSearch hidden",ref all,report);
         bool free=!source.ImeBusy&&!(bool)Call(window,"CompositionOwnsStore");
         source.Select(0,0);
-        source.SelectedText="z";Pump(200);
+        source.SelectedText="z";
+        WaitUntil(delegate{return source.Text=="z가나다";},200,"review5 insert z",ref all,report);
         string dirty=source.Text;
-        Call(window,"Undo");Pump(300);
+        Call(window,"Undo");
+        WaitUntil(delegate{return source.Text=="가나다";},300,"review5 undo z",ref all,report);
         Check(ref all,report,"review5 find close drops the field's IME latch and undo runs",
             free&&dirty=="z가나다"&&source.Text=="가나다",
             "free="+free+", typed=["+dirty+"], after undo=["+source.Text+"]");
@@ -312,37 +315,44 @@ internal static class UiFixProbe {
         Progress("bh-start");
         MainWindow window=NewWindow();
         try{
-            window.SetText("alpha beta\nalpha\n");window.SetMode(true);Pump(800);
-            Call(window,"ShowReplace");Pump(600);
+            window.SetText("alpha beta\nalpha\n");window.SetMode(true);
+            WaitUntil(delegate{var ed=FieldValue<SourceEditor>(window,"source");return ed!=null&&!ed.IsReadOnly&&ed.Text=="alpha beta\nalpha\n";},800,"bh initial SetText+SetMode",ref all,report);
+            Call(window,"ShowReplace");
             var host=FieldValue<Border>(window,"searchHost");
             var queryBox=FieldValue<TextBox>(window,"query");
             var entry=FieldValue<TextBox>(window,"replacement");
             var one=FieldValue<Button>(window,"replaceOneButton");
             var replaceAll=FieldValue<Button>(window,"replaceAllButton");
             var matchCaseBox=FieldValue<CheckBox>(window,"matchCase");
-            if(queryBox!=null){queryBox.Text="alpha";Pump(600);}
+            var row=FieldValue<StackPanel>(window,"replaceRow");
+            WaitUntil(delegate{return host!=null&&host.Visibility==Visibility.Visible&&row!=null&&row.Visibility==Visibility.Visible;},600,"bh ShowReplace visible",ref all,report);
+            if(queryBox!=null){queryBox.Text="alpha";WaitUntil(delegate{return replaceAll!=null&&replaceAll.IsEnabled&&Total(CountOf(window))=="2";},600,"bh query alpha ready",ref all,report);}
             /* h1: Aa must not be a stop for the keyboard. Focus() is the claim a mouse click makes on a
                focusable button; it has to fail while the field keeps the keyboard, and the IsChecked
                handler must not move the focus either. */
             if(matchCaseBox!=null&&queryBox!=null){
-                window.Activate();Pump(300);
-                queryBox.Focus();Keyboard.Focus(queryBox);Pump(300);
+                window.Activate();Pump();
+                queryBox.Focus();Keyboard.Focus(queryBox);
+                WaitUntil(delegate{return queryBox.IsKeyboardFocusWithin;},300,"bh16 queryBox keyboard focus",ref all,report);
                 bool inQuery=queryBox.IsKeyboardFocusWithin;
                 bool claimed=matchCaseBox.Focus();
-                Pump(200);
+                KeptPump(200);
                 bool afterClaim=queryBox.IsKeyboardFocusWithin;
-                matchCaseBox.IsChecked=true;Pump(400);
+                matchCaseBox.IsChecked=true;KeptPump(400);
                 bool afterToggle=queryBox.IsKeyboardFocusWithin;
                 Check(ref all,report,"bh16 Aa is not a focus target and the query keeps the keyboard",
                     !matchCaseBox.Focusable&&inQuery&&!claimed&&afterClaim&&afterToggle&&!matchCaseBox.IsKeyboardFocusWithin,
                     "focusable="+matchCaseBox.Focusable+" inQuery="+inQuery+" claimed="+claimed+" afterClaim="+afterClaim+" afterToggle="+afterToggle+" aaFocus="+matchCaseBox.IsKeyboardFocusWithin);
-                matchCaseBox.IsChecked=false;Pump(300);
+                matchCaseBox.IsChecked=false;
+                WaitUntil(delegate{return matchCaseBox.IsChecked==false;},300,"bh16 matchCase unchecked",ref all,report);
             }
             /* h2: Escape with the table size grid open over the bar - the grid goes, the bar stays. */
-            Call(window,"OpenTablePicker");Pump(800);
+            Call(window,"OpenTablePicker");
+            WaitUntil(delegate{var p=FieldValue<ContextMenu>(window,"tablePickerMenu");return p!=null&&p.IsOpen;},800,"bh22 table picker open",ref all,report);
             var picker=FieldValue<ContextMenu>(window,"tablePickerMenu");
             bool pickerOpened=picker!=null&&picker.IsOpen;
-            RaiseKey(window,window,Key.Escape);Pump(600);
+            RaiseKey(window,window,Key.Escape);
+            WaitUntil(delegate{return picker!=null&&!picker.IsOpen;},600,"bh22 table picker closed on Escape",ref all,report);
             Check(ref all,report,"bh22 Escape closes the table grid and keeps the find bar",
                 pickerOpened&&picker!=null&&!picker.IsOpen&&host!=null&&host.Visibility==Visibility.Visible,
                 "opened="+pickerOpened+" grid="+(picker!=null&&picker.IsOpen)+" bar="+(host==null?"missing":host.Visibility.ToString()));
@@ -350,24 +360,26 @@ internal static class UiFixProbe {
             var palette=FieldValue<Popup>(window,"colorPopup");
             bool paletteOpened=false;
             if(palette!=null){
-                try{palette.IsOpen=true;Pump(400);paletteOpened=palette.IsOpen;}
+                try{palette.IsOpen=true;WaitUntil(delegate{return palette.IsOpen;},400,"bh22 color palette open",ref all,report);paletteOpened=palette.IsOpen;}
                 catch(Exception failure){paletteOpened=false;report.Append("palette open failed: ").Append(OneLine(failure.Message)).Append('\n');}
             }
-            RaiseKey(window,window,Key.Escape);Pump(500);
+            RaiseKey(window,window,Key.Escape);
+            WaitUntil(delegate{return palette==null||!palette.IsOpen;},500,"bh22 color palette closed on Escape",ref all,report);
             Check(ref all,report,"bh22 Escape closes the colour palette and keeps the find bar",
                 paletteOpened&&palette!=null&&!palette.IsOpen&&host!=null&&host.Visibility==Visibility.Visible,
                 "opened="+paletteOpened+" palette="+(palette!=null&&palette.IsOpen)+" bar="+(host==null?"missing":host.Visibility.ToString()));
             /* h4: with nothing open the same key still closes the bar. */
-            RaiseKey(window,window,Key.Escape);Pump(600);
+            RaiseKey(window,window,Key.Escape);
+            WaitUntil(delegate{return host!=null&&host.Visibility==Visibility.Collapsed;},600,"bh22 find bar closed on Escape",ref all,report);
             Check(ref all,report,"bh22 Escape with no popup still closes the find bar",host!=null&&host.Visibility==Visibility.Collapsed,"bar="+(host==null?"missing":host.Visibility.ToString()));
             /* h5: the 360 px minimum window. The row has to wrap rather than run past the right edge:
                both buttons fully inside the content, enabled for the "alpha" matches, and not sitting on
                top of the replace field. */
-            Call(window,"ShowReplace");Pump(500);
-            window.Width=360;window.UpdateLayout();Pump(900);
-            window.UpdateLayout();Pump(300);
+            Call(window,"ShowReplace");
+            WaitUntil(delegate{return host!=null&&host.Visibility==Visibility.Visible&&row!=null&&row.Visibility==Visibility.Visible;},500,"bh10 ShowReplace reopened",ref all,report);
+            window.Width=360;window.UpdateLayout();
             var root=window.Content as FrameworkElement;
-            var row=FieldValue<StackPanel>(window,"replaceRow");
+            WaitUntil(delegate{window.UpdateLayout();return root!=null&&root.ActualWidth>0&&root.ActualWidth<=365&&replaceAll!=null&&replaceAll.IsVisible&&replaceAll.ActualWidth>0&&row!=null&&row.ActualWidth>0;},1200,"bh10 360px layout settled",ref all,report);
             bool barOpen=host!=null&&host.Visibility==Visibility.Visible&&row!=null&&row.Visibility==Visibility.Visible;
             Check(ref all,report,"bh10 the replace row opens in a 360 px window",barOpen,
                 "bar="+(host==null?"missing":host.Visibility.ToString())+" row="+(row==null?"missing":row.Visibility.ToString())+" width="+window.ActualWidth.ToString("0")+" content="+(root==null?-1:root.ActualWidth).ToString("0"));
@@ -411,6 +423,7 @@ internal static class UiFixProbe {
         MainWindow window=NewWindow();
         bool oldHide=(bool)typeof(MainWindow).GetField("hideMarkers",Members).GetValue(null);
         try{
+            Call(window,"EnsureSearchBuilt");
             var source=(SourceEditor)FieldOf(window,"source");
             var box=(TextBox)FieldOf(window,"query");
             var field=(TextBox)FieldOf(window,"replacement");
@@ -424,65 +437,94 @@ internal static class UiFixProbe {
                 string mode=hide?" (basic)":" (live)";
                 typeof(MainWindow).GetField("hideMarkers",Members).SetValue(null,hide);
                 // W1: replace one writes "\|" into the cell.
-                window.SetText(table);window.SetMode(true);Pump(400);
-                Call(window,"ShowReplace");Pump(300);
-                box.Text="alpha";box.CaretIndex=box.Text.Length;Pump(400);
+                window.SetText(table);window.SetMode(true);
+                WaitUntil(delegate{return source.Text==table&&!source.IsReadOnly;},400,"f1 table SetText",ref all,report);
+                Call(window,"ShowReplace");
+                WaitUntil(delegate{var sh=FieldValue<Border>(window,"searchHost");var rr=FieldValue<StackPanel>(window,"replaceRow");return sh!=null&&sh.Visibility==Visibility.Visible&&rr!=null&&rr.Visibility==Visibility.Visible;},300,"f1 ShowReplace",ref all,report);
+                box.Text="alpha";box.CaretIndex=box.Text.Length;
+                WaitUntil(delegate{return Total(CountOf(window))=="1";},400,"f1 query alpha 1",ref all,report);
                 field.Text="A|B";
-                source.Select(0,0);Call(window,"Find");Pump(300);
-                Call(window,"ReplaceOne");Pump(400);
+                source.Select(0,0);Call(window,"Find");
+                WaitUntil(delegate{return CountOf(window)=="1 / 1";},300,"f1 Find 1/1",ref all,report);
+                Call(window,"ReplaceOne");
+                WaitUntil(delegate{return source.Text==tableEscaped;},400,"f1 ReplaceOne escaped",ref all,report);
                 Check(ref all,report,"f1 table cell replace-one escapes the pipe"+mode,source.Text==tableEscaped,"text=["+OneLine(source.Text)+"]");
-                Call(window,"Undo");Pump(300);
+                Call(window,"Undo");
+                WaitUntil(delegate{return source.Text==table;},300,"f1 Undo table",ref all,report);
                 Check(ref all,report,"f1 table replace-one is one undo step"+mode,source.Text==table,"text=["+OneLine(source.Text)+"]");
                 // W1: replace all escapes every cell and stays one undo step.
-                window.SetText(tableTwo);window.SetMode(true);Pump(400);
-                box.Text="alpha";box.CaretIndex=box.Text.Length;Pump(400);
+                window.SetText(tableTwo);window.SetMode(true);
+                WaitUntil(delegate{return source.Text==tableTwo&&!source.IsReadOnly;},400,"f1 tableTwo SetText",ref all,report);
+                box.Text="alpha";box.CaretIndex=box.Text.Length;
+                WaitUntil(delegate{return Total(CountOf(window))=="2";},400,"f1 query alpha 2",ref all,report);
                 field.Text="A|B";
-                Call(window,"ReplaceAll");Pump(500);
+                Call(window,"ReplaceAll");
+                WaitUntil(delegate{return source.Text==tableTwoEscaped;},500,"f1 ReplaceAll escaped",ref all,report);
                 Check(ref all,report,"f1 table cells replace-all escapes every pipe"+mode,source.Text==tableTwoEscaped,"text=["+OneLine(source.Text)+"]");
-                Call(window,"Undo");Pump(300);
+                Call(window,"Undo");
+                WaitUntil(delegate{return source.Text==tableTwo;},300,"f1 Undo tableTwo",ref all,report);
                 Check(ref all,report,"f1 table replace-all is one undo step"+mode,source.Text==tableTwo,"text=["+OneLine(source.Text)+"]");
                 // W1: a pipe that already carries a backslash is not escaped twice.
-                window.SetText(table);window.SetMode(true);Pump(400);
-                box.Text="alpha";box.CaretIndex=box.Text.Length;Pump(400);
+                window.SetText(table);window.SetMode(true);
+                WaitUntil(delegate{return source.Text==table&&!source.IsReadOnly;},400,"f1 table backslash SetText",ref all,report);
+                box.Text="alpha";box.CaretIndex=box.Text.Length;
+                WaitUntil(delegate{return Total(CountOf(window))=="1";},400,"f1 query alpha 1 backslash",ref all,report);
                 field.Text="A\\|B";
-                source.Select(0,0);Call(window,"Find");Pump(300);
-                Call(window,"ReplaceOne");Pump(400);
+                source.Select(0,0);Call(window,"Find");
+                WaitUntil(delegate{return CountOf(window)=="1 / 1";},300,"f1 Find 1/1 backslash",ref all,report);
+                Call(window,"ReplaceOne");
+                WaitUntil(delegate{return source.Text==tableEscaped;},400,"f1 ReplaceOne already escaped",ref all,report);
                 Check(ref all,report,"f1 an escaped pipe is not escaped twice"+mode,source.Text==tableEscaped,"text=["+OneLine(source.Text)+"]");
                 // W1: outside a table the pipe is written as typed.
-                window.SetText("alpha beta\n");window.SetMode(true);Pump(400);
-                box.Text="alpha";box.CaretIndex=box.Text.Length;Pump(400);
+                window.SetText("alpha beta\n");window.SetMode(true);
+                WaitUntil(delegate{return source.Text=="alpha beta\n"&&!source.IsReadOnly;},400,"f1 prose SetText",ref all,report);
+                box.Text="alpha";box.CaretIndex=box.Text.Length;
+                WaitUntil(delegate{return Total(CountOf(window))=="1";},400,"f1 query alpha prose",ref all,report);
                 field.Text="A|B";
-                source.Select(0,0);Call(window,"Find");Pump(300);
-                Call(window,"ReplaceOne");Pump(400);
+                source.Select(0,0);Call(window,"Find");
+                WaitUntil(delegate{return CountOf(window)=="1 / 1";},300,"f1 Find 1/1 prose",ref all,report);
+                Call(window,"ReplaceOne");
+                WaitUntil(delegate{return source.Text=="A|B beta\n";},400,"f1 ReplaceOne prose",ref all,report);
                 Check(ref all,report,"f1 a pipe outside a table is literal"+mode,source.Text=="A|B beta\n","text=["+OneLine(source.Text)+"]");
             }
             // W2: basic (visible text: one "alpha") to live (source: two) and back, bar open.
             // SetLiveMode(false) is the basic view (markers hidden), SetLiveMode(true) the live view.
-            Call(window,"SetLiveMode",false);Pump(400);
-            window.SetText("[링크](https://x.invalid/alpha) alpha\n");window.SetMode(true);Pump(500);
-            Call(window,"ShowSearch");Pump(300);
-            box.Text="alpha";box.CaretIndex=box.Text.Length;Pump(500);
+            Call(window,"SetLiveMode",false);
+            WaitUntil(delegate{return (bool)FieldOf(window,"hideMarkers");},400,"f1 SetLiveMode false",ref all,report);
+            window.SetText("[링크](https://x.invalid/alpha) alpha\n");window.SetMode(true);
+            WaitUntil(delegate{return source.Text=="[링크](https://x.invalid/alpha) alpha\n"&&!source.IsReadOnly;},500,"f1 link alpha SetText",ref all,report);
+            Call(window,"ShowSearch");
+            WaitUntil(delegate{var sh=FieldValue<Border>(window,"searchHost");return sh!=null&&sh.Visibility==Visibility.Visible;},300,"f1 ShowSearch link",ref all,report);
+            box.Text="alpha";box.CaretIndex=box.Text.Length;
+            WaitUntil(delegate{return Total(CountOf(window))=="1";},500,"f1 basic visible count",ref all,report);
             Check(ref all,report,"f1 basic visible count before the switch",Total(CountOf(window))=="1","count="+CountOf(window));
-            source.Select(0,0);Call(window,"Find");Pump(300);
+            source.Select(0,0);Call(window,"Find");
+            WaitUntil(delegate{return CountOf(window)=="1 / 1";},300,"f1 basic Find 1/1",ref all,report);
             Check(ref all,report,"f1 basic current index after find",CountOf(window)=="1 / 1","count="+CountOf(window));
-            Call(window,"SetLiveMode",true);Pump(500);
+            Call(window,"SetLiveMode",true);
+            WaitUntil(delegate{return CountOf(window)=="2 / 2";},500,"f1 basic to live count 2/2",ref all,report);
             Check(ref all,report,"f1 basic to live updates count and index",CountOf(window)=="2 / 2","count="+CountOf(window));
-            Call(window,"SetLiveMode",false);Pump(500);
+            Call(window,"SetLiveMode",false);
+            WaitUntil(delegate{return CountOf(window)=="1 / 1";},500,"f1 live to basic count 1/1",ref all,report);
             Check(ref all,report,"f1 live to basic updates count and index",CountOf(window)=="1 / 1","count="+CountOf(window));
             // W2: the 원문 toggle detaches the preview, the bar must follow to the source text.
             var preview=(CheckBox)FieldOf(window,"preview");
             FieldSet(window,"loading",true);preview.IsChecked=true;FieldSet(window,"loading",false);
-            Call(window,"SwitchSurface");Pump(500);
+            Call(window,"SwitchSurface");
+            WaitUntil(delegate{return CountOf(window)=="2 / 2";},500,"f1 raw toggle count 2/2",ref all,report);
             Check(ref all,report,"f1 원문 toggle updates the count",CountOf(window)=="2 / 2","count="+CountOf(window));
             FieldSet(window,"loading",true);preview.IsChecked=false;FieldSet(window,"loading",false);
-            Call(window,"SwitchSurface");Pump(500);
+            Call(window,"SwitchSurface");
+            WaitUntil(delegate{return CountOf(window)=="1 / 1";},500,"f1 raw toggle back count 1/1",ref all,report);
             Check(ref all,report,"f1 원문 toggle back updates the count",CountOf(window)=="1 / 1","count="+CountOf(window));
             // W2: TXT conversion rewrites the document; the count must be the converted text's.
-            Call(window,"ToggleTextModeNow");Pump(700);
+            Call(window,"ToggleTextModeNow");
+            WaitUntil(delegate{return !(bool)FieldOf(window,"documentOperationBusy")&&(bool)typeof(MainWindow).GetProperty("PlainText",Members).GetValue(window,null);},700,"f1 ToggleTextModeNow to TXT",ref all,report);
             int textTotal=Occurrences(source.Text,"alpha");
             Check(ref all,report,"f1 TXT conversion updates the count",Total(CountOf(window))==textTotal.ToString(System.Globalization.CultureInfo.InvariantCulture),
                 "count="+CountOf(window)+", expected="+textTotal+", text=["+OneLine(source.Text)+"]");
-            Call(window,"ToggleTextModeNow");Pump(700);
+            Call(window,"ToggleTextModeNow");
+            WaitUntil(delegate{return !(bool)FieldOf(window,"documentOperationBusy")&&!(bool)typeof(MainWindow).GetProperty("PlainText",Members).GetValue(window,null);},700,"f1 ToggleTextModeNow to MD",ref all,report);
             var session=FieldValue<MarkdownLivePreview.Session>(window,"livePreview");
             int[] offsets=null;
             bool attached=(bool)typeof(MainWindow).GetProperty("LivePreviewAttached",Members).GetValue(window,null);
@@ -524,19 +566,28 @@ internal static class UiFixProbe {
         var preview=(CheckBox)FieldOf(window,"preview");
         try{
             // 1: basic view (visible text), live view (source), 원문 (detached source), TXT.
-            Call(window,"SetLiveMode",false);Pump(300);
+            Call(window,"SetLiveMode",false);
+            WaitUntil(delegate{return (bool)FieldOf(window,"hideMarkers");},300,"s4 SetLiveMode false",ref all,report);
             CheckReplaceAllSurface(window,"basic view",false,ref all,report);
-            Call(window,"SetLiveMode",true);Pump(300);
+            Call(window,"SetLiveMode",true);
+            WaitUntil(delegate{return !(bool)FieldOf(window,"hideMarkers");},300,"s4 SetLiveMode true",ref all,report);
             CheckReplaceAllSurface(window,"live view",false,ref all,report);
-            FieldSet(window,"loading",true);preview.IsChecked=true;FieldSet(window,"loading",false);Call(window,"SwitchSurface");Pump(400);
+            FieldSet(window,"loading",true);preview.IsChecked=true;FieldSet(window,"loading",false);Call(window,"SwitchSurface");
+            WaitUntil(delegate{return !(bool)typeof(MainWindow).GetProperty("LivePreviewAttached",Members).GetValue(window,null);},400,"s4 raw SwitchSurface",ref all,report);
             CheckReplaceAllSurface(window,"원문 view",true,ref all,report);
-            FieldSet(window,"loading",true);preview.IsChecked=false;FieldSet(window,"loading",false);Call(window,"SwitchSurface");Pump(400);
-            Call(window,"CloseSearch");Pump(200);
-            Call(window,"ToggleTextModeNow");Pump(500);
+            FieldSet(window,"loading",true);preview.IsChecked=false;FieldSet(window,"loading",false);Call(window,"SwitchSurface");
+            WaitUntil(delegate{return (bool)typeof(MainWindow).GetProperty("LivePreviewAttached",Members).GetValue(window,null);},400,"s4 raw SwitchSurface back",ref all,report);
+            Call(window,"CloseSearch");
+            WaitUntil(delegate{var sh=FieldValue<Border>(window,"searchHost");return sh==null||sh.Visibility!=Visibility.Visible;},200,"s4 CloseSearch before TXT",ref all,report);
+            Call(window,"ToggleTextModeNow");
+            WaitUntil(delegate{return !(bool)FieldOf(window,"documentOperationBusy")&&(bool)typeof(MainWindow).GetProperty("PlainText",Members).GetValue(window,null);},500,"s4 ToggleTextModeNow to TXT",ref all,report);
             CheckReplaceAllSurface(window,"TXT",false,ref all,report);
-            Call(window,"CloseSearch");Pump(200);
-            Call(window,"ToggleTextModeNow");Pump(500);
-            Call(window,"SetLiveMode",true);Pump(300);
+            Call(window,"CloseSearch");
+            WaitUntil(delegate{var sh=FieldValue<Border>(window,"searchHost");return sh==null||sh.Visibility!=Visibility.Visible;},200,"s4 CloseSearch after TXT",ref all,report);
+            Call(window,"ToggleTextModeNow");
+            WaitUntil(delegate{return !(bool)FieldOf(window,"documentOperationBusy")&&!(bool)typeof(MainWindow).GetProperty("PlainText",Members).GetValue(window,null);},500,"s4 ToggleTextModeNow to MD",ref all,report);
+            Call(window,"SetLiveMode",true);
+            WaitUntil(delegate{return !(bool)FieldOf(window,"hideMarkers");},300,"s4 SetLiveMode true viewport",ref all,report);
             CheckReplaceAllKeepsViewport(window,ref all,report);
         }catch(Exception error){
             all=false;report.Append("FAIL s4 replace-all exception: ").Append(OneLine(error.ToString())).Append('\n');
@@ -559,23 +610,30 @@ internal static class UiFixProbe {
         var preview=(CheckBox)FieldOf(window,"preview");
         const string seed="alpha beta alpha\n";
         const string expected="X beta X\n";
-        Call(window,"SetText",seed);window.SetMode(true);Pump(300);
-        if(sourceView){FieldSet(window,"loading",true);preview.IsChecked=true;FieldSet(window,"loading",false);Call(window,"SwitchSurface");Pump(400);}
-        Call(window,"ShowReplace");Pump(400);
+        Call(window,"SetText",seed);window.SetMode(true);
+        WaitUntil(delegate{return source.Document.Text==seed&&!source.IsReadOnly;},300,"s4 "+label+" SetText",ref all,report);
+        if(sourceView){FieldSet(window,"loading",true);preview.IsChecked=true;FieldSet(window,"loading",false);Call(window,"SwitchSurface");WaitUntil(delegate{return !(bool)typeof(MainWindow).GetProperty("LivePreviewAttached",Members).GetValue(window,null);},400,"s4 "+label+" raw attach off",ref all,report);}
+        Call(window,"ShowReplace");
+        WaitUntil(delegate{var sh=FieldValue<Border>(window,"searchHost");var rr=FieldValue<StackPanel>(window,"replaceRow");return sh!=null&&sh.Visibility==Visibility.Visible&&rr!=null&&rr.Visibility==Visibility.Visible;},400,"s4 "+label+" ShowReplace",ref all,report);
         var box=(TextBox)FieldOf(window,"query");var field=(TextBox)FieldOf(window,"replacement");
-        box.Text="alpha";box.CaretIndex=box.Text.Length;Pump(500);
-        field.Text="X";Pump(100);
-        source.Select(1,0);Pump(150);
-        Call(window,"ReplaceAll");Pump(500);
+        box.Text="alpha";box.CaretIndex=box.Text.Length;
+        WaitUntil(delegate{return Total(CountOf(window))=="2";},500,"s4 "+label+" query alpha",ref all,report);
+        field.Text="X";
+        WaitUntil(delegate{return field.Text=="X";},100,"s4 "+label+" replacement X",ref all,report);
+        source.Select(1,0);
+        WaitUntil(delegate{return source.CaretIndex==1&&source.SelectionLength==0;},150,"s4 "+label+" caret 1",ref all,report);
+        Call(window,"ReplaceAll");
+        WaitUntil(delegate{return String.Equals(source.Document.Text,expected,StringComparison.Ordinal);},500,"s4 "+label+" ReplaceAll",ref all,report);
         bool replaced=String.Equals(source.Document.Text,expected,StringComparison.Ordinal);
         bool caret=source.SelectionLength==0&&source.CaretIndex==1;
         string shown=OneLine(source.Document.Text);
-        Call(window,"Undo");Pump(400);
+        Call(window,"Undo");
+        WaitUntil(delegate{return String.Equals(source.Document.Text,seed,StringComparison.Ordinal);},400,"s4 "+label+" Undo",ref all,report);
         bool undone=String.Equals(source.Document.Text,seed,StringComparison.Ordinal);
         Check(ref all,report,"s4 replace-all "+label+" leaves no selection and keeps the caret",replaced&&caret,
             "text=["+shown+"] selection="+source.SelectionLength+" caret="+source.CaretIndex);
         Check(ref all,report,"s4 replace-all "+label+" is one undo step",undone,"after undo text=["+OneLine(source.Document.Text)+"]");
-        if(sourceView){FieldSet(window,"loading",true);preview.IsChecked=false;FieldSet(window,"loading",false);Call(window,"SwitchSurface");Pump(300);}
+        if(sourceView){FieldSet(window,"loading",true);preview.IsChecked=false;FieldSet(window,"loading",false);Call(window,"SwitchSurface");WaitUntil(delegate{return (bool)typeof(MainWindow).GetProperty("LivePreviewAttached",Members).GetValue(window,null);},300,"s4 "+label+" restore live",ref all,report);}
     }
     static void FirstVisibleLine(SourceEditor source,out int line,out double top){
         line=0;top=Double.NaN;
@@ -592,17 +650,26 @@ internal static class UiFixProbe {
         var builder=new StringBuilder();
         for(int i=0;i<60;i++)builder.Append("alpha line ").Append(i).Append('\n');
         string seed=builder.ToString();
-        Call(window,"SetText",seed);window.SetMode(true);Pump(400);
-        Call(window,"ShowReplace");Pump(400);
+        Call(window,"SetText",seed);window.SetMode(true);
+        WaitUntil(delegate{return source.Document.Text==seed&&!source.IsReadOnly;},400,"s4 viewport SetText",ref all,report);
+        Call(window,"ShowReplace");
+        WaitUntil(delegate{var sh=FieldValue<Border>(window,"searchHost");var rr=FieldValue<StackPanel>(window,"replaceRow");return sh!=null&&sh.Visibility==Visibility.Visible&&rr!=null&&rr.Visibility==Visibility.Visible;},400,"s4 viewport ShowReplace",ref all,report);
         var box=(TextBox)FieldOf(window,"query");var field=(TextBox)FieldOf(window,"replacement");
-        box.Text="alpha";box.CaretIndex=box.Text.Length;Pump(500);
-        field.Text="X";Pump(100);
+        box.Text="alpha";box.CaretIndex=box.Text.Length;
+        WaitUntil(delegate{return Total(CountOf(window))=="60";},500,"s4 viewport query alpha",ref all,report);
+        field.Text="X";
+        WaitUntil(delegate{return field.Text=="X";},100,"s4 viewport replacement X",ref all,report);
         int caret=source.Document.GetLineByNumber(40).Offset;
-        source.Select(caret,0);Pump(150);
-        source.ScrollToLine(40);window.UpdateLayout();Pump(500);
+        source.Select(caret,0);
+        WaitUntil(delegate{return source.CaretIndex==caret;},150,"s4 viewport caret 40",ref all,report);
+        source.ScrollToLine(40);window.UpdateLayout();
+        WaitUntil(delegate{var tv=source.TextArea.TextView;tv.EnsureVisualLines();return source.VerticalOffset>0&&tv.VisualLinesValid;},500,"s4 viewport ScrollToLine 40",ref all,report);
         double before=source.VerticalOffset;
         int lineBefore;double topBefore;FirstVisibleLine(source,out lineBefore,out topBefore);
-        Call(window,"ReplaceAll");Pump(600);window.UpdateLayout();Pump(200);
+        Call(window,"ReplaceAll");
+        WaitUntil(delegate{return source.Document.Text.IndexOf("alpha",StringComparison.Ordinal)<0;},600,"s4 viewport ReplaceAll",ref all,report);
+        window.UpdateLayout();
+        WaitUntil(delegate{var tv=source.TextArea.TextView;return tv.VisualLinesValid;},200,"s4 viewport VisualLinesValid",ref all,report);
         double after=source.VerticalOffset;
         int lineAfter;double topAfter;FirstVisibleLine(source,out lineAfter,out topAfter);
         /* The reader's view is the first visible line and where it sits on screen. A replacement
@@ -622,15 +689,15 @@ internal static class UiFixProbe {
         string notice=null;
         try{
             /* The field, not SetOpenInTabs: the check needs two tabs, not the user's saved option. */
-            FieldSet(window,"openInTabs",true);Pump(100);
-            window.LoadFile(first);Pump(300);
-            window.LoadFile(second);Pump(300);
+            FieldSet(window,"openInTabs",true);Pump();
+            window.LoadFile(first);WaitUntil(delegate{return window.OpenDocumentCount==1;},300,"s4 save-as load first",ref all,report);
+            window.LoadFile(second);WaitUntil(delegate{return window.OpenDocumentCount==2;},300,"s4 save-as load second",ref all,report);
             int tabs=window.OpenDocumentCount;
             string expected=MainWindow.TranslatedText((string)FieldOf(window,"language"),"이 파일은 다른 탭이나 창에서 이미 열려 있습니다. 그 탭이나 창에서 저장해 주세요.");
             MainWindow.SaveTargetInUseNotice=delegate(string text){notice=text;};
             MainWindow.SaveTargetPicker=delegate(string name){return first;};
             bool saved=(bool)Call(window,"Save",true);
-            Pump(200);
+            WaitUntil(delegate{return notice!=null;},200,"s4 save-as in-use notice",ref all,report);
             bool messaged=notice!=null&&String.Equals(notice,expected,StringComparison.Ordinal);
             bool untouched=String.Equals(File.ReadAllText(first,new UTF8Encoding(false)),"first file\n",StringComparison.Ordinal);
             Check(ref all,report,"s4 save-as onto a file open in another tab is refused",
@@ -650,12 +717,14 @@ internal static class UiFixProbe {
         File.WriteAllText(file,"origin line\r\n",new UTF8Encoding(false));
         MainWindow window=NewWindow();
         try{
-            window.LoadFile(file);Pump(300);
-            window.SetMode(true);Pump(200);
+            window.LoadFile(file);WaitUntil(delegate{return window.OpenDocumentCount==1&&((SourceEditor)FieldOf(window,"source")).Document.TextLength>0;},300,"s4 conflict load",ref all,report);
+            window.SetMode(true);
             var source=(SourceEditor)FieldOf(window,"source");
+            WaitUntil(delegate{return !source.IsReadOnly;},200,"s4 conflict edit mode",ref all,report);
             string newline=(string)FieldOf(window,"documentNewline");
-            source.Select(source.Document.TextLength,0);Pump(100);
-            TypeText(source," LOCAL");Pump(250);
+            source.Select(source.Document.TextLength,0);Pump();
+            TypeText(source," LOCAL");
+            WaitUntil(delegate{return source.Document.Text.EndsWith(" LOCAL",StringComparison.Ordinal);},250,"s4 conflict type LOCAL",ref all,report);
             Call(window,"FlushDocumentChanges");
             string expected=NormalizeNewlines(source.Document.Text,newline);
             File.WriteAllText(file,"external version\r\nsecond\r\n",new UTF8Encoding(false));
@@ -669,8 +738,9 @@ internal static class UiFixProbe {
                 saved&&prompts==1&&String.Equals(disk,expected,StringComparison.Ordinal),
                 "saved="+saved+" prompts="+prompts+" disk=["+OneLine(disk)+"] expected=["+OneLine(expected)+"]");
             MainWindow.ConflictAnswer=null;MainWindow.SaveTargetPicker=null;
-            source.Select(source.Document.TextLength,0);Pump(100);
-            TypeText(source," AGAIN");Pump(250);
+            source.Select(source.Document.TextLength,0);Pump();
+            TypeText(source," AGAIN");
+            WaitUntil(delegate{return source.Document.Text.EndsWith(" AGAIN",StringComparison.Ordinal);},250,"s4 conflict type AGAIN",ref all,report);
             Call(window,"FlushDocumentChanges");
             string expectedAgain=NormalizeNewlines(source.Document.Text,newline);
             int promptsBeforeAgain=MainWindow.ConflictPrompts;
@@ -696,28 +766,31 @@ internal static class UiFixProbe {
         File.WriteAllText(file,"origin line\r\n",new UTF8Encoding(false));
         MainWindow window=NewWindow();
         try{
-            window.LoadFile(file);Pump(300);
-            window.SetMode(true);Pump(200);
+            window.LoadFile(file);WaitUntil(delegate{return window.OpenDocumentCount==1&&((SourceEditor)FieldOf(window,"source")).Document.TextLength>0;},300,"s4 approval load",ref all,report);
+            window.SetMode(true);
             var source=(SourceEditor)FieldOf(window,"source");
+            WaitUntil(delegate{return !source.IsReadOnly;},200,"s4 approval edit mode",ref all,report);
             string newline=(string)FieldOf(window,"documentNewline");
-            source.Select(source.Document.TextLength,0);Pump(100);
-            TypeText(source," LOCAL");Pump(250);
+            source.Select(source.Document.TextLength,0);Pump();
+            TypeText(source," LOCAL");
+            WaitUntil(delegate{return source.Document.Text.EndsWith(" LOCAL",StringComparison.Ordinal);},250,"s4 approval type LOCAL",ref all,report);
             Call(window,"FlushDocumentChanges");
             string expected=NormalizeNewlines(source.Document.Text,newline);
             File.WriteAllText(file,"external version\r\nsecond\r\n",new UTF8Encoding(false));
             string approved=Path.GetFullPath(file);
+            string approvedVersion=FileVersion.Read(approved);
             int promptsBefore=MainWindow.ConflictPrompts;
             MainWindow.ConflictAnswer=MessageBoxResult.No;
             MainWindow.SaveTargetPicker=delegate(string name){return file;};
             /* A retry save holding its Save As dialog until the counted IME result lands. */
             source.SimulateImeComposition();source.SimulateImeCommit(1);
-            var retry=(System.Threading.Tasks.Task<bool>)Call(window,"RetrySaveOnDispatcher",approved);
+            var retry=(System.Threading.Tasks.Task<bool>)Call(window,"RetrySaveOnDispatcher",approved,approvedVersion);
             bool waiting=retry!=null&&!retry.IsCompleted;
             /* Same turn, before that wait ends: an ordinary save carries no approval and must ask. */
             var second=(System.Threading.Tasks.Task<bool>)Call(window,"SaveTaskOnDispatcher",false);
             bool secondSaved=second!=null&&second.GetAwaiter().GetResult();
             int prompts=MainWindow.ConflictPrompts-promptsBefore;
-            Pump(1200);
+            WaitUntil(delegate{return retry!=null&&retry.IsCompleted;},1200,"s4 retry save completion",ref all,report);
             source.ResetCompositionSimulation();
             bool retried=retry!=null&&retry.IsCompleted&&retry.GetAwaiter().GetResult();
             string disk=File.Exists(file)?File.ReadAllText(file,new UTF8Encoding(false)):null;
@@ -742,13 +815,13 @@ internal static class UiFixProbe {
         MainWindow window=NewWindow();
         try{
             /* The field, not SetOpenInTabs: the check needs two tabs, not the user's saved option. */
-            FieldSet(window,"openInTabs",true);Pump(100);
-            window.LoadFile(first);Pump(300);
-            window.LoadFile(second);Pump(300);
+            FieldSet(window,"openInTabs",true);Pump();
+            window.LoadFile(first);WaitUntil(delegate{return window.OpenDocumentCount==1;},300,"s4 encoding load first",ref all,report);
+            window.LoadFile(second);WaitUntil(delegate{return window.OpenDocumentCount==2;},300,"s4 encoding load second",ref all,report);
             int tabs=window.OpenDocumentCount;
             EnqueueEncodingOpen(window,first,65001);
             bool finished=WaitForOpenQueue(window,10000);
-            Pump(400);
+            WaitUntil(delegate{return String.Equals((string)FieldOf(window,"path"),Path.GetFullPath(first),StringComparison.OrdinalIgnoreCase);},400,"s4 encoding active tab switched to first",ref all,report);
             string activePath=(string)FieldOf(window,"path");
             Exception error=(Exception)FieldOf(window,"LastFileOpenError");
             Check(ref all,report,"s4 open-with-encoding switches to the tab that holds the file",
@@ -765,35 +838,47 @@ internal static class UiFixProbe {
     static void CheckReplaceFieldKeys(ref bool all,StringBuilder report){
         MainWindow window=NewWindow();
         try{
-            window.SetText("alpha alpha alpha\n");window.SetMode(true);Pump(400);
-            Call(window,"ShowReplace");Pump(400);
+            window.SetText("alpha alpha alpha\n");window.SetMode(true);
             var source=(SourceEditor)FieldOf(window,"source");
+            WaitUntil(delegate{return source.Document.Text=="alpha alpha alpha\n"&&!source.IsReadOnly;},400,"s4 replaceKeys SetText",ref all,report);
+            Call(window,"ShowReplace");
             var box=(TextBox)FieldOf(window,"query");var field=(TextBox)FieldOf(window,"replacement");
             var one=FieldValue<Button>(window,"replaceOneButton");var allButton=FieldValue<Button>(window,"replaceAllButton");
-            box.Text="alpha";box.CaretIndex=box.Text.Length;Pump(500);
-            field.Text="X";Pump(100);
-            source.Select(0,0);Pump(100);
-            RaiseTextKey(field,window,Key.Enter);Pump(500);
+            WaitUntil(delegate{var rr=FieldValue<StackPanel>(window,"replaceRow");return rr!=null&&rr.Visibility==Visibility.Visible;},400,"s4 replaceKeys ShowReplace",ref all,report);
+            box.Text="alpha";box.CaretIndex=box.Text.Length;
+            WaitUntil(delegate{return Total(CountOf(window))=="3";},500,"s4 replaceKeys query alpha 3",ref all,report);
+            field.Text="X";
+            WaitUntil(delegate{return field.Text=="X";},100,"s4 replaceKeys replacement X",ref all,report);
+            source.Select(0,0);
+            WaitUntil(delegate{return source.CaretIndex==0;},100,"s4 replaceKeys select 0",ref all,report);
+            RaiseTextKey(field,window,Key.Enter);
+            WaitUntil(delegate{return String.Equals(source.Document.Text,"X alpha alpha\n",StringComparison.Ordinal);},500,"s4 replaceKeys Enter replace",ref all,report);
             bool enter=String.Equals(source.Document.Text,"X alpha alpha\n",StringComparison.Ordinal)&&String.Equals(source.SelectedText,"alpha",StringComparison.Ordinal);
             FieldSet(window,"replaceComposing","록");FieldSet(window,"replaceComposingStart",0);
-            RaiseTextKey(field,window,Key.Enter);RaiseTextKey(field,window,Key.ImeProcessed);Pump(300);
+            RaiseTextKey(field,window,Key.Enter);RaiseTextKey(field,window,Key.ImeProcessed);KeptPump(300);
             bool composing=String.Equals(source.Document.Text,"X alpha alpha\n",StringComparison.Ordinal);
             FieldSet(window,"replaceComposing","");FieldSet(window,"replaceComposingStart",-1);
-            Call(window,"SetText","alpha alpha\n");window.SetMode(true);Pump(300);
-            box.Text="alpha";box.CaretIndex=box.Text.Length;Pump(500);field.Text="X";
+            Call(window,"SetText","alpha alpha\n");window.SetMode(true);
+            WaitUntil(delegate{return source.Document.Text=="alpha alpha\n"&&!source.IsReadOnly;},300,"s4 replaceKeys SetText Alt+A",ref all,report);
+            box.Text="alpha";box.CaretIndex=box.Text.Length;
+            WaitUntil(delegate{return Total(CountOf(window))=="2";},500,"s4 replaceKeys query alpha 2 Alt+A",ref all,report);
+            field.Text="X";
             ModifierKeys? oldModifiers=MainWindow.ShortcutModifiersProbe;
             MainWindow.ShortcutModifiersProbe=ModifierKeys.Alt;
             RaiseTextKey(field,window,Key.A);
             MainWindow.ShortcutModifiersProbe=oldModifiers;
-            Pump(500);
+            WaitUntil(delegate{return String.Equals(source.Document.Text,"X X\n",StringComparison.Ordinal);},500,"s4 replaceKeys Alt+A replace",ref all,report);
             bool altAll=String.Equals(source.Document.Text,"X X\n",StringComparison.Ordinal);
-            Call(window,"SetText","alpha alpha\n");window.SetMode(true);Pump(300);
-            box.Text="alpha";box.CaretIndex=box.Text.Length;Pump(500);field.Text="X";
+            Call(window,"SetText","alpha alpha\n");window.SetMode(true);
+            WaitUntil(delegate{return source.Document.Text=="alpha alpha\n"&&!source.IsReadOnly;},300,"s4 replaceKeys SetText Alt+R",ref all,report);
+            box.Text="alpha";box.CaretIndex=box.Text.Length;
+            WaitUntil(delegate{return Total(CountOf(window))=="2";},500,"s4 replaceKeys query alpha 2 Alt+R",ref all,report);
+            field.Text="X";
             oldModifiers=MainWindow.ShortcutModifiersProbe;
             MainWindow.ShortcutModifiersProbe=ModifierKeys.Alt;
             RaiseTextKey(field,window,Key.R);
             MainWindow.ShortcutModifiersProbe=oldModifiers;
-            Pump(500);
+            WaitUntil(delegate{return String.Equals(source.Document.Text,"X alpha\n",StringComparison.Ordinal);},500,"s4 replaceKeys Alt+R replace",ref all,report);
             bool altOne=String.Equals(source.Document.Text,"X alpha\n",StringComparison.Ordinal);
             string oneTip=one==null?"":Convert.ToString(one.ToolTip);
             string allTip=allButton==null?"":Convert.ToString(allButton.ToolTip);
@@ -818,30 +903,37 @@ internal static class UiFixProbe {
     static void CheckReplaceRefusedWhileBusy(ref bool all,StringBuilder report){
         MainWindow window=NewWindow();
         try{
-            window.SetText("alpha alpha\n");window.SetMode(true);Pump(400);
-            Call(window,"ShowReplace");Pump(400);
+            window.SetText("alpha alpha\n");window.SetMode(true);
             var source=(SourceEditor)FieldOf(window,"source");
+            WaitUntil(delegate{return source.Document.Text=="alpha alpha\n"&&!source.IsReadOnly;},400,"s4 busy SetText",ref all,report);
+            Call(window,"ShowReplace");
             var box=(TextBox)FieldOf(window,"query");var field=(TextBox)FieldOf(window,"replacement");
             var one=FieldValue<Button>(window,"replaceOneButton");var allButton=FieldValue<Button>(window,"replaceAllButton");
-            box.Text="alpha";box.CaretIndex=box.Text.Length;Pump(500);
-            field.Text="X";Pump(100);
-            source.Select(0,0);Pump(100);
+            WaitUntil(delegate{var rr=FieldValue<StackPanel>(window,"replaceRow");return rr!=null&&rr.Visibility==Visibility.Visible;},400,"s4 busy ShowReplace",ref all,report);
+            box.Text="alpha";box.CaretIndex=box.Text.Length;
+            WaitUntil(delegate{return Total(CountOf(window))=="2"&&one!=null&&allButton!=null&&one.IsEnabled&&allButton.IsEnabled;},500,"s4 busy query alpha 2",ref all,report);
+            field.Text="X";
+            WaitUntil(delegate{return field.Text=="X";},100,"s4 busy replacement X",ref all,report);
+            source.Select(0,0);
+            WaitUntil(delegate{return source.CaretIndex==0;},100,"s4 busy select 0",ref all,report);
             bool lit=one!=null&&allButton!=null&&one.IsEnabled&&allButton.IsEnabled;
             FieldSet(window,"documentOperationBusy",true);
-            Call(window,"LayoutMode");Pump(200);
+            Call(window,"LayoutMode");
+            WaitUntil(delegate{return one!=null&&allButton!=null&&!one.IsEnabled&&!allButton.IsEnabled;},200,"s4 busy disabled buttons",ref all,report);
             bool off=one!=null&&allButton!=null&&!one.IsEnabled&&!allButton.IsEnabled;
-            Call(window,"ReplaceAll");Pump(300);
+            Call(window,"ReplaceAll");KeptPump(300);
             bool allRefused=String.Equals(source.Document.Text,"alpha alpha\n",StringComparison.Ordinal);
             ModifierKeys? oldModifiers=MainWindow.ShortcutModifiersProbe;
             MainWindow.ShortcutModifiersProbe=ModifierKeys.Alt;
             RaiseTextKey(field,window,Key.A);
             MainWindow.ShortcutModifiersProbe=oldModifiers;
-            Pump(300);
+            KeptPump(300);
             bool keyRefused=String.Equals(source.Document.Text,"alpha alpha\n",StringComparison.Ordinal);
-            RaiseTextKey(field,window,Key.Enter);Pump(300);
+            RaiseTextKey(field,window,Key.Enter);KeptPump(300);
             bool enterRefused=String.Equals(source.Document.Text,"alpha alpha\n",StringComparison.Ordinal);
             FieldSet(window,"documentOperationBusy",false);
-            Call(window,"LayoutMode");Pump(200);
+            Call(window,"LayoutMode");
+            WaitUntil(delegate{return one!=null&&allButton!=null&&one.IsEnabled&&allButton.IsEnabled;},200,"s4 busy re-enabled buttons",ref all,report);
             bool back=one!=null&&allButton!=null&&one.IsEnabled&&allButton.IsEnabled;
             Check(ref all,report,"s4 replace is refused and disabled while a document operation runs",
                 lit&&off&&allRefused&&keyRefused&&enterRefused&&back,
@@ -901,24 +993,28 @@ internal static class UiFixProbe {
             const string body="seed `code` tail\n";
             foreach(bool hide in new[]{true,false}){
                 typeof(MainWindow).GetField("hideMarkers",Members).SetValue(null,hide);
-                window.SetText(body);window.SetMode(true);Pump(400);
+                window.SetText(body);window.SetMode(true);
+                WaitUntil(delegate{return source.Document.Text==body&&!source.IsReadOnly;},400,"c1 inline SetText",ref all,report);
                 int open=body.IndexOf('`'),close=body.IndexOf('`',open+1);
                 var boxes=new List<string>();
-                source.Select(open+3,0);Pump(200);bool inside=Object.Equals(button.Tag,"Active");boxes.Add("inside="+inside);
-                source.Select(close+1,0);Pump(200);bool after=Object.Equals(button.Tag,"Active");boxes.Add("afterClose="+after);
-                source.Select(open,0);Pump(200);bool before=Object.Equals(button.Tag,"Active");boxes.Add("beforeOpen="+before);
-                source.Select(body.Length-1,0);Pump(200);bool lineEnd=Object.Equals(button.Tag,"Active");boxes.Add("lineEnd="+lineEnd);
+                source.Select(open+3,0);WaitUntil(delegate{return Object.Equals(button.Tag,"Active");},200,"c1 code inside active",ref all,report);bool inside=Object.Equals(button.Tag,"Active");boxes.Add("inside="+inside);
+                source.Select(close+1,0);WaitUntil(delegate{return !Object.Equals(button.Tag,"Active");},200,"c1 code afterClose cleared",ref all,report);bool after=Object.Equals(button.Tag,"Active");boxes.Add("afterClose="+after);
+                source.Select(open,0);Pump();oldWaitMs+=200;bool before=Object.Equals(button.Tag,"Active");boxes.Add("beforeOpen="+before);
+                source.Select(body.Length-1,0);Pump();oldWaitMs+=200;bool lineEnd=Object.Equals(button.Tag,"Active");boxes.Add("lineEnd="+lineEnd);
                 Check(ref all,report,"c1 inline code button follows the caret"+(hide?" (markers hidden)":" (markers shown)"),
                     inside&&!after&&!before&&!lineEnd,String.Join(", ",boxes.ToArray()));
             }
             typeof(MainWindow).GetField("hideMarkers",Members).SetValue(null,true);
             // F7 on a selected word: the caret lands inside the new run, then leaves it.
-            window.SetText("seed word tail\n");window.SetMode(true);Pump(400);
-            source.Select(5,4);Pump(200);
-            RaiseFunctionKey(window,Key.F7);Pump(350);
+            window.SetText("seed word tail\n");window.SetMode(true);
+            WaitUntil(delegate{return source.Document.Text=="seed word tail\n"&&!source.IsReadOnly;},400,"c1 F7 SetText",ref all,report);
+            source.Select(5,4);WaitUntil(delegate{return source.SelectionStart==5&&source.SelectionLength==4;},200,"c1 F7 select word",ref all,report);
+            RaiseFunctionKey(window,Key.F7);
+            WaitUntil(delegate{return source.Text.Contains("`word`")&&Object.Equals(button.Tag,"Active");},350,"c1 F7 applied and active",ref all,report);
             string applied=source.Text;
             bool lit=Object.Equals(button.Tag,"Active");
-            source.Select(source.Document.TextLength-1,0);Pump(250);
+            source.Select(source.Document.TextLength-1,0);
+            WaitUntil(delegate{return !Object.Equals(button.Tag,"Active");},250,"c1 F7 cleared outside run",ref all,report);
             bool cleared=!Object.Equals(button.Tag,"Active");
             Check(ref all,report,"c1 F7 inline code lights the button only inside the run",applied.Contains("`word`")&&lit&&cleared,
                 "text=["+OneLine(applied)+"] lit="+lit+" cleared="+cleared+" tag="+button.Tag);
@@ -933,29 +1029,36 @@ internal static class UiFixProbe {
         Progress("d1-undo-start");
         MainWindow window=NewWindow();
         try{
-            window.SetText("seed");window.SetMode(true);Pump(400);
+            window.SetText("seed");window.SetMode(true);
             var source=(SourceEditor)FieldOf(window,"source");
             var undo=(Button)FieldOf(window,"undoButton");var redo=(Button)FieldOf(window,"redoButton");
-            source.Select(source.Document.TextLength,0);source.Focus();Pump(150);
-            source.TextArea.PerformTextInput("abc");Pump(350);
+            WaitUntil(delegate{return source.Text=="seed"&&!source.IsReadOnly;},400,"d1 undo toolbar SetText",ref all,report);
+            source.Select(source.Document.TextLength,0);source.Focus();
+            WaitUntil(delegate{return source.CaretIndex==4;},150,"d1 undo caret end",ref all,report);
+            source.TextArea.PerformTextInput("abc");
+            WaitUntil(delegate{return source.Text=="seedabc"&&undo.IsEnabled;},350,"d1 undo PerformTextInput abc",ref all,report);
             bool typed=source.Text=="seedabc"&&undo.IsEnabled;
-            Call(window,"ShowSearch");Pump(300);
+            Call(window,"ShowSearch");
+            WaitUntil(delegate{var q=FieldOf(window,"query") as TextBox;return q!=null&&q.IsVisible;},300,"d1 undo ShowSearch",ref all,report);
             var box=(TextBox)FieldOf(window,"query");
-            box.Focus();Keyboard.Focus(box);Pump(250);
+            box.Focus();Keyboard.Focus(box);
+            WaitUntil(delegate{return box.IsKeyboardFocusWithin;},250,"d1 undo query focus",ref all,report);
             bool inField=undo.IsEnabled&&!redo.IsEnabled;
             MenuItem first=null;
             var menu=window.ToolbarMenu();
             if(menu!=null&&menu.Items.Count>0)first=menu.Items[0] as MenuItem;
-            if(first!=null){first.IsSubmenuOpen=true;Pump(250);}
+            if(first!=null){first.IsSubmenuOpen=true;Pump();oldWaitMs+=250;}
             bool inMenu=undo.IsEnabled&&!redo.IsEnabled;
-            if(first!=null){first.IsSubmenuOpen=false;Pump(150);}
-            undo.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));Pump(350);
+            if(first!=null){first.IsSubmenuOpen=false;WaitUntil(delegate{return !first.IsSubmenuOpen;},150,"d1 undo submenu close",ref all,report);}
+            undo.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+            WaitUntil(delegate{return source.Text=="seed"&&redo.IsEnabled&&!undo.IsEnabled&&source.TextArea.IsKeyboardFocusWithin;},350,"d1 undo click restored text and focus",ref all,report);
             bool undone=source.Text=="seed";
             bool enabledAfter=redo.IsEnabled&&!undo.IsEnabled;
             bool focused=source.TextArea.IsKeyboardFocusWithin;
             Call(window,"CloseSearch");
-            Pump(150);
-            redo.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));Pump(300);
+            WaitUntil(delegate{var sh=FieldValue<Border>(window,"searchHost");return sh!=null&&sh.Visibility!=Visibility.Visible;},150,"d1 undo CloseSearch",ref all,report);
+            redo.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+            WaitUntil(delegate{return source.Text=="seedabc";},300,"d1 redo click",ref all,report);
             bool redone=source.Text=="seedabc";
             Check(ref all,report,"d1 undo/redo buttons follow the history without focus",typed&&inField&&inMenu&&undone&&enabledAfter&&focused&&redone,
                 "typed="+typed+" inField="+inField+" inMenu="+inMenu+" undone="+undone+" flags="+enabledAfter+" focusBack="+focused+" redone="+redone
@@ -975,9 +1078,10 @@ internal static class UiFixProbe {
         Check(ref all,report,name+" tab strip shows every document",ok,"documents="+documents+" visible="+visible+" height="+height.ToString("0.0")+" items="+items);
     }
     static string OneLine(string value){return value==null?"":value.Replace("\r"," ").Replace("\n","|");}
-    static void ResetDocument(MainWindow window,string body){
-        window.SetText(body);window.SetMode(true);Pump(300);
+    static void ResetDocument(MainWindow window,string body,ref bool all,StringBuilder report){
+        window.SetText(body);window.SetMode(true);
         var source=(SourceEditor)FieldOf(window,"source");
+        WaitUntil(delegate{return source!=null&&!source.IsReadOnly&&source.Text==body;},300,"c1 ResetDocument",ref all,report);
         string clean=(string)typeof(MainWindow).GetProperty("text",Members).GetValue(window,null);
         FieldSet(window,"saved",clean);FieldSet(window,"recoveredDocument",false);
         // Strictly inside the word: a caret at a word edge is the "style for the text typed
@@ -990,20 +1094,21 @@ internal static class UiFixProbe {
         KeyEventArgs args=new KeyEventArgs(Keyboard.PrimaryDevice,PresentationSource.FromVisual(source),0,key){RoutedEvent=Keyboard.PreviewKeyDownEvent};
         source.TextArea.RaiseEvent(args);
     }
-    static string RunFunctionKey(MainWindow window,string body,Key key){
-        ResetDocument(window,body);
+    static string RunFunctionKey(MainWindow window,string body,Key key,ref bool all,StringBuilder report){
+        ResetDocument(window,body,ref all,report);
         var source=(SourceEditor)FieldOf(window,"source");
-        RaiseFunctionKey(window,key);Pump(350);
+        RaiseFunctionKey(window,key);
+        WaitUntil(delegate{return !String.Equals(source.Text,body,StringComparison.Ordinal);},350,"c1 RunFunctionKey "+key,ref all,report);
         return source.Text;
     }
-    static string RunToolbarControl(MainWindow window,string body,string field){
-        ResetDocument(window,body);
+    static string RunToolbarControl(MainWindow window,string body,string field,ref bool all,StringBuilder report){
+        ResetDocument(window,body,ref all,report);
         var source=(SourceEditor)FieldOf(window,"source");
         var control=(FrameworkElement)FieldOf(window,field);
         var button=control as Button;var item=control as MenuItem;
         if(button!=null)button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         else if(item!=null)item.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
-        Pump(350);
+        WaitUntil(delegate{return !String.Equals(source.Text,body,StringComparison.Ordinal);},350,"c1 RunToolbarControl "+field,ref all,report);
         return source.Text;
     }
     // B3: every default F-key runs the control the toolbar runs, not a second copy of the command.
@@ -1017,27 +1122,30 @@ internal static class UiFixProbe {
             string[] controls={"headingButton","listButton","taskButton","quoteButton","codeButton","blockButton"};
             for(int i=0;i<keys.Length;i++){
                 Progress("c1-"+labels[i]);
-                string keyText=RunFunctionKey(window,body,keys[i]);
-                string toolText=RunToolbarControl(window,body,controls[i]);
+                string keyText=RunFunctionKey(window,body,keys[i],ref all,report);
+                string toolText=RunToolbarControl(window,body,controls[i],ref all,report);
                 Check(ref all,report,"c1 "+labels[i]+" runs the toolbar command",keyText==toolText&&!String.Equals(keyText,body,StringComparison.Ordinal),"key='"+OneLine(keyText)+"' toolbar='"+OneLine(toolText)+"'");
             }
-            ResetDocument(window,body);
+            ResetDocument(window,body,ref all,report);
             var outline=(TreeView)FieldOf(window,"outline");
             bool beforeOutline=outline.Visibility==Visibility.Visible;
-            RaiseFunctionKey(window,Key.F10);Pump(350);
+            RaiseFunctionKey(window,Key.F10);
+            WaitUntil(delegate{return (outline.Visibility==Visibility.Visible)!=beforeOutline;},350,"c1 F10 toggle outline",ref all,report);
             bool afterOutline=outline.Visibility==Visibility.Visible;
             Check(ref all,report,"c1 F10 toggles the outline like its toolbar button",afterOutline!=beforeOutline,"before="+beforeOutline+" after="+afterOutline);
             // Ctrl+B / Ctrl+I: the shortcut path needs a real modifier state, so the same command
             // it calls is driven here (the key handler is the one tested above).
-            ResetDocument(window,body);
+            ResetDocument(window,body,ref all,report);
             var source=(SourceEditor)FieldOf(window,"source");
             source.Select(source.Document.GetLineByNumber(3).Offset,2);
-            Call(window,"ToggleFormat","bold");Pump(300);
+            Call(window,"ToggleFormat","bold");
+            WaitUntil(delegate{return source.Text.Contains("**본문**");},300,"c2 bold toggle",ref all,report);
             bool bold=source.Text.Contains("**본문**");
-            ResetDocument(window,body);
+            ResetDocument(window,body,ref all,report);
             source=(SourceEditor)FieldOf(window,"source");
             source.Select(source.Document.GetLineByNumber(3).Offset,2);
-            Call(window,"ToggleFormat","italic");Pump(300);
+            Call(window,"ToggleFormat","italic");
+            WaitUntil(delegate{return source.Text.Contains("*본문*");},300,"c2 italic toggle",ref all,report);
             Check(ref all,report,"c2 bold and italic commands still wrap the selection",bold&&source.Text.Contains("*본문*"),"bold="+bold+" text="+OneLine(source.Text));
         }catch(Exception error){all=false;report.Append("FAIL c function keys exception: ").Append(OneLine(error.ToString())).Append('\n');}
         finally{Discard(window);window.Close();}
@@ -1057,9 +1165,11 @@ internal static class UiFixProbe {
         Func<bool> oldFocus=null;
         ModifierKeys? oldModifiers=null;
         try{
-            window.SetText("가나");window.SetMode(true);Pump(300);
+            window.SetText("가나");window.SetMode(true);
             var source=(SourceEditor)FieldOf(window,"source");
-            source.Select(source.Document.TextLength,0);Pump(120);
+            WaitUntil(delegate{return source.Text=="가나"&&!source.IsReadOnly;},300,"k1 SetText",ref all,report);
+            source.Select(source.Document.TextLength,0);
+            WaitUntil(delegate{return source.CaretIndex==2;},120,"k1 caret end",ref all,report);
             oldFocus=MainWindow.KeyboardCommandFocus;MainWindow.KeyboardCommandFocus=delegate{return true;};
             /* k1: Ctrl+F through the window's key handler; the find field takes the keyboard next. */
             source.SimulateImeCommit(1);
@@ -1070,11 +1180,13 @@ internal static class UiFixProbe {
             var host=FieldValue<Border>(window,"searchHost");
             bool barOpen=host!=null&&host.Visibility==Visibility.Visible;
             Keyboard.ClearFocus();
-            bool adopted=source.AcceptLateImeCommit("다");Pump(150);
+            bool adopted=source.AcceptLateImeCommit("다");
+            WaitUntil(delegate{return String.Equals(source.Text,"가나다",StringComparison.Ordinal);},150,"k1 AcceptLateImeCommit 다",ref all,report);
             Check(ref all,report,"k1 Ctrl+F commits the composing syllable before the find bar takes focus",
                 asked&&adopted&&barOpen&&String.Equals(source.Text,"가나다",StringComparison.Ordinal),
                 "asked="+asked+" adopted="+adopted+" bar="+barOpen+" text=["+OneLine(source.Text)+"]");
-            Call(window,"CloseSearch");Pump(150);
+            Call(window,"CloseSearch");
+            WaitUntil(delegate{return host==null||host.Visibility!=Visibility.Visible;},150,"k1 CloseSearch",ref all,report);
             /* k2: an F-key that moves the focus (F5 = 글자 크기 선택) through the same handler. */
             oldKeys=(string[])typeof(MainWindow).GetField("functionKeys",Members).GetValue(null);
             string[] keys=new string[12];for(int i=0;i<keys.Length;i++)keys[i]="none";keys[4]="size";
@@ -1085,7 +1197,8 @@ internal static class UiFixProbe {
             RaiseFunctionKey(window,Key.F5);
             bool fAsked=source.CompositionRequests>requests&&source.CompositionRequestCaret==caret;
             Keyboard.ClearFocus();
-            bool fAdopted=source.AcceptLateImeCommit("라");Pump(150);
+            bool fAdopted=source.AcceptLateImeCommit("라");
+            WaitUntil(delegate{return String.Equals(source.Text,"가나다라",StringComparison.Ordinal);},150,"k2 AcceptLateImeCommit 라",ref all,report);
             Check(ref all,report,"k2 an F-key that moves the focus commits the composing syllable first",
                 fAsked&&fAdopted&&String.Equals(source.Text,"가나다라",StringComparison.Ordinal),
                 "asked="+fAsked+" adopted="+fAdopted+" text=["+OneLine(source.Text)+"]");
@@ -1141,111 +1254,130 @@ internal static class UiFixProbe {
         try{
             var source=(SourceEditor)FieldOf(window,"source");
             var bold=(Button)FieldOf(window,"boldButton");
+            var italic=(Button)FieldOf(window,"italicButton");
             const string table="| h1 | h2 |\n| --- | --- |\n| a | b |\n";
             // (a) Basic: x, B on, a, Space, b, Space, B off, c  =>  x**a b** c
-            ApplyHideMarkers(window,true);
-            window.SetText("x");window.SetMode(true);Pump(300);
+            ApplyHideMarkers(window,true,ref all,report);
+            window.SetText("x");window.SetMode(true);
+            WaitUntil(delegate{return source.Text=="x"&&!source.IsReadOnly;},300,"g1 basic SetText",ref all,report);
             ClearTyping(window);
-            source.Select(1,0);Pump(100);
-            Click(bold);Pump(120);
+            source.Select(1,0);WaitUntil(delegate{return source.CaretIndex==1;},100,"g1 select 1",ref all,report);
+            Click(bold);WaitUntil(delegate{return Object.Equals(bold.Tag,"Active");},120,"g1 bold active",ref all,report);
             TypeText(source,"a");TypeText(source," ");TypeText(source,"b");TypeText(source," ");
             object version=source.Document.Version;int caret=source.CaretIndex;
-            Click(bold);Pump(250);
+            Click(bold);WaitUntil(delegate{return !Object.Equals(bold.Tag,"Active");},250,"g1 bold off",ref all,report);
             bool off=!Object.Equals(bold.Tag,"Active");
             bool untouched=Object.ReferenceEquals(version,source.Document.Version)&&source.CaretIndex==caret;
             TypeText(source,"c");
             Check(ref all,report,"g1 basic closing-edge space ends bold at the toggle",source.Text=="x**a b** c"&&off&&untouched,
                 "text=["+OneLine(source.Text)+"] off="+off+" untouched="+untouched);
             // (b) Basic, no second toggle: the next character takes the space back inside.
-            ApplyHideMarkers(window,true);
-            window.SetText("x");window.SetMode(true);Pump(250);
-            ClearTyping(window);source.Select(1,0);Pump(100);
-            Click(bold);Pump(120);
+            ApplyHideMarkers(window,true,ref all,report);
+            window.SetText("x");window.SetMode(true);
+            WaitUntil(delegate{return source.Text=="x"&&!source.IsReadOnly;},250,"g2 basic SetText",ref all,report);
+            ClearTyping(window);source.Select(1,0);WaitUntil(delegate{return source.CaretIndex==1;},100,"g2 select 1",ref all,report);
+            Click(bold);WaitUntil(delegate{return Object.Equals(bold.Tag,"Active");},120,"g2 bold active",ref all,report);
             TypeText(source,"a");TypeText(source," ");TypeText(source,"b");TypeText(source," ");TypeText(source,"c");
             Check(ref all,report,"g2 basic closing-edge space is taken back by the next character",source.Text=="x**a b c**","text=["+OneLine(source.Text)+"]");
             // (b2) Same with text after the caret, and with the italic toggle.
-            ApplyHideMarkers(window,true);
-            window.SetText("x tail");window.SetMode(true);Pump(250);
-            ClearTyping(window);source.Select(1,0);Pump(100);
-            Click(bold);Pump(120);
+            ApplyHideMarkers(window,true,ref all,report);
+            window.SetText("x tail");window.SetMode(true);
+            WaitUntil(delegate{return source.Text=="x tail"&&!source.IsReadOnly;},250,"g2b basic SetText",ref all,report);
+            ClearTyping(window);source.Select(1,0);WaitUntil(delegate{return source.CaretIndex==1;},100,"g2b select 1",ref all,report);
+            Click(bold);WaitUntil(delegate{return Object.Equals(bold.Tag,"Active");},120,"g2b bold active",ref all,report);
             TypeText(source,"a");TypeText(source," ");TypeText(source,"b");TypeText(source," ");TypeText(source,"c");
             Check(ref all,report,"g2b basic closing-edge space with text after the caret",source.Text=="x**a b c** tail","text=["+OneLine(source.Text)+"]");
-            ApplyHideMarkers(window,true);
-            window.SetText("x");window.SetMode(true);Pump(250);
-            ClearTyping(window);source.Select(1,0);Pump(100);
-            Call(window,"ToggleFormat","italic");Pump(120);
+            ApplyHideMarkers(window,true,ref all,report);
+            window.SetText("x");window.SetMode(true);
+            WaitUntil(delegate{return source.Text=="x"&&!source.IsReadOnly;},250,"g2c basic SetText",ref all,report);
+            ClearTyping(window);source.Select(1,0);WaitUntil(delegate{return source.CaretIndex==1;},100,"g2c select 1",ref all,report);
+            Call(window,"ToggleFormat","italic");
+            WaitUntil(delegate{return italic!=null&&Object.Equals(italic.Tag,"Active");},120,"g2c italic active",ref all,report);
             TypeText(source,"a");TypeText(source," ");TypeText(source,"b");TypeText(source," ");TypeText(source,"c");
             Check(ref all,report,"g2c basic italic closing-edge space is taken back by the next character",source.Text=="x*a b c*","text=["+OneLine(source.Text)+"]");
             // (c) Live: B on, a, Space, b
-            ApplyHideMarkers(window,false);
-            window.SetText("");window.SetMode(true);Pump(250);
-            ClearTyping(window);source.Select(0,0);Pump(100);
-            Click(bold);Pump(120);
+            ApplyHideMarkers(window,false,ref all,report);
+            window.SetText("");window.SetMode(true);
+            WaitUntil(delegate{return source.Text==""&&!source.IsReadOnly;},250,"g3 live SetText",ref all,report);
+            ClearTyping(window);source.Select(0,0);WaitUntil(delegate{return source.CaretIndex==0;},100,"g3 select 0",ref all,report);
+            Click(bold);WaitUntil(delegate{return Object.Equals(bold.Tag,"Active");},120,"g3 bold active",ref all,report);
             TypeText(source,"a");TypeText(source," ");TypeText(source,"b");
             Check(ref all,report,"g3 live closing-edge space is taken back on the raw line",source.Text=="**a b**","text=["+OneLine(source.Text)+"]");
             // (d) Live: B on, a, Space, B off, c
-            ApplyHideMarkers(window,false);
-            window.SetText("");window.SetMode(true);Pump(250);
-            ClearTyping(window);source.Select(0,0);Pump(100);
-            Click(bold);Pump(120);
+            ApplyHideMarkers(window,false,ref all,report);
+            window.SetText("");window.SetMode(true);
+            WaitUntil(delegate{return source.Text==""&&!source.IsReadOnly;},250,"g4 live SetText",ref all,report);
+            ClearTyping(window);source.Select(0,0);WaitUntil(delegate{return source.CaretIndex==0;},100,"g4 select 0",ref all,report);
+            Click(bold);WaitUntil(delegate{return Object.Equals(bold.Tag,"Active");},120,"g4 bold active",ref all,report);
             TypeText(source,"a");TypeText(source," ");
             object liveVersion=source.Document.Version;
-            Click(bold);Pump(250);
+            Click(bold);WaitUntil(delegate{return !Object.Equals(bold.Tag,"Active");},250,"g4 bold off",ref all,report);
             bool liveOff=!Object.Equals(bold.Tag,"Active");
             bool liveUntouched=Object.ReferenceEquals(liveVersion,source.Document.Version)&&source.Text=="**a** ";
             TypeText(source,"c");
             Check(ref all,report,"g4 live toggle at the closing edge closes bold without an edit",source.Text=="**a** c"&&liveOff&&liveUntouched,
                 "text=["+OneLine(source.Text)+"] off="+liveOff+" untouched="+liveUntouched);
             // (e) Every block command is a no-op with the caret in a header, delimiter or body cell.
-            ApplyHideMarkers(window,true);
+            ApplyHideMarkers(window,true,ref all,report);
+            var listTool=(Button)FieldOf(window,"listButton");var taskTool=(Button)FieldOf(window,"taskButton");
+            var quoteTool=(Button)FieldOf(window,"quoteButton");var headingTool=(Button)FieldOf(window,"headingButton");
+            var ruleTool=(Button)FieldOf(window,"ruleButton");var blockTool=(Button)FieldOf(window,"blockButton");
             string[] commands={"h0","h1","h2","h3","h4","h5","h6","bullet","number","task","quote","rule"};
             string[] places={"header","delimiter","body"};
             for(int place=0;place<places.Length;place++){
-                window.SetText(table);window.SetMode(true);Pump(250);
+                window.SetText(table);window.SetMode(true);
+                WaitUntil(delegate{return source.Text==table&&!source.IsReadOnly;},250,"g5 "+places[place]+" SetText",ref all,report);
                 var placeLine=source.Document.GetLineByNumber(place==0?1:place==1?2:3);
                 int at=placeLine.Offset+(place==0?3:2);
                 bool placeOk=true;string placeDetail="";
                 for(int c=0;c<commands.Length;c++){
-                    source.Select(at,0);Call(window,"UpdateTools");Pump(30);
+                    source.Select(at,0);Call(window,"UpdateTools");
+                    WaitUntil(delegate{return !listTool.IsEnabled;},30,"g5 UpdateTools disabled in table",ref all,report);
                     string before=source.Document.Text;
-                    RunBlockCommand(window,commands[c]);Pump(120);
+                    RunBlockCommand(window,commands[c]);KeptPump(120);
                     if(source.Document.Text!=before){
                         placeOk=false;
                         placeDetail+=" "+commands[c]+"=["+OneLine(source.Document.Text)+"]";
-                        window.SetText(table);window.SetMode(true);Pump(200);
-                        source.Select(at,0);Call(window,"UpdateTools");Pump(30);
+                        window.SetText(table);window.SetMode(true);
+                        WaitUntil(delegate{return source.Text==table&&!source.IsReadOnly;},200,"g5 recover table",ref all,report);
+                        source.Select(at,0);Call(window,"UpdateTools");
+                        WaitUntil(delegate{return !listTool.IsEnabled;},30,"g5 recover UpdateTools",ref all,report);
                     }
                 }
                 Check(ref all,report,"g5 block commands are no-ops in a "+places[place]+" cell",placeOk,placeOk?"":placeDetail.Trim());
             }
             // The default F-key table reaches the same command method; F4 (list) must change nothing.
-            window.SetText(table);window.SetMode(true);Pump(250);
-            source.Select(source.Document.GetLineByNumber(1).Offset+3,0);Call(window,"UpdateTools");Pump(60);
+            window.SetText(table);window.SetMode(true);
+            WaitUntil(delegate{return source.Text==table&&!source.IsReadOnly;},250,"g5b SetText",ref all,report);
+            source.Select(source.Document.GetLineByNumber(1).Offset+3,0);Call(window,"UpdateTools");
+            WaitUntil(delegate{return !listTool.IsEnabled;},60,"g5b UpdateTools disabled in table",ref all,report);
             string beforeKey=source.Document.Text;
-            RaiseFunctionKey(window,Key.F4);Pump(250);
+            RaiseFunctionKey(window,Key.F4);KeptPump(250);
             Check(ref all,report,"g5b the F-key list command is a no-op inside a table row",source.Document.Text==beforeKey,
                 "text=["+OneLine(source.Document.Text)+"]");
             // The same row must also show the block buttons disabled (the code button stays live).
-            window.SetText(table);window.SetMode(true);Pump(250);
-            source.Select(source.Document.GetLineByNumber(1).Offset+3,0);Call(window,"UpdateTools");Pump(120);
-            var listTool=(Button)FieldOf(window,"listButton");var taskTool=(Button)FieldOf(window,"taskButton");
-            var quoteTool=(Button)FieldOf(window,"quoteButton");var headingTool=(Button)FieldOf(window,"headingButton");
-            var ruleTool=(Button)FieldOf(window,"ruleButton");var blockTool=(Button)FieldOf(window,"blockButton");
+            window.SetText(table);window.SetMode(true);
+            WaitUntil(delegate{return source.Text==table&&!source.IsReadOnly;},250,"g6 SetText",ref all,report);
+            source.Select(source.Document.GetLineByNumber(1).Offset+3,0);Call(window,"UpdateTools");
+            WaitUntil(delegate{return !listTool.IsEnabled&&!taskTool.IsEnabled&&!quoteTool.IsEnabled&&!headingTool.IsEnabled&&!ruleTool.IsEnabled&&!blockTool.IsEnabled;},120,"g6 block tools disabled",ref all,report);
             // 11-01 user (HANDOFF): the code block button is off inside a table too, like the other five.
             Check(ref all,report,"g6 block buttons read disabled inside a table cell",
                 !listTool.IsEnabled&&!taskTool.IsEnabled&&!quoteTool.IsEnabled&&!headingTool.IsEnabled&&!ruleTool.IsEnabled&&!blockTool.IsEnabled,
                 "list="+listTool.IsEnabled+" task="+taskTool.IsEnabled+" quote="+quoteTool.IsEnabled+" heading="+headingTool.IsEnabled+" rule="+ruleTool.IsEnabled+" code="+blockTool.IsEnabled);
-            source.Select(source.Document.TextLength,0);Call(window,"UpdateTools");Pump(120);
+            source.Select(source.Document.TextLength,0);Call(window,"UpdateTools");
+            WaitUntil(delegate{return listTool.IsEnabled&&taskTool.IsEnabled&&quoteTool.IsEnabled&&headingTool.IsEnabled&&ruleTool.IsEnabled&&blockTool.IsEnabled;},120,"g6 block tools re-enabled",ref all,report);
             Check(ref all,report,"g6 block buttons return outside the table",listTool.IsEnabled&&taskTool.IsEnabled&&quoteTool.IsEnabled&&headingTool.IsEnabled&&ruleTool.IsEnabled&&blockTool.IsEnabled,
                 "list="+listTool.IsEnabled+" quote="+quoteTool.IsEnabled+" code="+blockTool.IsEnabled);
             // (f) 코드 with no selection in a cell arms inline code instead of writing an empty
             // pair; the first typed character writes "`x`" inside the cell, never a fence.
             foreach(bool header in new[]{true,false}){
-                window.SetText(table);window.SetMode(true);Pump(250);
+                window.SetText(table);window.SetMode(true);
+                WaitUntil(delegate{return source.Text==table&&!source.IsReadOnly;},250,"g7 SetText",ref all,report);
                 var cellLine=source.Document.GetLineByNumber(header?1:3);
                 int at=cellLine.Offset+(header?3:2);
-                source.Select(at,0);ClearTyping(window);Pump(80);
-                Click(blockTool);Pump(250);
+                source.Select(at,0);ClearTyping(window);
+                WaitUntil(delegate{return source.CaretIndex==at;},80,"g7 select cell",ref all,report);
+                Click(blockTool);KeptPump(250);
                 bool armed=source.Document.Text==table&&source.CaretIndex==at&&source.Document.LineCount==4;
                 TypeText(source,"x");
                 string expected=table.Substring(0,at)+"`x`"+table.Substring(at);
@@ -1257,33 +1389,40 @@ internal static class UiFixProbe {
             // then the first typed character, must write the pair there ("| `x` |"); it wrote the bare character.
             foreach(string kind in new[]{"code","bold"})foreach(int click in new[]{7,6}){
                 const string emptyRow="| h1 | h2 |\n| --- | --- |\n| a |  |\n";
-                window.SetText(emptyRow);window.SetMode(true);Pump(250);
+                window.SetText(emptyRow);window.SetMode(true);
+                WaitUntil(delegate{return source.Text==emptyRow&&!source.IsReadOnly;},250,"g7b SetText",ref all,report);
                 var rowLine=source.Document.GetLineByNumber(3);
-                source.Select(rowLine.Offset+click,0);ClearTyping(window);Pump(80);
+                source.Select(rowLine.Offset+click,0);ClearTyping(window);
+                WaitUntil(delegate{return source.TextArea.Caret.Line==3&&source.CaretIndex>=rowLine.Offset+5&&source.CaretIndex<=rowLine.Offset+7&&source.SelectionLength==0;},80,"g7b select empty cell",ref all,report);
                 int caret0=source.CaretIndex;
-                Call(window,"ToggleFormat",kind);Pump(250);
+                Call(window,"ToggleFormat",kind);KeptPump(250);
                 int caret1=source.CaretIndex;
-                TypeText(source,"x");Pump(80);
                 string mark=kind=="code"?"`":"**";
                 string want="| h1 | h2 |\n| --- | --- |\n| a | "+mark+"x"+mark+" |\n";
+                TypeText(source,"x");
+                WaitUntil(delegate{return source.Document.Text==want;},80,"g7b "+kind+" pair written",ref all,report);
                 Check(ref all,report,"g7b "+kind+" with no selection in an empty cell (caret "+click+") writes the pair with the first input",source.Document.Text==want,
                     "caret="+caret0+"->"+caret1+" text=["+OneLine(source.Document.Text)+"]");
             }
             // Inline bold still wraps a cell's own text and keeps the row shape.
-            window.SetText(table);window.SetMode(true);Pump(250);
+            window.SetText(table);window.SetMode(true);
+            WaitUntil(delegate{return source.Text==table&&!source.IsReadOnly;},250,"g8 SetText",ref all,report);
             var boldLine=source.Document.GetLineByNumber(1);
-            source.Select(boldLine.Offset+2,2);Pump(80);
-            Call(window,"ToggleFormat","bold");Pump(250);
+            source.Select(boldLine.Offset+2,2);
+            WaitUntil(delegate{return source.SelectionStart==boldLine.Offset+2&&source.SelectionLength==2;},80,"g8 select h1",ref all,report);
+            Call(window,"ToggleFormat","bold");
+            WaitUntil(delegate{return source.Document.Text=="| **h1** | h2 |\n| --- | --- |\n| a | b |\n";},250,"g8 bold cell text",ref all,report);
             Check(ref all,report,"g8 inline bold still wraps text inside a table cell",source.Document.Text=="| **h1** | h2 |\n| --- | --- |\n| a | b |\n","text=["+OneLine(source.Document.Text)+"]");
         }catch(Exception error){all=false;report.Append("FAIL g close-space/table exception: ").Append(OneLine(error.ToString())).Append('\n');}
         finally{typeof(MainWindow).GetField("hideMarkers",Members).SetValue(null,oldHide);Discard(window);window.Close();}
     }
     static void Click(Button button){if(button!=null)button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));}
-    static void TypeText(SourceEditor source,string text){foreach(char ch in text)source.TextArea.PerformTextInput(ch.ToString());Pump(60);}
-    static void ClearTyping(MainWindow window){Call(window,"ClearTypingStyle");Call(window,"UpdateTools");Pump(60);}
-    static void ApplyHideMarkers(MainWindow window,bool hide){
+    static void TypeText(SourceEditor source,string text){oldWaitMs+=60;foreach(char ch in text)source.TextArea.PerformTextInput(ch.ToString());Pump();}
+    static void ClearTyping(MainWindow window){oldWaitMs+=60;Call(window,"ClearTypingStyle");Call(window,"UpdateTools");Pump();}
+    static void ApplyHideMarkers(MainWindow window,bool hide,ref bool all,StringBuilder report){
         typeof(MainWindow).GetField("hideMarkers",Members).SetValue(null,hide);
-        Call(window,"UpdateLivePreview");Pump(200);
+        Call(window,"UpdateLivePreview");
+        WaitUntil(delegate{var s=FieldValue<MarkdownLivePreview.Session>(window,"livePreview");return (bool)typeof(MainWindow).GetField("hideMarkers",Members).GetValue(null)==hide&&(s==null||s.Options.HideMarkers==hide);},200,"ApplyHideMarkers "+hide,ref all,report);
     }
     // The same commands the toolbar buttons and the F-key table run, called directly so a disabled
     // button cannot make the no-op check vacuous.
@@ -1307,20 +1446,24 @@ internal static class UiFixProbe {
         MainWindow window=NewWindow();
         try{
             window.SetText("# 제목 하나\n\n## 제목 둘\n\n본문 문단입니다.\n");
-            window.SetMode(true);Pump(400);
+            window.SetMode(true);
             var source=(SourceEditor)FieldOf(window,"source");
+            WaitUntil(delegate{return source.Document.LineCount>=5&&!source.IsReadOnly;},400,"d1 size SetText",ref all,report);
             source.Select(source.Document.GetLineByNumber(3).Offset+3,0);
-            Call(window,"RefreshSizeBox");Pump(300);
+            Call(window,"RefreshSizeBox");
             var sizes=(ComboBox)FieldOf(window,"sizes");
+            WaitUntil(delegate{return !String.IsNullOrEmpty(sizes.Text)&&sizes.Text.EndsWith(" px",StringComparison.Ordinal);},300,"d1 size RefreshSizeBox",ref all,report);
             sizes.ApplyTemplate();
             var field=sizes.Template.FindName("PART_EditableTextBox",sizes) as TextBox;
+            WaitUntil(delegate{return field!=null&&field.ActualWidth>0;},100,"d1 size PART_EditableTextBox width",ref all,report);
             string shown=sizes.Text;
             double available=field==null?0:field.ActualWidth-field.Padding.Left-field.Padding.Right;
             double full=field==null?0:MeasureSizeText(field,shown,13);
             double fitted=field==null?0:MeasureSizeText(field,shown,field.FontSize);
             bool exact=shown!=null&&shown.EndsWith(" px",StringComparison.Ordinal)&&field!=null&&field.Text==shown;
             Check(ref all,report,"d1 scaled size caption keeps its value and fits the box",field!=null&&exact&&full>available&&fitted<=available+0.51,"text="+shown+" font="+(field==null?0:field.FontSize)+" width="+fitted.ToString("0.00")+" full="+full.ToString("0.00")+" available="+available.ToString("0.0"));
-            Call(window,"ToolbarSizeCaption","48 px");Call(window,"FitSizeCaption");Pump(200);
+            Call(window,"ToolbarSizeCaption","48 px");Call(window,"FitSizeCaption");
+            WaitUntil(delegate{return sizes.Text=="48 px"&&field!=null&&Math.Abs(field.FontSize-13)<.01;},200,"d1 whole size caption",ref all,report);
             bool whole=field!=null&&Math.Abs(field.FontSize-13)<.01&&MeasureSizeText(field,"48 px",field.FontSize)<=available+0.51;
             Check(ref all,report,"d1 whole pixel caption keeps the label size",whole,"font="+(field==null?0:field.FontSize)+" text="+sizes.Text);
         }finally{Discard(window);window.Close();}
@@ -1333,20 +1476,26 @@ internal static class UiFixProbe {
             var builder=new StringBuilder();
             for(int i=1;i<=240;i++)builder.Append("line ").Append(i).Append('\n');
             string body=builder.ToString();
-            window.SetText(body);window.SetMode(true);Pump(400);
+            window.SetText(body);window.SetMode(true);
             var source=(SourceEditor)FieldOf(window,"source");
+            WaitUntil(delegate{return source.Document.LineCount>=240&&!source.IsReadOnly;},400,"e1 SetText 240 lines",ref all,report);
             var line=source.Document.GetLineByNumber(180);
             source.Select(line.Offset+2,0);
-            source.TextArea.PerformTextInput("X");Pump(300);
+            source.TextArea.PerformTextInput("X");
+            WaitUntil(delegate{return source.Text!=body;},300,"e1 PerformTextInput X",ref all,report);
             string typed=source.Text;
-            source.ScrollToVerticalOffset(0);Pump(300);window.UpdateLayout();Pump(100);
+            source.ScrollToVerticalOffset(0);window.UpdateLayout();
+            WaitUntil(delegate{window.UpdateLayout();return source.VerticalOffset<1;},400,"e1 scroll top before undo",ref all,report);
             bool atTop=source.VerticalOffset<1;
-            Call(window,"RestoreEditorHistory",false);Pump(400);window.UpdateLayout();Pump(100);
+            Call(window,"RestoreEditorHistory",false);window.UpdateLayout();
+            WaitUntil(delegate{window.UpdateLayout();return source.Text!=typed&&source.TextArea.TextView.VisualLinesValid&&source.VerticalOffset>0;},500,"e1 undo scrolled caret into view",ref all,report);
             Rect caret=source.TextArea.Caret.CalculateCaretRectangle();
             bool visible=!caret.IsEmpty&&caret.Top>=source.VerticalOffset-1&&caret.Bottom<=source.VerticalOffset+source.ViewportHeight+1;
             Check(ref all,report,"e1 undo scrolls the restored caret into view",atTop&&source.Text!=typed&&visible,"atTop="+atTop+" caretLine="+source.TextArea.Caret.Line+" caret="+caret+" offset="+source.VerticalOffset.ToString("0.0")+" viewport="+source.ViewportHeight.ToString("0.0"));
-            source.ScrollToVerticalOffset(0);Pump(300);window.UpdateLayout();Pump(100);
-            Call(window,"RestoreEditorHistory",true);Pump(400);window.UpdateLayout();Pump(100);
+            source.ScrollToVerticalOffset(0);window.UpdateLayout();
+            WaitUntil(delegate{window.UpdateLayout();return source.VerticalOffset<1;},400,"e1 scroll top before redo",ref all,report);
+            Call(window,"RestoreEditorHistory",true);window.UpdateLayout();
+            WaitUntil(delegate{window.UpdateLayout();return source.Text==typed&&source.TextArea.TextView.VisualLinesValid&&source.VerticalOffset>0;},500,"e1 redo scrolled caret into view",ref all,report);
             Rect redoCaret=source.TextArea.Caret.CalculateCaretRectangle();
             bool redoVisible=!redoCaret.IsEmpty&&redoCaret.Top>=source.VerticalOffset-1&&redoCaret.Bottom<=source.VerticalOffset+source.ViewportHeight+1;
             Check(ref all,report,"e1 redo scrolls the restored caret into view",source.Text==typed&&redoVisible,"caretLine="+source.TextArea.Caret.Line+" caret="+redoCaret+" offset="+source.VerticalOffset.ToString("0.0")+" viewport="+source.ViewportHeight.ToString("0.0"));
@@ -1368,20 +1517,32 @@ internal static class UiFixProbe {
         try{
             var builder=new StringBuilder();
             for(int i=1;i<=60;i++)builder.Append("줄 ").Append(i).Append('\n');
-            window.SetText(builder.ToString());window.SetMode(true);Pump(500);
+            window.SetText(builder.ToString());window.SetMode(true);
             var source=(SourceEditor)FieldOf(window,"source");
+            WaitUntil(delegate{return source.Document.LineCount>=61&&!source.IsReadOnly;},500,"bottom-row SetText",ref all,report);
             IntPtr handle=IntPtr.Zero;try{handle=new WindowInteropHelper(window).Handle;}catch(Exception){}
             bool focused=source.TextArea.IsKeyboardFocusWithin;
             for(int attempt=0;attempt<12&&!focused;attempt++){
                 window.Activate();if(attempt==4&&handle!=IntPtr.Zero)Win32.SetForegroundWindow(handle);
-                source.Focus();Keyboard.Focus(source.TextArea);Pump(250);
+                source.Focus();Keyboard.Focus(source.TextArea);
+                oldWaitMs+=250;
+                var fw=System.Diagnostics.Stopwatch.StartNew();
+                while(fw.ElapsedMilliseconds<750){
+                    Pump();
+                    if(source.TextArea.IsKeyboardFocusWithin)break;
+                    System.Threading.Thread.Sleep(5);
+                }
+                fw.Stop();actualWaitMs+=fw.ElapsedMilliseconds;
                 focused=source.TextArea.IsKeyboardFocusWithin;
             }
-            source.Select(source.Document.TextLength,0);Pump(400);window.UpdateLayout();Pump(200);
+            source.Select(source.Document.TextLength,0);window.UpdateLayout();
+            WaitUntil(delegate{window.UpdateLayout();return source.TextArea.Caret.Line==source.Document.LineCount&&source.TextArea.TextView.VisualLinesValid;},600,"bottom-row select end",ref all,report);
             /* Type at the end the way the user does: the extent grows and the end margin slides in
                while the frame's own follow-up scroll may land before the new margin is laid out. */
-            source.TextArea.PerformTextInput("\n");Pump(700);window.UpdateLayout();Pump(400);
-            source.TextArea.PerformTextInput("끝");Pump(700);window.UpdateLayout();Pump(400);
+            source.TextArea.PerformTextInput("\n");window.UpdateLayout();
+            WaitUntil(delegate{window.UpdateLayout();return FieldOf(window,"caretClearanceCheck")==null&&FieldOf(window,"caretRowCheck")==null&&source.TextArea.Caret.Line==source.Document.LineCount&&source.TextArea.TextView.VisualLinesValid&&source.TextArea.TextView.ScrollOffset.Y>0;},1100,"bottom-row newline clearance",ref all,report);
+            source.TextArea.PerformTextInput("끝");window.UpdateLayout();
+            WaitUntil(delegate{window.UpdateLayout();return FieldOf(window,"caretClearanceCheck")==null&&FieldOf(window,"caretRowCheck")==null&&source.Text.EndsWith("\n끝",StringComparison.Ordinal)&&source.TextArea.TextView.VisualLinesValid;},1100,"bottom-row 끝 clearance",ref all,report);
             var view=source.TextArea.TextView;
             Rect caret;
             try{caret=source.TextArea.Caret.CalculateCaretRectangle();}catch(Exception){caret=Rect.Empty;}
@@ -1409,30 +1570,30 @@ internal static class UiFixProbe {
         MainWindow window=NewWindow();
         window.WindowStartupLocation=WindowStartupLocation.Manual;
         window.Left=120;window.Top=120;window.Width=450;window.Height=620;
-        window.UpdateLayout();Pump(400);
+        window.UpdateLayout();
+        WaitUntil(delegate{window.UpdateLayout();return Math.Abs(window.ActualWidth-450)<=5&&Math.Abs(window.ActualHeight-620)<=5;},400,"f1 450x620 layout",ref all,report);
         try{
             window.SetText("# 첫 제목\n\n본문 한 줄\n");
-            window.SetMode(true);Pump(700);
-            Call(window,"SetDark",true);Pump(700);
-            window.UpdateLayout();Pump(300);
-            window.ToolbarRefreshOverflow();Pump(500);
-            window.UpdateLayout();Pump(200);
+            window.SetMode(true);
             var source=(SourceEditor)FieldOf(window,"source");
+            WaitUntil(delegate{return source!=null&&!source.IsReadOnly&&source.Text=="# 첫 제목\n\n본문 한 줄\n";},700,"f1 SetText",ref all,report);
+            Call(window,"SetDark",true);
+            WaitUntil(delegate{window.UpdateLayout();return (bool)FieldOf(window,"dark");},1000,"f1 SetDark true",ref all,report);
+            window.ToolbarRefreshOverflow();
+            WaitUntil(delegate{window.UpdateLayout();return (bool)Call(window,"ToolbarOverflowShown",false);},700,"f1 ToolbarRefreshOverflow",ref all,report);
             var top=FieldOf(window,"topOverflow") as Button;
             var menu=FieldValue<ContextMenu>(window,"topOverflowMenu");
             bool shown=(bool)Call(window,"ToolbarOverflowShown",false);
             string error="none",opened="";
             try{
                 Call(window,"OpenOverflowMenu",top,menu);
-                /* The click that opened the menu also runs a layout pass of the main tree, and the » list has
-                   realised its items by then; that is the pass the divider used to throw in. Rebuild it without
-                   a resize (a resize would restore the menu items from the » list first). */
                 var menuBar=FieldValue<Menu>(window,"topMenu");
                 var topPanel=menuBar==null?null:menuBar.Parent as FrameworkElement;
+                WaitUntil(delegate{return menu!=null&&menu.IsOpen;},300,"f1 » menu open",ref all,report);
                 if(topPanel!=null){topPanel.InvalidateMeasure();window.UpdateLayout();}
-                Pump(300);
+                Pump();oldWaitMs+=300;
                 if(topPanel!=null){topPanel.InvalidateMeasure();window.UpdateLayout();}
-                Pump(200);
+                Pump();oldWaitMs+=200;
                 opened="open="+(menu!=null&&menu.IsOpen);
             }
             catch(Exception failure){error=failure.GetType().Name+": "+OneLine(failure.Message);}
@@ -1443,7 +1604,8 @@ internal static class UiFixProbe {
                 foreach(object entry in menu.Items){var item=entry as MenuItem;if(item!=null&&item.Items.Count>0){first=item;break;}}
                 string bounds="no submenu item in the » list";
                 if(first!=null){
-                    first.IsSubmenuOpen=true;Pump(900);window.UpdateLayout();Pump(300);
+                    first.IsSubmenuOpen=true;
+                    WaitUntil(delegate{window.UpdateLayout();return first.IsSubmenuOpen&&!PopupScreenRect(first).IsEmpty&&!ScreenRect(first).IsEmpty;},1200,"f5 » submenu bounds ready",ref all,report);
                     bounds=SubmenuBounds(window,first);
                 }
                 Check(ref all,report,"f5 » submenu unfolds to the right of its entry, to the other side only at the screen edge",bounds.Contains(" ok=True"),bounds);
@@ -1460,7 +1622,7 @@ internal static class UiFixProbe {
                     /* The dark menu skin widens the bar entries, so at 450 px the file menu can already live in
                        the » list; that is the state this check builds, so only the layout passes remain. */
                     try{
-                        topPanel.InvalidateMeasure();window.UpdateLayout();Pump(250);
+                        topPanel.InvalidateMeasure();window.UpdateLayout();Pump();oldWaitMs+=250;
                         topPanel.InvalidateMeasure();window.UpdateLayout();
                         MenuItem listed=menu.Items.Count==0?null:menu.Items[0] as MenuItem;
                         if(listed!=null)moved="moved=True parent="+(listed.Parent==null?"null":listed.Parent.GetType().Name)+" bar=0 already-in-list size="+listed.ActualWidth.ToString("0")+"x"+listed.ActualHeight.ToString("0");
@@ -1474,36 +1636,41 @@ internal static class UiFixProbe {
                         menu.Items.Insert(0,fileItem);
                         window.UpdateLayout();
                         topPanel.InvalidateMeasure();window.UpdateLayout();
-                        Pump(250);
+                        Pump();oldWaitMs+=250;
                         topPanel.InvalidateMeasure();window.UpdateLayout();
                         moved="moved=True parent="+(fileItem.Parent==null?"null":fileItem.Parent.GetType().Name)+" bar="+menuBar.Items.Count+" size="+fileItem.ActualWidth.ToString("0")+"x"+fileItem.ActualHeight.ToString("0");
                     }catch(Exception failure){moved="moved-throw="+failure.GetType().Name+": "+OneLine(failure.Message);}
                     try{menu.Items.Remove(fileItem);if(menuBar.Items.IndexOf(fileItem)<0)menuBar.Items.Insert(0,fileItem);window.UpdateLayout();}catch(Exception){}
                 }
                 Check(ref all,report,"f1b a menu item moved into the » list does not break the divider pass",fileItem!=null&&moved.StartsWith("moved=",StringComparison.Ordinal)&&!moved.Contains("throw"),moved);
-                menu.IsOpen=false;Pump(300);
+                menu.IsOpen=false;WaitUntil(delegate{return !menu.IsOpen;},300,"f1b » menu closed",ref all,report);
             }
-            Call(window,"OpenTablePicker");Pump(600);
+            Call(window,"OpenTablePicker");
+            WaitUntil(delegate{var p=FieldValue<ContextMenu>(window,"tablePickerMenu");return p!=null&&p.IsOpen;},600,"f2 table grid open",ref all,report);
             var picker=FieldValue<ContextMenu>(window,"tablePickerMenu");
             Check(ref all,report,"f2 table size grid opens",picker!=null&&picker.IsOpen,"open="+(picker!=null&&picker.IsOpen));
             if(picker!=null&&picker.IsOpen){
-                RaiseKey(picker,window,Key.Escape);Pump(400);
+                RaiseKey(picker,window,Key.Escape);
+                WaitUntil(delegate{return !picker.IsOpen;},400,"f2 Escape inside grid closes it",ref all,report);
                 Check(ref all,report,"f2 Escape raised inside the grid closes it",!picker.IsOpen,"open="+picker.IsOpen);
             }
-            Call(window,"OpenTablePicker");Pump(500);
+            Call(window,"OpenTablePicker");
+            WaitUntil(delegate{var p=FieldValue<ContextMenu>(window,"tablePickerMenu");return p!=null&&p.IsOpen;},500,"f2 table grid reopen",ref all,report);
             picker=FieldValue<ContextMenu>(window,"tablePickerMenu");
             bool reopened=picker!=null&&picker.IsOpen;
-            RaiseKey(window,window,Key.Escape);Pump(400);
+            RaiseKey(window,window,Key.Escape);
+            WaitUntil(delegate{return picker!=null&&!picker.IsOpen&&source.TextArea.IsKeyboardFocusWithin;},400,"f2 Escape in body closes grid",ref all,report);
             Check(ref all,report,"f2 Escape in the body closes the grid and returns the caret",
                 reopened&&picker!=null&&!picker.IsOpen&&source.TextArea.IsKeyboardFocusWithin,
                 "reopened="+reopened+" open="+(picker!=null&&picker.IsOpen)+" focus="+source.TextArea.IsKeyboardFocusWithin);
-            Call(window,"OpenTablePicker");Pump(500);
+            Call(window,"OpenTablePicker");
+            WaitUntil(delegate{var p=FieldValue<ContextMenu>(window,"tablePickerMenu");return p!=null&&p.IsOpen&&VisualTreeHelper.GetChildrenCount(p)>0;},500,"f4 dark table grid open",ref all,report);
             picker=FieldValue<ContextMenu>(window,"tablePickerMenu");
             Color paper=((SolidColorBrush)window.Resources["Paper"]).Color;
             string surface=PickerSurface(picker);
             bool darkSurface=surface.Contains("bg="+ColorText(paper))&&surface.Contains("root="+ColorText(paper));
             Check(ref all,report,"f4 dark table grid uses the dark popup surface",reopened&&darkSurface,"paper="+ColorText(paper)+" "+surface);
-            if(picker!=null)picker.IsOpen=false;Pump(200);
+            if(picker!=null){picker.IsOpen=false;WaitUntil(delegate{return !picker.IsOpen;},200,"f4 table grid closed",ref all,report);}else oldWaitMs+=200;
             string untouched=source.Text;
             bool linkSaw,linkRaised,linkForced;
             bool linkEsc=RunModalWithEscape(window,delegate{Call(window,"LiveLink");},out linkSaw,out linkRaised,out linkForced);
@@ -1536,46 +1703,53 @@ internal static class UiFixProbe {
         try{
             /* A popup's screen rectangle is meaningless while its window sits off the desktop, so this
                window lives on the hidden desktop at 20,20 (hidden-run never shows it to the user). */
-            window.Left=20;window.Top=20;window.UpdateLayout();Pump(400);
-            window.SetText("# 제목\n\n본문\n");window.SetMode(true);Pump(700);
+            window.Left=20;window.Top=20;window.UpdateLayout();
+            WaitUntil(delegate{window.UpdateLayout();return PresentationSource.FromVisual(window)!=null;},400,"g1 window visual ready",ref all,report);
+            window.SetText("# 제목\n\n본문\n");window.SetMode(true);
             var source=(SourceEditor)FieldOf(window,"source");
-            window.Activate();source.Focus();Keyboard.Focus(source.TextArea);Pump(500);
+            WaitUntil(delegate{return source!=null&&!source.IsReadOnly&&source.Text=="# 제목\n\n본문\n";},700,"g1 SetText",ref all,report);
+            window.Activate();source.Focus();Keyboard.Focus(source.TextArea);
+            WaitUntil(delegate{return source.TextArea.IsKeyboardFocusWithin;},500,"g1 body keyboard focus",ref all,report);
             var tableButton=FieldOf(window,"tableButton") as Button;
             IntPtr windowHandle=IntPtr.Zero;
             try{windowHandle=new WindowInteropHelper(window).Handle;}catch(Exception){}
             /* g1: the real key path is WM_KEYDOWN on the focused top-level window, not a synthesized event. */
-            Call(window,"OpenTablePicker");Pump(900);
+            Call(window,"OpenTablePicker");
+            WaitUntil(delegate{var p=FieldValue<ContextMenu>(window,"tablePickerMenu");return p!=null&&p.IsOpen;},900,"g1 table picker open",ref all,report);
             var picker=FieldValue<ContextMenu>(window,"tablePickerMenu");
             bool pickerOpened=picker!=null&&picker.IsOpen;
-            SendEscape(windowHandle);Pump(800);
+            SendEscape(windowHandle);
+            WaitUntil(delegate{return picker!=null&&!picker.IsOpen&&source.TextArea.IsKeyboardFocusWithin;},800,"g1 SendEscape closes picker",ref all,report);
             bool pickerClosed=pickerOpened&&picker!=null&&!picker.IsOpen;
             bool caretBack=source.TextArea.IsKeyboardFocusWithin;
             bool hoverReopened=false;
             if(tableButton!=null){
                 // Closing the popup hands the mouse back; WPF raises MouseEnter on whatever is under it.
                 tableButton.RaiseEvent(new MouseEventArgs(Mouse.PrimaryDevice,0){RoutedEvent=Mouse.MouseEnterEvent});
-                Pump(700);
+                KeptPump(700);
                 picker=FieldValue<ContextMenu>(window,"tablePickerMenu");
                 hoverReopened=picker!=null&&picker.IsOpen;
-                if(hoverReopened)picker.IsOpen=false;
-                Pump(300);
+                if(hoverReopened){picker.IsOpen=false;WaitUntil(delegate{return !picker.IsOpen;},300,"g1 hover close",ref all,report);}else oldWaitMs+=300;
             }
             Check(ref all,report,"g1 one real Escape closes the table grid, returns the caret and survives the hover",
                 pickerOpened&&pickerClosed&&caretBack&&!hoverReopened,
                 "opened="+pickerOpened+" closed="+pickerClosed+" caret="+caretBack+" hoverReopened="+hoverReopened);
-            if(tableButton!=null){try{Keyboard.Focus(tableButton);}catch(Exception){}Pump(300);}
-            Call(window,"OpenTablePicker");Pump(900);
+            if(tableButton!=null){try{Keyboard.Focus(tableButton);}catch(Exception){}PollUntil(delegate{return tableButton.IsKeyboardFocusWithin;},300,300);}
+            Call(window,"OpenTablePicker");
+            WaitUntil(delegate{var p=FieldValue<ContextMenu>(window,"tablePickerMenu");return p!=null&&p.IsOpen;},900,"g1 table picker open on button focus",ref all,report);
             picker=FieldValue<ContextMenu>(window,"tablePickerMenu");
             bool buttonOpened=picker!=null&&picker.IsOpen;
-            SendEscape(windowHandle);Pump(800);
+            SendEscape(windowHandle);
+            WaitUntil(delegate{return picker!=null&&!picker.IsOpen&&source.TextArea.IsKeyboardFocusWithin;},800,"g1 SendEscape returns focus from button",ref all,report);
             Check(ref all,report,"g1 one real Escape also closes the grid when the table button holds focus",
                 buttonOpened&&picker!=null&&!picker.IsOpen&&source.TextArea.IsKeyboardFocusWithin,
                 "opened="+buttonOpened+" open="+(picker!=null&&picker.IsOpen)+" caret="+source.TextArea.IsKeyboardFocusWithin);
-            if(picker!=null&&picker.IsOpen)picker.IsOpen=false;Pump(400);
+            if(picker!=null&&picker.IsOpen){picker.IsOpen=false;WaitUntil(delegate{return !picker.IsOpen;},400,"g1 cleanup close picker",ref all,report);}else oldWaitMs+=400;
             /* g2: dark menus. The system menu templates paint their popup, entry, highlight, check and
                separator from static theme brushes, so the dark skin supplies its own (Ui.MenuSurface ...);
                light mode must stay the system chrome. */
-            Call(window,"SetDark",true);Pump(600);
+            Call(window,"SetDark",true);
+            WaitUntil(delegate{return (bool)FieldOf(window,"dark");},600,"g2 SetDark true",ref all,report);
             var bar=FieldValue<Menu>(window,"topMenu");
             MenuItem barFirst=bar==null||bar.Items.Count==0?null:bar.Items[0] as MenuItem;
             bool barDark=false;string barState="no menu bar item";
@@ -1592,20 +1766,23 @@ internal static class UiFixProbe {
                     &&barBorder!=null&&SameBrush(barBorder.Background,Ui.MenuSurface)&&SameBrush(barBorder.BorderBrush,Ui.MenuLine)
                     &&barEntry!=null&&Object.ReferenceEquals(barEntry.Style,Ui.DarkSubMenuItemStyle())&&SameBrush(barEntry.Foreground,Ui.MenuInk);
                 try{barFirst.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice,0,MouseButton.Left){RoutedEvent=UIElement.PreviewMouseDownEvent});}catch(Exception){}
-                Pump(500);window.UpdateLayout();Pump(300);
+                Pump();window.UpdateLayout();Pump();oldWaitMs+=800;
                 MenuItem barEntryAfter=barFirst.Items.Count==0?null:barFirst.Items[0] as MenuItem;
                 bool clickDark=Object.ReferenceEquals(barFirst.Template,Ui.DarkTopMenuItemTemplate())
                     &&barEntryAfter!=null&&Object.ReferenceEquals(barEntryAfter.Style,Ui.DarkSubMenuItemStyle());
                 barDark=themeDark&&clickDark;
                 barState="theme="+themeDark+" click="+clickDark+" surface="+(barBorder==null?"none":BrushText(barBorder.Background)+"/"+BrushText(barBorder.BorderBrush))+" entryInk="+(barEntry==null?"none":BrushText(barEntry.Foreground));
                 if(barFirst.IsSubmenuOpen)barFirst.IsSubmenuOpen=false;
-                Pump(300);SendEscape(windowHandle);Pump(400);
+                Pump();oldWaitMs+=300;SendEscape(windowHandle);
+                WaitUntil(delegate{return !barFirst.IsSubmenuOpen;},400,"g2 barFirst SendEscape close",ref all,report);
             }
             Check(ref all,report,"g2 the menu bar opens the dark submenu surface with dark entries",barDark,barState);
             /* The narrow-row checks need real screen geometry: an off-screen window makes a popup's
                screen rect meaningless, so this window sits on the hidden desktop at 20,20. */
-            window.Width=360;window.Height=620;window.UpdateLayout();Pump(400);
-            window.ToolbarRefreshOverflow();Pump(700);window.UpdateLayout();Pump(300);
+            window.Width=360;window.Height=620;window.UpdateLayout();
+            WaitUntil(delegate{window.UpdateLayout();return Math.Abs(window.ActualWidth-360)<=5;},400,"g2 360px layout",ref all,report);
+            window.ToolbarRefreshOverflow();
+            WaitUntil(delegate{window.UpdateLayout();return (bool)Call(window,"ToolbarOverflowShown",false)&&(bool)Call(window,"ToolbarOverflowShown",true);},1000,"g2 360px overflow shown",ref all,report);
             var top=FieldOf(window,"topOverflow") as Button;
             var menu=FieldValue<ContextMenu>(window,"topOverflowMenu");
             bool overflowShown=(bool)Call(window,"ToolbarOverflowShown",false);
@@ -1613,7 +1790,8 @@ internal static class UiFixProbe {
             MenuItem first=null;
             bool topDark=false;string topState="the » menu did not open";
             if(menu!=null&&overflowShown){
-                Call(window,"OpenOverflowMenu",top,menu);Pump(900);window.UpdateLayout();Pump(300);
+                Call(window,"OpenOverflowMenu",top,menu);
+                WaitUntil(delegate{window.UpdateLayout();return menu.IsOpen&&VisualTreeHelper.GetChildrenCount(menu)>0;},1200,"g2 » dark menu open",ref all,report);
                 foreach(object entry in menu.Items){var item=entry as MenuItem;if(item!=null&&item.Items.Count>0){first=item;break;}}
                 bool skin=Object.ReferenceEquals(menu.Template,Ui.DarkMenuTemplate());
                 bool surface=SameBrush(MenuSurfaceBrush(menu),Ui.MenuSurface);
@@ -1622,7 +1800,7 @@ internal static class UiFixProbe {
                 foreach(object line in menu.Items){var sep=line as Separator;if(sep!=null){separator=Object.ReferenceEquals(sep.Style,Ui.DarkSeparatorStyle());break;}}
                 topDark=menu.IsOpen&&skin&&surface&&entryDark&&separator;
                 topState="open="+menu.IsOpen+" skin="+skin+" surface="+BrushText(MenuSurfaceBrush(menu))+" entryInk="+(first==null?"none":BrushText(first.Foreground))+" separator="+separator;
-                menu.IsOpen=false;Pump(300);
+                menu.IsOpen=false;WaitUntil(delegate{return !menu.IsOpen;},300,"g2 » dark menu closed",ref all,report);
             }
             Check(ref all,report,"g2 the » menu paints the app's dark surface, entries and separators",overflowShown&&topDark,topState);
             bool ribbonDark=false;string ribbonState="the ribbon » button is not shown";
@@ -1630,32 +1808,34 @@ internal static class UiFixProbe {
             var ribbon=FieldOf(window,"ribbonOverflow") as Button;
             if(ribbonShown&&ribbonMenu!=null&&ribbon!=null){
                 try{Call(window,"OpenOverflowMenu",ribbon,ribbonMenu);}catch(Exception){}
-                Pump(900);window.UpdateLayout();Pump(300);
+                WaitUntil(delegate{window.UpdateLayout();return ribbonMenu.IsOpen&&VisualTreeHelper.GetChildrenCount(ribbonMenu)>0;},1200,"g2 ribbon » dark menu open",ref all,report);
                 bool skin=Object.ReferenceEquals(ribbonMenu.Template,Ui.DarkMenuTemplate());
                 bool surface=SameBrush(MenuSurfaceBrush(ribbonMenu),Ui.MenuSurface);
                 bool anyEntry=false;
                 foreach(object entry in ribbonMenu.Items){var item=entry as MenuItem;if(item!=null&&Object.ReferenceEquals(item.Style,Ui.DarkSubMenuItemStyle())){anyEntry=true;break;}}
                 ribbonDark=ribbonMenu.IsOpen&&skin&&surface&&anyEntry;
                 ribbonState="open="+ribbonMenu.IsOpen+" skin="+skin+" surface="+BrushText(MenuSurfaceBrush(ribbonMenu))+" entry="+anyEntry;
-                ribbonMenu.IsOpen=false;Pump(300);
+                ribbonMenu.IsOpen=false;WaitUntil(delegate{return !ribbonMenu.IsOpen;},300,"g2 ribbon » dark menu closed",ref all,report);
             }
             Check(ref all,report,"g2 the ribbon » menu uses the same dark chrome",ribbonDark,ribbonState);
             /* Light keeps the system menu chrome the user knows (same popup, same entry colours). */
-            Call(window,"SetDark",false);Pump(700);
+            Call(window,"SetDark",false);
+            WaitUntil(delegate{return !(bool)FieldOf(window,"dark");},700,"g2 SetDark false",ref all,report);
             bool lightSystem=false;string lightState="the » menu did not open";
             if(menu!=null&&overflowShown){
-                Call(window,"OpenOverflowMenu",top,menu);Pump(900);window.UpdateLayout();Pump(300);
+                Call(window,"OpenOverflowMenu",top,menu);
+                WaitUntil(delegate{window.UpdateLayout();return menu.IsOpen;},1200,"g2 » light menu open",ref all,report);
                 bool system=!Object.ReferenceEquals(menu.Template,Ui.DarkMenuTemplate());
                 bool entryRestored=first==null||!Object.ReferenceEquals(first.Style,Ui.DarkSubMenuItemStyle());
                 bool surfaceLight=!SameBrush(MenuSurfaceBrush(menu),Ui.MenuSurface);
                 lightSystem=menu.IsOpen&&system&&entryRestored&&surfaceLight;
                 lightState="open="+menu.IsOpen+" system="+system+" surface="+BrushText(MenuSurfaceBrush(menu))+" entryRestored="+entryRestored;
-                menu.IsOpen=false;Pump(300);
+                menu.IsOpen=false;WaitUntil(delegate{return !menu.IsOpen;},300,"g2 » light menu closed",ref all,report);
             }
             if(barFirst!=null){
                 // The bar item must also go back to the system chrome: same routed event, light theme.
                 try{barFirst.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice,0,MouseButton.Left){RoutedEvent=UIElement.PreviewMouseDownEvent});}catch(Exception){}
-                Pump(400);
+                Pump();window.UpdateLayout();Pump();oldWaitMs+=400;
                 bool barRestored=!Object.ReferenceEquals(barFirst.Template,Ui.DarkTopMenuItemTemplate());
                 lightSystem=lightSystem&&barRestored;
                 lightState+=" barRestored="+barRestored;
@@ -1664,34 +1844,41 @@ internal static class UiFixProbe {
             /* g4: a theme only changes colours. The bar items, the submenu rows and the » hand-over point must
                measure the same in light (system Aero2 templates) and dark (our templates). */
             bool metricsOk=false;string metricsState="no menu bar";
-            window.Width=900;window.UpdateLayout();window.ToolbarRefreshOverflow();Pump(500);window.UpdateLayout();
+            window.Width=900;window.UpdateLayout();window.ToolbarRefreshOverflow();
+            WaitUntil(delegate{window.UpdateLayout();return Math.Abs(window.ActualWidth-900)<=5;},500,"g4 900px initial",ref all,report);
             if(bar!=null&&bar.Items.Count>0){
                 var lightWidths=new List<double>();var darkWidths=new List<double>();var lightSub=new List<double>();var darkSub=new List<double>();
-                window.Width=900;window.UpdateLayout();window.ToolbarRefreshOverflow();Pump(500);window.UpdateLayout();
-                Call(window,"ApplyMenuBarSkin",bar);Pump(300);window.UpdateLayout();
+                window.Width=900;window.UpdateLayout();window.ToolbarRefreshOverflow();
+                WaitUntil(delegate{window.UpdateLayout();return Math.Abs(window.ActualWidth-900)<=5;},500,"g4 light 900px",ref all,report);
+                Call(window,"ApplyMenuBarSkin",bar);Pump();oldWaitMs+=300;window.UpdateLayout();
                 string lightBar=BarMetrics(window,bar,lightWidths,lightSub);
-                window.Width=450;window.UpdateLayout();window.ToolbarRefreshOverflow();Pump(500);window.UpdateLayout();
+                window.Width=450;window.UpdateLayout();window.ToolbarRefreshOverflow();
+                WaitUntil(delegate{window.UpdateLayout();return Math.Abs(window.ActualWidth-450)<=5;},500,"g4 light 450px",ref all,report);
                 int lightCount=bar.Items.Count;
-                Call(window,"SetDark",true);Pump(600);
-                window.Width=900;window.UpdateLayout();window.ToolbarRefreshOverflow();Pump(500);window.UpdateLayout();
-                Call(window,"ApplyMenuBarSkin",bar);Pump(300);window.UpdateLayout();
+                Call(window,"SetDark",true);WaitUntil(delegate{return (bool)FieldOf(window,"dark");},600,"g4 SetDark true",ref all,report);
+                window.Width=900;window.UpdateLayout();window.ToolbarRefreshOverflow();
+                WaitUntil(delegate{window.UpdateLayout();return Math.Abs(window.ActualWidth-900)<=5;},500,"g4 dark 900px",ref all,report);
+                Call(window,"ApplyMenuBarSkin",bar);Pump();oldWaitMs+=300;window.UpdateLayout();
                 string darkBar=BarMetrics(window,bar,darkWidths,darkSub);
-                window.Width=450;window.UpdateLayout();window.ToolbarRefreshOverflow();Pump(500);window.UpdateLayout();
+                window.Width=450;window.UpdateLayout();window.ToolbarRefreshOverflow();
+                WaitUntil(delegate{window.UpdateLayout();return Math.Abs(window.ActualWidth-450)<=5;},500,"g4 dark 450px",ref all,report);
                 int darkCount=bar.Items.Count;
                 bool same=lightWidths.Count>0&&lightWidths.Count==darkWidths.Count&&lightCount==darkCount&&lightSub.Count==darkSub.Count;
                 if(same){for(int i=0;i<lightWidths.Count;i++)if(Math.Abs(lightWidths[i]-darkWidths[i])>0.5)same=false;for(int i=0;i<lightSub.Count;i++)if(Math.Abs(lightSub[i]-darkSub[i])>0.5)same=false;}
                 metricsOk=same;
                 metricsState="light "+lightBar+" at450="+lightCount+" | dark "+darkBar+" at450="+darkCount;
-                Call(window,"SetDark",false);Pump(600);
-                window.Width=360;window.UpdateLayout();window.ToolbarRefreshOverflow();Pump(500);window.UpdateLayout();
+                Call(window,"SetDark",false);WaitUntil(delegate{return !(bool)FieldOf(window,"dark");},600,"g4 SetDark false",ref all,report);
+                window.Width=360;window.UpdateLayout();window.ToolbarRefreshOverflow();
+                WaitUntil(delegate{window.UpdateLayout();return Math.Abs(window.ActualWidth-360)<=5&&(bool)Call(window,"ToolbarOverflowShown",false);},500,"g4 360px overflow restored",ref all,report);
             }
             Check(ref all,report,"g4 dark menu bar and submenu rows measure the same as light",metricsOk,metricsState);
-            Call(window,"SetDark",true);Pump(600);
+            Call(window,"SetDark",true);WaitUntil(delegate{return (bool)FieldOf(window,"dark");},600,"g3 SetDark true",ref all,report);
             /* g3: the click that opens a moved » parent must only unfold its submenu - the submenu used to be
                pushed back inside the window over the parent, so the same click's release ran 새로 만들기. */
             bool clickOk=false;string clickState="the » menu did not open";
             if(menu!=null&&overflowShown){
-                Call(window,"OpenOverflowMenu",top,menu);Pump(900);window.UpdateLayout();Pump(300);
+                Call(window,"OpenOverflowMenu",top,menu);
+                WaitUntil(delegate{window.UpdateLayout();return menu.IsOpen;},1200,"g3 » menu open",ref all,report);
                 MenuItem header=null;
                 foreach(object entry in menu.Items){var item=entry as MenuItem;if(item!=null&&item.Items.Count>0){header=item;break;}}
                 if(header!=null&&menu.IsOpen){
@@ -1701,9 +1888,10 @@ internal static class UiFixProbe {
                     if(popupSource!=null){
                         Point screen=header.PointToScreen(new Point(header.ActualWidth/2,header.ActualHeight/2));
                         Point client=ToClient(popupSource.Handle,screen);
-                        Win32.SendMessage(popupSource.Handle,0x0200,IntPtr.Zero,LParam(client));Pump(300);
+                        Win32.SendMessage(popupSource.Handle,0x0200,IntPtr.Zero,LParam(client));KeptPump(300);
                         bool openAfterMove=header.IsSubmenuOpen;
-                        Win32.SendMessage(popupSource.Handle,0x0201,(IntPtr)1,LParam(client));Pump(900);
+                        Win32.SendMessage(popupSource.Handle,0x0201,(IntPtr)1,LParam(client));
+                        WaitUntil(delegate{Popup cp=null;try{cp=header.Template==null?null:header.Template.FindName("PART_Popup",header) as Popup;}catch(Exception){}var cc=cp==null?null:cp.Child as FrameworkElement;return header.IsSubmenuOpen&&cc!=null&&cc.ActualWidth>0&&PresentationSource.FromVisual(cc)!=null;},900,"g3 lbuttondown opened submenu",ref all,report);
                         bool openAfterDown=header.IsSubmenuOpen;
                         Popup clickPopup=null;
                         try{clickPopup=header.Template==null?null:header.Template.FindName("PART_Popup",header) as Popup;}catch(Exception){}
@@ -1714,7 +1902,7 @@ internal static class UiFixProbe {
                         }
                         IntPtr capture=Win32.GetCapture();
                         Point up=ToClient(capture,screen);
-                        Win32.SendMessage(capture,0x0202,IntPtr.Zero,LParam(up));Pump(1200);
+                        Win32.SendMessage(capture,0x0202,IntPtr.Zero,LParam(up));KeptPump(1200);
                         mouse="click="+client+" capture="+capture.ToInt64()+" header=["+header.Header+"] move="+openAfterMove+" down="+openAfterDown+" popup="+popupSource.Handle.ToInt64()+" hover="+header.IsMouseOver+" menuShow="+SystemParameters.MenuShowDelay;
                     }
                     bool sameDocs=window.OpenDocumentCount==docsBefore;
@@ -1724,7 +1912,7 @@ internal static class UiFixProbe {
                     clickOk=sameDocs&&sameWindows&&submenuOpened&&!covers&&inkOk;
                     clickState=mouse+" docs="+sameDocs+" windows="+sameWindows+" submenu="+submenuOpened+" coversClick="+covers+" ink="+BrushText(header.Foreground);
                     if(menu.IsOpen)menu.IsOpen=false;
-                    header.IsSubmenuOpen=false;Pump(300);
+                    header.IsSubmenuOpen=false;WaitUntil(delegate{return !menu.IsOpen&&!header.IsSubmenuOpen;},300,"g3 menus closed",ref all,report);
                 }
             }
             Check(ref all,report,"g3 a click on a moved » parent opens only its submenu",clickOk,clickState);
@@ -1739,62 +1927,81 @@ internal static class UiFixProbe {
     static void VerifyFixRound(ref bool all,StringBuilder report){
         MainWindow window=NewWindow();
         try{
-            window.Left=20;window.Top=20;window.Width=900;window.Height=620;window.UpdateLayout();Pump(300);
+            window.Left=20;window.Top=20;window.Width=900;window.Height=620;window.UpdateLayout();
+            WaitUntil(delegate{window.UpdateLayout();return Math.Abs(window.ActualWidth-900)<=5;},300,"h1 900px layout",ref all,report);
             var source=(SourceEditor)FieldOf(window,"source");
             /* h1: zoom / base font / colour re-render the text, which used to keep only the caret. */
-            window.SetText("# 제목\n\n선택 영역 보존 검사 문단입니다.\n");window.SetMode(true);Pump(700);
+            window.SetText("# 제목\n\n선택 영역 보존 검사 문단입니다.\n");window.SetMode(true);
             source=(SourceEditor)FieldOf(window,"source");
+            WaitUntil(delegate{return source!=null&&!source.IsReadOnly&&source.Text=="# 제목\n\n선택 영역 보존 검사 문단입니다.\n";},700,"h1 SetText",ref all,report);
             int selectionAt=source.Text.IndexOf("보존",StringComparison.Ordinal);
-            source.Select(selectionAt,2);Pump(250);
+            source.Select(selectionAt,2);
+            WaitUntil(delegate{return source.SelectionStart==selectionAt&&source.SelectionLength==2;},250,"h1 select 보존",ref all,report);
             int selectionBefore=source.SelectionLength;
-            Call(window,"Zoom",new object[]{2.0});Pump(700);
+            double fontBefore=source.FontSize;
+            Call(window,"Zoom",new object[]{2.0});
+            WaitUntil(delegate{return Math.Abs(source.FontSize-fontBefore)>0.5&&source.SelectionLength==2;},700,"h1 Zoom applied",ref all,report);
             Check(ref all,report,"h1 zoom keeps the selection",selectionBefore==2&&source.SelectionLength==2&&source.SelectionStart==selectionAt,
                 "before="+selectionBefore+" after="+source.SelectionLength+" start="+source.SelectionStart+" expected="+selectionAt);
             /* h2: #000000 is a real colour, not the "no colour" value. */
-            window.SetText("# 제목\n\n검정 글자 검사\n");Pump(400);
+            window.SetText("# 제목\n\n검정 글자 검사\n");
             source=(SourceEditor)FieldOf(window,"source");
+            WaitUntil(delegate{return source.Text=="# 제목\n\n검정 글자 검사\n";},400,"h2 SetText",ref all,report);
             int wordAt=source.Text.IndexOf("검정",StringComparison.Ordinal);
-            source.Select(wordAt,2);Pump(250);
-            Call(window,"ChooseTextColor",new object[]{Colors.Black});Pump(600);
+            source.Select(wordAt,2);
+            WaitUntil(delegate{return source.SelectionStart==wordAt&&source.SelectionLength==2;},250,"h2 select 검정",ref all,report);
+            Call(window,"ChooseTextColor",new object[]{Colors.Black});
+            WaitUntil(delegate{return source.Text.IndexOf("<span style=\"color:#000000\">",StringComparison.Ordinal)>=0;},600,"h2 black span inserted",ref all,report);
             bool colorNone=Object.Equals(FieldOf(window,"lastColorNone"),true);
             string colored=source.Text;
             bool blackSpan=colored.IndexOf("<span style=\"color:#000000\">",StringComparison.Ordinal)>=0;
             Check(ref all,report,"h2 the black swatch writes a black span",!colorNone&&blackSpan,"lastColorNone="+colorNone+" span="+blackSpan+" text="+OneLine(colored));
             /* h3: Escape closes the palette; the find bar keeps its own Escape. */
-            window.SetText("팔레트 검사\n");Pump(300);
+            window.SetText("팔레트 검사\n");
+            WaitUntil(delegate{return source.Text=="팔레트 검사\n";},300,"h3 SetText",ref all,report);
             var arrow=FieldOf(window,"colorArrow") as Button;
             var popup=FieldOf(window,"colorPopup") as Popup;
             bool popupOpened=false,popupClosed=false,barOpen=false,popupWithBar=false,closedWithBar=false,barKept=false,barClosed=false;
             if(arrow!=null&&popup!=null){
-                arrow.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));Pump(400);
+                arrow.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                WaitUntil(delegate{return popup.IsOpen;},400,"h3 color popup open",ref all,report);
                 popupOpened=popup.IsOpen;
-                RaiseKey(window,window,Key.Escape);Pump(400);
+                RaiseKey(window,window,Key.Escape);
+                WaitUntil(delegate{return !popup.IsOpen;},400,"h3 Escape closes palette",ref all,report);
                 popupClosed=!popup.IsOpen;
             }
-            Call(window,"ShowSearch");Pump(400);
+            Call(window,"ShowSearch");
             var search=(StackPanel)FieldOf(window,"search");
+            WaitUntil(delegate{search=(StackPanel)FieldOf(window,"search");return search!=null&&search.Visibility==Visibility.Visible;},400,"h3 ShowSearch visible",ref all,report);
             barOpen=search!=null&&search.Visibility==Visibility.Visible;
             if(barOpen&&arrow!=null&&popup!=null){
-                arrow.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));Pump(400);
+                arrow.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                WaitUntil(delegate{return popup.IsOpen;},400,"h3 palette open with bar",ref all,report);
                 popupWithBar=popup.IsOpen;
-                RaiseKey(window,window,Key.Escape);Pump(400);
+                RaiseKey(window,window,Key.Escape);
+                WaitUntil(delegate{return !popup.IsOpen;},400,"h3 Escape closes palette over bar",ref all,report);
                 closedWithBar=!popup.IsOpen;
                 barKept=search.Visibility==Visibility.Visible;
-                RaiseKey(window,window,Key.Escape);Pump(400);
+                RaiseKey(window,window,Key.Escape);
+                WaitUntil(delegate{return search.Visibility!=Visibility.Visible;},400,"h3 Escape closes bar",ref all,report);
                 barClosed=search.Visibility!=Visibility.Visible;
             }
             Check(ref all,report,"h3 Escape closes the palette and the find bar keeps its own Escape",
                 popupOpened&&popupClosed&&barOpen&&popupWithBar&&closedWithBar&&barKept&&barClosed,
                 "open="+popupOpened+" closed="+popupClosed+" bar="+barOpen+" popupWithBar="+popupWithBar+" closedWithBar="+closedWithBar+" barKept="+barKept+" barClosed="+barClosed);
             /* h4: every table tool button has to stay inside a 360 px window (the row was clipped). */
-            window.Width=360;window.Height=620;window.UpdateLayout();Pump(400);
-            window.SetText("| a | b |\n| --- | --- |\n| 1 | 2 |\n");Pump(500);
+            window.Width=360;window.Height=620;window.UpdateLayout();
+            WaitUntil(delegate{window.UpdateLayout();return Math.Abs(window.ActualWidth-360)<=5;},400,"h4 360px layout",ref all,report);
+            window.SetText("| a | b |\n| --- | --- |\n| 1 | 2 |\n");
             source=(SourceEditor)FieldOf(window,"source");
-            source.Select(source.Text.IndexOf("| 1",StringComparison.Ordinal)+2,0);Pump(700);
-            Call(window,"UpdateTableTools");Pump(600);window.UpdateLayout();Pump(200);
+            WaitUntil(delegate{return source.Text=="| a | b |\n| --- | --- |\n| 1 | 2 |\n";},500,"h4 table SetText",ref all,report);
+            source.Select(source.Text.IndexOf("| 1",StringComparison.Ordinal)+2,0);
+            WaitUntil(delegate{return source.CaretIndex==source.Text.IndexOf("| 1",StringComparison.Ordinal)+2;},700,"h4 select table row",ref all,report);
+            Call(window,"UpdateTableTools");window.UpdateLayout();
             var toolsHost=FieldOf(window,"tableToolsHost") as Border;
             var actions=FieldOf(window,"tableActions") as IList;
             var rootPanel=FieldOf(window,"root") as Panel;
+            WaitUntil(delegate{window.UpdateLayout();return toolsHost!=null&&toolsHost.Visibility==Visibility.Visible&&rootPanel!=null&&rootPanel.ActualWidth<=365&&actions!=null&&actions.Count>=11&&((Button)actions[0]).ActualWidth>0;},800,"h4 table tools row laid out",ref all,report);
             bool rowShown=toolsHost!=null&&toolsHost.Visibility==Visibility.Visible;
             double limit=rootPanel==null?window.ActualWidth:rootPanel.ActualWidth;
             int inside=0,outside=0;
@@ -1806,20 +2013,26 @@ internal static class UiFixProbe {
             Check(ref all,report,"h4 all 11 table tool buttons stay inside a 360 px window",rowShown&&inside>=11&&outside==0,
                 "shown="+rowShown+" inside="+inside+" outside="+outside+" width="+limit.ToString("0.#"));
             /* h5: line spacing keeps the reading place when the caret line is off screen. */
-            window.Width=700;window.Height=520;window.UpdateLayout();Pump(300);
+            window.Width=700;window.Height=520;window.UpdateLayout();
+            WaitUntil(delegate{window.UpdateLayout();return Math.Abs(window.ActualWidth-700)<=5;},300,"h5 700px layout",ref all,report);
             var lines=new StringBuilder();
             for(int i=0;i<500;i++)lines.Append("본문 줄 ").Append(i).Append('\n');
-            window.SetText(lines.ToString());Pump(500);
+            window.SetText(lines.ToString());
             source=(SourceEditor)FieldOf(window,"source");
-            source.CaretIndex=0;source.ScrollToVerticalOffset(1500);window.UpdateLayout();Pump(400);
+            WaitUntil(delegate{return source.Document.LineCount>=500;},500,"h5 500-line SetText",ref all,report);
+            source.CaretIndex=0;source.ScrollToVerticalOffset(1500);window.UpdateLayout();
+            WaitUntil(delegate{window.UpdateLayout();return source.VerticalOffset>=1000&&source.GetFirstVisibleLineIndex()>0;},400,"h5 scroll offset 1500",ref all,report);
             int firstBefore=source.GetFirstVisibleLineIndex();
-            Call(window,"SetLinePercent",new object[]{200.0});Pump(900);window.UpdateLayout();
+            Call(window,"SetLinePercent",new object[]{200.0});window.UpdateLayout();
+            WaitUntil(delegate{window.UpdateLayout();return Math.Abs((double)FieldOf(window,"linePercent")-200.0)<0.1&&source.TextArea.TextView.VisualLinesValid;},900,"h5 SetLinePercent 200",ref all,report);
             int firstAfter=source.GetFirstVisibleLineIndex();
             Check(ref all,report,"h5 line spacing keeps the reading place with the caret off screen",
                 firstBefore>0&&Math.Abs(firstAfter-firstBefore)<=2,"before="+firstBefore+" after="+firstAfter+" viewport="+source.ViewportHeight.ToString("0.#"));
-            Call(window,"SetLinePercent",new object[]{150.0});Pump(400);
+            Call(window,"SetLinePercent",new object[]{150.0});
+            WaitUntil(delegate{return Math.Abs((double)FieldOf(window,"linePercent")-150.0)<0.1;},400,"h5 SetLinePercent 150",ref all,report);
             /* h6: Alt+Down reaches the » that the narrow window paints. */
-            window.Width=360;window.UpdateLayout();window.ToolbarRefreshOverflow();Pump(800);window.UpdateLayout();Pump(200);
+            window.Width=360;window.UpdateLayout();window.ToolbarRefreshOverflow();
+            WaitUntil(delegate{window.UpdateLayout();return Math.Abs(window.ActualWidth-360)<=5&&(bool)Call(window,"ToolbarOverflowShown",false);},1000,"h6 360px overflow shown",ref all,report);
             var topButton=FieldOf(window,"topOverflow") as Button;
             var topMenu=FieldOf(window,"topOverflowMenu") as ContextMenu;
             bool overflowShown=(bool)Call(window,"ToolbarOverflowShown",false);
@@ -1832,26 +2045,29 @@ internal static class UiFixProbe {
                 var systemKey=typeof(KeyEventArgs).GetProperty("SystemKey",Members);
                 if(systemKey!=null&&systemKey.CanWrite){systemKey.SetValue(args,Key.Down,null);systemKeyWritable=true;}
                 window.RaiseEvent(args);
-                Pump(600);window.UpdateLayout();
+                if(systemKeyWritable&&overflowShown){WaitUntil(delegate{window.UpdateLayout();return topMenu.IsOpen;},600,"h6 Alt+Down opened » menu",ref all,report);}else Pump();
                 keyOpened=topMenu.IsOpen;
-                if(topMenu.IsOpen)topMenu.IsOpen=false;
-                Pump(200);
+                if(topMenu.IsOpen){topMenu.IsOpen=false;WaitUntil(delegate{return !topMenu.IsOpen;},200,"h6 » menu closed",ref all,report);}else oldWaitMs+=200;
             }
             bool buttonFocusable=topButton!=null&&topButton.Focusable;
             Check(ref all,report,"h6 Alt+Down opens the » menu without a focusable button",
                 (systemKeyWritable?overflowShown&&keyOpened:true)&&!buttonFocusable,
                 "shown="+overflowShown+" open="+keyOpened+" systemKey="+systemKeyWritable+" focusable="+buttonFocusable);
             /* h7: a bar item that was parked in the » list takes the bar skin again when it comes back. */
-            window.Width=450;window.UpdateLayout();Pump(300);
-            Call(window,"SetDark",true);Pump(700);
-            window.Width=450;window.UpdateLayout();window.ToolbarRefreshOverflow();Pump(800);window.UpdateLayout();Pump(200);
+            window.Width=450;window.UpdateLayout();
+            WaitUntil(delegate{window.UpdateLayout();return Math.Abs(window.ActualWidth-450)<=5;},300,"h7 450px layout",ref all,report);
+            Call(window,"SetDark",true);
+            WaitUntil(delegate{return (bool)FieldOf(window,"dark");},700,"h7 SetDark true",ref all,report);
+            window.Width=450;window.UpdateLayout();window.ToolbarRefreshOverflow();
+            WaitUntil(delegate{window.UpdateLayout();return Math.Abs(window.ActualWidth-450)<=5&&(bool)Call(window,"ToolbarOverflowShown",false);},1000,"h7 dark 450px overflow",ref all,report);
             var bar=FieldValue<Menu>(window,"topMenu");
             MenuItem parked=null;bool parkedDark=false,backOnBar=false,barSkin=false;
             if(topMenu!=null&&bar!=null&&topButton!=null){
                 /* the parked bar menus are the ones that are in the bar now but reappear inside the » list */
                 var onBar=new List<MenuItem>();
                 foreach(object entry in bar.Items){var item=entry as MenuItem;if(item!=null)onBar.Add(item);}
-                Call(window,"OpenOverflowMenu",topButton,topMenu);Pump(800);window.UpdateLayout();Pump(200);
+                Call(window,"OpenOverflowMenu",topButton,topMenu);
+                WaitUntil(delegate{window.UpdateLayout();return topMenu.IsOpen&&topMenu.Items.Count>0;},1000,"h7 OpenOverflowMenu dark",ref all,report);
                 foreach(object entry in topMenu.Items){
                     var item=entry as MenuItem;
                     /* bar menus carry no Tag; a ribbon command that moved into the list is tagged with its
@@ -1859,10 +2075,11 @@ internal static class UiFixProbe {
                     if(item!=null&&item.Tag==null&&item.Items.Count>0&&!onBar.Contains(item)){parked=item;break;}
                 }
                 parkedDark=parked!=null&&Object.ReferenceEquals(parked.Style,Ui.DarkSubMenuItemStyle());
-                if(topMenu.IsOpen)topMenu.IsOpen=false;
-                Pump(300);
-                Call(window,"SetDark",false);Pump(700);
-                window.Width=1400;window.UpdateLayout();window.ToolbarRefreshOverflow();Pump(800);window.UpdateLayout();Pump(200);
+                if(topMenu.IsOpen){topMenu.IsOpen=false;WaitUntil(delegate{return !topMenu.IsOpen;},300,"h7 close overflow menu",ref all,report);}else oldWaitMs+=300;
+                Call(window,"SetDark",false);
+                WaitUntil(delegate{return !(bool)FieldOf(window,"dark");},700,"h7 SetDark false",ref all,report);
+                window.Width=1400;window.UpdateLayout();window.ToolbarRefreshOverflow();
+                WaitUntil(delegate{window.UpdateLayout();return Math.Abs(window.ActualWidth-1400)<=5&&(parked==null||bar.Items.IndexOf(parked)>=0);},1000,"h7 1400px light return",ref all,report);
                 backOnBar=parked!=null&&bar.Items.IndexOf(parked)>=0;
                 barSkin=parked!=null&&!Object.ReferenceEquals(parked.Style,Ui.DarkSubMenuItemStyle())&&!Object.ReferenceEquals(parked.Template,Ui.DarkTopMenuItemTemplate());
             }
@@ -1870,22 +2087,29 @@ internal static class UiFixProbe {
                move itself can restore the bar shape here - RefreshMenuBarSkin sees the same theme flag. */
             bool darkReturn=false;
             if(parked!=null&&topButton!=null){
-                window.Width=450;window.UpdateLayout();window.ToolbarRefreshOverflow();Pump(600);window.UpdateLayout();
-                Call(window,"SetDark",true);Pump(700);
-                window.Width=1400;window.UpdateLayout();window.ToolbarRefreshOverflow();Pump(700);window.UpdateLayout();Pump(200);
+                window.Width=450;window.UpdateLayout();window.ToolbarRefreshOverflow();
+                WaitUntil(delegate{window.UpdateLayout();return Math.Abs(window.ActualWidth-450)<=5&&bar.Items.IndexOf(parked)<0;},600,"h7 park at 450px light",ref all,report);
+                Call(window,"SetDark",true);
+                WaitUntil(delegate{return (bool)FieldOf(window,"dark");},700,"h7 SetDark true while parked",ref all,report);
+                window.Width=1400;window.UpdateLayout();window.ToolbarRefreshOverflow();
+                WaitUntil(delegate{window.UpdateLayout();return Math.Abs(window.ActualWidth-1400)<=5&&bar.Items.IndexOf(parked)>=0;},900,"h7 dark return at 1400px",ref all,report);
                 darkReturn=bar.Items.IndexOf(parked)>=0&&Object.ReferenceEquals(parked.Style,Ui.DarkTopMenuItemStyle());
-                Call(window,"SetDark",false);Pump(500);
+                Call(window,"SetDark",false);
+                WaitUntil(delegate{return !(bool)FieldOf(window,"dark");},500,"h7 SetDark false restore",ref all,report);
             }
             Check(ref all,report,"h7 a bar item back from the » list takes the bar skin",parkedDark&&backOnBar&&barSkin&&darkReturn,
                 "parkedDark="+parkedDark+" backOnBar="+backOnBar+" barSkin="+barSkin+" darkReturn="+darkReturn);
             /* h8: the table grid must not open just because the ribbon appeared under a still pointer. */
-            window.Width=1000;window.Height=620;window.UpdateLayout();Pump(300);
-            Call(window,"SetMode",new object[]{false});Pump(700);
+            window.Width=1000;window.Height=620;window.UpdateLayout();
+            WaitUntil(delegate{window.UpdateLayout();return Math.Abs(window.ActualWidth-1000)<=5;},300,"h8 1000px layout",ref all,report);
+            Call(window,"SetMode",new object[]{false});
+            WaitUntil(delegate{return source.IsReadOnly;},700,"h8 SetMode false",ref all,report);
             var tableButton=FieldOf(window,"tableButton") as Button;
-            Call(window,"SetMode",new object[]{true});Pump(700);
+            Call(window,"SetMode",new object[]{true});
+            WaitUntil(delegate{return !source.IsReadOnly&&(tableButton==null||tableButton.IsVisible);},700,"h8 SetMode true",ref all,report);
             /* the layout change alone raises MouseEnter on the button that appeared under the pointer */
             if(tableButton!=null)tableButton.RaiseEvent(new MouseEventArgs(Mouse.PrimaryDevice,0){RoutedEvent=Mouse.MouseEnterEvent});
-            Pump(300);
+            KeptPump(300);
             var picker=FieldValue<ContextMenu>(window,"tablePickerMenu");
             bool stillClosed=picker==null||!picker.IsOpen;
             object anchorValue=FieldOf(window,"tableHoverScreen");
@@ -1896,8 +2120,7 @@ internal static class UiFixProbe {
             bool openedOnMove=(bool)Call(window,"TableHoverMoved",new object[]{new Point(anchor.X+40,anchor.Y)});
             picker=FieldValue<ContextMenu>(window,"tablePickerMenu");
             bool hoverOpened=openedOnMove&&picker!=null&&picker.IsOpen;
-            if(picker!=null)picker.IsOpen=false;
-            Pump(200);
+            if(picker!=null){picker.IsOpen=false;WaitUntil(delegate{return !picker.IsOpen;},200,"h8 close hover picker",ref all,report);}else oldWaitMs+=200;
             Check(ref all,report,"h8 the table grid waits for real pointer movement before it opens",
                 stillClosed&&samePointClosed&&hoverOpened,
                 "still="+stillClosed+" samePoint="+samePointClosed+" moved="+hoverOpened);
@@ -1914,23 +2137,28 @@ internal static class UiFixProbe {
         bool oldHide=(bool)typeof(MainWindow).GetField("hideMarkers",Members).GetValue(null);
         string oldLanguage=null;
         try{
-            window.Left=20;window.Top=20;window.Width=900;window.Height=620;window.UpdateLayout();Pump(300);
+            window.Left=20;window.Top=20;window.Width=900;window.Height=620;window.UpdateLayout();
+            WaitUntil(delegate{window.UpdateLayout();return Math.Abs(window.ActualWidth-900)<=5;},300,"v1 900px layout",ref all,report);
             var source=(SourceEditor)FieldOf(window,"source");
             /* v1: every update rewrites both tooltips, so the disabled reason and the plain caption must
                follow the UI language without any document or caret change in between. */
-            window.SetText("- item\n  | a |\n  | --- |\n  | b |\n");window.SetMode(true);ApplyHideMarkers(window,false);Pump(600);
+            window.SetText("- item\n  | a |\n  | --- |\n  | b |\n");window.SetMode(true);ApplyHideMarkers(window,false,ref all,report);
             source=(SourceEditor)FieldOf(window,"source");
-            source.Select(source.Text.IndexOf("| b",StringComparison.Ordinal)+2,0);Pump(200);
+            WaitUntil(delegate{return !source.IsReadOnly&&source.Text.IndexOf("| b",StringComparison.Ordinal)>=0;},600,"v1 SetText+SetMode",ref all,report);
+            source.Select(source.Text.IndexOf("| b",StringComparison.Ordinal)+2,0);
+            WaitUntil(delegate{return source.CaretIndex==source.Text.IndexOf("| b",StringComparison.Ordinal)+2;},200,"v1 select table cell",ref all,report);
             oldLanguage=(string)FieldOf(window,"language");
-            FieldSet(window,"language","en");Call(window,"UpdateTools");Pump(250);
+            FieldSet(window,"language","en");Call(window,"UpdateTools");
             var actions=FieldOf(window,"tableActions") as IList;
             var outdentButton=actions==null?null:actions[9] as Button;
             var indentButton=actions==null?null:actions[10] as Button;
+            WaitUntil(delegate{return outdentButton==null||String.Equals(outdentButton.ToolTip as string,"Outdent table",StringComparison.Ordinal);},250,"v1 en tooltip",ref all,report);
             string enOutdent=outdentButton==null?null:(outdentButton.ToolTip as string);
             string enIndent=indentButton==null?null:(indentButton.ToolTip as string);
             bool enOk=String.Equals(enOutdent,"Outdent table",StringComparison.Ordinal)
                 &&String.Equals(enIndent,"Cannot indent further because the table is already inside a list item",StringComparison.Ordinal);
-            FieldSet(window,"language","ko");Call(window,"UpdateTools");Pump(250);
+            FieldSet(window,"language","ko");Call(window,"UpdateTools");
+            WaitUntil(delegate{return outdentButton==null||String.Equals(outdentButton.ToolTip as string,"표 내어쓰기",StringComparison.Ordinal);},250,"v1 ko tooltip",ref all,report);
             string koOutdent=outdentButton==null?null:(outdentButton.ToolTip as string);
             string koIndent=indentButton==null?null:(indentButton.ToolTip as string);
             bool koOk=String.Equals(koOutdent,"표 내어쓰기",StringComparison.Ordinal)
@@ -1939,18 +2167,22 @@ internal static class UiFixProbe {
                 "en=["+enIndent+"]/["+enOutdent+"] ko=["+koIndent+"]/["+koOutdent+"]");
             /* v2: word wrap off re-lays every line; a caret the reader scrolled away from must keep the
                same line at the top instead of the same pixel offset. */
-            window.Width=700;window.Height=520;window.UpdateLayout();Pump(300);
+            window.Width=700;window.Height=520;window.UpdateLayout();
+            WaitUntil(delegate{window.UpdateLayout();return Math.Abs(window.ActualWidth-700)<=5;},300,"v2 700px layout",ref all,report);
             var wrapped=new StringBuilder();
             for(int i=0;i<300;i++){
                 wrapped.Append("문단 ").Append(i).Append(' ');
                 for(int j=0;j<40;j++)wrapped.Append("가나다라마바사 ");
                 wrapped.Append('\n');
             }
-            window.SetText(wrapped.ToString());Call(window,"SetWrap",new object[]{true});Pump(700);
+            window.SetText(wrapped.ToString());Call(window,"SetWrap",new object[]{true});
             source=(SourceEditor)FieldOf(window,"source");
-            source.CaretIndex=0;source.ScrollToVerticalOffset(4000);window.UpdateLayout();Pump(500);
+            WaitUntil(delegate{return (bool)FieldOf(window,"wordWrap")&&source.Document.LineCount>=300;},700,"v2 SetText+SetWrap true",ref all,report);
+            source.CaretIndex=0;source.ScrollToVerticalOffset(4000);window.UpdateLayout();
+            WaitUntil(delegate{window.UpdateLayout();return source.VerticalOffset>=2000&&source.GetFirstVisibleLineIndex()>0;},500,"v2 scroll offset 4000",ref all,report);
             int wrapFirst=source.GetFirstVisibleLineIndex();
-            Call(window,"SetWrap",new object[]{false});Pump(900);window.UpdateLayout();Pump(200);
+            Call(window,"SetWrap",new object[]{false});window.UpdateLayout();
+            WaitUntil(delegate{window.UpdateLayout();return !(bool)FieldOf(window,"wordWrap")&&source.TextArea.TextView.VisualLinesValid;},1100,"v2 SetWrap false",ref all,report);
             int noWrapFirst=source.GetFirstVisibleLineIndex();
             Check(ref all,report,"v2 word wrap off keeps the reading line with the caret off screen",
                 wrapFirst>0&&Math.Abs(noWrapFirst-wrapFirst)<=2,
@@ -1959,11 +2191,14 @@ internal static class UiFixProbe {
                wrap leaves; turning wrap off must scroll horizontally to it. */
             var longLine=new StringBuilder();
             for(int i=0;i<120;i++)longLine.Append("가나다라마바사 ");
-            window.SetText(longLine.ToString());Call(window,"SetWrap",new object[]{true});Pump(600);
+            window.SetText(longLine.ToString());Call(window,"SetWrap",new object[]{true});
             source=(SourceEditor)FieldOf(window,"source");
-            source.CaretIndex=source.Document.TextLength;source.TextArea.Caret.BringCaretToView();window.UpdateLayout();Pump(400);
+            WaitUntil(delegate{return (bool)FieldOf(window,"wordWrap")&&source.Text.Length>=800;},600,"v3 SetText+SetWrap true",ref all,report);
+            source.CaretIndex=source.Document.TextLength;source.TextArea.Caret.BringCaretToView();window.UpdateLayout();
+            WaitUntil(delegate{window.UpdateLayout();return (bool)Call(window,"CaretLineOnScreen");},400,"v3 CaretLineOnScreen",ref all,report);
             bool caretLineOnScreen=(bool)Call(window,"CaretLineOnScreen");
-            Call(window,"SetWrap",new object[]{false});Pump(900);window.UpdateLayout();Pump(200);
+            Call(window,"SetWrap",new object[]{false});window.UpdateLayout();
+            WaitUntil(delegate{window.UpdateLayout();return !(bool)FieldOf(window,"wordWrap")&&source.TextArea.TextView.VisualLinesValid;},1100,"v3 SetWrap false",ref all,report);
             Rect caretRect=source.TextArea.Caret.CalculateCaretRectangle();
             bool caretRight=!caretRect.IsEmpty&&caretRect.Right>=source.HorizontalOffset-1&&caretRect.Right<=source.HorizontalOffset+source.ViewportWidth+1;
             Check(ref all,report,"v3 word wrap off pulls a far-right caret back on screen",
@@ -1974,16 +2209,16 @@ internal static class UiFixProbe {
             var palette=FieldValue<Popup>(window,"colorPopup");
             bool sizeOpened=false,sizeClosed=false,paletteOpened=false,paletteClosed=false;
             if(sizesBox!=null){
-                sizesBox.IsDropDownOpen=true;Pump(400);
+                sizesBox.IsDropDownOpen=true;WaitUntil(delegate{return sizesBox.IsDropDownOpen;},400,"v4 size dropdown open",ref all,report);
                 sizeOpened=sizesBox.IsDropDownOpen;
-                Call(window,"SetMode",new object[]{false});Pump(700);
+                Call(window,"SetMode",new object[]{false});WaitUntil(delegate{return source.IsReadOnly&&!sizesBox.IsDropDownOpen;},700,"v4 SetMode false closed sizes",ref all,report);
                 sizeClosed=!sizesBox.IsDropDownOpen;
-                Call(window,"SetMode",new object[]{true});Pump(700);
+                Call(window,"SetMode",new object[]{true});WaitUntil(delegate{return !source.IsReadOnly;},700,"v4 SetMode true",ref all,report);
             }
             if(palette!=null){
-                palette.IsOpen=true;Pump(400);
+                palette.IsOpen=true;WaitUntil(delegate{return palette.IsOpen;},400,"v4 palette open",ref all,report);
                 paletteOpened=palette.IsOpen;
-                Call(window,"SetMode",new object[]{false});Pump(700);
+                Call(window,"SetMode",new object[]{false});WaitUntil(delegate{return source.IsReadOnly&&!palette.IsOpen;},700,"v4 SetMode false closed palette",ref all,report);
                 paletteClosed=!palette.IsOpen;
             }
             Check(ref all,report,"v4 reading mode closes the size dropdown and the colour palette",
@@ -1993,26 +2228,30 @@ internal static class UiFixProbe {
                caret line is a table row. The table tool row and the five block buttons its gate
                owns must follow immediately, without a caret move or a keystroke. */
             window.SetText("before\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n\nafter\n");
-            Call(window,"SetMode",new object[]{true});Pump(500);
+            Call(window,"SetMode",new object[]{true});
             source=(SourceEditor)FieldOf(window,"source");
+            WaitUntil(delegate{return !source.IsReadOnly&&source.Text.IndexOf("| 1",StringComparison.Ordinal)>=0;},500,"v5 SetText+SetMode",ref all,report);
             var toolsHost=FieldOf(window,"tableToolsHost") as Border;
             var headingButton=FieldOf(window,"headingButton") as Button;
             var listButton=FieldOf(window,"listButton") as Button;
             var taskButton=FieldOf(window,"taskButton") as Button;
             var quoteButton=FieldOf(window,"quoteButton") as Button;
             var ruleButton=FieldOf(window,"ruleButton") as Button;
-            source.Select(source.Text.IndexOf("| 1",StringComparison.Ordinal)+2,0);Call(window,"UpdateTools");Pump(600);
+            source.Select(source.Text.IndexOf("| 1",StringComparison.Ordinal)+2,0);Call(window,"UpdateTools");
+            WaitUntil(delegate{return toolsHost!=null&&toolsHost.Visibility==Visibility.Visible;},600,"v5 live table tools visible",ref all,report);
             bool rowLive=toolsHost!=null&&toolsHost.Visibility==Visibility.Visible;
             bool gatedLive=headingButton!=null&&listButton!=null&&taskButton!=null&&quoteButton!=null&&ruleButton!=null
                 &&!headingButton.IsEnabled&&!listButton.IsEnabled&&!taskButton.IsEnabled&&!quoteButton.IsEnabled&&!ruleButton.IsEnabled;
             var previewBox=(CheckBox)FieldOf(window,"preview");
             FieldSet(window,"loading",true);previewBox.IsChecked=true;FieldSet(window,"loading",false);
-            Call(window,"SwitchSurface");Pump(800);
+            Call(window,"SwitchSurface");
+            WaitUntil(delegate{return toolsHost!=null&&toolsHost.Visibility==Visibility.Collapsed;},800,"v5 raw SwitchSurface collapsed table tools",ref all,report);
             bool rowHiddenRaw=toolsHost!=null&&toolsHost.Visibility==Visibility.Collapsed;
             bool openRaw=headingButton!=null&&listButton!=null&&taskButton!=null&&quoteButton!=null&&ruleButton!=null
                 &&headingButton.IsEnabled&&listButton.IsEnabled&&taskButton.IsEnabled&&quoteButton.IsEnabled&&ruleButton.IsEnabled;
             FieldSet(window,"loading",true);previewBox.IsChecked=false;FieldSet(window,"loading",false);
-            Call(window,"SwitchSurface");Pump(800);
+            Call(window,"SwitchSurface");
+            WaitUntil(delegate{return toolsHost!=null&&toolsHost.Visibility==Visibility.Visible;},800,"v5 raw SwitchSurface back restored table tools",ref all,report);
             bool rowBack=toolsHost!=null&&toolsHost.Visibility==Visibility.Visible;
             bool gatedBack=headingButton!=null&&listButton!=null&&taskButton!=null&&quoteButton!=null&&ruleButton!=null
                 &&!headingButton.IsEnabled&&!listButton.IsEnabled&&!taskButton.IsEnabled&&!quoteButton.IsEnabled&&!ruleButton.IsEnabled;
@@ -2035,21 +2274,23 @@ internal static class UiFixProbe {
         try{
             window.Left=20;window.Top=20;window.Width=1100;window.Height=620;
             window.SetMode(true);Call(window,"SetDark",false);
-            window.UpdateLayout();Pump(800);
+            window.UpdateLayout();
+            WaitUntil(delegate{window.UpdateLayout();var u=FieldOf(window,"undoButton") as Button;return u!=null&&u.IsVisible;},800,"i1 initial layout",ref all,report);
             var undo=FieldOf(window,"undoButton") as Button;
             bool firstKept=undo!=null;
             int firstHiddenAt=-1,worstPasses=0,selfPasses=0;
             int previous=window.overflowPassCount;
             var walk=new StringBuilder();
             for(int width=1100;width>=450;width-=25){
-                window.Width=width;window.UpdateLayout();Pump(240);window.UpdateLayout();Pump(60);
+                window.Width=width;window.UpdateLayout();
+                WaitUntil(delegate{window.UpdateLayout();return Math.Abs(window.ActualWidth-width)<=5;},300,"i1 width "+width,ref all,report);
                 int passes=window.overflowPassCount-previous;previous=window.overflowPassCount;
                 if(passes>worstPasses)worstPasses=passes;
                 if(undo==null||!undo.IsVisible){firstKept=false;if(firstHiddenAt<0)firstHiddenAt=width;}
                 /* The » gap and the visibility changes this pass made are laid out next; neither may post
                    another full pass (that would feed the pass its own result again). */
                 int settled=window.overflowPassCount;
-                window.UpdateLayout();Pump(140);window.UpdateLayout();
+                window.UpdateLayout();KeptPump(140);window.UpdateLayout();
                 int extra=window.overflowPassCount-settled;
                 if(extra>selfPasses)selfPasses=extra;
                 if(width==1100||width==950||width==750||width==550||width==450)
@@ -2071,7 +2312,8 @@ internal static class UiFixProbe {
             MenuItem item=null;
             int parkedWidth=0;
             if(bar!=null&&topButton!=null&&overflowMenu!=null&&bar.Items.Count>0){
-                window.Width=1000;window.UpdateLayout();window.ToolbarRefreshOverflow();Pump(500);window.UpdateLayout();
+                window.Width=1000;window.UpdateLayout();window.ToolbarRefreshOverflow();
+                WaitUntil(delegate{window.UpdateLayout();return Math.Abs(window.ActualWidth-1000)<=5;},500,"i2 1000px initial",ref all,report);
                 var topItems=new List<MenuItem>();
                 for(int i=0;i<bar.Items.Count;i++){var candidate=bar.Items[i] as MenuItem;if(candidate!=null)topItems.Add(candidate);}
                 /* The » list is filled from the front of the top row's units and the 원문 toggle is one of
@@ -2080,7 +2322,8 @@ internal static class UiFixProbe {
                    into the list at a width where » is shown; 450 is the probe's usual width, narrower
                    windows (down to MinWidth 360) are tried when 450 parks no menu item. */
                 for(int width=450;width>=360&&item==null;width-=30){
-                    window.Width=width;window.UpdateLayout();window.ToolbarRefreshOverflow();Pump(240);window.UpdateLayout();
+                    window.Width=width;window.UpdateLayout();window.ToolbarRefreshOverflow();
+                    WaitUntil(delegate{window.UpdateLayout();return Math.Abs(window.ActualWidth-width)<=5;},240,"i2 find parked item at "+width,ref all,report);
                     if(!(bool)Call(window,"ToolbarOverflowShown",false))continue;
                     for(int i=overflowMenu.Items.Count-1;i>=0;i--){
                         var candidate=overflowMenu.Items[i] as MenuItem;
@@ -2092,7 +2335,8 @@ internal static class UiFixProbe {
                 if(item==null)menuState="no bar menu moved into the » list at 450..360";
             }
             if(item!=null&&topButton!=null&&overflowMenu!=null){
-                window.Width=1000;window.UpdateLayout();window.ToolbarRefreshOverflow();Pump(500);window.UpdateLayout();
+                window.Width=1000;window.UpdateLayout();window.ToolbarRefreshOverflow();
+                WaitUntil(delegate{window.UpdateLayout();return Math.Abs(window.ActualWidth-1000)<=5&&bar.Items.IndexOf(item)>=0;},500,"i2 1000px wide item",ref all,report);
                 Rect wideItem=ScreenRect(item);
                 bool wideOpen=false;
                 Rect widePopup=OpenSubmenuRect(window,item,2,out wideOpen);
@@ -2106,7 +2350,8 @@ internal static class UiFixProbe {
                    run past the window edge: that is where the » placement clamp visibly moves a hook */
                 int probeWidth=0;bool crossed=false;string scan="";
                 for(int width=800;width>=480;width-=10){
-                    window.Width=width;window.UpdateLayout();window.ToolbarRefreshOverflow();Pump(120);window.UpdateLayout();
+                    window.Width=width;window.UpdateLayout();window.ToolbarRefreshOverflow();
+                    WaitUntil(delegate{window.UpdateLayout();return Math.Abs(window.ActualWidth-width)<=5;},120,"i2 scan width "+width,ref all,report);
                     if(bar.Items.IndexOf(item)<0){scan+=" parked@"+width;break;}
                     Rect box=ScreenRect(item),client=WindowScreenRect(window);
                     probeWidth=width;
@@ -2114,14 +2359,17 @@ internal static class UiFixProbe {
                 }
                 Rect beforeItem=Rect.Empty,beforePopup=Rect.Empty;bool beforeOpen=false;
                 if(probeWidth>0){
-                    window.Width=probeWidth;window.UpdateLayout();window.ToolbarRefreshOverflow();Pump(400);window.UpdateLayout();
+                    window.Width=probeWidth;window.UpdateLayout();window.ToolbarRefreshOverflow();
+                    WaitUntil(delegate{window.UpdateLayout();return Math.Abs(window.ActualWidth-probeWidth)<=5&&bar.Items.IndexOf(item)>=0;},400,"i2 probeWidth before",ref all,report);
                     beforeItem=ScreenRect(item);
                     beforePopup=OpenSubmenuRect(window,item,2,out beforeOpen);
                 }
                 bool parked=false;double parkedH=baseH,parkedV=baseV;
-                window.Width=parkedWidth;window.UpdateLayout();window.ToolbarRefreshOverflow();Pump(500);window.UpdateLayout();
+                window.Width=parkedWidth;window.UpdateLayout();window.ToolbarRefreshOverflow();
+                WaitUntil(delegate{window.UpdateLayout();return Math.Abs(window.ActualWidth-parkedWidth)<=5&&(bool)Call(window,"ToolbarOverflowShown",false);},500,"i2 parkedWidth overflow",ref all,report);
                 if((bool)Call(window,"ToolbarOverflowShown",false)){
-                    Call(window,"OpenOverflowMenu",topButton,overflowMenu);Pump(700);window.UpdateLayout();Pump(200);
+                    Call(window,"OpenOverflowMenu",topButton,overflowMenu);
+                    WaitUntil(delegate{window.UpdateLayout();return overflowMenu.IsOpen&&overflowMenu.Items.IndexOf(item)>=0;},900,"i2 overflowMenu open with parked item",ref all,report);
                     parked=overflowMenu.IsOpen&&overflowMenu.Items.IndexOf(item)>=0;
                     /* two opens: the popup hook is installed on the first SubmenuOpened, so the second one
                        is where the » clamp really runs */
@@ -2133,11 +2381,12 @@ internal static class UiFixProbe {
                         parkedV=parkedPopup==null?baseV:parkedPopup.VerticalOffset;
                         window.UpdateLayout();
                     }
-                    overflowMenu.IsOpen=false;Pump(400);
+                    overflowMenu.IsOpen=false;WaitUntil(delegate{return !overflowMenu.IsOpen;},400,"i2 overflowMenu closed",ref all,report);
                 }
                 bool back=false;Rect afterItem=Rect.Empty,afterPopup=Rect.Empty;bool afterOpen=false;
                 if(probeWidth>0){
-                    window.Width=probeWidth;window.UpdateLayout();window.ToolbarRefreshOverflow();Pump(600);window.UpdateLayout();Pump(200);
+                    window.Width=probeWidth;window.UpdateLayout();window.ToolbarRefreshOverflow();
+                    WaitUntil(delegate{window.UpdateLayout();return Math.Abs(window.ActualWidth-probeWidth)<=5&&bar.Items.IndexOf(item)>=0;},800,"i2 probeWidth after",ref all,report);
                     back=bar.Items.IndexOf(item)>=0;
                     if(back){
                         afterItem=ScreenRect(item);
@@ -2190,15 +2439,23 @@ internal static class UiFixProbe {
             /* P2-1: the panel belongs to the mode that can fill it. Two H1 roots so the tree's item
                count is the root count. */
             string headingDoc="# 첫 제목\n\n# 둘째 제목\n\n본문 문단입니다.\n";
-            window.SetText(headingDoc);window.SetMode(true);Pump(400);
-            outline.Visibility=Visibility.Visible;Call(window,"RefreshOutline");Pump(300);
+            window.SetText(headingDoc);window.SetMode(true);
+            WaitUntil(delegate{return source.Text==headingDoc&&!source.IsReadOnly;},400,"p2-1 SetText",ref all,report);
+            outline.Visibility=Visibility.Visible;Call(window,"RefreshOutline");
+            WaitUntil(delegate{return outline.Items.Count==2;},300,"p2-1 initial outline items",ref all,report);
             bool opened=outline.Items.Count==2;
-            Call(window,"ToggleTextModeNow");Pump(700);
-            bool hiddenInTxt=outline.Visibility==Visibility.Collapsed&&!outlineButton.IsEnabled;
+            Call(window,"ToggleTextModeNow");
+            WaitUntil(delegate{return !(bool)FieldOf(window,"documentOperationBusy")&&(bool)FieldOf(window,"outlineFilesTab")&&outline.Items.Count==0;},700,"p2-1 switch to TXT",ref all,report);
+            /* 2.6.0 (Neon K10): in TXT the side panel stays usable on the Files tab; only the 목차 tab
+               and its items leave, and the toggle stays enabled. */
+            var outlineTab=FieldOf(window,"outlineTabButton") as UIElement;
+            bool hiddenInTxt=(bool)FieldOf(window,"outlineFilesTab")&&outlineButton.IsEnabled&&(outlineTab==null||outlineTab.Visibility==Visibility.Collapsed);
             bool emptied=outline.Items.Count==0;
-            Call(window,"ToggleTextModeNow");Pump(700);
-            bool backInMarkdown=outline.Visibility==Visibility.Visible&&outlineButton.IsEnabled;
-            window.SetText(headingDoc);Pump(400);
+            Call(window,"ToggleTextModeNow");
+            WaitUntil(delegate{return !(bool)FieldOf(window,"documentOperationBusy")&&!(bool)FieldOf(window,"outlineFilesTab");},700,"p2-1 switch back to MD",ref all,report);
+            bool backInMarkdown=outline.Visibility==Visibility.Visible&&outlineButton.IsEnabled&&!(bool)FieldOf(window,"outlineFilesTab")&&(outlineTab==null||outlineTab.Visibility==Visibility.Visible);
+            window.SetText(headingDoc);
+            WaitUntil(delegate{return outline.Items.Count==2;},400,"p2-1 outline restored after MD switch",ref all,report);
             bool backItems=outline.Items.Count==2;
             Check(ref all,report,"p2-1 the outline leaves with TXT mode and comes back open",
                 opened&&hiddenInTxt&&emptied&&backInMarkdown&&backItems,
@@ -2206,29 +2463,38 @@ internal static class UiFixProbe {
 
             /* P2-3: a replace run's count and a shared notice sit next to the normal status and are
                gone on the next caret move; the notice slot also expires on its own timer. */
-            window.SetText("alpha beta alpha\n");window.SetMode(true);Pump(300);
-            Call(window,"ShowReplace");Pump(400);
+            window.SetText("alpha beta alpha\n");window.SetMode(true);
+            WaitUntil(delegate{return source.Text=="alpha beta alpha\n"&&!source.IsReadOnly;},300,"p2-3 SetText",ref all,report);
+            Call(window,"ShowReplace");
             var box=FieldValue<TextBox>(window,"query");
             var field=FieldValue<TextBox>(window,"replacement");
+            WaitUntil(delegate{return box!=null&&field!=null&&field.IsVisible;},400,"p2-3 ShowReplace",ref all,report);
             bool statusOk=false;string statusDetail="replacement field missing";
             if(box!=null&&field!=null){
-                box.Text="alpha";box.CaretIndex=box.Text.Length;Pump(500);
-                field.Text="X";Pump(150);
-                source.Select(0,0);Pump(150);
-                Call(window,"ReplaceAll");Pump(600);
+                box.Text="alpha";box.CaretIndex=box.Text.Length;
+                WaitUntil(delegate{return Total(CountOf(window))=="2";},500,"p2-3 query alpha 2",ref all,report);
+                field.Text="X";
+                WaitUntil(delegate{return field.Text=="X";},150,"p2-3 replacement X",ref all,report);
+                source.Select(0,0);
+                WaitUntil(delegate{return source.CaretIndex==0;},150,"p2-3 select 0",ref all,report);
+                Call(window,"ReplaceAll");
+                WaitUntil(delegate{return status.Text.IndexOf("개를 바꿨습니다",StringComparison.Ordinal)>=0;},600,"p2-3 replace count status notice",ref all,report);
                 string noticed=status.Text;
                 bool appended=noticed.IndexOf("개를 바꿨습니다",StringComparison.Ordinal)>=0
                     &&noticed.IndexOf("[",StringComparison.Ordinal)>=0&&noticed.IndexOf("%",StringComparison.Ordinal)>=0;
-                source.Select(1,0);Pump(300);
+                source.Select(1,0);
+                WaitUntil(delegate{return status.Text.IndexOf("개를 바꿨습니다",StringComparison.Ordinal)<0;},300,"p2-3 notice cleared on caret move",ref all,report);
                 bool cleared=status.Text.IndexOf("개를 바꿨습니다",StringComparison.Ordinal)<0
                     &&status.Text.IndexOf("[",StringComparison.Ordinal)>=0;
-                Call(window,"ShowStatusNotice","잠깐 알림");Pump(200);
+                Call(window,"ShowStatusNotice","잠깐 알림");
+                WaitUntil(delegate{return status.Text.IndexOf("잠깐 알림",StringComparison.Ordinal)>=0;},200,"p2-3 ShowStatusNotice shown",ref all,report);
                 bool helperShown=status.Text.IndexOf("잠깐 알림",StringComparison.Ordinal)>=0&&status.Text.IndexOf("[",StringComparison.Ordinal)>=0;
-                Pump(4700);
+                WaitUntil(delegate{return status.Text.IndexOf("잠깐 알림",StringComparison.Ordinal)<0;},4700,"p2-3 4s status notice timer expired",ref all,report);
                 bool expired=status.Text.IndexOf("잠깐 알림",StringComparison.Ordinal)<0&&status.Text.IndexOf("[",StringComparison.Ordinal)>=0;
                 statusOk=appended&&cleared&&helperShown&&expired;
                 statusDetail="appended="+appended+" clearedOnCaret="+cleared+" helper="+helperShown+" expired="+expired+" line=["+OneLine(status.Text)+"]";
-                Call(window,"CloseSearch");Pump(200);
+                Call(window,"CloseSearch");
+                WaitUntil(delegate{var sh=FieldValue<Border>(window,"searchHost");return sh==null||sh.Visibility!=Visibility.Visible;},200,"p2-3 CloseSearch",ref all,report);
             }
             Check(ref all,report,"p2-3 a transient status answer keeps the normal line",statusOk,statusDetail);
 
@@ -2238,21 +2504,23 @@ internal static class UiFixProbe {
             var tree=new StringBuilder("# 머리 하나\n## 아래 하나\n## 아래 둘\n# 머리 둘\n");
             for(int i=0;i<40;i++)tree.Append("## 가지 ").Append(i).Append('\n');
             tree.Append("\n중간 본문 줄\n마지막 본문 줄\n");
-            window.SetText(tree.ToString());window.SetMode(true);Pump(400);
-            outline.Visibility=Visibility.Visible;Call(window,"RefreshOutline");Pump(400);
+            window.SetText(tree.ToString());window.SetMode(true);
+            WaitUntil(delegate{return source.Document.LineCount>=45&&!source.IsReadOnly;},400,"p2-4 small tree SetText",ref all,report);
+            outline.Visibility=Visibility.Visible;Call(window,"RefreshOutline");
+            WaitUntil(delegate{return outline.Items.Count==2;},400,"p2-4 small tree RefreshOutline",ref all,report);
             bool smallListed=outline.Items.Count==2;
             var firstRoot=outline.Items.Count>0?outline.Items[0] as TreeViewItem:null;
             var secondRoot=outline.Items.Count>1?outline.Items[1] as TreeViewItem:null;
             if(firstRoot!=null)firstRoot.IsExpanded=false;
             if(secondRoot!=null)secondRoot.IsSelected=true;
-            Pump(300);
+            WaitUntil(delegate{return (firstRoot==null||!firstRoot.IsExpanded)&&(secondRoot==null||secondRoot.IsSelected);},300,"p2-4 fold first and select second",ref all,report);
             string selectedBefore=secondRoot==null?"":System.Windows.Automation.AutomationProperties.GetName(secondRoot);
             object itemBefore=outline.Items.Count>0?outline.Items[0]:null;
             int middle=LineNumberWithText(source,"중간 본문 줄");
             if(middle>0){
                 source.Select(source.Document.GetLineByNumber(middle).Offset,0);
                 source.TextArea.PerformTextInput("#");source.TextArea.PerformTextInput(" ");
-                Pump(600);
+                WaitUntil(delegate{var t=FieldOf(window,"sourceOutlineTask") as System.Threading.Tasks.Task;return (t==null||t.IsCompleted)&&outline.Items.Count>0&&!Object.ReferenceEquals(itemBefore,outline.Items[0]);},600,"p2-4 heading insert rebuilt outline",ref all,report);
             }
             var newFirst=outline.Items.Count>0?outline.Items[0] as TreeViewItem:null;
             bool rebuilt=middle>0&&itemBefore!=null&&!Object.ReferenceEquals(itemBefore,outline.Items.Count>0?outline.Items[0]:null);
@@ -2266,9 +2534,12 @@ internal static class UiFixProbe {
             if(selectedNow!=null)selectedNow.IsSelected=false;
             var scrollHost=ScrollChild(outline);
             if(scrollHost!=null)scrollHost.ScrollToVerticalOffset(90);
-            Pump(400);
+            WaitUntil(delegate{return scrollHost==null||scrollHost.VerticalOffset>0;},400,"p2-4 outline scroll 90",ref all,report);
             double scrollBefore=scrollHost==null?0:scrollHost.VerticalOffset;
-            Call(window,"RefreshOutline");Pump(500);
+            object beforeScrollRefresh=outline.Items.Count>0?outline.Items[0]:null;
+            int expectedScrollCount=outline.Items.Count;
+            Call(window,"RefreshOutline");
+            WaitUntil(delegate{var t=FieldOf(window,"sourceOutlineTask") as System.Threading.Tasks.Task;return (t==null||t.IsCompleted)&&outline.Items.Count==expectedScrollCount&&outline.Items.Count>=2&&outline.Items[0]!=null&&!Object.ReferenceEquals(outline.Items[0],beforeScrollRefresh);},500,"p2-4 RefreshOutline after scroll",ref all,report);
             double scrollAfter=scrollHost==null?0:scrollHost.VerticalOffset;
             bool scrollKept=scrollBefore>0&&Math.Abs(scrollAfter-scrollBefore)<=2;
             Check(ref all,report,"p2-4 an outline rebuild keeps the scroll",scrollKept,
@@ -2280,7 +2551,7 @@ internal static class UiFixProbe {
             int lastLineNumber=LineNumberWithText(source,"마지막 본문 줄");
             if(lastLineNumber>0){
                 var line=source.Document.GetLineByNumber(lastLineNumber);
-                source.Select(line.EndOffset,0);source.TextArea.PerformTextInput("\n");Pump(500);
+                source.Select(line.EndOffset,0);source.TextArea.PerformTextInput("\n");KeptPump(500);
             }
             bool enterKept=lastLineNumber>0&&stable!=null&&outline.Items.Count==stableCount
                 &&Object.ReferenceEquals(stable,outline.Items.Count>0?outline.Items[0]:null);
@@ -2291,24 +2562,28 @@ internal static class UiFixProbe {
                IsExpanded to the node, so a fold made on the container has to reach the rebuilt one. */
             var big=new StringBuilder("# 큰 하나\n## 큰 둘\n");
             for(int i=0;i<2050;i++)big.Append("본문 ").Append(i).Append('\n');
-            window.SetText(big.ToString());window.SetMode(true);Pump(500);
-            outline.Visibility=Visibility.Visible;Call(window,"RefreshOutline");Pump(900);
-            outline.UpdateLayout();Pump(100);
+            window.SetText(big.ToString());window.SetMode(true);
+            WaitUntil(delegate{return source.Document.LineCount>=2050&&!source.IsReadOnly;},500,"p2-4 large SetText",ref all,report);
+            outline.Visibility=Visibility.Visible;Call(window,"RefreshOutline");
+            WaitUntil(delegate{var t=FieldOf(window,"sourceOutlineTask") as System.Threading.Tasks.Task;outline.UpdateLayout();return (t==null||t.IsCompleted)&&outline.ItemsSource!=null&&outline.Items.Count==1;},1000,"p2-4 large initial RefreshOutline",ref all,report);
             /* A scroll the previous document left is not this tree's; start at the top so the first
                row's container exists to be folded. */
             var largeScroll=ScrollChild(outline);
             if(largeScroll!=null)largeScroll.ScrollToVerticalOffset(0);
-            outline.UpdateLayout();Pump(200);
+            outline.UpdateLayout();
+            WaitUntil(delegate{outline.UpdateLayout();return (largeScroll==null||largeScroll.VerticalOffset<1)&&outline.ItemContainerGenerator.ContainerFromIndex(0)!=null;},200,"p2-4 large scroll top & container",ref all,report);
             bool largeUsed=outline.ItemsSource!=null&&outline.Items.Count==1;
             var largeRoot=outline.ItemContainerGenerator.ContainerFromIndex(0) as TreeViewItem;
             bool largeReady=largeRoot!=null;
             if(largeRoot!=null){largeRoot.IsExpanded=false;largeRoot.IsSelected=true;}
-            Pump(300);
+            WaitUntil(delegate{return largeRoot==null||(!largeRoot.IsExpanded&&largeRoot.IsSelected);},300,"p2-4 large root folded and selected",ref all,report);
             var tailLine=source.Document.GetLineByNumber(Math.Max(1,source.Document.LineCount-1));
             source.Select(tailLine.Offset,0);
-            source.TextArea.PerformTextInput("#");source.TextArea.PerformTextInput(" ");Pump(400);
-            Call(window,"RefreshOutline");Pump(1200);
-            outline.UpdateLayout();Pump(200);
+            source.TextArea.PerformTextInput("#");source.TextArea.PerformTextInput(" ");
+            WaitUntil(delegate{return source.Document.GetText(tailLine).StartsWith("# ",StringComparison.Ordinal);},400,"p2-4 large heading typed",ref all,report);
+            object oldLargeSource=outline.ItemsSource;
+            Call(window,"RefreshOutline");
+            WaitUntil(delegate{var t=FieldOf(window,"sourceOutlineTask") as System.Threading.Tasks.Task;outline.UpdateLayout();var r0=outline.ItemContainerGenerator.ContainerFromIndex(0) as TreeViewItem;return (t==null||t.IsCompleted)&&r0!=null&&!Object.ReferenceEquals(outline.ItemsSource,oldLargeSource);},1400,"p2-4 large RefreshOutline rebuild",ref all,report);
             var rebuiltRoot=outline.ItemContainerGenerator.ContainerFromIndex(0) as TreeViewItem;
             bool largeFolded=rebuiltRoot!=null&&!rebuiltRoot.IsExpanded;
             bool largeSelected=rebuiltRoot!=null&&rebuiltRoot.IsSelected;
@@ -2357,14 +2632,15 @@ internal static class UiFixProbe {
                ("# 머리 하나") instead of line 2 and this check fails; removing either method fails it
                through the missing member. */
             string outlineJumpDoc="# 머리 하나\n## 아래 제목\n본문 줄\n# 머리 둘\n";
-            window.SetText(outlineJumpDoc);window.SetMode(true);Pump(400);
-            outline.Visibility=Visibility.Visible;Call(window,"RefreshOutline");Pump(500);
-            window.UpdateLayout();outline.UpdateLayout();Pump(200);
+            window.SetText(outlineJumpDoc);window.SetMode(true);
+            WaitUntil(delegate{return source.Document.LineCount>=4&&!source.IsReadOnly;},400,"11-01 #8 SetText",ref all,report);
+            outline.Visibility=Visibility.Visible;Call(window,"RefreshOutline");
+            WaitUntil(delegate{window.UpdateLayout();outline.UpdateLayout();return outline.Items.Count==2;},700,"11-01 #8 RefreshOutline",ref all,report);
             var jumpRoot=outline.Items.Count>0?outline.Items[0] as TreeViewItem:null;
             if(jumpRoot!=null)jumpRoot.IsExpanded=true;
-            Pump(400);outline.UpdateLayout();Pump(200);
+            WaitUntil(delegate{outline.UpdateLayout();return jumpRoot==null||jumpRoot.ItemContainerGenerator.ContainerFromIndex(0)!=null;},600,"11-01 #8 nested row realised",ref all,report);
             TreeViewItem jumpRow=jumpRoot==null?null:jumpRoot.ItemContainerGenerator.ContainerFromIndex(0) as TreeViewItem;
-            if(jumpRow==null&&jumpRoot!=null){jumpRoot.UpdateLayout();Pump(150);jumpRow=jumpRoot.ItemContainerGenerator.ContainerFromIndex(0) as TreeViewItem;}
+            if(jumpRow==null&&jumpRoot!=null){jumpRoot.UpdateLayout();Pump();oldWaitMs+=150;jumpRow=jumpRoot.ItemContainerGenerator.ContainerFromIndex(0) as TreeViewItem;}else oldWaitMs+=150;
             var pressTarget=jumpRow==null?null:FirstTextBlock(jumpRow);
             var rowUnder=typeof(MainWindow).GetMethod("OutlineRowUnder",BindingFlags.Static|BindingFlags.NonPublic);
             var jumpItem=typeof(MainWindow).GetMethod("JumpOutlineItem",BindingFlags.Instance|BindingFlags.NonPublic);
@@ -2377,8 +2653,8 @@ internal static class UiFixProbe {
                 rowResolved=jumpRow!=null&&Object.ReferenceEquals(resolved,jumpRow);
                 if(resolved!=null){
                     try{jumpItem.Invoke(window,new object[]{resolved});}catch(TargetInvocationException){}
-                    Pump(300);
-                }
+                    WaitUntil(delegate{return source.CaretIndex==headingOffset;},300,"11-01 #8 JumpOutlineItem caret",ref all,report);
+                }else oldWaitMs+=300;
                 clickMoved=source.CaretIndex==headingOffset&&source.TextArea.Caret.Line==2;
                 jumpState="resolved="+(resolved==null?"null":(rowResolved?"row":"other"))+" caret="+source.CaretIndex+"/line"+source.TextArea.Caret.Line+" want="+headingOffset;
             }
@@ -2512,10 +2788,10 @@ internal static class UiFixProbe {
         Rect rect=Rect.Empty;stayedOpen=false;
         for(int i=0;i<opens;i++){
             try{item.IsSubmenuOpen=true;}catch(Exception){return rect;}
-            Pump(400);window.UpdateLayout();Pump(100);
+            PollUntil(delegate{window.UpdateLayout();return !PopupScreenRect(item).IsEmpty;},500,500);
             if(i==opens-1){rect=PopupScreenRect(item);stayedOpen=!rect.IsEmpty;}
             try{item.IsSubmenuOpen=false;}catch(Exception){}
-            Pump(150);
+            PollUntil(delegate{return !item.IsSubmenuOpen;},150,450);
         }
         return rect;
     }
@@ -2655,6 +2931,8 @@ internal static class UiFixProbe {
         var text=typeof(MainWindow).GetProperty("text",Members);
         var saved=typeof(MainWindow).GetField("saved",Members);
         if(text!=null&&saved!=null)saved.SetValue(window,text.GetValue(window,null));
+        var savedMode=typeof(MainWindow).GetField("savedTextMode",Members);var plainMode=typeof(MainWindow).GetProperty("PlainText",Members);
+        if(savedMode!=null&&plainMode!=null)savedMode.SetValue(window,plainMode.GetValue(window,null));
         var recovered=typeof(MainWindow).GetField("recoveredDocument",Members);
         if(recovered!=null)recovered.SetValue(window,false);
     }
@@ -2699,6 +2977,44 @@ internal static class UiFixProbe {
     static void Raise(TextBox box,RoutedEvent routedEvent,string text){
         var composition=new TextComposition(InputManager.Current,box,text);
         box.RaiseEvent(new TextCompositionEventArgs(InputManager.Current.PrimaryKeyboardDevice,composition) {RoutedEvent=routedEvent});
+    }
+    static long oldWaitMs,actualWaitMs,keptWaitMs;
+    static bool WaitUntil(Func<bool> condition,int oldSleepMs,string what,ref bool all,StringBuilder report){
+        oldWaitMs+=oldSleepMs;
+        int timeoutMs=Math.Max(oldSleepMs*3,1500);
+        var watch=System.Diagnostics.Stopwatch.StartNew();
+        while(true){
+            Pump();
+            if(condition()){watch.Stop();actualWaitMs+=watch.ElapsedMilliseconds;return true;}
+            if(watch.ElapsedMilliseconds>=timeoutMs){
+                watch.Stop();actualWaitMs+=watch.ElapsedMilliseconds;
+                all=false;
+                report.Append("FAIL timeout (").Append(timeoutMs).Append(" ms, was ").Append(oldSleepMs).Append(" ms): ").Append(what).Append('\n');
+                return false;
+            }
+            System.Threading.Thread.Sleep(5);
+        }
+    }
+    static bool PollUntil(Func<bool> condition,int oldSleepMs,int maxWaitMs){
+        oldWaitMs+=oldSleepMs;
+        var watch=System.Diagnostics.Stopwatch.StartNew();
+        while(true){
+            Pump();
+            if(condition()){watch.Stop();actualWaitMs+=watch.ElapsedMilliseconds;return true;}
+            if(watch.ElapsedMilliseconds>=maxWaitMs){watch.Stop();actualWaitMs+=watch.ElapsedMilliseconds;return false;}
+            System.Threading.Thread.Sleep(5);
+        }
+    }
+    static void KeptPump(int milliseconds){
+        oldWaitMs+=milliseconds;keptWaitMs+=milliseconds;actualWaitMs+=milliseconds;
+        Pump(milliseconds);
+    }
+    static MainWindow FindHelpWindow(MainWindow exclude,string help){
+        foreach(Window candidate in Application.Current.Windows){
+            var editor=candidate as MainWindow;
+            if(editor!=null&&!Object.ReferenceEquals(editor,exclude)&&editor.ContainsFile(help))return editor;
+        }
+        return null;
     }
     static void Pump(){
         var frame=new DispatcherFrame();

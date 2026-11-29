@@ -42,6 +42,7 @@ static class FocusModeProbe {
                 int start,end;FocusBlocks.Find(document,Expected[i,0],null,false,out start,out end);
                 Check("a raw "+CaseNames[i]+" (line "+Expected[i,0]+")",start==Expected[i,1]&&end==Expected[i,2],"block="+start+"-"+end+" expected="+Expected[i,1]+"-"+Expected[i,2]);
             }
+            SharedBlockCases(null);
             Prefs(dir);
             string file=Path.Combine(dir,"focusmode-fixture.md");File.WriteAllText(file,Fixture,new UTF8Encoding(false));
             window=OpenWindow(file);
@@ -72,6 +73,7 @@ static class FocusModeProbe {
                 Check("b "+mode+" on again redraws",surface.LayerAttached&&surface.DimmedRectangles>0,"layer="+surface.LayerAttached+" rectangles="+surface.DimmedRectangles);
                 editor.Document.Text=Fixture;Pump();
             }
+            SharedBlockCases(window);
             // h) 끄기 / 문단 / 줄: menu structure (light and dark), texts, 줄 mode cases, old settings.
             Progress("menu");
             MenuStructure(window,false,dir);MenuStructure(window,true,dir);Call(window,"SetDark",false);Pump();window.UpdateLayout();Pump();
@@ -195,8 +197,9 @@ static class FocusModeProbe {
         Check("d "+mode+" outline jump lands on the heading",lineText.StartsWith("# 목표 제목"),"line="+editor.TextArea.Caret.Line+" text="+lineText);
         Check("d "+mode+" outline jump puts the heading row in the middle third",Math.Abs(errorOutline)<=editor.TextArea.ActualHeight/6,"error="+errorOutline.ToString("0.0")+" third="+(editor.TextArea.ActualHeight/6).ToString("0.0")+" offset="+editor.VerticalOffset.ToString("0.0"));
         // b) Find next to a match far below.
-        var query=(TextBox)typeof(MainWindow).GetField("query",Members).GetValue(window);
+        // 2.6.0: the find bar is built when it first opens, so query is read after ShowSearch.
         Call(window,"ShowSearch");Pump();Pump();
+        var query=(TextBox)typeof(MainWindow).GetField("query",Members).GetValue(window);
         query.Text="문단 140 내용";Pump();Pump();Pump();
         int match=full.IndexOf("문단 140 내용",StringComparison.Ordinal);
         editor.Select(0,0);Pump();Pump();editor.ScrollToVerticalOffset(0);Pump();Pump();
@@ -552,6 +555,50 @@ static class FocusModeProbe {
     static object Call(MainWindow window,string name,params object[] args){
         foreach(MethodInfo method in typeof(MainWindow).GetMethods(Members))if(method.Name==name&&method.GetParameters().Length==args.Length)return method.Invoke(window,args);
         throw new MissingMethodException("MainWindow",name);
+    }
+    static void SharedBlockCases(MainWindow window){
+        string[] names={"front matter with ```","<pre> with ```","<table> with ```","$$ math with ```","inline ```foo``` code span"};
+        string[] docs={
+            "---\nnote: |\n  ```\n# fake\n---\n\n# Real\n",
+            "<pre>\n```\n# fake\n</pre>\n\n# Real\n",
+            "<table>\n<tr><td>\n```\n# fake\n</td></tr>\n</table>\n\n# Real\n",
+            "$$\n```\n# fake\n$$\n\n# Real\n",
+            "paragraph\n```foo```\n\n# Real\n"
+        };
+        int[] innerLine={4,3,4,3,2};
+        int[] innerStart={1,2,1,1,1};
+        int[] innerEnd={5,3,6,4,2};
+        int[] realLine={7,6,8,6,4};
+        if(window==null){
+            for(int i=0;i<docs.Length;i++){
+                var doc=new TextDocument(docs[i]);
+                int start,end;
+                FocusBlocks.Find(doc,innerLine[i],null,false,out start,out end);
+                Check("r11 raw inner "+names[i],start==innerStart[i]&&end==innerEnd[i],"block="+start+"-"+end+" expected="+innerStart[i]+"-"+innerEnd[i]);
+                FocusBlocks.Find(doc,realLine[i],null,false,out start,out end);
+                Check("r11 raw real "+names[i],start==realLine[i]&&end==realLine[i],"block="+start+"-"+end+" expected="+realLine[i]+"-"+realLine[i]);
+            }
+            return;
+        }
+        SourceEditor editor=window.FocusProbeEditor;
+        var surface=MainWindow.FocusSurfaceOf(editor);
+        Check("r11 live focus surface attached",surface!=null&&surface.LayerAttached,"surface="+(surface!=null));
+        if(surface==null)return;
+        SetHideMarkers(window,false);
+        for(int i=0;i<docs.Length;i++){
+            editor.Document.Text=docs[i];Pump();
+            MoveCaret(editor,innerLine[i]);
+            Check("r11 live inner "+names[i],surface.BlockStart==innerStart[i]&&surface.BlockEnd==innerEnd[i],"block="+surface.BlockStart+"-"+surface.BlockEnd+" expected="+innerStart[i]+"-"+innerEnd[i]);
+            MoveCaret(editor,realLine[i]);
+            Check("r11 live real "+names[i],surface.BlockStart==realLine[i]&&surface.BlockEnd==realLine[i],"block="+surface.BlockStart+"-"+surface.BlockEnd+" expected="+realLine[i]+"-"+realLine[i]);
+        }
+        SetHideMarkers(window,true);
+        for(int i=0;i<docs.Length;i++){
+            editor.Document.Text=docs[i];Pump();
+            MoveCaret(editor,realLine[i]);
+            Check("r11 basic real "+names[i],surface.BlockStart==realLine[i]&&surface.BlockEnd==realLine[i],"block="+surface.BlockStart+"-"+surface.BlockEnd+" expected="+realLine[i]+"-"+realLine[i]);
+        }
+        editor.Document.Text=Fixture;Pump();
     }
     static void Check(string name,bool ok,string detail){all&=ok;report.Append(ok?"PASS ":"FAIL ").Append(name).Append(": ").Append(detail==null?"":detail.Replace('\r',' ').Replace('\n',' ')).Append('\n');}
     static void Progress(string step){try{File.AppendAllText(progressPath,step+" "+DateTime.Now.ToString("HH:mm:ss.fff")+"\r\n");}catch(Exception){}}

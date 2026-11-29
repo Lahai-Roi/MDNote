@@ -9,19 +9,98 @@ bool? textMode;static bool newDocumentsText,alwaysEditing;MenuItem textModeMenu,
 // 11-01 user: TXT->MD wrote "[사진 1]" back as "&#91;사진 1&#93;". Escaping is needed only where the text would read as markup: a line
 // whose plain conversion already gives the same text stays as typed, and only the others are escaped. If the whole result then reads
 // back differently (a line that turns the one above into a heading, a fence...), every line is escaped as before.
+static readonly char[] LiteralEscapeChars={'&','#','<','>','*','_','~','[',']','`','-','+','=','\\'};
 static string LiteralMarkdown(string value){return MinimalLiteral(value,FullLiteralMarkdown);}
 static string MinimalLiteral(string value,Func<string,string> full){
     string all=full(value);if(value.Length>256*1024)return all;
     try{
-        string[] lines=value.Split('\n');var result=new StringBuilder(value.Length+16);
-        for(int i=0;i<lines.Length;i++){if(i>0)result.Append('\n');string line=lines[i];string body=line.TrimEnd('\r');
+        var result=new StringBuilder(value.Length+16);
+        int at=0;
+        while(at<=value.Length){
+            int lineEnd=at;
+            while(lineEnd<value.Length&&value[lineEnd]!='\r'&&value[lineEnd]!='\n')lineEnd++;
+            int next=lineEnd;
+            if(lineEnd<value.Length){
+                if(value[lineEnd]=='\r'&&lineEnd+1<value.Length&&value[lineEnd+1]=='\n')next=lineEnd+2;
+                else next=lineEnd+1;
+            }
+            string body=value.Substring(at,lineEnd-at);
             bool plainLine=body.Length==0||Canonical(MarkdownPlainText.Convert(body))==Canonical(MarkdownPlainText.Convert(full(body)));
-            result.Append(plainLine?line:full(line));}
+            result.Append(plainLine?body:full(body));
+            if(next>lineEnd)result.Append(value,lineEnd,next-lineEnd);
+            if(lineEnd==value.Length)break;
+            at=next;
+        }
         string minimal=result.ToString();
         return Canonical(MarkdownPlainText.Convert(minimal))==Canonical(MarkdownPlainText.Convert(all))?minimal:all;
     }catch(Exception){return all;}
 }
-static string FullLiteralMarkdown(string value){string escaped=value.Replace("&","&amp;").Replace("#","&#35;").Replace("<","&lt;").Replace(">","&gt;").Replace("*","&#42;").Replace("_","&#95;").Replace("~","&#126;").Replace("[","&#91;").Replace("]","&#93;").Replace("`","&#96;").Replace("-","&#45;").Replace("+","&#43;").Replace("=","&#61;").Replace("\\","&#92;");escaped=System.Text.RegularExpressions.Regex.Replace(escaped,@"(?m)^[ \t]+(?=\r?$)",delegate(System.Text.RegularExpressions.Match m){return m.Value.Replace(" ","&#32;").Replace("\t","&#9;");});return System.Text.RegularExpressions.Regex.Replace(escaped,@"(?m)^(\s*\d+)([.)])(?=\s|$)",delegate(System.Text.RegularExpressions.Match m){return m.Groups[1].Value+(m.Groups[2].Value=="."?"&#46;":"&#41;");});}
+static string FullLiteralMarkdown(string value){
+    if(String.IsNullOrEmpty(value))return value??"";
+    var result=new StringBuilder(value.Length+16);
+    int at=0;
+    while(at<=value.Length){
+        int lineEnd=at;
+        while(lineEnd<value.Length&&value[lineEnd]!='\r'&&value[lineEnd]!='\n')lineEnd++;
+        int next=lineEnd;
+        if(lineEnd<value.Length){
+            if(value[lineEnd]=='\r'&&lineEnd+1<value.Length&&value[lineEnd+1]=='\n')next=lineEnd+2;
+            else next=lineEnd+1;
+        }
+        result.Append(FullLiteralMarkdownLine(value.Substring(at,lineEnd-at)));
+        if(next>lineEnd)result.Append(value,lineEnd,next-lineEnd);
+        if(lineEnd==value.Length)break;
+        at=next;
+    }
+    return result.ToString();
+}
+static string FullLiteralMarkdownLine(string line){
+    if(line.Length==0)return line;
+    string escaped=line.IndexOfAny(LiteralEscapeChars)<0?line:line.Replace("&","&amp;").Replace("#","&#35;").Replace("<","&lt;").Replace(">","&gt;").Replace("*","&#42;").Replace("_","&#95;").Replace("~","&#126;").Replace("[","&#91;").Replace("]","&#93;").Replace("`","&#96;").Replace("-","&#45;").Replace("+","&#43;").Replace("=","&#61;").Replace("\\","&#92;");
+    bool allSpaceTab=true;
+    for(int i=0;i<escaped.Length;i++){char c=escaped[i];if(c!=' '&&c!='\t'){allSpaceTab=false;break;}}
+    if(allSpaceTab)return escaped.Replace(" ","&#32;").Replace("\t","&#9;");
+    int at=0;
+    while(at<escaped.Length&&Char.IsWhiteSpace(escaped[at]))at++;
+    int digitsStart=at;
+    while(at<escaped.Length&&Char.IsDigit(escaped[at]))at++;
+    if(at>digitsStart&&at<escaped.Length&&(escaped[at]=='.'||escaped[at]==')')){
+        if(at+1==escaped.Length||Char.IsWhiteSpace(escaped[at+1]))return escaped.Substring(0,at)+(escaped[at]=='.'?"&#46;":"&#41;")+escaped.Substring(at+1);
+    }
+    return escaped;
+}
+// Escaped character length of the first `prefixLength` characters of `line` inside FullLiteralMarkdownLine(line).
+// Evaluates all-whitespace and ordered-list rules against the whole line so prefixes like leading spaces ("  ")
+// or decimals ("1.") in an escaped line ("  *bold*", "1.5 *x*") map to the exact same boundary.
+static int FullLiteralMarkdownPrefixLength(string line,int prefixLength){
+    if(String.IsNullOrEmpty(line)||prefixLength<=0)return 0;
+    if(prefixLength>line.Length)prefixLength=line.Length;
+    bool allSpaceTab=true;
+    for(int i=0;i<line.Length;i++){char c=line[i];if(c!=' '&&c!='\t'){allSpaceTab=false;break;}}
+    int column=0;
+    if(allSpaceTab){
+        for(int i=0;i<prefixLength;i++)column+=line[i]==' '?5:4;
+        return column;
+    }
+    int listPunct=-1;
+    int at=0;
+    while(at<line.Length&&Char.IsWhiteSpace(line[at]))at++;
+    int digitsStart=at;
+    while(at<line.Length&&Char.IsDigit(line[at]))at++;
+    if(at>digitsStart&&at<line.Length&&(line[at]=='.'||line[at]==')')){
+        if(at+1==line.Length||Char.IsWhiteSpace(line[at+1]))listPunct=at;
+    }
+    for(int i=0;i<prefixLength;i++){
+        if(i==listPunct){column+=5;continue;}
+        switch(line[i]){
+            case '<':case '>':column+=4;break;
+            case '~':column+=6;break;
+            case '&':case '#':case '*':case '_':case '[':case ']':case '`':case '-':case '+':case '=':case '\\':column+=5;break;
+            default:column+=1;break;
+        }
+    }
+    return column;
+}
 static string ReadableText(FlowDocument document){var result=new StringBuilder();PlainBlocks(document.Blocks,result);if(result.Length>0)result.Length--;return Canonical(result.ToString());}
 static void PlainBlocks(BlockCollection blocks,StringBuilder result){PlainBlocks(blocks,result,0);}
 static void PlainBlocks(BlockCollection blocks,StringBuilder result,int depth){foreach(Block block in blocks){if(MarkdownWriter.IsAutoTableGap(block))continue;var paragraph=block as Paragraph;if(paragraph!=null){result.Append(ParagraphBody(paragraph.Inlines)).Append('\n');}else if(block is Section)PlainBlocks(((Section)block).Blocks,result,depth);else if(block is System.Windows.Documents.List){var list=(System.Windows.Documents.List)block;int number=list.StartIndex;foreach(ListItem item in list.ListItems){var content=new StringBuilder();PlainBlocks(item.Blocks,content,depth+1);string task=item.Tag as string;bool isTask=MarkdownWriter.TaskItem(item);string marker=isTask?(task=="task:x"?"☑ ":"☐ "):list.MarkerStyle==TextMarkerStyle.Decimal?(number+". "):list.MarkerStyle==TextMarkerStyle.None?"":"- ";result.Append(new string(' ',depth*2)).Append(marker).Append(content);number++;}}else if(block is Table){foreach(TableRowGroup group in ((Table)block).RowGroups)foreach(TableRow row in group.Rows){bool first=true;foreach(TableCell cell in row.Cells){if(!first)result.Append('\t');first=false;var content=new StringBuilder();PlainBlocks(cell.Blocks,content,depth);result.Append(content.ToString().TrimEnd('\n').Replace("\n"," "));}result.Append('\n');}}}}
@@ -68,9 +147,9 @@ void UpdateTextModeButtonLayout(){
         quickText.ClearValue(Control.PaddingProperty);quickText.ClearValue(FrameworkElement.MinWidthProperty);quickText.Content=quickTextLabel;SyncViewButtonWidths();
     }
 }
-void ToggleTextMode(){if(StoreGuardLive()){source.RunAfterComposition(ToggleTextModeNow);return;}ToggleTextModeNow();}
+void ToggleTextMode(){if(StoreGuardLive()){var token=CaptureModeConversionToken();source.RunAfterComposition(delegate{if(!ModeConversionIdentityCurrent(token))return;ToggleTextModeNow();});return;}ToggleTextModeNow();}
 // Conversion keeps the same source surface and records one mode-aware undo step.
-void ToggleTextModeNow(){if(documentOperationBusy)return;bool beforeEditing=editing,beforePreview=preview.IsChecked==true;if(!editing)SetMode(true);FinishComposition();FlushDocumentChanges();if(source.Document.TextLength>=256*1024){QueueModeConversion();return;}bool beforeMode=PlainText;string before=text;int caret=beforeMode?Canonical(before.Substring(0,source.CaretIndex)).Length:LivePlainCaret(before,source.CaretIndex,T("[이미지: "));string after=beforeMode?LiteralMarkdown(before):MarkdownPlainText.Convert(before,T("[이미지: "));CommitTextMode(beforeMode,before,after,caret,beforeEditing,beforePreview);}
+void ToggleTextModeNow(){if(documentOperationBusy||source==null||source.Document==null)return;bool beforeEditing=editing,beforePreview=preview.IsChecked==true;FinishComposition();FlushDocumentChanges();if(source.Document.TextLength>=256*1024){QueueModeConversion(beforeEditing,beforePreview);return;}if(!editing)SetMode(true);bool beforeMode=PlainText;string before=text;int caret=beforeMode?Canonical(before.Substring(0,source.CaretIndex)).Length:LivePlainCaret(before,source.CaretIndex,T("[이미지: "));string after=beforeMode?LiteralMarkdown(before):MarkdownPlainText.Convert(before,T("[이미지: "));CommitTextMode(beforeMode,before,after,caret,beforeEditing,beforePreview);}
 
 // A format-changing save converts the tab first and writes the file second. When the conversion
 // runs for a save, CommitTextMode holds its one-step mode entry instead of recording it: a failed
@@ -86,38 +165,63 @@ void CommitTextMode(bool beforeMode,string before,string after,int caret,bool be
         saveConversionBeforeEditing=beforeEditing;saveConversionBeforePreview=beforePreview;
     }else History.Record(before,after,beforeMode,!beforeMode);
     textMode=!beforeMode;text=after;loading=true;preview.IsChecked=false;loading=false;Render();LayoutMode();if(PlainText)source.CaretIndex=ActualSourceOffset(after,Math.Min(caret,Canonical(after).Length));else PlaceLiveLiteralCaret(before,caret);source.Focus();PositionCaretInView();Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background,new Action(delegate{PositionCaretInView();EndViewTransition();}));UpdateTextModeMenu();CaptureTab();}
-async System.Threading.Tasks.Task ConvertTextModeAsync(System.Threading.CancellationToken cancellation){
-    bool beforeEditing=editing,beforePreview=preview.IsChecked==true;
-    if(!editing)SetMode(true);FinishComposition();FlushDocumentChanges();var state=activeDocument;var editor=source;var document=source.Document;string signature=ViewSignature;bool beforeMode=PlainText;var version=document.Version;int rawCaret=source.CaretIndex;
+sealed class ModeConversionToken {
+    internal DocumentTab Tab;
+    internal int TabSwitch;
+    internal int View;
+    internal SourceEditor Editor;
+    internal object Document;
+    internal object Version;
+}
+ModeConversionToken CaptureModeConversionToken(){
+    var document=source==null?null:source.Document;
+    return new ModeConversionToken {
+        Tab=activeDocument,
+        TabSwitch=tabSwitchGeneration,
+        View=viewGeneration,
+        Editor=source,
+        Document=document,
+        Version=document==null?null:document.Version
+    };
+}
+bool ModeConversionIdentityCurrent(ModeConversionToken token){
+    return token!=null&&!fileOpenClosed&&token.Tab!=null&&documents.Contains(token.Tab)&&Object.ReferenceEquals(token.Tab,activeDocument)&&token.TabSwitch==tabSwitchGeneration&&token.Editor!=null&&Object.ReferenceEquals(token.Editor,source)&&token.Document!=null&&source!=null&&Object.ReferenceEquals(token.Document,source.Document);
+}
+bool ModeConversionTokenCurrent(ModeConversionToken token){
+    return ModeConversionIdentityCurrent(token)&&token.View==viewGeneration&&token.Version!=null&&Object.ReferenceEquals(token.Version,source.Document.Version);
+}
+System.Threading.Tasks.Task ConvertTextModeAsync(System.Threading.CancellationToken cancellation,bool? queuedBeforeEditing=null,bool? queuedBeforePreview=null){
+    return ConvertTextModeCoreAsync(cancellation,queuedBeforeEditing,queuedBeforePreview,null);
+}
+async System.Threading.Tasks.Task ConvertTextModeCoreAsync(System.Threading.CancellationToken cancellation,bool? queuedBeforeEditing=null,bool? queuedBeforePreview=null,ModeConversionToken ownership=null){
+    bool beforeEditing=queuedBeforeEditing.HasValue?queuedBeforeEditing.Value:editing,beforePreview=queuedBeforePreview.HasValue?queuedBeforePreview.Value:preview.IsChecked==true;
+    FinishComposition();FlushDocumentChanges();
+    ModeConversionToken token=ownership??CaptureModeConversionToken();
+    var document=token.Document as ICSharpCode.AvalonEdit.Document.TextDocument;
+    if(!ModeConversionTokenCurrent(token)||document==null){ReportAbortedTextConversion();return;}
+    bool beforeMode=PlainText;int rawCaret=source.CaretIndex;
     var snapshot=document.CreateSnapshot();
     /* The busy guard goes up before the first await: reading a large buffer takes long enough for
        typing, a second toggle or an image drop to run on a document that is being converted. The
-       drain unlocks it when the operation ends, cancel included. */
-    string before,after;int caret;
-    try{
-        EnsureFileOpenOverlay();fileOpenLabel.Text=T("형식 변환 중…");
-        string imageLabel=T("[이미지: ");
-        before=await System.Threading.Tasks.Task.Run(delegate{return snapshot.Text;},cancellation);
-        caret=await System.Threading.Tasks.Task.Run(delegate{return beforeMode?Canonical(before.Substring(0,Math.Min(rawCaret,before.Length))).Length:LivePlainCaret(before,rawCaret,imageLabel);},cancellation);
-        after=await System.Threading.Tasks.Task.Run(delegate{return beforeMode?LiteralMarkdown(before):MarkdownPlainText.Convert(before,imageLabel);},cancellation);
-        cancellation.ThrowIfCancellationRequested();
-    }catch(Exception){
-        /* A cancelled or failed conversion must not leave the automatic edit-mode switch behind. */
-        if(ConversionViewCurrent(state,editor,document))RestoreTextModeView(beforeEditing,beforePreview);
-        throw;
-    }
-    if(fileOpenClosed||state!=activeDocument||signature!=ViewSignature||!Object.ReferenceEquals(editor,source)||!Object.ReferenceEquals(document,source.Document)||!Object.ReferenceEquals(version,source.Document.Version)){if(ConversionViewCurrent(state,editor,document))RestoreTextModeView(beforeEditing,beforePreview);ReportAbortedTextConversion();return;}
+       drain unlocks it when the operation ends, cancel included. The switch into edit mode waits
+       until commit so pre-commit aborts never changed editing/preview and can leave the view alone. */
+    EnsureFileOpenOverlay();fileOpenLabel.Text=T("형식 변환 중…");
+    string imageLabel=T("[이미지: ");
+    string before=await System.Threading.Tasks.Task.Run(delegate{return snapshot.Text;},cancellation);
+    int caret=await System.Threading.Tasks.Task.Run(delegate{return beforeMode?Canonical(before.Substring(0,Math.Min(rawCaret,before.Length))).Length:LivePlainCaret(before,rawCaret,imageLabel);},cancellation);
+    string after=await System.Threading.Tasks.Task.Run(delegate{return beforeMode?LiteralMarkdown(before):MarkdownPlainText.Convert(before,imageLabel);},cancellation);
+    cancellation.ThrowIfCancellationRequested();
+    if(!ModeConversionTokenCurrent(token)){ReportAbortedTextConversion();return;}
+    if(!editing)SetMode(true);
     CommitTextMode(beforeMode,before,after,caret,beforeEditing,beforePreview);
 }
-// A conversion switches the tab to edit mode and clears the raw view for its render; a rollback
-// or a conversion that never committed puts the reading/raw state back with the text. The state
-// was captured before the automatic SetMode, so the pre-conversion view is what comes back.
+// A save conversion whose commit already ran restores the pre-conversion view on rollback; pre-commit
+// aborts never modified editing or preview, so they leave whatever view state is current untouched.
 void RestoreTextModeView(bool beforeEditing,bool beforePreview){
     if(editing!=beforeEditing)SetMode(beforeEditing);
     loading=true;preview.IsChecked=beforePreview;loading=false;
     LayoutMode();UpdateTitle();
 }
-bool ConversionViewCurrent(DocumentTab state,SourceEditor editor,object document){return !fileOpenClosed&&Object.ReferenceEquals(state,activeDocument)&&Object.ReferenceEquals(editor,source)&&Object.ReferenceEquals(document,source.Document);}
 
 // The save conversion wrote its file: record the one-step mode entry now, exactly where an
 // ordinary toggle records it, and forget the rollback snapshot.
@@ -128,6 +232,8 @@ void FinishSaveConversion(DocumentTab state){
     /* The tab's own history, not the active tab's: a switch is not expected between the conversion
        and its write, but the entry belongs to the tab the conversion was committed to. */
     state.History.Record(before,after,beforeMode,!beforeMode);
+    state.History.SealTypingRun();
+    state.History.MarkSaved();
     /* The save wrote before this entry existed, so the undo button's state from that pass did not
        see it; the ordinary toggle records before its Render and refreshes it there. */
     if(state==activeDocument)UpdateUndoRedoTools();

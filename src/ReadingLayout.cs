@@ -17,7 +17,7 @@ public partial class MainWindow {
     }
     /* Basic mode keeps every line formatted; Live view reveals the caret and selection lines. Both use
        the same editor and buffer. 11-01 user: the item sits with the other display toggles (다크 모드 /
-       집중 모드 / 타자기 모드), not under 줄 간격, and keeps the name the user knows ("라이브 보기").
+       집중 모드 / 타자기 모드), not under 줄 간격, and keeps the name the user knows ("Markdown 라이브 미리보기").
        The panel toggles (목차 / 제목 단계 표시 / 자동 줄바꿈) form their own group above (user, 2026-11-09). */
     void BuildLiveViewItem(MenuItem view){
         liveModeMenu=new MenuItem {Header="Markdown 라이브 미리보기",IsCheckable=true,IsChecked=!hideMarkers,ToolTip="커서가 있는 줄만 원문으로 보여 줍니다."};

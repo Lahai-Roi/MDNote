@@ -70,7 +70,7 @@ internal static class SyntaxComboProbe {
             check("exception", false, ex.ToString().Replace('\r',' ').Replace('\n',' '));
         } finally {
             if (window != null) {
-                try { Set(window, "documentOperationBusy", false); Set(window, "saved", Prop<string>(window, "text")); Set(window, "recoveredDocument", false); window.Close(); }
+                try { Set(window, "documentOperationBusy", false); Set(window, "saved", Prop<string>(window, "text")); Set(window, "savedTextMode", Prop<bool>(window, "PlainText")); Set(window, "recoveredDocument", false); window.Close(); }
                 catch (Exception ex) { check("close", false, ex.Message.Replace('\r',' ').Replace('\n',' ')); }
             }
             Static("hideMarkers", oldHide);
@@ -1444,10 +1444,17 @@ internal static class SyntaxComboProbe {
             fenceCutCopy = source.SelectedText;
         };
         ExecutedRoutedEventArgs fenceCutArgs = CommandArguments(ApplicationCommands.Cut);
-        MethodInfo fenceCut = typeof(MarkdownLivePreview.Session).GetMethod("HiddenMarkerDelete", Members);
+        MethodInfo fenceCut = typeof(MarkdownLivePreview.Session).GetMethod("GuardedCommandExecuted", Members);
         CommandManager.AddPreviewExecutedHandler(source.TextArea, fenceCopyCapture);
+        // 11-29: every cut writes through MainWindow.TryCopySelectionForCut; capture its DataObject there.
+        Func<System.Windows.DataObject, bool> previousCutWriter = MainWindow.CutClipboardWriterHook;
+        MainWindow.CutClipboardWriterHook = delegate(System.Windows.DataObject data) {
+            string copied = data.GetData(System.Windows.DataFormats.UnicodeText) as string;
+            fenceCutCopy = copied == null ? null : copied.Replace("\r\n", "\n");
+            return true;
+        };
         try { fenceCut.Invoke(Session(window), new object[] { source.TextArea, fenceCutArgs }); }
-        finally { CommandManager.RemovePreviewExecutedHandler(source.TextArea, fenceCopyCapture); }
+        finally { MainWindow.CutClipboardWriterHook = previousCutWriter; CommandManager.RemovePreviewExecutedHandler(source.TextArea, fenceCopyCapture); }
         check("Cut over a lone hidden fence takes both fences and copies only the selection",
             fenceCutArgs.Handled && source.Document.Text == unFencedBlock &&
             fenceCutCopy == fencedBlock.Substring(fenceOpenStart, fenceOpenLength),
@@ -1457,7 +1464,7 @@ internal static class SyntaxComboProbe {
         source.Select(fenceOpenStart, fenceOpenLength);
         Pump();
         ExecutedRoutedEventArgs fencePasteArgs = CommandArguments(ApplicationCommands.Paste);
-        MethodInfo fencePaste = typeof(MarkdownLivePreview.Session).GetMethod("HiddenPasteWiden", Members);
+        MethodInfo fencePaste = typeof(MarkdownLivePreview.Session).GetMethod("GuardedCommandExecuted", Members);
         fencePaste.Invoke(Session(window), new object[] { source.TextArea, fencePasteArgs });
         check("the paste command over a lone hidden fence is swallowed",
             fencePasteArgs.Handled && source.Document.Text == fencedBlock,

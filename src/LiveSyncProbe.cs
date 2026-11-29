@@ -123,7 +123,7 @@ internal static class LiveSyncProbe {
             System.Threading.SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(Dispatcher.CurrentDispatcher));
             try{
                 j=OpenWindow(fileConvertTxt);
-                WaitFor((System.Threading.Tasks.Task)Invoke(j,"ConvertTextModeAsync",System.Threading.CancellationToken.None),60000);
+                WaitFor((System.Threading.Tasks.Task)Invoke(j,"ConvertTextModeAsync",System.Threading.CancellationToken.None,null,null),60000);
                 Invoke(j,"CancelFileOpen");
                 string convertedText=ReadProperty<string>(j,"text");
                 check("large txt conversion keeps the live surface",ReadProperty<bool>(j,"CodeMode")&&ShowsSource(j)&&!ReadProperty<bool>(j,"PlainText")&&convertedText.IndexOf("&#35; Generated large document",StringComparison.Ordinal)==0,
@@ -160,11 +160,11 @@ internal static class LiveSyncProbe {
         }catch(Exception ex){check("exception",false,ex.ToString().Replace('\r',' ').Replace('\n',' '));}
         finally{
             foreach(var window in new[]{huge,readLive,iTxt,saveTxt,tabsBasic,tabs,k,j,h,g,f,e,d,c,b,a})if(window!=null){
-                try{WriteField(window,"documentOperationBusy",false);WriteField(window,"saved",ReadProperty<string>(window,"text"));window.Close();}
+                try{WriteField(window,"documentOperationBusy",false);WriteField(window,"saved",ReadProperty<string>(window,"text"));WriteField(window,"savedTextMode",ReadProperty<bool>(window,"PlainText"));window.Close();}
                 catch(Exception ex){check("close",false,ex.Message.Replace('\r',' ').Replace('\n',' '));}
             }
             foreach(var window in detached)if(window!=null){
-                try{WriteField(window,"documentOperationBusy",false);WriteField(window,"saved",ReadProperty<string>(window,"text"));window.Close();}
+                try{WriteField(window,"documentOperationBusy",false);WriteField(window,"saved",ReadProperty<string>(window,"text"));WriteField(window,"savedTextMode",ReadProperty<bool>(window,"PlainText"));window.Close();}
                 catch(Exception ex){check("close",false,ex.Message.Replace('\r',' ').Replace('\n',' '));}
             }
             WriteStatic("hideMarkers",oldHide);Program.IsSelfTest=oldSelfTest;
@@ -177,14 +177,14 @@ internal static class LiveSyncProbe {
     static MainWindow OpenWindow(string file){
         var window=new MainWindow {ShowInTaskbar=false,ShowActivated=false,Width=900,Height=700};
         try{window.Show();window.Left=-20000;Invoke(window,"LoadFileCore",file);window.SetMode(true);return window;}
-        catch{WriteField(window,"saved",ReadProperty<string>(window,"text"));window.Close();throw;}
+        catch{WriteField(window,"saved",ReadProperty<string>(window,"text"));WriteField(window,"savedTextMode",ReadProperty<bool>(window,"PlainText"));window.Close();throw;}
     }
     // A window that keeps the loaded file in read mode: a large Markdown body then takes the live
     // read surface without asking.
     static MainWindow OpenReadWindow(string file){
         var window=new MainWindow {ShowInTaskbar=false,ShowActivated=false,Width=900,Height=700};
         try{window.Show();window.Left=-20000;Invoke(window,"LoadFileCore",file);return window;}
-        catch{WriteField(window,"saved",ReadProperty<string>(window,"text"));window.Close();throw;}
+        catch{WriteField(window,"saved",ReadProperty<string>(window,"text"));WriteField(window,"savedTextMode",ReadProperty<bool>(window,"PlainText"));window.Close();throw;}
     }
     // A window that loads the file through the app's always-editing path (the Edit menu's
     // "항상 수정 기능 활성화"), which is the open that still asks the large-document question.
@@ -196,7 +196,7 @@ internal static class LiveSyncProbe {
             window=new MainWindow {ShowInTaskbar=false,ShowActivated=false,Width=900,Height=700};
             window.Show();window.Left=-20000;Invoke(window,"LoadFileCore",file);window.SetMode(true);return window;
         }
-        catch{WriteField(window,"saved",ReadProperty<string>(window,"text"));window.Close();throw;}
+        catch{WriteField(window,"saved",ReadProperty<string>(window,"text"));WriteField(window,"savedTextMode",ReadProperty<bool>(window,"PlainText"));window.Close();throw;}
         finally{WriteStatic("alwaysEditing",previous);}
     }
     // Generated Markdown of at least `length` characters for the large-document guard cases.
@@ -448,7 +448,7 @@ internal static class NoRevealWindowProbe {
         }catch(Exception ex){check("exception",false,ex.ToString().Replace('\r',' ').Replace('\n',' '));}
         finally{
             if(window!=null){
-                try{WndSet(window,"documentOperationBusy",false);WndSet(window,"saved",WndProperty<string>(window,"text"));WndSet(window,"recoveredDocument",false);window.Close();}
+                try{WndSet(window,"documentOperationBusy",false);WndSet(window,"saved",WndProperty<string>(window,"text"));WndSet(window,"savedTextMode",WndProperty<bool>(window,"PlainText"));WndSet(window,"recoveredDocument",false);window.Close();}
                 catch(Exception ex){check("close",false,ex.Message.Replace('\r',' ').Replace('\n',' '));}
             }
             WndStatic("hideMarkers",oldHide);

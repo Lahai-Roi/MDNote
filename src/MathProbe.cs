@@ -146,6 +146,7 @@ static class MathProbe {
             // 1. A document without math never loads WpfMath (4,000,000 characters, "$" lookalikes included).
             Check("0 start: WpfMath not loaded", !Loaded("WpfMath") && !Loaded("XamlMath.Shared"), null);
             BigDocumentCase();
+            Check("0 big document without code fences: the compiled code-token regex was not built", !Markdown.CodeTokensBuilt, null);
             SyntaxCases();
             RenderCases();
             CaretCases();
@@ -154,6 +155,7 @@ static class MathProbe {
             NavigationCases();
             ScrollCases();
             TypingCases();
+            IdleEvictionCase();
             ThemeAndShots();
             PrintCases();
             TableCase();
@@ -547,6 +549,23 @@ static class MathProbe {
                     "elements=" + MathElements(env, 3) + " (rendered before: " + rendered + ")");
             }
         }
+    }
+
+    // 2.6.0: a touched interval keeps the parse/render caches, an untouched one empties them, and the next draw rebuilds.
+    static void IdleEvictionCase() {
+        MathRender.ClearCaches();
+        MathRender.Get("a^2+b^2", false, 16, Brushes.Black, "Segoe UI");
+        int cached = MathRender.CachedVisuals;
+        bool armed = MathRender.Idle.Armed;
+        bool busyKept = !MathRender.Idle.CheckNow() && MathRender.CachedVisuals == cached;
+        int evictions = IdleEviction.DiagEvictions;
+        bool evicted = MathRender.Idle.CheckNow();
+        int after = MathRender.CachedVisuals;
+        long renders = MathRender.DiagRenders;
+        MathRender.Get("a^2+b^2", false, 16, Brushes.Black, "Segoe UI");
+        Check("7 idle: touched interval keeps the cache, untouched one empties it, the next draw rebuilds",
+            cached == 1 && armed && busyKept && evicted && after == 0 && IdleEviction.DiagEvictions == evictions + 1 && MathRender.DiagRenders == renders + 1 && MathRender.CachedVisuals == 1,
+            "cached=" + cached + " armed=" + armed + " busyKept=" + busyKept + " evicted=" + evicted + " after=" + after + " renders +" + (MathRender.DiagRenders - renders));
     }
 
     const string SampleDocument =

@@ -40,11 +40,10 @@ public partial class MainWindow {
     void SetupAutoUpdateCheck(){Loaded+=delegate{UpdateChecker.ScheduleAuto(this);};}
     void SetAutoUpdateCheck(bool value){
         autoUpdateCheck=value;if(autoUpdateToggle!=null)autoUpdateToggle.IsChecked=value;
-        var application=Application.Current;
-        if(application!=null)foreach(Window window in application.Windows){
-            var other=window as MainWindow;
-            if(other!=null&&!Object.ReferenceEquals(other,this)&&other.autoUpdateToggle!=null)other.autoUpdateToggle.IsChecked=value;
-        }
+        SyncOtherWindowPreferences(delegate(MainWindow other){
+            if(other.autoUpdateToggle!=null)other.autoUpdateToggle.IsChecked=value;
+            if(other.savedPreferences!=null){other.savedPreferences.AutoUpdateChoice=autoUpdateChoice;other.lastPreferences=null;}
+        });
         SavePreferences();
     }
     internal void SaveUpdatePreferences(){SavePreferences();}
@@ -137,11 +136,10 @@ public partial class MainWindow {
         if(on)skippedUpdateVersion=version;
         else if(skippedUpdateVersion==version)skippedUpdateVersion="";
         try{SaveUpdatePreferences();}catch(Exception){}
-        var application=Application.Current;
-        if(application!=null)foreach(Window window in application.Windows){
-            var other=window as MainWindow;
-            if(other!=null&&!Object.ReferenceEquals(other,this)&&other.updateStripVersion==version)other.SetUpdateStripSkipBox(on);
-        }
+        SyncOtherWindowPreferences(delegate(MainWindow other){
+            if(other.updateStripVersion==version)other.SetUpdateStripSkipBox(on);
+            if(other.savedPreferences!=null){other.savedPreferences.SkippedUpdateVersion=skippedUpdateVersion;other.lastPreferences=null;}
+        });
     }
     void ClickUpdateStripDetails(Version current,Version latest,string url){UpdateChecker.ShowDetails(this,current,latest,url);}
     /* Probe entry points: the same code the two controls run. */
@@ -270,6 +268,7 @@ static class UpdateChecker {
             /* The attempt itself is recorded, success or not (the date no longer limits the next launch). */
             MainWindow.updateCheckedDate=today;
             try{window.SaveUpdatePreferences();}catch(Exception){}
+            window.SyncOtherWindowBaselines(delegate(ViewPreferences baseline){baseline.UpdateCheckedDate=today;});
             Start(window,true);
         }catch(Exception){Completed++;}
     }
@@ -384,7 +383,7 @@ static class UpdateChecker {
         Action<Window> shownHook=DialogShownHook;
         if(shownHook!=null)dialog.ContentRendered+=delegate{try{shownHook(dialog);}catch(Exception){}};
         window.UpdateDialogOpening();
-        try{dialog.ShowDialog();}finally{window.UpdateDialogClosed();}
+        try{window.RunModalDialog(delegate{dialog.ShowDialog();});}finally{window.UpdateDialogClosed();}
         return first;
     }
 }

@@ -760,7 +760,7 @@ internal sealed class ChromeInkConverter : IMultiValueConverter {
         int width=Math.Max(1,(int)Math.Ceiling(formatted.WidthIncludingTrailingWhitespace)+8),height=Math.Max(1,(int)Math.Ceiling(formatted.Height)+8);
         var bitmap=new System.Windows.Media.Imaging.RenderTargetBitmap(width,height,96,96,PixelFormats.Pbgra32);bitmap.Render(visual);var pixels=new byte[width*height*4];bitmap.CopyPixels(pixels,width*4,0);int top=height,bottom=-1;
         for(int y=0;y<height;y++)for(int x=0;x<width;x++)if(pixels[(y*width+x)*4+3]>=64){top=Math.Min(top,y);bottom=Math.Max(bottom,y);}
-        Rect ink=formatted.BuildGeometry(new Point()).Bounds;centre=bottom<top?ink.Top+ink.Height/2:(top+bottom+1)/2.0-4;
+        if(bottom<top){Rect ink=formatted.BuildGeometry(new Point()).Bounds;centre=ink.Top+ink.Height/2;}else centre=(top+bottom+1)/2.0-4;/* 2.6.0: the geometry is only the fallback for a caption with no raster ink */
         if(centres.Count>=256)centres.Clear();centres[key]=centre;return centre;
     }
     public object Convert(object[] values,Type targetType,object parameter,System.Globalization.CultureInfo culture){

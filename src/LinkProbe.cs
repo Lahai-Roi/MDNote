@@ -247,10 +247,120 @@ public partial class MainWindow {
                 "line="+readCaret+"/"+koreanLine.LineNumber+", urls="+LinkProbeJoin(urls));
             check("live read mode keeps the fence copy menu",live.LiveCodeMenuAt(alphaLine.Offset)!=null,"readOnly="+anchorSession.Options.ReadOnly);
             anchorSession.LinkActivated-=capture;
+
+            // 2.6.0 R11 (#12): ScanSourceOutline / ScanTocEntries and OutlineFenceStart match MarkdownCodeMap block rules.
+            var preToc=ScanTocEntries("<pre>\n# Not Pre\n```\n</pre>\n\n# Real Pre\n");
+            check("r11 outline skips # and ``` inside <pre>",preToc.Count==1&&preToc[0].Title=="Real Pre","count="+preToc.Count+(preToc.Count>0?", first="+preToc[0].Title:""));
+            var tableToc=ScanTocEntries("<table>\n<tr><td>\n# Not Table\n```\nNot Setext\n===\n</td></tr>\n</table>\n\n# Real Table\n");
+            check("r11 outline skips #/setext/``` inside <table>",tableToc.Count==1&&tableToc[0].Title=="Real Table","count="+tableToc.Count+(tableToc.Count>0?", first="+tableToc[0].Title:""));
+            var mathToc=ScanTocEntries("$$\n# Not Math\n```\nNot Setext\n===\n$$\n\n# Real Math\n");
+            check("r11 outline skips #/setext/``` inside $$ math",mathToc.Count==1&&mathToc[0].Title=="Real Math","count="+mathToc.Count+(mathToc.Count>0?", first="+mathToc[0].Title:""));
+            var fmToc=ScanTocEntries("---\nnote: |\n  ```\n# Not FM\n---\n\n# Real FM\n");
+            check("r11 outline skips # and ``` inside front matter",fmToc.Count==1&&fmToc[0].Title=="Real FM","count="+fmToc.Count+(fmToc.Count>0?", first="+fmToc[0].Title:""));
+            var inlineToc=ScanTocEntries("paragraph\n```foo```\n\n# Real Inline\n");
+            char fc;int fl;bool ftb;
+            check("r11 outline does not open fence on ```foo```",inlineToc.Count==1&&inlineToc[0].Title=="Real Inline"&&!MarkdownLivePreview.TryReadFence("```foo```".ToCharArray(),9,out fc,out fl,out ftb)&&MarkdownLivePreview.TryReadFence("```js".ToCharArray(),5,out fc,out fl,out ftb),"count="+inlineToc.Count);
+
+            // 2.6.0 R11 (#12): ScanAnchorOffsets / ScanDefinitionOffsets skip front matter, <pre>, <table> and $$ math.
+            string blocksFixture=
+                "---\n"+
+                "note: |\n"+
+                "  # Same Heading\n"+
+                "  # fm-only\n"+
+                "  [^f1]: fake-fm\n"+
+                "  ```\n"+
+                "---\n\n"+
+                "<pre>\n"+
+                "# Same Heading\n"+
+                "# pre-only\n"+
+                "[^f2]: fake-pre\n"+
+                "[^onlyfm]: fake\n"+
+                "```\n"+
+                "</pre>\n\n"+
+                "$$\n"+
+                "# Same Heading\n"+
+                "# math-only\n"+
+                "[^f3]: fake-math\n"+
+                "$$\n\n"+
+                "# Same Heading\n\n"+
+                "Body[^f1] [^f2] [^f3] [go](#same-heading)\n\n"+
+                "[^f1]: real-fm\n"+
+                "[^f2]: real-pre\n"+
+                "[^f3]: real-math\n";
+            string blocksFile=Path.Combine(outDir,"link-probe-blocks.md");
+            File.WriteAllText(blocksFile,blocksFixture,new UTF8Encoding(false));
+            live.LoadFileCore(blocksFile);LinkProbePump(live);
+            live.SetMode(true);LinkProbePump(live);
+            TextDocument blocksDoc=live.source.Document;
+            DocumentLine blocksBody=LinkProbeLineWith(blocksDoc,"Body[^f1]");
+            DocumentLine realHeading=null;
+            foreach(DocumentLine line in blocksDoc.Lines){
+                if(line.LineNumber>=20&&blocksDoc.GetText(line)=="# Same Heading"){realHeading=line;break;}
+            }
+            DocumentLine realF1=LinkProbeLineWith(blocksDoc,"[^f1]: real-fm");
+            DocumentLine realF2=LinkProbeLineWith(blocksDoc,"[^f2]: real-pre");
+            DocumentLine realF3=LinkProbeLineWith(blocksDoc,"[^f3]: real-math");
+            bool blocksReady=blocksBody!=null&&realHeading!=null&&realF1!=null&&realF2!=null&&realF3!=null;
+            check("r11 blocks link fixture ready",blocksReady,"heading="+(realHeading==null?0:realHeading.LineNumber));
+            if(blocksReady){
+                live.source.Select(blocksBody.Offset,0);
+                live.OpenLiveLink("#same-heading");LinkProbePump(live);
+                int anchorCaretLine=blocksDoc.GetLineByOffset(Math.Min(live.source.CaretIndex,blocksDoc.TextLength)).LineNumber;
+                check("r11 #anchor skips front matter/<pre>/$$ and hits real heading",anchorCaretLine==realHeading.LineNumber,"line="+anchorCaretLine+"/"+realHeading.LineNumber);
+
+                live.source.Select(blocksBody.Offset,0);
+                live.OpenLiveLink("#fm-only");live.OpenLiveLink("#pre-only");live.OpenLiveLink("#math-only");LinkProbePump(live);
+                int stayedAnchorLine=blocksDoc.GetLineByOffset(Math.Min(live.source.CaretIndex,blocksDoc.TextLength)).LineNumber;
+                check("r11 #anchor ignores headings inside front matter/<pre>/$$",stayedAnchorLine==blocksBody.LineNumber,"line="+stayedAnchorLine+"/"+blocksBody.LineNumber);
+
+                live.source.Select(blocksBody.Offset,0);
+                live.OpenLiveLink("#^f1");LinkProbePump(live);
+                int f1Line=blocksDoc.GetLineByOffset(Math.Min(live.source.CaretIndex,blocksDoc.TextLength)).LineNumber;
+                check("r11 footnote lookup skips [^f1]: inside front matter",f1Line==realF1.LineNumber,"line="+f1Line+"/"+realF1.LineNumber);
+
+                live.source.Select(blocksBody.Offset,0);
+                live.OpenLiveLink("#^f2");LinkProbePump(live);
+                int f2Line=blocksDoc.GetLineByOffset(Math.Min(live.source.CaretIndex,blocksDoc.TextLength)).LineNumber;
+                check("r11 footnote lookup skips [^f2]: inside <pre>",f2Line==realF2.LineNumber,"line="+f2Line+"/"+realF2.LineNumber);
+
+                live.source.Select(blocksBody.Offset,0);
+                live.OpenLiveLink("#^f3");LinkProbePump(live);
+                int f3Line=blocksDoc.GetLineByOffset(Math.Min(live.source.CaretIndex,blocksDoc.TextLength)).LineNumber;
+                check("r11 footnote lookup skips [^f3]: inside $$ math",f3Line==realF3.LineNumber,"line="+f3Line+"/"+realF3.LineNumber);
+            }
+
+            // 2.6.0 R12 (#8): editing a container boundary (<pre> -> <xpre> or $$ -> x$$) refreshes both [TOC] and Outline.
+            string preTocFixture="<pre>\n# Inside Pre Heading\n</pre>\n\n[TOC]\n";
+            string preTocFile=Path.Combine(outDir,"link-probe-outline-pre.md");
+            File.WriteAllText(preTocFile,preTocFixture,new UTF8Encoding(false));
+            live.LoadFileCore(preTocFile);LinkProbePump(live);
+            live.SetMode(true);LinkProbePump(live);
+            live.SetOutlinePanel(false);
+            LinkProbeWaitFor(live,delegate{return live.tocData!=null&&Object.ReferenceEquals(live.tocData.Document,live.source.Document);},1200);
+            int tocBefore=live.tocData==null? -1 : live.tocData.Entries.Length;
+            live.source.Document.Insert(1,"x");
+            LinkProbePump(live);
+            LinkProbeWaitFor(live,delegate{return live.tocData!=null&&Object.ReferenceEquals(live.tocData.Version,live.source.Document.Version)&&live.tocData.Entries.Length==1;},1500);
+            bool tocUpdatedAfterBreak=live.tocData!=null&&live.tocData.Entries.Length==1&&live.tocData.Entries[0].Title=="Inside Pre Heading";
+            check("r12 breaking <pre> refreshes [TOC] with outline panel closed",tocBefore==0&&tocUpdatedAfterBreak,
+                "before="+tocBefore+", after="+(live.tocData==null?-1:live.tocData.Entries.Length));
+
+            live.source.Document.Remove(1,1);
+            LinkProbePump(live);
+            live.SetOutlinePanel(true);LinkProbePump(live);
+            int outlineBefore=live.outline.Items.Count;
+            live.source.Document.Insert(1,"x");
+            LinkProbePump(live);
+            bool outlineUpdatedAfterBreak=live.outline.Items.Count==1;
+            live.source.Document.Remove(1,1);
+            LinkProbePump(live);
+            bool outlineUpdatedAfterRestore=live.outline.Items.Count==0;
+            check("r12 breaking and restoring <pre> refreshes open Outline panel",outlineBefore==0&&outlineUpdatedAfterBreak&&outlineUpdatedAfterRestore,
+                "before="+outlineBefore+", broken="+outlineUpdatedAfterBreak+", restored="+outlineUpdatedAfterRestore);
         }catch(Exception ex){all=false;exit=2;report.Append("EXCEPTION ").Append(ex).Append('\n');}
         finally {
             Markdown.LinkOpener=null;ProbeDefaults.Live=oldDefault;
-            if(live!=null){live.saved=live.text;live.Close();}
+            if(live!=null){live.saved=live.text;live.savedTextMode=live.PlainText;live.Close();}
         }
         if(all)exit=0;else if(exit==0)exit=1;
         report.Append(all?"\nResult: PASS\n":"\nResult: FAIL\n");
@@ -271,6 +381,14 @@ public partial class MainWindow {
         window.UpdateLayout();
         var main=window as MainWindow;
         if(main!=null&&main.source!=null)main.source.TextArea.TextView.EnsureVisualLines();
+    }
+    static void LinkProbeWaitFor(Window window,Func<bool> done,int timeoutMs){
+        var deadline=DateTime.UtcNow.AddMilliseconds(timeoutMs);
+        while(DateTime.UtcNow<deadline){
+            LinkProbePump(window);
+            if(done())return;
+            System.Threading.Thread.Sleep(15);
+        }
     }
     static bool LinkProbeNear(double value,double expected){return Math.Abs(value-expected)<0.01;}
     static Color LinkProbeColor(Brush brush){var solid=brush as SolidColorBrush;return solid==null?Colors.Transparent:solid.Color;}

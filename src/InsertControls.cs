@@ -150,17 +150,21 @@ namespace MDNote {public partial class MainWindow {
         if(level==0)caption.Inlines.Add(new Run(text){FontWeight=FontWeights.Normal});
         else{var word=new Run(text.Substring(0,text.Length-1)){FontWeight=HeadingWordWeight(level)};if(level>=5){word.FontFamily=HeadingLightWordFamily;word.FontWeight=FontWeights.Normal;}caption.Inlines.Add(word);/* 11-01: Malgun Gothic has only Semilight/Regular/Bold, so SemiBold (3) drew as Regular like 4; the level digit uses Segoe UI, whose six weights keep every level visibly different. */caption.Inlines.Add(new Run(text.Substring(text.Length-1)){FontWeight=HeadingNumberWeight(level),FontFamily=HeadingDigitFamilyFor(level)});}
         if(width>0)caption.Width=width;
-        var formatted=HeadingFormatted(text,level,size);Rect ink=formatted.BuildGeometry(new Point()).Bounds;if(!ink.IsEmpty)caption.RenderTransform=new TranslateTransform(0,formatted.Height/2-Ui.ChromeInkConverter.InkCentre(formatted,"heading|"+FontFamily.Source+"|"+level+"|"+size+"|"+text));
+        /* 2.6.0: whether the text has any ink is a pure function of the key, so the geometry is built once per key instead of on every caption rebuild (InkCentre builds it again only on its own cache miss). */
+        var formatted=HeadingFormatted(text,level,size);string inkKey="heading|"+FontFamily.Source+"|"+level+"|"+size+"|"+text;bool hasInk;
+        if(!headingInkKnown.TryGetValue(inkKey,out hasInk)){hasInk=!formatted.BuildGeometry(new Point()).Bounds.IsEmpty;if(headingInkKnown.Count>=256)headingInkKnown.Clear();headingInkKnown[inkKey]=hasInk;}
+        if(hasInk)caption.RenderTransform=new TranslateTransform(0,formatted.Height/2-Ui.ChromeInkConverter.InkCentre(formatted,inkKey));
         return caption;
     }
+    static readonly System.Collections.Generic.Dictionary<string,bool> headingInkKnown=new System.Collections.Generic.Dictionary<string,bool>();
     FormattedText HeadingFormatted(string text,int level,double size){var face=new Typeface(FontFamily,FontStyles.Normal,HeadingWordWeight(level),FontStretches.Normal);var formatted=new FormattedText(text,System.Globalization.CultureInfo.InvariantCulture,FlowDirection.LeftToRight,face,size,Brushes.Black,null,TextFormattingMode.Display,1.0);if(level>0)formatted.SetFontWeight(HeadingNumberWeight(level),text.Length-1,1);return formatted;}
     double HeadingTextWidth(string text,int level,double size){return HeadingFormatted(text,level,size).WidthIncludingTrailingWhitespace;}
     void BuildParagraphControls(StackPanel styleGroup,StackPanel listGroup,StackPanel blockGroup){
-        headingMenu=new ContextMenu();SetupButton(headingButton,"제목",delegate{int level=lastHeadingLevel;SetHeading(level);});headingButton.ToolTip="마지막 선택 제목 적용";var headingArrow=headingChevron=new Button {Focusable=false,ToolTip="제목 단계 선택"};headingHover=Ui.SplitButton(headingButton,headingArrow,28);headingHover.Margin=new Thickness(0);headingArrow.Click+=delegate{ShowDropdown(headingHover,headingMenu);};headingSlot=new Grid();headingSlot.Children.Add(headingHover);styleGroup.Children.Add(headingSlot);UpdateHeadingCaption();
-        headingBodyItem=new MenuItem {Header=HeadingText(T("본문"),0,HeadingBodyMenuSize,0),IsCheckable=false};headingBodyItem.Click+=delegate{SetHeading(0);};headingMenu.Items.Add(headingBodyItem);headingMenu.Items.Add(new Separator());for(int i=1;i<=6;i++){int level=i;var item=new MenuItem {Header=HeadingText(HeadingName(i),i,HeadingMenuSizes[i-1],0),IsCheckable=false};item.Click+=delegate{lastHeadingLevel=level;UpdateHeadingCaption();SavePreferences();SetHeading(level);};headingButtons.Add(item);headingMenu.Items.Add(item);}
+        SetupButton(headingButton,"제목",delegate{int level=lastHeadingLevel;SetHeading(level);});headingButton.ToolTip="마지막 선택 제목 적용";var headingArrow=headingChevron=new Button {Focusable=false,ToolTip="제목 단계 선택"};headingHover=Ui.SplitButton(headingButton,headingArrow,28);headingHover.Margin=new Thickness(0);headingArrow.Click+=delegate{EnsureHeadingMenuBuilt();ShowDropdown(headingHover,headingMenu);};headingSlot=new Grid();headingSlot.Children.Add(headingHover);styleGroup.Children.Add(headingSlot);UpdateHeadingCaption();
+        headingBodyItem=new MenuItem {IsCheckable=false};headingBodyItem.Click+=delegate{SetHeading(0);};for(int i=1;i<=6;i++){int level=i;var item=new MenuItem {IsCheckable=false};item.Click+=delegate{lastHeadingLevel=level;UpdateHeadingCaption();SavePreferences();SetHeading(level);};headingButtons.Add(item);}
         SetupButton(listButton,"• 목록",ApplyLastList);listButton.Width=Double.NaN;listButton.ToolTip="마지막 선택 목록 적용";var arrow=listChevron=new Button {Focusable=false,ToolTip="목록 종류 선택"};var choices=new ContextMenu();foreach(bool number in new bool[]{false,true}){bool selectedNumber=number;var option=new MenuItem();if(number)listNumberMenuItem=option;else listBulletMenuItem=option;option.Click+=delegate{numberedList=selectedNumber;UpdateListCaption();SavePreferences();ApplyLastList();};choices.Items.Add(option);}/* Headers come from UpdateListCaption: a "· " / "1. " prefix plus the translated list name, so the dropdown reads as a list sample. */arrow.Click+=delegate{ShowDropdown(listHover,choices);};listHover=Ui.SplitButton(listButton,arrow,28);/* user 2026-10-28: same gap to the next icon as the other dropdowns */listHover.Margin=new Thickness(0,0,7,0);listGroup.Children.Add(listHover);UpdateListCaption();
         SetupButton(taskButton,"체크",ToggleTaskList);taskButton.Content=Ui.GridIcon("check");taskButton.ToolTip="체크리스트 삽입";listGroup.Children.Add(taskButton);/* user 2026-10-28: label buttons get the same visual gap as icon buttons */listGroup.Children.Add(new Border {Width=8});
-        SetupButton(quoteButton,"인용",Quote);if(!translations.ContainsKey("인용"))translations["인용"]=new[]{"Quote","引用","引用","引用"};quoteButton.Content=Ui.GridIcon("quote");quoteButton.ToolTip="인용문 켜기/끄기";listGroup.Children.Add(quoteButton);SetupButton(blockButton,"코드",ToggleCodeBlock);blockButton.Content=Ui.GridIcon("code");blockButton.ToolTip="코드 블록 삽입";blockGroup.Children.Add(blockButton);blockGroup.Children.Add(new Border {Width=8});SetupButton(ruleButton,"구분",delegate{InsertMarkdownBlock("---");});ruleButton.Content=Ui.GridIcon("rule");ruleButton.ToolTip="구분선 삽입";blockGroup.Children.Add(ruleButton);
+        SetupButton(quoteButton,"인용",Quote);quoteButton.Content=Ui.GridIcon("quote");quoteButton.ToolTip="인용문 켜기/끄기";listGroup.Children.Add(quoteButton);SetupButton(blockButton,"코드",ToggleCodeBlock);blockButton.Content=Ui.GridIcon("code");blockButton.ToolTip="코드 블록 삽입";blockGroup.Children.Add(blockButton);blockGroup.Children.Add(new Border {Width=8});SetupButton(ruleButton,"구분",delegate{InsertMarkdownBlock("---");});ruleButton.Content=Ui.GridIcon("rule");ruleButton.ToolTip="구분선 삽입";blockGroup.Children.Add(ruleButton);
         headingButton.FontSize=Ui.LabelSize;listButton.FontSize=Ui.LabelSize;foreach(StackPanel panel in new StackPanel[]{listGroup,blockGroup})foreach(UIElement child in panel.Children){formatControls.Add(child);var button=child as Button;if(button!=null){button.FontSize=Ui.LabelSize;button.Padding=new Thickness(5,1,5,1);button.Margin=new Thickness(Ui.ButtonGap,0,Ui.ButtonGap,0);}}
     }
     // b38 (Docs wording): the closed dropdown reads "본문" or "제목 N" for the caret paragraph (the last chosen level while the live view cannot tell); the list shows the same names.
@@ -178,7 +182,26 @@ namespace MDNote {public partial class MainWindow {
     /* b45: one 4 px padded hover surface; both hit targets remain independent, centred together in a stable slot. */
     Grid headingSlot;ContentControl headingHover,listHover,saveHover,colorHover;Button headingChevron,listChevron,saveMain,saveChevron;
     void SizeHeadingSlot(){if(headingSlot!=null)headingSlot.Width=HeadingCaptionWidth()+headingButton.Padding.Left+headingButton.Padding.Right+Ui.SplitArrowWidth+5;} /* b50: slot = widest caption + main padding + arrow segment + 1px divider + 4px hover-surface left padding; constant across levels */
-    void UpdateHeadingCaption(){headingButton.Content=HeadingCaptionBlock(HeadingCaptionLevel());SizeHeadingSlot();if(headingBodyItem!=null)headingBodyItem.Header=HeadingText(T("본문"),0,HeadingBodyMenuSize,0);for(int i=0;i<headingButtons.Count;i++)headingButtons[i].Header=HeadingText(HeadingName(i+1),i+1,HeadingMenuSizes[i],0);/* X29: Theme() ends here, so the menu bar takes the new chrome without waiting for the first click */RefreshMenuBarSkin();}
+    void EnsureHeadingMenuBuilt(){
+        if(headingMenu!=null)return;
+        headingMenu=new ContextMenu();
+        if(headingBodyItem!=null)headingMenu.Items.Add(headingBodyItem);
+        headingMenu.Items.Add(new Separator());
+        for(int i=0;i<headingButtons.Count;i++)headingMenu.Items.Add(headingButtons[i]);
+        UpdateHeadingMenuHeaders();
+        Ui.ToolbarText(headingMenu,FontFamily);
+    }
+    /* 2.6.0: UpdateHeadingCaption runs on every caret move between paragraph kinds, and each call used to rebuild all seven menu captions (TextBlock,
+       FormattedText, ink geometry). What they show is fixed by the chrome font and the translated words, so a rebuild is only needed when one of
+       those changed (first build, language switch). Theme does not matter: the captions carry no brush of their own. */
+    string headingMenuSignature;
+    void UpdateHeadingMenuHeaders(){
+        if(headingMenu==null)return;
+        string signature=FontFamily.Source+"|"+T("본문")+"|"+T("제목");if(signature==headingMenuSignature)return;headingMenuSignature=signature;
+        if(headingBodyItem!=null)headingBodyItem.Header=HeadingText(T("본문"),0,HeadingBodyMenuSize,0);
+        for(int i=0;i<headingButtons.Count;i++)headingButtons[i].Header=HeadingText(HeadingName(i+1),i+1,HeadingMenuSizes[i],0);
+    }
+    void UpdateHeadingCaption(){headingButton.Content=HeadingCaptionBlock(HeadingCaptionLevel());SizeHeadingSlot();UpdateHeadingMenuHeaders();/* X29: Theme() ends here, so the menu bar takes the new chrome without waiting for the first click */RefreshMenuBarSkin();}
     /* b55: the caption slot is measured from the translated caption with the same Display metrics the label is
        painted with. The b39/b52 rule measured the Ideal advance and then took 5 px back, which is 2-3 px short of
        the painted ink: English "List" lost the right side of its t, and 목록/列表 lost the last stroke's edge. The
@@ -271,9 +294,12 @@ namespace MDNote {public partial class MainWindow {
            reached the buttons and every tooltip waited the system hover time. The type default is changed once instead. */
         if(!tooltipDelayDefaults){tooltipDelayDefaults=true;ToolTipService.InitialShowDelayProperty.OverrideMetadata(typeof(FrameworkElement),new FrameworkPropertyMetadata(250));ToolTipService.BetweenShowDelayProperty.OverrideMetadata(typeof(FrameworkElement),new FrameworkPropertyMetadata(0));}
         LabelButton(taskButton,"check","체크");LabelButton(quoteButton,"quote","인용");LabelButton(ruleButton,"rule","구분");LabelButton(blockButton,"code","코드");markButton.Content=null;markButton.Content=Ui.GridIcon("highlight");markButton.Width=Double.NaN;StyleBarButton(markButton,true);markButton.Padding=new Thickness(0);BindShortcutTip(markButton,"mark","형광펜","Ctrl+Shift+H");codeButton.Content=null;codeButton.Content=Ui.InlineCodeIcon();codeButton.Width=Double.NaN;StyleBarButton(codeButton,true);codeButton.Padding=new Thickness(0);BindShortcutTip(codeButton,"inline","인라인 코드",null);
-        var tagWatch=System.ComponentModel.DependencyPropertyDescriptor.FromProperty(FrameworkElement.TagProperty,typeof(Button));tagWatch.AddValueChanged(headingButton,delegate{UpdateHeadingCaption();});
+        /* 2.6.0: the descriptor tables are static and hold the handler (and so this window) strongly, so every handler is removed again on Closed (like `sizes` in the constructor). */
+        EventHandler captionWatch=delegate{UpdateHeadingCaption();};
+        var tagWatch=System.ComponentModel.DependencyPropertyDescriptor.FromProperty(FrameworkElement.TagProperty,typeof(Button));tagWatch.AddValueChanged(headingButton,captionWatch);
         var checkWatch=System.ComponentModel.DependencyPropertyDescriptor.FromProperty(MenuItem.IsCheckedProperty,typeof(MenuItem));
-        for(int i=0;i<headingButtons.Count;i++){checkWatch.AddValueChanged(headingButtons[i],delegate{UpdateHeadingCaption();});BindShortcutTip(headingButtons[i],"h"+(i+1),"제목 "+(i+1),null);}
+        for(int i=0;i<headingButtons.Count;i++){checkWatch.AddValueChanged(headingButtons[i],captionWatch);BindShortcutTip(headingButtons[i],"h"+(i+1),"제목 "+(i+1),null);}
+        Closed+=delegate{tagWatch.RemoveValueChanged(headingButton,captionWatch);for(int i=0;i<headingButtons.Count;i++)checkWatch.RemoveValueChanged(headingButtons[i],captionWatch);};
         if(headingBodyItem!=null)BindShortcutTip(headingBodyItem,"paragraph","본문",null);
         headingButton.BorderThickness=new Thickness(0);headingButton.Padding=new Thickness(0,0,4,0);headingButton.Margin=new Thickness(0);headingChevron.BorderThickness=new Thickness(0);headingChevron.Padding=new Thickness(0);headingChevron.Margin=new Thickness(0);listButton.Padding=new Thickness(0,0,4,0);UpdateHeadingCaption();UpdateListCaption();RefreshSizeBox();
         var sizeTexts=new System.Collections.Generic.List<string>();foreach(object entry in sizes.Items)sizeTexts.Add(Convert.ToString(entry));sizes.Width=CaptionWidth(sizes,sizes.FontWeight,sizeTexts.ToArray())+20;/* b52: text box margins 2+14, padding 1+1, plus the 14 px arrow segment */
@@ -283,7 +309,7 @@ namespace MDNote {public partial class MainWindow {
            save split and its menu, so the shared rule is applied here, in the pass that runs after every bar exists
            (the arrows are already laid out, and the rule reads nothing but the pair). */
         if(saveHover!=null&&saveMenu!=null)Ui.Dropdown(saveHover,saveMenu);
-        Ui.ToolbarText(topMenu);Ui.ToolbarText(documentTabs);Ui.ToolbarText(ribbonHost);Ui.ToolbarText(tableToolsHost);Ui.ToolbarText(searchHost);Ui.ToolbarText(statusBar);Ui.ToolbarText(saveMenu);Ui.ToolbarText(headingMenu);if(colorPopup.Child!=null)Ui.ToolbarText(colorPopup.Child);
+        Ui.ToolbarText(topMenu);Ui.ToolbarText(documentTabs);Ui.ToolbarText(ribbonHost);if(tableToolsBuilt)Ui.ToolbarText(tableToolsHost);if(searchBuilt)Ui.ToolbarText(searchHost);Ui.ToolbarText(statusBar);Ui.ToolbarText(saveMenu);if(headingMenu!=null)Ui.ToolbarText(headingMenu);if(colorPopup.Child!=null)Ui.ToolbarText(colorPopup.Child);
         var previewHost=preview.Parent as Border;if(previewHost!=null)previewHost.Padding=new Thickness(0,4,Ui.RightEdge,4);/* border edge = hover-box edge of the outline and close buttons */
         SetupStateTooltips();
         InstallToolbarOverflow();

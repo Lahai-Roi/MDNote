@@ -26,11 +26,12 @@ public partial class MainWindow {
     readonly Grid outlineBody=new Grid();
     TextBlock outlineTabText,filesTabText;
     bool outlinePanelOpen,outlineFilesTab;
-    Button outlineButton;MenuItem outlineMenuToggle;
+    Button outlineTabButton,filesTabButton;
+    Button outlineButton;MenuItem outlineMenuToggle;TextBlock outlineButtonLabel;
     readonly System.Windows.Controls.Primitives.Thumb outlineGrip=new System.Windows.Controls.Primitives.Thumb {Width=5,Cursor=System.Windows.Input.Cursors.SizeWE,Visibility=Visibility.Collapsed};
     string outlineSignature;double outlineDragWidth;Style outlineRowStyle;
     void BuildOutline(DockPanel top){
-        outlineButton=CommandIcon("find","아웃라인 열기/닫기",delegate{SetOutlinePanel(outline.Visibility!=Visibility.Visible);});
+        outlineButton=CommandIcon("find","목차 열기/닫기",delegate{SetOutlinePanel(outline.Visibility!=Visibility.Visible);});
         /* 2026-11-09 (user): the outline was an unlabelled 22 px square at the far right, so nobody
            found it. It now wears the same quiet outlined chrome as the 원문 toggle, icon then the
            목차 label (translated through Localization), and the shared overflow pass may shrink it to
@@ -38,14 +39,14 @@ public partial class MainWindow {
         outlineButton.Style=(Style)Resources["FormatViewButton"];
         outlineButton.ClearValue(FrameworkElement.WidthProperty);outlineButton.ClearValue(FrameworkElement.MinWidthProperty);outlineButton.ClearValue(FrameworkElement.HeightProperty);outlineButton.ClearValue(FrameworkElement.MinHeightProperty);outlineButton.ClearValue(Control.PaddingProperty);
         var outlineGlyph=Ui.OutlineIcon();outlineGlyph.Margin=new Thickness(0,0,5,0);outlineGlyph.Tag=outlineGlyph.Margin;/* Ui.CompactToggleLabel restores this on the wide layout. VM pixels (11-09): 16 + 5 = the braces' 17 + 4, labels start on the same column and the two marks share a centre *//* the 원문 glyph's own 4 px gap */outlineButton.UseLayoutRounding=true;outlineButton.SnapsToDevicePixels=true;/* 11-09: the centred 22 px button sat on a half pixel in the top bar and its 1 px outline blurred over two rows *//* 2026-11-09 (user): the old -2 px nudge is gone; VerticalAlignment=Center puts the glyph's centre on the 목차 label's centre, the same alignment the 원문 glyph uses */outlineGlyph.VerticalAlignment=VerticalAlignment.Center;
-        var outlineRow=new StackPanel {Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center};outlineRow.Children.Add(outlineGlyph);outlineRow.Children.Add(new TextBlock {Text="목차",VerticalAlignment=VerticalAlignment.Center});
+        var outlineRow=new StackPanel {Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center};outlineRow.Children.Add(outlineGlyph);outlineButtonLabel=new TextBlock {Text="목차",VerticalAlignment=VerticalAlignment.Center};outlineRow.Children.Add(outlineButtonLabel);
         outlineButton.Content=outlineRow;outlineButton.Margin=new Thickness(1,0,1,0);outlineButton.VerticalAlignment=VerticalAlignment.Center;outlineButton.HorizontalAlignment=HorizontalAlignment.Right;DockPanel.SetDock(outlineButton,Dock.Right);top.Children.Insert(0,outlineButton);
         outline.SetResourceReference(Control.BackgroundProperty,"Ribbon");outline.SetResourceReference(Control.ForegroundProperty,"Ink");outline.SetResourceReference(Control.BorderBrushProperty,"Line");outline.BorderThickness=new Thickness(0);outline.HorizontalAlignment=HorizontalAlignment.Left;
         /* The header is two equal text tabs over one Line rule; the selected one carries the body
            ink and the SemiBold weight, the other the Muted ink. Hover is a flat Hover fill (no pill,
            no underline, no segmented control - user decision). */
         var tabHeader=new Grid();tabHeader.ColumnDefinitions.Add(new ColumnDefinition());tabHeader.ColumnDefinitions.Add(new ColumnDefinition());
-        var outlineTab=PanelTabButton("목차",false);var filesTab=PanelTabButton("파일",true);Grid.SetColumn(filesTab,1);tabHeader.Children.Add(outlineTab);tabHeader.Children.Add(filesTab);
+        outlineTabButton=PanelTabButton("목차",false);filesTabButton=PanelTabButton("파일",true);Grid.SetColumn(filesTabButton,1);tabHeader.Children.Add(outlineTabButton);tabHeader.Children.Add(filesTabButton);
         var tabFrame=new Border {Child=tabHeader,BorderThickness=new Thickness(0,0,0,1)};tabFrame.SetResourceReference(Border.BorderBrushProperty,"Line");
         /* The host stays in the tree at width 0 while the panel is closed (see the IsVisibleChanged
            hook below), so outline.Visibility alone still answers "is the panel open". */
@@ -62,6 +63,7 @@ public partial class MainWindow {
     /* One path for the toolbar toggle, the View > 목차 menu item and F10: the panel, the button's
        active fill and the menu check always move together. */
     void SetOutlinePanel(bool show){
+        if(show&&PlainText)ForceFilesTabForText();
         outlinePanelOpen=show;
         outlineHost.Width=show?PanelWidth():0;
         outline.Visibility=show?Visibility.Visible:Visibility.Collapsed;
@@ -161,19 +163,37 @@ public partial class MainWindow {
        The button is disabled while TXT (there is nothing to list), and a panel that was open comes
        back open when the tab returns to Markdown. Closing it here also clears the items and cancels
        a pending scan (SourceOutline's IsVisibleChanged hook), so no empty frame is left behind. */
-    bool outlineSuspendedByTextMode;
+    /* Neon r5 K10: the 파일 tab lists .txt files too, so a TXT document must not take the whole panel with it (clicking a .txt
+       file closed the panel and the toggle stayed disabled until a .md tab came back). Only the headings go: the 목차 tab is
+       hidden and the panel shows 파일; the tab the reader had before comes back with the Markdown mode. */
+    bool outlineTabForcedByTextMode;
+    void ForceFilesTabForText(){
+        if(outlineTabButton!=null&&outlineTabButton.Visibility!=Visibility.Collapsed){outlineTabButton.Visibility=Visibility.Collapsed;if(filesTabButton!=null){Grid.SetColumn(filesTabButton,0);Grid.SetColumnSpan(filesTabButton,2);}}
+        if(outlineFilesTab)return;
+        outlineTabForcedByTextMode=true;
+        if(outlinePanelOpen)ShowOutlineTab(true);
+        else{outlineFilesTab=true;UpdateOutlineTabChrome();}
+    }
+    void RestoreOutlineTabForMarkdown(){
+        if(outlineTabButton!=null&&outlineTabButton.Visibility==Visibility.Collapsed){outlineTabButton.Visibility=Visibility.Visible;if(filesTabButton!=null){Grid.SetColumnSpan(filesTabButton,1);Grid.SetColumn(filesTabButton,1);}}
+        if(!outlineTabForcedByTextMode)return;
+        outlineTabForcedByTextMode=false;
+        if(!outlineFilesTab)return;
+        if(outlinePanelOpen)ShowOutlineTab(false);
+        else{outlineFilesTab=false;UpdateOutlineTabChrome();}
+    }
     void UpdateOutlineMode(){
         if(outlineButton==null)return;
         if(PlainText){
-            if(outline.Visibility==Visibility.Visible)outlineSuspendedByTextMode=true;
-            outline.Visibility=Visibility.Collapsed;Active(outlineButton,false);
-            if(outlineMenuToggle!=null){outlineMenuToggle.IsChecked=false;outlineMenuToggle.IsEnabled=false;}
-        }else{
-            if(outlineSuspendedByTextMode){outlineSuspendedByTextMode=false;SetOutlinePanel(true);}
-            if(outlineMenuToggle!=null){outlineMenuToggle.IsEnabled=true;outlineMenuToggle.IsChecked=outline.Visibility==Visibility.Visible;}
-        }
+            ForceFilesTabForText();
+            CancelSourceOutline();
+            if(outline.HasItems||outline.ItemsSource!=null)ClearOutlineItems();
+        }else RestoreOutlineTabForMarkdown();
+        if(outlineMenuToggle!=null){outlineMenuToggle.IsEnabled=true;outlineMenuToggle.IsChecked=outline.Visibility==Visibility.Visible;}
+        SyncOutlineButtonLabel();
         outlineButton.ToolTip=OutlineToggleTip();
-        outlineButton.IsEnabled=!PlainText;
+        outlineButton.IsEnabled=true;
+        Active(outlineButton,outline.Visibility==Visibility.Visible);
     }
     static IEnumerable<Paragraph> EnumerateParagraphs(BlockCollection blocks){foreach(Block block in blocks){var paragraph=block as Paragraph;if(paragraph!=null)yield return paragraph;else if(block is Section){foreach(var child in EnumerateParagraphs(((Section)block).Blocks))yield return child;}else if(block is System.Windows.Documents.List){foreach(ListItem item in ((System.Windows.Documents.List)block).ListItems)foreach(var child in EnumerateParagraphs(item.Blocks))yield return child;}}}
     void RefreshSourceOutline(){RefreshSmallSourceOutline();}
@@ -189,7 +209,16 @@ public partial class MainWindow {
        the state wording (with the outline key read from the current F-key assignment). */
     string EditToggleTip(){return T(editing?"수정 모드 끄기: 읽기 모드로 전환합니다. (Ctrl+E)":"수정 모드 켜기: 본문을 편집할 수 있습니다. (Ctrl+E)");}
     string SourceToggleTip(){return T(preview.IsChecked==true?"원문 보기 끄기: 서식 기호를 숨깁니다.":"원문 보기 켜기: 서식 기호(#, ** 등)를 표시합니다.");}
-    string OutlineToggleTip(){string shortcut=FunctionKeyText("outline");return T(outline.Visibility==Visibility.Visible?"목차 닫기: 제목 목록을 숨깁니다.":"목차 열기: 제목 목록을 표시합니다.")+(shortcut.Length==0?"":" ("+shortcut+")");}
+    string OutlineToggleTip(){string shortcut=FunctionKeyText("outline");bool open=outline.Visibility==Visibility.Visible;return T(PlainText?(open?"파일 목록 닫기: 파일 목록을 숨깁니다.":"파일 목록 열기: 파일 목록을 표시합니다."):(open?"목차 닫기: 제목 목록을 숨깁니다.":"목차 열기: 제목 목록을 표시합니다."))+(shortcut.Length==0?"":" ("+shortcut+")");}
+    /* User 11-29: in a TXT document the toolbar button opens the 파일 panel (Neon r5 K10), so it says 파일 there and
+       목차 in Markdown. The language pass (TranslateTree) translates from the cached Korean key of each element, so
+       the key is replaced together with the text; a later language switch then keeps the mode's word. */
+    void SyncOutlineButtonLabel(){
+        if(outlineButtonLabel==null)return;
+        string key=PlainText?"파일":"목차";
+        originalLabels.Remove(outlineButtonLabel);originalLabels.Add(outlineButtonLabel,key);
+        string text=T(key);if(outlineButtonLabel.Text!=text)outlineButtonLabel.Text=text;
+    }
     string TextToggleTip(){return T(PlainText?"TXT 모드 끄기: .md 파일 형식으로 전환합니다.":"TXT 모드 켜기: .txt 파일 형식으로 전환합니다.");}
     bool stateTooltipsReady;
     void SetupStateTooltips(){
@@ -235,13 +264,18 @@ public partial class MainWindow {
         }
         protected override void OnRender(DrawingContext drawingContext){
             int level=Math.Max(0,Math.Min(6,Level));Brush ink=Ink;if(level<=0||ink==null)return;
+            drawingContext.PushOpacity(0.5);drawingContext.DrawGeometry(ink,null,LevelGeometry(level));drawingContext.Pop();
+        }
+        // 2.6.0: the bars depend only on the level (the ink is drawn separately), so each of the six frozen shapes is built once.
+        static readonly StreamGeometry[] levelGeometries=new StreamGeometry[7];
+        static StreamGeometry LevelGeometry(int level){
+            StreamGeometry geometry=levelGeometries[level];if(geometry!=null)return geometry;
             double lean=Lean(),top=(BoxHeight-BarHeight)/2.0,bottom=top+BarHeight;
-            var geometry=new StreamGeometry();
+            geometry=new StreamGeometry();
             using(StreamGeometryContext context=geometry.Open()){
                 for(int i=0;i<level;i++){double x=i*Pitch;context.BeginFigure(new Point(x,bottom),true,true);context.LineTo(new Point(x+BarWidth,bottom),true,false);context.LineTo(new Point(x+BarWidth+lean,top),true,false);context.LineTo(new Point(x+lean,top),true,false);}
             }
-            geometry.Freeze();
-            drawingContext.PushOpacity(0.5);drawingContext.DrawGeometry(ink,null,geometry);drawingContext.Pop();
+            geometry.Freeze();levelGeometries[level]=geometry;return geometry;
         }
     }
 }

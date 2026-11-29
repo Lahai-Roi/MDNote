@@ -1,7 +1,6 @@
 ﻿using System;
 using System.IO;
 using System.IO.Pipes;
-using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Windows;
@@ -9,7 +8,20 @@ namespace MDNote {
 internal sealed class DocumentActivation:IDisposable {
     internal static MainWindow ActiveWindow;
     readonly string pipeName;readonly Mutex mutex;readonly bool primary;volatile bool stopping;NamedPipeServerStream server;
-    internal DocumentActivation(string testScope){string identity=Environment.UserDomainName+"\\"+Environment.UserName+"|"+AppDomain.CurrentDomain.BaseDirectory.ToUpperInvariant()+"|"+testScope;using(var hash=SHA256.Create())pipeName="MDNote-"+BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(identity))).Replace("-","").Substring(0,32);mutex=new Mutex(true,"Local\\"+pipeName,out primary);}
+    internal DocumentActivation(string testScope){string identity=Environment.UserDomainName+"\\"+Environment.UserName+"|"+AppDomain.CurrentDomain.BaseDirectory.ToUpperInvariant()+"|"+testScope;pipeName="MDNote-"+NameHash(identity);mutex=new Mutex(true,"Local\\"+pipeName,out primary);}
+    // 2.6.0 (startup): the name only has to be stable per user + exe folder (+ test scope) and collision-free by
+    // accident; it was never a secret (anyone can compute SHA-256 of the same text). Two FNV-1a 64-bit lanes with
+    // different offsets/primes plus a finalizer give 128 bits as 32 hex digits without loading the crypto provider
+    // (~10-25 ms cold). The name differs from the SHA-256 one used by builds before 2.6.0.
+    static string NameHash(string identity){
+        ulong a=14695981039346656037UL,b=0x9E3779B97F4A7C15UL;
+        unchecked{
+            foreach(byte x in Encoding.UTF8.GetBytes(identity)){a^=x;a*=1099511628211UL;b^=(ulong)(x+0x5B);b*=0x100000001B3UL*31UL+2UL;}
+            a^=a>>33;a*=0xFF51AFD7ED558CCDUL;a^=a>>33;a*=0xC4CEB9FE1A85EC53UL;a^=a>>33;
+            b^=b>>33;b*=0xFF51AFD7ED558CCDUL;b^=b>>33;b*=0xC4CEB9FE1A85EC53UL;b^=b>>33;
+        }
+        return a.ToString("X16")+b.ToString("X16");
+    }
     // A path the launching shell could not keep intact (an empty argument, "|" or "<" in the name,
     // a path past the file system limit) is skipped: Path.GetFullPath throws ArgumentException and
     // friends for it, and an uncaught throw here killed the second process before it reached the
@@ -63,7 +75,20 @@ internal sealed class DocumentActivation:IDisposable {
             File.WriteAllText(path,existing.Substring(Math.Min(keep,existing.Length)),new UTF8Encoding(false));
         }catch(Exception){}
     }
-    static void DispatchFiles(Application app,string[] files){var target=ActiveWindow;if(target==null||!target.CanTakeForwardedFile){target=null;foreach(Window candidate in app.Windows){var editor=candidate as MainWindow;if(editor!=null&&editor.CanTakeForwardedFile){target=editor;break;}}}if(target==null||files.Length==0){target=new MainWindow();target.Show();}MainWindow foreground=target;foreach(string file in files){/* An Explorer double-click or a second instance hands the path here. A file another window already holds is brought forward there with its tab selected; opening it in this window as well left two windows editing one document until the later save hit the conflict prompt. */var owner=MainWindow.WindowWithFile(app,file);if(owner!=null&&owner.ActivateOpenedFile(file)){foreground=owner;continue;}target.LoadFile(file);foreground=target;}foreground.EnsureVisibleForeground();}
+    static readonly System.Collections.Generic.Queue<string[]> deferredDispatch=new System.Collections.Generic.Queue<string[]>();
+    static bool flushingDeferred;
+    internal static void FlushDeferredDispatch(Application app){
+        if(app==null||flushingDeferred||deferredDispatch.Count==0)return;
+        if(MainWindow.HasOpenDocumentDialog(app))return;
+        flushingDeferred=true;
+        try{
+            while(deferredDispatch.Count>0&&!MainWindow.HasOpenDocumentDialog(app)){
+                string[] next=deferredDispatch.Dequeue();
+                DispatchFiles(app,next);
+            }
+        }finally{flushingDeferred=false;}
+    }
+    internal static void DispatchFiles(Application app,string[] files){if(MainWindow.HasOpenDocumentDialog(app)){deferredDispatch.Enqueue(files??new string[0]);return;}var target=ActiveWindow;if(target==null||!target.CanTakeForwardedFile){target=null;foreach(Window candidate in app.Windows){var editor=candidate as MainWindow;if(editor!=null&&editor.CanTakeForwardedFile){target=editor;break;}}}if(target==null||files.Length==0){target=new MainWindow();target.Show();}MainWindow foreground=target;foreach(string file in files){/* An Explorer double-click or a second instance hands the path here. A file another window already holds is brought forward there with its tab selected; opening it in this window as well left two windows editing one document until the later save hit the conflict prompt. */var owner=MainWindow.WindowWithFile(app,file);if(owner!=null&&owner.ActivateOpenedFile(file)){foreground=owner;continue;}target.LoadFile(file);foreground=target;}foreground.EnsureVisibleForeground();}
     internal static int ActivationTest(string[] args){Program.IsSelfTest=true;string scope=args[1];using(var activation=new DocumentActivation(scope)){if(args[0]=="--activation-client")return activation.Forward(new[]{args[2]})?0:1;if(!activation.primary)return 2;string folder=args[2];bool tabs=args[3]=="tabs";var app=new Application {ShutdownMode=ShutdownMode.OnExplicitShutdown};var window=new MainWindow();window.ConfigureActivationTest(tabs);window.LoadFile(Path.Combine(folder,"first.md"));var deadline=new System.Windows.Threading.DispatcherTimer {Interval=TimeSpan.FromSeconds(15)};deadline.Tick+=delegate{File.WriteAllText(Path.Combine(folder,"result.txt"),"ERROR: timeout");app.Shutdown(3);};deadline.Start();activation.Listen(app,delegate(string[] files){DispatchFiles(app,files);app.Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.ApplicationIdle,new Action(delegate{int totalTabs=0;foreach(Window item in app.Windows){var editor=item as MainWindow;if(editor!=null)totalTabs+=editor.OpenDocumentCount;}File.WriteAllText(Path.Combine(folder,"result.txt"),"Windows="+app.Windows.Count+"\nTabs="+totalTabs);deadline.Stop();app.Shutdown();}));});window.Loaded+=delegate{File.WriteAllText(Path.Combine(folder,"ready.txt"),"ready");};return app.Run(window);}}
     public void Dispose(){stopping=true;var pipe=server;if(pipe!=null)pipe.Dispose();if(primary)mutex.ReleaseMutex();mutex.Dispose();}
 }

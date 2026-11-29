@@ -50,7 +50,7 @@ internal static class HistoryStressProbe {
     }
     internal sealed class WindowState {
         internal string Text,Saved;
-        internal bool Plain,Recovered,Dirty,SnapshotDirty;
+        internal bool Plain,SavedPlain,Recovered,Dirty,SnapshotDirty;
         internal int UndoCount,RedoCount,Caret,SelectionStart,SelectionLength,DocumentLength;
         internal object Top;
         internal long Bytes;
@@ -401,9 +401,13 @@ internal static class HistoryStressProbe {
         try{
             SetField(window,"documentOperationBusy",false);SetField(window,"imeComposing",false);
             Invoke(window,"FlushDocumentChanges");
-            string value=Text(window);SetField(window,"saved",value);SetField(window,"recoveredDocument",false);
+            string value=Text(window);SetField(window,"saved",value);SetField(window,"savedTextMode",Plain(window));SetField(window,"recoveredDocument",false);
             IList documents=(IList)FieldValue(window,"documents");
             if(documents!=null)foreach(object tab in documents){SetMember(tab,"Saved",GetMember(tab,"Text"));SetMember(tab,"Recovered",false);}
+            /* 2.6.0: a background tab's mode or a large document's snapshot baseline can still read as unsaved after the
+               fields above, and the save prompt then blocks the offscreen run (VM 11-29 hang). This probe tests history, not
+               the prompt, so the close is approved outright. */
+            SetField(window,"closeApproved",true);
             window.Close();
         }catch(Exception){}
     }
@@ -427,7 +431,7 @@ internal static class HistoryStressProbe {
         // the user sees the flag as it stood at the end of the action.
         state.Dirty=Bool(window,"HasUnsavedChanges");
         state.SnapshotDirty=Field<bool>(window,"sourceSnapshotDirty");
-        state.Text=Text(window);state.Plain=Plain(window);state.Saved=SavedText(window);
+        state.Text=Text(window);state.Plain=Plain(window);state.SavedPlain=Field<bool>(window,"savedTextMode");state.Saved=SavedText(window);
         state.Recovered=Recovered(window);
         DocumentHistory history=HistoryOf(window);
         IList undo=UndoList(history),redo=RedoList(history);
@@ -492,8 +496,11 @@ internal static class HistoryStressProbe {
            stale flag on its own. Every non-editing action (save, reload, tab, undo, redo, mode) must
            still answer strictly, which is what catches a save that failed to clear the mark. */
         bool sameAsSaved=String.Equals(state.Text,state.Saved,StringComparison.Ordinal);
-        bool expectedDirty=state.Recovered||!sameAsSaved;
-        string dirtyDetail="sourceSnapshotDirty="+state.SnapshotDirty+", textLen="+state.Text.Length+", savedLen="+(state.Saved==null?-1:state.Saved.Length);
+        /* 2.6.0 (Sol 9): a MD/TXT mode that differs from the saved one is an unsaved change even when the text matches. */
+        /* Except an empty document: toggling an empty buffer's mode stays clean (Neon r5 K11). */
+        bool modeChanged=state.Plain!=state.SavedPlain&&state.Text.Length>0;
+        bool expectedDirty=state.Recovered||!sameAsSaved||modeChanged;
+        string dirtyDetail="sourceSnapshotDirty="+state.SnapshotDirty+", textLen="+state.Text.Length+", savedLen="+(state.Saved==null?-1:state.Saved.Length)+", plain="+state.Plain+", savedPlain="+state.SavedPlain;
         if(expectedDirty||!editLatchAllowed)CheckDiff("dirty.flag",expectedDirty?"dirty":"clean",state.Dirty?"dirty":"clean",dirtyDetail);
         else Check("dirty.flag",!state.Dirty||state.SnapshotDirty,dirtyDetail+", edit latch");
         Check("text.mirror",state.DocumentLength==state.Text.Length,"document="+state.DocumentLength+", text="+state.Text.Length);

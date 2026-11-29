@@ -202,7 +202,7 @@ public partial class MainWindow {
         SetFolderRoot(folderRootPath,true);
     }
     void OpenFolderPicker(){
-        string picked=FolderPicker.Pick(this,folderRootPath,T("폴더 열기"));
+        string picked=RunModalDialog(delegate{return FolderPicker.Pick(this,folderRootPath,T("폴더 열기"));});
         if(String.IsNullOrEmpty(picked))return;
         string full;
         try{full=System.IO.Path.GetFullPath(picked);}catch(ArgumentException){return;}catch(NotSupportedException){return;}catch(System.IO.PathTooLongException){return;}catch(System.Security.SecurityException){return;}

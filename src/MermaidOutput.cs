@@ -61,6 +61,9 @@ static class MermaidOutput {
     internal static void BeginDocument() { lock (Sync) { if (documentDepth++ == 0) documentSpent = 0; } }
     internal static void EndDocument() { lock (Sync) { if (documentDepth > 0) documentDepth--; } }
     internal static void ClearCache() { lock (Sync) { Cache.Clear(); CacheOrder.Clear(); } }
+    // 2.6.0 (memory): ten minutes without a RenderSvg call empties the (32-entry) print/export cache; the cache only
+    // spares a second render of the same source within one print or export sequence. Armed on the UI thread only.
+    internal static readonly IdleEviction Idle = new IdleEviction(ClearCache, 600);
     // svg == null remembers an engine error for this source.
     static void Remember(string key, string svg, double width, double height) {
         lock (Sync) {
@@ -83,6 +86,7 @@ static class MermaidOutput {
         width = 0;
         height = 0;
         try {
+            Idle.Touch();
             if (MermaidEngine.Unavailable) return null;
             if (source == null || source.Trim().Length == 0) return null;
             if (source.Length > MermaidEngine.MaxSourceChars) return null;

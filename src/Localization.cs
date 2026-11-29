@@ -16,7 +16,10 @@ public partial class MainWindow {
     readonly List<MenuItem> languageItems=new List<MenuItem>();
     static readonly string[] languageCodes={"ko","en","ja","zh-CN","zh-TW"};
     static readonly string[] languageNames={"한국어(Korean)","English","日本語(Japanese)","简体中文(Simplified Chinese)","繁體中文(Traditional Chinese)"};
-    static readonly Dictionary<string,string[]> translations=new Dictionary<string,string[]> {
+    static Dictionary<string,string[]> translations;
+    static Dictionary<string,string[]> EnsureTranslations(){
+        if(translations!=null)return translations;
+        translations=new Dictionary<string,string[]> {
         {"인코딩:",new[]{"Encoding:","エンコード:","编码:","編碼:"}},
 
         {"하위 섹션",new[]{"Subsection","サブセクション","小节","小節"}},
@@ -25,7 +28,6 @@ public partial class MainWindow {
 
         {"부제목",new[]{"Subheading","小見出し","副标题","副標題"}},
 
-        {"머리글",new[]{"Heading","見出し","标题","標題"}},
 
         {"부제",new[]{"Subtitle","サブタイトル","副标题","副標題"}},
 
@@ -40,6 +42,15 @@ public partial class MainWindow {
         /* b55: the status bar's caret, one pattern per language. The key is the Korean text itself, so Korean
            output is unchanged; the old shared "줄"/"열" keys made English read "8 Ln, 4Columns". */
         {"{0}줄, {1}열",new[]{"Ln {0}, Col {1}","{0} 行、{1} 列","第 {0} 行，第 {1} 列","第 {0} 行，第 {1} 欄"}},
+        /* 2.6.0: go to line, selected count, date/time, line move/duplicate (T3 agy Hydrogen Medium). */
+        {"줄 번호로 이동…",new[]{"Go To Line…","行へ移動…","转到行…","移至行…"}},
+        {"줄 번호로 이동",new[]{"Go To Line","行へ移動","转到行","移至行"}},
+        {"줄 번호",new[]{"Line number","行番号","行号","行號"}},
+        {"이동",new[]{"Go To","移動","转到","移至"}},
+        {"줄 번호가 전체 줄 수를 넘습니다.",new[]{"The line number is beyond the total number of lines.","行番号が全体の行数を超えています。","行号超过了总行数。","行號超過總行數。"}},
+        {"1 이상의 줄 번호를 입력해 주세요.",new[]{"Please enter a line number of 1 or greater.","1以上の行番号を入力してください。","请输入大于或等于 1 的行号。","請輸入大於或等於 1 的行號。"}},
+        {"선택 {0}자",new[]{"{0} selected","{0} 文字選択","已选 {0} 字","已選取 {0} 字"}},
+        {"날짜·시간 넣기",new[]{"Insert Date/Time","日付と時刻の挿入","插入日期/时间","插入日期/時間"}},
 
         {"선택한 인코딩으로 저장할 수 없는 문자가 있습니다. UTF-8로 저장해 주세요.",new[]{"Some characters cannot be saved in this encoding. Please use UTF-8.","この文字コードでは保存できない文字があります。UTF-8で保存してください。","所选编码无法保存部分字符。请使用 UTF-8。","所選編碼無法儲存部分字元。請使用 UTF-8。"}},
 
@@ -50,6 +61,7 @@ public partial class MainWindow {
         {"아래 문단 추가",new[]{"Add paragraph below","下に段落を追加","在下方添加段落","在下方新增段落"}},
 
         {"서식 없이 붙여넣기",new[]{"Paste without formatting","書式なしで貼り付け","粘贴为纯文本","貼上純文字"}},
+        {"서식 없이 복사",new[]{"Copy without formatting","書式なしでコピー","复制为纯文本","複製純文字"}},
 
         {"새 문서는 항상 TXT 모드 활성화",new[]{"Start new documents in TXT mode","新規文書をTXTモードで開く","新文档默认使用 TXT 模式","新文件預設使用 TXT 模式"}},
 
@@ -156,11 +168,9 @@ public partial class MainWindow {
         {"TXT 편집",new[]{"Edit TXT","TXT編集","编辑 TXT","編輯 TXT"}},
         {"수정 시작",new[]{"Start editing","編集を開始","开始编辑","開始編輯"}},
         {"수정 종료",new[]{"Finish editing","編集を終了","结束编辑","結束編輯"}},
-        {"불러오기",new[]{"Open","開く","打开","開啟"}},
         {"다른 이름으로 저장",new[]{"Save as","名前を付けて保存","另存为","另存新檔"}},
         {"굵게",new[]{"Bold","太字","粗体","粗體"}},
         {"기울임",new[]{"Italic","斜体","斜体","斜體"}},
-        {"취소선 켜기 / 끄기",new[]{"Toggle strikethrough","取り消し線の切り替え","切换删除线","切換刪除線"}},
         {"켜짐: 본문 직접 편집 / 꺼짐: MD·HTML 코드 편집",new[]{"On: edit document / Off: edit Markdown source","オン：本文編集／オフ：Markdownソース編集","开启：编辑正文 / 关闭：编辑 Markdown 源码","開啟：編輯內文 / 關閉：編輯 Markdown 原始碼"}},
         {"줄 간격 (%)",new[]{"Line spacing (%)","行間 (%)","行距 (%)","行距 (%)"}},
         {"50~400% 사이의 숫자를 입력해 주세요.",new[]{"Enter a number from 50 to 400%.","50～400%の数値を入力してください。","请输入 50～400% 的数字。","請輸入 50～400% 的數字。"}},
@@ -184,7 +194,7 @@ public partial class MainWindow {
         {"이미지는 본문 수정 모드에서 삽입해 주세요.",new[]{"Insert images in formatted editing mode.","書式表示の編集モードで画像を挿入してください。","请在格式视图的编辑模式中插入图片。","請在格式檢視的編輯模式中插入圖片。"}},
         {"이미지를 열 수 없습니다.",new[]{"Cannot open the image.","画像を開けません。","无法打开图片。","無法開啟圖片。"}},
         {"이미지는 MD 문서에서만 넣을 수 있습니다.",new[]{"Images can only be inserted in Markdown documents.","画像は Markdown 文書にのみ挿入できます。","图片只能插入 Markdown 文档。","圖片只能插入 Markdown 文件。"}},
-        {"아웃라인 열기/닫기",new[]{"Open/close outline","目次の開閉","打开/关闭大纲","開啟/關閉大綱"}},
+        {"목차 열기/닫기",new[]{"Open/close outline","目次の開閉","打开/关闭大纲","開啟/關閉大綱"}},
         {"새 문서 만들기 (Ctrl+N)",new[]{"New document (Ctrl+N)","新規文書 (Ctrl+N)","新建文档 (Ctrl+N)","新增文件 (Ctrl+N)"}},
         {"파일 열기 (Ctrl+O)",new[]{"Open file (Ctrl+O)","ファイルを開く (Ctrl+O)","打开文件 (Ctrl+O)","開啟檔案 (Ctrl+O)"}},
         {"저장 (Ctrl+S)",new[]{"Save (Ctrl+S)","保存 (Ctrl+S)","保存 (Ctrl+S)","儲存 (Ctrl+S)"}},
@@ -288,7 +298,7 @@ public partial class MainWindow {
         {"❯ 인용",new[]{"❯ Quote","❯ 引用","❯ 引用","❯ 引用"}},
         {"링크",new[]{"Link","リンク","链接","連結"}},
         {"원문 편집",new[]{"Source editing","ソース編集","源码编辑","原始碼編輯"}},
-        {"원문 편집 켜기/끄기",new[]{"Toggle source editing","ソース編集の切り替え","切换源码编辑","切換原始碼編輯"}},
+        {"원문 보기 켜기/끄기",new[]{"Toggle source view","ソース表示の切り替え","切换源码显示","切換原始碼顯示"}},
         {"원문 보기 켜기: 서식 기호(#, ** 등)를 표시합니다.",new[]{"Show source: Shows formatting marks (#, **, etc.).","ソース表示をオン: 書式記号（#、** など）を表示します。","显示源码：显示格式符号（#、** 等）。","顯示原始碼：顯示格式符號（#、** 等）。"}},
         {"원문 보기 끄기: 서식 기호를 숨깁니다.",new[]{"Hide source: Hides formatting marks.","ソース表示をオフ: 書式記号を非表示にします。","隐藏源码：隐藏格式符号。","隱藏原始碼：隱藏格式符號。"}},
         {"서식 보기",new[]{"Formatted view","書式表示","格式视图","格式檢視"}},
@@ -305,9 +315,10 @@ public partial class MainWindow {
         {"모두 바꾸기",new[]{"Replace all","すべて置換","全部替换","全部取代"}},
         {"닫기",new[]{"Close","閉じる","关闭","關閉"}},
         {"대소문자 구분",new[]{"Match case","大文字と小文字を区別","区分大小写","區分大小寫"}},
-        {"아웃라인",new[]{"Outline","目次","大纲","大綱"}},
         {"목차",new[]{"Outline","目次","大纲","大綱"}},
         {"목차 열기: 제목 목록을 표시합니다.",new[]{"Open outline: Shows the list of headings.","目次を開く: 見出しの一覧を表示します。","打开大纲：显示标题列表。","開啟大綱：顯示標題清單。"}},
+        {"파일 목록 열기: 파일 목록을 표시합니다.",new[]{"Show files: Shows the list of files.","ファイル一覧を開く: ファイルの一覧を表示します。","打开文件列表：显示文件列表。","開啟檔案清單：顯示檔案清單。"}},
+        {"파일 목록 닫기: 파일 목록을 숨깁니다.",new[]{"Hide files: Hides the list of files.","ファイル一覧を閉じる: ファイルの一覧を非表示にします。","关闭文件列表：隐藏文件列表。","關閉檔案清單：隱藏檔案清單。"}},
         {"목차 닫기: 제목 목록을 숨깁니다.",new[]{"Close outline: Hides the list of headings.","目次を閉じる: 見出しの一覧を非表示にします。","关闭大纲：隐藏标题列表。","關閉大綱：隱藏標題清單。"}},
         {"확인",new[]{"OK","OK","确定","確定"}},
         {"취소",new[]{"Cancel","キャンセル","取消","取消"}},
@@ -335,7 +346,6 @@ public partial class MainWindow {
 {"정규식이 올바르지 않습니다",new[]{"Invalid regular expression","正規表現が正しくありません","无效的正则表达式","無效的正規表示式"}},
         {"버리기",new[]{"Discard","破棄","放弃","捨棄"}},
         {"새 문서",new[]{"Untitled","無題","未命名","未命名"}},
-        {"수정중",new[]{"Editing","編集中","编辑中","編輯中"}},
         {"수정",new[]{"Edit","編集","编辑","編輯"}},
 
         /* b57: strings the localization audit found hardcoded (bughunt-ui item 8 / missing-keys). The
@@ -416,14 +426,22 @@ public partial class MainWindow {
         {"탐색기에서 보기",new[]{"Show in Explorer","エクスプローラーで表示","在资源管理器中显示","在檔案總管中顯示"}},
         {"경로 복사",new[]{"Copy path","パスをコピー","复制路径","複製路徑"}},
         {"더 있음",new[]{"More","さらにあります","更多","還有更多"}},
-        {"폴더 열기",new[]{"Open folder","フォルダーを開く","打开文件夹","開啟資料夾"}}
-    };
+        {"폴더 열기",new[]{"Open folder","フォルダーを開く","打开文件夹","開啟資料夾"}},
+        {"이 줄은 지금 보기에서 숨겨져 있어 이동할 수 없습니다.",new[]{"Cannot go to this line because it is hidden in the current view.","この行は現在の表示では非表示になっているため、移動できません。","该行在当前视图中已隐藏，无法跳转。","此行在目前檢視中已隱藏，無法前往。"}},
+        {"결과가 너무 커서 바꾸지 않았습니다.",new[]{"The result would be too large, so nothing was replaced.","結果が大きすぎるため、置換しませんでした。","结果过大，未进行替换。","結果過大，未進行取代。"}},
+        {"마지막 저장 상태를 복원할 수 없어 편집 상태를 유지합니다.",new[]{"Cannot restore the last saved state, so the editor remains in edit mode.","最後に保存した状態を復元できないため、編集モードのままにします。","无法恢复上次保存的状态，将继续保持编辑状态。","無法復原上次儲存的狀態，將繼續保持編輯狀態。"}},
+        {"파일을 지정한 인코딩({0})으로 읽을 수 없습니다.\n{1}\n\n자동 감지로 다시 불러올까요?",new[]{"Cannot read the file using the selected encoding ({0}).\n{1}\n\nReload using auto-detect?","指定されたエンコード ({0}) でファイルを読み込めません。\n{1}\n\n自動検出で再読み込みしますか？","无法使用所选编码 ({0}) 读取文件。\n{1}\n\n要使用自动检测重新加载吗？","無法使用所選編碼 ({0}) 讀取檔案。\n{1}\n\n要使用自動偵測重新載入嗎？"}},
+        {"자동 감지로 다시 불러오기",new[]{"Reload with auto-detect","自動検出で再読み込み","用自动检测重新加载","以自動偵測重新載入"}},
+        {"문서 이미지 폴더를 만들거나 이미지를 복사할 수 없습니다.",new[]{"Could not create the document image folder or copy images.","文書画像フォルダーを作成できないか、画像をコピーできません。","无法创建文档图片文件夹或复制图片。","無法建立文件圖片資料夾或複製圖片。"}}
+        };
+        return translations;
+    }
     internal string TranslateLabel(string value){return T(value);}
-    string OriginalKey(string value){if(translations.ContainsKey(value))return value;foreach(var pair in translations)foreach(string translated in pair.Value)if(translated==value)return pair.Key;return value;}
+    string OriginalKey(string value){if(translations==null)return value;if(translations.ContainsKey(value))return value;foreach(var pair in translations)foreach(string translated in pair.Value)if(translated==value)return pair.Key;return value;}
     string T(string key){return TranslatedText(language,key);}
     /* Stateless lookup for a caller with no window: the second instance reports a failed file forward
        (DocumentActivation.Run) before any MainWindow exists. Same rules as T. */
-    internal static string TranslatedText(string code,string key){int exact=Array.IndexOf(languageCodes,code)-1;string[] whole;if(exact>=0&&translations.TryGetValue(key,out whole))return whole[exact];/* a whole key first: "제목 단계 표시" must not become "Heading 단계 표시" */if(key.StartsWith("제목 ",StringComparison.Ordinal))return TranslatedText(code,"제목")+key.Substring(2).Replace("적용",TranslatedText(code,"적용"));if(key.Contains(" · ")){int split=key.IndexOf(" · ",StringComparison.Ordinal);return TranslatedText(code,key.Substring(0,split))+key.Substring(split);}int index=Array.IndexOf(languageCodes,code)-1;string[] values;return index>=0&&translations.TryGetValue(key,out values)?values[index]:key;}
+    internal static string TranslatedText(string code,string key){int exact=Array.IndexOf(languageCodes,code)-1;if(exact<0)return key;var map=EnsureTranslations();string[] whole;if(map.TryGetValue(key,out whole))return whole[exact];/* a whole key first: "제목 단계 표시" must not become "Heading 단계 표시" */if(key.StartsWith("제목 ",StringComparison.Ordinal))return TranslatedText(code,"제목")+key.Substring(2).Replace("적용",TranslatedText(code,"적용"));if(key.Contains(" · ")){int split=key.IndexOf(" · ",StringComparison.Ordinal);return TranslatedText(code,key.Substring(0,split))+key.Substring(split);}return key;}
     /* A probe never loads the user's settings file (LoadPreferences), so a window-less message read from
        that file came out in whatever language the user last picked (VM uifix s4, 11-10). In a probe the
        language the probe window last applied answers instead. */
@@ -436,7 +454,7 @@ public partial class MainWindow {
     }
     void ApplyLanguage(){
         if(Program.IsSelfTest)probeLanguage=language;
-        if(Array.IndexOf(languageCodes,language)<0)language="ko";FontFamily=Ui.ChromeFamily(language);Resources["ChromeFont"]=FontFamily;foreach(var chrome in new DependencyObject[]{root.Children[0],documentTabs,ribbonHost,tableToolsHost,searchHost,statusBar,saveMenu,headingMenu,colorPopup.Child})if(chrome!=null)Ui.ToolbarText(chrome,FontFamily);TranslateTree(root);if(colorPopup.Child!=null)TranslateTree(colorPopup.Child);TranslateTree(saveMenu);/* b58: the » lists are built once per width change; their items keep the old language until they are rebuilt, so translate them now (names and tooltips). */if(ribbonOverflowMenu!=null)TranslateTree(ribbonOverflowMenu);if(topOverflowMenu!=null)TranslateTree(topOverflowMenu);foreach(var document in documents){var header=document.Item.Header as StackPanel;if(header!=null&&header.Children.Count>1)((Button)header.Children[1]).ToolTip=T("탭 닫기 (Ctrl+W)");}UpdateEditCaption();editButton.ToolTip=EditToggleTip();preview.ToolTip=SourceToggleTip();if(outlineButton!=null)outlineButton.ToolTip=OutlineToggleTip();if(quickText!=null)quickText.ToolTip=TextToggleTip();SyncViewButtonWidths();/* b58: this one name follows the mode, not only the language (UpdateTools rewrites it on a mode change); re-apply it after the tree pass so a switch in either direction is right. */System.Windows.Automation.AutomationProperties.SetName(editButton,editing?T("수정 종료"):T("수정 시작"));if(sizes.Items.Count>0)sizes.Items[0]=T("크기");UpdateHeadingCaption();UpdateListCaption();UpdateTitle();UpdateLineMenu();foreach(var item in languageItems)item.IsChecked=Object.Equals(item.Tag,language);
+        if(Array.IndexOf(languageCodes,language)<0)language="ko";FontFamily=Ui.ChromeFamily(language);Resources["ChromeFont"]=FontFamily;foreach(var chrome in new DependencyObject[]{root.Children[0],documentTabs,ribbonHost,tableToolsBuilt?tableToolsHost:null,searchBuilt?searchHost:null,statusBar,saveMenu,headingMenu,colorPopup.Child})if(chrome!=null)Ui.ToolbarText(chrome,FontFamily);TranslateTree(root);if(colorPopup.Child!=null)TranslateTree(colorPopup.Child);TranslateTree(saveMenu);/* b58: the » lists are built once per width change; their items keep the old language until they are rebuilt, so translate them now (names and tooltips). */if(ribbonOverflowMenu!=null)TranslateTree(ribbonOverflowMenu);if(topOverflowMenu!=null)TranslateTree(topOverflowMenu);foreach(var document in documents){var header=document.Item.Header as StackPanel;if(header!=null&&header.Children.Count>1)((Button)header.Children[1]).ToolTip=T("탭 닫기 (Ctrl+W)");}UpdateEditCaption();editButton.ToolTip=EditToggleTip();preview.ToolTip=SourceToggleTip();if(outlineButton!=null)outlineButton.ToolTip=OutlineToggleTip();if(quickText!=null)quickText.ToolTip=TextToggleTip();SyncViewButtonWidths();/* b58: this one name follows the mode, not only the language (UpdateTools rewrites it on a mode change); re-apply it after the tree pass so a switch in either direction is right. */System.Windows.Automation.AutomationProperties.SetName(editButton,editing?T("수정 종료"):T("수정 시작"));if(sizes.Items.Count>0)sizes.Items[0]=T("크기");UpdateHeadingCaption();UpdateListCaption();UpdateTitle();UpdateLineMenu();foreach(var item in languageItems)item.IsChecked=Object.Equals(item.Tag,language);
     }
     void TranslateTree(DependencyObject element){
         /* The list dropdown headers are composed in UpdateListCaption ("· " / "1. " plus the

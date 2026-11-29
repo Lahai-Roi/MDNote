@@ -76,7 +76,8 @@ IntPtr MinimizedCloseMessage(IntPtr hwnd,int message,IntPtr wParam,IntPtr lParam
 // Timestamps of the last minimized close (hook, ShowDialog, first render), read by --userfix-probe.
 internal static long closeTraceHook,closeTraceProcess,closeTraceShow,closeTraceRendered;
 static readonly Queue<MainWindow> closeRequests=new Queue<MainWindow>();static DispatcherTimer closeTimer;static bool closingBatch;
-void OnWindowClosing(object sender,System.ComponentModel.CancelEventArgs args){if(closeApproved){RememberWindowPlacement();return;}if(Program.IsSelfTest&&!testDeferredClose){if(fileOpenRunning)CancelFileOpen();if(!ConfirmTabs())args.Cancel=true;return;}/* WPF ignores Cancel while the application shuts down, so drafts are flushed synchronously instead of queued. */if(sessionEnding||Application.Current!=null&&Application.Current.Dispatcher.HasShutdownStarted){FlushForSessionEnd();RememberWindowPlacement();return;}args.Cancel=true;QueueWindowClose(this);}
+static bool IsLastOpenWindow(MainWindow closing){var app=Application.Current;if(app==null)return false;foreach(Window candidate in app.Windows){var editor=candidate as MainWindow;if(editor!=null&&!Object.ReferenceEquals(editor,closing)&&!editor.placementClosed&&!editor.closeApproved)return false;}return true;}
+void OnWindowClosing(object sender,System.ComponentModel.CancelEventArgs args){if(closeApproved){RememberWindowPlacement();return;}if(Program.IsSelfTest&&!testDeferredClose){if(fileOpenRunning)CancelFileOpen();if(!ConfirmTabs()){args.Cancel=true;return;}closeApproved=true;if(IsLastOpenWindow(this))DocumentActivation.FlushDeferredDispatch(Application.Current);return;}/* WPF ignores Cancel while the application shuts down, so drafts are flushed synchronously instead of queued. */if(sessionEnding||Application.Current!=null&&Application.Current.Dispatcher.HasShutdownStarted){FlushForSessionEnd();RememberWindowPlacement();return;}args.Cancel=true;QueueWindowClose(this);}
 static void QueueWindowClose(MainWindow window){if(!closeRequests.Contains(window))closeRequests.Enqueue(window);if(closingBatch)return;
     // A prompt opened outside a close batch (a tab close, for example) may be up: starting the
     // batch now would stack a second prompt on it, or close this window while the user answers
@@ -117,7 +118,7 @@ static async void ProcessWindowCloses(){
             bool confirmed;if(window.WindowState==WindowState.Minimized)confirmed=await window.ConfirmTabsMinimized();else confirmed=await window.ConfirmTabsAsync();
             if(window.placementClosed||!window.IsLoaded)continue;
             if(!confirmed){DropDeferredRequests();break;}
-            window.closeApproved=true;window.Close();
+            window.closeApproved=true;if(IsLastOpenWindow(window))DocumentActivation.FlushDeferredDispatch(Application.Current);window.Close();
         }
     }finally{closingBatch=false;}
     ResumeDeferredCloses();

@@ -9,14 +9,28 @@ namespace MDNote {public partial class MainWindow {
     readonly Border tableToolsHost=new Border {Visibility=Visibility.Collapsed};
     readonly List<Button> tableActions=new List<Button>();
     Border tableAlignDivider;
-    void BuildTableTools(){SetupTableLevelKeys();AddHandler(Mouse.PreviewMouseDownEvent,new MouseButtonEventHandler(TableToolsPointerPressed),true);AddHandler(Mouse.MouseUpEvent,new MouseButtonEventHandler(TableToolsPointerReleased),true);AddHandler(Mouse.LostMouseCaptureEvent,new MouseEventHandler(TableToolsCaptureLost),true);Closed+=delegate{if(tableToolsWork!=null){tableToolsWork.Abort();tableToolsWork=null;}tableToolsPressed=false;UnhookTableLevelEdits();};/* b56: a horizontal StackPanel clipped the right end of the row below ~430 px (MinWidth is 360), so
-   정렬/행/열/표 삭제/내어쓰기 buttons had no hit target at all. A WrapPanel keeps the exact one-row
-   geometry while everything fits and wraps the rest onto a second line instead of clipping it. */var row=new WrapPanel {Orientation=Orientation.Horizontal};tableToolsHost.Child=row;tableToolsHost.Padding=new Thickness(8,2,8,2);tableToolsHost.BorderThickness=new Thickness(0,0,0,1);tableToolsHost.SetResourceReference(Border.BackgroundProperty,"Ribbon");tableToolsHost.SetResourceReference(Border.BorderBrushProperty,"Line");DockPanel.SetDock(tableToolsHost,Dock.Top);root.Children.Insert(root.Children.IndexOf(ribbonHost)+1,tableToolsHost);tableToolsHost.SizeChanged+=delegate{QueueTableDividerFit();};string[] labels={"행 추가","행 제거","열 추가","열 제거","표 삭제","아래 문단 추가","왼쪽 정렬","가운데 정렬","오른쪽 정렬","표 내어쓰기","표 들여쓰기"};var buttons=new Button[labels.Length];for(int i=0;i<labels.Length;i++){int action=i;var button=new Button();SetupButton(button,labels[i],delegate{EditTable(action);});string[] keys={"rowAdd","rowRemove","colAdd","colRemove","tableDelete","paragraph","alignL","alignC","alignR","outdent","indent"};button.Content=i==5?IconLabelRow(keys[i],"아래 문단"):i>=9?TableLevelIcon(i==10):Ui.GridIcon(keys[i]);button.ToolTip=labels[i];System.Windows.Automation.AutomationProperties.SetName(button,labels[i]);button.Height=Ui.SquareSize;button.MinHeight=Ui.SquareSize;button.Padding=new Thickness(6,1,6,1);button.Margin=new Thickness(2,0,2,0);buttons[i]=button;tableActions.Add(button);}tableAlignDivider=TableToolDivider();row.Children.Add(buttons[6]);row.Children.Add(buttons[7]);row.Children.Add(buttons[8]);row.Children.Add(tableAlignDivider);row.Children.Add(buttons[0]);row.Children.Add(buttons[1]);row.Children.Add(buttons[2]);row.Children.Add(buttons[3]);row.Children.Add(TableToolDivider());row.Children.Add(buttons[4]);row.Children.Add(buttons[5]);row.Children.Add(TableToolDivider());row.Children.Add(buttons[9]);row.Children.Add(buttons[10]);
-// The outdent/indent pair is disabled when the move is unavailable (no list item above the table,
-// a table with no indent). WPF ignores a tooltip on a disabled control unless ShowOnDisabled is
-// set, and the reason is exactly what the user needs to read then.
-ToolTipService.SetShowOnDisabled(buttons[9],true);ToolTipService.SetShowOnDisabled(buttons[10],true);
-}
+    bool tableToolsBuilt;
+    void BuildTableTools(){SetupTableLevelKeys();AddHandler(Mouse.PreviewMouseDownEvent,new MouseButtonEventHandler(TableToolsPointerPressed),true);AddHandler(Mouse.MouseUpEvent,new MouseButtonEventHandler(TableToolsPointerReleased),true);AddHandler(Mouse.LostMouseCaptureEvent,new MouseEventHandler(TableToolsCaptureLost),true);Closed+=delegate{if(tableToolsWork!=null){tableToolsWork.Abort();tableToolsWork=null;}tableToolsPressed=false;UnhookTableLevelEdits();};}
+    void EnsureTableToolsBuilt(){
+        if(tableToolsBuilt)return;
+        tableToolsBuilt=true;
+        /* b56: a horizontal StackPanel clipped the right end of the row below ~430 px (MinWidth is 360), so
+           정렬/행/열/표 삭제/내어쓰기 buttons had no hit target at all. A WrapPanel keeps the exact one-row
+           geometry while everything fits and wraps the rest onto a second line instead of clipping it. */
+        var row=new WrapPanel {Orientation=Orientation.Horizontal};tableToolsHost.Child=row;tableToolsHost.Padding=new Thickness(8,2,8,2);tableToolsHost.BorderThickness=new Thickness(0,0,0,1);tableToolsHost.SetResourceReference(Border.BackgroundProperty,"Ribbon");tableToolsHost.SetResourceReference(Border.BorderBrushProperty,"Line");DockPanel.SetDock(tableToolsHost,Dock.Top);
+        int insertAt=root.Children.IndexOf(ribbonHost)+1;if(insertAt<=0)insertAt=root.Children.Count;root.Children.Insert(insertAt,tableToolsHost);
+        tableToolsHost.SizeChanged+=delegate{QueueTableDividerFit();};
+        string[] labels={"행 추가","행 제거","열 추가","열 제거","표 삭제","아래 문단 추가","왼쪽 정렬","가운데 정렬","오른쪽 정렬","표 내어쓰기","표 들여쓰기"};var buttons=new Button[labels.Length];for(int i=0;i<labels.Length;i++){int action=i;var button=new Button();SetupButton(button,labels[i],delegate{EditTable(action);});string[] keys={"rowAdd","rowRemove","colAdd","colRemove","tableDelete","paragraph","alignL","alignC","alignR","outdent","indent"};button.Content=i==5?IconLabelRow(keys[i],"아래 문단"):i>=9?TableLevelIcon(i==10):Ui.GridIcon(keys[i]);button.ToolTip=labels[i];System.Windows.Automation.AutomationProperties.SetName(button,labels[i]);button.Height=Ui.SquareSize;button.MinHeight=Ui.SquareSize;button.Padding=new Thickness(6,1,6,1);button.Margin=new Thickness(2,0,2,0);buttons[i]=button;tableActions.Add(button);}tableAlignDivider=TableToolDivider();row.Children.Add(buttons[6]);row.Children.Add(buttons[7]);row.Children.Add(buttons[8]);row.Children.Add(tableAlignDivider);row.Children.Add(buttons[0]);row.Children.Add(buttons[1]);row.Children.Add(buttons[2]);row.Children.Add(buttons[3]);row.Children.Add(TableToolDivider());row.Children.Add(buttons[4]);row.Children.Add(buttons[5]);row.Children.Add(TableToolDivider());row.Children.Add(buttons[9]);row.Children.Add(buttons[10]);
+        // The outdent/indent pair is disabled when the move is unavailable (no list item above the table,
+        // a table with no indent). WPF ignores a tooltip on a disabled control unless ShowOnDisabled is
+        // set, and the reason is exactly what the user needs to read then.
+        ToolTipService.SetShowOnDisabled(buttons[9],true);ToolTipService.SetShowOnDisabled(buttons[10],true);
+        CompactTableToolbar();
+        string[] tipIds={"rowAdd","rowRemove","columnAdd","columnRemove","tableDelete","tableParagraph"};
+        string[] tipCaptions={"행 추가","행 제거","열 추가","열 제거","표 삭제","아래 문단 추가"};
+        for(int i=0;i<6&&i<tableActions.Count;i++)BindShortcutTip(tableActions[i],tipIds[i],tipCaptions[i],null);
+        Ui.ToolbarText(tableToolsHost,FontFamily);TranslateTree(tableToolsHost);Ui.SetIconTheme(dark,this);
+    }
     static Border TableToolDivider(){var divider=new Border {Width=1,Height=16,Margin=new Thickness(8,0,8,0)};divider.SetResourceReference(Border.BackgroundProperty,"Line");return divider;}
     /* b57: the row wraps below its one-line width. Ui.BalanceDivider assumes the divider and both of its
        neighbours share a line; a divider that started a wrapped line measured a ~300 px gap and pushed
@@ -78,15 +92,21 @@ System.Windows.Threading.DispatcherOperation tableToolsWork;bool tableToolsChang
 bool tableToolsPressed;int tableToolsPressTick;
 void UpdateTableTools(){
     if(tableToolsChanging)return;
-    HookTableLevelEdits();
     bool live=LiveTableCaret,shown=live;
-    // One extent read per pass: the alignment buttons and the level buttons read the same table,
-    // and FindTable walks every row of it, so the pass computes it once and hands it to both.
-    int first=0,last=0;bool table=false;
-    if(shown)table=LiveTableExtent(out first,out last);
-    int alignment=shown?LiveColumnAlignment(table,first,last):-1;
+    if(!shown&&!tableToolsBuilt)return;
+    EnsureTableToolsBuilt();
+    HookTableLevelEdits();
+    // Typing-path updates read only the caret row's block state (TableFirstLine, O(1) on BlockCache);
+    // full extent (TryTableExtent) runs only when entering a table or after an edit that may change edges.
+    int first=0;bool table=false;
+    if(shown&&source!=null&&source.Document!=null){
+        var info=MarkdownLivePreview.BlockAt(source.Document,source.Document.GetLineByOffset(source.CaretIndex),false,MarkdownLivePreview.KeystrokeBlockScanLimit);
+        table=info.InTable&&info.TableFirstLine>0;
+        first=info.TableFirstLine;
+    }
+    int alignment=shown?LiveColumnAlignment(table,first):-1;
     for(int i=6;i<9&&i<tableActions.Count;i++)tableActions[i].Tag=i-6==alignment?"Active":null;
-    UpdateTableLevelTools(shown,table,first,last);
+    UpdateTableLevelTools(shown,table,first);
     if(tableToolsWork!=null||tableToolsHost.Visibility==(shown?Visibility.Visible:Visibility.Collapsed))return;
     if(TableToolsPointerHeld())return;   // TableToolsPointerReleased / TableToolsCaptureLost retries
     // Selection and caret notifications are separate; one coalesced pass is enough.
@@ -120,7 +140,10 @@ bool TableToolsPointerHeld(){
 bool EditorMouseCaptured(){return source!=null&&source.TextArea.IsMouseCaptured;}
 void ApplyTableToolsVisibility(){
     if(tableToolsChanging)return;
-    bool shown=LiveTableCaret;Visibility wanted=shown?Visibility.Visible:Visibility.Collapsed;
+    bool shown=LiveTableCaret;
+    if(!shown&&!tableToolsBuilt)return;
+    EnsureTableToolsBuilt();
+    Visibility wanted=shown?Visibility.Visible:Visibility.Collapsed;
     if(tableToolsHost.Visibility==wanted)return;
     tableToolsChanging=true;
     try{
@@ -143,23 +166,21 @@ void ApplyTableToolsVisibility(){
         if(source!=null)source.TextArea.Caret.Show();
     }finally{tableToolsChanging=false;}
 }
-// Live: the delimiter row is the truth. The table's extent is cached by document version and
-// caret line, so a caret move inside the table re-reads only the caret line (CellIndexAt); the
-// delimiter alignments are cached for the same version and extent. UpdateTableTools reads the
-// extent once through LiveTableExtent and passes it here and to the level buttons.
-object liveExtentVersion,liveAlignVersion;int liveExtentFirst,liveExtentLast,liveExtentLine;bool liveExtentTable;int liveTableFirst,liveTableLast;int[] liveAlignColumns;
+// Live: the delimiter row is the truth. Typing inside the table reads only the caret row's
+// TableFirstLine (BlockAt with includePair=false, O(1) on BlockCache); TryTableExtent runs only
+// when computing or invalidating table level bounds. Delimiter alignments are cached per table start.
+int liveTableFirst;int[] liveAlignColumns;
+ICSharpCode.AvalonEdit.Document.TextDocument liveAlignDocument;
+bool liveAlignDirty;
 bool LiveTableExtent(out int first,out int last){
-    var document=source.Document;object version=document.Version;int line=document.GetLineByOffset(source.CaretIndex).LineNumber;
-    if(Object.ReferenceEquals(version,liveExtentVersion)&&(line==liveExtentLine||(liveExtentTable&&line>=liveExtentFirst&&line<=liveExtentLast))){first=liveExtentFirst;last=liveExtentLast;return liveExtentTable;}
-    bool found=MarkdownTableCommands.FindTable(document,source.CaretIndex,out first,out last);
-    liveExtentVersion=version;liveExtentLine=line;liveExtentTable=found;
-    if(found){liveExtentFirst=first;liveExtentLast=last;}else liveExtentFirst=liveExtentLast=0;
-    return found;
+    var document=source.Document;
+    var line=document.GetLineByOffset(source.CaretIndex);
+    return MarkdownLivePreview.TryTableExtent(document,line,MarkdownTableCommands.MaxExpandLines,out first,out last)==MarkdownLivePreview.TableExtentStatus.Found;
 }
-int LiveColumnAlignment(bool table,int first,int last){var document=source.Document;int column=MarkdownTableCommands.CellIndexAt(document,source.CaretIndex);object version=document.Version;if(table){if(!Object.ReferenceEquals(version,liveAlignVersion)||first!=liveTableFirst||last!=liveTableLast||liveAlignColumns==null){liveAlignColumns=DelimiterAlignments(document.GetText(document.GetLineByNumber(first+1)));liveAlignVersion=version;liveTableFirst=first;liveTableLast=last;}return column<liveAlignColumns.Length?liveAlignColumns[column]:0;}liveAlignVersion=version;liveAlignColumns=null;liveTableFirst=liveTableLast=0;return 0;}
+int LiveColumnAlignment(bool table,int first){var document=source.Document;int column=MarkdownTableCommands.CellIndexAt(document,source.CaretIndex);if(table){if(liveAlignDirty||!Object.ReferenceEquals(document,liveAlignDocument)||first!=liveTableFirst||liveAlignColumns==null){liveAlignColumns=DelimiterAlignments(document.GetText(document.GetLineByNumber(first+1)));liveAlignDocument=document;liveAlignDirty=false;liveTableFirst=first;}return column<liveAlignColumns.Length?liveAlignColumns[column]:0;}liveAlignDocument=null;liveAlignDirty=false;liveAlignColumns=null;liveTableFirst=0;return 0;}
 internal static int DelimiterAlignment(string line,int column){int[] values=DelimiterAlignments(line);return column>=0&&column<values.Length?values[column]:0;}
 static int[] DelimiterAlignments(string line){if(line==null)return new int[0];string value=line.Trim();if(value.StartsWith("|",StringComparison.Ordinal))value=value.Substring(1);if(value.EndsWith("|",StringComparison.Ordinal))value=value.Substring(0,value.Length-1);string[] cells=value.Split('|');var result=new int[cells.Length];for(int i=0;i<cells.Length;i++){string cell=cells[i].Trim();result[i]=cell.StartsWith(":",StringComparison.Ordinal)&&cell.EndsWith(":",StringComparison.Ordinal)?1:cell.EndsWith(":",StringComparison.Ordinal)?2:0;}return result;}
-void LiveEditTable(int action){RunLiveCommand(delegate(ICSharpCode.AvalonEdit.Document.TextDocument d,int s,int l){switch(action){case 0:return MarkdownTableCommands.AddRowBelow(d,s);case 1:return MarkdownTableCommands.RemoveRow(d,s);case 2:return MarkdownTableCommands.AddColumnRight(d,s);case 3:return MarkdownTableCommands.RemoveColumn(d,s);case 4:return MarkdownTableCommands.DeleteTable(d,s);case 5:return MarkdownTableCommands.ParagraphAfterGap(d,s);default:return MarkdownTableCommands.AlignColumn(d,s,action-6);}});UpdateTableTools();}
+void LiveEditTable(int action){if(!LiveTableCaret)return;RunLiveCommand(delegate(ICSharpCode.AvalonEdit.Document.TextDocument d,int s,int l){switch(action){case 0:return MarkdownTableCommands.AddRowBelow(d,s);case 1:return MarkdownTableCommands.RemoveRow(d,s);case 2:return MarkdownTableCommands.AddColumnRight(d,s);case 3:return MarkdownTableCommands.RemoveColumn(d,s);case 4:return MarkdownTableCommands.DeleteTable(d,s);case 5:return MarkdownTableCommands.ParagraphAfterGap(d,s);default:return MarkdownTableCommands.AlignColumn(d,s,action-6);}});UpdateTableTools();}
 // Actions 9/10: move the whole table one list level out or in. A table inside a list item is
 // written as its lines indented by the item's continuation indent, so outdent takes one indent
 // unit off every line and indent writes the item's own content indent (MarkdownTableCommands.
@@ -202,37 +223,76 @@ void TableLevelDocumentChanged(object sender,ICSharpCode.AvalonEdit.Document.Doc
     int low=document.GetLineByOffset(offset).LineNumber,high=low;
     if(change.InsertionLength>0){int end=offset+change.InsertionLength;if(end<offset||end>length)end=length;high=document.GetLineByOffset(end).LineNumber;}
     if(!tableLevelEdits){tableLevelEdits=true;tableLevelEditLow=low;tableLevelEditHigh=high;}else{if(low<tableLevelEditLow)tableLevelEditLow=low;if(high>tableLevelEditHigh)tableLevelEditHigh=high;}
-    if(!tableLevelEditBreak&&(HasLineBreak(change.InsertedText)||HasLineBreak(change.RemovedText)))tableLevelEditBreak=true;
+    bool lineBreak=HasLineBreak(change.InsertedText)||HasLineBreak(change.RemovedText);
+    if(lineBreak){
+        if(!tableLevelEditBreak)tableLevelEditBreak=true;
+        liveAlignDirty=true;
+    }else if(liveTableFirst>0&&low<=liveTableFirst+1&&high>=liveTableFirst){
+        liveAlignDirty=true;
+    }
 }
-// Reuse the cached answer unless the table, its header text or one of the lines the move reads
+// Reuse the cached answer unless the table, its header indent or one of the lines the move reads
 // changed: any edit on the lines above the header (the list scans), on the blank line under the
 // table (a typed one can take the continuation line over), or a removed line break that merged
-// the bottom edge. An edit between the header and the last row cannot reach any of them.
-bool TableLevelCacheHit(int first,int last,string firstText){
+// the bottom edge. An edit inside a cell (including the header) cannot change the indent answer.
+static string LeadingIndent(string text){int i=0;while(i<text.Length&&(text[i]==' '||text[i]=='\t'))i++;return i==0?string.Empty:text.Substring(0,i);}
+bool TableLevelCacheHit(int first,int last,string firstIndent){
     if(!tableLevelValid||!Object.ReferenceEquals(tableLevelDocument,source.Document))return false;
-    if(first!=tableLevelFirst||last!=tableLevelLast||firstText!=tableLevelFirstText)return false;
+    if(first!=tableLevelFirst||last!=tableLevelLast||firstIndent!=tableLevelFirstText)return false;
     if(!tableLevelEdits)return true;
     int from=first-TableLevelScanLines;if(from<1)from=1;
     if(tableLevelEditLow<first&&tableLevelEditHigh>=from)return false;
     if(tableLevelEditLow<=last+1&&tableLevelEditHigh>=last+1)return false;
     return !(tableLevelEditBreak&&tableLevelEditLow<=last&&tableLevelEditHigh>=last);
 }
-void ComputeTableLevelState(ICSharpCode.AvalonEdit.Document.TextDocument document,int first,int last,string firstText){
-    int offset=Math.Max(0,Math.Min(source.CaretIndex,document.TextLength));
-    string indentReason,outdentReason;
-    MarkdownTableCommands.TableLevelState(document,offset,out liveLevelIndent,out liveLevelOutdent,out indentReason,out outdentReason);
-    liveLevelIndentReason=indentReason;liveLevelOutdentReason=outdentReason;
-    tableLevelDocument=document;tableLevelFirst=first;tableLevelLast=last;tableLevelFirstText=firstText;tableLevelValid=true;tableLevelEdits=false;
+// Typing inside an active table must stay O(edited line), never walking tableStart..lastLine on
+// every keystroke. When no line break occurred and every edited line (plus last+1 when the last
+// row was edited) keeps the same table start in BlockCache, tableLevelLast and the level state
+// stay valid without calling TryTableExtent.
+bool TableLevelExtentHit(ICSharpCode.AvalonEdit.Document.TextDocument document,int first,string firstIndent){
+    if(tableLevelLast>document.LineCount)return false;
+    if(!TableLevelCacheHit(first,tableLevelLast,firstIndent))return false;
+    if(!tableLevelEdits)return true;
+    if(tableLevelEditBreak||tableLevelEditLow<first||tableLevelEditHigh>tableLevelLast||tableLevelEditHigh-tableLevelEditLow>16)return false;
+    for(int n=tableLevelEditLow;n<=tableLevelEditHigh;n++){
+        var edited=MarkdownLivePreview.BlockAt(document,document.GetLineByNumber(n),false,MarkdownLivePreview.KeystrokeBlockScanLimit);
+        if(!edited.InTable||edited.TableFirstLine!=first)return false;
+    }
+    if(tableLevelEditHigh==tableLevelLast&&tableLevelLast<document.LineCount){
+        var below=MarkdownLivePreview.BlockAt(document,document.GetLineByNumber(tableLevelLast+1),false,MarkdownLivePreview.KeystrokeBlockScanLimit);
+        if(below.InTable)return false;
+    }
+    return true;
 }
-void UpdateTableLevelTools(bool shown,bool table,int first,int last){
+void ComputeTableLevelState(ICSharpCode.AvalonEdit.Document.TextDocument document,int first,int last,string firstIndent){
+    string indentReason,outdentReason;
+    MarkdownTableCommands.TableLevelState(document,first,last,out liveLevelIndent,out liveLevelOutdent,out indentReason,out outdentReason);
+    liveLevelIndentReason=indentReason;liveLevelOutdentReason=outdentReason;
+    tableLevelDocument=document;tableLevelFirst=first;tableLevelLast=last;tableLevelFirstText=firstIndent;tableLevelValid=true;tableLevelEdits=false;tableLevelEditBreak=false;
+}
+void UpdateTableLevelTools(bool shown,bool table,int first){
     if(tableActions.Count<11)return;
     bool indentAvailable=false,outdentAvailable=false;string indentTip=null,outdentTip=null;
     if(shown&&table){
         var document=source.Document;
-        string firstText=document.GetText(document.GetLineByNumber(first));
-        if(!TableLevelCacheHit(first,last,firstText))ComputeTableLevelState(document,first,last,firstText);
-        indentAvailable=liveLevelIndent;outdentAvailable=liveLevelOutdent;
-        indentTip=liveLevelIndentReason;outdentTip=liveLevelOutdentReason;
+        string firstIndent=LeadingIndent(document.GetText(document.GetLineByNumber(first)));
+        if(TableLevelExtentHit(document,first,firstIndent)){
+            tableLevelEdits=false;tableLevelEditBreak=false;
+            indentAvailable=liveLevelIndent;outdentAvailable=liveLevelOutdent;
+            indentTip=liveLevelIndentReason;outdentTip=liveLevelOutdentReason;
+        }else{
+            int fullFirst,fullLast;
+            if(LiveTableExtent(out fullFirst,out fullLast)){
+                if(fullFirst!=first)firstIndent=LeadingIndent(document.GetText(document.GetLineByNumber(fullFirst)));
+                if(TableLevelCacheHit(fullFirst,fullLast,firstIndent)){
+                    tableLevelEdits=false;tableLevelEditBreak=false;
+                }else{
+                    ComputeTableLevelState(document,fullFirst,fullLast,firstIndent);
+                }
+                indentAvailable=liveLevelIndent;outdentAvailable=liveLevelOutdent;
+                indentTip=liveLevelIndentReason;outdentTip=liveLevelOutdentReason;
+            }
+        }
     }
     Button outdent=tableActions[9],indent=tableActions[10];
     // The tooltip is rewritten on every refresh, so it goes through T() here: the old code put the

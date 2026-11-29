@@ -154,23 +154,6 @@ namespace MDNote {public partial class MainWindow {
     // alternate so the paragraph a setext underline promotes is intact when the underline arrives
     // (that heading is one line of lookahead, like the renderer's Before().Setext).
     const int OutlineHead=4096;
-    const int OutlineParseLimit=16384;
-    sealed class OutlineLine {
-        internal char[] Head=new char[OutlineHead];
-        char[] spare=new char[OutlineHead];
-        internal char Marker;internal int MarkerLength;internal bool TailWhite=true,HasBacktick;
-        internal int Length,HeadLength;
-        int state,indent;
-        internal void Feed(char c,bool headings){
-            Length++;if(HeadLength<OutlineHead)Head[HeadLength++]=c;
-            if(state==4)return;
-            if(state==0){if(c==' '||c=='\t'){if(++indent>3)state=4;return;}if(c=='`'||c=='~'||(c=='#'&&headings)){Marker=c;MarkerLength=1;state=1;}else state=4;return;}
-            if(state==1){if(c==Marker){MarkerLength++;if(Marker=='#'&&MarkerLength>6)state=4;return;}state=Marker=='#'?2:3;if(state==2)return;}
-            TailWhite&=c==' '||c=='\t';HasBacktick|=c=='`';
-        }
-        internal bool Fence {get{return (state==1||state==3)&&(Marker=='`'||Marker=='~')&&MarkerLength>=3;}}
-        internal void Reset(){Marker='\0';MarkerLength=0;TailWhite=true;HasBacktick=false;state=0;indent=0;Length=0;HeadLength=0;var swap=Head;Head=spare;spare=swap;}
-    }
     // The line's outer markers, read in MarkdownLivePreview.ParseLine's order: indentation,
     // blockquote markers, an ATX heading ("# title", "> # title"), then a list marker and the
     // quote markers and ATX heading inside the item ("- ## item", "> - ## item"). level>0 means
@@ -365,46 +348,37 @@ namespace MDNote {public partial class MainWindow {
         for(int i=level-2;i>=0;i--)if(parents[i]!=null){parent=parents[i];break;}if(parent==null)roots.Add(node);else parent.Children.Add(node);parents[level-1]=node;for(int i=level;i<parents.Length;i++)parents[i]=null;
     }
     static List<SourceOutlineNode> ScanSourceOutline(ITextSource snapshot,CancellationToken cancellation){
-        var roots=new List<SourceOutlineNode>();var parents=new SourceOutlineNode[6];int offset=0;char fence='\0';int fenceLength=0;
+        var roots=new List<SourceOutlineNode>();var parents=new SourceOutlineNode[6];
         bool pending=false;int pendingOffset=0;char[] pendingText=null;int pendingLength=0;
-        // YAML front matter is not document structure: its "---"s are not rules/underlines and a
-        // "#" line inside it is not a heading. The shared rule reads only line 1 for the common case.
-        int frontMatterEnd=MarkdownLivePreview.FrontMatterEnd(snapshot);
-        int lineNumber=1;
-        using(var reader=snapshot.CreateReader()){
-            var line=new OutlineLine();var chunk=new char[8192];int count;bool previousCR=false;
-            Action consume=delegate{
-                cancellation.ThrowIfCancellationRequested();
-                int number=lineNumber++;
-                if(number<=frontMatterEnd){line.Reset();pending=false;return;}
-                bool fenceLine=line.Fence;char symbol=line.Marker;int length=line.MarkerLength;bool white=line.TailWhite,backtick=line.HasBacktick;
-                int lineLength=line.Length,headLength=line.HeadLength;char[] head=line.Head;line.Reset();
-                if(fence!='\0'){if(fenceLine&&symbol==fence&&length>=fenceLength&&white)fence='\0';pending=false;return;}
-                if(fenceLine&&!(symbol=='`'&&backtick)){fence=symbol;fenceLength=length;pending=false;return;}
-                if(lineLength>OutlineParseLimit){pending=false;return;}
-                int level,titleStart;
-                OutlineClassify(head,headLength,out level,out titleStart);
-                if(level>0){
-                    string title=OutlineLabel(OutlineAtxRaw(head,headLength,titleStart));
-                    if(title!=null&&title.Length>0)AddOutlineNode(roots,parents,offset,title,level);
-                    pending=false;return;
+        char[] head=new char[OutlineHead],spare=new char[OutlineHead];
+        // Shared streaming WalkBlocks tracks front matter, fences, <pre>, <table>, $$ math and tables
+        // identically to the live renderer while keeping O(1) ring-buffer memory and thread safety.
+        MarkdownLivePreview.WalkBlocks(snapshot,cancellation,delegate(MarkdownLivePreview.StreamBlockLine entry){
+            MarkdownLivePreview.LineBlockInfo block=entry.Block;
+            if(block.InFrontMatter||block.InFence||block.InHtmlPre||block.InHtmlTable||block.InMath||block.InTable||entry.Length>MarkdownLivePreview.CodeLineLimit){pending=false;return;}
+            string lineText=entry.Text;
+            int headLength=lineText==null?0:Math.Min(lineText.Length,OutlineHead);
+            if(headLength>0)lineText.CopyTo(0,head,0,headLength);
+            int level,titleStart;
+            OutlineClassify(head,headLength,out level,out titleStart);
+            if(level>0){
+                string title=OutlineLabel(OutlineAtxRaw(head,headLength,titleStart));
+                if(title!=null&&title.Length>0)AddOutlineNode(roots,parents,entry.Offset,title,level);
+                pending=false;return;
+            }
+            int underline=OutlineUnderline(head,headLength);
+            if(underline>0){
+                if(pending&&pendingText!=null){
+                    string promoted=OutlineLabel(OutlineParagraphRaw(pendingText,pendingLength));
+                    if(promoted!=null&&promoted.Length>0)AddOutlineNode(roots,parents,pendingOffset,promoted,underline);
                 }
-                int underline=OutlineUnderline(head,headLength);
-                if(underline>0){
-                    if(pending&&pendingText!=null){
-                        string promoted=OutlineLabel(OutlineParagraphRaw(pendingText,pendingLength));
-                        if(promoted!=null&&promoted.Length>0)AddOutlineNode(roots,parents,pendingOffset,promoted,underline);
-                    }
-                    pending=false;return;
-                }
-                if(OutlineParagraph(head,headLength)){pending=true;pendingOffset=offset;pendingText=head;pendingLength=headLength;}
-                else pending=false;
-            };
-            int position=0;while((count=reader.Read(chunk,0,chunk.Length))>0){cancellation.ThrowIfCancellationRequested();for(int i=0;i<count;i++,position++){
-                char c=chunk[i];if(previousCR){previousCR=false;if(c=='\n'){offset=position+1;continue;}}
-                if(c=='\r'||c=='\n'){consume();offset=position+1;previousCR=c=='\r';}else line.Feed(c,fence=='\0');
-            }}consume();
-        }
+                pending=false;return;
+            }
+            if(block.Kind==MarkdownLivePreview.LineBlockKind.None&&OutlineParagraph(head,headLength)){
+                pending=true;pendingOffset=entry.Offset;pendingText=head;pendingLength=headLength;
+                char[] swap=head;head=spare;spare=swap;
+            }else pending=false;
+        });
         return roots;
     }
     void SetupSourceOutline(){
@@ -438,7 +412,10 @@ namespace MDNote {public partial class MainWindow {
                 TreeViewItem pressed=outlinePressedItem;outlinePressedItem=null;JumpOutlineItem(pressed);
             }));
         };
-        outline.IsVisibleChanged+=delegate{if(outline.Visibility!=Visibility.Visible){CancelSourceOutline();ClearOutlineItems();outlineSignature=null;}};Closed+=delegate{CancelSourceOutline();ClearOutlineItems();};
+        outline.IsVisibleChanged+=delegate{if(outline.Visibility!=Visibility.Visible){CancelSourceOutline();ClearOutlineItems();outlineSignature=null;}};
+        HookOutlineDocument();
+        source.DocumentChanged+=delegate{HookOutlineDocument();};
+        Closed+=delegate{UnhookOutlineDocument();CancelSourceOutline();ClearOutlineItems();};
     }
     bool RefreshLargeSourceOutline(){
         if(source.Document.TextLength<256*1024&&source.Document.LineCount<2000){CancelSourceOutline();return false;}

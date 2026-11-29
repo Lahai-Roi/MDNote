@@ -115,7 +115,7 @@ internal static class ImageSaveProbe {
                 }
             }
             // "text" is a property (a lazy snapshot of the editor), not a field.
-            SetField(window,"saved",(string)typeof(MainWindow).GetProperty("text",Members).GetValue(window,null));
+            SetField(window,"saved",(string)typeof(MainWindow).GetProperty("text",Members).GetValue(window,null));SetField(window,"savedTextMode",typeof(MainWindow).GetProperty("PlainText",Members).GetValue(window,null));
             SetField(window,"recoveredDocument",false);
             window.Close();
             Pump();
@@ -159,7 +159,7 @@ internal static class ImageSaveProbe {
             Check(name+" file on disk holds the same text",File.Exists(target)&&Nl(ReadDisk(target))==Nl(expectText),expectText,File.Exists(target)?ReadDisk(target):"(no file)");
             for(int i=0;i<count;i++){
                 bool inTemp=File.Exists(pictures[i]),inDoc=File.Exists(Path.Combine(docFolder,names[i]));
-                if(moved[i])Check(name+" picture "+(i+1)+" moved into doc\\",!inTemp&&inDoc,"temp=False doc=True","temp="+inTemp+" doc="+inDoc);
+                if(moved[i])Check(name+" picture "+(i+1)+" copied into doc\\ (staged kept for undo)",inTemp&&inDoc,"temp=True doc=True","temp="+inTemp+" doc="+inDoc);
                 else Check(name+" picture "+(i+1)+" stays in temp, not in doc\\",inTemp&&!inDoc,"temp=True doc=False","temp="+inTemp+" doc="+inDoc);
             }
             Check(name+" doc\\ holds only the moved pictures",FileCount(docFolder)==movedCount,"files="+movedCount,"files="+FileCount(docFolder));
@@ -220,12 +220,137 @@ internal static class ImageSaveProbe {
             bool savedB=SaveWith(saverB,false,targetB,out error);
             Check(name+" second save succeeded",savedB,"saved=True","saved="+savedB+" "+error);
             string movedB=Path.Combine(folderB,fileName);
-            Check(name+" second save moved the picture (docB\\ has it, temp is empty of it)",File.Exists(movedB)&&!File.Exists(picture),"docB=True temp=False","docB="+File.Exists(movedB)+" temp="+File.Exists(picture));
+            Check(name+" second save copied the picture (docB\\ has it, staged kept for undo)",File.Exists(movedB)&&File.Exists(picture),"docB=True temp=True","docB="+File.Exists(movedB)+" temp="+File.Exists(picture));
             Check(name+" second document link is relative",Nl(Text(saverB))==relB,relB,Text(saverB));
             Check(name+" second file on disk holds the relative link",File.Exists(targetB)&&Nl(ReadDisk(targetB))==relB,relB,File.Exists(targetB)?ReadDisk(targetB):"(no file)");
             Check(name+" first copy in docA\\ is untouched",File.Exists(copyA)&&FileCount(folderA)==1,"docA files=1","docA files="+FileCount(folderA));
         }catch(Exception ex){Check(name+" run",false,"no exception",ex.GetType().Name+": "+ex.Message);}
         finally{SafeClose(windowB);SafeClose(windowA);}
+    }
+
+    // Finding 6: Insert staged image into saved MD -> Save -> Undo still resolves staged file;
+    // closed-window .draft and Undo history spare staged files while unreferenced stale files clean up.
+    static void RunSaveUndoAndDraft(){
+        string name="case8-undo-draft";
+        MainWindow window=null;
+        string oldTestRoot=RecoveryStore.TestRoot;
+        Action<System.Collections.Generic.List<string>> oldRecycle=ImageTempCleanup.RecycleOverride;
+        try{
+            string dir=Path.Combine(OutDir,name);
+            string tempDir=Path.Combine(Path.Combine(OutDir,"temp-images"),name);
+            string recDir=Path.Combine(dir,"recovery");
+            ResetFolder(dir);ResetFolder(tempDir);ResetFolder(recDir);
+            MainWindow.ImageTempFolderOverride=tempDir;
+            RecoveryStore.TestRoot=recDir;
+
+            string extPic=Path.Combine(dir,"source.png");
+            WriteImage(extPic);
+            string docFile=Path.Combine(dir,"memo.md");
+            string docFolder=Path.Combine(dir,"memo");
+            File.WriteAllText(docFile,"# memo\n\n",new UTF8Encoding(false));
+
+            window=new MainWindow {ShowInTaskbar=false,ShowActivated=false,Width=900,Height=700};
+            window.Show();
+            Call(window,"LoadFileCore",docFile);
+            Pump();
+            window.SetMode(true);Pump();
+
+            SourceEditor editor=Source(window);
+            editor.Select(editor.Document.TextLength,0);Pump();
+            Call(window,"InsertImageFilesAtCaret",new object[]{new string[]{extPic}});Pump();
+            string stagedPic=Path.Combine(tempDir,"source.png");
+            string afterInsert=editor.Document.Text;
+            Check(name+" insert staged image",File.Exists(stagedPic)&&afterInsert.IndexOf(RefOf(stagedPic),StringComparison.Ordinal)>=0,"staged exists and linked","exists="+File.Exists(stagedPic));
+
+            string error;
+            bool saved=SaveWith(window,false,null,out error);
+            string copiedPic=Path.Combine(docFolder,"source.png");
+            Check(name+" save copied to memo\\ and kept staged",saved&&File.Exists(copiedPic)&&File.Exists(stagedPic),"saved=True doc=True temp=True","saved="+saved+" doc="+File.Exists(copiedPic)+" temp="+File.Exists(stagedPic)+" "+error);
+
+            Call(window,"Undo");Pump();
+            Check(name+" undo restores staged link and file resolves",editor.Document.Text==afterInsert&&File.Exists(stagedPic)&&SameBytes(extPic,stagedPic),"staged link + intact file","text='"+OneLine(editor.Document.Text)+"' exists="+File.Exists(stagedPic));
+
+            bool savedAgain=SaveWith(window,false,null,out error);
+            Check(name+" re-save after undo reuses memo\\ copy without -2 duplicate",savedAgain&&FileCount(docFolder)==1&&File.Exists(copiedPic),"files=1","saved="+savedAgain+" files="+FileCount(docFolder)+" "+error);
+
+            // Closed-window session/recovery draft protection + >7d stale cleanup.
+            string draftPic=Path.Combine(tempDir,"draft-only.png");
+            string orphanPic=Path.Combine(tempDir,"orphan.png");
+            WriteImage(draftPic);
+            WriteImage(orphanPic);
+            DateTime stale=DateTime.UtcNow.AddDays(-10);
+            foreach(string p in new string[]{stagedPic,draftPic,orphanPic}){
+                File.SetCreationTimeUtc(p,stale);
+                File.SetLastWriteTimeUtc(p,stale);
+            }
+            var draftRecord=new RecoveryRecord {Name="closed-session",OriginalPath="",PlainText=false,CodePage=65001,Newline="\n"};
+            RecoveryStore.WriteSync("session-closed-1-0-0",draftRecord,null,"![d]("+RefOf(draftPic)+")\n");
+
+            var recycled=new System.Collections.Generic.List<string>();
+            ImageTempCleanup.RecycleOverride=delegate(System.Collections.Generic.List<string> files){recycled.AddRange(files);};
+            ImageTempCleanup.RunProbeCleanup(window,tempDir);
+
+            bool sparedUndo=!recycled.Contains(stagedPic);
+            bool sparedDraft=!recycled.Contains(draftPic);
+            bool sweptOrphan=recycled.Contains(orphanPic);
+            Check(name+" cleanup spares undo/draft images and sweeps unreferenced stale image",
+                sparedUndo&&sparedDraft&&sweptOrphan,
+                "sparedUndo=True sparedDraft=True sweptOrphan=True",
+                "sparedUndo="+sparedUndo+" sparedDraft="+sparedDraft+" sweptOrphan="+sweptOrphan+" count="+recycled.Count);
+        }catch(Exception ex){Check(name+" run",false,"no exception",ex.GetType().Name+": "+ex.Message);}
+        finally{
+            ImageTempCleanup.RecycleOverride=oldRecycle;
+            RecoveryStore.TestRoot=oldTestRoot;
+            SafeClose(window);
+        }
+    }
+
+    // Finding 8: failing HTML export leaves an existing destination file completely untouched and cleans temp.
+    static void RunFailingHtmlExport(){
+        string name="case9-html-export-atomic";
+        try{
+            string dir=Path.Combine(OutDir,name);
+            ResetFolder(dir);
+            string htmlPath=Path.Combine(dir,"existing.html");
+            byte[] original=new UTF8Encoding(false).GetBytes("<!DOCTYPE html><html><body>original-content</body></html>\r\n");
+            File.WriteAllBytes(htmlPath,original);
+
+            bool midWriteThrew=false;
+            HtmlExporter.WriteObserver=delegate(string phase){
+                if(phase=="writing-temp")throw new IOException("simulated mid-write disk error");
+            };
+            try{
+                HtmlExporter.WriteFile(htmlPath,"<html><body>corrupted-new</body></html>");
+            }catch(IOException){
+                midWriteThrew=true;
+            }finally{
+                HtmlExporter.WriteObserver=null;
+            }
+            byte[] afterMid=File.Exists(htmlPath)?File.ReadAllBytes(htmlPath):new byte[0];
+            bool midSame=afterMid.Length==original.Length;
+            for(int i=0;midSame&&i<original.Length;i++)if(afterMid[i]!=original[i])midSame=false;
+            int tmpAfterMid=Directory.GetFiles(dir,"*.tmp").Length;
+            Check(name+" mid-write failure keeps original file intact and cleans temp",
+                midWriteThrew&&midSame&&tmpAfterMid==0,
+                "threw=True same=True tmp=0",
+                "threw="+midWriteThrew+" same="+midSame+" tmp="+tmpAfterMid);
+
+            bool lockThrew=false;
+            using(var locker=new FileStream(htmlPath,FileMode.Open,FileAccess.ReadWrite,FileShare.None)){
+                try{HtmlExporter.WriteFile(htmlPath,"<html><body>should-not-replace</body></html>");}
+                catch(IOException){lockThrew=true;}
+                catch(UnauthorizedAccessException){lockThrew=true;}
+            }
+            byte[] afterLock=File.Exists(htmlPath)?File.ReadAllBytes(htmlPath):new byte[0];
+            bool lockSame=afterLock.Length==original.Length;
+            for(int i=0;lockSame&&i<original.Length;i++)if(afterLock[i]!=original[i])lockSame=false;
+            int tmpAfterLock=Directory.GetFiles(dir,"*.tmp").Length;
+            Check(name+" replace failure keeps original file intact and cleans temp",
+                lockThrew&&lockSame&&tmpAfterLock==0,
+                "threw=True same=True tmp=0",
+                "threw="+lockThrew+" same="+lockSame+" tmp="+tmpAfterLock);
+        }catch(Exception ex){Check(name+" run",false,"no exception",ex.GetType().Name+": "+ex.Message);}
+        finally{HtmlExporter.WriteObserver=null;}
     }
 
     /* Case 7: the shared picture is copied by a Save As that is then refused (the target is open in
@@ -303,13 +428,41 @@ internal static class ImageSaveProbe {
             RunCase("caseA2","\\``code ![x]({1}) `` tail",new bool[]{true});
             // "\```" leaves a 2-backtick run that the 2-backtick closer closes: code.
             RunCase("caseA3","\\```code ![x]({1}) `` tail",new bool[]{false});
+            // Inline code stays on a single line in the renderer, 4-space lines and "> ~~~~" are not fenced in ReadFence.
             RunCase("caseB","`open ![x]({1})\n>\n![x]({2}) `close",new bool[]{true,true});
-            RunCase("caseC","- item\n\n    ```\n    ![x]({1})\n    ```\n\n![x]({2})",new bool[]{false,true});
-            RunCase("caseD",">\t~~~~\n> ![x]({1})\n> ~~~\n> ~~~~~\n![x]({2})",new bool[]{false,true});
+            RunCase("caseC","- item\n\n    ```\n    ![x]({1})\n    ```\n\n![x]({2})",new bool[]{true,true});
+            RunCase("caseD",">\t~~~~\n> ![x]({1})\n> ~~~\n> ~~~~~\n![x]({2})",new bool[]{true,true});
+            RunCase("caseListFence","- item\n  ```\n  ![x]({1})\n  ```",new bool[]{false});
+            RunCase("caseQuoteFence","> ```\n> ![x]({1})\n> ```",new bool[]{true});
+            RunCase("caseTwoLineBacktick","`open\n![x]({1})\nclose`",new bool[]{true});
+            RunCase("caseTwoLineBacktick2","`![a]({1})\n![b]({2})`",new bool[]{true,true});
+            RunCase("caseTableMismatch","| ` | ![p]({1}) | ` |\n| --- |\n| a | b |",new bool[]{false});
+            RunCase("caseTableMismatchBody","| a | b |\n| --- |\n| ` | ![p]({1}) | ` |",new bool[]{false});
+            RunCase("caseFrontMatter","---\ntitle: ![a]({1})\ncode: ```\n---\n![b]({2})",new bool[]{false,true});
             RunCase("caseE","```\r\n![a]({1})\r\n```\r\n![b]({2})",new bool[]{false,true});
+            RunCase("caseEsc","\\![a]({1})\r\n\\\\![b]({2})\r\n\\\\\\![c]({3})\r\n\\\\\\\\![d]({4})",new bool[]{false,true,false,true});
+            RunCase("caseEscClose1","`![a]({1})\\` ![b]({2})",new bool[]{false,true});
+            RunCase("caseEscClose2","``![a]({1})\\`` ![b]({2})",new bool[]{false,true});
+            RunCase("caseEscClose3","\\` ![a]({1}) ` ![b]({2}) `",new bool[]{true,false});
+            RunCase("caseTableRow","| a | b | c |\n| --- | --- | --- |\n| ` | ![p]({1}) | ` |",new bool[]{true});
+            RunCase("caseTableHeader","| ` | ![p]({1}) | ` |\n| --- | --- | --- |",new bool[]{true});
+            RunCase("caseNonTablePipe","| ` | ![p]({1}) | ` |",new bool[]{false});
+            RunCase("caseTableCellCodeAndImg","| code | img |\n| --- | --- |\n| `![a]({1})` | ![b]({2}) |",new bool[]{false,true});
+            RunCase("caseTableEscPipe","| a | b |\n| --- | --- |\n| `![a]({1}) \\| ` | ![b]({2}) |",new bool[]{false,true});
+            RunCase("caseHtmlTableLoneFence","<table>\n<tr><td>\n```\n</td></tr>\n</table>\n![a]({1})",new bool[]{true});
+            RunCase("caseHtmlPreLoneFence","<pre>\n```\n</pre>\n![a]({1})",new bool[]{true});
+            RunCase("caseDisplayMathLoneFence","$$\n```\n$$\n![a]({1})",new bool[]{true});
+            RunCase("caseFrontMatterThenRealFence","---\ncode: ```\n---\n\n```\n![a]({1})\n```\n![b]({2})",new bool[]{false,true});
+            RunCase("caseLinkLabelBacktick","[label `](https://example.com) ![a]({1}) `tail`",new bool[]{true});
+            RunCase("caseInlineHtmlPre","<pre>![a]({1})</pre>\n![b]({2})",new bool[]{false,true});
+            RunCase("caseInlineHtmlCode","<code>![a]({1})</code>\n![b]({2})",new bool[]{false,true});
+            RunCase("caseUnfinishedImageNextLine","![unfinished](\n![ok]({1})",new bool[]{true});
+            RunCase("caseUnfinishedImageSameLine","![unfinished]( ![ok]({1})",new bool[]{true});
             RunShared("case6",false);
             RunShared("case6w",true);
             RunFailedShared();
+            RunSaveUndoAndDraft();
+            RunFailingHtmlExport();
             if(DispatchError!=null)Check("dispatcher exception",false,"none",DispatchError.GetType().Name+": "+DispatchError.Message);
         }catch(Exception ex){Check("probe run",false,"no exception",ex.GetType().Name+": "+ex.Message);}
         MainWindow.ImageTempFolderOverride=null;

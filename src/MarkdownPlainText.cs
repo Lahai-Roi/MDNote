@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Net;
 using System.Text;
+using System.Text.RegularExpressions;
+using ICSharpCode.AvalonEdit.Document;
 
 namespace MDNote {
 // Converts Markdown to the plain text that ReadableText(Markdown.Parse(...)) returns.
@@ -43,9 +45,57 @@ internal static class MarkdownPlainText {
     const string ImageLabel="[이미지: "; // Korean text; Convert's caller passes T("[이미지: ")
     static readonly string[] CodeLanguages={"javascript","js","typescript","ts","python","py","csharp","cs","c","cpp","java","json","css","go","rust","rs","sql","bash","sh","powershell","ps1","html","xml"};
 
+    internal enum SelectionSegmentKind { Markdown, InlineMarkdown, CodeBlock, LiteralBlock }
+    internal sealed class SelectionSegment {
+        internal SelectionSegmentKind Kind;
+        internal string Text;
+        internal string Language;
+        internal bool PureInlineCode;
+    }
+
+    static readonly Regex SelectionLivePrefix=new Regex(@"^[ \t]*(?:(?:>[ \t]?)+[ \t]*)?(?:(?:[-+*]|\d+[.)])[ \t]+)?(?:\[[ xX]\][ \t]+)?(?:#{1,6}[ \t]+)?",RegexOptions.Compiled);
+
     /* imageLabel is the "[이미지: " prefix an image link falls back to. A caller in a MainWindow passes
        T("[이미지: "); the default keeps the Korean text the ReadableText oracle (MDNote.cs) writes. */
     internal static string Convert(string markdown,string imageLabel=null){
+        return ConvertCore(markdown,imageLabel,true);
+    }
+    // Inline-only conversion (e.g. a single table cell copied standalone): runs AppendInline without
+    // block-level Markdown rules so "---", "```", "[TOC]", "# Title", "> quote" and "3. item" stay text.
+    internal static string ConvertInline(string markdown,string imageLabel=null){
+        if(String.IsNullOrEmpty(markdown))return "";
+        string normalized=Canonical(markdown);
+        var references=new References();
+        var result=new StringBuilder(normalized.Length+16);
+        AppendInline(result,normalized,references,imageLabel??ImageLabel);
+        return Canonical(result.ToString());
+    }
+    // Single clipboard payload-kind classifier shared by SourceCopying and paste paths: derives
+    // BlockMarkdown / InlineMarkdown / Literal once from ClassifySelection + PlainText.
+    internal static MarkdownClipboard.PayloadKind SelectionPayloadKind(List<SelectionSegment> segments,bool plainText,string markdown){
+        if(plainText)return MarkdownClipboard.PayloadKind.Literal;
+        if(segments==null||segments.Count==0)return MarkdownClipboard.PayloadKind.BlockMarkdown;
+        if(segments.Count==1&&segments[0].Kind==SelectionSegmentKind.InlineMarkdown)return MarkdownClipboard.PayloadKind.InlineMarkdown;
+        if(segments.Count==1&&segments[0].PureInlineCode)return MarkdownClipboard.PayloadKind.Literal;
+        bool allLiteral=true;
+        var literalText=new StringBuilder();
+        for(int i=0;i<segments.Count;i++){
+            SelectionSegment seg=segments[i];
+            if(seg.Kind!=SelectionSegmentKind.CodeBlock&&seg.Kind!=SelectionSegmentKind.LiteralBlock){allLiteral=false;break;}
+            if(i>0)literalText.Append('\n');
+            literalText.Append(seg.Text);
+        }
+        // Only mark Literal when no block delimiters (``` fences or <pre> tags) were stripped from
+        // the copied markdown; a whole fenced block or <pre> element copied with its delimiters still
+        // carries block Markdown syntax that plain paste should render to its visible body.
+        if(allLiteral&&markdown!=null&&String.Equals(literalText.ToString(),markdown,StringComparison.Ordinal))
+            return MarkdownClipboard.PayloadKind.Literal;
+        return MarkdownClipboard.PayloadKind.BlockMarkdown;
+    }
+    static string ConvertBody(string markdown,string imageLabel){
+        return ConvertCore(markdown,imageLabel,false);
+    }
+    static string ConvertCore(string markdown,string imageLabel,bool detectFrontMatter){
         if(markdown==null)markdown="";
         // Markdown.ParseCore collapses CRLF and CR before splitting lines.
         string normalized=markdown.Replace("\r\n","\n").Replace('\r','\n');
@@ -55,12 +105,481 @@ internal static class MarkdownPlainText {
         // and nothing inside it is a definition or block markup (the live box and export agree).
         // The opener test is FrontMatterEnd's own first check, repeated here so an ordinary
         // document never loads the live-preview type (cold WPF statics) just to learn "no".
-        int frontMatter=lines.Length>=2&&String.Equals(lines[0],"---",StringComparison.Ordinal)?MarkdownLivePreview.FrontMatterEnd(lines):0;
+        int frontMatter=detectFrontMatter&&lines.Length>=2&&String.Equals(lines[0],"---",StringComparison.Ordinal)?MarkdownLivePreview.FrontMatterEnd(lines):0;
         ScanReferences(lines,references,frontMatter);
         var result=new StringBuilder(normalized.Length+16);
         Render(lines,references,result,imageLabel??ImageLabel,frontMatter);
         if(result.Length>0)result.Length--;        // ReadableText drops the final block newline
         return Canonical(result.ToString());
+    }
+
+    // Block-level code check (front matter, fenced code block, multiline or single-line <pre>) backed
+    // by MarkdownCodeMap.cs. Classifies its single line via BlockAt (reusing the attached live
+    // BlockCache or DetachedBlockCache instead of walking from line 1) and returns false for inline
+    // code spans inside prose/table rows so prefix and table-cell selection projection still work.
+    internal static bool IsBlockCodeAt(TextDocument document,int offset){
+        if(document==null||document.TextLength==0)return false;
+        offset=Math.Max(0,Math.Min(offset,document.TextLength));
+        DocumentLine line=document.GetLineByOffset(offset);
+        MarkdownLivePreview.LineBlockInfo info=MarkdownLivePreview.BlockAt(document,line,false,MarkdownLivePreview.CommandBlockScanLimit);
+        return info.StateKnown&&info.Kind==MarkdownLivePreview.LineBlockKind.Code;
+    }
+
+    // Single context-aware selection classifier shared by plain copy (ConvertSelection) and rich copy
+    // (Markdown.ParseSelectionForRichCopy). Uses MarkdownCodeMap.cs public entry points so every copy
+    // flavour agrees on fenced code, YAML front matter, HTML <pre>, display-math interiors, split inline
+    // code spans, GFM tables, lists and blockquotes.
+    internal static List<SelectionSegment> ClassifySelection(TextDocument document,int start,int length,bool extendPrefix){
+        var segments=new List<SelectionSegment>();
+        if(document==null||length<=0||document.TextLength==0)return segments;
+        start=Math.Max(0,Math.Min(start,document.TextLength));
+        length=Math.Max(0,Math.Min(length,document.TextLength-start));
+        if(length<=0)return segments;
+        int end=start+length;
+        DocumentLine startLine=document.GetLineByOffset(start);
+        DocumentLine endLine=document.GetLineByOffset(end);
+        bool trailingNewline=end>start&&end==endLine.Offset&&endLine.LineNumber>startLine.LineNumber;
+        DocumentLine lastContentLine=trailingNewline?endLine.PreviousLine:endLine;
+
+        // Seed the first selected line's block state via BlockAt (uses live BlockCache or DetachedBlockCache
+        // instead of re-walking from line 1), then step only the remaining selected lines.
+        MarkdownLivePreview.LineBlockInfo firstInfo=MarkdownLivePreview.BlockAt(document,startLine,false,MarkdownLivePreview.CommandBlockScanLimit);
+        int frontMatter=firstInfo.InFrontMatter?MarkdownLivePreview.FrontMatterEnd(document):0;
+        if(frontMatter>0&&lastContentLine.LineNumber<=frontMatter){
+            segments.Add(new SelectionSegment {Kind=SelectionSegmentKind.LiteralBlock,Text=MarkdownClipboard.CanonicalNewlines(document.GetText(start,length))});
+            return segments;
+        }
+
+        int firstNum=startLine.LineNumber,lastNum=lastContentLine.LineNumber;
+        int count=lastNum-firstNum+1;
+        var beforeStates=new MarkdownLivePreview.BlockState[count];
+        var afterStates=new MarkdownLivePreview.BlockState[count];
+        if(firstInfo.StateKnown&&!firstInfo.InFrontMatter){
+            beforeStates[0]=firstInfo.Before;
+            afterStates[0]=firstInfo.After;
+            MarkdownLivePreview.BlockState walk=firstInfo.After;
+            DocumentLine cur=startLine.NextLine;
+            for(int idx=1;idx<count&&cur!=null;idx++){
+                beforeStates[idx]=walk;
+                walk=MarkdownLivePreview.Step(document,cur,walk);
+                afterStates[idx]=walk;
+                cur=cur.NextLine;
+            }
+        }else{
+            MarkdownLivePreview.BlockState walk=new MarkdownLivePreview.BlockState();
+            int startIdx=frontMatter>0?Math.Max(0,frontMatter+1-firstNum):0;
+            DocumentLine cur=startIdx==0?startLine:document.GetLineByNumber(firstNum+startIdx);
+            for(int idx=startIdx;idx<count&&cur!=null;idx++){
+                beforeStates[idx]=walk;
+                walk=MarkdownLivePreview.Step(document,cur,walk);
+                afterStates[idx]=walk;
+                cur=cur.NextLine;
+            }
+        }
+
+        // Fast path: selection lies strictly inside one fenced code block body (no opener/closer line).
+        if(firstNum>frontMatter&&beforeStates[0].Fence!='\0'&&afterStates[0].Fence!='\0'){
+            bool allFenceBody=true;
+            for(int idx=1;idx<count;idx++){
+                if(beforeStates[idx].Fence=='\0'||afterStates[idx].Fence=='\0'){allFenceBody=false;break;}
+            }
+            if(allFenceBody){
+                DocumentLine openerLine=beforeStates[0].FenceStart;
+                string language=openerLine==null?null:LiveCodeHighlight.FenceLanguage(document.GetText(openerLine.Offset,openerLine.Length));
+                segments.Add(new SelectionSegment {
+                    Kind=SelectionSegmentKind.CodeBlock,
+                    Text=MarkdownClipboard.CanonicalNewlines(document.GetText(start,length)),
+                    Language=language
+                });
+                return segments;
+            }
+        }
+
+        // Verified GFM table selection (cannot trigger inside fences, front matter or <pre>).
+        if(extendPrefix&&firstNum>frontMatter&&afterStates[0].Table&&afterStates[count-1].Table&&
+           afterStates[0].TableStart!=null&&Object.ReferenceEquals(afterStates[0].TableStart,afterStates[count-1].TableStart)){
+            bool singleCell;
+            string tableFragment=TryProjectTableSelection(document,start,end,out singleCell);
+            if(tableFragment!=null){
+                segments.Add(new SelectionSegment {Kind=singleCell?SelectionSegmentKind.InlineMarkdown:SelectionSegmentKind.Markdown,Text=tableFragment});
+                return segments;
+            }
+        }
+
+        SelectionSegment current=null;
+        StringBuilder currentBuffer=null;
+        object currentGroup=null;
+        for(int idx=0;idx<count;idx++){
+            int n=firstNum+idx;
+            DocumentLine line=document.GetLineByNumber(n);
+            int colStart=n==firstNum?start-line.Offset:0;
+            int colEnd=(n==lastNum&&!trailingNewline)?Math.Min(line.Length,end-line.Offset):line.Length;
+            colStart=Math.Max(0,Math.Min(colStart,line.Length));
+            colEnd=Math.Max(colStart,Math.Min(colEnd,line.Length));
+            string lineText=document.GetText(line.Offset,line.Length);
+
+            if(frontMatter>0&&n<=frontMatter){
+                AppendSegmentLine(segments,ref current,ref currentBuffer,ref currentGroup,SelectionSegmentKind.LiteralBlock,"frontmatter",null,lineText.Substring(colStart,colEnd-colStart));
+                continue;
+            }
+
+            MarkdownLivePreview.BlockState before=beforeStates[idx];
+            MarkdownLivePreview.BlockState after=afterStates[idx];
+
+            // Fenced code block (opener, body, closer).
+            if(before.Fence!='\0'||after.Fence!='\0'){
+                bool isFenceDelimiter=(before.Fence=='\0'&&after.Fence!='\0')||(before.Fence!='\0'&&after.Fence=='\0');
+                if(isFenceDelimiter){
+                    FlushSegment(ref current,ref currentBuffer,ref currentGroup);
+                    continue;
+                }
+                DocumentLine opener=before.FenceStart;
+                string language=opener==null?null:LiveCodeHighlight.FenceLanguage(document.GetText(opener.Offset,opener.Length));
+                AppendSegmentLine(segments,ref current,ref currentBuffer,ref currentGroup,SelectionSegmentKind.CodeBlock,opener,language,lineText.Substring(colStart,colEnd-colStart));
+                continue;
+            }
+
+            // Display math block ($$...$$ or ```math...```) when opener was not selected.
+            if(before.Math>0||after.Math>0){
+                DocumentLine mathOpener=before.Math>0?before.MathStart:after.MathStart;
+                if(mathOpener!=null&&firstNum>mathOpener.LineNumber){
+                    if(before.Math==1&&after.Math==0){
+                        // Unmatched closing delimiter: do not let a closing ``` open a code block below.
+                        FlushSegment(ref current,ref currentBuffer,ref currentGroup);
+                        continue;
+                    }
+                    if(before.Math>0&&after.Math>0){
+                        AppendSegmentLine(segments,ref current,ref currentBuffer,ref currentGroup,SelectionSegmentKind.LiteralBlock,mathOpener,null,lineText.Substring(colStart,colEnd-colStart));
+                        continue;
+                    }
+                }
+            }
+
+            string shortText=line.Length<=MarkdownLivePreview.CodeLineLimit?lineText:lineText.Substring(0,MarkdownLivePreview.CodeLineLimit);
+            MarkdownLivePreview.LineBlockKind blockKind=MarkdownLivePreview.ClassifyLineBlock(document,line,ref shortText,frontMatter,before,after);
+
+            // HTML <pre> block delimiters and body lines (multiline and single-line).
+            int tagStart;
+            InlineHtml.Tag blockTag=InlineHtml.BlockTagLine(shortText,out tagStart);
+            if(blockTag!=null&&blockTag.Name=="pre"){
+                FlushSegment(ref current,ref currentBuffer,ref currentGroup);
+                continue;
+            }
+            if(blockKind==MarkdownLivePreview.LineBlockKind.Code){
+                InlineHtml.Tag singlePre;
+                if(InlineHtml.SingleLineBlock(shortText,out singlePre)&&singlePre.Name=="pre"){
+                    int a=Math.Max(colStart,singlePre.End),b=Math.Min(colEnd,singlePre.CloseStart);
+                    string body=b>a?lineText.Substring(a,b-a):"";
+                    AppendSegmentLine(segments,ref current,ref currentBuffer,ref currentGroup,SelectionSegmentKind.CodeBlock,line,null,body);
+                }else{
+                    object preGroup=before.HtmlSince>0?(object)("pre:"+before.HtmlSince):(object)"pre";
+                    AppendSegmentLine(segments,ref current,ref currentBuffer,ref currentGroup,SelectionSegmentKind.CodeBlock,preGroup,null,lineText.Substring(colStart,colEnd-colStart));
+                }
+                continue;
+            }
+
+            // Normal Markdown line: restore hidden line-1 prefix and lazy blockquote context when appropriate.
+            string lazyQuotePrefix="";
+            if(n==firstNum&&extendPrefix){
+                int prefix=SelectionLivePrefix.Match(lineText).Length;
+                if(prefix>0&&colStart<=prefix)colStart=0;
+                if(colStart==0&&before.Quote>0&&after.Quote>0&&!StartsWithQuoteMarker(lineText)){
+                    var qp=new StringBuilder(after.Quote*2);
+                    for(int q=0;q<after.Quote;q++)qp.Append("> ");
+                    lazyQuotePrefix=qp.ToString();
+                }
+            }
+
+            string piece;
+            bool pureInlineCode=false;
+            if(blockKind==MarkdownLivePreview.LineBlockKind.None&&line.Length<=MarkdownLivePreview.CodeLineLimit&&
+               (lineText.IndexOf('`')>=0||lineText.IndexOf('<')>=0)){
+                piece=SliceLineWithCodeContext(lineText,colStart,colEnd,after.Table,out pureInlineCode);
+            }else{
+                piece=lineText.Substring(colStart,colEnd-colStart);
+            }
+
+            // Single-cell table fragment copied without LiveTableSelection (e.g. raw mode Ctrl+Shift+C / Ctrl+C):
+            // unescape GFM "\|" -> "|" and classify as InlineMarkdown so cell text is never parsed as block Markdown.
+            bool singleTableCell=count==1&&after.Table&&!HasUnescapedPipe(lineText,colStart,colEnd);
+            if(singleTableCell){
+                piece=UnescapeSingleCellPipes(piece);
+                if(colEnd<lineText.Length&&EndsBeforeCellPipe(lineText,colEnd))piece=KeepCellBackslash(piece);
+            }
+
+            AppendSegmentLine(segments,ref current,ref currentBuffer,ref currentGroup,singleTableCell?SelectionSegmentKind.InlineMarkdown:SelectionSegmentKind.Markdown,"md",null,lazyQuotePrefix+piece);
+            if(count==1&&!singleTableCell&&pureInlineCode&&lazyQuotePrefix.Length==0&&current!=null)current.PureInlineCode=true;
+        }
+
+        if(trailingNewline){
+            if(currentBuffer!=null)currentBuffer.Append('\n');
+            else if(segments.Count>0){
+                SelectionSegment last=segments[segments.Count-1];
+                last.Text=last.Text+"\n";
+            }
+        }
+        FlushSegment(ref current,ref currentBuffer,ref currentGroup);
+        return segments;
+    }
+
+    // Plain-text conversion with full document context (used by Ctrl+Shift+C and SourceCopying).
+    internal static string ConvertSelection(TextDocument document,int start,int length,bool extendPrefix,string imageLabel=null){
+        return ConvertSegments(ClassifySelection(document,start,length,extendPrefix),imageLabel);
+    }
+    internal static string ConvertSegments(List<SelectionSegment> segments,string imageLabel=null){
+        if(segments==null||segments.Count==0)return "";
+        var result=new StringBuilder();
+        bool hasEmitted=false;
+        for(int i=0;i<segments.Count;i++){
+            SelectionSegment seg=segments[i];
+            string rendered=seg.Kind==SelectionSegmentKind.Markdown?ConvertBody(seg.Text,imageLabel)
+                :seg.Kind==SelectionSegmentKind.InlineMarkdown?ConvertInline(seg.Text,imageLabel)
+                :seg.Text;
+            // Skip a non-blank Markdown segment whose markup emitted nothing (e.g. lone "---" before a fence)
+            // so it does not introduce a stray leading newline.
+            if(seg.Kind==SelectionSegmentKind.Markdown&&rendered.Length==0&&!BlankLine(seg.Text))continue;
+            if(hasEmitted)result.Append('\n');
+            result.Append(rendered);
+            hasEmitted=true;
+        }
+        return Canonical(result.ToString());
+    }
+
+    static void FlushSegment(ref SelectionSegment current,ref StringBuilder currentBuffer,ref object currentGroup){
+        if(current!=null&&currentBuffer!=null)current.Text=currentBuffer.ToString();
+        current=null;
+        currentBuffer=null;
+        currentGroup=null;
+    }
+
+    static void AppendSegmentLine(List<SelectionSegment> segments,ref SelectionSegment current,ref StringBuilder currentBuffer,ref object currentGroup,SelectionSegmentKind kind,object group,string language,string line){
+        if(current!=null&&current.Kind==kind&&Object.Equals(currentGroup,group)){
+            currentBuffer.Append('\n').Append(line);
+            return;
+        }
+        FlushSegment(ref current,ref currentBuffer,ref currentGroup);
+        current=new SelectionSegment {Kind=kind,Language=language};
+        currentBuffer=new StringBuilder(line.Length+16);
+        currentBuffer.Append(line);
+        currentGroup=group;
+        segments.Add(current);
+    }
+
+    static bool StartsWithQuoteMarker(string line){
+        int p=0;
+        while(p<line.Length&&Space(line[p]))p++;
+        return p<line.Length&&line[p]=='>';
+    }
+
+    static bool HasUnescapedPipe(string text,int from,int to){
+        for(int i=from;i<to&&i<text.Length;i++){
+            if(text[i]=='\\'){i++;continue;}
+            if(text[i]=='|')return true;
+        }
+        return false;
+    }
+
+    static bool EndsBeforeCellPipe(string text,int colEnd){
+        int p=colEnd;
+        while(p<text.Length&&Space(text[p]))p++;
+        return p<text.Length&&text[p]=='|'&&!PipeEscaped(text,p);
+    }
+
+    static string UnescapeSingleCellPipes(string value){
+        if(String.IsNullOrEmpty(value)||value.IndexOf("\\|",StringComparison.Ordinal)<0)return value;
+        var result=new StringBuilder(value.Length);
+        bool escaped=false;
+        for(int i=0;i<value.Length;i++){
+            char c=value[i];
+            if(escaped){
+                if(c!='|')result.Append('\\');
+                result.Append(c);
+                escaped=false;
+                continue;
+            }
+            if(c=='\\'){escaped=true;continue;}
+            result.Append(c);
+        }
+        if(escaped)result.Append('\\');
+        return result.ToString();
+    }
+
+    static bool AllSpacesRange(string text,int start,int end){
+        for(int i=start;i<end;i++)if(text[i]!=' ')return false;
+        return true;
+    }
+
+    static string WrapBacktickCode(string piece){
+        int maxRun=0,run=0;
+        for(int i=0;i<piece.Length;i++){
+            if(piece[i]=='`'){run++;if(run>maxRun)maxRun=run;}
+            else run=0;
+        }
+        string ticks=new string('`',maxRun+1);
+        // Space-pad when content starts/ends with '`', starts and ends with ' ' (non-blank, since UnpadCode
+        // strips one pair), or ends with '\' (so ProtectEscapes cannot turn "\`" into a sentinel).
+        bool pad=piece.Length>0&&(piece[0]=='`'||piece[piece.Length-1]=='`'||piece[piece.Length-1]=='\\'
+            ||(piece[0]==' '&&piece[piece.Length-1]==' '&&piece.Trim(' ').Length>0));
+        return pad?ticks+" "+piece+" "+ticks:ticks+piece+ticks;
+    }
+
+    // Queries MarkdownCodeMap.cs (MarkdownLivePreview.CodeRanges) for the inline code spans on one line
+    // without duplicating inline parsing or GFM table-pipe boundary rules.
+    static List<int> LineInlineCodeRanges(string lineText,bool isTableRow){
+        if(String.IsNullOrEmpty(lineText))return null;
+        if(lineText.IndexOf('`')<0&&lineText.IndexOf('<')<0)return null;
+        string probeText=lineText;
+        if(isTableRow){
+            int cells=MarkdownLivePreview.SplitCells(lineText).Count;
+            if(cells>0){
+                var delim=new StringBuilder(lineText.Length+cells*6+4);
+                delim.Append(lineText).Append('\n').Append('|');
+                for(int c=0;c<cells;c++)delim.Append(" --- |");
+                probeText=delim.ToString();
+            }
+        }
+        var mini=new TextDocument(probeText);
+        return MarkdownLivePreview.CodeRanges(mini);
+    }
+
+    // Slices lineText[colStart..colEnd), repairing any inline code span (`...` or <code>/<kbd>/<samp>)
+    // cut by the selection boundaries so literal characters inside it stay code in every copy flavour.
+    static string SliceLineWithCodeContext(string lineText,int colStart,int colEnd,bool isTableRow,out bool pureInlineCode){
+        pureInlineCode=false;
+        if(colEnd<=colStart)return "";
+        List<int> ranges=LineInlineCodeRanges(lineText,isTableRow);
+        if(ranges==null||ranges.Count<2)return lineText.Substring(colStart,colEnd-colStart);
+        StringBuilder result=null;
+        int cursor=colStart;
+        for(int i=0;i+1<ranges.Count;i+=2){
+            int rStart=ranges[i],rEnd=ranges[i+1];
+            if(rStart<0||rEnd<=rStart||rStart>=lineText.Length||rEnd>lineText.Length)continue;
+            if(rEnd<=colStart)continue;
+            if(rStart>=colEnd)break;
+            // Only rewrite real inline code spans (backtick or inline HTML code tags), never a line-level NonInline range.
+            char opener=lineText[rStart],closer=lineText[rEnd-1];
+            bool isBacktick=opener=='`'&&closer=='`';
+            InlineHtml.Tag htmlCodeTag=null;
+            if(!isBacktick&&opener=='<'&&closer=='>'){
+                InlineHtml.Tag parsed=InlineHtml.Read(lineText,rStart);
+                if(parsed!=null&&!parsed.Closing&&InlineHtml.Code(parsed.Name))htmlCodeTag=parsed;
+            }
+            if(!isBacktick&&htmlCodeTag==null)continue;
+            // Whole span is already inside the selection: keep verbatim.
+            if(rStart>=colStart&&rEnd<=colEnd)continue;
+            if(result==null)result=new StringBuilder(colEnd-colStart+16);
+            if(rStart>cursor)result.Append(lineText,cursor,rStart-cursor);
+            if(isBacktick){
+                int run=0;
+                while(rStart+run<rEnd&&lineText[rStart+run]=='`')run++;
+                int contentStart=rStart+run,contentEnd=rEnd-run;
+                if(contentEnd>contentStart){
+                    if(colStart>=contentStart&&colEnd<=contentEnd)pureInlineCode=true;
+                    bool padded=contentEnd-contentStart>=2&&lineText[contentStart]==' '&&lineText[contentEnd-1]==' '&&!AllSpacesRange(lineText,contentStart,contentEnd);
+                    int visibleStart=padded?contentStart+1:contentStart;
+                    int visibleEnd=padded?contentEnd-1:contentEnd;
+                    int a=colStart<=contentStart?visibleStart:Math.Max(colStart,contentStart);
+                    int b=colEnd>=contentEnd?visibleEnd:Math.Min(colEnd,contentEnd);
+                    if(b>a)result.Append(WrapBacktickCode(lineText.Substring(a,b-a)));
+                }
+            }else if(htmlCodeTag.End<rEnd){
+                int closeStart=lineText.LastIndexOf("</",rEnd-1,rEnd-htmlCodeTag.End,StringComparison.Ordinal);
+                if(closeStart>=htmlCodeTag.End){
+                    if(colStart>=htmlCodeTag.End&&colEnd<=closeStart)pureInlineCode=true;
+                    int a=Math.Max(colStart,htmlCodeTag.End);
+                    int b=Math.Min(colEnd,closeStart);
+                    if(b>a)result.Append('<').Append(htmlCodeTag.Name).Append('>').Append(lineText,a,b-a).Append("</").Append(htmlCodeTag.Name).Append('>');
+                }
+            }
+            cursor=Math.Min(colEnd,rEnd);
+        }
+        if(result==null)return lineText.Substring(colStart,colEnd-colStart);
+        if(cursor<colEnd)result.Append(lineText,cursor,colEnd-cursor);
+        return result.ToString();
+    }
+
+    // Projects a verified GFM table selection (mirroring MarkdownClipboard.LiveTableSelection) while
+    // repairing cut inline code spans inside selected cells and preserving GFM "\|" / trailing "\" rules
+    // when a single cell is copied standalone.
+    static string TryProjectTableSelection(TextDocument document,int start,int end,out bool singleCell){
+        singleCell=false;
+        int firstLine,lastLine;
+        if(!MarkdownTableCommands.FindTable(document,start,out firstLine,out lastLine))return null;
+        DocumentLine lastRow=document.GetLineByNumber(lastLine);
+        if(end>lastRow.Offset+lastRow.Length)return null;
+        var rows=new List<int>();
+        var rowCells=new List<List<MarkdownLivePreview.Cell>>();
+        for(int number=firstLine;number<=lastLine;number++){
+            if(number==firstLine+1)continue;
+            DocumentLine line=document.GetLineByNumber(number);
+            List<MarkdownLivePreview.Cell> cells=MarkdownLivePreview.SplitCells(document.GetText(line.Offset,line.Length));
+            bool selected;
+            if(cells==null||cells.Count==0)selected=line.Offset+line.Length>start&&line.Offset<end;
+            else selected=line.Offset+cells[cells.Count-1].End>start&&line.Offset+cells[0].Start<end;
+            if(!selected)continue;
+            rows.Add(number);
+            rowCells.Add(cells);
+        }
+        if(rows.Count==0)return null;
+        int columnFirst=Int32.MaxValue,columnLast=-1,touched=0,touchedRow=-1,touchedColumn=-1;
+        for(int r=0;r<rows.Count;r++){
+            DocumentLine line=document.GetLineByNumber(rows[r]);
+            for(int c=0;c<rowCells[r].Count;c++){
+                int a=Math.Max(start,line.Offset+rowCells[r][c].Start);
+                int b=Math.Min(end,line.Offset+rowCells[r][c].End);
+                if(b<=a)continue;
+                touched++;
+                touchedRow=r;touchedColumn=c;
+                if(c<columnFirst)columnFirst=c;
+                if(c>columnLast)columnLast=c;
+            }
+        }
+        if(touched==0)return null;
+        if(touched==1){
+            singleCell=true;
+            DocumentLine line=document.GetLineByNumber(rows[touchedRow]);
+            string rowText=document.GetText(line.Offset,line.Length);
+            MarkdownLivePreview.Cell cell=rowCells[touchedRow][touchedColumn];
+            int a=Math.Max(start,line.Offset+cell.Start)-line.Offset;
+            int b=Math.Min(end,line.Offset+cell.End)-line.Offset;
+            bool unusedInlineCode;
+            string sliced=SliceLineWithCodeContext(rowText,a,b,true,out unusedInlineCode);
+            sliced=UnescapeSingleCellPipes(sliced);
+            bool hasClosingPipe=cell.InnerEnd<rowText.Length&&rowText[cell.InnerEnd]=='|'&&!PipeEscaped(rowText,cell.InnerEnd);
+            if(b==cell.End&&hasClosingPipe)sliced=KeepCellBackslash(sliced);
+            return sliced;
+        }
+        DocumentLine delimiter=document.GetLineByNumber(firstLine+1);
+        List<MarkdownLivePreview.Cell> delimiterCells=MarkdownLivePreview.SplitCells(document.GetText(delimiter.Offset,delimiter.Length));
+        var delimiters=new List<string>();
+        for(int c=columnFirst;c<=columnLast;c++){
+            string marker="---";
+            if(c<delimiterCells.Count){
+                string value=document.GetText(delimiter.Offset+delimiterCells[c].Start,delimiterCells[c].End-delimiterCells[c].Start);
+                bool left=value.StartsWith(":",StringComparison.Ordinal),right=value.EndsWith(":",StringComparison.Ordinal);
+                marker=left&&right?":---:":right?"---:":left?":---":"---";
+            }
+            delimiters.Add(marker);
+        }
+        var lines=new List<string>();
+        for(int r=0;r<rows.Count;r++){
+            DocumentLine line=document.GetLineByNumber(rows[r]);
+            string rowText=document.GetText(line.Offset,line.Length);
+            var cells=new List<string>();
+            for(int c=columnFirst;c<=columnLast;c++){
+                string value="";
+                if(c<rowCells[r].Count){
+                    int a=Math.Max(start,line.Offset+rowCells[r][c].Start)-line.Offset;
+                    int b=Math.Min(end,line.Offset+rowCells[r][c].End)-line.Offset;
+                    bool unusedInlineCode;
+                    if(b>a)value=SliceLineWithCodeContext(rowText,a,b,true,out unusedInlineCode);
+                }
+                cells.Add(value);
+            }
+            lines.Add("| "+String.Join(" | ",cells.ToArray())+" |");
+        }
+        if(lines.Count>0)lines.Insert(1,"| "+String.Join(" | ",delimiters.ToArray())+" |");
+        return String.Join("\n",lines.ToArray());
     }
     static string Canonical(string value){return value.Replace("\r\n","\n").Replace('\r','\n');}
 
@@ -112,10 +631,10 @@ internal static class MarkdownPlainText {
         return true;
     }
 
-    // ^\s{0,3}(`{3,}|~{3,})(.*)$ ; info starts at the returned index.
+    // Matches MarkdownLivePreview.TryReadFence (0-3 ASCII spaces, >=3 backticks or tildes); info starts at returned index.
     static bool Fence(string line,out char marker,out int count,out int info){
         marker='\0';count=0;info=line.Length;
-        int at=0;while(at<3&&at<line.Length&&Space(line[at]))at++;
+        int at=0;while(at<3&&at<line.Length&&line[at]==' ')at++;
         if(at>=line.Length)return false;
         char c=line[at];
         if(c!='`'&&c!='~')return false;
@@ -129,9 +648,9 @@ internal static class MarkdownPlainText {
         // A backtick in the info string disables the fence.
         return !(marker=='`'&&line.IndexOf('`',info)>=0);
     }
-    // ^\s{0,3}marker{count,}\s*$
+    // 0-3 ASCII spaces, then marker{count,}, then ASCII spaces/tabs to end of line.
     static bool ClosingFence(string line,char marker,int count){
-        int at=0;while(at<3&&at<line.Length&&Space(line[at]))at++;
+        int at=0;while(at<3&&at<line.Length&&line[at]==' ')at++;
         if(at>=line.Length||line[at]!=marker)return false;
         int end=at;while(end<line.Length&&line[end]==marker)end++;
         if(end-at<count)return false;
@@ -318,6 +837,15 @@ internal static class MarkdownPlainText {
         }
         return true;
     }
+    // True when `line` starts a Markdown list marker ("- ", "* ", "+ ", "1. ", "1) ", "- [ ] ").
+    // Used by MinimalLiteral (TextMode.cs) so list lines whose plain-text rendering happens to
+    // equal their raw text ("3. item", "- item") keep their backslash/entity escape instead of
+    // pasting back as a live Markdown list.
+    internal static bool StartsListLine(string line){
+        if(String.IsNullOrEmpty(line))return false;
+        string indent,number,body;int content;bool ordered,task,checkedBox;
+        return ListLine(line,out indent,out content,out ordered,out number,out task,out checkedBox,out body);
+    }
     // The column where a list item's own text starts, the same value ListLine computes: the
     // print path (Markdown.NestLists) nests a following marker only when it reaches this
     // column, so "1. " (content column 3) plus a two-space bullet is a sibling list, not a
@@ -391,16 +919,59 @@ internal static class MarkdownPlainText {
         }
         return result;
     }
-    // The backslash that ends the cell's text (an odd run: a pair is one escaped backslash already) travels as the escape sentinel
-    // for "\\", so the inline pass, which drops a backslash at the end of the text it gets, keeps it. Trailing spaces stay where
-    // they are for the caller's Trim.
+    // Single reversible backslash-escape codec shared by MD->TXT, Print/RTF (MDNote.cs) and HTML
+    // export (HtmlExport.cs) with zero WPF dependencies. Uses noncharacter U+FDD0 as a 2-char lead:
+    //   literal U+FDD0           -> U+FDD0 U+FDD0
+    //   escaped punctuation \p   -> U+FDD0 (U+E000 + index(p))
+    // Real document PUA characters (U+E000..U+E01F) carry no U+FDD0 lead and survive untouched.
+    internal const string EscapablePunctuation="!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
+    const char EscapeLead='\uFDD0';
+    internal static string ProtectEscapes(string value){
+        if(String.IsNullOrEmpty(value))return value;
+        if(value.IndexOf('\\')<0&&value.IndexOf(EscapeLead)<0)return value;
+        var result=new StringBuilder(value.Length+4);
+        for(int i=0;i<value.Length;i++){
+            char c=value[i];
+            if(c==EscapeLead){result.Append(EscapeLead).Append(EscapeLead);continue;}
+            if(c=='\\'&&i+1<value.Length){
+                int index=EscapablePunctuation.IndexOf(value[i+1]);
+                if(index>=0){result.Append(EscapeLead).Append((char)(0xE000+index));i++;continue;}
+            }
+            result.Append(c);
+        }
+        return result.ToString();
+    }
+    internal static string RestoreEscapes(string value){return RestoreEscapeMarks(value,false);}
+    internal static string RestoreCodeEscapes(string value){return RestoreEscapeMarks(value,true);}
+    static string RestoreEscapeMarks(string value,bool code){
+        if(String.IsNullOrEmpty(value)||value.IndexOf(EscapeLead)<0)return value;
+        var result=new StringBuilder(value.Length+8);
+        for(int i=0;i<value.Length;i++){
+            char c=value[i];
+            if(c==EscapeLead&&i+1<value.Length){
+                char next=value[i+1];
+                if(next==EscapeLead){result.Append(EscapeLead);i++;continue;}
+                if(next>=0xE000&&next<=0xE01F){
+                    if(code)result.Append('\\');
+                    result.Append(EscapablePunctuation[next-0xE000]);
+                    i++;
+                    continue;
+                }
+            }
+            result.Append(c);
+        }
+        return result.ToString();
+    }
+    // The backslash that ends the cell's text (an odd run: a pair is one escaped backslash already)
+    // is doubled to "\\" so ProtectEscapes protects it before Inline's trailing hard-break drop.
+    // Trailing spaces stay where they are for the caller's Trim.
     static string KeepCellBackslash(string cell){
         int end=cell.Length;
         while(end>0&&Space(cell[end-1]))end--;
         int count=0;
         for(int i=end-1;i>=0&&cell[i]=='\\';i--)count++;
         if((count&1)==0)return cell;
-        return cell.Substring(0,end-1)+(char)(0xE000+Markdown.EscapablePunctuation.IndexOf('\\'))+cell.Substring(end);
+        return cell.Substring(0,end)+"\\"+cell.Substring(end);
     }
     // Odd backslash run before the pipe: escaped (a backslash pair is one literal backslash).
     internal static bool PipeEscaped(string value,int at){
@@ -445,12 +1016,23 @@ internal static class MarkdownPlainText {
         return 1;
     }
     // Emits one document's blocks in order; quotes recurse with their own list state.
-    static void Render(string[] lines,References references,StringBuilder result,string imageLabel,int frontMatter=0){
+    const int MaxQuoteDepth=32;
+    static void Render(string[] lines,References references,StringBuilder result,string imageLabel,int frontMatter=0,int quoteDepth=0){
         var levels=new List<ListLevel>(); // NestLists drops its levels at every non-list block except a blank line
+        List<MarkdownLivePreview.TocEntry> tocEntries=null;
         bool inPre=false;
         for(int i=0;i<lines.Length;i++){
             string line=lines[i];
             if(i<frontMatter){result.Append(line).Append('\n');continue;}
+            // GitHub-allowed block HTML: a tag-only line is structure and leaves no text. <pre> and
+            // </pre> toggle the literal body, where no markdown or block rule runs.
+            int htmlTagStart;
+            InlineHtml.Tag htmlTag=InlineHtml.BlockTagLine(line,out htmlTagStart);
+            if(inPre){
+                if(htmlTag!=null&&htmlTag.Name=="pre"&&htmlTag.Closing){inPre=false;levels.Clear();}
+                else result.Append(line).Append('\n');
+                continue;
+            }
             char fenceMarker;int fenceCount;int fenceInfo;
             if(FenceOpen(line,out fenceMarker,out fenceCount,out fenceInfo)){
                 var code=new StringBuilder();
@@ -462,15 +1044,6 @@ internal static class MarkdownPlainText {
                 }
                 result.Append(code.ToString()).Append('\n');
                 levels.Clear();
-                continue;
-            }
-            // GitHub-allowed block HTML: a tag-only line is structure and leaves no text. <pre> and
-            // </pre> toggle the literal body, where no markdown or block rule runs.
-            int htmlTagStart;
-            InlineHtml.Tag htmlTag=InlineHtml.BlockTagLine(line,out htmlTagStart);
-            if(inPre){
-                if(htmlTag!=null&&htmlTag.Name=="pre"&&htmlTag.Closing)inPre=false;
-                else result.Append(line).Append('\n');
                 continue;
             }
             if(htmlTag!=null){
@@ -491,6 +1064,14 @@ internal static class MarkdownPlainText {
             // after it continues the numbering, the same rule the live view's block cache and
             // the print path (Markdown.NestLists) read. The blank line itself stays a blank line.
             if(WhiteOnly(line,0)){result.Append('\n');continue;}
+            // A lone "[TOC]" expands to the document's heading list (matching MDNote.cs ParseCore),
+            // or emits nothing when the document has no headings.
+            if(TocLine(line)){
+                if(tocEntries==null)tocEntries=MainWindow.ScanTocEntries(String.Join("\n",lines));
+                for(int t=0;t<tocEntries.Count;t++)result.Append(tocEntries[t].Title??"").Append('\n');
+                levels.Clear();
+                continue;
+            }
             string definitionId,definitionBody;bool note;
             if(TryDefinition(line,out definitionId,out definitionBody,out note)){
                 if(note){
@@ -527,11 +1108,11 @@ internal static class MarkdownPlainText {
             }
             if(HorizontalRule(line)){levels.Clear();continue;} // BlockUIContainer contributes no text
             string quoteBody,nextQuote;
-            if(QuoteLine(line,out quoteBody)){
+            if(quoteDepth<MaxQuoteDepth&&QuoteLine(line,out quoteBody)){
                 int quoteItem=ItemQuoteLevel(levels,line);
                 var body=new StringBuilder(quoteBody);
                 while(i+1<lines.Length&&QuoteLine(lines[i+1],out nextQuote)){i++;body.Append('\n').Append(nextQuote);}
-                RenderQuote(body.ToString().Split('\n'),references,result,imageLabel);
+                RenderQuote(body.ToString().Split('\n'),references,result,imageLabel,quoteDepth+1);
                 // A quote indented to an open item's content column is a quote inside that item: the list
                 // stays open (items deeper than the one it sits in close), the same rule as the live view
                 // (MarkdownLivePreview.QuoteContinuationList) and the print path (Markdown.NestLists).
@@ -561,14 +1142,14 @@ internal static class MarkdownPlainText {
                 else if(level.Style==2)marker="- ";
                 else marker="";
                 result.Append(' ',(levels.Count-1)*2).Append(marker);
-                if(listBody.Length>0&&listBody[0]=='>'){
+                if(quoteDepth<MaxQuoteDepth&&listBody.Length>0&&listBody[0]=='>'){
                     // An item whose text is a quote ("- > text") holds that quote (Markdown.ParseCore's list branch),
                     // and the quote lines indented to the item's content column that follow it are the same quote.
                     string firstQuote=listBody.Substring(1);
                     if(firstQuote.Length>0&&Space(firstQuote[0]))firstQuote=firstQuote.Substring(1);
                     var itemQuote=new StringBuilder(firstQuote);string nextItemQuote;
                     while(i+1<lines.Length&&ItemQuoteLine(lines[i+1],contentColumn)&&QuoteLine(lines[i+1],out nextItemQuote)){i++;itemQuote.Append('\n').Append(nextItemQuote);}
-                    RenderQuote(itemQuote.ToString().Split('\n'),references,result,imageLabel);
+                    RenderQuote(itemQuote.ToString().Split('\n'),references,result,imageLabel,quoteDepth+1);
                 }else{
                     // An item whose text is an ATX heading ("- ## text", "1. ### text", "- [ ] ## text") loses the
                     // heading marks and the closing "#" run like a top-level heading (Markdown.ParseCore's list branch
@@ -593,7 +1174,7 @@ internal static class MarkdownPlainText {
     // A quote's lines (the text after each ">") as blocks. A quote whose first line is an alert marker prints its
     // title line (the text after the marker, else the default title) and then the body, the way the print
     // parser lays it out. Shared by a quote of its own and a quote that is a list item's body.
-    static void RenderQuote(string[] quoteLines,References references,StringBuilder result,string imageLabel){
+    static void RenderQuote(string[] quoteLines,References references,StringBuilder result,string imageLabel,int quoteDepth){
         int alertEnd,alertTitle;string alertWord;
         AlertKind alert=AlertMarker(quoteLines[0],0,out alertEnd,out alertTitle,out alertWord);
         if(alert!=AlertKind.None){
@@ -602,8 +1183,8 @@ internal static class MarkdownPlainText {
             result.Append('\n');
             var rest=new string[quoteLines.Length-1];
             Array.Copy(quoteLines,1,rest,0,rest.Length);
-            Render(rest,references,result,imageLabel);
-        }else Render(quoteLines,references,result,imageLabel);
+            Render(rest,references,result,imageLabel,0,quoteDepth);
+        }else Render(quoteLines,references,result,imageLabel,0,quoteDepth);
     }
     // A setext heading ("b" over "===") whose text line reaches an open item's content column sits inside that item, and the list stays
     // open (CommonMark; the live view's ContinuationList keeps it open on both lines). keep: the deepest item the text line reaches;
@@ -658,10 +1239,10 @@ internal static class MarkdownPlainText {
     static void AppendInline(StringBuilder result,string value,References references,string imageLabel){
         // #4: the same CommonMark backslash-escape reading as Markdown.Inline (MDNote.cs), so this
         // converter and the print oracle stay identical for the escapes the rich paste writes.
-        Inline(result,ExpandReferences(Markdown.ProtectEscapes(value),references),references,imageLabel,0);
+        Inline(result,ExpandReferences(ProtectEscapes(value),references),references,imageLabel,0);
     }
     static void Inline(StringBuilder result,string value,References references,string imageLabel,int depth){
-        if(depth>MaxInlineDepth){result.Append(Markdown.RestoreEscapes(value));return;} // Markdown.Inline adds a raw Run here
+        if(depth>MaxInlineDepth){result.Append(RestoreEscapes(value));return;} // Markdown.Inline adds a raw Run here
         // A backslash at a line's end is a hard line break: the character is markup and drops (the
         // block renderer already ends this line, and a multi-line footnote keeps its own newline).
         // A "\\" pair arrives as a sentinel, so it still restores to one "\".
@@ -677,12 +1258,12 @@ internal static class MarkdownPlainText {
                 // The pair must end past its own start (and its content must not run backwards);
                 // a broken pair would keep p where it is forever, so step over the '<'.
                 if(tag.CloseEnd<=p||tag.CloseStart<tag.End){p++;continue;}
-                if(p>at)result.Append(Markdown.RestoreEscapes(DecodeEntities(value.Substring(at,p-at))));
+                if(p>at)result.Append(RestoreEscapes(DecodeEntities(value.Substring(at,p-at))));
                 InlineHtml.Tag image=tag.Name=="picture"?InlineHtml.PictureImage(html,tag):tag.Name=="img"?tag:null;
-                if(image!=null)result.Append(Markdown.RestoreEscapes(InlineHtml.Attribute(value,image,"alt")));
+                if(image!=null)result.Append(RestoreEscapes(InlineHtml.Attribute(value,image,"alt")));
                 else if(tag.Name=="br")result.Append('\n');
                 else if(tag.Name=="wbr"){}
-                else if(InlineHtml.Code(tag.Name))result.Append(Markdown.RestoreEscapes(DecodeEntities(value.Substring(tag.End,tag.CloseStart-tag.End))));
+                else if(InlineHtml.Code(tag.Name))result.Append(RestoreEscapes(DecodeEntities(value.Substring(tag.End,tag.CloseStart-tag.End))));
                 else Inline(result,value.Substring(tag.End,tag.CloseStart-tag.End),references,imageLabel,depth+1);
                 at=tag.CloseEnd;p=at;continue;
             }
@@ -692,22 +1273,22 @@ internal static class MarkdownPlainText {
             }
             int kind;int end;int contentStart;int contentEnd;
             if(!Token(value,p,out kind,out end,out contentStart,out contentEnd)||end<=p){p++;continue;}
-            if(p>at)result.Append(Markdown.RestoreEscapes(DecodeEntities(value.Substring(at,p-at))));
+            if(p>at)result.Append(RestoreEscapes(DecodeEntities(value.Substring(at,p-at))));
             if(kind==1||kind==2){
                 string htmlTag=kind==1?"span":"font";
                 int closeStart;int closeEnd;
                 if(BalancedTag(value,contentStart,htmlTag,out closeStart,out closeEnd)){contentEnd=closeStart;end=closeEnd;}
                 Inline(result,value.Substring(contentStart,contentEnd-contentStart),references,imageLabel,depth+1);
             }else if(kind==3){
-                result.Append(Markdown.RestoreCodeEscapes(Markdown.UnpadCode(value.Substring(contentStart,contentEnd-contentStart)))); // no HTML decode for inline code
+                result.Append(RestoreCodeEscapes(Markdown.UnpadCode(value.Substring(contentStart,contentEnd-contentStart)))); // no HTML decode for inline code
             }else if(kind==4){
                 // Images fall back to the "[이미지: alt]" Run; the probe parses with an empty file path.
-                result.Append(imageLabel).Append(Markdown.RestoreEscapes(value.Substring(contentStart,contentEnd-contentStart))).Append(']');
+                result.Append(imageLabel).Append(RestoreEscapes(value.Substring(contentStart,contentEnd-contentStart))).Append(']');
             }else if(kind==11){
                 result.Append('\n'); // <br>
             }else if(kind==12){
                 // An angle autolink's address is its text; the brackets and the target are markup.
-                result.Append(Markdown.RestoreCodeEscapes(value.Substring(contentStart,contentEnd-contentStart)));
+                result.Append(RestoreCodeEscapes(value.Substring(contentStart,contentEnd-contentStart)));
             }else if(kind==13){
                 // A same-line HTML comment is markup and emits nothing.
             }else{
@@ -716,7 +1297,7 @@ internal static class MarkdownPlainText {
             if(end<=p){p++;continue;}   // a rewritten end must never move the cursor backwards
             at=end;p=end;
         }
-        if(at<value.Length)result.Append(Markdown.RestoreEscapes(DecodeEntities(value.Substring(at))));
+        if(at<value.Length)result.Append(RestoreEscapes(DecodeEntities(value.Substring(at))));
     }
 
     // One match of Markdown.token at p, honouring the alternation order. The link and image

@@ -98,6 +98,8 @@ if(!RecentOff)foreach(string path in Recent){if(path==null||path.Length>520)cont
         }catch(IOException){}catch(UnauthorizedAccessException){}
         return null;
     }
+    /* 2.6.0 (startup): the same nodes root.SelectNodes(name) picks (child elements with that local name and no namespace) without compiling an XPath expression, which pulled the whole XPath engine in at start-up for two trivial queries. */
+    static bool IsChildNamed(XmlNode node,string name){return node.NodeType==XmlNodeType.Element&&node.NamespaceURI.Length==0&&node.LocalName==name;}
     internal static ViewPreferences Load(string path){bool unreadable;return Load(path,out unreadable);}
     /* unreadable: the file exists but is not a settings file this build can parse. The caller keeps
        it as a .bak instead of writing defaults over it.
@@ -124,8 +126,8 @@ if(!RecentOff)foreach(string path in Recent){if(path==null||path.Length>520)cont
             bool dark;if(!Boolean.TryParse(root.GetAttribute("dark"),out dark))dark=false;
             double line; if(!Double.TryParse(root.GetAttribute("linePercent"),NumberStyles.Float,CultureInfo.InvariantCulture,out line)||Double.IsNaN(line)||line<50||line>400)line=150;
             double customLine;if(!Double.TryParse(root.GetAttribute("customLinePercent"),NumberStyles.Float,CultureInfo.InvariantCulture,out customLine)||Double.IsNaN(customLine)||customLine<50||customLine>400)customLine=175;
-            bool recentOff=root.GetAttribute("recentOff")=="true";var recent=new List<string>();if(!recentOff)foreach(XmlNode item in root.SelectNodes("Recent")){if(recent.Count==10)break;if(item.InnerText.Length<=520&&System.IO.Path.IsPathRooted(item.InnerText))recent.Add(item.InnerText);}
-            var keys=MainWindow.DefaultFunctionKeys();foreach(XmlNode node in root.SelectNodes("FunctionKey")){int index;var key=node as XmlElement;if(key!=null&&Int32.TryParse(key.GetAttribute("key"),out index)&&index>=1&&index<=12&&MainWindow.ValidShortcut(key.GetAttribute("command")))keys[index-1]=key.GetAttribute("command");}
+            bool recentOff=root.GetAttribute("recentOff")=="true";var recent=new List<string>();if(!recentOff)foreach(XmlNode item in root.ChildNodes){if(!IsChildNamed(item,"Recent"))continue;if(recent.Count==10)break;if(item.InnerText.Length<=520&&System.IO.Path.IsPathRooted(item.InnerText))recent.Add(item.InnerText);}
+            var keys=MainWindow.DefaultFunctionKeys();foreach(XmlNode node in root.ChildNodes){if(!IsChildNamed(node,"FunctionKey"))continue;int index;var key=node as XmlElement;if(key!=null&&Int32.TryParse(key.GetAttribute("key"),out index)&&index>=1&&index<=12&&MainWindow.ValidShortcut(key.GetAttribute("command")))keys[index-1]=key.GetAttribute("command");}
             int headingLevel;if(!Int32.TryParse(root.GetAttribute("headingLevel"),out headingLevel)||headingLevel<1||headingLevel>6)headingLevel=2;/* An unparsable colour is one bad field, not a broken file: it falls back to the no-custom-colour default while every other attribute still loads. */ Color? selected=null;if(color.Length>0){try{selected=(Color)ColorConverter.ConvertFromString(color);}catch(FormatException){selected=null;}catch(NotSupportedException){selected=null;}catch(ArgumentException){selected=null;}}int focusLevel=FocusModeLevel(root.GetAttribute("focusMode"));return new ViewPreferences {WindowPlacement=root.GetAttribute("windowPlacement"),NewDocumentsText=root.GetAttribute("newDocumentsText")=="true",AlwaysEditing=root.GetAttribute("alwaysEditing")!="false",HideMarkers=root.GetAttribute("liveMode")!="true",ContinueSession=root.GetAttribute("continueSession")=="true",FocusMode=focusLevel,FocusLastLevel=FocusLastLevelOf(root.GetAttribute("focusLast"),focusLevel),TypewriterMode=root.GetAttribute("typewriterMode")=="true",HeadingMarkStyle=HeadingMarkStyleOf(root.GetAttribute("headingMarks")),HeadingMarkLast=HeadingMarkLastOf(root.GetAttribute("headingLast"),HeadingMarkStyleOf(root.GetAttribute("headingMarks"))),AutoUpdateChoice=ParseChoice(root.GetAttribute("autoUpdateCheck")),UpdateCheckedDate=ValidDate(root.GetAttribute("updateCheckedDate")),SkippedUpdateVersion=ValidVersion(root.GetAttribute("skippedUpdateVersion")),FunctionKeys=keys,HeadingLevel=headingLevel,NumberedList=root.GetAttribute("numberedList")=="true",RecentOff=recentOff,Recent=recent,Family=family,Size=size,Color=selected,Dark=dark,LinePercent=line,CustomLinePercent=customLine,OpenInTabs=root.GetAttribute("openInTabs")!="false",WordWrap=root.GetAttribute("wordWrap")!="false",GpuAcceleration=root.GetAttribute("gpuAcceleration")=="true",Language=root.GetAttribute("language")==""?"ko":root.GetAttribute("language")};
         }/* Only a failure to read the document itself is marked for the .bak: a file that is merely
            locked this once (another instance) or one bad attribute value is left in place and read
@@ -147,7 +149,10 @@ if(!RecentOff)foreach(string path in Recent){if(path==null||path.Length>520)cont
         string forced=Environment.GetEnvironmentVariable("MDNOTE_SOFTWARE_RENDER");
         if(forced=="1")return System.Windows.Interop.RenderMode.SoftwareOnly;
         if(forced=="0")return System.Windows.Interop.RenderMode.Default;
+#if PROBES
+        /* probe entry points keep hardware drawing; a release build has no "--" entry points, so a file named "--x.md" keeps the saved setting there */
         if(args!=null&&args.Length>0&&args[0]!=null&&args[0].StartsWith("--",StringComparison.Ordinal))return System.Windows.Interop.RenderMode.Default;
+#endif
         return LoadGpuAcceleration(MainWindow.PreferencesPath)?System.Windows.Interop.RenderMode.Default:System.Windows.Interop.RenderMode.SoftwareOnly;
     }
     /* A read that lands while another window or instance replaces the file is retried once; any other
@@ -156,10 +161,12 @@ if(!RecentOff)foreach(string path in Recent){if(path==null||path.Length>520)cont
         for(int attempt=0;attempt<2;attempt++){
             try{
                 if(!File.Exists(path))return false;
-                var doc=new XmlDocument {XmlResolver=null};
-                using(var reader=XmlReader.Create(path,new XmlReaderSettings {DtdProcessing=DtdProcessing.Prohibit,XmlResolver=null,MaxCharactersInDocument=65536}))doc.Load(reader);
-                var root=doc.DocumentElement;
-                return root!=null&&root.Name=="MDNote"&&root.GetAttribute("gpuAcceleration")=="true";
+                /* 2.6.0 (startup): a forward reader instead of an XmlDocument. It still reads to the end, so a file the
+                   DOM load rejected (malformed text, past the 64K limit) is rejected here the same way. */
+                bool isRoot=false;string gpu=null;
+                using(var reader=XmlReader.Create(path,new XmlReaderSettings {DtdProcessing=DtdProcessing.Prohibit,XmlResolver=null,MaxCharactersInDocument=65536}))
+                    while(reader.Read())if(reader.NodeType==XmlNodeType.Element&&reader.Depth==0){isRoot=reader.Name=="MDNote";gpu=reader.GetAttribute("gpuAcceleration");}
+                return isRoot&&gpu=="true";
             }catch(IOException){if(attempt>0)return false;System.Threading.Thread.Sleep(10);}
             catch(Exception){return false;}
         }
@@ -233,6 +240,11 @@ if(!RecentOff)foreach(string path in Recent){if(path==null||path.Length>520)cont
 }
 public partial class MainWindow {
     string lastPreferences;
+    // The serialized form of the settings this window last read or wrote. Built on first use (a save) instead of at
+    // load time: LoadPreferences stores savedPreferences, whose Serialize() is exactly that text, and every later
+    // writer sets lastPreferences together with savedPreferences. The only in-place change of savedPreferences
+    // (AdoptRecent, Workspace.cs) runs after SavePreferences has already called this and stored the text.
+    string LastPreferences(){if(lastPreferences==null&&savedPreferences!=null)lastPreferences=savedPreferences.Serialize();return lastPreferences;}
     // What this window last read from or wrote to the settings file. SavePreferences compares the
     // window's fields with it and writes only the ones that changed (a merge with the file on disk).
     ViewPreferences savedPreferences;
@@ -249,7 +261,8 @@ public partial class MainWindow {
     // 보기 > 제목 단계 표시: static like hideMarkers (one preference for every window and tab).
     // headingMarkStyle: 0 slash bars, 1 "#" symbols, 2 off; headingMarkLast: the style a row click turns on with.
     static int headingMarkStyle,headingMarkLast;
-    internal static string PreferencesPath {get{return Path.Combine(AppDataPaths.Root,"settings.xml");}}
+    internal static string TestPreferencesPath=null;
+    internal static string PreferencesPath {get{return TestPreferencesPath??Path.Combine(AppDataPaths.Root,"settings.xml");}}
     /* Several windows - and a second MDNote instance - share one settings file. The atomic replace
        keeps the file whole; this mutex keeps one window's read-merge-write from interleaving with
        another's, which used to let an older snapshot roll back a change written a moment before it
@@ -279,7 +292,7 @@ public partial class MainWindow {
         var mutex=preferencesFileMutex;if(!held||mutex==null)return;
         try{mutex.ReleaseMutex();}catch(ApplicationException){}
     }
-    void LoadPreferences(){if(Program.IsSelfTest)return;bool unreadable=false;bool existed=File.Exists(PreferencesPath);ViewPreferences value=null;/* A read that lands while another window or instance replaces the file used to start this window in defaults, and its close then erased the shared window placement (bughunt4 item 12): the read runs under the same lock and retries a momentary lock. */bool held=LockPreferencesFile();try{for(int attempt=0;attempt<3&&value==null;attempt++){if(!File.Exists(PreferencesPath)){/* First run: Load gives the setup language and its font (a bare ViewPreferences was always Korean). */value=ViewPreferences.Load(PreferencesPath);break;}bool ioFailure;value=ViewPreferences.Load(PreferencesPath,out unreadable,out ioFailure);if(ioFailure){value=null;if(attempt<2)System.Threading.Thread.Sleep(10);}}if(value==null){value=new ViewPreferences();value.HideMarkers=true;value.AlwaysEditing=true;}}finally{UnlockPreferencesFile(held);}if(unreadable){try{string backup=PreferencesPath+".bak";if(File.Exists(backup))File.Delete(backup);File.Move(PreferencesPath,backup);}catch(IOException){preferencesUnreadable=true;}catch(UnauthorizedAccessException){preferencesUnreadable=true;}}recentFiles.AddRange(value.Recent);recentOff=value.RecentOff;language=value.Language;/* 11-01: the setup language (install-info.ini) decides a first run; the old HKLM DefaultLanguage is only a fallback when it is actually set, and the font follows the language it picks (an empty key used to force "ko" and Malgun Gothic). */if(!existed&&ViewPreferences.InstallerLanguage()==null){try{using(var key=Microsoft.Win32.Registry.LocalMachine.OpenSubKey("Software\\MDNote")){string fixedLanguage=key==null?null:key.GetValue("DefaultLanguage") as string;if(!String.IsNullOrEmpty(fixedLanguage)){language=fixedLanguage;value.Family=ViewPreferences.DefaultFamily(fixedLanguage);}}}catch(Exception){/* locked-down machines can refuse HKLM in more ways than SecurityException */}}rememberedWindow=value.WindowPlacement;newDocumentsText=value.NewDocumentsText;alwaysEditing=value.AlwaysEditing;/* Old liveMarkdown attributes are ignored; hideMarkers is the saved Basic/Live view mode. */hideMarkers=value.HideMarkers;functionKeys=value.FunctionKeys;lastHeadingLevel=value.HeadingLevel;numberedList=value.NumberedList;openInTabs=value.OpenInTabs;family=value.Family;fontSize=value.Size;customColor=value.Color;dark=value.Dark;linePercent=value.LinePercent;customLinePercent=value.CustomLinePercent;wordWrap=value.WordWrap;gpuAcceleration=value.GpuAcceleration;continueSession=value.ContinueSession;focusMode=value.FocusMode;focusLastLevel=value.FocusLastLevel;typewriterMode=value.TypewriterMode;headingMarkStyle=value.HeadingMarkStyle;headingMarkLast=value.HeadingMarkLast;autoUpdateChoice=value.AutoUpdateChoice;updateCheckedDate=value.UpdateCheckedDate;skippedUpdateVersion=value.SkippedUpdateVersion;savedPreferences=value.Copy();lastPreferences=value.Serialize();/* The wrap menu is built after this load; show its loaded check and save the next click. */Loaded+=delegate{if(wrapToggle!=null){wrapToggle.IsChecked=wordWrap;wrapToggle.Click+=delegate{SavePreferences();};}/* the saved 집중/타자기 modes attach to the first surface once it is in the tree (FocusMode.cs) */if(focusMode!=0||typewriterMode)SyncFocusModes();};}
+    void LoadPreferences(){if(Program.IsSelfTest&&TestPreferencesPath==null)return;bool unreadable=false;bool existed=File.Exists(PreferencesPath);ViewPreferences value=null;/* A read that lands while another window or instance replaces the file used to start this window in defaults, and its close then erased the shared window placement (bughunt4 item 12): the read runs under the same lock and retries a momentary lock. */bool held=LockPreferencesFile();try{for(int attempt=0;attempt<3&&value==null;attempt++){if(!File.Exists(PreferencesPath)){/* First run: Load gives the setup language and its font (a bare ViewPreferences was always Korean). */value=ViewPreferences.Load(PreferencesPath);break;}bool ioFailure;value=ViewPreferences.Load(PreferencesPath,out unreadable,out ioFailure);if(ioFailure){value=null;if(attempt<2)System.Threading.Thread.Sleep(10);}}if(value==null){value=new ViewPreferences();value.HideMarkers=true;value.AlwaysEditing=true;}}finally{UnlockPreferencesFile(held);}if(unreadable){try{string backup=PreferencesPath+".bak";if(File.Exists(backup))File.Delete(backup);File.Move(PreferencesPath,backup);}catch(IOException){preferencesUnreadable=true;}catch(UnauthorizedAccessException){preferencesUnreadable=true;}}recentFiles.AddRange(value.Recent);recentOff=value.RecentOff;language=value.Language;/* 11-01: the setup language (install-info.ini) decides a first run; the old HKLM DefaultLanguage is only a fallback when it is actually set, and the font follows the language it picks (an empty key used to force "ko" and Malgun Gothic). */if(!existed&&ViewPreferences.InstallerLanguage()==null){try{using(var key=Microsoft.Win32.Registry.LocalMachine.OpenSubKey("Software\\MDNote")){string fixedLanguage=key==null?null:key.GetValue("DefaultLanguage") as string;if(!String.IsNullOrEmpty(fixedLanguage)){language=fixedLanguage;value.Family=ViewPreferences.DefaultFamily(fixedLanguage);}}}catch(Exception){/* locked-down machines can refuse HKLM in more ways than SecurityException */}}rememberedWindow=value.WindowPlacement;newDocumentsText=value.NewDocumentsText;alwaysEditing=value.AlwaysEditing;/* Old liveMarkdown attributes are ignored; hideMarkers is the saved Basic/Live view mode. */hideMarkers=value.HideMarkers;functionKeys=value.FunctionKeys;lastHeadingLevel=value.HeadingLevel;numberedList=value.NumberedList;openInTabs=value.OpenInTabs;family=value.Family;fontSize=value.Size;customColor=value.Color;dark=value.Dark;linePercent=value.LinePercent;customLinePercent=value.CustomLinePercent;wordWrap=value.WordWrap;gpuAcceleration=value.GpuAcceleration;continueSession=value.ContinueSession;focusMode=value.FocusMode;focusLastLevel=value.FocusLastLevel;typewriterMode=value.TypewriterMode;headingMarkStyle=value.HeadingMarkStyle;headingMarkLast=value.HeadingMarkLast;autoUpdateChoice=value.AutoUpdateChoice;updateCheckedDate=value.UpdateCheckedDate;skippedUpdateVersion=value.SkippedUpdateVersion;savedPreferences=value.Copy();lastPreferences=null;/* 2.6.0 (startup): built on first use by LastPreferences() from savedPreferences, which is the same value; a window that never saves skips the XmlDocument build. */ /* The wrap menu is built after this load; show its loaded check and save the next click. */Loaded+=delegate{if(wrapToggle!=null){wrapToggle.IsChecked=wordWrap;wrapToggle.Click+=delegate{SavePreferences();};}/* the saved 집중/타자기 modes attach to the first surface once it is in the tree (FocusMode.cs) */if(focusMode!=0||typewriterMode)SyncFocusModes();};}
     // This window's own view of the shared settings, the left side of the merge.
     ViewPreferences WindowPreferences(){return new ViewPreferences {WindowPlacement=rememberedWindow,NewDocumentsText=newDocumentsText,AlwaysEditing=alwaysEditing,HideMarkers=hideMarkers,ContinueSession=continueSession,FocusMode=focusMode,FocusLastLevel=focusLastLevel,TypewriterMode=typewriterMode,HeadingMarkStyle=headingMarkStyle,HeadingMarkLast=headingMarkLast,AutoUpdateChoice=autoUpdateChoice,UpdateCheckedDate=updateCheckedDate,SkippedUpdateVersion=skippedUpdateVersion,FunctionKeys=(string[])functionKeys.Clone(),HeadingLevel=lastHeadingLevel,NumberedList=numberedList,Recent=new List<string>(recentFiles),RecentOff=recentOff,Language=language,OpenInTabs=openInTabs,Family=family,Size=fontSize,Color=customColor,Dark=dark,LinePercent=linePercent,CustomLinePercent=customLinePercent,WordWrap=wordWrap,GpuAcceleration=gpuAcceleration};}
     // True when a field this window owns changed since it last read or wrote the file. Placement is
@@ -297,11 +310,11 @@ public partial class MainWindow {
         return unreadable||ioFailure?null:disk;
     }
     void SavePreferences(){
-        if(Program.IsSelfTest||preferencesUnreadable)return;
+        if((Program.IsSelfTest&&TestPreferencesPath==null)||preferencesUnreadable)return;
         bool held=LockPreferencesFile();string broadcastLanguage=null;
         try{
             ViewPreferences mine=WindowPreferences(),disk=ReadPreferencesFromDisk();/* A file this build cannot parse or read is never written over. */if(disk==null&&File.Exists(PreferencesPath))return;
-            ViewPreferences merged=disk==null?mine:ViewPreferences.MergePreferences(mine,savedPreferences,disk);string xml=merged.Serialize();if(xml==lastPreferences)return;
+            ViewPreferences merged=disk==null?mine:ViewPreferences.MergePreferences(mine,savedPreferences,disk);string xml=merged.Serialize();if(xml==LastPreferences()){savedPreferences=mine.Copy();return;}
             string previousLanguage=savedPreferences==null?null:savedPreferences.Language;
             try{ViewPreferences.Save(PreferencesPath,xml);lastPreferences=xml;savedPreferences=mine.Copy();AdoptRecent(merged);if(previousLanguage!=null&&!String.Equals(merged.Language,previousLanguage,StringComparison.Ordinal))broadcastLanguage=merged.Language;}catch(IOException){}catch(UnauthorizedAccessException){}
         }finally{UnlockPreferencesFile(held);}
@@ -312,19 +325,32 @@ public partial class MainWindow {
            save instead. A window opened later reads the saved value as before. */
         if(broadcastLanguage!=null)ApplyLanguageToOtherWindows(broadcastLanguage);
     }
-    void ApplyLanguageToOtherWindows(string code){
-        var app=System.Windows.Application.Current;if(app==null)return;
+    void SyncOtherWindowPreferences(Action<MainWindow> update){
+        var app=System.Windows.Application.Current;if(app==null||update==null)return;
         foreach(System.Windows.Window candidate in app.Windows){
-            var window=candidate as MainWindow;if(window==null||Object.ReferenceEquals(window,this))continue;
-            if(String.Equals(window.language,code,StringComparison.Ordinal))continue;
-            window.language=code;window.ApplyLanguage();
+            var other=candidate as MainWindow;
+            if(other==null||Object.ReferenceEquals(other,this))continue;
+            update(other);
         }
+    }
+    internal void SyncOtherWindowBaselines(Action<ViewPreferences> update){
+        if(update==null)return;
+        SyncOtherWindowPreferences(delegate(MainWindow other){
+            if(other.savedPreferences!=null){update(other.savedPreferences);other.lastPreferences=null;}
+        });
+    }
+    void ApplyLanguageToOtherWindows(string code){
+        SyncOtherWindowPreferences(delegate(MainWindow window){
+            if(window.savedPreferences!=null){window.savedPreferences.Language=code;window.lastPreferences=null;}
+            if(String.Equals(window.language,code,StringComparison.Ordinal))return;
+            window.language=code;window.ApplyLanguage();
+        });
     }
     /* Closing changes only this window's placement: the other values in the file belong to whichever
        window changed them last, and this window's older copy must not replace them. A change that
        could not be written earlier is still saved in full. */
     void SaveWindowPlacement(){
-        if(Program.IsSelfTest||preferencesUnreadable)return;
+        if((Program.IsSelfTest&&TestPreferencesPath==null)||preferencesUnreadable)return;
         if(PreferencesDirty()){SavePreferences();return;}
         bool defaultsOnly=false;bool held=LockPreferencesFile();
         try{
@@ -336,7 +362,7 @@ public partial class MainWindow {
                    window shares (bughunt4 item 12). The reverse - clearing a placement - has no UI,
                    so an empty disk value is the only time an empty memory may be written. */
                 if(rememberedWindow.Length>0||disk.WindowPlacement.Length==0)disk.WindowPlacement=rememberedWindow;
-                string xml=disk.Serialize();if(xml==lastPreferences)return;
+                string xml=disk.Serialize();if(xml==LastPreferences())return;
                 try{ViewPreferences.Save(PreferencesPath,xml);lastPreferences=xml;savedPreferences=WindowPreferences().Copy();}catch(IOException){}catch(UnauthorizedAccessException){}
             }
         }finally{UnlockPreferencesFile(held);}
