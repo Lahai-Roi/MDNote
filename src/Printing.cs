@@ -63,7 +63,7 @@ public partial class MainWindow {
         panel.Children.Add(buttons);panel.Children.Add(viewer);
         preview.Content=panel;
         // Ctrl+P in the preview is the same as 인쇄…; Esc is 닫기 (IsCancel).
-        preview.PreviewKeyDown+=delegate(object sender,System.Windows.Input.KeyEventArgs e){if(e.Key==System.Windows.Input.Key.P&&(System.Windows.Input.Keyboard.Modifiers&System.Windows.Input.ModifierKeys.Control)!=0){print=true;e.Handled=true;preview.DialogResult=true;}};
+        preview.PreviewKeyDown+=delegate(object sender,System.Windows.Input.KeyEventArgs e){if(e.Key==System.Windows.Input.Key.P&&(System.Windows.Input.Keyboard.Modifiers&(System.Windows.Input.ModifierKeys.Control|System.Windows.Input.ModifierKeys.Alt))==System.Windows.Input.ModifierKeys.Control){print=true;e.Handled=true;preview.DialogResult=true;}};
         preview.ContentRendered+=delegate{viewer.Focus();};
         preview.ShowDialog();
         viewer.Document=null;
@@ -106,7 +106,7 @@ public partial class MainWindow {
             if(!printConfirmed)return;
             /* A queued open/save may have started while the modal dialog pumped the dispatcher. */
             if(!PrintReady())return;
-            string title=snapshotPath==""?"MDNote 문서":System.IO.Path.GetFileName(snapshotPath);
+            string title=snapshotPath==""?T("MDNote 문서"):System.IO.Path.GetFileName(snapshotPath);
             bool large=snapshotText.Length>=PrintProgressTextLength;
             System.Threading.CancellationTokenSource printCancel=null;
             System.Threading.CancellationToken printToken=System.Threading.CancellationToken.None;

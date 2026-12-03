@@ -121,16 +121,18 @@ public partial class MainWindow {
        command row (and the menu after it) moved by that pixel when the mode changed. Measure both captions
        with this button's own chrome and keep the widest: 78 px stays for the CJK captions (their two
        captions both fit) and English gets the one extra pixel in read mode as well. */
-    void UpdateEditCaption(){
+    void UpdateEditCaption(){UpdateEditCaption(editButton);}
+    // also the 몰입형 읽기 모드 strip's 수정 toggle (ReadingImmersion.cs SyncImmersionEditToggle): same caption, same width rule
+    void UpdateEditCaption(Button button){
         string caption=editing?T("수정 중"):T("수정");double widest=0;
-        editButton.MinWidth=0;
+        button.MinWidth=0;
         foreach(string text in new[]{T("수정"),T("수정 중")}){
-            editButton.Content=EditCaptionRow(text);
-            editButton.Measure(new Size(Double.PositiveInfinity,Double.PositiveInfinity));
-            widest=Math.Max(widest,editButton.DesiredSize.Width);
+            button.Content=EditCaptionRow(text);
+            button.Measure(new Size(Double.PositiveInfinity,Double.PositiveInfinity));
+            widest=Math.Max(widest,button.DesiredSize.Width);
         }
-        editButton.Content=EditCaptionRow(caption);
-        editButton.MinWidth=Math.Max(78,widest);
+        button.Content=EditCaptionRow(caption);
+        button.MinWidth=Math.Max(78,widest);
     }
     static StackPanel EditCaptionRow(string caption){
         var row=new StackPanel {Orientation=Orientation.Horizontal};

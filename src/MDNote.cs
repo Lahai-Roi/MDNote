@@ -1060,6 +1060,11 @@ public static class Program {
         if(args.Length==2&&args[0]=="--mermaid-output-probe"){IsSelfTest=true;return MermaidOutputProbe.Run(args[1]);}
         if(args.Length==2&&args[0]=="--mermaid-live-probe"){IsSelfTest=true;return MermaidLiveProbe.Run(args[1]);}
         if(args.Length==2&&args[0]=="--html-table-probe"){IsSelfTest=true;return HtmlTableProbe.Run(args[1]);}
+        if(args.Length==2&&args[0]=="--html-paste-probe"){IsSelfTest=true;return MainWindow.VerifyHtmlPaste(args[1]);}
+        if(args.Length==2&&args[0]=="--tab-drag-probe"){IsSelfTest=true;return MainWindow.VerifyTabDrag(args[1]);}
+        if(args.Length==2&&args[0]=="--reading-immersion-probe"){IsSelfTest=true;return MainWindow.RunReadingImmersionProbe(args[1]);}
+        if(args.Length==2&&args[0]=="--indent-width-probe"){IsSelfTest=true;return MainWindow.VerifyIndentWidth(args[1]);}
+        if(args.Length==2&&args[0]=="--body-menu-probe"){IsSelfTest=true;return MainWindow.VerifyBodyMenu(args[1]);}
         if(args.Length==2&&args[0]=="--edit-extras-probe"){IsSelfTest=true;return EditExtrasProbe.Run(args[1]);}
         if(args.Length==2&&args[0]=="--line-move-probe"){IsSelfTest=true;return MainWindow.VerifyLineMove(args[1]);}
         if(args.Length==2&&args[0]=="--mermaid-undo-probe"){IsSelfTest=true;return MainWindow.VerifyMermaidUndo(args[1]);}

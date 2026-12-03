@@ -19,7 +19,7 @@ static class ClipboardProbe {
         bool old=ProbeDefaults.Live;
         try{
             liveSource=Create();liveTarget=Create();
-            RunCases();RunWholeDocument();RunBlankLine();RunWord();RunRichEmphasis();RunPrecedence();RunParagraphGaps();RunReadableCopy();RunLiveTableCells();RunMergedTable();RunWordList();RunPasteEscapes();RunRawCopy();
+            RunCases();RunWholeDocument();RunBlankLine();RunWord();RunRichEmphasis();RunPrecedence();RunParagraphGaps();RunReadableCopy();RunLiveTableCells();RunMergedTable();RunWordList();RunPasteEscapes();RunRawCopy();RunRectangle();RunCut();
         }catch(Exception ex){all=false;report.Append("EXCEPTION: ").Append(ex.ToString()).Append('\n');}
         finally{
             CloseWindow(liveSource);CloseWindow(liveTarget);
@@ -370,6 +370,372 @@ static class ClipboardProbe {
             DataObject data=LiveCopy(liveSource,line.Offset,line.Length);
             Check("raw-copy.line-"+(i+1),MarkdownClipboard.Get(data)==expected[i],"payload="+Show(MarkdownClipboard.Get(data))+" expected="+Show(expected[i]));
         }
+    }
+    // Sol r2 #5: an Alt+drag rectangle over three rows (two columns each) with text outside it on
+    // every row. Copy without formatting, the Markdown copy, both pastes and the link command touch
+    // the rectangle's cells only; one undo takes a paste back. The rows share their outside text and
+    // the cells are digits, so the corners land on the same columns in a proportional font. Nothing
+    // here reads or writes the system clipboard (a DataObject in, a string out).
+    const string RectangleSample="ab12cd\nab34cd\nab56cd";
+    static void RunRectangle(){
+        Use(true,delegate{
+            MainWindow window=liveTarget;
+            string rows=SetRectangle(window);
+            Check("rectangle.rows",rows=="12|34|56","rows="+Show(rows)+", type="+window.source.TextArea.Selection.GetType().Name);
+            if(rows!="12|34|56")return;
+            Check("rectangle.multi-row",window.MultiRowRectangle(),"surrounding="+window.source.SelectionStart+"+"+window.source.SelectionLength);
+            string readable=window.ReadableSelectionText();
+            Check("rectangle.copy-plain",Canonical(readable)=="12\n34\n56","readable="+Show(readable));
+            var copied=new DataObject();
+            window.SourceCopying(window.source.TextArea,new DataObjectCopyingEventArgs(copied,false));
+            Check("rectangle.copy-markdown-rows-only",MarkdownClipboard.Get(copied)=="12\n34\n56","payload="+Show(MarkdownClipboard.Get(copied)));
+            RectanglePaste(window,"rectangle.paste-one-line","X",false,"abXcd\nabXcd\nabXcd");
+            RectanglePaste(window,"rectangle.paste-rows","P\nQ\nR",false,"abPcd\nabQcd\nabRcd");
+            RectanglePaste(window,"rectangle.paste-plain-one-line","X",true,"abXcd\nabXcd\nabXcd");
+            RectanglePaste(window,"rectangle.paste-plain-rows","P\nQ\nR",true,"abPcd\nabQcd\nabRcd");
+            RectangleRowCount(window,"rectangle.paste-rect-3rows-into-2","abxxcd\nabyycd",2,"12\n34\n",true,"ab12cd\nab34cd");
+            RectangleRowCount(window,"rectangle.paste-3rows-into-2","ab12cd\nab34cd",2,"P\nQ\nR",false,"abPcd\nabQcd");
+            RectangleRowCount(window,"rectangle.paste-2rows-into-3","ab12cd\nab34cd\nab56cd",3,"P\nQ",false,"abPcd\nabQcd\nabcd");
+            // Sol r9 #4: U+2028 is a line break to the editor, so it ends a row like LF (it split the second slice's row)
+            RectangleRowCount(window,"rectangle.paste-unicode-separator","abXXcd\nabYYcd\nabZZcd",3,"P\nQ"+(char)0x2028+"R",false,"abPcd\nabQcd\nabRcd");
+            // Sol r9 #1: Enter / Shift+Enter over a rectangle empties every slice and breaks the line at the top-left corner
+            RectangleEnter(window,"rectangle.enter",System.Windows.Documents.EditingCommands.EnterParagraphBreak);
+            RectangleEnter(window,"rectangle.shift-enter",System.Windows.Documents.EditingCommands.EnterLineBreak);
+            SetRectangle(window);
+            bool rejects=window.LinkRejectsSelection();
+            Check("rectangle.link-rejects",rejects,"multiRow="+window.MultiRowRectangle());
+            // LiveLink is called only after its refusal is known: otherwise its address dialog would
+            // wait for input in this hidden run.
+            if(rejects){
+                bool taken=window.LiveLink();LongLineBench.Idle();
+                Check("rectangle.link-does-nothing",taken&&window.source.Text==RectangleSample&&window.source.TextArea.Selection is ICSharpCode.AvalonEdit.Editing.RectangleSelection,
+                    "taken="+taken+", text="+Show(window.source.Text)+", type="+window.source.TextArea.Selection.GetType().Name);
+            }
+            // A one-row rectangle is its own span and keeps the ordinary paths.
+            window.SetText(RectangleSample);LongLineBench.Idle();
+            var area=window.source.TextArea;
+            area.Selection=new ICSharpCode.AvalonEdit.Editing.RectangleSelection(area,new ICSharpCode.AvalonEdit.TextViewPosition(2,3),new ICSharpCode.AvalonEdit.TextViewPosition(2,5));
+            LongLineBench.Idle();
+            Check("rectangle.one-row-is-ordinary",!window.MultiRowRectangle()&&!window.LinkRejectsSelection(),"type="+area.Selection.GetType().Name);
+        });
+        RunRectangleCopyRoundTrip();
+        RunRectangleOverTable();
+    }
+    // The rectangle's copy carries MDNote's payload built from its rows (never the span between
+    // them), so a paste writes the rows' Markdown back in both views. The copy is made in the 원문
+    // view (liveSource is detached by RunRawCopy), where every column is the source's own and
+    // AvalonEdit's HTML of the raw markup is on the data object too.
+    static void RunRectangleCopyRoundTrip(){
+        const string marked="a **1** b\na **2** b\na **3** b";
+        const string rowsSource="**1**\n**2**\n**3**";
+        DataObject data=null;
+        Use(true,delegate{
+            MainWindow window=liveSource;
+            window.SetText(marked);LongLineBench.Idle();
+            var area=window.source.TextArea;
+            area.Selection=new ICSharpCode.AvalonEdit.Editing.RectangleSelection(area,new ICSharpCode.AvalonEdit.TextViewPosition(1,3),new ICSharpCode.AvalonEdit.TextViewPosition(3,8));
+            LongLineBench.Idle();
+            string rows=RowsOf(window);
+            Check("rectangle.copy-rows",rows=="**1**|**2**|**3**","rows="+Show(rows)+", attached="+window.LivePreviewAttached);
+            if(rows!="**1**|**2**|**3**")return;
+            data=area.Selection.CreateDataObject(area);
+            window.SourceCopying(area,new DataObjectCopyingEventArgs(data,false));
+        });
+        if(data==null)return;
+        string payload=MarkdownClipboard.Get(data);
+        Check("rectangle.copy-payload",payload==rowsSource,"payload="+Show(payload));
+        string plainText=MarkdownClipboard.GetKind(data).PlainText;
+        Check("rectangle.copy-payload-plain",Canonical(plainText)=="1\n2\n3","plain="+Show(plainText));
+        string live=LivePasteAtEnd(liveTarget,data);
+        Check("rectangle.copy-paste-live",live==rowsSource,"got="+Show(live));
+        string raw=LivePasteAtEnd(liveSource,data);
+        Check("rectangle.copy-paste-raw",raw==rowsSource,"got="+Show(raw)+", attached="+liveSource.LivePreviewAttached);
+    }
+    // A rectangle over pipe-table rows takes no paste: "X|Y" per row would add a cell to each.
+    static void RunRectangleOverTable(){
+        const string table="| h | i |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |";
+        Use(true,delegate{
+            MainWindow window=liveSource;
+            window.SetText(table);LongLineBench.Idle();
+            var area=window.source.TextArea;
+            area.Selection=new ICSharpCode.AvalonEdit.Editing.RectangleSelection(area,new ICSharpCode.AvalonEdit.TextViewPosition(3,3),new ICSharpCode.AvalonEdit.TextViewPosition(4,4));
+            LongLineBench.Idle();
+            string rows=RowsOf(window);
+            Check("rectangle.table-rows",rows=="1|3","rows="+Show(rows)+", attached="+window.LivePreviewAttached);
+            if(rows!="1|3")return;
+            window.PasteData(new DataObject(DataFormats.UnicodeText,"X|Y"),false);window.FlushDocumentChanges();LongLineBench.Idle();
+            Check("rectangle.table-paste-declined",window.source.Text.Replace("\r\n","\n")==table,"text="+Show(window.source.Text));
+            // r4 #2: word deletes through the key handler (the modifier seam stands in for the held Ctrl) leave the raw view's table alone
+            System.Windows.Input.Key[] wordKeys={System.Windows.Input.Key.Back,System.Windows.Input.Key.Delete};
+            System.Windows.Input.ModifierKeys? oldModifiers=MainWindow.ShortcutModifiersProbe;
+            try{
+                MainWindow.ShortcutModifiersProbe=System.Windows.Input.ModifierKeys.Control;
+                for(int i=0;i<wordKeys.Length;i++){
+                    window.SetText(table);LongLineBench.Idle();
+                    area.Selection=new ICSharpCode.AvalonEdit.Editing.RectangleSelection(area,new ICSharpCode.AvalonEdit.TextViewPosition(3,3),new ICSharpCode.AvalonEdit.TextViewPosition(4,4));
+                    LongLineBench.Idle();
+                    bool handled=RaisePreviewKey(window,wordKeys[i]);
+                    window.FlushDocumentChanges();LongLineBench.Idle();
+                    Check("rectangle.raw-table-ctrl-"+wordKeys[i]+"-refused",handled&&window.source.Text.Replace("\r\n","\n")==table,"handled="+handled+", text="+Show(window.source.Text));
+                }
+            }finally{MainWindow.ShortcutModifiersProbe=oldModifiers;}
+            // r4 #2 (b): the IME pre-clear (called directly, WM_IME_STARTCOMPOSITION itself cannot be raised here) collapses to the caret
+            window.SetText(table);LongLineBench.Idle();
+            area.Selection=new ICSharpCode.AvalonEdit.Editing.RectangleSelection(area,new ICSharpCode.AvalonEdit.TextViewPosition(3,3),new ICSharpCode.AvalonEdit.TextViewPosition(4,4));
+            LongLineBench.Idle();
+            if(window.source.GuardedSelectionClear==null){
+                window.source.ClearSelectionForImeComposition();window.FlushDocumentChanges();LongLineBench.Idle();
+                Check("rectangle.raw-table-ime-preclear-keeps-text",window.source.Text.Replace("\r\n","\n")==table&&area.Selection.IsEmpty,"text="+Show(window.source.Text)+", empty="+area.Selection.IsEmpty);
+            }else report.Append("INFO rectangle.raw-table-ime-preclear skipped: session guard attached\n");
+        });
+    }
+    // Sol r3: every Cut (Ctrl+X, both menus, TextEditor.Cut) ends in SourceCut, which copies through
+    // TryCopySelectionForCut before any text goes. CutClipboardWriterHook stands in for the clipboard
+    // (false = another process holds it), so nothing here reads or writes the system clipboard.
+    // Surfaces: TXT (its own window), the 원문 view (liveSource, detached by RunRawCopy) and the live
+    // view (liveTarget). The basic view cannot make a rectangle (Alt+drag is off there), so its
+    // rectangle cases would only be a selection assigned by hand and are left out.
+    static void RunCut(){
+        RunCutTxt();
+        CutFailureAndSuccess(liveSource,"cut.raw");
+        RectangleCutOverTable(liveSource,"cut.raw");
+        RectangleCutPlain(liveSource,"cut.raw");
+        // The live view (markers shown, Alt+drag on) is pinned here, as LiveTabStayProbe does.
+        bool oldHide=hideMarkers;
+        try{
+            hideMarkers=false;liveTarget.UpdateLivePreview();LongLineBench.Idle();
+            bool live=liveTarget.LivePreviewAttached&&liveTarget.livePreview.Options!=null&&!liveTarget.livePreview.Options.HideMarkers;
+            Check("cut.live.surface",live,"attached="+liveTarget.LivePreviewAttached);
+            if(!live)return;
+            CutFailureAndSuccess(liveTarget,"cut.live");
+            RectangleCutOverTable(liveTarget,"cut.live");
+            RectangleEditsOverTable(liveTarget,"cut.live");
+            RectangleCutPlain(liveTarget,"cut.live");
+            RunRectangleEmptyRows();
+        }finally{hideMarkers=oldHide;liveTarget.UpdateLivePreview();LongLineBench.Idle();}
+    }
+    // The TXT surface is built the way HistoryCapProbe builds it (a window started outside the
+    // live view, then TXT mode).
+    static void RunCutTxt(){
+        MainWindow window=null;
+        bool old=ProbeDefaults.Live;
+        try{
+            ProbeDefaults.Live=false;
+            window=new MainWindow {ShowInTaskbar=false,ShowActivated=false,Width=900,Height=700};
+            window.Show();window.Left=-20000;window.SetMode(true);LongLineBench.Idle();window.UpdateLayout();
+            window.textMode=true;window.SetText("");LongLineBench.Idle();window.SetMode(true);LongLineBench.Idle();
+            bool txt=window.PlainText&&window.editing&&!window.LivePreviewAttached;
+            Check("cut.txt.surface",txt,"plain="+window.PlainText+", editing="+window.editing+", attached="+window.LivePreviewAttached);
+            if(txt)CutFailureAndSuccess(window,"cut.txt");
+        }finally{CloseWindow(window);ProbeDefaults.Live=old;}
+    }
+    // Runs the Cut command with the writer hook answering allow; the number of writes it saw.
+    static int CutThroughHook(MainWindow window,bool allow,out DataObject captured){
+        int calls=0;DataObject got=null;
+        Func<DataObject,bool> previous=CutClipboardWriterHook;
+        CutClipboardWriterHook=delegate(DataObject data){calls++;got=data;return allow;};
+        try{System.Windows.Input.ApplicationCommands.Cut.Execute(null,window.source.TextArea);}
+        finally{CutClipboardWriterHook=previous;}
+        window.FlushDocumentChanges();LongLineBench.Idle();
+        captured=got;
+        return calls;
+    }
+    static string UnicodeOf(DataObject data){
+        if(data==null||!data.GetDataPresent(DataFormats.UnicodeText))return null;
+        return data.GetData(DataFormats.UnicodeText) as string;
+    }
+    static string SourceText(MainWindow window){return window.source.Text.Replace("\r\n","\n");}
+    static string SelectionType(MainWindow window){return window.source.TextArea.Selection.GetType().Name;}
+    const string CutSample="hello world\nsecond line";
+    // (a) A locked clipboard leaves the text and the selection as they were; a written one removes
+    // exactly what it received. The empty selection's whole-line cut follows the same rule.
+    static void CutFailureAndSuccess(MainWindow window,string name){
+        Use(!window.PlainText,delegate{
+            window.SetText(CutSample);LongLineBench.Idle();
+            window.source.Select(6,5);LongLineBench.Idle();
+            DataObject data;
+            int calls=CutThroughHook(window,false,out data);
+            Check(name+".locked-keeps-text",calls==1&&SourceText(window)==CutSample&&window.source.SelectionStart==6&&window.source.SelectionLength==5,
+                "calls="+calls+", text="+Show(SourceText(window))+", selection="+window.source.SelectionStart+"+"+window.source.SelectionLength);
+            calls=CutThroughHook(window,true,out data);
+            Check(name+".written-removes",calls==1&&SourceText(window)=="hello \nsecond line"&&Canonical(UnicodeOf(data))=="world",
+                "calls="+calls+", text="+Show(SourceText(window))+", copied="+Show(UnicodeOf(data)));
+            if(window.source.Options==null||!window.source.Options.CutCopyWholeLine)return;
+            window.SetText(CutSample);LongLineBench.Idle();
+            window.source.Select(2,0);LongLineBench.Idle();
+            calls=CutThroughHook(window,false,out data);
+            Check(name+".line-locked-keeps-text",calls==1&&SourceText(window)==CutSample&&window.source.CaretIndex==2&&window.source.SelectionLength==0,
+                "calls="+calls+", text="+Show(SourceText(window))+", caret="+window.source.CaretIndex);
+            calls=CutThroughHook(window,true,out data);
+            Check(name+".line-written-removes",calls==1&&SourceText(window)=="second line"&&Canonical(UnicodeOf(data))=="hello world",
+                "calls="+calls+", text="+Show(SourceText(window))+", copied="+Show(UnicodeOf(data)));
+        });
+    }
+    const string CutTable="| h | i |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |\n| 5 | 6 |";
+    // The first column's text of the three body rows; the second column is left out. In the 원문 view
+    // every column is the source's own, so the rows are exact; the live view draws the rows as
+    // cells, so there it is enough that the selection is a multi-row rectangle on the table.
+    static bool SetTableRectangle(MainWindow window){
+        window.SetText(CutTable);LongLineBench.Idle();
+        var area=window.source.TextArea;
+        area.Selection=new ICSharpCode.AvalonEdit.Editing.RectangleSelection(area,new ICSharpCode.AvalonEdit.TextViewPosition(3,3),new ICSharpCode.AvalonEdit.TextViewPosition(5,4));
+        LongLineBench.Idle();
+        if(window.LivePreviewAttached)return window.MultiRowRectangle()&&RectangleOverTable(area);
+        return RowsOf(window)=="1|3|5";
+    }
+    // (b) A rectangle over table rows: the cut is declined before the clipboard or the document changes.
+    static void RectangleCutOverTable(MainWindow window,string name){
+        Use(true,delegate{
+            if(!SetTableRectangle(window)){Check(name+".table-rectangle",false,"rows="+Show(RowsOf(window))+", attached="+window.LivePreviewAttached);return;}
+            DataObject data;
+            int calls=CutThroughHook(window,true,out data);
+            Check(name+".table-rectangle-cut-declined",calls==0&&SourceText(window)==CutTable&&window.source.TextArea.Selection is ICSharpCode.AvalonEdit.Editing.RectangleSelection,
+                "calls="+calls+", text="+Show(SourceText(window))+", type="+SelectionType(window));
+        });
+    }
+    static bool RaisePreviewKey(MainWindow window,System.Windows.Input.Key key){
+        PresentationSource presentation=PresentationSource.FromVisual(window.source);
+        if(presentation==null)return false;
+        var args=new System.Windows.Input.KeyEventArgs(System.Windows.Input.Keyboard.PrimaryDevice,presentation,0,key) {RoutedEvent=System.Windows.Input.Keyboard.PreviewKeyDownEvent};
+        window.source.TextArea.RaiseEvent(args);
+        return args.Handled;
+    }
+    // (A) The same rule for the other edits in the live view: the Delete and Backspace keys (the
+    // key handler first, then the editor's command when it passes), the commands themselves, a
+    // word delete and typing leave every cell as it was.
+    static void RectangleEditsOverTable(MainWindow window,string name){
+        Use(true,delegate{
+            System.Windows.Input.Key[] keys={System.Windows.Input.Key.Delete,System.Windows.Input.Key.Back};
+            System.Windows.Input.RoutedUICommand[] commands={System.Windows.Documents.EditingCommands.Delete,System.Windows.Documents.EditingCommands.Backspace};
+            for(int i=0;i<keys.Length;i++){
+                if(!SetTableRectangle(window)){Check(name+".table-rectangle-key-"+keys[i],false,"rows="+Show(RowsOf(window)));continue;}
+                bool handled=RaisePreviewKey(window,keys[i]);
+                if(!handled)commands[i].Execute(null,window.source.TextArea);
+                window.FlushDocumentChanges();LongLineBench.Idle();
+                Check(name+".table-rectangle-key-"+keys[i]+"-refused",SourceText(window)==CutTable,"handled="+handled+", text="+Show(SourceText(window)));
+            }
+            System.Windows.Input.RoutedUICommand[] direct={System.Windows.Documents.EditingCommands.Delete,System.Windows.Documents.EditingCommands.Backspace,System.Windows.Documents.EditingCommands.DeletePreviousWord,System.Windows.Documents.EditingCommands.DeleteNextWord};
+            foreach(System.Windows.Input.RoutedUICommand command in direct){
+                if(!SetTableRectangle(window)){Check(name+".table-rectangle-command-"+command.Name,false,"rows="+Show(RowsOf(window)));continue;}
+                command.Execute(null,window.source.TextArea);
+                window.FlushDocumentChanges();LongLineBench.Idle();
+                Check(name+".table-rectangle-command-"+command.Name+"-refused",SourceText(window)==CutTable,"text="+Show(SourceText(window)));
+            }
+            if(SetTableRectangle(window)){
+                window.source.TextArea.PerformTextInput("X");
+                window.FlushDocumentChanges();LongLineBench.Idle();
+                Check(name+".table-rectangle-typing-refused",SourceText(window)==CutTable,"text="+Show(SourceText(window)));
+            }else Check(name+".table-rectangle-typing",false,"rows="+Show(RowsOf(window)));
+        });
+    }
+    // (c) A rectangle over plain lines: a locked clipboard keeps everything; a written one removes
+    // only the slices, carries the rows and AvalonEdit's rectangle marker, and one undo restores it.
+    static void RectangleCutPlain(MainWindow window,string name){
+        Use(true,delegate{
+            string rows=SetRectangle(window);
+            if(rows!="12|34|56"){Check(name+".rectangle-cut",false,"rows="+Show(rows));return;}
+            DataObject data;
+            int calls=CutThroughHook(window,false,out data);
+            Check(name+".rectangle-cut-locked-keeps-text",calls==1&&SourceText(window)==RectangleSample&&window.source.TextArea.Selection is ICSharpCode.AvalonEdit.Editing.RectangleSelection,
+                "calls="+calls+", text="+Show(SourceText(window))+", type="+SelectionType(window));
+            calls=CutThroughHook(window,true,out data);
+            bool marker=data!=null&&data.GetDataPresent(ICSharpCode.AvalonEdit.Editing.RectangleSelection.RectangularSelectionDataType);
+            Check(name+".rectangle-cut-slices-only",calls==1&&SourceText(window)=="abcd\nabcd\nabcd"&&UnicodeOf(data)=="12\r\n34\r\n56"&&marker,
+                "calls="+calls+", text="+Show(SourceText(window))+", copied="+Show(UnicodeOf(data))+", marker="+marker);
+            window.Undo();window.FlushDocumentChanges();LongLineBench.Idle();
+            Check(name+".rectangle-cut-one-undo",SourceText(window)==RectangleSample,"text="+Show(SourceText(window)));
+        });
+    }
+    // C: AvalonEdit's rectangle text drops the break before an empty first row; the copy's text
+    // formats keep every row, and a rectangle paste keeps an empty first or last row in place.
+    static void RunRectangleEmptyRows(){
+        RectangleRowsRoundTrip("rectangle.empty-first-row","ab\nab34cd\nab56cd",1,3,3,5,"34|56","\r\n34\r\n56","abcd\nab34cd\nab56cd");
+        RectangleRowsRoundTrip("rectangle.empty-last-row","ab12cd\nab34cd\nab",1,5,3,3,"12|34|","12\r\n34\r\n","ab12cd\nab34cd\nabcd");
+    }
+    static void RectangleRowsRoundTrip(string name,string sample,int startLine,int startColumn,int endLine,int endColumn,string expectedRows,string expectedUnicode,string expectedPaste){
+        DataObject data=null;
+        Use(true,delegate{
+            MainWindow window=liveSource;
+            window.SetText(sample);LongLineBench.Idle();
+            var area=window.source.TextArea;
+            area.Selection=new ICSharpCode.AvalonEdit.Editing.RectangleSelection(area,new ICSharpCode.AvalonEdit.TextViewPosition(startLine,startColumn),new ICSharpCode.AvalonEdit.TextViewPosition(endLine,endColumn));
+            LongLineBench.Idle();
+            string rows=RowsOf(window);
+            Check(name+".rows",rows==expectedRows,"rows="+Show(rows));
+            if(rows!=expectedRows)return;
+            data=area.Selection.CreateDataObject(area);
+            window.SourceCopying(area,new DataObjectCopyingEventArgs(data,false));
+        });
+        if(data==null)return;
+        Check(name+".copy-text",UnicodeOf(data)==expectedUnicode,"unicode="+Show(UnicodeOf(data)));
+        Use(true,delegate{
+            MainWindow window=liveTarget;
+            string rows=SetRectangle(window);
+            if(rows!="12|34|56"){Check(name+".paste",false,"rows="+Show(rows));return;}
+            window.PasteData(data,false);window.FlushDocumentChanges();LongLineBench.Idle();
+            Check(name+".paste",SourceText(window)==expectedPaste,"text="+Show(SourceText(window))+" expected="+Show(expectedPaste));
+        });
+    }
+    static string RowsOf(MainWindow window){
+        var area=window.source.TextArea;
+        if(!(area.Selection is ICSharpCode.AvalonEdit.Editing.RectangleSelection))return "<not a rectangle>";
+        var rows=new StringBuilder();
+        foreach(ICSharpCode.AvalonEdit.Editing.SelectionSegment segment in area.Selection.Segments){
+            if(rows.Length>0)rows.Append('|');
+            rows.Append(window.source.Document.GetText(segment.StartOffset,segment.Length));
+        }
+        return rows.ToString();
+    }
+    // The sample with the rectangle rows 1-3, columns 3-5 selected; answers the rows' texts.
+    static string SetRectangle(MainWindow window){
+        window.SetText(RectangleSample);LongLineBench.Idle();
+        var area=window.source.TextArea;
+        area.Selection=new ICSharpCode.AvalonEdit.Editing.RectangleSelection(area,new ICSharpCode.AvalonEdit.TextViewPosition(1,3),new ICSharpCode.AvalonEdit.TextViewPosition(3,5));
+        LongLineBench.Idle();
+        return RowsOf(window);
+    }
+    // r4 #1: rows pasted into a rectangle with a different row count: slice i gets row i, the rest of the selected slices
+    // are emptied, extra rows are dropped, no line break ever lands in a slice, one undo. asRectangle: the clipboard
+    // carries AvalonEdit's rectangle marker (a trailing break is then an empty last row).
+    static void RectangleRowCount(MainWindow window,string name,string sample,int lines,string value,bool asRectangle,string expected){
+        window.SetText(sample);LongLineBench.Idle();
+        var area=window.source.TextArea;
+        area.Selection=new ICSharpCode.AvalonEdit.Editing.RectangleSelection(area,new ICSharpCode.AvalonEdit.TextViewPosition(1,3),new ICSharpCode.AvalonEdit.TextViewPosition(lines,5));
+        LongLineBench.Idle();
+        if(!window.MultiRowRectangle()){Check(name,false,"not a multi-row rectangle, rows="+Show(RowsOf(window)));return;}
+        var data=new DataObject(DataFormats.UnicodeText,value);
+        if(asRectangle)data.SetData(ICSharpCode.AvalonEdit.Editing.RectangleSelection.RectangularSelectionDataType,true);
+        window.PasteData(data,false);window.FlushDocumentChanges();LongLineBench.Idle();
+        string pasted=window.source.Text.Replace("\r\n","\n");
+        Check(name,pasted==expected,"text="+Show(pasted)+" expected="+Show(expected));
+        int caretAfter=window.source.CaretIndex;int selectedAfter=window.source.SelectionLength;
+        window.Undo();LongLineBench.Idle();
+        // Sol r9 #2: the undo puts back the rectangle's top-left caret, not a continuous selection across the rows
+        Check(name+".one-undo",window.source.Text.Replace("\r\n","\n")==sample&&window.source.SelectionLength==0,"text="+Show(window.source.Text)+", selection="+window.source.SelectionStart+"+"+window.source.SelectionLength);
+        // r5: the history's end-of-group snapshot is a collapsed caret, so Undo then Redo leaves the caret, not a selection across the rows
+        window.Redo();LongLineBench.Idle();
+        Check(name+".redo-caret",window.source.Text.Replace("\r\n","\n")==expected&&window.source.SelectionLength==0&&selectedAfter==0&&window.source.CaretIndex==caretAfter,
+            "text="+Show(window.source.Text)+", selection="+window.source.SelectionStart+"+"+window.source.SelectionLength+", caret="+window.source.CaretIndex+" wanted "+caretAfter);
+        window.Undo();LongLineBench.Idle();
+    }
+    static void RectangleEnter(MainWindow window,string name,System.Windows.Input.RoutedUICommand command){
+        string rows=SetRectangle(window);
+        if(rows!="12|34|56"){Check(name,false,"rows="+Show(rows));return;}
+        command.Execute(null,window.source.TextArea);window.FlushDocumentChanges();LongLineBench.Idle();
+        string entered=window.source.Text.Replace("\r\n","\n");
+        const string expected="ab\ncd\nabcd\nabcd";
+        Check(name,entered==expected&&window.source.SelectionLength==0,"text="+Show(entered)+" expected="+Show(expected)+", selection="+window.source.SelectionStart+"+"+window.source.SelectionLength);
+        window.Undo();LongLineBench.Idle();
+        Check(name+".one-undo",window.source.Text.Replace("\r\n","\n")==RectangleSample&&window.source.SelectionLength==0,"text="+Show(window.source.Text)+", selection="+window.source.SelectionStart+"+"+window.source.SelectionLength);
+    }
+    static void RectanglePaste(MainWindow window,string name,string value,bool plain,string expected){
+        string rows=SetRectangle(window);
+        if(rows!="12|34|56"){Check(name,false,"rows="+Show(rows));return;}
+        window.PasteData(new DataObject(DataFormats.UnicodeText,value),plain);window.FlushDocumentChanges();LongLineBench.Idle();
+        string pasted=window.source.Text.Replace("\r\n","\n");
+        Check(name,pasted==expected,"text="+Show(pasted)+" expected="+Show(expected));
+        window.Undo();LongLineBench.Idle();
+        Check(name+".one-undo",window.source.Text.Replace("\r\n","\n")==RectangleSample,"text="+Show(window.source.Text));
     }
 }
 }}

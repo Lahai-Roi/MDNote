@@ -976,7 +976,72 @@ internal static class MarkdownCommandsProbe {
                 return MarkdownCommands.RemoveSelectionWithFences(document, start, length, false);
             });
 
+        AddVerbatimCases(cases);
+        AddLongTableCases(cases);
         return cases;
+    }
+
+    // 2.6.0 leftover 1: every verbatim block (LineBlockInfo.IsVerbatim: front matter, fence, <pre>,
+    // display math, HTML table, delimiter lines included) refuses Markdown from the commands, not
+    // only fenced code.
+    static void AddVerbatimCases(List<CommandCase> cases) {
+        const string fm = "---\ntitle: «x»\n---\n\nbody";
+        Add(cases, "verbatim: bold inside front matter is refused", fm, null, Inline("**"));
+        Add(cases, "verbatim: link inside front matter is refused", fm, null, Link("https://a.b"));
+        Add(cases, "verbatim: color inside front matter is refused", fm, null, Span("#FF0000"));
+        Add(cases, "verbatim: heading inside front matter is refused", fm, null, Heading(2));
+        Add(cases, "verbatim: list inside front matter is refused", fm, null, ListAs(ListKind.Bullet));
+        Add(cases, "verbatim: quote inside front matter is refused", fm, null, QuoteCommand());
+        Add(cases, "verbatim: rule inside front matter is refused", "---\ntit‸le: x\n---\n\nbody", null, Rule());
+        Add(cases, "verbatim: table inside front matter is refused", "---\ntit‸le: x\n---\n\nbody", null, Table(1, 2));
+        Add(cases, "verbatim: image inside front matter is refused", "---\ntit‸le: x\n---\n\nbody", null, Image("p.png", "a"));
+        Add(cases, "verbatim: code block inside front matter is refused", fm, null, CodeBlock(""));
+        Add(cases, "verbatim: heading on the front matter closer is refused", "---\ntitle: x\n---‸\n\nbody", null, Heading(1));
+        Add(cases, "verbatim: bold inside <pre> is refused", "<pre>\n«code»\n</pre>", null, Inline("**"));
+        Add(cases, "verbatim: heading on the </pre> line is refused", "<pre>\nx\n</pre>‸", null, Heading(1));
+        Add(cases, "verbatim: heading on the <pre> line is refused", "<pre>‸\nx\n</pre>", null, Heading(1));
+        Add(cases, "verbatim: bold inside one-line <pre> is refused", "<pre>«code»</pre>", null, Inline("**"));
+        Add(cases, "verbatim: bold inside $$ block is refused", "$$\n«a+b»\n$$", null, Inline("**"));
+        Add(cases, "verbatim: list on the $$ closer is refused", "$$\na\n$$‸", null, ListAs(ListKind.Bullet));
+        Add(cases, "verbatim: bold inside one-line $$ is refused", "$$«a+b»$$", null, Inline("**"));
+        Add(cases, "verbatim: bold inside an HTML table block is refused", "<table>\n<tr><td>«a»</td></tr>\n</table>", null, Inline("**"));
+        // A selection that runs from a verbatim block into a paragraph formats the paragraph only.
+        Add(cases, "verbatim: list skips the $$ block and takes the paragraph",
+            "«$$\na\n$$\npara»", "«$$\na\n$$\n- para»", ListAs(ListKind.Bullet));
+        // The rule button on the front matter's own "---" (원문 view reads it as a rule with the raw
+        // grammar) must not delete the delimiter; a real rule still goes with one blank neighbour.
+        Add(cases, "verbatim: rule toggle on the front matter opener does nothing",
+            "-‸--\ntitle: x\n---\n\nbody", null, RuleToggle(true));
+        Add(cases, "verbatim: rule toggle on the front matter closer does nothing",
+            "---\ntitle: x\n--‸-\n\nbody", null, RuleToggle(true));
+        Add(cases, "rule toggle removes a real rule with its blank line",
+            "a\n\n-‸--\n\nb", "a\n‸\nb", RuleToggle(true));
+    }
+
+    // The host's rule button: drawnRule is what the view (or the raw grammar in 원문 view) says.
+    static Func<TextDocument, int, int, CommandResult> RuleToggle(bool drawnRule) {
+        return delegate(TextDocument document, int start, int length) {
+            return MarkdownCommands.ToggleRule(document, document.GetLineByOffset(start), start + length, drawnRule);
+        };
+    }
+
+    // 2.6.0 leftover 2: a table longer than 401 rows is still a table for the inline commands, so a
+    // selection across a pipe is formatted per cell (the old 400-line walk back lost the header).
+    static void AddLongTableCases(List<CommandCase> cases) {
+        StringBuilder input = new StringBuilder("| h1 | h2 |\n|---|---|\n");
+        StringBuilder expected = new StringBuilder("| h1 | h2 |\n|---|---|\n");
+        for (int row = 1; row <= 450; row++) {
+            if (row == 440) {
+                input.Append("| «x | y» |");
+                expected.Append("| **«x** | **y»** |");
+            } else {
+                input.Append("| a | b |");
+                expected.Append("| a | b |");
+            }
+            if (row < 450) { input.Append('\n'); expected.Append('\n'); }
+        }
+        Add(cases, "long table: bold across a pipe in row 440 of 450 stays in the cells",
+            input.ToString(), expected.ToString(), Inline("**"));
     }
 
     // Rows are document path, image path, expected reference. A same-drive file under the

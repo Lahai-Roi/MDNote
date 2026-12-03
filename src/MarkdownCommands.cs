@@ -1407,30 +1407,17 @@ internal static class MarkdownCommands {
         return MarkdownLivePreview.BlockAt(document, line, false, MarkdownLivePreview.CommandBlockScanLimit).IsFenceLine;
     }
 
+    // "Code" here is every verbatim block (LineBlockInfo.IsVerbatim: front matter, fences, <pre>,
+    // display math, HTML tables): no command writes Markdown into them.
     static bool IsInsideCode(TextDocument document, DocumentLine line) {
-        if (document == null || line == null) return false;
-        MarkdownLivePreview.LineBlockInfo info = MarkdownLivePreview.BlockAt(document, line, false, MarkdownLivePreview.CommandBlockScanLimit);
-        return !info.StateKnown || info.InFence;
+        return MarkdownLivePreview.IsVerbatimLine(document, line);
     }
 
-    // The lines of a selection a block command may rewrite. Fenced code is literal text, so its
-    // fence lines and its body keep their bytes and only the other lines of the selection take
-    // the heading / list / quote. A selection that is code only has no editable line at all.
+    // The lines of a selection a block command may rewrite. Verbatim blocks are literal text, so
+    // their delimiter lines and their body keep their bytes and only the other lines of the
+    // selection take the heading / list / quote. A verbatim-only selection has no editable line.
     static List<DocumentLine> EditableLines(TextDocument document, int start, int length) {
-        List<DocumentLine> all = TouchedLines(document, start, length);
-        List<DocumentLine> editable = new List<DocumentLine>();
-        if (all.Count == 0) return editable;
-        MarkdownLivePreview.LineBlockInfo firstInfo = MarkdownLivePreview.BlockAt(document, all[0], false, MarkdownLivePreview.CommandBlockScanLimit);
-        if (!firstInfo.StateKnown) return editable;
-        if (!firstInfo.InFence) editable.Add(all[0]);
-        MarkdownLivePreview.BlockState cur = firstInfo.After;
-        for (int i = 1; i < all.Count; i++) {
-            DocumentLine line = all[i];
-            MarkdownLivePreview.BlockState before = cur;
-            cur = MarkdownLivePreview.Step(document, line, before);
-            if (before.Fence == '\0' && cur.Fence == '\0') editable.Add(line);
-        }
-        return editable;
+        return MarkdownLivePreview.NonVerbatimLines(document, TouchedLines(document, start, length));
     }
 
     // True when dropping these line ranges leaves a fence opener at the line start: the body of
@@ -1455,6 +1442,12 @@ internal static class MarkdownCommands {
     }
 
     static bool TouchesCode(TextDocument document, int start, int length) {
+        return MarkdownLivePreview.TouchesVerbatim(document, TouchedLines(document, start, length));
+    }
+
+    // Fenced code only: the code button's remove path and the picture-below-the-block rule are
+    // about a fence pair, which the other verbatim blocks do not have.
+    static bool TouchesFence(TextDocument document, int start, int length) {
         List<DocumentLine> lines = TouchedLines(document, start, length);
         if (lines.Count == 0) return false;
         MarkdownLivePreview.LineBlockInfo firstInfo = MarkdownLivePreview.BlockAt(document, lines[0], false, MarkdownLivePreview.CommandBlockScanLimit);
@@ -1622,33 +1615,22 @@ internal static class MarkdownCommands {
         return cells;
     }
 
-    // 0 = not a table line, 1 = table row (header or body), 2 = the delimiter row. The contiguous
-    // run of pipe rows is read top-down with the live parser's block state: a header is a pipe
-    // row whose next line is a delimiter row with the same column count, and only the line right
-    // under the header is the delimiter (a later delimiter-looking body row stays a row). The
-    // scan is bounded like the fence scan, so one command never reads the whole document.
+    // 0 = not a table line, 1 = table row (header or body), 2 = the delimiter row. The block owner
+    // (MarkdownLivePreview.BlockAt, the renderer's own table state) answers: the row belongs to the
+    // table that starts at TableFirstLine, and only the line right under that header is the
+    // delimiter (a later delimiter-looking body row stays a row). Attached it is O(1); detached it
+    // reuses the document's block cache, so a table of any length is read the same way (the old
+    // 400-line walk back lost the header past row 401 and let inline commands cross cells).
     static int TableLineKind(TextDocument document, DocumentLine line) {
         string text = LineText(document, line);
-        if (TableCells(text).Count == 0) return 0;
-        DocumentLine top = line;
-        for (int i = 0; i < 400; i++) {
-            DocumentLine previous = top.PreviousLine;
-            if (previous == null) break;
-            if (TableCells(LineText(document, previous)).Count == 0) break;
-            top = previous;
-        }
-        bool table = false;
-        DocumentLine tableStart = null;
-        for (DocumentLine current = top; current != null; current = current.NextLine) {
-            string currentText = LineText(document, current);
-            bool pipe = TableCells(currentText).Count > 0;
-            bool delimiter = IsDelimiterText(currentText) && table && tableStart != null && current == tableStart.NextLine;
-            bool header = !table && pipe && NextIsDelimiterRow(document, current);
-            table = (table && pipe) || header;
-            if (header) tableStart = current;
-            if (current == line) return delimiter ? 2 : (table ? 1 : 0);
-        }
-        return 0;
+        // Every table row holds an unescaped pipe (the block state's HasTablePipe rule).
+        if (TablePipes(text).Count == 0) return 0;
+        MarkdownLivePreview.LineBlockInfo info = MarkdownLivePreview.BlockAt(document, line, false, MarkdownLivePreview.CommandBlockScanLimit);
+        // Past the bounded detached walk the pipe row is kept a row, so a command never wraps
+        // across its pipes on a guess.
+        if (!info.StateKnown) return 1;
+        if (!info.InTable) return 0;
+        return info.TableFirstLine > 0 && line.LineNumber == info.TableFirstLine + 1 ? 2 : 1;
     }
 
     // The next line is a delimiter row with this line's column count (the live parser's rule).
@@ -2654,6 +2636,37 @@ internal static class MarkdownCommands {
         result.SelectionLength = 0;
         return result;
     }
+
+    // The rule button. drawnRule is the host's answer for `line` (the live parse's rule flag, or
+    // the raw rule grammar while the preview is detached): a rule line is removed together with
+    // one blank neighbour, any other line gets a new rule after insertAt (InsertRule). A verbatim
+    // line takes neither: removing a "---" there would cut the block open - in 원문 view the raw
+    // grammar reads the front matter's own "---" delimiter as a rule.
+    internal static CommandResult ToggleRule(TextDocument document, DocumentLine line, int insertAt, bool drawnRule) {
+        if (document == null || line == null || line.IsDeleted) return null;
+        if (IsInsideCode(document, line)) return null;
+        if (!drawnRule) return InsertRule(document, insertAt);
+        DocumentLine first = line, last = line;
+        if (BlankOrSpaces(document, line.PreviousLine)) first = line.PreviousLine;
+        else if (BlankOrSpaces(document, line.NextLine)) last = line.NextLine;
+        int start = first.Offset, end = last.Offset + last.TotalLength;
+        // At EOF a removed line owns the separator before it (including CRLF as a unit).
+        if (last.DelimiterLength == 0 && first.PreviousLine != null) start = first.PreviousLine.EndOffset;
+        CommandResult result = new CommandResult();
+        result.SelectionStart = start;
+        result.SelectionLength = 0;
+        result.Add(start, end - start, string.Empty);
+        return result;
+    }
+
+    static bool BlankOrSpaces(TextDocument document, DocumentLine line) {
+        if (line == null) return false;
+        for (int at = line.Offset; at < line.EndOffset; at++) {
+            char ch = document.GetCharAt(at);
+            if (ch != ' ' && ch != '\t') return false;
+        }
+        return true;
+    }
     #endregion
 
     #region InsertCodeBlock
@@ -2662,7 +2675,9 @@ internal static class MarkdownCommands {
         // The guide's promise: pressing the code button inside a block turns it back into plain
         // lines without touching their text ("블록 안에서 다시 누르면 내용은 그대로 두고 일반
         // 문단으로 돌아옵니다"). A press outside every block still adds one.
-        if (TouchesCode(document, selectionStart, selectionLength)) return RemoveCodeBlock(document, selectionStart, selectionLength);
+        if (TouchesFence(document, selectionStart, selectionLength)) return RemoveCodeBlock(document, selectionStart, selectionLength);
+        // Front matter, <pre>, display math and HTML tables have no fence to remove and take none.
+        if (TouchesCode(document, selectionStart, selectionLength)) return null;
         string fence = "```" + (language ?? string.Empty);
 
         if (selectionLength == 0) {
@@ -3028,11 +3043,13 @@ internal static class MarkdownCommands {
         // line right under the block's closing fence instead (BelowCodeBlock); an inline code run
         // and a block left open to the document's end still decline.
         string prefix = string.Empty;
-        if (TouchesCode(document, caretOffset, 0)) {
+        if (TouchesFence(document, caretOffset, 0)) {
             int below = BelowCodeBlock(document, caretOffset, out prefix);
             if (below < 0) return null;
             caretOffset = below;
         } else {
+            // The other verbatim blocks (front matter, <pre>, math, HTML table) decline.
+            if (TouchesCode(document, caretOffset, 0)) return null;
             if (CaretInsideInlineCode(document, caretOffset)) return null;
             if (!CaretInEditableText(document, caretOffset)) return null;
         }
@@ -3133,11 +3150,12 @@ internal static class MarkdownCommands {
         // takes one.
         // A caret in a closed fenced block takes the pictures right under the block (InsertImage).
         string prefix = string.Empty;
-        if (TouchesCode(document, caretOffset, 0)) {
+        if (TouchesFence(document, caretOffset, 0)) {
             int below = BelowCodeBlock(document, caretOffset, out prefix);
             if (below < 0) return null;
             caretOffset = below;
         } else {
+            if (TouchesCode(document, caretOffset, 0)) return null;
             if (CaretInsideInlineCode(document, caretOffset)) return null;
             if (!CaretInEditableText(document, caretOffset)) return null;
         }

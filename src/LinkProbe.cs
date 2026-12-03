@@ -215,29 +215,30 @@ public partial class MainWindow {
                 missingJump&&live.source.CaretIndex==beforeMissing&&opened==null&&urls.Count==1&&urls[0]=="#없는-제목",
                 "caret="+live.source.CaretIndex+"/"+beforeMissing+", urls="+LinkProbeJoin(urls)+", opened="+(opened==null?"-":opened));
 
-            // The fence copy menu uses the editor's own code-paragraph copy item (CodeHighlight.cs:14).
-            var codeMenu=live.LiveCodeMenuAt(alphaLine.Offset);
-            string codeHeader=codeMenu==null||codeMenu.Items.Count!=1?null:((System.Windows.Controls.MenuItem)codeMenu.Items[0]).Header as string;
-            check("live fence menu carries the editor's copy item",codeMenu!=null&&codeMenu.Items.Count==1&&codeHeader==live.T("코드 복사"),
+            // The fence copy item is the first entry of the body menu (BodyContextMenu.cs, found through
+            // MarkdownLivePreview.FencedBlockContent); outside a fence it is hidden.
+            var codeMenu=live.PrepareBodyMenu(alphaLine.Offset);
+            var codeItem=codeMenu==null||codeMenu.Items.Count==0?null:codeMenu.Items[0] as System.Windows.Controls.MenuItem;
+            string codeHeader=codeItem==null?null:codeItem.Header as string;
+            check("live fence menu leads with the copy item",codeItem!=null&&codeItem.Visibility==Visibility.Visible&&codeItem.IsEnabled&&codeHeader==live.T("코드 복사"),
                 "items="+(codeMenu==null?0:codeMenu.Items.Count)+", header="+(codeHeader==null?"-":codeHeader));
             string codeBody=live.LiveCodeBodyAt(alphaLine.Offset);
             string copiedBody=null;
             try{
                 LiveCodeCopyHook=delegate(string text){copiedBody=text;};
-                if(codeMenu!=null&&codeMenu.Items.Count>0)((System.Windows.Controls.MenuItem)codeMenu.Items[0]).RaiseEvent(new RoutedEventArgs(System.Windows.Controls.MenuItem.ClickEvent));
+                if(codeItem!=null)codeItem.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.MenuItem.ClickEvent));
             }finally{LiveCodeCopyHook=null;}
             check("live code copy copies the body without the fences",
                 codeBody!=null&&LinkProbeNewlines(codeBody)=="alpha\nbeta"&&copiedBody==codeBody,
                 "body="+LinkProbeShow(codeBody)+", copied="+LinkProbeShow(copiedBody));
-            bool outsideCode=live.LiveCodeMenuAt(anchorBody.Offset)==null&&live.LiveCodeMenuAt(anchorAfter.Offset)==null&&
-                live.LiveCodeMenuAt(topLine.Offset)==null&&live.LiveCodeBodyAt(anchorBody.Offset)==null;
-            check("live code menu exists only inside a fence",outsideCode,
-                "body="+(live.LiveCodeMenuAt(anchorBody.Offset)==null)+", after="+(live.LiveCodeMenuAt(anchorAfter.Offset)==null)+", heading="+(live.LiveCodeMenuAt(topLine.Offset)==null));
-            live.PrepareLiveCodeMenu(alphaLine.Offset);
-            bool menuInstalled=live.source.TextArea.ContextMenu!=null&&live.source.TextArea.ContextMenu.Items.Count==1;
-            live.PrepareLiveCodeMenu(anchorBody.Offset);
-            check("live right-click installs the copy menu inside a fence only",menuInstalled&&live.source.TextArea.ContextMenu==null,
-                "installed="+menuInstalled+", cleared="+(live.source.TextArea.ContextMenu==null));
+            bool outsideCode=true;string outsideDetail="";
+            foreach(int outsideOffset in new[]{anchorBody.Offset,anchorAfter.Offset,topLine.Offset}){
+                var outsideMenu=live.PrepareBodyMenu(outsideOffset);
+                var outsideItem=outsideMenu.Items[0] as System.Windows.Controls.MenuItem;
+                bool hidden=outsideItem!=null&&outsideItem.Visibility!=Visibility.Visible&&live.LiveCodeBodyAt(outsideOffset)==null;
+                outsideCode&=hidden;outsideDetail+=(outsideDetail.Length==0?"":", ")+hidden;
+            }
+            check("live code item shows only inside a fence",outsideCode,"hidden at body/after/heading="+outsideDetail);
 
             live.SetMode(false);LinkProbePump(live);
             live.source.Select(anchorAfter.Offset,0);urls.Clear();
@@ -245,7 +246,8 @@ public partial class MainWindow {
             int readCaret=anchorDocument.GetLineByOffset(Math.Min(live.source.CaretIndex,anchorDocument.TextLength)).LineNumber;
             check("live read plain click follows #anchor",readAnchor&&readCaret==koreanLine.LineNumber&&urls.Count==1&&urls[0]=="#한글-제목",
                 "line="+readCaret+"/"+koreanLine.LineNumber+", urls="+LinkProbeJoin(urls));
-            check("live read mode keeps the fence copy menu",live.LiveCodeMenuAt(alphaLine.Offset)!=null,"readOnly="+anchorSession.Options.ReadOnly);
+            var readCodeItem=live.PrepareBodyMenu(alphaLine.Offset).Items[0] as System.Windows.Controls.MenuItem;
+            check("live read mode keeps the fence copy menu",readCodeItem!=null&&readCodeItem.Visibility==Visibility.Visible&&readCodeItem.IsEnabled,"readOnly="+anchorSession.Options.ReadOnly);
             anchorSession.LinkActivated-=capture;
 
             // 2.6.0 R11 (#12): ScanSourceOutline / ScanTocEntries and OutlineFenceStart match MarkdownCodeMap block rules.

@@ -26,8 +26,12 @@ void DocumentChanging(object sender,DocumentChangeEventArgs args){DocumentHistor
 // The history entry is decided while `typing`/`typedKeyArmed` still describes the update: a caret
 // the user moved (or a focus loss) since the last input starts a new undo step, even when it came
 // back to the same spot.
-void DocumentUpdateStarted(object sender,EventArgs e){DocumentHistory.BeginEditGroup((TextDocument)sender,SelectionStart,SelectionLength,typing||typedKeyArmed,typingBroken,typedBackspaceArmed);}
-void DocumentUpdateFinished(object sender,EventArgs e){DocumentHistory.EndEditGroup(SelectionStart,SelectionLength);typingCaret=SelectionStart;typingBroken=false;typedKeyArmed=false;typedBackspaceArmed=false;typing=false;}
+void DocumentUpdateStarted(object sender,EventArgs e){DocumentHistory.BeginEditGroup((TextDocument)sender,SelectionStart,HistorySelectionLength(),typing||typedKeyArmed,typingBroken,typedBackspaceArmed);}
+void DocumentUpdateFinished(object sender,EventArgs e){DocumentHistory.EndEditGroup(SelectionStart,HistorySelectionLength());typingCaret=SelectionStart;typingBroken=false;typedKeyArmed=false;typedBackspaceArmed=false;typing=false;}
+// Sol r9 #2: history restores a selection with Select(), a continuous span. A multi-row rectangle's
+// SelectionStart/SelectionLength is the span between its corners, text it never selected included,
+// so an undo/redo of a rectangle edit puts back its top-left caret instead of selecting that span.
+int HistorySelectionLength(){var rectangle=TextArea.Selection as ICSharpCode.AvalonEdit.Editing.RectangleSelection;if(rectangle!=null&&rectangle.StartPosition.Line!=rectangle.EndPosition.Line)return 0;return SelectionLength;}
 // Typing merges into one undo step until the caret moves, Delete, a paste/cut/drop, a command or
 // a focus loss; a run whose first character replaced a selection keeps merging after it (a whole
 // TextInput, IME commit included). A newline typed into the document starts a new entry.
@@ -665,9 +669,17 @@ bool PressOffsetAt(Point local,out int offset){
         args.RoutedEvent=UIElement.PreviewMouseDownEvent;args.Source=TextArea;
         if(PressHandledElsewhere(args))return false;
     }
-    // 10-31 real input: a press in the blank part of a table cell resolved to the next cell's
-    // start through the stock hit-test; the table rule comes first. A malformed/stale table
-    // layout must fall back to the stock hit-test instead of failing the input.
+    return BodyOffsetAt(local,out offset);
+}
+// The press hit-test without the live preview's task-box / link question (the body right-click menu uses it:
+// BodyContextMenu.cs). 10-31 real input: a press in the blank part of a table cell resolved to the next cell's
+// start through the stock hit-test; the table rule comes first. A malformed/stale table
+// layout must fall back to the stock hit-test instead of failing the input.
+internal bool BodyOffsetAt(Point local,out int offset){
+    offset=0;
+    var view=TextArea.TextView;var document=Document;
+    if(view==null||document==null)return false;
+    if(local.X<0||local.Y<0||local.X>view.ActualWidth||local.Y>=view.ActualHeight)return false;
     bool placed=false;
     if(TableOffsetAt!=null){
         try{placed=TableOffsetAt(local,out offset);}
@@ -846,8 +858,14 @@ bool ImeWindowMovedSinceComposition(IntPtr hwnd){ImeRect now;if(!GetWindowRect(h
 // is still false, performs only local TextDocument updates (no dialogs, clipboard, or Win32 IME
 // calls), and leaves ParkImeForm, HideCompositionBoxes, and RunParked untouched.
 internal Func<int,int,bool> GuardedSelectionClear;
+// r5: set by the host (RenderSurface) - false for a plain-text (TXT) document, which has no tables, so its rectangle
+// takes the ordinary replacement like every other TXT edit. Markdown surfaces (default) keep the table guard.
+internal bool TableRectangleGuard=true;
 internal void ClearSelectionForImeComposition(){
 if(IsReadOnly||Document==null||TextArea.Selection.IsEmpty)return;
+// r4 #2: detached (원문 view / plain text) has no session guard; a multi-row rectangle over table rows (the one rule,
+// MainWindow.RectangleOverTable) takes no deletion - the selection collapses to the caret and the composition inserts there.
+if(TableRectangleGuard&&GuardedSelectionClear==null&&TextArea.Selection is ICSharpCode.AvalonEdit.Editing.RectangleSelection&&MainWindow.RectangleOverTable(TextArea)){TextArea.ClearSelection();return;}
 if(GuardedSelectionClear!=null&&!(TextArea.Selection is ICSharpCode.AvalonEdit.Editing.RectangleSelection)){
 var segment=TextArea.Selection.SurroundingSegment;
 if(segment!=null&&segment.Length>0&&GuardedSelectionClear(segment.Offset,segment.Length))return;
@@ -859,7 +877,7 @@ if(msg==0x0231)imeWindowSizing=true;else if(msg==0x0232)imeWindowSizing=false;
 if(ImeTrace.Enabled&&(msg==0x0006||msg==0x001C||msg==0x0007||msg==0x0008||msg==0x0086||msg==0x0281||msg==0x0051))ImeTrace.Write("ime wnd msg=0x"+msg.ToString("X")+" wParam=0x"+wParam.ToInt64().ToString("X")+" lParam=0x"+lParam.ToInt64().ToString("X")+" foreground="+(GetForegroundWindow()==hwnd)+" focused="+TextArea.IsKeyboardFocused);
 if(ImeTrace.Enabled){if(msg==0x010D||msg==0x010E||msg==0x010F)ImeTrace.Write("ime msg=0x"+msg.ToString("X")+" lParam=0x"+lParam.ToInt64().ToString("X")+" composing="+imeComposing+" pending="+imeCommitPending);else if(msg==0x0286)ImeTrace.Write("ime WM_IME_CHAR char="+(char)(wParam.ToInt64()&0xFFFF)+" composing="+imeComposing);}
 // The hook is window-wide: a composition owned by another control (the find box) must not latch this editor (same rule as MarkdownLivePreview.CompositionMessage); one that started here is still finished here.
-if((msg==0x010D||msg==0x010F)&&!imeComposing&&!TextArea.IsKeyboardFocusWithin)return IntPtr.Zero;
+if((msg==0x010D||msg==0x010F)&&!imeComposing&&(IsReadOnly||!TextArea.IsKeyboardFocusWithin))return IntPtr.Zero;/* Neon r7 L3: a read-only view has no IMM context (AvalonEdit detaches it), so a stray start could only latch imeComposing with no result */
 if(msg==0x010D||msg==0x010F){imeLastCompositionTick=Environment.TickCount;GetWindowRect(hwnd,out imeCompositionWindowRect);}
 // A form parked while the Korean layout was active outlives a switch to ja/zh, whose IMEs then open at the screen's top-left: bring it back to the caret first.
 if(msg==0x010D&&TextArea.IsKeyboardFocused&&!KoreanLayout())UnparkImeForm(hwnd);

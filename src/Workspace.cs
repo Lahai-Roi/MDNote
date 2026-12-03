@@ -116,10 +116,12 @@ public partial class MainWindow {
             scroll.ScrollToHorizontalOffset(Math.Max(0,Math.Min(scroll.ScrollableWidth,scroll.HorizontalOffset-args.Delta)));
             args.Handled=true;
         };
+        /* 2.7.0: drag to reorder, middle click, the tab menu (TabDrag.cs). */
+        SetupTabStripInput();
         var option=openTabsOption=new MenuItem {Header="새 탭으로 보기",IsCheckable=true,IsChecked=openInTabs};option.Click+=delegate{SetOpenInTabs(option.IsChecked);};view.Items.Insert(0,option);view.Items.Insert(1,new Separator());documentTabs.Visibility=openInTabs?Visibility.Visible:Visibility.Collapsed;CreateTab();
     }
     void SetOpenInTabs(bool value){
-        openInTabs=value;if(openTabsOption!=null)openTabsOption.IsChecked=value;SavePreferences();documentTabs.Visibility=value?Visibility.Visible:Visibility.Collapsed;if(value||documents.Count<2)return;CaptureTab();var otherDocuments=new List<DocumentTab>(documents);otherDocuments.Remove(activeDocument);switchingTabs=true;try{foreach(var state in otherDocuments){
+        openInTabs=value;if(openTabsOption!=null)openTabsOption.IsChecked=value;SavePreferences();documentTabs.Visibility=value?Visibility.Visible:Visibility.Collapsed;HideImmersionChrome();if(value||documents.Count<2)return;CaptureTab();var otherDocuments=new List<DocumentTab>(documents);otherDocuments.Remove(activeDocument);switchingTabs=true;try{foreach(var state in otherDocuments){
                 /* The new window re-renders the document, which puts its caret back on offset 0: read the
                    tab's own caret and scroll here, before its surface is released (bughunt4 item 10). */
                 int movedCaret=0;double movedTop=0;bool keepView=state.Source!=null&&state.Source.Document!=null;
@@ -255,7 +257,7 @@ public partial class MainWindow {
     void CreateTab(){
         /* The new tab detaches the editor that may still be composing (the Ctrl+N/Ctrl+T path). */
         CommitCompositionBeforeViewChange();
-        CaptureTab();bool initialPlain=newDocumentsText;var state=new DocumentTab {Editing=true,TextMode=initialPlain?(bool?)true:null,SavedTextMode=initialPlain};var item=new TabItem {Tag=state};state.Item=item;var header=new StackPanel {Orientation=Orientation.Horizontal};header.Children.Add(new TextBlock {Text=T("새 문서"),VerticalAlignment=VerticalAlignment.Center,MaxWidth=180,TextTrimming=TextTrimming.CharacterEllipsis});var close=new Button {Content="×",Padding=new Thickness(3,0,3,0),MinHeight=18,Margin=new Thickness(9,0,0,0),Focusable=false,ToolTip=T("탭 닫기 (Ctrl+W)")};close.Click+=delegate{CloseTab(state);};header.Children.Add(close);item.Header=header;documents.Add(state);/* A window that ends up holding a second document always shows the strip. "새 탭으로 보기" decides whether an open makes a new window or a new tab; it never decides that a tab the user cannot see or click is acceptable (the help document opened that way). */if(documents.Count>1&&documentTabs.Visibility!=Visibility.Visible)documentTabs.Visibility=Visibility.Visible;switchingTabs=true;documentTabs.Items.Add(item);documentTabs.SelectedItem=item;switchingTabs=false;SwitchTab(state);
+        CaptureTab();bool initialPlain=newDocumentsText;var state=new DocumentTab {Editing=true,TextMode=initialPlain?(bool?)true:null,SavedTextMode=initialPlain};var item=new TabItem {Tag=state};state.Item=item;var header=new StackPanel {Orientation=Orientation.Horizontal};header.Children.Add(new TextBlock {Text=T("새 문서"),VerticalAlignment=VerticalAlignment.Center,MaxWidth=180,TextTrimming=TextTrimming.CharacterEllipsis});var close=new Button {Content="×",Padding=new Thickness(3,0,3,0),MinHeight=18,Margin=new Thickness(9,0,0,0),Focusable=false,ToolTip=T("탭 닫기 (Ctrl+W)")};close.Click+=delegate{CloseTab(state);};header.Children.Add(close);item.Header=header;documents.Add(state);/* A window that ends up holding a second document always shows the strip. "새 탭으로 보기" decides whether an open makes a new window or a new tab; it never decides that a tab the user cannot see or click is acceptable (the help document opened that way). */if(documents.Count>1&&documentTabs.Visibility!=Visibility.Visible){documentTabs.Visibility=Visibility.Visible;HideImmersionChrome();}switchingTabs=true;documentTabs.Items.Add(item);documentTabs.SelectedItem=item;switchingTabs=false;SwitchTab(state);
     }
     // One cache-release owner across tab switches, tab closes and document replacements so
     // SearchCache, RawLfCache, ParallelSearch and VisibleText never hold a closed document.
@@ -322,11 +324,12 @@ public partial class MainWindow {
     }
     void CycleTab(int direction){/* Ctrl+Tab/Ctrl+Shift+Tab: the target tab replaces this surface below. */CommitCompositionBeforeViewChange();if(documents.Count<2)return;int index=documents.IndexOf(activeDocument);index=(index+direction+documents.Count)%documents.Count;switchingTabs=true;documentTabs.SelectedItem=documents[index].Item;switchingTabs=false;SwitchTab(documents[index]);}
     static void ReleaseHighlight(SearchHighlight highlight){if(highlight==null)return;var layer=System.Windows.Documents.AdornerLayer.GetAdornerLayer(highlight.AdornedElement);if(layer!=null){var adorners=layer.GetAdorners(highlight.AdornedElement);if(adorners!=null&&Array.IndexOf(adorners,highlight)>=0)layer.Remove(highlight);}highlight.Clear();}
-    void ReleaseTabSurfaces(DocumentTab state){
+    void ReleaseTabSurfaces(DocumentTab state){ClearTabMenuReferences(state);
         var oldSource=state.Source??(state==activeDocument?source:null);
         /* A closed tab's editor stayed in StructuralInput's table-key set after its surface left
            the tree. Drop its Ctrl+[ / Ctrl+] hook and the set entry before it is detached. */
         if(oldSource!=null){
+            ClearBodyMenuReferences(oldSource);
             if(livePreview!=null&&Object.ReferenceEquals(livePreview.Editor,oldSource))DetachLivePreview(false);
             var longLine=LongLineWindow.Find(oldSource);
             if(longLine!=null){if(Object.ReferenceEquals(longLines,longLine))longLines=null;longLine.Dispose();}
@@ -342,7 +345,9 @@ public partial class MainWindow {
         /* The closed document's FlowDocument/TextDocument must not stay reachable through the search cache. */
         DropSearchCache();
     }
-    void CloseTab(DocumentTab state){
+    /* True when the tab was closed; false when its save prompt was cancelled or the save failed
+       (TabDrag.cs "다른 탭 모두 닫기" / "오른쪽 탭 닫기" stop there). */
+    bool CloseTab(DocumentTab state){
         /* Ctrl+W and the tab's × unlock this editor: a live composition belongs in the document
            first, and the save prompt below must read the committed text. */
         CommitCompositionBeforeViewChange();
@@ -352,12 +357,14 @@ public partial class MainWindow {
             if(!Confirm()){if(previous!=null&&documents.Contains(previous)){switchingTabs=true;documentTabs.SelectedItem=previous.Item;switchingTabs=false;SwitchTab(previous);}/* SwitchTab returns at once for the tab that is still active, so the Cancel path must put the keyboard back in the body itself. */FocusActiveSource();return false;}
             return documents.Contains(state)&&Object.ReferenceEquals(state,activeDocument);
         });
-        if(!closeConfirmed)return;
+        if(!closeConfirmed)return false;
         /* SwitchTab returns at once when the tab was already active, so the live surface and its
            find-highlight adorner were never written to the tab. Without this capture the adorner
            stayed on the window's AdornerLayer after its editor left the tree, and ReleaseTabSurfaces
            below had nothing of the active tab's own to release (user, 2026-10-31). */
         CaptureTab();
+        /* Ctrl+Shift+T (TabDrag.cs): every close of a file tab - ×, Ctrl+W, middle click, the tab menu - passes here. */
+        RememberClosedTab(state.Path,state.ExplicitCodePage);
         ForgetRecovery(state);CancelEditorRefresh();
         int index=documents.IndexOf(state);ReleaseTabSurfaces(state);tabSwitchGeneration++;switchingTabs=true;documents.Remove(state);documentTabs.Items.Remove(state.Item);activeDocument=null;switchingTabs=false;
         if(documents.Count==0){path="";text="";ClearSavedState();CreateTab();}
@@ -371,6 +378,7 @@ public partial class MainWindow {
             switchingTabs=true;documentTabs.SelectedItem=next.Item;switchingTabs=false;SwitchTab(next);
         }
         /* Back to one document with the option off: the strip returns to the single-document state instead of staying up from the 2+ rule. */if(!openInTabs&&documents.Count<2&&documentTabs.Visibility!=Visibility.Collapsed)documentTabs.Visibility=Visibility.Collapsed;
+        return true;
     }
     bool ConfirmTabs(){return RunModalDialog(delegate{CaptureTab();var previous=activeDocument;try{foreach(var state in new List<DocumentTab>(documents)){/* b50: iterate a copy, a forwarded open can add a tab while the prompt runs. b49: only dirty tabs need a prompt; switching (and re-rendering) clean or already active tabs delayed the close prompt */if(!documents.Contains(state))continue;bool current=Object.ReferenceEquals(state,activeDocument);if(!current&&!TabHasUnsavedChanges(state))continue;if(!current){switchingTabs=true;documentTabs.SelectedItem=state.Item;switchingTabs=false;SwitchTab(state);}if(!Object.ReferenceEquals(state,activeDocument)||!Confirm())return false;}return true;}finally{/* Cancel (or a failed save) must not leave another tab showing; same restore as ConfirmTabsMinimized. */if(previous!=null&&documents.Contains(previous)&&!Object.ReferenceEquals(activeDocument,previous)){switchingTabs=true;documentTabs.SelectedItem=previous.Item;switchingTabs=false;SwitchTab(previous);}}});}
     readonly List<string> recentFiles=new List<string>();MenuItem recentMenu,recentClearItem,recentOffItem;bool recentOff;

@@ -762,7 +762,7 @@ bool ShowClipboardBusy(){
 // clipboard the user has already replaced, and inserting under the composition is the document
 // write that kills the process. The snapshot is also what makes the paste show the content that
 // was on the clipboard when the key was pressed.
-sealed class PasteSnapshot {internal string Value,Markdown,ExternalTable,Html,Rtf;internal MarkdownClipboard.PayloadKind MarkdownKind;internal bool HasHtml,HasRtf;}
+sealed class PasteSnapshot {internal string Value,Markdown,ExternalTable,Html,Rtf;internal MarkdownClipboard.PayloadKind MarkdownKind;internal bool HasHtml,HasRtf;/* the copy was a rectangle (AvalonEdit's marker, which MDNote's copy and cut keep): its text is one line per row, empty rows included */internal bool Rectangle;}
 // Every format is read in its own ClipboardRetry step: the clipboard lock is taken per call, and
 // one refusal used to abort the rest of the read through a shared try/catch. A refused plain-text
 // read leaves nothing to paste, so it answers null and the caller names the failure; a refused
@@ -772,6 +772,8 @@ PasteSnapshot CapturePaste(IDataObject data,bool plain){
     string value=null;
     if(!ClipboardRetry.Try(delegate{value=data.GetDataPresent(DataFormats.UnicodeText)?data.GetData(DataFormats.UnicodeText) as string:null;}))return null;
     snapshot.Value=value;
+    bool rectangle=false;
+    if(ClipboardRetry.Try(delegate{rectangle=data.GetDataPresent(ICSharpCode.AvalonEdit.Editing.RectangleSelection.RectangularSelectionDataType);}))snapshot.Rectangle=rectangle;
     /* 11-01: a plain paste needs MDNote's own source too, to write its visible text instead of the
        Markdown the copy put in the text format (LivePaste), plus its payload kind (BlockMarkdown /
        InlineMarkdown / Literal) so literal code/TXT copies and single table cells are never mangled. */
@@ -1048,6 +1050,7 @@ static int PasteCodeClose(string text,int start,int fence,ref int budget){
 }
 void PasteCapturedNow(PasteSnapshot snapshot,bool plain){
     if(!editing||documentOperationBusy)return;
+    if(PasteIntoRectangle(snapshot,plain))return;
     bool hadContext=pasteEmphasisContext,hadBold=pasteInsideBold,hadItalic=pasteInsideItalic,hadStrike=pasteInsideStrike,hadHighlight=pasteInsideHighlight,hadOpen=pasteAtOpenEdge,hadClose=pasteAtCloseEdge;
     char hadMarker=pasteEdgeMarker;
     if(!plain&&!hadContext&&(snapshot.HasHtml||snapshot.HasRtf))ArmPasteEmphasis(source);
@@ -1060,6 +1063,108 @@ void PasteCapturedNow(PasteSnapshot snapshot,bool plain){
        inserted here as the whole paste. It lands on the document's own newline like every LivePaste
        path (#18): a Ctrl+V of a CRLF copy used to write CRLF into an LF .txt buffer and mix endings. */
     if(snapshot.Value!=null){string value=NormalizeLineEndings(snapshot.Value,documentNewline);int at=source.SelectionStart;source.SelectedText=value;source.Select(at+value.Length,0);}
+}
+/* Sol r2 #5: a rectangle (Alt+drag) across rows is one segment per row, while every paste path below
+   replaces SelectionStart/SelectionLength - the span between its corners, the text outside the rectangle
+   on every row included. Every paste (Ctrl+V, Ctrl+Shift+V, the body menu, both views and TXT) takes
+   AvalonEdit's own rectangle rule here instead: a one-line text goes into every row, a multi-line text
+   one line per row (Selection.ReplaceSelectionWithText, one document update = one undo step). A
+   Markdown conversion cannot be split over columns, so Ctrl+V writes the clipboard's text, as
+   AvalonEdit does, and 서식 없이 붙여넣기 the visible text its own path writes. The live view's paste
+   guard (read-only surface, the table delimiter row) answers first. True when the paste was answered. */
+bool PasteIntoRectangle(PasteSnapshot snapshot,bool plain){
+    if(snapshot==null||!MultiRowRectangle())return false;
+    if(source.IsReadOnly)return true;
+    bool live=LiveFormat;
+    if(live&&LivePreviewAttached&&livePreview!=null&&livePreview.PrepareGuardedPaste(source.SelectionStart,source.SelectionLength)==MarkdownLivePreview.GuardOutcome.Refused)return true;
+    if(live&&RectangleTouchesTable())return true;
+    string value=snapshot.Value;
+    if(plain&&live&&value!=null){
+        bool code,anyCode;
+        ClassifyPasteTarget(out code,out anyCode);
+        if(!code)value=SoftLiteral(PlainPasteVisible(snapshot.Markdown,snapshot.MarkdownKind,value));
+    }
+    if(String.IsNullOrEmpty(value))return true;
+    value=NormalizeLineEndings(value,documentNewline);
+    /* A whole-line copy ends with its line break; split per row, that break would empty the next row's slice instead of
+       being the end of the copied text, so one trailing break is dropped ("X\n" goes into every row like "X").
+       A rectangle copy is one line per row: a break at its end (or its start) is an empty row and stays, or the
+       rows would land shifted. */
+    if(!snapshot.Rectangle&&value.Length>documentNewline.Length&&value.EndsWith(documentNewline,StringComparison.Ordinal))value=value.Substring(0,value.Length-documentNewline.Length);
+    source.EndTypingRun();
+    // Sol r9 #4: split by the editor's own line breaks (NewLineFinder: CR LF, CR, LF, U+2028, U+2029); a U+2028 left
+    // inside a row was written into one slice and broke that destination row in two.
+    string[] rows=value.Split(new string[]{"\r\n","\r","\n","\u2028","\u2029"},StringSplitOptions.None);
+    if(rows.Length<=1)source.TextArea.Selection.ReplaceSelectionWithText(value);
+    else PasteRowsIntoRectangle(rows);
+    if(live)source.Focus();
+    return true;
+}
+/* r4 #1: AvalonEdit splits a multi-line text with the destination's row count as the limit, so the last slice
+   received every remaining row with its line break when the counts differed ("12","34","" into 2 rows put "34\r\n"
+   in row 2). Rows are split here and each slice gets exactly one row, never a line break: row i into slice i for
+   i < min(rows, slices), the remaining (selected) slices are emptied, extra rows are dropped. Same count is the
+   plain case of that rule. One RunUpdate = one undo step; bottom-up so the earlier slices' offsets stay valid. A
+   one-row text never gets here (AvalonEdit's own every-row rule handles it). */
+void PasteRowsIntoRectangle(string[] rows){
+    var area=source.TextArea;var document=area.Document;
+    var rectangle=area.Selection as ICSharpCode.AvalonEdit.Editing.RectangleSelection;
+    if(rectangle==null)return;
+    var slices=new System.Collections.Generic.List<ICSharpCode.AvalonEdit.Editing.SelectionSegment>();
+    foreach(ICSharpCode.AvalonEdit.Editing.SelectionSegment segment in rectangle.Segments)slices.Add(segment);
+    int caretOffset=-1;
+    using(document.RunUpdate()){
+        // Sol r9 #3: cleared before the first change; a live rectangle is rebuilt on every change (TextArea.OnDocumentChanged),
+        // n rows n times. The slices above carry the visual columns the padding below needs.
+        area.ClearSelection();
+        for(int i=slices.Count-1;i>=0;i--){
+            var slice=slices[i];
+            string text=i<rows.Length?rows[i]:"";
+            if(slice.Length==0){
+                if(text.Length==0||!area.ReadOnlySectionProvider.CanInsert(slice.StartOffset)){if(i==0)caretOffset=slice.StartOffset;continue;}
+                // a short row's slice sits in virtual space: pad it with spaces like AvalonEdit's own rectangle paste
+                var visualLine=area.TextView.GetOrConstructVisualLine(document.GetLineByOffset(slice.StartOffset));
+                int pad=slice.StartVisualColumn-visualLine.VisualLengthWithEndOfLineMarker;
+                if(pad>0)text=new string(' ',pad)+text;
+                document.Insert(slice.StartOffset,text);
+            }else{
+                var deletable=new System.Collections.Generic.List<ICSharpCode.AvalonEdit.Document.ISegment>(area.ReadOnlySectionProvider.GetDeletableSegments(slice));
+                for(int k=deletable.Count-1;k>=0;k--){
+                    if(k==deletable.Count-1)document.Replace(deletable[k].Offset,deletable[k].Length,text);
+                    else document.Remove(deletable[k].Offset,deletable[k].Length);
+                }
+                if(deletable.Count==0)text="";
+            }
+            if(i==0)caretOffset=slice.StartOffset+text.Length;
+        }
+        // r5: inside the update, like AvalonEdit's RectangleSelection.ReplaceSelectionWithText, so the history's
+        // end-of-group snapshot (DocumentHistory.EndEditGroup) records a collapsed caret, not the rectangle's span.
+        area.ClearSelection();
+        if(caretOffset>=0&&caretOffset<=document.TextLength)source.Select(caretOffset,0);
+    }
+    area.Caret.BringCaretToView();
+}
+/* A rectangle over pipe-table rows takes no paste: a row's slice can hold a "|" or receive one, and the
+   per-row replacement would then merge or add cells, which every table paste path refuses (PasteInCell
+   keeps each "|"). Checked per row with the keys' own table test; the first table row answers. */
+bool RectangleTouchesTable(){return RectangleOverTable(source==null?null:source.TextArea);}
+/* The one rectangle-over-table rule (Sol r3): a multi-row rectangle (Alt+drag) any of whose rows is a pipe-table
+   row takes no edit at all - paste (above), Cut (SourceCut), and in the live session's guard (TryGuardedReplace)
+   Delete, Backspace, word deletes, typing, IME and paste. The table rules read the span between the rectangle's
+   corners (SelectionStart/SelectionLength), so a cell clear there emptied cells the rectangle left out. A
+   one-row rectangle is that span itself and keeps the ordinary table rules. Static so the session, which has
+   no window, asks the same question. */
+internal static bool RectangleOverTable(ICSharpCode.AvalonEdit.Editing.TextArea area){
+    if(area==null||area.Document==null)return false;
+    var rectangle=area.Selection as ICSharpCode.AvalonEdit.Editing.RectangleSelection;
+    if(rectangle==null)return false;
+    int rows=0;bool table=false;
+    foreach(ICSharpCode.AvalonEdit.Editing.SelectionSegment segment in rectangle.Segments){
+        rows++;
+        if(!table&&MarkdownStructuralInput.TableAtCaret(area.Document,segment.StartOffset))table=true;
+        if(table&&rows>1)return true;
+    }
+    return false;
 }
 static bool NeutralPasteColor(System.Windows.Media.Color color){return Math.Max(color.R,Math.Max(color.G,color.B))-Math.Min(color.R,Math.Min(color.G,color.B))<=12||color==System.Windows.Media.Color.FromRgb(38,50,66);}
 static void PasteRuns(InlineCollection inlines,System.Collections.Generic.List<Run> result){foreach(Inline inline in inlines){if(inline is Run)result.Add((Run)inline);else if(inline is Span&&!(inline is Hyperlink))PasteRuns(((Span)inline).Inlines,result);}}

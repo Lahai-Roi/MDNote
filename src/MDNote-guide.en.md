@@ -55,6 +55,7 @@ This guide explains MDNote's menus and screen in top-menu order. For adding head
 - Switching to **TXT mode** strips formatting symbols and leaves only visible text, separating table cells with Tabs.
       Switching from TXT back to MD does not turn existing symbols into formatting; press `Ctrl+Z` to undo an accidental switch.
 - **Paste** preserves bold, italic, strikethrough, links, and custom text colors, while TXT mode pastes plain text only.
+      Subheading boxes on web pages (such as Google AI summaries) become headings, and button text such as source labels is dropped.
 - **Inserting images**: Paste a copied image with `Ctrl+V`, paste or drag in an image file, or choose **Insert image…** to display it right away.
       Pasting an image while inside a code block places it on the line right below the block.
 - **Saving images**: Saving creates a folder matching the document name (e.g., `Memo.md` → `Memo\`), moves only the images still used in the document, and updates their links (deleted images are excluded; images already in the folder stay put).
@@ -63,6 +64,8 @@ This guide explains MDNote's menus and screen in top-menu order. For adding head
 - Pressing the same shortcut again closes **Find…** or **Replace…**.
 - Turn on the `.*` button (**Use regular expression**, off by default) next to `Aa` in the Find bar to search with patterns and use capture groups like `$1` in Replace.
 - Move lines with `Alt+↑/↓` and duplicate lines up or down with `Shift+Alt+↑/↓` (no menu item).
+- **Right-click in the body**: Shows **Cut**, **Copy**, **Copy without formatting**, **Paste**, **Paste without formatting**, and **Select all**, plus **Link** when text is selected while editing MD.
+      **Read** view shows only **Copy**, **Copy without formatting**, and **Select all**, and inside a code block **Copy code** appears at the top. Right-clicking outside the selected text moves the cursor there.
 
 ## 3. View
 
@@ -81,6 +84,7 @@ This guide explains MDNote's menus and screen in top-menu order. For adding head
 | ![dark](guide-btn-dark.png) Dark mode | | Switch to a dark theme. |
 | Focus mode | | Choose **Paragraph**, **Line**, or **Off** (default) to keep only the active paragraph or line clear. |
 | Typewriter mode | | Keep the line being typed centered vertically in the window (off by default). |
+| Zen mode | | Hide the menu, toolbars, tabs, status bar, and side panels and show the text centered across the whole screen. Press `Esc` to exit. |
 | Use GPU acceleration | | Off by default (CPU rendering) to use less memory at the same typing and scrolling speed. Turn on if scrolling stutters on large or high-DPI screens; applies to all windows immediately and is remembered. |
 
 - Turning off **Open files in tabs** splits any open tabs into separate windows.
@@ -89,6 +93,11 @@ This guide explains MDNote's menus and screen in top-menu order. For adding head
 - Turning on **Markdown Live Preview** (Live mode) shows source text only on the cursor line and selected lines while editing (**Read** view always stays formatted), and your choice is remembered on next launch.
 - **Line spacing** defaults to 150% and applies to both MD and TXT.
 - **Text color** on the formatting toolbar applies only to selected text and works separately from **Default text color…**.
+- In **Read** view, `Space` scrolls down one screen and `Shift+Space` scrolls up one screen (also outside Zen mode).
+      You can still edit in Zen mode with `Ctrl+E`; while editing, `Space` types a space and line numbers sit right beside the text.
+- Zen mode always starts in **Read** view when turned on, and returns to your previous state when turned off (back to editing if you were editing).
+      If you have unsaved changes, it asks whether to save before turning on.
+      Move the mouse to the top of the screen to show the title bar. You can adjust the text column width with the **Text width** slider (at its widest, it reaches nearly to the screen edges), and minimize the window or exit the mode with X. Turn on the pin button to the right of the slider to keep the title bar shown; the text then starts below it.
 - View settings only change how the screen looks and do not affect file contents.
 
 ## 4. Shortcuts
@@ -167,6 +176,7 @@ This guide explains MDNote's menus and screen in top-menu order. For adding head
 | Start of a line | `-`, `*`, `+`, or `1.` followed by a half-width space or Tab | Starts a list right away (a full-width space is treated as normal text). |
 | Start of a line | Type `` ``` `` (optionally with a language name, such as `` ```python ``), then Enter | Creates a code block with its closing line and places the cursor inside. |
 | Inside a list | Tab / Shift+Tab | Indent or outdent by one level. |
+| Start of a plain line | Tab | Indents one level, aligning the text start with the text start of a bullet, number, or checkbox list at the same level. |
 | Empty list item | Enter | Creates another empty item at the same level. |
 | Start of a list item | Backspace | First press removes the list marker; second press removes the indent. |
 | Opening or closing line of a code block | Backspace / Delete | Removes both top and bottom ```` ``` ```` lines and leaves the contents as normal paragraphs. |
@@ -206,7 +216,10 @@ This guide explains MDNote's menus and screen in top-menu order. For adding head
 | --- | --- |
 | Ctrl+W | Close tab |
 | Ctrl+Tab / Ctrl+Shift+Tab | Next tab / Previous tab |
+| Ctrl+Shift+T | Reopen closed tab (saved files only) |
 
+- Drag tabs to reorder them, and middle-click a tab to close it.
+- Right-click a tab to show **Close**, **Close other tabs**, **Close tabs to the right**, **Show in Explorer**, and **Copy path** (unsaved tabs ask before closing).
 - If an empty window is already open, opening a file reuses that window instead of opening a new one.
 - Window position and size, along with View, Edit, and Language settings, are preserved across restarts and updates.
 

@@ -128,7 +128,9 @@ public partial class MainWindow {
            reports its own keys as Key.ImeProcessed with the real key in ImeProcessedKey, so a query
            typed in Korean left the bar open (the window's Escape test only knew the plain key).
            The IME cancels a live composition with that same press, and the bar the user asked to
-           close goes either way. */
+           close goes either way. That is the Korean rule; a Japanese or Chinese composition keeps
+           its Esc (FindFieldOwnsEscape, 2.6.1). This handler is registered when the bar is first
+           built, so it runs after the window's Keys and ColorPopupEscape. */
         PreviewKeyDown+=SearchEscapeKey;
         /* The selection a closed find leaves behind answers the plain arrows like Notepad/Word do. */
         PreviewKeyDown+=SearchSelectionArrowKey;
@@ -140,6 +142,15 @@ public partial class MainWindow {
     void SearchEscapeKey(object sender,System.Windows.Input.KeyEventArgs e){
         if(e.Handled||!searchBuilt||search.Visibility!=Visibility.Visible)return;
         if(SearchKey(e.Key,e.ImeProcessedKey)!=System.Windows.Input.Key.Escape)return;
+        /* Step 1 of the Esc order (CompositionOwnsEscape): a Japanese or Chinese reading composing in the
+           body keeps its Esc and the bar stays (Sol r2 #6: the IME's spelling of Esc reached CloseSearch). */
+        var focused=FindEscapeFocus();
+        if(BodyCompositionOwnsEscape(e.Key,focused))return;
+        /* A Japanese or Chinese reading still composing in the field takes Esc first (FindFieldOwnsEscape),
+           left unhandled so the IME receives it. The recorded syllable is dropped here (Keys, which runs
+           earlier, only asks): a cancelled reading must not keep refusing the next Esc or stay in the
+           count. A composition that survives is recorded again by its next update or the tick's IMM read. */
+        if(FindFieldOwnsEscape(e.Key,focused)){QueryCompositionEnded();ReplaceCompositionEnded();ScheduleSearchRefresh();return;}
         /* b57: a popup opened over the bar takes this Escape first (UI bug hunt item 22). The size grid
            and the colour palette normally hold no keyboard focus of their own, and this is the first
            window Escape handler (BuildSearchBar runs before BuildColorControl, BuildTableControl and
@@ -148,9 +159,11 @@ public partial class MainWindow {
            unhandled for the popup's own handler: the window's Esc branch in Editor.cs closes the find
            bar for every Escape that arrives unhandled. So the popup is closed here and the bar keeps
            the next Escape. (A grid that itself took the keyboard answers Escape inside its popup.) */
-        if(SearchPopupOwnsEscape()){e.Handled=true;return;}
-        CloseSearch();e.Handled=true;
+        SearchBarEscape();e.Handled=true;
     }
+    /* Steps 2 and 3 of the Esc order, shared by both spellings (Keys takes the plain one): an open popup
+       closes and keeps the bar, otherwise the bar closes. */
+    void SearchBarEscape(){if(!SearchPopupOwnsEscape())CloseSearch();}
     /* Closes the popup Escape belongs to and reports whether it did. The table grid is closed without the
        caret move its own Escape performs: the find field may still own the keyboard, and a jump into the
        body would send the next letters into the document (and end a live composition in the field). The
@@ -166,6 +179,54 @@ public partial class MainWindow {
     // probe can hold the mapping itself, since a synthesized event cannot carry an IME one.
     internal static System.Windows.Input.Key SearchKey(System.Windows.Input.Key key,System.Windows.Input.Key imeKey){
         return key==System.Windows.Input.Key.ImeProcessed?imeKey:key;
+    }
+    /* Esc has one owner order (2.6.1 Sol r1 #4, r2 #6): a composition in the focused element (the body,
+       or the find or replace field), then an open popup or menu, then this bar, then 몰입형 읽기 모드.
+       Japanese and Chinese cancel the reading or the conversion with Esc, and closing the bar on that press moved the focus away, which
+       committed the unconverted reading into the field. Korean keeps b57 (the comment in EnsureSearchBuilt):
+       its composition is the last syllable, already shown as typed, and one Esc closes the bar with it.
+       Evidence that the field composes, in order: the IME claimed this very key (Key.ImeProcessed: TSF
+       and IMM mark only keys they will consume), the syllable the field's preview handlers recorded, and
+       the window's IMM composition string (the same check SourceEditor.ImeCompositionActive makes).
+       Runs on Esc only, never on typing. */
+    internal static Func<bool> FindEscapeKoreanProbe=null;
+    internal static Func<System.Windows.IInputElement> FindEscapeFocusProbe=null;
+    System.Windows.IInputElement FindEscapeFocus(){return FindEscapeFocusProbe!=null?FindEscapeFocusProbe():System.Windows.Input.Keyboard.FocusedElement;}
+    /* Step 1 of the Esc order, the one test Keys (plain Escape) and SearchEscapeKey (the IME's spelling)
+       both ask (Sol r2 #6): with the find bar left open, a reading composed back in the body lost its Esc
+       to CloseSearch, which also put a match selection back over it. */
+    internal bool CompositionOwnsEscape(System.Windows.Input.Key key){
+        var focused=FindEscapeFocus();
+        return BodyCompositionOwnsEscape(key,focused)||FindFieldOwnsEscape(key,focused);
+    }
+    /* A Japanese or Chinese reading in the body keeps Esc for the IME. Korean keeps its pre-2.6.1
+       behaviour, like the field's b57 rule: the syllable is already shown as typed and one Esc closes an
+       open bar (with the bar closed, immersion still refuses Esc on ImeBusy). ImeCompositionActive reads
+       the window's IMM context, so it alone would also answer for a field; the focus test keeps it to the
+       body. Runs on Esc only. */
+    bool BodyCompositionOwnsEscape(System.Windows.Input.Key key,System.Windows.IInputElement focused){
+        if(source==null||source.Visibility!=Visibility.Visible)return false;
+        var element=focused as Visual;if(element==null)return false;
+        if(!Object.ReferenceEquals(element,source)&&!source.IsAncestorOf(element))return false;
+        bool korean=FindEscapeKoreanProbe!=null?FindEscapeKoreanProbe():SourceEditor.KoreanLayout();
+        if(korean)return false;
+        /* Neon r3 #1: the IME claimed this very Esc (a predictive or TSF candidate list after a commit has no
+           IMM composition string), the same evidence FindFieldOwnsEscape trusts first. */
+        if(key==System.Windows.Input.Key.ImeProcessed)return true;
+        return source.ImeBusy||source.ImeCompositionActive();
+    }
+    internal bool FindFieldOwnsEscape(System.Windows.Input.Key key,System.Windows.IInputElement focused){
+        if(!searchBuilt||search.Visibility!=Visibility.Visible)return false;
+        // IsAncestorOf throws for a ContentElement, which is never inside a field anyway
+        var element=focused as Visual;if(element==null)return false;
+        bool inQuery=query!=null&&(Object.ReferenceEquals(element,query)||query.IsAncestorOf(element));
+        bool inReplace=!inQuery&&replacement!=null&&(Object.ReferenceEquals(element,replacement)||replacement.IsAncestorOf(element));
+        if(!inQuery&&!inReplace)return false;
+        bool korean=FindEscapeKoreanProbe!=null?FindEscapeKoreanProbe():SourceEditor.KoreanLayout();
+        if(korean)return false;
+        if(key==System.Windows.Input.Key.ImeProcessed)return true;
+        if((inQuery?searchComposing:replaceComposing).Length>0)return true;
+        return SourceEditor.WindowCompositionActive(inQuery?(Visual)query:replacement);
     }
     /* Composition callbacks only record the syllable and arm the debounce; the search itself runs
        from SearchRefreshTick, never on this turn (a basic-view walk here would rebuild the body
@@ -214,9 +275,11 @@ public partial class MainWindow {
         System.Windows.Input.ModifierKeys modifiers=ShortcutModifiersProbe.HasValue?ShortcutModifiersProbe.Value:System.Windows.Input.Keyboard.Modifiers;
         bool control=(modifiers&System.Windows.Input.ModifierKeys.Control)!=0;
         bool shift=(modifiers&System.Windows.Input.ModifierKeys.Shift)!=0;
+        /* Ctrl+Alt is AltGr (Polish ą = AltGr+A, as in Keys): Alt+A / Alt+R only without Ctrl, so those
+           keys type their letter (2.6.1 Neon r1 #5). Ctrl+Alt+Enter types nothing and stays Replace All. */
         if((modifiers&System.Windows.Input.ModifierKeys.Alt)!=0){
-            if(key==System.Windows.Input.Key.A||(key==System.Windows.Input.Key.Enter&&control)){e.Handled=true;ReplaceAll();}
-            else if(key==System.Windows.Input.Key.R){e.Handled=true;ReplaceOne();}
+            if((key==System.Windows.Input.Key.A&&!control)||(key==System.Windows.Input.Key.Enter&&control)){e.Handled=true;ReplaceAll();}
+            else if(key==System.Windows.Input.Key.R&&!control){e.Handled=true;ReplaceOne();}
             return;
         }
         if(key!=System.Windows.Input.Key.Enter||control||shift)return;

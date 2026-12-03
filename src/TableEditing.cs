@@ -107,7 +107,8 @@ void UpdateTableTools(){
     int alignment=shown?LiveColumnAlignment(table,first):-1;
     for(int i=6;i<9&&i<tableActions.Count;i++)tableActions[i].Tag=i-6==alignment?"Active":null;
     UpdateTableLevelTools(shown,table,first);
-    if(tableToolsWork!=null||tableToolsHost.Visibility==(shown?Visibility.Visible:Visibility.Collapsed))return;
+    /* 몰입형 읽기 모드 keeps the row hidden; its exit re-runs ApplyTableToolsVisibility (ReadingImmersion.cs) */
+    if(tableToolsWork!=null||tableToolsHost.Visibility==(shown&&!readingImmersion?Visibility.Visible:Visibility.Collapsed))return;
     if(TableToolsPointerHeld())return;   // TableToolsPointerReleased / TableToolsCaptureLost retries
     // Selection and caret notifications are separate; one coalesced pass is enough.
     tableToolsWork=Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input,new Action(delegate{
@@ -140,7 +141,8 @@ bool TableToolsPointerHeld(){
 bool EditorMouseCaptured(){return source!=null&&source.TextArea.IsMouseCaptured;}
 void ApplyTableToolsVisibility(){
     if(tableToolsChanging)return;
-    bool shown=LiveTableCaret;
+    /* immersed: the row stays hidden, so no show (and no scroll compensation for it) happens */
+    bool shown=!readingImmersion&&LiveTableCaret;
     if(!shown&&!tableToolsBuilt)return;
     EnsureTableToolsBuilt();
     Visibility wanted=shown?Visibility.Visible:Visibility.Collapsed;

@@ -122,8 +122,9 @@ public partial class MainWindow {
         updateStripSkipBox.Content=TranslateLabel("이 버전은 다시 알리지 않음");
         SetUpdateStripSkipBox(skippedUpdateVersion==updateStripVersion);
         updateStrip.Visibility=Visibility.Visible;
+        NoteImmersionUpdateStrip(true);/* 몰입형 읽기 모드: shown after the exit (ReadingImmersion.cs) */
     }
-    internal void HideUpdateStrip(){if(updateStrip!=null)updateStrip.Visibility=Visibility.Collapsed;}
+    internal void HideUpdateStrip(){if(updateStrip!=null)updateStrip.Visibility=Visibility.Collapsed;NoteImmersionUpdateStrip(false);}
     void SetUpdateStripSkipBox(bool on){
         if(updateStripSkipBox==null)return;
         updateStripSyncing=true;

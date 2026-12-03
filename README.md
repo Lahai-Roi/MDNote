@@ -33,11 +33,11 @@ A fast, lightweight Markdown and TXT editor for Windows—just like Notepad.
 - **Toolbar and table editing**: Insert headings, bold, text color, lists, code, links, images and tables with a click; type straight into table cells.
 - **GitHub formatting, math and flowcharts**: Alerts (GitHub and Obsidian style), highlights, footnotes, `[TOC]`, emoji, math (`$E=mc^2$`) and flowcharts (Mermaid) are rendered right in the editor, and included as graphics in print and HTML export.
 - **TXT mode**: Plain text with line numbers, just like Notepad.
-- **Tabs, windows and outline**: Open documents in tabs or windows, and jump through the heading list or the files in the same folder.
+- **Tabs, windows and outline**: Open documents in tabs or windows, drag tabs to reorder them, and jump through the heading list or the files in the same folder.
 - **Tidy images**: Pasted or dropped images are collected into a folder next to the document when you save.
 - **Find & replace, print, save as HTML, many encodings** (UTF-8, CP949, Shift JIS, GBK, Big5, etc.)
 - **Continue previous session, file change alerts**
-- **Dark, focus and typewriter modes, custom shortcuts, 5 languages**
+- **Dark, focus, typewriter and Zen modes, custom shortcuts, 5 languages**
 
 ![Dark mode](screenshots/en-dark.png)
 

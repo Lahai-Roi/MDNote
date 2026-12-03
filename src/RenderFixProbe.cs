@@ -489,7 +489,8 @@ static class RenderFixProbe {
 
     // 8. A bullet item nested under a numbered item. 11-01 user decision: every marker takes one
     //    ListMarkerSlot (32 px), so the bullet and number slots are equal and ListContentWidth gives
-    //    the nested item the ordinary 18 px level step: its body starts 18 px right of the parent
+    //    the nested item the ordinary level step (IndentStepWidth, 32 px since the 12-03 user decision,
+    //    18 px before): its body starts one step right of the parent
     //    item's body x, and its marker slot ends at its own body x (slot left = body - 32). The old
     //    18 px bullet slot made the body align with the parent body; that case no longer exists.
     static void RunNestedBullet(string dir) {
@@ -504,9 +505,10 @@ static class RenderFixProbe {
             double parentBody=BodyX(parentVisual,parentInfo),childBody=BodyX(childVisual,childInfo);
             double slotLeft=childVisual==null||childInfo.List==null?-1:
                 childVisual.GetVisualPosition(childVisual.GetVisualColumn(childInfo.ListStart),VisualYPosition.LineTop).X;
-            Check("nested bullet body steps one level (18 px) right of the numbered parent body",
-                parentBody>0&&Math.Abs(childBody-(parentBody+18))<=1.5,
-                "parentBody="+Number(parentBody)+", childBody="+Number(childBody)+", expected="+Number(parentBody+18)+", slotLeft="+Number(slotLeft));
+            double step=MarkdownLivePreview.IndentStepWidth(1);
+            Check("nested bullet body steps one level (IndentStepWidth) right of the numbered parent body",
+                parentBody>0&&Math.Abs(childBody-(parentBody+step))<=1.5,
+                "parentBody="+Number(parentBody)+", childBody="+Number(childBody)+", expected="+Number(parentBody+step)+", slotLeft="+Number(slotLeft));
             Check("nested bullet marker slot ends at its own body x",
                 slotLeft>=0&&Math.Abs(slotLeft-(childBody-MarkdownLivePreview.ListMarkerSlot))<=1.5,
                 "slotLeft="+Number(slotLeft)+", expected="+Number(childBody-MarkdownLivePreview.ListMarkerSlot));

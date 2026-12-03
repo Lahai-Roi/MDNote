@@ -249,7 +249,7 @@ public partial class MainWindow {
     }
     void FolderTreeCopyPath(string target){
         if(String.IsNullOrEmpty(target))return;
-        try{System.Windows.Clipboard.SetText(target);}catch(Exception){}
+        ClipboardRetry.TrySetText(target);
     }
     /* The current file wears the tree's selected look only along an already expanded branch (the
        brief: highlight it when it is visible), so opening the tab never scans the disk to find it. */

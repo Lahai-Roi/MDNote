@@ -64,6 +64,16 @@ internal static partial class MarkdownLivePreview {
         internal bool IsHiddenFence {
             get { return IsFenceLine && Fence == FenceStatus.Closed; }
         }
+
+        // The one "literal source, not Markdown" answer for commands and structural keys: YAML front
+        // matter, a fenced block, an HTML <pre> block, display math and an HTML <table> block, each
+        // with its delimiter lines. The <pre> / </pre> tag lines classify as NonInline (InHtmlPre is
+        // false there), so the open <pre> state on either side of the line counts as well. A one-line
+        // <pre>..</pre>, $$..$$ and <table>..</table> are covered by InHtmlPre / InMath / InHtmlTable.
+        // Callers treat StateKnown == false as verbatim too (decline instead of guessing).
+        internal bool IsVerbatim {
+            get { return InFrontMatter || InFence || InHtmlPre || IsHtmlPre(Before) || IsHtmlPre(After) || InMath || InHtmlTable; }
+        }
     }
 
     // Parses one line using ReadFence's exact CommonMark rule (0..3 leading spaces, >=3 backticks or tildes,
@@ -932,7 +942,10 @@ internal static partial class MarkdownLivePreview {
                 if (opener == null) {
                     bool tag = IsHtmlTableTagRange(document, number, lastNumber, 32);
                     if (!tag && !known) tag = true;
-                    if (tag) opener = FindHtmlTableOpenerAbove(document, edited, null, this);
+                    // A comment delimiter typed or removed can hide or reveal the </table> an
+                    // opener above is waiting for (same rule as the live HtmlTableInvalidate).
+                    if (!tag && CommentDelimitersChanged(document, e)) tag = true;
+                    if (tag) opener = FindHtmlTableOpenerAbove(document, edited, lastNumber, null, this);
                 }
                 if (opener != null) Invalidate(opener.LineNumber);
             }
@@ -981,12 +994,60 @@ internal static partial class MarkdownLivePreview {
         return false;
     }
 
+    // Whether edit `e` changed the HTML comment delimiters around it (DetachedBlockCache has no pre-edit
+    // line text). A delimiter is at most 4 characters, so only one within 3 characters of the edit can
+    // appear or vanish: the new text [Offset-3, Offset+inserted+3) is compared with the same 3-character
+    // edges around the removed text. O(edit); a removal larger than one HTML table source answers true.
+    static bool CommentDelimitersChanged(TextDocument document, DocumentChangeEventArgs e) {
+        if (document == null || e == null) return false;
+        if (e.RemovalLength > HtmlTableModel.SourceLimit || e.InsertionLength > HtmlTableModel.SourceLimit) return true;
+        int offset = Math.Max(0, Math.Min(e.Offset, document.TextLength));
+        int insertEnd = Math.Min(document.TextLength, offset + Math.Max(0, e.InsertionLength));
+        int left = Math.Max(0, offset - 3);
+        int right = Math.Min(document.TextLength, insertEnd + 3);
+        string prefix = document.GetText(left, offset - left);
+        string inserted = document.GetText(offset, insertEnd - offset);
+        string suffix = document.GetText(insertEnd, right - insertEnd);
+        string removed = e.RemovalLength > 0 && e.RemovedText != null ? e.RemovedText.Text : string.Empty;
+        // Every delimiter holds a '-': with none in the window before or after the edit, nothing changed.
+        if (prefix.IndexOf('-') < 0 && inserted.IndexOf('-') < 0 && suffix.IndexOf('-') < 0 && removed.IndexOf('-') < 0) return false;
+        return HtmlTableModel.CommentDelimiters(prefix + removed + suffix) != HtmlTableModel.CommentDelimiters(prefix + inserted + suffix);
+    }
+
+    // HtmlTableModel.CommentDelimiters summed over lines [firstLine, lastNumber] (both the live
+    // HtmlTableInvalidate and DetachedBlockCache compare it with the same lines before the edit).
+    internal static int HtmlCommentDelimiters(TextDocument document, int firstLine, int lastNumber) {
+        if (document == null) return 0;
+        int sum = 0;
+        int last = Math.Min(lastNumber, document.LineCount);
+        for (int n = Math.Max(1, firstLine); n <= last; n++) {
+            DocumentLine line = document.GetLineByNumber(n);
+            if (line == null || line.Length < 3 || line.Length > HtmlTableModel.SourceLimit) continue;
+            sum += HtmlTableModel.CommentDelimiters(line.Length <= ParseLimit ? ShortText(document, line) : document.GetText(line));
+        }
+        return sum;
+    }
+
+    internal static DocumentLine FindHtmlTableOpenerAbove(TextDocument document, DocumentLine edited, BlockCache liveBlocks, DetachedBlockCache detachedBlocks) {
+        return FindHtmlTableOpenerAbove(document, edited, edited != null ? edited.LineNumber : 0, liveBlocks, detachedBlocks);
+    }
+
     // Walks up to HtmlTableModel.BlockLines lines backward above `edited` using the same comment,
     // closer, and open-fence rules for both BlockCache (HtmlTableInvalidate) and DetachedBlockCache.
-    internal static DocumentLine FindHtmlTableOpenerAbove(TextDocument document, DocumentLine edited, BlockCache liveBlocks, DetachedBlockCache detachedBlocks) {
+    // The comment state starts from the edited lines [edited, lastNumber] themselves: a "-->" typed
+    // there puts the lines above inside a comment, so a one-line <table>..</table> among them is
+    // comment text, not the block boundary the walk stops at (it used to stop there, and the
+    // "<table><!--" opener above that the "-->" now completes was never re-read).
+    internal static DocumentLine FindHtmlTableOpenerAbove(TextDocument document, DocumentLine edited, int lastNumber, BlockCache liveBlocks, DetachedBlockCache detachedBlocks) {
         if (document == null || edited == null) return null;
         DocumentLine at = edited.PreviousLine;
         bool inComment = false;
+        int seedLast = Math.Min(Math.Min(lastNumber, document.LineCount), edited.LineNumber + HtmlTableModel.BlockLines);
+        for (int n = seedLast; n >= edited.LineNumber; n--) {
+            DocumentLine seedLine = document.GetLineByNumber(n);
+            if (seedLine.Length < 3 || seedLine.Length > HtmlTableModel.SourceLimit) continue;
+            inComment = HtmlTableModel.BackwardCommentState(seedLine.Length <= ParseLimit ? ShortText(document, seedLine) : document.GetText(seedLine), inComment);
+        }
         for (int walked = 0; at != null && walked <= HtmlTableModel.BlockLines; walked++, at = at.PreviousLine) {
             HtmlTableRender.DiagInvalidateWalks++;
             if (at.Length < 3 || at.Length > HtmlTableModel.SourceLimit) continue;
@@ -1002,7 +1063,9 @@ internal static partial class MarkdownLivePreview {
                     if (start != null && !start.IsDeleted && start.LineNumber <= document.LineCount && Object.ReferenceEquals(document.GetLineByNumber(start.LineNumber), start))
                         return start;
                 }
-                if (afterAt.HtmlTableOne) break;
+                // A one-line table ends the walk unless the line starts inside a comment that an
+                // edited line below closes: then its tags are comment text for any opener above.
+                if (afterAt.HtmlTableOne && !startInComment) break;
             }
             if (HtmlTableModel.ContainsTableClose(text, startInComment)) {
                 if (!lineKnown) break;
@@ -1998,6 +2061,54 @@ internal static partial class MarkdownLivePreview {
     // Uses BlockCache when an attached session exists for `document`, otherwise bounded StepBlockCore container walk.
     internal static bool IsInsideFence(TextDocument document, DocumentLine line, int frontMatter) {
         return BlockAtCore(document, line, frontMatter, false, true, CommandBlockScanLimit).InFence;
+    }
+
+    // LineBlockInfo.IsVerbatim at `line` through the container walk (attached BlockCache O(1); detached,
+    // the bounded zero-alloc container walk). A state the bound could not reach counts as verbatim.
+    internal static bool IsVerbatimLine(TextDocument document, DocumentLine line) {
+        if (document == null || line == null) return false;
+        LineBlockInfo info = ContainerBlockAt(document, line, CommandBlockScanLimit);
+        return !info.StateKnown || info.IsVerbatim;
+    }
+
+    // True when any of `lines` (consecutive, top-down) is verbatim, or the first line's state is unknown.
+    internal static bool TouchesVerbatim(TextDocument document, List<DocumentLine> lines) {
+        return VerbatimScan(document, lines, null);
+    }
+
+    // The lines of `lines` (consecutive, top-down) that are not verbatim; empty when the first line's
+    // state is unknown. One container lookup for the first line, then one container step per line.
+    internal static List<DocumentLine> NonVerbatimLines(TextDocument document, List<DocumentLine> lines) {
+        List<DocumentLine> kept = new List<DocumentLine>();
+        VerbatimScan(document, lines, kept);
+        return kept;
+    }
+
+    // kept == null stops at the first verbatim line. Returns whether a verbatim (or unknown) line was seen.
+    static bool VerbatimScan(TextDocument document, List<DocumentLine> lines, List<DocumentLine> kept) {
+        if (document == null || lines == null || lines.Count == 0) return false;
+        LineBlockInfo info = ContainerBlockAt(document, lines[0], CommandBlockScanLimit);
+        if (!info.StateKnown) return true;
+        bool seen = info.IsVerbatim;
+        if (!seen && kept != null) kept.Add(lines[0]);
+        if (seen && kept == null) return true;
+        int frontMatter = EffectiveFrontMatterEnd(document);
+        BlockState cur = info.After;
+        for (int i = 1; i < lines.Count; i++) {
+            BlockState before = cur;
+            var source = new DocumentLineSource(document, lines[i]);
+            bool sawHtmlTable;
+            string text;
+            cur = StepBlockCore(source, before, frontMatter, true, out sawHtmlTable, out text);
+            LineBlockInfo next = BuildLineBlockInfo(source, ref text, frontMatter, before, cur);
+            if (next.IsVerbatim) {
+                seen = true;
+                if (kept == null) return true;
+            } else if (kept != null) {
+                kept.Add(lines[i]);
+            }
+        }
+        return seen;
     }
 
     // The content of the fenced block `line` belongs to (its opening or closing fence line counts), as

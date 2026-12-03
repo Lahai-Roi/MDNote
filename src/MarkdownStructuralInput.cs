@@ -165,8 +165,8 @@ internal static class MarkdownStructuralInput {
         return MarkdownLivePreview.ContainerBlockAt(document, line, MarkdownLivePreview.CommandBlockScanLimit).IsFenceLine;
     }
 
-    // Visible to MarkdownTableCommands, which needs the same answer for a table boundary.
-    // Uses ContainerBlockAt (attached BlockCache O(1) when live; bounded zero-alloc container walk up to
+    // Fenced code only (kept for the probes that ask exactly that); the keys themselves guard with
+    // IsVerbatim below. Uses ContainerBlockAt (attached BlockCache O(1) when live; bounded zero-alloc container walk up to
     // CommandBlockScanLimit when detached) so front matter, <pre>, <table>, and $$ match the renderer
     // while structural keys work accurately across large tables (e.g. >2000 rows).
     internal static bool IsInsideFence(TextDocument document, DocumentLine line) {
@@ -175,19 +175,17 @@ internal static class MarkdownStructuralInput {
         return !info.StateKnown || info.InFence;
     }
 
-    // Same shape as MarkdownCommands.TouchesCode: the first touched line decides the block
-    // and a fence line itself is never a structural key target.
-    static bool TouchesFence(TextDocument document, List<DocumentLine> lines) {
-        if (lines.Count == 0) return false;
-        MarkdownLivePreview.LineBlockInfo firstInfo = MarkdownLivePreview.ContainerBlockAt(document, lines[0], MarkdownLivePreview.CommandBlockScanLimit);
-        if (!firstInfo.StateKnown || firstInfo.InFence) return true;
-        MarkdownLivePreview.BlockState cur = firstInfo.After;
-        for (int i = 1; i < lines.Count; i++) {
-            MarkdownLivePreview.BlockState before = cur;
-            cur = MarkdownLivePreview.StepContainer(document, lines[i], before);
-            if (before.Fence != '\0' || cur.Fence != '\0') return true;
-        }
-        return false;
+    // The structural keys' guard: a verbatim line (LineBlockInfo.IsVerbatim - front matter, a fence,
+    // <pre>, display math, an HTML table, delimiter lines included) is literal text, never a list,
+    // quote or table row the keys may rewrite. The same rule MarkdownCommands' guards use.
+    static bool IsVerbatim(TextDocument document, DocumentLine line) {
+        return MarkdownLivePreview.IsVerbatimLine(document, line);
+    }
+
+    // Same answer as MarkdownCommands.TouchesCode: the first touched line decides the block
+    // and a verbatim delimiter line itself is never a structural key target.
+    static bool TouchesVerbatim(TextDocument document, List<DocumentLine> lines) {
+        return MarkdownLivePreview.TouchesVerbatim(document, lines);
     }
     #endregion
 
@@ -198,8 +196,8 @@ internal static class MarkdownStructuralInput {
     static string ContinuationFor(TextDocument document, DocumentLine line, string text, LineSlots slots, int column, out int nextNumber, out string indent) {
         nextNumber = 0;
         indent = text.Substring(0, slots.IndentEnd);
-        if (IsInsideFence(document, line)) {
-            // E1c: inside a fence only the leading whitespace is repeated.
+        if (IsVerbatim(document, line)) {
+            // E1c: inside a fence (or any verbatim block) only the leading whitespace is repeated.
             if (column < slots.IndentEnd) return null;
             return indent;
         }
@@ -325,7 +323,7 @@ internal static class MarkdownStructuralInput {
         int column = selectionStart - line.Offset;
         // H9: Enter inside a marker run splits at the run's outer edge, never inside it.
         bool moved = false;
-        if (markerEdge && !selected && !IsInsideFence(document, line)) {
+        if (markerEdge && !selected && !IsVerbatim(document, line)) {
             int edge = MarkerRunEdge(text, column);
             if (edge != column) { column = edge; selectionStart = line.Offset + edge; moved = true; }
         }
@@ -335,7 +333,7 @@ internal static class MarkdownStructuralInput {
         // Enter takes the quote. The caret must be past the prefix: at column zero the key still
         // makes room above the quote.
         int contentStart = slots.HasList ? slots.ListEnd : slots.QuoteEnd;
-        if (!selected && slots.QuoteEnd > slots.IndentEnd && column >= contentStart && !IsInsideFence(document, line)) {
+        if (!selected && slots.QuoteEnd > slots.IndentEnd && column >= contentStart && !IsVerbatim(document, line)) {
             CommandResult exit = ExitEmptyQuote(line, text, slots);
             if (exit != null) return exit;
         }
@@ -345,7 +343,7 @@ internal static class MarkdownStructuralInput {
         // scan runs only for a list line whose body is blank.
         if (endEmptyItem && !selected && slots.HasList && slots.QuoteEnd == slots.IndentEnd
             && column >= slots.ListEnd && IsBlankText(text.Substring(slots.ListEnd))
-            && !IsInsideFence(document, line)) {
+            && !IsVerbatim(document, line)) {
             CommandResult emptyItem = ExitEmptyListItem(document, line, text, slots, selectionStart);
             if (emptyItem != null) return emptyItem;
         }
@@ -553,7 +551,7 @@ internal static class MarkdownStructuralInput {
         // Only a marker that Markdown does not already read as what it wants changes anything, so a
         // "12." line converts nothing and keeps the ordinary insert; the fence and table checks run
         // after that rejection so a normal space inside a sentence never scans either.
-        if (IsInsideFence(document, line)) return null;
+        if (IsVerbatim(document, line)) return null;
         if (TableAtCaret(document, selectionStart)) return null;
 
         CommandResult result = new CommandResult();
@@ -657,6 +655,16 @@ internal static class MarkdownStructuralInput {
     }
 
     internal static CommandResult Tab(TextDocument document, int selectionStart, int selectionLength, bool shift) {
+        bool swallowed;
+        return Tab(document, selectionStart, selectionLength, shift, out swallowed);
+    }
+
+    // swallowed: the key is consumed with no edit and no move - a selection that crosses table or
+    // verbatim structure keeps itself exactly as it was (Sol r2 #4). The live host answers it as it
+    // is; its own table normalisation (the row-end slot, the delimiter row, the append past the last
+    // drawn cell) is for cell moves and must never turn this answer into a move or a new row.
+    internal static CommandResult Tab(TextDocument document, int selectionStart, int selectionLength, bool shift, out bool swallowed) {
+        swallowed = false;
         if (!Validate(document, selectionStart, selectionLength)) return null;
         // Inside a pipe table Tab/Shift+Tab are cell navigation and never move the table: the
         // table only moves from Ctrl+[ / Ctrl+] and the two tool-row buttons. Leaving the key to
@@ -666,13 +674,24 @@ internal static class MarkdownStructuralInput {
             CommandResult cell = TableTab(document, selectionStart, shift);
             if (cell != null) return cell;
         } else {
-            CommandResult cell = TableTabFromSelection(document, selectionStart, selectionLength, shift);
+            CommandResult cell = TableTabFromSelection(document, selectionStart, selectionLength, shift, out swallowed);
             if (cell != null) return cell;
         }
         List<DocumentLine> lines = TouchedLines(document, selectionStart, selectionLength);
         if (lines.Count == 0) return null;
-        // A fenced block keeps its text literal, like the P4 commands.
-        if (TouchesFence(document, lines)) return null;
+        // A verbatim block keeps its text literal, like the P4 commands.
+        if (TouchesVerbatim(document, lines)) {
+            // A selection that holds both verbatim and ordinary lines would hand the key to the
+            // editor's TabForward, which indents the verbatim lines too (a "$$" opener indented
+            // by a tab stops being a math block). Swallow it, keeping the selection; one wholly
+            // inside a verbatim block (or whose state is unknown) keeps the editor's plain indent.
+            List<DocumentLine> ordinary = MarkdownLivePreview.NonVerbatimLines(document, lines);
+            if (ordinary.Count > 0 && ordinary.Count < lines.Count) {
+                swallowed = true;
+                return KeepSelection(selectionStart, selectionLength);
+            }
+            return null;
+        }
         for (int i = 0; i < lines.Count; i++) {
             LineSlots slots = ParseSlots(LineText(document, lines[i]));
             if (!slots.HasList) return null;
@@ -949,8 +968,8 @@ internal static class MarkdownStructuralInput {
     static CommandResult TableTab(TextDocument document, int selectionStart, bool shift) {
         DocumentLine line = document.GetLineByOffset(selectionStart);
         // A line inside a fence is literal text, never a row the renderer draws, so Tab keeps
-        // its ordinary meaning there.
-        if (IsInsideFence(document, line)) return null;
+        // its ordinary meaning there (the same for every verbatim block).
+        if (IsVerbatim(document, line)) return null;
         int firstLine;
         int lastLine;
         bool truncated;
@@ -1017,37 +1036,48 @@ internal static class MarkdownStructuralInput {
     // collapses onto the cell after the selection end and Shift+Tab onto the cell before the
     // selection start. Both moves, and the row append at the table's end, belong to a selection
     // that lies inside one table: one that starts or ends outside it (a paragraph above, a line
-    // below) is swallowed - the key writes nothing and only collapses - so a selection that
-    // crossed the table from outside never edits it. The append itself happens only for the caret
-    // or a selection inside that row's last cell; Shift+Tab, an append the table rules refuse and
-    // an edge the extent cap cannot place rest on the key's own anchor (the selection end for
-    // Tab, the start for Shift+Tab) and write nothing.
-    static CommandResult TableTabFromSelection(TextDocument document, int selectionStart, int selectionLength, bool shift) {
+    // below), and one whose edge the extent cap cannot place, is swallowed - the key writes
+    // nothing, moves nothing and keeps the selection as it was (swallowed, Sol r2 #4) - so a
+    // selection that crossed the table from outside never edits it, in either view. The append
+    // itself happens only for the caret or a selection inside that row's last cell; Shift+Tab and
+    // an append the table rules refuse rest on the key's own anchor (the selection end for Tab,
+    // the start for Shift+Tab) and write nothing.
+    static CommandResult TableTabFromSelection(TextDocument document, int selectionStart, int selectionLength, bool shift, out bool swallowed) {
+        swallowed = false;
         int selectionEnd = selectionStart + selectionLength;
         int anchor = shift ? selectionStart : selectionEnd;
         DocumentLine anchorLine = document.GetLineByOffset(anchor);
-        // A fenced block is literal text: its lines are never table rows, so the selection takes
-        // the ordinary line rule (the fence guard in Tab answers null for it).
-        if (IsInsideFence(document, anchorLine)) return null;
-        int firstLine;
-        int lastLine;
-        bool truncated;
-        if (FindTableLines(document, anchor, out firstLine, out lastLine, out truncated)) {
-            if (truncated) return TableStay(anchor);
+        int firstLine = 0;
+        int lastLine = 0;
+        bool truncated = false;
+        // A verbatim block is literal text: its lines are never table rows, so an anchor inside one
+        // has no cell to move to. That skips only the cell move: a table elsewhere in the selection
+        // is still structure, so the coverage check below still swallows the key (otherwise the
+        // editor's own TabForward indents every selected line and breaks the table rows).
+        bool anchorVerbatim = IsVerbatim(document, anchorLine);
+        if (!anchorVerbatim && FindTableLines(document, anchor, out firstLine, out lastLine, out truncated)) {
+            if (truncated) return SwallowSelection(selectionStart, selectionLength, out swallowed);
             DocumentLine first = document.GetLineByNumber(firstLine);
             DocumentLine last = document.GetLineByNumber(lastLine);
-            if (selectionStart < first.Offset || selectionEnd > last.EndOffset) return TableStay(anchor);
+            if (selectionStart < first.Offset || selectionEnd > last.EndOffset) return SwallowSelection(selectionStart, selectionLength, out swallowed);
             // The cell move answers the direction; at the table's end Tab appends a row and
             // Shift+Tab, or a Tab whose append was refused, rests on its own anchor (the
             // selection end for Tab and the selection start for Shift+Tab, like StayTab).
             bool append = AppendAllowed(document, anchorLine, selectionStart, selectionEnd);
             return TableCellMove(document, firstLine, lastLine, anchorLine, anchor - anchorLine.Offset, shift, anchor, append);
         }
-        if (truncated) return TableStay(anchor);
+        if (truncated) return SwallowSelection(selectionStart, selectionLength, out swallowed);
         // The anchor is outside a table, but a table elsewhere in the selection is still
-        // structure: the key writes nothing and only collapses the selection.
+        // structure: the key writes nothing and keeps the selection.
         if (!SelectionCoversTable(document, selectionStart, selectionLength)) return null;
-        return TableStay(anchor);
+        return SwallowSelection(selectionStart, selectionLength, out swallowed);
+    }
+
+    // The swallowed Tab over a selection that crosses structure: no edit, no move, the selection
+    // kept as it was, and swallowed set so the host returns it untouched.
+    static CommandResult SwallowSelection(int selectionStart, int selectionLength, out bool swallowed) {
+        swallowed = true;
+        return KeepSelection(selectionStart, selectionLength);
     }
 
     // The caret, or a selection that lies inside one cell, is the "Tab at the end of the last
@@ -1089,7 +1119,8 @@ internal static class MarkdownStructuralInput {
         for (DocumentLine current = first.NextLine; current != null && current.LineNumber < last.LineNumber; current = current.NextLine) {
             if (scanned >= SelectionScanLimit) return true;
             scanned++;
-            if (MarkdownTableCommands.IsHeaderRow(document, current)) return true;
+            // A header-looking pair inside a verbatim block is sample text, not a table.
+            if (MarkdownTableCommands.IsHeaderRow(document, current) && !IsVerbatim(document, current)) return true;
         }
         return false;
     }
@@ -1279,9 +1310,9 @@ internal static class MarkdownStructuralInput {
         return null;
     }
 
-    // A pipe row inside a fenced block is literal text, not a table.
+    // A pipe row inside a verbatim block is literal text, not a table.
     static bool TouchesFenceAt(TextDocument document, int lineNumber) {
-        return IsInsideFence(document, document.GetLineByNumber(lineNumber));
+        return IsVerbatim(document, document.GetLineByNumber(lineNumber));
     }
     #endregion
 
@@ -1320,7 +1351,7 @@ internal static class MarkdownStructuralInput {
         // DeleteFenceBlock answers null and the ordinary character delete runs there.
         MarkdownLivePreview.LineBlockInfo lineInfo = MarkdownLivePreview.ContainerBlockAt(document, line, MarkdownLivePreview.CommandBlockScanLimit);
         if (pairFences && FenceBoundaryBackspace(document, line, lineInfo, text, column)) return MarkdownCommands.DeleteFenceBlock(document, caretOffset, false);
-        if (!lineInfo.StateKnown || lineInfo.InFence) return null;
+        if (!lineInfo.StateKnown || lineInfo.IsVerbatim) return null;
         LineSlots slots = ParseSlots(text);
 
         // B1: right after the marker (or task box). The indentation stays.
@@ -1379,7 +1410,7 @@ internal static class MarkdownStructuralInput {
         string upperText = LineText(document, upper);
         LineSlots slots = ParseSlots(upperText);
         if (!slots.HasList || slots.Kind != ListKind.Number) return null;
-        if (IsFenceLine(document, upper) || IsFenceLine(document, lower) || IsInsideFence(document, upper)) return null;
+        if (IsFenceLine(document, upper) || IsFenceLine(document, lower) || IsVerbatim(document, upper)) return null;
         int number;
         if (!Int32.TryParse(upperText.Substring(slots.ListStart, slots.NumberLength), NumberStyles.None, CultureInfo.InvariantCulture, out number)) return null;
         CommandResult result = new CommandResult();
@@ -1484,6 +1515,14 @@ internal static class MarkdownStructuralInput {
         stay.SelectionStart = caret;
         stay.SelectionLength = 0;
         return stay;
+    }
+
+    // A no-edit result that keeps the whole selection (the swallowed key over structure).
+    static CommandResult KeepSelection(int selectionStart, int selectionLength) {
+        CommandResult kept = new CommandResult();
+        kept.SelectionStart = selectionStart;
+        kept.SelectionLength = selectionLength;
+        return kept;
     }
     #endregion
 }

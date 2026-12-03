@@ -309,9 +309,31 @@ namespace ICSharpCode.AvalonEdit.Editing
 				int firstInsertionLength = 0;
 				int editOffset = Math.Min(topLeftOffset, bottomRightOffset);
 				TextViewPosition pos;
-				if (NewLineFinder.NextNewLine(newText, 0) == SimpleSegment.Invalid) {
+				SimpleSegment firstBreak = NewLineFinder.NextNewLine(newText, 0);
+				if (firstBreak != SimpleSegment.Invalid && firstBreak.Offset == 0 && firstBreak.Length == newText.Length && segments.Count > 1) {
+					// MDNote 2026-12-03 (Sol r9 #1): one line break (Enter / Shift+Enter) is not a two-row paste. The
+					// multi-line branch below split it into two empty rows: the first two slices were emptied, the rest
+					// kept, and no line was added. It empties every slice and breaks the line at the top-left corner.
+					int at = segments[0].StartOffset;
+					var slices = this.Segments.Reverse().ToList();
+					textArea.ClearSelection();
+					foreach (SelectionSegment lineSegment in slices)
+						ReplaceSingleLineText(textArea, lineSegment, string.Empty, out insertionLength);
+					if (at <= textArea.Document.TextLength && textArea.ReadOnlySectionProvider.CanInsert(at)) {
+						textArea.Document.Insert(at, newText);
+						at += newText.Length;
+					}
+					textArea.Caret.Offset = Math.Min(at, textArea.Document.TextLength);
+					return;
+				}
+				// MDNote 2026-12-03 (Sol r9 #3): the slices are taken first and the live rectangle is cleared before
+				// the first change; every change otherwise rebuilt the whole rectangle (TextArea.OnDocumentChanged),
+				// so a paste over n rows walked n rows n times.
+				if (firstBreak == SimpleSegment.Invalid) {
 					// insert same text into every line
-					foreach (SelectionSegment lineSegment in this.Segments.Reverse()) {
+					var slices = this.Segments.Reverse().ToList();
+					textArea.ClearSelection();
+					foreach (SelectionSegment lineSegment in slices) {
 						ReplaceSingleLineText(textArea, lineSegment, newText, out insertionLength);
 						totalInsertionLength += insertionLength;
 						firstInsertionLength = insertionLength;
@@ -323,6 +345,7 @@ namespace ICSharpCode.AvalonEdit.Editing
 					textArea.Selection = new RectangleSelection(textArea, pos, Math.Max(startLine, endLine), GetXPos(textArea, pos));
 				} else {
 					string[] lines = newText.Split(NewLineFinder.NewlineStrings, segments.Count, StringSplitOptions.None);
+					textArea.ClearSelection();
 					int line = Math.Min(startLine, endLine);
 					for (int i = lines.Length - 1; i >= 0; i--) {
 						ReplaceSingleLineText(textArea, segments[i], lines[i], out insertionLength);

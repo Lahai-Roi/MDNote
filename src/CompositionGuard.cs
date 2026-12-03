@@ -16,6 +16,9 @@ namespace MDNote {public partial class MainWindow {
     // The store query without the flags this file owns. The source is the only composing surface.
     bool NativeCompositionOwnsStore(){
         if(source==null||source.Visibility!=Visibility.Visible)return false;
-        return source.ImeBusy||source.ImeCompositionActive();
+        // 12-03 (Neon r7 M2): ImeCompositionActive asks the window's one IMM context, so a syllable still composing in
+        // the find box answered too and held Ctrl+E/수정 back (TSF Korean ignores CPS_COMPLETE). Only a composition in the
+        // source owns its store.
+        return source.ImeBusy||(source.TextArea.IsKeyboardFocusWithin&&source.ImeCompositionActive());
     }
 }}

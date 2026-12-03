@@ -709,49 +709,72 @@ internal static partial class MarkdownLivePreview {
     // The slot follows the font size (the pixel values are the default 16 px): zoom is a
     // font-size change, so a fixed 18 px slot would put the disc's ink at a negative x and
     // TextView would clip it at the view's left edge.
-    internal const double ListMarkerSlot=32;
+    // 12-03 user ("들여쓰기 간격 자체를 살짝 넓혀야되나"): 32 -> 35 so a three-digit number ("999.", growing left
+    // of its centred digit cell, NumberX) fits a depth-0 slot without reaching past the line start, which
+    // TextView clips (ClipToBounds; a left padding outside it does not help). One step for every format.
+    internal const double ListMarkerSlot=35;
     // 11-01: marker-to-text gap of bullets and numbers; a two-digit number fits the shared 30 px slot at 16 px.
     internal const double MarkerGapEm=0.35;
-    // 11-01 user: every marker (bullet, number, task box) starts at the same left x of its slot.
+    // 11-01 user: every marker (bullet, number, task box) starts at the same left x of its slot
+    // (superseded 12-03 by the centre axis, AxisFromText; still the slot's left room and the label-width rule).
     internal const double MarkerLeadEm=0.2;
     internal const double TaskBoxWidth=ListMarkerSlot-16*MarkerLeadEm;
-    // The width of a number marker from its label ("7.", "12.", "100."), the same rule as ListSlotWidth.
-    internal static double NumberMarkerWidth(string label,double numberWidth,double scale) {
-        int digits=label==null?1:Math.Max(1,label.TrimEnd('.',')').Length);
-        return digits<3 ? ListMarkerSlot*scale : Math.Max(ListMarkerSlot*scale,numberWidth);
+    // 12-03 user (first right-aligned, then "기호 세개를 다 중앙정렬로, 숫자는 거기서 우측정렬로"): bullet, task box and
+    // a one-digit number share ONE centre axis C, AxisFromText(em) before the text x; longer numbers are
+    // right-aligned to the right ink edge of "1." on that axis. The slot and the text x never depend on it;
+    // MarkerRun.Draw and TaskBoxHost are the only readers.
+    // The drawn task box at the 16 px default font (the app CheckBox template's 15 px Border, Ui.cs, is
+    // scaled down to it by a LayoutTransform), its right edge MarkerGapEm before the text.
+    internal const double TaskBoxDrawn=14;
+    // The box's left edge in the box element (which starts TaskBoxWidth before the text), at 16 px.
+    internal const double TaskBoxLeftBase=TaskBoxWidth-16*MarkerGapEm-TaskBoxDrawn;
+    // 12-03: the box sits this much lower than the text band's centre (em), 1 px at 16 px (tuned by eye).
+    internal const double TaskBoxDropEm=0.0625;
+    // Distance from the text x back to the shared axis C at font size em.
+    internal static double AxisFromText(double em) {
+        return em*MarkerGapEm+TaskBoxDrawn*(em/16)/2;
     }
-    internal static double ListSlotWidth(ListState state,double numberWidth) {
-        return ListSlotWidth(state,numberWidth,1);
-    }
-    internal static double ListSlotWidth(ListState state,double numberWidth,double scale) {
+    // 12-03 user: one indentation step for every indented format. A list level adds it, and each
+    // leading tab of an ordinary line is drawn this wide (MarkerGenerator, LineInfo.TabIndentEnd), so
+    // a line indented with k tabs starts its text where a depth k-1 bullet/number/task item does.
+    internal static double IndentStepWidth(double scale) {
         if (scale<=0) scale=1;
-        if (state==null) return ListMarkerSlot*scale;
-        // 11-01 user: bullet, number and task items start their text at the same x. Every marker
-        // takes one slot; a number of three or more digits keeps the wider measured slot so its
-        // label is never clipped at the view's left edge.
-        if (state.Ordered) return state.Number<100 ? ListMarkerSlot*scale : Math.Max(ListMarkerSlot*scale,numberWidth);
         return ListMarkerSlot*scale;
     }
-    // The x where a list item's text starts, relative to the line's list scan start. This is the
-    // basic view's own rule (MDNote.cs SetListIndent/ListError): each level adds 18 px (at the
-    // default 16 px; the step follows the font size like the marker slots), but a
+    // 12-03 user (GitHub-like): a number's slot is the bullet's slot whatever its digit count, so the text x never
+    // depends on the label. A long number grows LEFT of its slot (MarkerRun.NumberX, no clamp).
+    internal static double NumberMarkerWidth(double scale) {
+        return ListMarkerSlot*(scale<=0?1:scale);
+    }
+    internal static double ListSlotWidth(ListState state) {
+        return ListSlotWidth(state,1);
+    }
+    internal static double ListSlotWidth(ListState state,double scale) {
+        if (scale<=0) scale=1;
+        // 11-01 user: bullet, number and task items start their text at the same x (one slot each).
+        return state==null ? ListMarkerSlot*scale : IndentStepWidth(scale);
+    }
+    // The x where a list item's text starts, relative to the line's list scan start. Each level adds
+    // IndentStepWidth (32 px at the default 16 px, 12-03 user: the same step as a leading tab; it was
+    // 18 px, the print rule MDNote.cs SetListIndent/ListError still uses), but a
     // level whose marker slot is narrower than its parent's may not start left of the parent's
     // text (FlowDocument cannot hold the negative margin a bullet under a decimal marker would
     // need), so such an item starts at the parent item's text x and the shortfall is carried to
     // deeper levels. The live line draws [indent][own marker], so the indent is this x minus the
     // item's own slot.
-    internal static double ListContentWidth(ListState list,double numberWidth) {
-        return ListContentWidth(list,numberWidth,1);
+    internal static double ListContentWidth(ListState list) {
+        return ListContentWidth(list,1);
     }
-    internal static double ListContentWidth(ListState list,double numberWidth,double scale) {
+    internal static double ListContentWidth(ListState list,double scale) {
         if (list==null) return 0;
         if (scale<=0) scale=1;
         var chain=new List<ListState>();
         for (ListState state=list;state!=null&&chain.Count<=16;state=state.Parent) chain.Add(state);
-        if (chain.Count!=list.Depth+1) return list.Depth*18*scale+ListSlotWidth(list,numberWidth,scale);
-        double content=ListSlotWidth(chain[chain.Count-1],numberWidth,scale),error=0;
+        double step=IndentStepWidth(scale);
+        if (chain.Count!=list.Depth+1) return list.Depth*step+ListSlotWidth(list,scale);
+        double content=ListSlotWidth(chain[chain.Count-1],scale),error=0;
         for (int i=chain.Count-2;i>=0;i--) {
-            double ideal=18*scale+ListSlotWidth(chain[i],numberWidth,scale)-ListSlotWidth(chain[i+1],numberWidth,scale)-error;
+            double ideal=step+ListSlotWidth(chain[i],scale)-ListSlotWidth(chain[i+1],scale)-error;
             double margin=ideal>0 ? ideal : 0;
             error=error+margin-ideal;
             content+=margin;
@@ -1549,6 +1572,12 @@ internal static partial class MarkdownLivePreview {
         // prefix, a line-leading "**"). 0 when there is no run or nothing visible after it.
         // Stage 3a: the run has no caret stop of its own, so the line starts at its text.
         internal int LeadEnd;
+        // 12-03 user: end of an ordinary line's leading whitespace when it holds a tab (0 otherwise).
+        // Each tab in [0, TabIndentEnd) is drawn IndentStepWidth wide (TabIndentElement) instead of
+        // the editor's tab width; it is no Replacement, so the caret, delete and find rules still
+        // read it as the plain character it is. List items, item quotes, quotes, tables, code, math,
+        // front matter and HTML blocks never set it (their indentation has its own rule).
+        internal int TabIndentEnd;
         internal bool Quote, Code, FenceLine, Rule, Table, Header, Delimiter;
         // YAML front matter ("---" ... "---"/"...", the first 200 lines): a muted box. The two
         // delimiter lines are structure like fences - hidden off the caret, shown on it - and carry
@@ -3412,7 +3441,6 @@ internal static partial class MarkdownLivePreview {
         // so the row paragraph never spills past the paragraph width and re-wraps.
         double lastRowParagraphWidth;
         DispatcherOperation widthRedraw,formatterRedraw;
-        internal double NumberWidth;
         readonly DispatcherTimer tableIdle;
         DispatcherOperation tableWork;
         BlockState changeState;
@@ -3628,7 +3656,6 @@ internal static partial class MarkdownLivePreview {
             glyphs = new GlyphMeasure(new FontFamily(options.Family), options.FontSize);
             glyphFamily = options.Family;
             glyphSize = options.FontSize;
-            NumberWidth = MeasureNumberWidth(options);
             imageBase = options.BaseDirectory;
             images = new ImageCache(this);
             ReadActive(out caretLine, out selectionStart, out selectionEnd);
@@ -3891,12 +3918,6 @@ internal static partial class MarkdownLivePreview {
             LiveCompositionGeometry.Apply(Editor,compositionSource);
         }
 
-        static double MeasureNumberWidth(Settings settings) {
-            // TextView clips at x=0, unlike FlowDocument's hanging marker margin.
-            // Reserve a shared three-digit slot on ordered lines only, never unclip
-            // the editor (which would paint scrolled text over the gutter/toolbars).
-            return NumberSlot(new FontFamily(settings.Family),settings.FontSize);
-        }
         readonly Dictionary<DocumentLine,CollapsedLineSection> delimiterSections=new Dictionary<DocumentLine,CollapsedLineSection>();
         // Folds the line under a table header (its delimiter row) and under a setext
         // heading (its "===" / "---" underline) until the caret enters that line.
@@ -5075,7 +5096,6 @@ internal static partial class MarkdownLivePreview {
                 glyphs = new GlyphMeasure(new FontFamily(next.Family), next.FontSize);
                 glyphFamily = next.Family;
                 glyphSize = next.FontSize;
-                NumberWidth = MeasureNumberWidth(next);
             }
             if (tableWork != null) { tableWork.Abort(); tableWork = null; }
             tableIdle.Stop();
@@ -7398,6 +7418,14 @@ internal static partial class MarkdownLivePreview {
             // Single read-only gate for every mutating edit entry before any selection or document change.
             if (IsReadOnlySurface) return GuardOutcome.Refused;
             bool isRect = Editor.TextArea.Selection is ICSharpCode.AvalonEdit.Editing.RectangleSelection;
+            // A multi-row rectangle over table rows takes no edit (the one rule, MainWindow.RectangleOverTable,
+            // shared with the host's SourceCut and rectangle paste): the table rules below read the span between
+            // its corners (SurroundingSegment), so MultiCellSelectionBlock / ReplaceMultiCellBlock cleared the
+            // cells the rectangle left out. Refused before the document, the selection or the clipboard changes.
+            if (isRect && MainWindow.RectangleOverTable(Editor.TextArea)) {
+                if (origin == EditOrigin.Typing) Editor.EndTypingRun();
+                return GuardOutcome.Refused;
+            }
             if (!isRect) {
                 int curStart, curLen;
                 ReadCurrentEditRange(out curStart, out curLen);
@@ -11601,7 +11629,7 @@ internal static partial class MarkdownLivePreview {
                 lines.Remove(line);
             }
             long parseStart = System.Diagnostics.Stopwatch.GetTimestamp();
-            info = ParseLine(Document, line, blocks.Before(line.LineNumber), NumberWidth, this);
+            info = ParseLine(Document, line, blocks.Before(line.LineNumber), this);
             // Stamp the answer the parse really used: IsFrontMatter may have run the first scan
             // (and bumped the generation) inside ParseLine, so the value after it is the one that
             // describes this line's front matter fields.
@@ -13304,7 +13332,7 @@ internal static partial class MarkdownLivePreview {
         }
     }
 
-    static LineInfo ParseLine(TextDocument document, DocumentLine line, BlockState before, double numberWidth, Session session) {
+    static LineInfo ParseLine(TextDocument document, DocumentLine line, BlockState before, Session session) {
         var info = new LineInfo { Text=ShortText(document, line), Before=before };
         // YAML front matter draws as a compact muted box: "key:" semi-bold muted, the value muted
         // normal, both at 0.9 em. The two delimiter lines are structure (hidden off the caret like
@@ -13500,7 +13528,7 @@ internal static partial class MarkdownLivePreview {
             int tableColumns=before.Table ? before.TableColumns : columns;
             ListState parent=before.List;
             if (parent!=null && !before.ListGap && tableColumns>parent.Indent)
-                info.TableIndent=ListContentWidth(parent,numberWidth,session.Options.FontScale);
+                info.TableIndent=ListContentWidth(parent,session.Options.FontScale);
         }
         if (info.Delimiter) {
             info.Replacements.Clear();
@@ -13562,7 +13590,7 @@ internal static partial class MarkdownLivePreview {
             {
                 info.ItemList = itemList;
                 info.ListBody = p;
-                info.Replacements.Add(new Replacement { Start=0, Length=p, Kind=ReplacementKind.Spacer, Width=ListContentWidth(itemList, numberWidth, session.Options.FontScale), Prefix=true });
+                info.Replacements.Add(new Replacement { Start=0, Length=p, Kind=ReplacementKind.Spacer, Width=ListContentWidth(itemList, session.Options.FontScale), Prefix=true });
             }
         }
         if (IsRule(text, content, ruleIndent)) {
@@ -13607,7 +13635,7 @@ internal static partial class MarkdownLivePreview {
             info.ListLevel = info.List.Depth;
             info.ListStart = prefix.Start; info.ListEnd = prefix.End; info.ListBody = prefix.Body;
             double listScale=session.Options.FontScale;
-            if (prefix.Start > listScan) info.Replacements.Add(new Replacement { Start=listScan, Length=prefix.Start - listScan, Kind=ReplacementKind.Spacer, Width=Math.Max(0,ListContentWidth(info.List,numberWidth,listScale)-ListSlotWidth(info.List,numberWidth,listScale)), Prefix=true });
+            if (prefix.Start > listScan) info.Replacements.Add(new Replacement { Start=listScan, Length=prefix.Start - listScan, Kind=ReplacementKind.Spacer, Width=Math.Max(0,ListContentWidth(info.List,listScale)-ListSlotWidth(info.List,listScale)), Prefix=true });
             if (prefix.Task) {
                 info.Replacements.Add(new Replacement { Start=prefix.Start, Length=prefix.End - prefix.Start, Kind=ReplacementKind.Spacer, Width=(ListMarkerSlot-TaskBoxWidth)*listScale, Prefix=true });
                 info.Replacements.Add(new Replacement { Start=prefix.End, Length=prefix.Body - prefix.End, Kind=ReplacementKind.Task, Prefix=true });
@@ -13664,6 +13692,11 @@ internal static partial class MarkdownLivePreview {
             if (ownTitle) info.AddStyle(alertTitle, text.Length - alertTitle, Style.SemiBold, session.Colors.Alert[(int)info.Alert]);
             content = alertTitle;
         }
+        // 12-03 user: a line indented with Tab (the editor inserts "\t" on an ordinary line) starts
+        // its text one IndentStepWidth per tab in, the x of a list item at the matching level. Only
+        // the line's own leading run [0, p): a list item's run is its indent spacer, an item quote's
+        // its content spacer, and a quote's whitespace sits after its markers. O(p).
+        if (p > 0 && info.List == null && itemQuoteList == null && info.QuoteLevels == 0 && text.IndexOf('\t', 0, p) >= 0) info.TabIndentEnd = p;
         ParseInline(info, content, session);
         SortReplacements(info);
         return info;
@@ -14467,6 +14500,11 @@ internal static partial class MarkdownLivePreview {
             return (info.Header && session.HideDelimiter(line)) || FoldedSetext() || session.ReferenceBelow(line) != null || session.MathBelow(line) != null;
         }
         public override int GetFirstInterestedOffset(int startOffset) {
+            // The leading tabs come first: every other stop of such a line starts at or after its indent.
+            if (info.TabIndentEnd > 0) {
+                int tab = LeadTabAt(startOffset - line.Offset);
+                if (tab >= 0) return line.Offset + tab;
+            }
             if (info.Table && !info.Delimiter && info.Cells!=null && info.Cells.Count>0) {
                 if(startOffset<=line.Offset)return line.Offset;
                 return FoldedBelow()&&startOffset<=line.EndOffset ? line.EndOffset : -1;
@@ -14498,7 +14536,19 @@ internal static partial class MarkdownLivePreview {
             return next;
         }
         bool FoldedSetext() { return info.Setext && session.HideDelimiter(line); }
+        // The next leading tab of the line at or after `from` (relative), -1 when none. O(indent).
+        int LeadTabAt(int from) {
+            int end = Math.Min(info.TabIndentEnd, info.Text.Length);
+            for (int i = Math.Max(0, from); i < end; i++) if (info.Text[i] == '\t') return i;
+            return -1;
+        }
         public override VisualLineElement ConstructElement(int offset) {
+            // 12-03 user: a leading tab of an ordinary line is one indentation step wide, formatted
+            // or revealed (raw), so clicking the line never moves its text. Nothing else starts there.
+            if (info.TabIndentEnd > 0) {
+                int tab = offset - line.Offset;
+                if (tab >= 0 && LeadTabAt(tab) == tab) return new TabIndentElement(IndentStepWidth(session.Options.FontScale));
+            }
             // The [TOC] box and the footnote definition's back arrow share the line-end offset
             // with the fold elements below a header or a reference run. They are taken first so
             // a fold branch cannot answer for them (which would leave the replacement unconsumed
@@ -14542,7 +14592,7 @@ internal static partial class MarkdownLivePreview {
                     string label = info.Text.Substring(prefix.Start, prefix.Length).Trim();
                     bool number = prefix.Kind == ReplacementKind.Number;
                     double prefixScale=session.Options.FontScale;
-                    return new MarkerElement(prefix.Length, number ? NumberMarkerWidth(label, session.NumberWidth, prefixScale) : (prefix.Kind == ReplacementKind.Task ? TaskBoxWidth : ListMarkerSlot) * prefixScale, label, false, number);
+                    return new MarkerElement(prefix.Length, number ? NumberMarkerWidth(prefixScale) : (prefix.Kind == ReplacementKind.Task ? TaskBoxWidth : ListMarkerSlot) * prefixScale, label, number && info.List != null && info.List.Depth == 0, number) { NumberRoom = MarkerElement.NumberRoomFor(info.List, prefixScale) };
                 }
                 if (stop.Column > 0) {
                     RowLayout row = info.Row;
@@ -14565,7 +14615,7 @@ internal static partial class MarkdownLivePreview {
             if (replacement.Kind == ReplacementKind.LineBreak) return new BreakElement(replacement.Length);
             if (replacement.Kind == ReplacementKind.Spacer) return new MarkerElement(replacement.Length, replacement.Scaled ? replacement.Width * session.Options.FontSize : replacement.Width, null, false, false, lead);
             if (replacement.Kind == ReplacementKind.Bullet) return new MarkerElement(replacement.Length, ListMarkerSlot * session.Options.FontScale, "•", false, false, lead);
-            if (replacement.Kind == ReplacementKind.Number) return new MarkerElement(replacement.Length, NumberMarkerWidth(replacement.Label, session.NumberWidth, session.Options.FontScale), replacement.Label, false, true, lead);
+            if (replacement.Kind == ReplacementKind.Number) return new MarkerElement(replacement.Length, NumberMarkerWidth(session.Options.FontScale), replacement.Label, info.List != null && info.List.Depth == 0, true, lead) { NumberRoom = MarkerElement.NumberRoomFor(info.List, session.Options.FontScale) };
             if (replacement.Kind == ReplacementKind.Column) return new ColumnElement(replacement.Length, info.Row, replacement.Column);
             if (replacement.Kind == ReplacementKind.Image) {
                 UIElement picture=session.ImageObject(replacement);
@@ -14592,9 +14642,16 @@ internal static partial class MarkdownLivePreview {
             var box = new CheckBox {
                 IsChecked=info.Text[column + 1] != ' ', Focusable=false, IsTabStop=false,
                 Foreground=session.Colors.Foreground, Background=session.Colors.Background,
-                VerticalAlignment=VerticalAlignment.Center, Width=16*boxScale, Height=16*boxScale,
-                Margin=new Thickness(0, 0, 6*boxScale, 0), Cursor=Cursors.Hand
+                VerticalAlignment=VerticalAlignment.Center, Width=15, Height=15,
+                Margin=new Thickness(0), Cursor=Cursors.Hand
             };
+            // 12-03: the template draws a fixed 15 px Border at the left of the CheckBox, so a Width/Height of
+            // 16*scale clipped it when zoomed out and left it short when zoomed in. Width/Height stay the
+            // template's 15 and a LayoutTransform scales the whole box (border, tick, hit area) with the
+            // font like a bullet or number, so the host can arrange exactly BoxSize = TaskBoxDrawn*scale
+            // (12-03 centre axis: 13 px at 16 px, so the transform is TaskBoxDrawn/15 of the font scale).
+            double boxFactor = boxScale * TaskBoxDrawn / TaskBoxHost.TemplateBox;
+            box.LayoutTransform = new ScaleTransform(boxFactor, boxFactor);
             box.Tag = new Session.TaskTag { Line=taskLine, Column=column };
             // The host reports zero height, so it keeps the box on the row without making the
             // line taller, and it centres the box on the row's text band itself.
@@ -14835,14 +14892,18 @@ internal static partial class MarkdownLivePreview {
             : base(length, properties, element) { Column = column; element.Bind(this); }
     }
     internal sealed class TaskBoxHost : Decorator {
-        internal const double BaseBoxSize = 16;
+        internal const double TemplateBox = 15; // the CheckBox template's Border (Ui.cs)
+        internal const double BaseBoxSize = TaskBoxDrawn; // the drawn box at 16 px (template scaled by TaskBoxDrawn/15)
         // 11-01: the gap fills the shared list slot, so a task item's text starts where a bullet's does.
         internal const double BaseGap = TaskBoxWidth - BaseBoxSize;
         // The box and its gap follow the font size (1 at the default 16 px): a zoomed task
         // item would otherwise keep a 16 px box while its text grows or shrinks around it.
         internal readonly double BoxSize, Gap;
+        // 12-03 user: where the box starts inside this element. The box's right edge ends MarkerGapEm
+        // before the text, so its centre is on the shared marker axis (AxisFromText).
+        internal readonly double BoxLeft;
         internal TaskBoxHost() : this(1) { }
-        internal TaskBoxHost(double scale) { if (scale<=0) scale=1; BoxSize=BaseBoxSize*scale; Gap=BaseGap*scale; }
+        internal TaskBoxHost(double scale) { if (scale<=0) scale=1; BoxSize=BaseBoxSize*scale; Gap=BaseGap*scale; BoxLeft=TaskBoxLeftBase*scale; }
         internal TaskBoxRun Run;
         TextLine measured;
         double offset;
@@ -14859,7 +14920,9 @@ internal static partial class MarkdownLivePreview {
             // TextView.Arrange puts this element's top exactly at the row's top, so the offset
             // is the distance from the row top to the vertical centre of the text band. The
             // full slot keeps the box's own margin; the box size and its gap are font-scaled.
-            if (Child != null) Child.Arrange(new Rect(0, Offset(), BoxSize + Gap, BoxSize));
+            // The CheckBox gets exactly its own box (no margin): its hit area is then the drawn box and
+            // moves with it.
+            if (Child != null) Child.Arrange(new Rect(BoxLeft, Offset(), BoxSize, BoxSize));
             return new Size(BoxSize + Gap, 0);
         }
         // Centre of the band the glyphs occupy: baseline - ascent .. baseline + descent. This
@@ -14891,7 +14954,7 @@ internal static partial class MarkdownLivePreview {
             if (properties == null) return 0;
             var metric = LiveCompositionGeometry.Metric(properties.Typeface, properties.FontRenderingEmSize);
             double descent = metric.Height - metric.Baseline;
-            offset = textLine.Baseline - (metric.Baseline - descent) / 2 - BoxSize / 2;
+            offset = textLine.Baseline - (metric.Baseline - descent) / 2 - BoxSize / 2 + TaskBoxDropEm * properties.FontRenderingEmSize;
             return offset;
         }
         // The first text run the box precedes: the item's own text at its own size and face.
@@ -15020,30 +15083,151 @@ internal static partial class MarkdownLivePreview {
             if (prefix && stop == VisualColumn) return -1;
             return stop;
         }
-        public override TextRun CreateTextRun(int column, ITextRunConstructionContext context) { return new MarkerRun(TextRunProperties, width, label, right, number); }
+        // NumberRoom: how far a long number may grow left of its run before it would leave the item's own indent - the
+        // parent levels' indent, depth x IndentStepWidth, 0 at depth 0 (Neon r7 M1, r8 by list depth; Sol r9 #5: a nested
+        // "123456789." also outgrew its parent indent). NumberRoomFor gives it; unset (no list) = never widen.
+        internal double NumberRoom = double.MaxValue;
+        internal static double NumberRoomFor(ListState list, double scale) { return list == null ? double.MaxValue : list.Depth * IndentStepWidth(scale); }
+        public override TextRun CreateTextRun(int column, ITextRunConstructionContext context) { return new MarkerRun(TextRunProperties, width, label, number ? NumberRoom : double.MaxValue, number); }
+    }
+    // 12-03 user: one leading tab of an ordinary line, drawn IndentStepWidth wide (LineInfo.TabIndentEnd).
+    // It keeps the tab character's own caret behaviour: one visual column, a stop on both edges in
+    // Normal mode and none in the word modes (whitespace, like AvalonEdit's tab text), and it is
+    // whitespace for the word-wrap indent, so a wrapped line continues under the indented text.
+    internal sealed class TabIndentElement : VisualLineElement {
+        readonly double width;
+        internal TabIndentElement(double width) : base(1, 1) { this.width = width; }
+        internal double Width { get { return width; } }
+        public override bool IsWhitespace(int visualColumn) { return true; }
+        public override int GetNextCaretPosition(int visualColumn, LogicalDirection direction, CaretPositioningMode mode) {
+            if (mode != CaretPositioningMode.Normal && mode != CaretPositioningMode.EveryCodepoint) return -1;
+            return base.GetNextCaretPosition(visualColumn, direction, mode);
+        }
+        public override TextRun CreateTextRun(int column, ITextRunConstructionContext context) { return new MarkerRun(TextRunProperties, width, null, double.MaxValue, false); }
     }
     internal sealed class MarkerRun : InvisibleRun {
         // 2.6.0: a fixed family, so one Typeface serves every bullet (it was created per run).
         static readonly Typeface DiscFace = new Typeface("Wingdings");
+        // 12-03 user: right-aligned markers end their ink (not the glyph's advance box, whose side
+        // bearing would leave 1-2 px more than MarkerGapEm) at the gap, so the trailing bearing of the
+        // label's last character is needed. Numbers and raw task labels use only that bearing (one entry per
+        // last character, face and size); the ink box (both edges) is kept for "1." and the fixed bullets only,
+        // so a long ordered list never grows either cache (256 stays a safety net).
+        static readonly Dictionary<string,Rect> InkBoxes = new Dictionary<string,Rect>();
+        static readonly Dictionary<string,double> Bearings = new Dictionary<string,double>();
+        static readonly Dictionary<string,double> Advances = new Dictionary<string,double>();
         readonly FormattedText text;
         readonly double width;
-        readonly bool right;
-        internal MarkerRun(TextRunProperties properties, double width, string label, bool right, bool number) : base(properties, 0) {
-            this.right = right;
+        // Where the label is drawn from the run's origin (the centre-axis rule, set once in the constructor).
+        readonly double drawX;
+        readonly double drawInkLead; // the label's first-glyph bearing: Draw keeps the ink, not the advance origin, inside the line
+        // The ink box (x from the origin of a draw at 0, y unused) of a shown string. One entry per
+        // string, face and size; the geometry is built once.
+        // `same` is the run's own FormattedText when it was built from this very string (no second one on a miss).
+        static Rect InkBox(string shown, Typeface face, double em, TextRunProperties properties, FormattedText same) {
+            string key = shown + "|" + em.ToString("R", CultureInfo.InvariantCulture) + "|" + face.FontFamily.Source + "|" + face.Weight + "|" + face.Style;
+            Rect box;
+            if (InkBoxes.TryGetValue(key, out box)) return box;
+            var one = same != null ? same : new FormattedText(shown, properties.CultureInfo, FlowDirection.LeftToRight, face, em, properties.ForegroundBrush);
+            Geometry outline = one.BuildGeometry(new Point(0, 0));
+            Rect bounds = outline == null ? Rect.Empty : outline.Bounds;
+            box = bounds.IsEmpty ? new Rect(0, 0, one.WidthIncludingTrailingWhitespace, 0) : bounds;
+            if (InkBoxes.Count > 256) InkBoxes.Clear();
+            InkBoxes[key] = box;
+            return box;
+        }
+        // Right side bearing of one character (its advance minus where its ink ends), cached per character, face and size.
+        // Glyph outlines do not depend on culture or brush, so the probe can ask the same question (IndentWidthProbe).
+        // The first glyph's left side bearing (blank space before its ink), cached like RightBearing.
+        internal static double LeftBearing(char first, Typeface face, double em) {
+            string key = "L" + first + "|" + em.ToString("R", CultureInfo.InvariantCulture) + "|" + face.FontFamily.Source + "|" + face.Weight + "|" + face.Style;
+            double bearing;
+            if (Bearings.TryGetValue(key, out bearing)) return bearing;
+            var one = new FormattedText(first.ToString(), CultureInfo.InvariantCulture, FlowDirection.LeftToRight, face, em, Brushes.Black);
+            Geometry outline = one.BuildGeometry(new Point(0, 0));
+            Rect bounds = outline == null ? Rect.Empty : outline.Bounds;
+            bearing = bounds.IsEmpty ? 0 : Math.Max(0, bounds.Left);
+            if (Bearings.Count > 256) Bearings.Clear();
+            Bearings[key] = bearing;
+            return bearing;
+        }
+        internal static double RightBearing(char last, Typeface face, double em) {
+            string key = last + "|" + em.ToString("R", CultureInfo.InvariantCulture) + "|" + face.FontFamily.Source + "|" + face.Weight + "|" + face.Style;
+            double bearing;
+            if (Bearings.TryGetValue(key, out bearing)) return bearing;
+            var one = new FormattedText(last.ToString(), CultureInfo.InvariantCulture, FlowDirection.LeftToRight, face, em, Brushes.Black);
+            Geometry outline = one.BuildGeometry(new Point(0, 0));
+            Rect bounds = outline == null ? Rect.Empty : outline.Bounds;
+            bearing = bounds.IsEmpty ? 0 : one.WidthIncludingTrailingWhitespace - bounds.Right;
+            if (Bearings.Count > 256) Bearings.Clear();
+            Bearings[key] = bearing;
+            return bearing;
+        }
+        // Advance width of one character, cached per character, face and size (no outline needed).
+        internal static double Advance(char c, Typeface face, double em) {
+            string key = c + "|" + em.ToString("R", CultureInfo.InvariantCulture) + "|" + face.FontFamily.Source + "|" + face.Weight + "|" + face.Style;
+            double advance;
+            if (Advances.TryGetValue(key, out advance)) return advance;
+            advance = new FormattedText(c.ToString(), CultureInfo.InvariantCulture, FlowDirection.LeftToRight, face, em, Brushes.Black).WidthIncludingTrailingWhitespace;
+            if (Advances.Count > 256) Advances.Clear();
+            Advances[key] = advance;
+            return advance;
+        }
+        // 12-03 user ("숫자가 점이나 체크박스에 비해 왼쪽으로 쏠린 거 같거든 … 시각적으로 중앙 정렬되게"): a number's
+        // digits, not "1." with its period, are what the eye centres. The digits of every label end at
+        // axis + half a digit cell ("0"'s advance; digits share one width in UI fonts), so a one-digit number's
+        // cell is centred on the axis, the delimiter hangs to the right, and longer numbers grow to the left
+        // with every delimiter on one x. Returns where the label is drawn from the run origin.
+        // 12-03 user test ("숫자는 왼쪽으로 살짝 밀어"): numbers sit this much (em) left of the centred digit cell,
+        // 1 px at 16 px, but only into free room: a label that already fills its room (999. in a wide font) is not
+        // pushed past it, which would widen the run and move that item's text.
+        internal const double NumberNudgeEm = 0.0625;
+        internal static double NumberX(double axis, double labelAdvance, char last, Typeface face, double em) {
+            double delimiter = Char.IsDigit(last) ? 0 : Advance(last, face, em);
+            return axis + Advance('0', face, em) / 2 - (labelAdvance - delimiter);
+        }
+        // 12-03 centre axis: bullets (the disc and a revealed "-", "*", "+") are centred on C, a number's ink
+        // has its digits' cell centred on C (NumberX), anything else (a revealed task "[ ]") ends MarkerGapEm before
+        // the text. room: how far left of the run a number may grow (the parent indent, 0 at depth 0, MarkerElement.NumberRoom);
+        // a number too long for that ("1000." at depth 0, the 35 px slot holds 1..999; a 9-digit number at depth 1) widens its
+        // own run instead of being drawn over the item text (Neon r7 M1, Sol r9 #5), so only that rare item's text moves right.
+        internal MarkerRun(TextRunProperties properties, double width, string label, double room, bool number) : base(properties, 0) {
             this.width = width;
             if (label == null) return;
             long started=System.Diagnostics.Stopwatch.GetTimestamp();
             bool disc=label=="•";
-            text = new FormattedText(disc ? "\u009f" : label, properties.CultureInfo, FlowDirection.LeftToRight,
-                disc ? DiscFace : properties.Typeface, properties.FontRenderingEmSize, properties.ForegroundBrush);
+            Typeface shownFace = disc ? DiscFace : properties.Typeface;
+            double em = properties.FontRenderingEmSize;
+            string shown = disc ? "\u009f" : label;
+            text = new FormattedText(shown, properties.CultureInfo, FlowDirection.LeftToRight,
+                shownFace, em, properties.ForegroundBrush);
             DiagMarkers++; DiagMarkerTicks+=System.Diagnostics.Stopwatch.GetTimestamp()-started;
-            // Keep FlowDocument's .75em marker/body gap, but fit the ink inside
-            // TextView's clip. The shared 1..999 slot also applies on revealed lines;
-            // wider labels grow locally rather than spilling into the gutter. The disc does
-            // not grow: its slot is font-scaled (18 px at the default 16 px), and slot, ink
-            // and gap scale together, so a disc that fits at 16 px fits at every zoom. Growing
-            // it moved list text 3 px at 100% (livelayout/renderfix list x checks).
-            if (number) this.width = Math.Max(width, Math.Ceiling(text.WidthIncludingTrailingWhitespace + properties.FontRenderingEmSize * (MarkerLeadEm + MarkerGapEm)));
+            // 12-03 user: the run's width is the slot whatever the label, so the text x never depends on
+            // the digit count (growing it moved list text; 100./101. started 11 px right of 98./99.).
+            // A long number extends left of the run origin: into the parent indent at depth >= 1 and,
+            // at depth 0, into the room NumberOverhang(em) asks the surface for.
+            long placed=System.Diagnostics.Stopwatch.GetTimestamp();
+            double axis = this.width - AxisFromText(em);
+            double x, inkLead = 0;
+            if (number && shown.Length > 0) {
+                x = NumberX(axis, text.WidthIncludingTrailingWhitespace, shown[shown.Length - 1], shownFace, em);
+                x -= em * NumberNudgeEm;
+                inkLead = LeftBearing(shown[0], shownFace, em);
+                // Neon r6 L3: a wide (monospace) delimiter never comes closer than 0.2 em to the text; every
+                // label ends in the same delimiter, so the delimiters stay on one x.
+                double delimiterInk = text.WidthIncludingTrailingWhitespace - RightBearing(shown[shown.Length - 1], shownFace, em);
+                x = Math.Min(x, this.width - em * 0.2 - delimiterInk);
+            } else if (disc || (label.Length == 1 && (label[0] == '-' || label[0] == '*' || label[0] == '+'))) {
+                Rect ink = InkBox(shown, shownFace, em, properties, text);
+                x = axis - (ink.Left + ink.Right) / 2;
+            } else {
+                double inkRight = shown.Length == 0 ? text.WidthIncludingTrailingWhitespace : text.WidthIncludingTrailingWhitespace - RightBearing(shown[shown.Length - 1], shownFace, em);
+                x = this.width - inkRight - em * MarkerGapEm;
+            }
+            // A number may reach left until its INK meets the room's edge (its first digit's blank bearing may hang past it).
+            if (number && x + inkLead < -room) { this.width += Math.Ceiling(-room - x - inkLead); x = -room - inkLead; }
+            drawX = x; drawInkLead = inkLead;
+            DiagMarkerTicks+=System.Diagnostics.Stopwatch.GetTimestamp()-placed;
         }
         public override TextEmbeddedObjectMetrics Format(double remainingParagraphWidth) {
             long started=System.Diagnostics.Stopwatch.GetTimestamp();
@@ -15057,8 +15241,10 @@ internal static partial class MarkdownLivePreview {
         public override void Draw(DrawingContext context, Point origin, bool rightToLeft, bool sideways) {
             if (text == null) return;
             long started=System.Diagnostics.Stopwatch.GetTimestamp();
-            double x = right ? width - text.WidthIncludingTrailingWhitespace - Properties.FontRenderingEmSize * MarkerGapEm : Properties.FontRenderingEmSize * MarkerLeadEm;
-            context.DrawText(text, new Point(origin.X + x, origin.Y - text.Baseline));
+            // origin is the run's x inside its line (the line's visual carries the scroll offset), so a label that
+            // grows left past the line start (depth 0, 1000 and up) is pulled back to it instead of being clipped.
+            // At depth >= 1 the parent indent in front of the run gives the room.
+            context.DrawText(text, new Point(Math.Max(-drawInkLead, origin.X + drawX), origin.Y - text.Baseline));
             DiagMarkerTicks+=System.Diagnostics.Stopwatch.GetTimestamp()-started;
         }
     }

@@ -93,6 +93,17 @@ internal sealed class HtmlTableModel {
         return state;
     }
 
+    // HTML comment delimiters in `text`: "<!--" count in the low 16 bits, "-->" count above. The block
+    // scanner (TableCloseScanner) skips comments, so an edit that changes this value can hide or reveal
+    // the </table> an opener above is waiting for even though no table tag was typed. Cost O(length).
+    internal static int CommentDelimiters(string text) {
+        if (string.IsNullOrEmpty(text) || text.Length < 3 || text.IndexOf("--", StringComparison.Ordinal) < 0) return 0;
+        int opens = 0, closes = 0;
+        for (int at = text.IndexOf("<!--", StringComparison.Ordinal); at >= 0; at = text.IndexOf("<!--", at + 4, StringComparison.Ordinal)) opens++;
+        for (int at = text.IndexOf("-->", StringComparison.Ordinal); at >= 0; at = text.IndexOf("-->", at + 3, StringComparison.Ordinal)) closes++;
+        return Math.Min(opens, 0xFFFF) | (Math.Min(closes, 0x7FFF) << 16);
+    }
+
     internal static string HtmlEscapeCellText(string value) {
         if (string.IsNullOrEmpty(value)) return value;
         if (value.IndexOf('&') < 0 && value.IndexOf('<') < 0 && value.IndexOf('>') < 0) return value;
@@ -1563,6 +1574,8 @@ internal static partial class MarkdownLivePreview {
         DocumentLine htmlTableChangeOpener;
         bool htmlTableChangeKnown;
         bool htmlTableChangeTag;
+        // HtmlTableModel.CommentDelimiters summed over the changed lines before the edit (-1 = not read).
+        int htmlTableChangeComments = -1;
 
         internal int HtmlTableBlockCount { get { return htmlTables == null ? 0 : htmlTables.Count; } }
         internal int HtmlTableFoldCount {
@@ -1679,9 +1692,11 @@ internal static partial class MarkdownLivePreview {
             }
         }
 
-        bool HtmlTableTagLine(DocumentLine line) {
-            if (line == null || line.Length < 6 || line.Length > HtmlTableRender.SourceLimit) return false;
+        // A table opener or closer on `line`; also adds the line's comment delimiters to `comments`.
+        bool HtmlTableTagLine(DocumentLine line, ref int comments) {
+            if (line == null || line.Length < 3 || line.Length > HtmlTableRender.SourceLimit) return false;
             string text = line.Length <= ParseLimit ? ShortText(Document, line) : Document.GetText(line);
+            comments += HtmlTableModel.CommentDelimiters(text);
             return HtmlTableModel.IsTableOpener(text) || HtmlTableModel.ContainsTableClose(text);
         }
 
@@ -1691,6 +1706,7 @@ internal static partial class MarkdownLivePreview {
             htmlTableChangeOpener = null;
             htmlTableChangeKnown = false;
             htmlTableChangeTag = false;
+            htmlTableChangeComments = -1;
             if (!blocks.SawHtmlTableOpener && htmlTables == null) return;
             int prevNum = first.LineNumber - 1;
             if (prevNum >= 1 && blocks.IsKnown(prevNum)) {
@@ -1703,10 +1719,12 @@ internal static partial class MarkdownLivePreview {
                 if (last.LineNumber - first.LineNumber > HtmlTableBoundaryLines) {
                     htmlTableChangeTag = true;
                 } else {
+                    int comments = 0;
                     for (DocumentLine line = first; line != null; line = line.NextLine) {
-                        if (HtmlTableTagLine(line)) { htmlTableChangeTag = true; break; }
+                        if (HtmlTableTagLine(line, ref comments)) { htmlTableChangeTag = true; break; }
                         if (Object.ReferenceEquals(line, last)) break;
                     }
+                    if (!htmlTableChangeTag) htmlTableChangeComments = comments;
                 }
             }
         }
@@ -1715,13 +1733,19 @@ internal static partial class MarkdownLivePreview {
             DocumentLine opener = htmlTableChangeOpener;
             bool known = htmlTableChangeKnown;
             bool tag = htmlTableChangeTag;
+            int commentsBefore = htmlTableChangeComments;
             htmlTableChangeOpener = null;
             htmlTableChangeKnown = false;
             htmlTableChangeTag = false;
+            htmlTableChangeComments = -1;
             if (edited == null || (!blocks.SawHtmlTableOpener && htmlTables == null)) return null;
             if (opener != null && !HtmlTableAlive(opener)) opener = null;
             if (opener == null) {
                 if (!tag) tag = IsHtmlTableTagRange(Document, edited.LineNumber, lastNumber, HtmlTableBoundaryLines);
+                // A comment delimiter typed or removed (no table tag in sight) can hide or reveal the
+                // </table> an opener above is waiting for, so that opener is looked for as well. Plain
+                // typing on a comment line keeps the count and walks nothing.
+                if (!tag && commentsBefore >= 0 && HtmlCommentDelimiters(Document, edited.LineNumber, lastNumber) != commentsBefore) tag = true;
                 if (known && !tag) return null;
                 if (!tag && htmlTables != null) {
                     int num = edited.LineNumber;
@@ -1736,7 +1760,7 @@ internal static partial class MarkdownLivePreview {
                         }
                     }
                 }
-                if (opener == null && tag) opener = FindHtmlTableOpenerAbove(Document, edited, blocks, null);
+                if (opener == null && tag) opener = FindHtmlTableOpenerAbove(Document, edited, lastNumber, blocks, null);
             }
             if (opener == null) return null;
             blocks.Invalidate(opener.LineNumber);
@@ -1796,6 +1820,7 @@ internal static partial class MarkdownLivePreview {
             htmlTableChangeOpener = null;
             htmlTableChangeKnown = false;
             htmlTableChangeTag = false;
+            htmlTableChangeComments = -1;
         }
 
         void HtmlTableRebuilt() {
@@ -1816,6 +1841,7 @@ internal static partial class MarkdownLivePreview {
             htmlTableChangeOpener = null;
             htmlTableChangeKnown = false;
             htmlTableChangeTag = false;
+            htmlTableChangeComments = -1;
         }
 
         void HtmlTableKick(bool restart) {

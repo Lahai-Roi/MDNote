@@ -147,6 +147,17 @@ internal static class MarkdownStructuralInputProbe {
                 if (sequenceDetail != null) report.Append(": ").Append(sequenceDetail);
                 report.Append('\n');
             }
+            cases++;
+            if (RunHtmlCommentReopenChecks(out sequenceDetail)) {
+                passed++;
+                report.Append("PASS sequence --> closing a <table><!-- comment re-reads the opener above a one-line table\n");
+            } else {
+                failed++;
+                all = false;
+                report.Append("FAIL sequence --> closing a <table><!-- comment re-reads the opener above a one-line table");
+                if (sequenceDetail != null) report.Append(": ").Append(sequenceDetail);
+                report.Append('\n');
+            }
             if (extra != null) {
                 report.Append("\n## Live view list autoformat\n");
                 Action<string, bool, string> extraCheck = delegate(string name, bool ok, string detail) {
@@ -238,6 +249,16 @@ internal static class MarkdownStructuralInputProbe {
     static Func<TextDocument, int, int, CommandResult> TabKey(bool shift) {
         return delegate(TextDocument document, int start, int length) {
             return MarkdownStructuralInput.Tab(document, start, length, shift);
+        };
+    }
+
+    // Tab whose answer must be the swallowed one (no move for the live host to normalise): any
+    // other answer reads as null, which fails a case that expects a result.
+    static Func<TextDocument, int, int, CommandResult> SwallowedTabKey(bool shift) {
+        return delegate(TextDocument document, int start, int length) {
+            bool swallowed;
+            CommandResult result = MarkdownStructuralInput.Tab(document, start, length, shift, out swallowed);
+            return swallowed ? result : null;
         };
     }
 
@@ -871,6 +892,52 @@ internal static class MarkdownStructuralInputProbe {
         return true;
     }
 
+    // 2.6.0 leftover 4 (Opus review #4), detached DetachedBlockCache path: line 1 "<table><!--" opens
+    // a comment no line closes, so it is no table and line 2 reads as a one-line table. Typing "-->"
+    // on line 3 closes the comment, line 4's </table> now closes line 1's block, and line 2 is inside
+    // it. The edit has no table tag, and the backward walk used to stop at line 2.
+    static bool RunHtmlCommentReopenChecks(out string detail) {
+        TextDocument document = new TextDocument("<table><!--\n<table><tr><td>x</td></tr></table>\nx\n</table>\nafter");
+        MarkdownLivePreview.LineBlockInfo before2 = MarkdownLivePreview.BlockAt(document, document.GetLineByNumber(2));
+        MarkdownLivePreview.LineBlockInfo before1 = MarkdownLivePreview.BlockAt(document, document.GetLineByNumber(1));
+        if (before1.After.HtmlTable != 0 || !before2.After.HtmlTableOne) {
+            detail = "setup: line1 after=" + before1.After.HtmlTable + " line2 one=" + before2.After.HtmlTableOne;
+            return false;
+        }
+        DocumentLine third = document.GetLineByNumber(3);
+        document.Insert(third.EndOffset, "-->");
+        MarkdownLivePreview.LineBlockInfo after1 = MarkdownLivePreview.BlockAt(document, document.GetLineByNumber(1));
+        MarkdownLivePreview.LineBlockInfo after2 = MarkdownLivePreview.BlockAt(document, document.GetLineByNumber(2));
+        MarkdownLivePreview.LineBlockInfo after5 = MarkdownLivePreview.BlockAt(document, document.GetLineByNumber(5));
+        if (after1.After.HtmlTable != 3 || after2.Before.HtmlTable <= 0 || after2.After.HtmlTableOne || after5.InHtmlTable) {
+            detail = "after typing -->: line1 after=" + after1.After.HtmlTable + " line2 before=" + after2.Before.HtmlTable
+                + " one=" + after2.After.HtmlTableOne + " line5 in=" + after5.InHtmlTable;
+            return false;
+        }
+        // Removing the "-->" again leaves line 1 unclosed and line 2 a one-line table once more.
+        third = document.GetLineByNumber(3);
+        document.Remove(third.EndOffset - 3, 3);
+        MarkdownLivePreview.LineBlockInfo undo1 = MarkdownLivePreview.BlockAt(document, document.GetLineByNumber(1));
+        MarkdownLivePreview.LineBlockInfo undo2 = MarkdownLivePreview.BlockAt(document, document.GetLineByNumber(2));
+        if (undo1.After.HtmlTable != 0 || !undo2.After.HtmlTableOne) {
+            detail = "after removing -->: line1 after=" + undo1.After.HtmlTable + " line2 one=" + undo2.After.HtmlTableOne;
+            return false;
+        }
+        // Plain typing on a comment line keeps the delimiter count and reads no line above.
+        TextDocument quiet = new TextDocument("<table><tr><td>a</td></tr></table>\ntext <!-- note --> more\ntail");
+        MarkdownLivePreview.BlockAt(quiet, quiet.GetLineByNumber(3));
+        long walks = HtmlTableRender.DiagInvalidateWalks;
+        DocumentLine noteLine = quiet.GetLineByNumber(2);
+        quiet.Insert(noteLine.EndOffset, "!");
+        MarkdownLivePreview.BlockAt(quiet, quiet.GetLineByNumber(3));
+        if (HtmlTableRender.DiagInvalidateWalks != walks) {
+            detail = "typing on a comment line walked " + (HtmlTableRender.DiagInvalidateWalks - walks) + " line(s)";
+            return false;
+        }
+        detail = null;
+        return true;
+    }
+
     static List<InputCase> BuildCases() {
         List<InputCase> cases = new List<InputCase>();
 
@@ -1389,15 +1456,26 @@ internal static class MarkdownStructuralInputProbe {
         AddNoEdits(cases, "tab multi row selection moves to the next row",
             "| a | b |\n|---|---|\n| «1 | 2» |\n| 3 | 4 |",
             "| a | b |\n|---|---|\n| 1 | 2 |\n| «3» | 4 |", TabKey(false));
+        // A selection that crosses the table from outside is swallowed: no edit, no move, and the
+        // selection stays exactly as it was (Sol r2 #4). SwallowedTabKey also requires the swallowed
+        // flag, the answer the live host returns untouched.
         AddNoEdits(cases, "tab selection covering a table writes nothing",
             "«head\n| a | b |\n| --- | --- |\n| 1 | 2 |\ntail»",
-            "head\n| a | b |\n| --- | --- |\n| 1 | 2 |\ntail‸", TabKey(false));
+            "«head\n| a | b |\n| --- | --- |\n| 1 | 2 |\ntail»", SwallowedTabKey(false));
         // A selection that starts outside the table and ends in its last cell never appends a
         // row: the append belongs to the caret or to a selection inside that cell, so this key
-        // writes nothing and only collapses onto its own anchor (the selection end for Tab).
+        // writes nothing and keeps the selection.
         AddNoEdits(cases, "tab selection from a paragraph into the last cell does not append",
             "«hello\n| a | b |\n| --- | --- |\n| c | d» |",
-            "hello\n| a | b |\n| --- | --- |\n| c | d‸ |", TabKey(false));
+            "«hello\n| a | b |\n| --- | --- |\n| c | d» |", SwallowedTabKey(false));
+        // Sol r2 #4: Ctrl+A over a paragraph, a $$ block and a table that ends the document right
+        // after its last "|" (no final newline). Both keys are swallowed with the selection kept.
+        AddNoEdits(cases, "tab select all over a table ending the document is swallowed",
+            "«para\n\n$$\nx\n$$\n\n| a | b |\n| --- | --- |\n| 1 | 2 |»",
+            "«para\n\n$$\nx\n$$\n\n| a | b |\n| --- | --- |\n| 1 | 2 |»", SwallowedTabKey(false));
+        AddNoEdits(cases, "shift tab select all over a table ending the document is swallowed",
+            "«para\n\n$$\nx\n$$\n\n| a | b |\n| --- | --- |\n| 1 | 2 |»",
+            "«para\n\n$$\nx\n$$\n\n| a | b |\n| --- | --- |\n| 1 | 2 |»", SwallowedTabKey(true));
         // Under GFM, an escaped "\|" is cell text (not a separator), so Tab lands on the next real
         // cell; an unescaped pipe inside a `code` span still splits cells, so Tab lands on the
         // split second cell.
@@ -1438,8 +1516,8 @@ internal static class MarkdownStructuralInputProbe {
         AddNoEdits(cases, "tab in the last cell of a header-only delimiter row stays",
             "| a | b |\n|---|---‸|",
             "| a | b |\n|---|---‸|", TabKey(false));
-        // A selection that cannot move rests on the key's own anchor: the selection start for
-        // Shift+Tab (the selection end stays the Tab anchor above).
+        // A selection inside the table that cannot move rests on the key's own anchor: the
+        // selection start for Shift+Tab (the selection end for Tab).
         AddNoEdits(cases, "shift tab selection at the table start collapses to its start",
             "| «a» | b |\n|---|---|",
             "| ‸a | b |\n|---|---|", TabKey(true));
@@ -1490,11 +1568,159 @@ internal static class MarkdownStructuralInputProbe {
         // before the caret, indentation included).
         Add(cases, "autoformat declines an indented marker", "  *‸", null, AutoFormatKey());
 
+        // 2.6.0 leftover 1: the keys treat every verbatim block (front matter, <pre>, $$, HTML
+        // table) like a fence: no list continuation, marker removal, indent or autoformat there.
+        Add(cases, "verbatim: enter in front matter repeats only the indentation",
+            "---\n  - a‸\n---\n\nbody", "---\n  - a\n  ‸\n---\n\nbody", EnterKey());
+        Add(cases, "verbatim: enter in <pre> does not continue a list",
+            "<pre>\n- a‸\n</pre>", "<pre>\n- a\n‸\n</pre>", EnterKey());
+        Add(cases, "verbatim: enter in $$ does not continue a list",
+            "$$\n- a‸\n$$", "$$\n- a\n‸\n$$", EnterKey());
+        Add(cases, "verbatim: backspace after a marker in front matter is a plain delete",
+            "---\n- ‸a\n---\n\nbody", null, BackspaceKey());
+        Add(cases, "verbatim: tab on a front matter list line is a plain tab",
+            "---\n- ‸a\n---\n\nbody", null, TabKey(false));
+        // 2.6.1 regression: a selection from a table into a verbatim block (or back) must never
+        // reach the editor's TabForward, which indents every selected line and breaks the rows.
+        // The table is structure, so the key writes nothing and keeps the selection (Sol r2 #4).
+        AddNoEdits(cases, "verbatim: tab from a table cell into a $$ block writes nothing",
+            "| a | «b |\n| --- | --- |\n| 1 | 2 |\n\n$$\nx»\n$$",
+            "| a | «b |\n| --- | --- |\n| 1 | 2 |\n\n$$\nx»\n$$", SwallowedTabKey(false));
+        AddNoEdits(cases, "verbatim: shift tab from a $$ block into a table cell writes nothing",
+            "$$\n«x\n$$\n\n| a | b |\n| --- | --- |\n| 1 | 2» |",
+            "$$\n«x\n$$\n\n| a | b |\n| --- | --- |\n| 1 | 2» |", SwallowedTabKey(true));
+        AddNoEdits(cases, "verbatim: tab from a table cell into a fenced block writes nothing",
+            "| a | «b |\n| --- | --- |\n| 1 | 2 |\n\n```\ncode»\n```",
+            "| a | «b |\n| --- | --- |\n| 1 | 2 |\n\n```\ncode»\n```", SwallowedTabKey(false));
+        // Verbatim and ordinary lines without a table: swallowed too, so the opener keeps its column.
+        AddNoEdits(cases, "verbatim: tab from a paragraph into a $$ block writes nothing",
+            "«para\n\n$$\nx»\n$$", "«para\n\n$$\nx»\n$$", SwallowedTabKey(false));
+        AddNoEdits(cases, "verbatim: shift tab from a $$ block into a paragraph writes nothing",
+            "$$\n«x\n$$\npara»", "$$\n«x\n$$\npara»", SwallowedTabKey(true));
+        // Unchanged: a selection wholly inside a verbatim block (even one that holds a sample
+        // table) and a paragraph-only selection still go to the editor's own indent.
+        Add(cases, "verbatim: tab over lines inside a $$ block is a plain tab",
+            "$$\n«x\ny»\n$$", null, TabKey(false));
+        Add(cases, "verbatim: tab over a sample table inside a fence is a plain tab",
+            "```\n«x\n| a | b |\n| --- | --- |\n| 1 | 2 |»\n```", null, TabKey(false));
+        Add(cases, "tab over paragraph lines is a plain tab", "«one\ntwo»", null, TabKey(false));
+        Add(cases, "verbatim: autoformat declines inside <pre>",
+            "<pre>\n*‸\n</pre>", null, AutoFormatKey());
+        Add(cases, "verbatim: autoformat declines inside an HTML table block",
+            "<table>\n*‸\n</table>", null, AutoFormatKey());
+
         return cases;
     }
 }
 public partial class MainWindow {
-    internal static int VerifyStructuralInput(string outDir) { return MarkdownStructuralInputProbe.Run(outDir, delegate(Action<string,bool,string> check) { LiveAutoFormatProbe.Run(outDir, check); LiveTableSpaceProbe.Run(outDir, check); }); }
+    internal static int VerifyStructuralInput(string outDir) { return MarkdownStructuralInputProbe.Run(outDir, delegate(Action<string,bool,string> check) { LiveAutoFormatProbe.Run(outDir, check); LiveTableSpaceProbe.Run(outDir, check); LiveTabStayProbe.Run(check); }); }
+    // Sol r2 #4, end to end on the live surface: Tab / Shift+Tab over a selection that crosses a
+    // table from outside goes through SourceTab (the key handler's path) and must leave the
+    // document TEXT and the selection exactly as they were - the host's cell normalisation used to
+    // read the kept anchor as the row-end slot and append a row or jump to the next row. A
+    // selection inside the table that crossed a "|" and ends on the last row's trailing-pipe slot
+    // must not take the caret's row append either.
+    static class LiveTabStayProbe {
+        static MainWindow window;
+        static string view = "";
+
+        internal static void Run(Action<string,bool,string> check) {
+            // Both views: the live view (markers shown) and the basic view (markers hidden).
+            RunView(check, false);
+            RunView(check, true);
+        }
+
+        static void RunView(Action<string,bool,string> check, bool basic) {
+            if (Application.Current == null) new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+            bool old = ProbeDefaults.Live, oldHide = hideMarkers;
+            ProbeDefaults.Live = true; hideMarkers = basic;
+            view = basic ? "basic " : "live ";
+            try {
+                window = new MainWindow { ShowInTaskbar = false, ShowActivated = false, Width = 900, Height = 700 };
+                window.Show(); window.Left = -20000;
+                window.SetMode(true); LongLineBench.Idle();
+                if (!window.LivePreviewAttached || !window.LiveFormat) {
+                    check("live tab stay " + view + "needs the live surface", false, "attached=" + window.LivePreviewAttached + ", live=" + window.LiveFormat);
+                    return;
+                }
+                const string eof = "para\n\n$$\nx\n$$\n\n| a | b |\n| --- | --- |\n| 1 | 2 |";
+                Stay(check, "select all over a table ending the document, Tab", eof, 0, eof.Length, false);
+                Stay(check, "select all over a table ending the document, Shift+Tab", eof, 0, eof.Length, true);
+                const string paragraphTable = "para\n\n| a | b |\n| --- | --- |\n| 1 | 2 |";
+                Stay(check, "paragraph into a table ending the document, Tab", paragraphTable, 0, paragraphTable.Length, false);
+                // The selection ends on an earlier row's trailing-pipe slot: no jump to the next row.
+                const string twoRows = "para\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |";
+                int rowEnd = twoRows.IndexOf("| 1 | 2 |", StringComparison.Ordinal) + "| 1 | 2 |".Length;
+                Stay(check, "paragraph into an earlier row's end, Tab", twoRows, 0, rowEnd, false);
+                Stay(check, "paragraph into an earlier row's end, Shift+Tab", twoRows, 0, rowEnd, true);
+                // Inside the table: "1 | 2 |" of the last row crossed a "|", so Tab adds no row. A
+                // selection inside one table is not swallowed: like every table Tab whose append the
+                // rules refuse, it rests on the key's own anchor (the selection end), so only the
+                // text is compared here.
+                const string inside = "| a | b |\n| --- | --- |\n| 1 | 2 |";
+                int crossStart = inside.LastIndexOf("1", StringComparison.Ordinal);
+                Stay(check, "selection across the last row's pipe to the document end, Tab", inside, crossStart, inside.Length - crossStart, false, -2);
+                // A swallowed Tab keeps the selection object itself (no Select): a backward selection
+                // keeps its caret at the start and a rectangle stays a rectangle - Select rebuilt both
+                // as a forward span. The basic view cannot make a rectangle (Alt+drag is off there).
+                KeepsSelection(check, "backward selection from a paragraph into a table keeps its active end, Tab", paragraphTable, false, false);
+                KeepsSelection(check, "backward selection from a paragraph into a table keeps its active end, Shift+Tab", paragraphTable, false, true);
+                if (!basic) {
+                    KeepsSelection(check, "rectangle from a paragraph into a table stays a rectangle, Tab", paragraphTable, true, false);
+                    KeepsSelection(check, "rectangle from a paragraph into a table stays a rectangle, Shift+Tab", paragraphTable, true, true);
+                }
+            } finally {
+                if (window != null) { try { window.saved = window.text; window.Close(); } catch (Exception) { } window = null; }
+                ProbeDefaults.Live = old; hideMarkers = oldHide;
+            }
+        }
+
+        static void Stay(Action<string,bool,string> check, string name, string markdown, int start, int length, bool shift) {
+            Stay(check, name, markdown, start, length, shift, -1);
+        }
+        // anchor >= 0: the key is not swallowed but rests on that caret (a selection inside one
+        // table whose move or append the rules refuse); -2: it rests on the selection end as the
+        // editor left it after Select; -1: the selection must stay as it was.
+        static void Stay(Action<string,bool,string> check, string name, string markdown, int start, int length, bool shift, int anchor) {
+            window.SetText(markdown); LongLineBench.Idle();
+            window.source.Select(start, length); LongLineBench.Idle();
+            int selectedStart = window.source.SelectionStart, selectedLength = window.source.SelectionLength;
+            bool handled = window.SourceTabPathProbe(shift); LongLineBench.Idle();
+            string after = window.source.Text;
+            if (anchor == -2) anchor = selectedStart + selectedLength;
+            int expectedStart = anchor >= 0 ? anchor : selectedStart, expectedLength = anchor >= 0 ? 0 : selectedLength;
+            bool ok = handled && after == markdown && window.source.SelectionStart == expectedStart && window.source.SelectionLength == expectedLength;
+            check("live tab stay " + view + name, ok,
+                "handled=" + handled + ", selection " + selectedStart + "+" + selectedLength + " -> " + window.source.SelectionStart + "+" + window.source.SelectionLength +
+                ", text=\"" + after.Replace("\r", "\\r").Replace("\n", "\\n") + "\"");
+        }
+        // rectangle: rows 1-5, columns 1-3, from the paragraph down to the last body row (its end
+        // lies inside the table however the drawn rows map the column); otherwise the whole text
+        // selected backward (caret at 0). Both cross the table from outside, so Tab and Shift+Tab
+        // are swallowed.
+        static void KeepsSelection(Action<string,bool,string> check, string name, string markdown, bool rectangle, bool shift) {
+            window.SetText(markdown); LongLineBench.Idle();
+            var area = window.source.TextArea;
+            if (rectangle) {
+                area.Selection = new ICSharpCode.AvalonEdit.Editing.RectangleSelection(area, new ICSharpCode.AvalonEdit.TextViewPosition(1, 1), new ICSharpCode.AvalonEdit.TextViewPosition(5, 3));
+            } else {
+                area.Caret.Offset = 0;
+                area.Selection = ICSharpCode.AvalonEdit.Editing.Selection.Create(area, markdown.Length, 0);
+            }
+            LongLineBench.Idle();
+            Type before = area.Selection.GetType();
+            int selectedStart = window.source.SelectionStart, selectedLength = window.source.SelectionLength, caret = area.Caret.Offset;
+            bool shaped = rectangle ? before == typeof(ICSharpCode.AvalonEdit.Editing.RectangleSelection) && window.MultiRowRectangle() : caret == 0 && selectedLength == markdown.Length;
+            bool handled = window.SourceTabPathProbe(shift); LongLineBench.Idle();
+            string after = window.source.Text;
+            bool ok = shaped && handled && after == markdown && area.Selection.GetType() == before &&
+                window.source.SelectionStart == selectedStart && window.source.SelectionLength == selectedLength && area.Caret.Offset == caret;
+            check("live tab stay " + view + name, ok,
+                "shaped=" + shaped + ", handled=" + handled + ", type " + before.Name + " -> " + area.Selection.GetType().Name +
+                ", selection " + selectedStart + "+" + selectedLength + " -> " + window.source.SelectionStart + "+" + window.source.SelectionLength +
+                ", caret " + caret + " -> " + area.Caret.Offset + ", text=\"" + after.Replace("\r", "\\r").Replace("\n", "\\n") + "\"");
+        }
+    }
     // Live view: the same automatic list conversion on the source surface, end to end.
     // TextEntering is driven through PerformTextInput (the path a real keystroke takes), so the
     // cases cover the wiring in LiveMarkdownCommands plus the app undo history: one Ctrl+Z has to

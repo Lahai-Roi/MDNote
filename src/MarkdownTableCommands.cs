@@ -1584,7 +1584,7 @@ internal static class MarkdownTableCommands {
             int endProbe = selectionEnd > selectionStart ? selectionEnd - 1 : selectionEnd;
             DocumentLine endTouchedLine = document.GetLineByOffset(endProbe);
             MarkdownLivePreview.LineBlockInfo endBlock = MarkdownLivePreview.BlockAt(document, endTouchedLine, false, MaxExpandLines);
-            if (endBlock.InFrontMatter || endBlock.InFence) return null;
+            if (endBlock.IsVerbatim) return null;
             int endFirst, endLast;
             if (FindTable(document, endProbe, out endFirst, out endLast) && endFirst != firstLine) return null;
             int anchor;
@@ -1621,7 +1621,7 @@ internal static class MarkdownTableCommands {
         }
         DocumentLine firstParaLine = document.GetLineByOffset(selectionStart);
         MarkdownLivePreview.LineBlockInfo startBlock = MarkdownLivePreview.BlockAt(document, firstParaLine, false, MaxExpandLines);
-        if (startBlock.InFrontMatter || startBlock.InFence) return null;
+        if (startBlock.IsVerbatim) return null;
         DocumentLine prevLine = headerRow.PreviousLine;
         if (prevLine == null) return null;
         CommandResult boundaryResult = new CommandResult();

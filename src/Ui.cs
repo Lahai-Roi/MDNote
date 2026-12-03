@@ -127,13 +127,15 @@ internal static class Ui {
  <Style TargetType='CheckBox'><Setter Property='Foreground' Value='{DynamicResource Ink}'/><Setter Property='VerticalContentAlignment' Value='Center'/>
   <Setter Property='Template'><Setter.Value><ControlTemplate TargetType='CheckBox'>
    <Grid Background='Transparent'><Grid.ColumnDefinitions><ColumnDefinition Width='Auto'/><ColumnDefinition Width='*'/></Grid.ColumnDefinitions>
-    <Border x:Name='Box' Width='15' Height='15' CornerRadius='3' BorderThickness='1.5' BorderBrush='{DynamicResource CheckLine}' Background='Transparent' VerticalAlignment='Center'><Path x:Name='Mark' Data='M2.4,6.1 L4.9,8.6 L9.6,3.4' Stroke='{DynamicResource CheckMark}' StrokeThickness='1.9' StrokeStartLineCap='Round' StrokeEndLineCap='Round' StrokeLineJoin='Round' Visibility='Collapsed'/></Border>
+    <Border x:Name='Box' Width='15' Height='15' CornerRadius='3' BorderThickness='1.5' BorderBrush='{DynamicResource CheckLine}' Background='Transparent' VerticalAlignment='Center'><Path x:Name='Mark' Data='M2.08,5.56 L4.58,8.06 L9.28,2.86' Stroke='{DynamicResource CheckMark}' StrokeThickness='1.9' StrokeStartLineCap='Round' StrokeEndLineCap='Round' StrokeLineJoin='Round' Visibility='Collapsed'/></Border>
     <ContentPresenter x:Name='Label' Grid.Column='1' Margin='6,0,0,0' VerticalAlignment='{TemplateBinding VerticalContentAlignment}' RecognizesAccessKey='True'/>
    </Grid>
    <ControlTemplate.Triggers>
-    <Trigger Property='IsChecked' Value='True'><Setter TargetName='Box' Property='Background' Value='{DynamicResource CheckOn}'/><Setter TargetName='Box' Property='BorderBrush' Value='{DynamicResource CheckOn}'/><Setter TargetName='Mark' Property='Visibility' Value='Visible'/></Trigger>
     <Trigger Property='HasContent' Value='False'><Setter TargetName='Label' Property='Visibility' Value='Collapsed'/></Trigger>
     <Trigger Property='IsMouseOver' Value='True'><Setter TargetName='Box' Property='BorderBrush' Value='{DynamicResource Accent}'/></Trigger>
+    <!-- 12-03 user test (no light ring when checked): the checked box is one fill with no stroke; a separate border and fill
+         left a light seam between them once the box is scaled to 13-14 px. Padding keeps the mark where the 1.5 px border had it. -->
+    <Trigger Property='IsChecked' Value='True'><Setter TargetName='Box' Property='Background' Value='{DynamicResource CheckOn}'/><Setter TargetName='Box' Property='BorderThickness' Value='0'/><Setter TargetName='Box' Property='Padding' Value='1.5'/><Setter TargetName='Mark' Property='Visibility' Value='Visible'/></Trigger>
     <Trigger Property='IsEnabled' Value='False'><Setter Property='Opacity' Value='0.5'/></Trigger>
    </ControlTemplate.Triggers>
   </ControlTemplate></Setter.Value></Setter>

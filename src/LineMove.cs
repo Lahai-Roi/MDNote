@@ -213,8 +213,9 @@ internal static class LineMoveCommands {
         return MarkdownLivePreview.BlockAt(document, line, includePair, MarkdownLivePreview.CommandBlockScanLimit);
     }
 
+    // The shared verbatim rule (also counts the <pre> / </pre> tag lines as literal).
     static bool IsLiteralBlock(MarkdownLivePreview.LineBlockInfo info) {
-        return info.InFence || info.InFrontMatter || info.InHtmlPre || info.InHtmlTable || info.InMath;
+        return info.IsVerbatim;
     }
 
     // True when the table that holds `line` goes on below it (or is too long to read): the block that ends at

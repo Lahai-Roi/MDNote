@@ -1994,10 +1994,12 @@ internal static class LiveLayoutProbeRunner {
             if (basicMarker != null) {
                 markers &= marker != null && Math.Abs(marker.X-basicMarker.X)<=2;
                 if (item.Text.StartsWith("Number", StringComparison.Ordinal)) {
-                    // The editor's own numbers: every live number starts at one left x (11-01 user: every
-                    // marker starts at the same left x of its slot, MarkdownLivePreview.MarkerLeadEm).
+                    // The editor's own numbers: every live number ends at one right x (12-03 user: numbers are
+                    // right-aligned on the shared centre axis, MarkdownLivePreview.AxisFromText; ink.Right is the glyph
+                    // advance edge, equal for every label because they all end in the same "."). The axis
+                    // centring itself (bullet / "1." / task box) is asserted by IndentWidthProbe.CenterCase.
                     if (marker==null) numbers=false;
-                    else { if (right>=0) numbers &= Math.Abs(right-marker.X)<=1; right=marker.X; }
+                    else { if (right>=0) numbers &= Math.Abs(right-marker.Right)<=1; right=marker.Right; }
                 }
             }
             report.Append("LIVE ").Append(key).Append(' ').Append(item.Text).Append(" x=").Append(N(x)).Append(" marker=").Append(marker==null ? "missing" : marker.Text+"@"+N(marker.X)+"/"+N(marker.Right))
@@ -2006,7 +2008,7 @@ internal static class LiveLayoutProbeRunner {
         Check(key + " list text x vs basic", text, "live vs basic editor view, tolerance 2px");
         Check(key + " list marker x vs basic", markers, "live vs basic editor view, tolerance 2px");
         Check(key + " same disc at every depth", discs, "three levels");
-        Check(key + " shared number left edge", numbers && right>=0, "1..12 and caret on item 1");
+        Check(key + " shared number right edge", numbers && right>=0, "1..12 and caret on item 1");
     }
     static void CheckTables(string key, SourceEditor editor, MarkdownLivePreview.Session session) {
         bool bounded=true, shared=true, last=true, fits=true; double[] boundaries=null; int checkedRuns=0, rows=0;

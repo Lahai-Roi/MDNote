@@ -1920,6 +1920,45 @@ static class HtmlTableProbe {
         Check("oneline-export-print",
             exportOk && exportTrailingOk && printOk && !printTrailingHasTable,
             "export=" + exportOk + " exportTrail=" + exportTrailingOk + " print=" + printOk + " printTrailTable=" + printTrailingHasTable);
+        Issue1SampleCase();
+    }
+
+    // GitHub issue #1's exact one-line sample: rowspan/colspan header and bare "<0.05" / ">0.50" cell text.
+    static void Issue1SampleCase() {
+        const string sample = "<table><tr><td rowspan=\"2\">平均气水比<br>主管长度(m)</td><td colspan=\"4\">沿主管长度的人员密度(人/m)</td></tr><tr><td><0.05</td><td>0.10</td><td>0.20</td><td>>0.50</td></tr><tr><td>500</td><td>3.5～7.0</td><td>3.0～6.0</td><td>2.5～5.0</td><td>2.0～5.0</td></tr><tr><td>1000</td><td>4.0～8.0</td><td>3.5～7.0</td><td>3.0～6.0</td><td>2.5～5.0</td></tr><tr><td>1500</td><td>5.0～9.0</td><td>4.0～8.0</td><td>3.5～7.0</td><td>3.0～6.0</td></tr><tr><td>2000</td><td>6.0～10.0</td><td>5.0～9.0</td><td>4.0～8.0</td><td>3.5～7.0</td></tr></table>";
+        for (int m = 0; m < 2; m++) {
+            bool hide = m == 0;
+            string mode = hide ? "basic" : "live";
+            using (Env env = Open("앞\n\n" + sample + "\n\n뒤\n", hide, false, 900)) {
+                Caret(env, 5, 1);
+                HtmlTableElement elem = TableElem(env, 3);
+                HtmlTableVisibleMap map;
+                bool mapOk = env.Session.HtmlTableTryBuildVisibleMap(env.Editor.Document.GetLineByNumber(3), out map) &&
+                    map != null && map.Model != null;
+                string detail = "elem=" + (elem != null) + " map=" + mapOk;
+                bool cellsOk = false;
+                if (mapOk) {
+                    detail += " rows=" + map.Model.Rows.Length + " cols=" + map.Model.ColumnCount;
+                    if (map.Model.Rows.Length == 6 && map.Model.ColumnCount == 5 &&
+                        map.Model.Rows[0].Cells.Length == 2 && map.Model.Rows[1].Cells.Length == 4) {
+                        string head = PlainRuns(map.Model.Rows[0].Cells[0].Runs);
+                        string low = PlainRuns(map.Model.Rows[1].Cells[0].Runs);
+                        string high = PlainRuns(map.Model.Rows[1].Cells[3].Runs);
+                        string last = PlainRuns(map.Model.Rows[5].Cells[4].Runs);
+                        detail += " head=" + head + " low=" + low + " high=" + high + " last=" + last;
+                        cellsOk = head.IndexOf("平均气水比", StringComparison.Ordinal) >= 0 &&
+                            head.IndexOf("主管长度(m)", StringComparison.Ordinal) >= 0 &&
+                            low == "<0.05" && high == ">0.50" && last == "3.5～7.0";
+                    }
+                }
+                Check("issue1-sample-" + mode,
+                    elem != null && elem.Layout != null && elem.Layout.Height > 0 && Folded(env, 3, 3) && cellsOk,
+                    detail);
+            }
+        }
+        string exportHtml = HtmlExporter.Convert(sample + "\n", "", Path.Combine(folder, "issue1-export.html"), "ko");
+        Check("issue1-sample-export", CountTableWraps(exportHtml) == 1 && exportHtml.IndexOf("rowspan=\"2\"", StringComparison.Ordinal) >= 0,
+            "wraps=" + CountTableWraps(exportHtml));
     }
 
     static int CountTableWraps(string s) {
