@@ -120,6 +120,8 @@ static class HtmlExportProbe {
         Has("lang-zh",HtmlExporter.Convert("x","","","zh-TW"),"<html lang=\"zh-TW\">");
 
         // ---- inline ----
+        Has("n29-07-emoji-text-runs",HtmlExporter.Convert(":smile: \\:smile: `:smile:` &#58;smile:","",""),
+            "<p>\U0001F604 :smile: <code>:smile:</code> \U0001F604</p>");
         Has("heading-1",html,"<h1 id=\"제목-강조-첫-제목\">제목 <em>강조</em> 첫 제목</h1>");
         Has("heading-2-escaped",html,"<h2 id=\"둘째-제목\">둘째 &lt;제목&gt;</h2>");
         Has("heading-setext",html,"<h1 id=\"setext-제목\">Setext 제목</h1>");
@@ -133,6 +135,8 @@ static class HtmlExportProbe {
         string puaHtml=Norm(HtmlExporter.Convert("\uE000 \uE01F \\*esc\\* `\uE000 \\*` \uFDD0\uE000","","",null));
         Has("pua-e000-preserved",puaHtml,"<p>\uE000 \uE01F *esc* <code>\uE000 \\*</code> \uFDD0\uE000</p>");
         Lacks("pua-e000-not-bang",puaHtml,"<p>!");
+        string codeBackslashHtml=Norm(HtmlExporter.Convert("Use `C:\\Users\\` and **`` a\\`b\\ ``** with \\*text\\*.","","",null));
+        Has("inline-code-backslashes-literal",codeBackslashHtml,"<p>Use <code>C:\\Users\\</code> and <strong><code>a\\`b\\</code></strong> with *text*.</p>");
         // Opus r6 #5: inline <pre>...</pre> inside a paragraph restores protected escapes (keeping backslashes
         // verbatim like line-only <pre> and never leaking U+FDD0 sentinels into HTML output).
         string inlinePreHtml=Norm(HtmlExporter.Convert("foo <pre>a\\*b &amp; <x> \uE000 \uFDD0</pre> bar","","",null));
@@ -144,6 +148,12 @@ static class HtmlExportProbe {
         string singlePreHtml=Norm(HtmlExporter.Convert("<pre>a\\*b &amp; <x> \uE000 \uFDD0</pre>","","",null));
         Has("singleline-pre-escapes",singlePreHtml,"<pre>a\\*b &amp;amp; &lt;x&gt; \uE000 \uFDD0</pre>\n");
         Lacks("singleline-pre-no-sentinel",singlePreHtml,"\uFDD0\uE009");
+        string rawCodeHtml=HtmlExporter.Convert("<code>C:\\</code> <tt>\\*</tt> <samp>\\&amp;</samp> <var>\\_</var>\n\n<pre>C:\\</pre>\n\nBefore <pre>\\* C:\\</pre> after","","",null);
+        Has("raw-html-code-backslashes",rawCodeHtml,"<code>C:\\</code> <tt>\\*</tt> <samp>\\&amp;</samp> <var>\\_</var>","<pre>C:\\</pre>\n","Before <pre>\\* C:\\</pre> after");
+        string labelTickHtml=HtmlExporter.Convert("[link `a](https://example.com) `b\\*c`\n\n[ref `d][id] `e\\*f`\n\n[id]: https://example.com/ref","","",null);
+        Has("link-label-backtick-bounds",labelTickHtml,"<a href=\"https://example.com\">link `a</a> <code>b\\*c</code>","<a href=\"https://example.com/ref\">ref `d</a> <code>e\\*f</code>");
+        Has("link-label-matched-code-and-escaped-bracket",HtmlExporter.Convert("[a\\] `b\\*c`](https://example.com) `d\\*e`","","",null),"<a href=\"https://example.com\">a] <code>b\\*c</code></a> <code>d\\*e</code>");
+        Has("highlight-past-noncloser",HtmlExporter.Convert("==a == b== and == x ==","","",null),"<p><mark>a == b</mark> and == x ==</p>");
         Has("br-token",html,"둘째 줄<br>줄바꿈");
         /* 2.4.0: GitHub-allowed inline tags (<u>, <sup>, <kbd>…) pass through; anything else stays escaped */
         Has("raw-html-escaped",html,"a&lt;b","<u>밑줄</u>","&lt;script&gt;alert(1)&lt;/script&gt;");
@@ -151,13 +161,153 @@ static class HtmlExportProbe {
         Has("link-title",html,"<a href=\"https://example.com/a_(b)\" title=\"제목\">링크</a>");
         Has("autolink",html,"<a href=\"https://auto.example.com\">https://auto.example.com</a>","<a href=\"mailto:me@x.org\">me@x.org</a>");
         Has("reference-link",html,"<a href=\"https://ref.example.com\">참조</a>");
+        string referenceProse=HtmlExporter.Convert("[Note]: this is important\n\n[Note]\n\n[ok]: target.md (valid title)\n\n[ok]","","");
+        Has("r6-reference-prose-and-title",referenceProse,"<p>[Note]: this is important</p>","<p>[Note]</p>","<a href=\"target.md\" title=\"valid title\">ok</a>");
+        Has("inline-flanking-whitespace",HtmlExporter.Convert("** x ** and ~~ y ~~","",""),"<p>** x ** and ~~ y ~~</p>");
+        Has("literal-footnote-like-fragment",HtmlExporter.Convert("[7](#mdnote-footnote-example)","",""),"<a href=\"#mdnote-footnote-example\">7</a>");
+        string referenceHeadingId=AnchorRule.Slug(MainWindow.OutlineLabel("[Label][r]"));
+        Has("resolved-reference-heading-id",HtmlExporter.Convert("[TOC]\n\n# [Label][r]\n\n[r]: /a","",""),"<a href=\"#"+referenceHeadingId+"\">Label</a>","<h1 id=\""+referenceHeadingId+"\"><a href=\"/a\">Label</a></h1>");
+        string nestedRef=HtmlExporter.Convert("See [[1]]\n\n[1]: https://example.com","","");
+        Has("r10-10-nested-shortcut-reference",nestedRef,"See [<a href=\"https://example.com\">1</a>]");
+        string emojiHeading=HtmlExporter.Convert("[TOC]\n\n# :tada: Release\n\n[go](#tada-release)","","");
+        Has("r10-14-emoji-heading-anchor",emojiHeading,"<h1 id=\"tada-release\">\U0001F389 Release</h1>","<a href=\"#tada-release\">go</a>");
+        string htmlHeadings=HtmlExporter.Convert("[TOC]\n\n<h2 align=\"center\">Intro</h2>\n# Next\n#","","");
+        Has("r10-14-html-heading-toc",htmlHeadings,"<h2 id=\"intro\" align=\"center\">Intro</h2>","<a href=\"#intro\">Intro</a>","<a href=\"#next\">Next</a>");
+        Lacks("r10-14-empty-heading-not-in-toc",htmlHeadings,"<li></li>");
+        Lacks("r6-reference-no-false-link",referenceProse,"href=\"this\"");
+        string quoteToc=HtmlExporter.Convert("> [TOC]\n\n[TOC]\n\n# Heading","","");
+        Has("r6-quote-toc-literal",quoteToc,"<blockquote>\n<p>[TOC]</p>\n</blockquote>","<nav class=\"toc\"><ul>\n<li><a href=\"#heading\">Heading</a></li>");
+        string n29Fence=HtmlExporter.Convert("1. First\n\n   ```js\n   x = 1;\n   ```\n\n1. Second","","");
+        Has("n29-08-list-fence-carry",n29Fence,"<li>First<pre><code class=\"language-js\">   x = 1;</code></pre>\n</li>\n<li>Second</li>");
+        Check("n29-08-list-fence-single-list",Count(n29Fence,"<ol>")==1&&Count(n29Fence,"<ol start=")==0,n29Fence);
+        string n29Outside=HtmlExporter.Convert("1. First\n\n```js\nx = 1;\n```\n\n1. Second","","");
+        Check("n29-08-unindented-fence-restarts",Count(n29Outside,"<ol>")==2,n29Outside);
+        string n29Math=HtmlExporter.Convert("1. First\n\n   $$\n   x\n   $$\n\n1. Second","","");
+        Has("n29-08-list-math-carry",n29Math,"<li>First<pre><code class=\"language-math\">   x</code></pre>\n</li>\n<li>Second</li>");
+        Check("n29-08-list-math-single-list",Count(n29Math,"<ol>")==1&&Count(n29Math,"<ol start=")==0,n29Math);
+        string r44OneLineMath=HtmlExporter.Convert("1. First\n\n   $$x^2$$\n\n2. Second","","");
+        Check("r44-02-list-oneline-math-single-list",Count(r44OneLineMath,"<ol>")==1&&Count(r44OneLineMath,"<ol start=")==0&&r44OneLineMath.Contains("<code class=\"language-math\">x^2</code>"),r44OneLineMath);
+        string r44BulletXLink=HtmlExporter.Convert("- [X](https://x.com)","","");
+        Check("r44-01-bullet-x-link-not-task",r44BulletXLink.Contains("<li><a href=\"https://x.com\">X</a></li>")&&!r44BulletXLink.Contains("checkbox"),r44BulletXLink);
+        string r44DetailsOneLine=HtmlExporter.Convert("<details><summary>제목</summary>\n\n내용\n</details>","","");
+        Has("r44-03-details-summary-same-line",r44DetailsOneLine,"<details><summary>제목</summary>","<p>내용</p>","</details>");
+        Has("r6-list-carries-over-table",HtmlExporter.Convert("1. a\n| h |\n| --- |\n1. b","",""),"</table></div>\n<ol start=\"2\">\n<li>b</li>");
+        Has("r6-list-gap-before-table-resets",HtmlExporter.Convert("1. a\n\n| h |\n| --- |\n1. b","",""),"</table></div>\n<ol>\n<li>b</li>");
+        string looseOrdered=Norm(HtmlExporter.Convert("1. 첫째\n2. 둘째\n\n9. 셋째","",""));
+        Has("r28-list-source-number-after-blank",looseOrdered,"<ol>\n<li>첫째</li>\n<li>둘째</li>\n<li>셋째</li>\n</ol>");
+        string ownedTable=Norm(HtmlExporter.Convert("1. a\n   1. b\n\n      | h |\n      | --- |\n      > note\n   9. c\n9. d","",""));
+        Has("r28-nested-list-owns-table-and-quote",ownedTable,"<li>a\n<ol>\n<li>b<div class=\"table-wrap\">","</table></div>\n<blockquote>\n<p>note</p>\n</blockquote>\n</li>\n<li>c</li>\n</ol></li>\n<li>d</li>");
+        Has("r28-numbering-does-not-cross-quote",Norm(HtmlExporter.Convert("> 5. in quote\n9. outside","","")),"</blockquote>\n<ol start=\"9\">\n<li>outside</li>");
+        string boundedPre=Norm(HtmlExporter.Convert("<pre>\n"+String.Concat(System.Linq.Enumerable.Repeat("raw\n",MarkdownLivePreview.HtmlLineLimit))+"after\n===","",""));
+        Has("r28-pre-expiry-resumes-heading",boundedPre,"raw\n</pre>\n<h1 id=\"after\">after</h1>");
+        string angleRefHtml=HtmlExporter.Convert("[doc][r]\n![pic][img]\n\n[r]: <my notes).md>\n[img]: <my photo.png>","C:\\docs\\notes.md","C:\\docs\\notes.html",null);
+        Has("reference-angle-destinations",angleRefHtml,"<a href=\"my notes).md\">doc</a>","<img src=\"my%20photo.png\" alt=\"pic\">");
+        string refImageHtml=HtmlExporter.Convert("![alt][logo] ![logo][] ![logo]\n\n[![logo]](https://example.com/)\n\n![*draft*][missing] ![icon][click](https://example.com/)\n\n[foo][bar\n\n[logo]: logo.png \"Logo title\"\n[foo]: /foo","","");
+        const string logoImage="<img src=\"logo.png\" alt=\"logo\" title=\"Logo title\">";
+        Has("r21-reference-image-resolved",refImageHtml,"<p><img src=\"logo.png\" alt=\"alt\" title=\"Logo title\"> "+logoImage+" "+logoImage+"</p>",
+            "<p><a href=\"https://example.com/\">"+logoImage+"</a></p>");
+        Has("r21-reference-image-fallback",refImageHtml,"<p>![<em>draft</em>][missing] ![icon]<a href=\"https://example.com/\">click</a></p>","<p>[foo][bar</p>");
         Has("javascript-link-dropped",html,"</a> x<br>\n<img");   // the label stays as plain text
         Lacks("javascript-link-no-href",html,"href=\"javascript");
         Has("math-plain",html,"$a&lt;b$","$$x^2$$","$x_1 + y_2$");
+        Has("r8-math-literal",HtmlExporter.Convert("$\\{a\\} \\|x\\| 100\\% &amp; :smile:$","",""),"$\\{a\\} \\|x\\| 100\\% &amp;amp; :smile:$");
+        Has("r8-reference-escaped-title",HtmlExporter.Convert("[docs][r]\n\n[r]: https://example.com \"Say \\\"hi\\\"\"","",""),"<a href=\"https://example.com\" title=\"Say &quot;hi&quot;\">docs</a>");
+        string noteSource="First[^n] again[^n] and [link][r].\n\n[^n]: Note body\n\n[r]: https://example.org";
+        string noteHtml=HtmlExporter.Convert(noteSource,"","");
+        Has("s9-footnote-targets",noteHtml,"<sup><a href=\"#fn-1\" id=\"fnref-1\">1</a></sup>","<p class=\"footnote\" id=\"fn-1\"><a href=\"#fnref-1\">1.</a> Note body</p>","<a href=\"https://example.org\">link</a>");
+        Check("s9-footnote-first-reference-id-unique",Count(noteHtml,"id=\"fnref-1\"")==1&&Count(noteHtml,"href=\"#fn-1\"")==2,null);
+        Has("n29-02-quoted-reference",HtmlExporter.Convert("> [source]: https://example.com/a","",""),
+            "<blockquote>\n<p>[source]: https://example.com/a</p>\n</blockquote>");
+        string n29Links=HtmlExporter.Convert("[id]: https://example.com/a\n\n[id]: https://example.com/b","","");
+        Has("n29-02-duplicate-link-definition",n29Links,"<p><a href=\"https://example.com/a\">id</a>: https://example.com/b</p>");
+        string n29Notes=HtmlExporter.Convert("> [^a]: quoted\n\n[^a]: first\n\n[^a]: second","","");
+        Has("n29-02-quoted-and-duplicate-notes",n29Notes,"<blockquote>\n<p>[^a]: quoted</p>\n</blockquote>",
+            "id=\"fn-1\"><a href=\"#fnref-1\">1.</a> first</p>","[^a]: second</p>");
+        string quotedNote=HtmlExporter.Convert("> [^quoted]: Wrong note\n\n[^n]: Right note\n\nText[^n].","","");
+        Has("s10-quoted-note-correct-target",quotedNote,"<p class=\"footnote\" id=\"fn-1\"><a href=\"#fnref-1\">1.</a> Right note</p>","Text<sup><a href=\"#fn-1\" id=\"fnref-1\">1</a></sup>.");
+        var quotedIds=new HashSet<string>(StringComparer.Ordinal);bool quotedIdsUnique=true;
+        foreach(System.Text.RegularExpressions.Match match in System.Text.RegularExpressions.Regex.Matches(quotedNote,"\\bid=\"([^\"]*)\""))if(!quotedIds.Add(match.Groups[1].Value))quotedIdsUnique=false;
+        Check("s10-quoted-note-unique-id",quotedIdsUnique&&Count(quotedNote,"id=\"fn-1\"")==1&&Count(quotedNote,"id=\"fnref-1\"")==1&&quotedNote.Contains("Wrong note"),quotedNote);
+        string duplicateNote=HtmlExporter.Convert("> [^n]: Quoted duplicate\n\n[^n]: First note\n\n[^n]: Later duplicate\n\nText[^n].","","");
+        Has("s10-note-registered-location",duplicateNote,"id=\"fn-1\"><a href=\"#fnref-1\">1.</a> First note</p>","Quoted duplicate","Later duplicate");
+        Check("s10-note-duplicate-id",Count(duplicateNote,"id=\"fn-1\"")==1&&Count(duplicateNote,"id=\"fnref-1\"")==1,duplicateNote);
+        string spacedRef="[Read more][ docs ]\n\n[docs]: https://example.com/";
+        Has("s10-spaced-reference-html",HtmlExporter.Convert(spacedRef,"",""),"<a href=\"https://example.com/\">Read more</a>");
+        string spacedText=MarkdownPlainText.Convert(spacedRef);
+        Check("s10-spaced-reference-txt",spacedText.Contains("Read more")&&!spacedText.Contains("[ docs ]"),spacedText);
+        Has("s10-spaced-reference-case-and-fallback",HtmlExporter.Convert("[Docs][   ] [label][ dOcS ]\n\n[ docs ]: https://example.com/","",""),"<a href=\"https://example.com/\">Docs</a>","<a href=\"https://example.com/\">label</a>");
+        var spacedPrint=Markdown.ParseForPrint(spacedRef,16,"Malgun Gothic",System.Windows.Media.Brushes.Black,"",null,null);
+        var spacedParagraph=spacedPrint.Blocks.FirstBlock as System.Windows.Documents.Paragraph;
+        bool spacedPrintLink=false;
+        if(spacedParagraph!=null)foreach(System.Windows.Documents.Inline item in spacedParagraph.Inlines){
+            var link=item as System.Windows.Documents.Hyperlink;
+            if(link!=null&&Object.Equals(link.Tag,"https://example.com/"))spacedPrintLink=true;
+        }
+        Check("s10-spaced-reference-print",spacedPrintLink,null);
+        var spacedSegments=new List<MarkdownPlainText.SelectionSegment>();
+        spacedSegments.Add(new MarkdownPlainText.SelectionSegment {Kind=MarkdownPlainText.SelectionSegmentKind.Markdown,Text=spacedRef});
+        var spacedRich=Markdown.ParseSegmentsForRichCopy(spacedSegments,16,"Malgun Gothic",System.Windows.Media.Brushes.Black,false,"",null);
+        var spacedRichParagraph=spacedRich.Blocks.FirstBlock as System.Windows.Documents.Paragraph;
+        bool spacedRichLink=false;
+        if(spacedRichParagraph!=null)foreach(System.Windows.Documents.Inline item in spacedRichParagraph.Inlines){
+            var link=item as System.Windows.Documents.Hyperlink;
+            if(link!=null&&Object.Equals(link.Tag,"https://example.com/"))spacedRichLink=true;
+        }
+        Check("s10-spaced-reference-rich-copy",spacedRichLink,null);
+        string noteText=MarkdownPlainText.Convert(noteSource);
+        Check("s9-footnote-txt-number",noteText.Contains("First1 again1")&&noteText.Contains("1. Note body"),noteText);
+        var notePrint=Markdown.ParseForPrint(noteSource,16,"Malgun Gothic",System.Windows.Media.Brushes.Black,"",null,null);
+        string notePrintText=new System.Windows.Documents.TextRange(notePrint.ContentStart,notePrint.ContentEnd).Text;
+        var noteParagraph=notePrint.Blocks.FirstBlock as System.Windows.Documents.Paragraph;
+        bool notePrintLink=false;
+        if(noteParagraph!=null)foreach(System.Windows.Documents.Inline item in noteParagraph.Inlines){
+            var link=item as System.Windows.Documents.Hyperlink;
+            if(link!=null&&Object.Equals(link.Resources["FootnoteId"],"n"))notePrintLink=true;
+        }
+        Check("s9-footnote-print-number",notePrintLink&&notePrintText.Contains("First1 again1")&&notePrintText.Contains("1. Note body"),notePrintText);
+        string mathSource="Value: $a[0]$ and [0] and `$a[0]$` and <!-- [0] --> <code>[0]</code>\n\n[0]: https://example.org";
+        string mathHtml=HtmlExporter.Convert(mathSource,"","");
+        Has("s9-reference-opaque-spans",mathHtml,"Value: $a[0]$ and <a href=\"https://example.org\">0</a> and <code>$a[0]$</code> and  <code>[0]</code>");
+        Check("s9-reference-math-txt",MarkdownPlainText.Convert(mathSource).Contains("Value: $a[0]$ and 0"),null);
+        var mathSegments=new List<MarkdownPlainText.SelectionSegment>();
+        mathSegments.Add(new MarkdownPlainText.SelectionSegment {Kind=MarkdownPlainText.SelectionSegmentKind.Markdown,Text=mathSource});
+        var mathPrint=Markdown.ParseSegmentsForRichCopy(mathSegments,16,"Malgun Gothic",System.Windows.Media.Brushes.Black,false,"",null);
+        string mathPrintText=new System.Windows.Documents.TextRange(mathPrint.ContentStart,mathPrint.ContentEnd).Text;
+        Check("s9-reference-math-rich-copy",mathPrintText.Contains("$a[0]$")&&!mathPrintText.Contains("$a0$"),mathPrintText);
+        string longCode=new string('-',9000);
+        string encodedLine="\\* **label** `"+longCode+"`";
+        string encodedHtml=HtmlExporter.Convert(encodedLine,"","");
+        Has("s9-original-length-code-and-bold",encodedHtml,"<p>* <strong>label</strong> <code>"+longCode+"</code></p>");
+        string overLine="\\* **label** `"+new string('-',MarkdownLivePreview.ParseLimit)+"`";
+        Lacks("s9-oversized-source-not-tokenized",HtmlExporter.Convert(overLine,"",""),"<strong>label</strong>");
+        string multilineNote="[^n]: "+encodedLine+"\n    "+new string('x',9000)+" **second**\n\n[r]: https://example.org";
+        Has("s9-multiline-original-length",HtmlExporter.Convert(multilineNote,"",""),"<strong>label</strong>","<code>"+longCode+"</code>","<strong>second</strong>");
+        Has("s8-escaped-punctuation-flanking",HtmlExporter.Convert("word*\\!*","",""),"<p>word*!*</p>");
+        string longNote="[^n]: "+new string('a',9000)+" **first**\n    "+new string('b',9000)+" **second**";
+        Has("r8-long-footnote-inline",HtmlExporter.Convert(longNote,"",""),"<strong>first</strong>","<strong>second</strong>");
+        string longRefTarget="https://example.com/"+new string('a',16300);
+        string longRefLine=new string('x',100)+" **bold** [link][r]";
+        string longRefHtml=HtmlExporter.Convert(longRefLine+"\n\n[r]: "+longRefTarget,"","");
+        Has("r39-06-txt-leading-blank-preserved",HtmlExporter.Convert("\nFirst paragraph","","",plainText:true),"<pre class=\"plain\">\n\nFirst paragraph</pre>");
+        Has("r39-06-txt-no-leading-blank-unchanged",HtmlExporter.Convert("First paragraph","","",plainText:true),"<pre class=\"plain\">First paragraph</pre>");
+        Has("r8-long-reference-inline",longRefHtml,"<strong>bold</strong>","<a href=\""+longRefTarget+"\">link</a>");
+        Lacks("r8-long-reference-no-raw-bold",longRefHtml,"**bold**");
+        string longRefNote="[^n]: "+new string('x',9000)+" **bold** [link][r]\n    "+new string('z',9000)+" **second**\n\n[r]: "+longRefTarget;
+        Has("r8-long-reference-multiline",HtmlExporter.Convert(longRefNote,"",""),"<strong>bold</strong>","<strong>second</strong>");
         Has("two-lines-one-paragraph",HtmlExporter.Convert("첫 줄\n둘째 줄","","",null),"<p>첫 줄<br>\n둘째 줄</p>");
 
         // ---- blocks ----
         Has("hr",html,"<hr>");
+        Has("ordered-item-is-not-a-task",HtmlExporter.Convert("1. [x] 완료","",""),"<ol>\n<li>[x] 완료</li>");
+        Has("long-number-is-lazy-quote-text",HtmlExporter.Convert("> 문단\n1234567890. 항목","",""),"<blockquote>\n<p>문단<br>\n1234567890. 항목</p>\n</blockquote>");
+        Has("non-ascii-number-is-not-a-list",HtmlExporter.Convert("١. 항목","",""),"<p>١. 항목</p>");
+        Has("single-line-display-math",HtmlExporter.Convert("$$x+1$$","",""),"<pre><code class=\"language-math\">x+1</code></pre>");
+        Has("html-table-list-continuation",HtmlExporter.Convert("1. a\n<table><tr><td>x</td></tr></table>\n1. b","",""),"</table></div>\n<ol start=\"2\">\n<li>b</li>");
+        Has("html-table-multiline-list-continuation",HtmlExporter.Convert("4. a\n<table>\n<tr><td>x</td></tr>\n</table>\n\n1. b","",""),"</table></div>\n<ol start=\"5\">\n<li>b</li>");
+        Has("html-table-list-gap-before-table-resets",HtmlExporter.Convert("1. a\n\n<table><tr><td>x</td></tr></table>\n1. b","",""),"</table></div>\n<ol>\n<li>b</li>");
+        Lacks("oversized-pipe-header-is-not-a-table",HtmlExporter.Convert(new string('a',MarkdownLivePreview.CodeLineLimit)+" | b\n--- | ---","",""),"<div class=\"table-wrap\">");
+        Lacks("lazy-quote-toc-is-not-a-directive",HtmlExporter.Convert("> 문단\n[TOC]\n\n# 제목","",""),"<nav class=\"toc\">");
+        Has("footnote-indented-body",HtmlExporter.Convert("앞[^a]\n\n[^a]: 첫 줄\n    둘째 줄","",""),"id=\"fnref-1\">1</a>","첫 줄<br>\n둘째 줄</p>");
         Has("ul-nested",html,"<ul>\n<li>항목 1\n<ul>\n<li>중첩 a</li>\n<li>중첩 b</li>\n</ul></li>\n<li>항목 2</li>\n</ul>");
         Has("ol-nested-start",html,"<ol start=\"5\">\n<li>다섯째</li>\n<li>여섯째\n<ul>\n<li>순서 안 불릿</li>\n</ul></li>\n</ol>");
         Has("task-list",html,"<ul class=\"task\">\n<li class=\"task\"><input type=\"checkbox\" disabled checked> 완료</li>\n<li class=\"task\"><input type=\"checkbox\" disabled> 미완</li>\n</ul>");
@@ -167,6 +317,7 @@ static class HtmlExportProbe {
         // line inside the quote ends it.
         string lazyHtml=Norm(HtmlExporter.Convert("> 인용 하나\n> 인용 둘\n게으른 줄","","",null));
         Has("quote-lazy-continuation",lazyHtml,"<blockquote>\n<p>인용 하나<br>\n인용 둘<br>\n게으른 줄</p>\n</blockquote>");
+        Has("n29-09-indented-lazy-quote",Norm(HtmlExporter.Convert("> a\n    b","","")),"<blockquote>\n<p>a<br>\nb</p>\n</blockquote>");
         // A plain line indented to an open item's content column continues that item, and the items
         // deeper than it close (MarkdownPlainText.ContinuationLevel): headings and body lines nest by indent,
         // and the ordered list after them is its own top-level <ol>.
@@ -193,7 +344,15 @@ static class HtmlExportProbe {
         Has("quote-lazy-not-after-blank-quote-line",Norm(HtmlExporter.Convert("> 인용\n>\n바깥 문단","","",null)),"<blockquote>\n<p>인용</p>\n</blockquote>\n<p>바깥 문단</p>");
         Has("quote-lazy-not-heading",Norm(HtmlExporter.Convert("> a\n# h","","",null)),"<blockquote>\n<p>a</p>\n</blockquote>\n<h1");
         Has("quote-lazy-not-list",Norm(HtmlExporter.Convert("> a\n- b","","",null)),"<blockquote>\n<p>a</p>\n</blockquote>\n<ul>");
+        Has("s8-document-quote-before-quoted-list",HtmlExporter.Convert("> Intro\n- > Item quote\n- Next","",""),"<blockquote>\n<p>Intro</p>\n</blockquote>\n<ul>\n<li><blockquote>\n<p>Item quote</p>\n</blockquote></li>\n<li>Next</li>");
         Has("quote-lazy-not-rule",Norm(HtmlExporter.Convert("> a\n***","","",null)),"<blockquote>\n<p>a</p>\n</blockquote>\n<hr>");
+        string adjacentRules=Norm(HtmlExporter.Convert("> quote text\n---\n---\n***\n---","","",null));
+        Has("setext-guard-quote-and-rules",adjacentRules,"<blockquote>\n<p>quote text</p>\n</blockquote>\n<hr>\n<hr>\n<hr>\n<hr>");
+        Lacks("setext-guard-no-false-heading",adjacentRules,"<h2");
+        Has("r4-rule-indentation",HtmlExporter.Convert("\t---\n\n　---\n\n- - -","","",null),"<p>\t---</p>\n<p>　---</p>\n<hr>");
+        string sharedHeadings=HtmlExporter.Convert("1234567890. a\n===\n١. b\n===\n   Indented\n===\n--\n===","","",null);
+        Has("r4-setext-headings",sharedHeadings,"<h1 id=\"1234567890-a\">1234567890. a</h1>","<h1 id=\"١-b\">١. b</h1>","<h1 id=\"indented\">Indented</h1>","<h1 id=\"--\">--</h1>");
+        Lacks("r4-setext-not-list",sharedHeadings,"<ol>","<li>");
         Has("quote-lazy-not-fence",Norm(HtmlExporter.Convert("> a\n```\nx\n```","","",null)),"<blockquote>\n<p>a</p>\n</blockquote>\n<pre><code>x</code></pre>");
         Has("quote-lazy-not-after-heading-in-quote",Norm(HtmlExporter.Convert("> # h\n바깥 문단","","",null)),"</blockquote>\n<p>바깥 문단</p>");
         Has("quote-lazy-not-table",Norm(HtmlExporter.Convert("> a\n| x | y |\n|---|---|\n| 1 | 2 |","","",null)),"<blockquote>\n<p>a</p>\n</blockquote>\n<div class=\"table-wrap\">");
@@ -230,6 +389,13 @@ static class HtmlExportProbe {
         string setextOutHtml=Norm(HtmlExporter.Convert("1. a\n   b\n===\n1. c","","",null));
         Has("list-setext-underline-column-zero-ends-list",setextOutHtml,"</li>\n</ol>\n<h1 id=\"b\">b</h1>");
         Check("list-setext-underline-column-zero-two-lists",Count(setextOutHtml,"<ol")==2,setextOutHtml);
+        string atxItemHtml=Norm(HtmlExporter.Convert("- Setup\n\n  ## Windows\n\n  Install the package.\n\n- Verify","","",null));
+        Has("list-atx-heading-in-item",atxItemHtml,"<li>Setup\n<h2 id=\"windows\">Windows</h2>\n<p>Install the package.</p>\n</li>\n<li>Verify</li>");
+        Check("list-atx-heading-one-list",Count(atxItemHtml,"<ul")==1&&Count(atxItemHtml,"</ul>")==1,atxItemHtml);
+        string atxOrderedHtml=Norm(HtmlExporter.Convert("1. Setup\n\n   ## Windows\n\n   Install.\n\n1. Verify","","",null));
+        Check("list-atx-heading-ordered-one-list",Count(atxOrderedHtml,"<ol")==1&&Count(atxOrderedHtml,"</ol>")==1&&atxOrderedHtml.IndexOf("<h2 id=\"windows\">Windows</h2>",StringComparison.Ordinal)>0,atxOrderedHtml);
+        string atxOutHtml=Norm(HtmlExporter.Convert("- Setup\n\n## Outside\n\n- Verify","","",null));
+        Check("list-atx-column-zero-ends-list",Count(atxOutHtml,"<ul")==2&&atxOutHtml.IndexOf("</ul>\n<h2 id=\"outside\">Outside</h2>",StringComparison.Ordinal)>0,atxOutHtml);
         // A GitHub alert as the first quote line inside an item is the alert <div> in the <li>; the same marker on a line joined
         // to the item's open quote is plain text of that blockquote.
         string itemAlertHtml=Norm(HtmlExporter.Convert("- > [!NOTE]\n  > 본문\n- c","","",null));
@@ -289,8 +455,9 @@ static class HtmlExportProbe {
         Has("r11-pre-fence-stays-literal",preFenceHtml,"<pre>\n```js\nalert(1)\n</pre>\n","<p>Normal paragraph</p>","<pre><code class=\"language-python\">x = 1</code></pre>");
         Lacks("r11-pre-fence-no-code-tag",preFenceHtml,"<code class=\"language-js\">");
         string mathFenceHtml=Norm(HtmlExporter.Convert("$$\n```\n$$\n\n# Heading After Math","","",null));
-        Has("r11-math-fence-stays-literal",mathFenceHtml,"<h1 id=\"heading-after-math\">Heading After Math</h1>");
-        Lacks("r11-math-fence-no-code-tag",mathFenceHtml,"<pre><code");
+        Has("r11-math-fence-stays-literal",mathFenceHtml,"<pre><code class=\"language-math\">```</code></pre>","<h1 id=\"heading-after-math\">Heading After Math</h1>");
+        Has("dollar-math-body-is-literal",HtmlExporter.Convert("$$\n# a *b*\n- c <b>x</b> &\n$$\n\nAfter","","",null),"<pre><code class=\"language-math\"># a *b*\n- c &lt;b&gt;x&lt;/b&gt; &amp;</code></pre>\n<p>After</p>");
+        Lacks("unclosed-dollar-math-is-not-a-block",HtmlExporter.Convert("$$\n# Heading","","",null),"<pre><code class=\"language-math\">");
         Has("r11-math-backtick-fence-still-code",Norm(HtmlExporter.Convert("```math\nx^2\n```","","",null)),"<pre><code class=\"language-math\">x^2</code></pre>");
         string preRefTocHtml=Norm(HtmlExporter.Convert("<pre>\n[TOC]\n[secret]: https://hidden.invalid\n</pre>\n\n[secret]\n\n[visible]: https://visible.invalid\n\n[visible]","","",null));
         Has("r11-pre-ignores-def-and-toc",preRefTocHtml,"<p>[secret]</p>","<a href=\"https://visible.invalid\">visible</a>");
@@ -362,13 +529,29 @@ static class HtmlExportProbe {
         Has("img-untitled-relative-unchanged",HtmlExporter.Convert(md,"","C:\\Users\\u\\Desktop\\p.html"),"src=\"pics/a.png\"");
         Has("img-http-unchanged",HtmlExporter.Convert("![x](<https://example.com/a b.png>)","C:\\d\\a.md","Z:\\w\\a.html"),"src=\"https://example.com/a b.png\"");
         Has("img-http-query-escaped",HtmlExporter.Convert("![x](https://example.com/a.png?x=1&y=2)","C:\\d\\a.md","Z:\\w\\a.html"),"src=\"https://example.com/a.png?x=1&amp;y=2\"");
+        string localHash=MarkdownCommands.ImageReference("",@"C:\pics\50%20off#1.png");
+        Has("img-absolute-hash-and-percent",HtmlExporter.Convert("![x]("+localHash+")","",@"C:\site\a.html"),"src=\"../pics/50%2520off%231.png\"");
+        const string signedImage="https://example.invalid/a%23b.png?sig=x%2By%2Fz%3D&q=1%262";
+        Has("img-signed-https-preserves-escapes",HtmlExporter.Convert("![x]("+signedImage+")","",""),"src=\""+signedImage.Replace("&","&amp;")+"\"");
+        foreach(string imagePath in new[]{@"C:\pics\50%20off#1.png",@"\\server\share\50%20off#1.png"}){
+            Uri imageUri=MarkdownCommands.ResolveImageUri(MarkdownCommands.ImageReference("",imagePath),null);
+            bool correct=imageUri!=null&&imageUri.IsFile&&imageUri.LocalPath==imagePath;
+            Has("img-file-uri-round-trip "+imagePath,correct?"correct":"wrong","correct");
+        }
+        Uri explicitFile=MarkdownCommands.ResolveImageUri("file:///C:/pics/50%2520off%231.png",null);
+        Has("img-explicit-file-keeps-escaped-name",explicitFile!=null&&explicitFile.LocalPath==@"C:\pics\50%20off#1.png"?"correct":"wrong","correct");
+        Uri signedUri=MarkdownCommands.ResolveImageUri(signedImage,null);
+        Has("img-renderer-preserves-signed-https",signedUri!=null&&signedUri.AbsoluteUri==signedImage?"correct":"wrong","correct");
         Has("img-data-unchanged",HtmlExporter.Convert("![x](data:image/png;base64,iVBORw0KGgo=)","C:\\d\\a.md","Z:\\w\\a.html"),"src=\"data:image/png;base64,iVBORw0KGgo=\"");
         Has("img-korean-name",HtmlExporter.Convert("![그림](사진/그림.png)","C:\\d\\a.md","C:\\d\\a.html"),"src=\"%EC%82%AC%EC%A7%84/%EA%B7%B8%EB%A6%BC.png\" alt=\"그림\"");
         Has("img-percent-name",HtmlExporter.Convert("![x](a%2350%25.png)","C:\\d\\a.md","C:\\d\\a.html"),"src=\"a%2350%25.png\"");
         Has("img-title-attribute",HtmlExporter.Convert("![x](a.png \"설명\")","C:\\d\\a.md","C:\\d\\a.html"),"src=\"a.png\" alt=\"x\" title=\"설명\"");
         Has("img-unsupported-scheme",HtmlExporter.Convert("![x](ftp://h/a.png)","C:\\d\\a.md","C:\\d\\a.html","ko","[이미지: "),"<span class=\"missing-image\">[이미지: x]</span>");
+        string fallbackHtml=HtmlExporter.Convert("![a\\*b &amp; :smile: \\:smile:](ftp://example.com/p.png)","","","ko","[이미지 & < :smile:: ");
+        Has("img-fallback-text-formatting",fallbackHtml,"<span class=\"missing-image\">[이미지 &amp; &lt; :smile:: a*b &amp; \U0001F604 :smile:]</span>");
         Has("img-sample-page",html,"src=\"doc/img/a%20b.png\" alt=\"그림\"","<img src=\"data:image/svg+xml;base64,","src=\"https://example.com/p.png\" alt=\"원격\"");
-        Has("link-relative-kept",HtmlExporter.Convert("[a](other.md#h) [b](#top)","C:\\d\\a.md","Z:\\w\\a.html"),"href=\"other.md#h\"","href=\"#top\"");
+        Has("link-relative-cross-drive",HtmlExporter.Convert("[a](other.md#h) [b](#top)","C:\\d\\a.md","Z:\\w\\a.html"),"href=\"file:///C:/d/other.md#h\"","href=\"#top\"");
+        Has("link-relative-sibling",HtmlExporter.Convert("[a](other.md?a=1&b=2#h) <a href=\"b.md#h\">b</a>","C:\\docs\\src\\a.md","C:\\docs\\out\\a.html"),"href=\"../src/other.md?a=1&amp;b=2#h\"","href=\"../src/b.md#h\"");
 
         // ---- file encoding ----
         byte[] bytes=File.ReadAllBytes(samplePath);
@@ -559,7 +742,36 @@ static class HtmlExportProbe {
             Check("saveas-html-own-file-refused",!result&&notice!=null&&Read(own)=="<p>원본</p>\n","result="+result+" notice="+notice);
         }finally{MainWindow.SaveTargetPicker=null;MainWindow.SaveTargetInUseNotice=null;CloseDocument(window);}
 
+        SaveAsLinkChecks(root,exportDir,md);
         SaveAsConflictChecks(root,exportDir,md);
+    }
+    [System.Runtime.InteropServices.DllImport("kernel32.dll",CharSet=System.Runtime.InteropServices.CharSet.Unicode,ExactSpelling=true,SetLastError=true)]
+    [return:System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.U1)]
+    static extern bool CreateSymbolicLinkW(string link,string target,uint flags);
+    static void SaveAsLinkChecks(string root,string exportDir,string md){
+        string id=Guid.NewGuid().ToString("N");
+        string ownAlias=Path.Combine(exportDir,"own-alias-"+id+".html");
+        string real=Path.Combine(root,"real-"+id+".html"),link=Path.Combine(exportDir,"link-"+id+".html");
+        if(!FileAbuseProbe.CreateHardLinkW(ownAlias,md,IntPtr.Zero))throw new System.ComponentModel.Win32Exception(System.Runtime.InteropServices.Marshal.GetLastWin32Error());
+        string original=Read(md),notice=null;
+        MainWindow window=null;
+        try{
+            window=OpenDocument(md);
+            MainWindow.SaveTargetInUseNotice=delegate(string message){notice=message;};
+            MainWindow.SaveTargetPicker=delegate(string name){return ownAlias;};
+            bool result=(bool)Call(window,"Save",true);
+            Check("saveas-html-own-alias-refused",!result&&notice!=null&&Read(md)==original&&Read(ownAlias)==original,"export was not refused or the source changed");
+            File.WriteAllText(real,"original target",new UTF8Encoding(false));
+            if(!CreateSymbolicLinkW(link,real,2)&&!CreateSymbolicLinkW(link,real,0)){
+                int error=System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+                if(error!=1314)throw new System.ComponentModel.Win32Exception(error);
+                Report.AppendLine("SKIP saveas-html-symlink: creating a symbolic link requires Windows Developer Mode or elevation");
+                return;
+            }
+            MainWindow.SaveTargetPicker=delegate(string name){return link;};
+            result=(bool)Call(window,"Save",true);
+            Check("saveas-html-symlink",!result&&Read(real).StartsWith("<!DOCTYPE html>",StringComparison.Ordinal)&&Read(link)==Read(real)&&(File.GetAttributes(link)&FileAttributes.ReparsePoint)!=0,"the link or its destination did not survive export correctly");
+        }finally{MainWindow.SaveTargetPicker=null;MainWindow.SaveTargetInUseNotice=null;CloseDocument(window);}
     }
     static void SaveAsConflictChecks(string root,string exportDir,string md){
         string stamp=DateTime.Now.Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture);
@@ -580,7 +792,7 @@ static class HtmlExportProbe {
             MainWindow.ConflictAnswer=MessageBoxResult.No;
             bool res1=(bool)Call(window,"Save",true);
             Pump();
-            Check("saveas-html-absent-appeared-conflict",!res1&&MainWindow.ConflictPrompts==1&&(bool)Peek(window,"LastSaveReported")&&Read(appeared)=="EXTERNAL_APPEARED\r\n"&&Directory.GetFiles(exportDir,".mdnote-html-*.tmp").Length==0,
+            Check("saveas-html-absent-appeared-conflict",!res1&&MainWindow.ConflictPrompts==1&&(bool)Peek(window,"LastSaveReported")&&Read(appeared)=="EXTERNAL_APPEARED\r\n"&&Directory.GetFiles(exportDir,".mdnote-*.tmp").Length==0,
                 "res="+res1+" prompts="+MainWindow.ConflictPrompts+" disk="+Read(appeared));
 
             // Destination absent until right before File.Move -> move fails and triggers conflict prompt.
@@ -592,8 +804,18 @@ static class HtmlExportProbe {
             MainWindow.ConflictAnswer=MessageBoxResult.No;
             bool res2=(bool)Call(window,"Save",true);
             Pump();
-            Check("saveas-html-before-move-conflict",!res2&&MainWindow.ConflictPrompts==1&&(bool)Peek(window,"LastSaveReported")&&Read(moveRace)=="MOVE_RACE\r\n"&&Directory.GetFiles(exportDir,".mdnote-html-*.tmp").Length==0,
+            Check("saveas-html-before-move-conflict",!res2&&MainWindow.ConflictPrompts==1&&(bool)Peek(window,"LastSaveReported")&&Read(moveRace)=="MOVE_RACE\r\n"&&Directory.GetFiles(exportDir,".mdnote-*.tmp").Length==0,
                 "res="+res2+" prompts="+MainWindow.ConflictPrompts+" disk="+Read(moveRace));
+
+            string sameBytes=Path.Combine(exportDir,"same-bytes-"+stamp+".html");
+            string replacement=Path.Combine(exportDir,"replacement-"+stamp+".html");
+            byte[] identical=HtmlExporter.Encode("same bytes, different file");
+            File.WriteAllBytes(sameBytes,identical);File.WriteAllBytes(replacement,identical);
+            HtmlExporter.WriteObserver=delegate(string phase){if(phase=="durable-temp")File.Replace(replacement,sameBytes,null);};
+            MainWindow.SaveTargetPicker=delegate(string name){return sameBytes;};
+            MainWindow.ConflictPrompts=0;
+            bool replaced=(bool)Call(window,"Save",true);
+            Check("saveas-html-same-bytes-different-file",!replaced&&MainWindow.ConflictPrompts==1&&Read(sameBytes)=="same bytes, different file","identity change did not trigger conflict or replacement was overwritten");
 
             // Destination existed at dialog (V1), changed to V2 before commit -> No leaves V2;
             // next Save As starts from V2, changes to V3 before commit -> Yes retries and writes HTML.

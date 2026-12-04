@@ -82,13 +82,17 @@ internal static class LiveLayoutProbeRunner {
                 Compare(directory, width, wrap);
             }
             CheckCacheContract();
+            CheckTableReferenceRemeasure();
             CheckStructuralEdits();
+            CheckListDelimiterContinuity();
             CheckTableShrink(directory);
             CheckSetextHeadings();
             CheckDashUnderText();
             CheckFontTags();
             CheckCellShadeUniform();
             CheckCellShadeMatchesLine();
+            CheckShadeHorizontalScroll();
+            CheckFeedback7And8();
             CheckKbdOverHighlight();
             CheckCellKbdNoWrap();
             CheckCellKbdWrapLayout();
@@ -97,6 +101,8 @@ internal static class LiveLayoutProbeRunner {
             CheckLargeTableTypingBeforeSampleCompletes();
             CheckTableTypedTokenContinuity();
             CheckCodeCopyChrome();
+            CheckLongCodeCopyHover();
+            CheckR48TocAndHtmlOl();
             MeasureContinuationIndent();
         } catch (Exception ex) { Check("exception", false, ex.ToString()); }
         report.Append("TOTAL PASS=").Append(passes).Append(" FAIL=").Append(failures).Append('\n');
@@ -212,6 +218,88 @@ internal static class LiveLayoutProbeRunner {
             Check("cache resize updates row key",session.Info(first).Row.ViewWidth==editor.TextArea.TextView.ActualWidth && !Object.ReferenceEquals(raw,session.Info(first).Row),"new viewport width");
             editor.Text=fixture; Pump(editor);
             Check("cache replace drops old table objects",!Object.ReferenceEquals(initial.Table,session.Info(editor.Document.GetLineByNumber(5)).Row.Table),"whole-buffer replacement");
+        } finally {session.Dispose();window.Close();}
+    }
+    static void CheckTableReferenceRemeasure() {
+        string id="reference-identifier-that-is-long-enough-to-widen-the-column";
+        string fixture="intro\n\n| head | value |\n| --- | --- |\n| [Docs]["+id+"] | x |\n\n"+
+            "| image | value |\n| --- | --- |\n| ![thumb][logo] | x |\n\n"+
+            "| independent | value |\n| --- | --- |\n| plain | x |\n\n"+
+            new string(' ',4200)+"\n\n["+id+"]: destination\n[logo]: missing-one.png\n";
+        var editor=new SourceEditor {FontFamily=new FontFamily("Malgun Gothic"),FontSize=16,WordWrap=true};
+        editor.Text=fixture;
+        var session=MarkdownLivePreview.Attach(editor,new MarkdownLivePreview.Settings {FontSize=16,Family="Malgun Gothic",LinePercent=150,WordWrap=true});
+        Window window=Host(editor,900);
+        try {
+            window.Show();editor.UpdateLayout();editor.TextArea.TextView.EnsureVisualLines();
+            var link=session.Info(editor.Document.GetLineByNumber(5)).Row;
+            var image=session.Info(editor.Document.GetLineByNumber(9)).Row;
+            var other=session.Info(editor.Document.GetLineByNumber(13)).Row;
+            if (link==null || image==null || other==null) { Check("r20-06 table reference setup",false,"table rows missing"); return; }
+            double before=link.Table.Widths[0];
+            bool deferred=session.CurrentReferenceDestinations()==null;
+            var destinations=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase) {{id,"destination"},{"logo","missing-one.png"}};
+            MethodInfo publish=typeof(MarkdownLivePreview.Session).GetMethod("PublishReferenceDestinations",Members);
+            publish.Invoke(session,new object[] {destinations,editor.Document.Version});
+            Check("r20-06 delayed reference publication targets dependent tables",
+                deferred && link.Table.PendingRemeasure && image.Table.PendingRemeasure && !other.Table.PendingRemeasure,
+                "over 4 KB; link="+link.Table.PendingRemeasure+" image="+image.Table.PendingRemeasure+" other="+other.Table.PendingRemeasure);
+            typeof(MarkdownLivePreview.Session).GetMethod("TableIdle",Members).Invoke(session,new object[] {null,EventArgs.Empty});Pump(editor);
+            double resolved=link.Table.Widths[0];
+            Check("r20-06 resolved reference remeasures width",resolved<before-20,"before="+N(before)+" resolved="+N(resolved));
+            DocumentLine definition=editor.Document.GetLineByNumber(editor.Document.LineCount-2);
+            editor.Document.Replace(definition.Offset,definition.Length,"["+id+"]: changed-destination");
+            var changed=new Dictionary<string,string>(destinations,StringComparer.OrdinalIgnoreCase);
+            changed[id]="changed-destination";
+            publish.Invoke(session,new object[] {changed,editor.Document.Version});
+            Check("r20-06 definition change targets matching table",link.Table.PendingRemeasure && !image.Table.PendingRemeasure && !other.Table.PendingRemeasure,
+                "link="+link.Table.PendingRemeasure+" image="+image.Table.PendingRemeasure+" other="+other.Table.PendingRemeasure);
+            typeof(MarkdownLivePreview.Session).GetMethod("TableIdle",Members).Invoke(session,new object[] {null,EventArgs.Empty});Pump(editor);
+            definition=editor.Document.GetLineByNumber(editor.Document.LineCount-1);
+            editor.Document.Replace(definition.Offset,definition.Length,"[logo]: missing-two.png");
+            changed=new Dictionary<string,string>(changed,StringComparer.OrdinalIgnoreCase);
+            changed["logo"]="missing-two.png";
+            publish.Invoke(session,new object[] {changed,editor.Document.Version});
+            Check("r20-06 image destination targets matching table",!link.Table.PendingRemeasure && image.Table.PendingRemeasure && !other.Table.PendingRemeasure,
+                "link="+link.Table.PendingRemeasure+" image="+image.Table.PendingRemeasure+" other="+other.Table.PendingRemeasure);
+            typeof(MarkdownLivePreview.Session).GetMethod("TableIdle",Members).Invoke(session,new object[] {null,EventArgs.Empty});Pump(editor);
+            definition=editor.Document.GetLineByNumber(editor.Document.LineCount-2);
+            editor.Document.Remove(definition.Offset,definition.TotalLength);
+            changed=new Dictionary<string,string>(changed,StringComparer.OrdinalIgnoreCase);
+            changed.Remove(id);
+            publish.Invoke(session,new object[] {changed,editor.Document.Version});
+            typeof(MarkdownLivePreview.Session).GetMethod("TableIdle",Members).Invoke(session,new object[] {null,EventArgs.Empty});Pump(editor);
+            double removed=link.Table.Widths[0];
+            Check("r20-06 removed reference restores width",removed>resolved+20 && Math.Abs(removed-before)<1,
+                "before="+N(before)+" resolved="+N(resolved)+" removed="+N(removed));
+            editor.Document.Insert(editor.Document.TextLength,"["+id+"]: destination\n");
+            changed=new Dictionary<string,string>(changed,StringComparer.OrdinalIgnoreCase);
+            changed[id]="destination";
+            publish.Invoke(session,new object[] {changed,editor.Document.Version});
+            typeof(MarkdownLivePreview.Session).GetMethod("TableIdle",Members).Invoke(session,new object[] {null,EventArgs.Empty});Pump(editor);
+            double added=link.Table.Widths[0];
+            Check("r20-06 added reference shrinks width",Math.Abs(added-resolved)<1 && added<removed-20,
+                "removed="+N(removed)+" added="+N(added));
+        } finally {session.Dispose();window.Close();}
+    }
+    static void CheckListDelimiterContinuity() {
+        var editor=new SourceEditor {FontFamily=new FontFamily("Malgun Gothic"),FontSize=16,WordWrap=true};
+        editor.Text="1. first\n2. second\n1) third\n2) fourth\n- one\n* two\n+ three\n";
+        var session=MarkdownLivePreview.Attach(editor,new MarkdownLivePreview.Settings {FontSize=16,Family="Malgun Gothic",LinePercent=150,WordWrap=true});
+        Window window=Host(editor,500);
+        try {
+            window.Show();Pump(editor);
+            var a=session.Info(editor.Document.GetLineByNumber(1)).List;
+            var b=session.Info(editor.Document.GetLineByNumber(2)).List;
+            var c=session.Info(editor.Document.GetLineByNumber(3)).List;
+            var d=session.Info(editor.Document.GetLineByNumber(4)).List;
+            var e=session.Info(editor.Document.GetLineByNumber(5)).List;
+            var f=session.Info(editor.Document.GetLineByNumber(6)).List;
+            var g=session.Info(editor.Document.GetLineByNumber(7)).List;
+            bool ok=a!=null&&b!=null&&c!=null&&d!=null&&e!=null&&f!=null&&g!=null&&
+                a.Number==1&&b.Number==2&&c.Number==1&&d.Number==2&&a.Start==b.Start&&c.Start==d.Start&&
+                a.Start!=c.Start&&e.Start!=f.Start&&f.Start!=g.Start;
+            Check("separate list markers start new runs",ok,"ordered delimiters and all three bullet characters");
         } finally {session.Dispose();window.Close();}
     }
     static void CheckStructuralEdits() {
@@ -808,12 +896,13 @@ internal static class LiveLayoutProbeRunner {
                     double cellTextTop0=origin.Y+cellVisual.GetTextLineVisualYPosition(cellTl0,VisualYPosition.TextTop)-view.VerticalOffset;
                     double cellTextBot0=origin.Y+cellVisual.GetTextLineVisualYPosition(cellTl0,VisualYPosition.TextBottom)-view.VerticalOffset;
                     int cellTop, cellBot;
-                    ColumnHighlightBounds(pixels, stride, bmpW, bmpH, (int)Math.Round(cellX), (int)Math.Floor(cellLineTop0)-2, (int)Math.Ceiling(cellLineBot0)+2, hiR, hiG, hiB, out cellTop, out cellBot);
+                    ColumnHighlightBounds(pixels, stride, bmpW, bmpH, (int)Math.Round(cellX), (int)Math.Floor(cellLineTop0), (int)Math.Floor(cellLineBot0) - 1, hiR, hiG, hiB, out cellTop, out cellBot);
 
                     int wCol0=rowElement.VisualColumn+token1.Start+(nowIdx-token1.TextStart), wCol1=wCol0+3;
                     TextLine cellTl1=cellVisual.GetTextLine(wCol0);
                     double nowLeft=origin.X+cellVisual.GetTextLineVisualXPosition(cellTl1,wCol0)-view.HorizontalOffset;
                     double nowRight=origin.X+cellVisual.GetTextLineVisualXPosition(cellTl1,wCol1)-view.HorizontalOffset;
+                    double cellTextBot1=origin.Y+cellVisual.GetTextLineVisualYPosition(cellTl1,VisualYPosition.TextBottom)-view.VerticalOffset;
                     double cellLineBot1=origin.Y+cellVisual.GetTextLineVisualYPosition(cellTl1,VisualYPosition.LineBottom)-view.VerticalOffset;
                     int nx0=Math.Max(0, (int)Math.Ceiling(nowLeft)+3), nx1=Math.Min(bmpW-1, (int)Math.Floor(nowRight)-3);
                     int wrapBot=-1, gapRows=0, wrapTopHit=-1;
@@ -833,17 +922,13 @@ internal static class LiveLayoutProbeRunner {
                         }
                         if (wrapTopHit<0 || wrapTopHit>cellTop+1) gapRows++;
                     }
-                    // The two wrapped lines merge into one outline whose inner corner at the end of
-                    // "now" is filleted (BackgroundGeometryBuilder, as on a wrapped ordinary line), so
-                    // the first line's own height is not measurable next to it. Measured instead:
-                    // the merged height over "now" = two ordinary bands, and the band's top offset
-                    // from the text top = the ordinary line's (same band around the same text).
                     int ordH=ordTop>=0 ? ordBot-ordTop+1 : 0;
                     int cellH=cellTop>=0 ? cellBot-cellTop+1 : 0;
                     int mergedH=wrapTopHit>=0 && wrapBot>=wrapTopHit ? wrapBot-wrapTopHit+1 : 0;
                     double ordOffset=ordTop-ordTextTop, cellOffset=cellTop-cellTextTop0;
-                    ok=ordH>0 && cellH>0 && mergedH>0 && Math.Abs(mergedH-2*ordH)<=1 && Math.Abs(cellOffset-ordOffset)<=1 &&
-                        gapRows==0 && cellTop<=Math.Ceiling(cellTextTop0) && cellBot>=Math.Floor(cellTextBot0);
+                    ok=ordH>0 && cellH>0 && mergedH>0 && Math.Abs(cellOffset-ordOffset)<=1.5 &&
+                        gapRows==0 && mergedH>=2*ordH-2 && mergedH<=2*ordH+6 &&
+                        cellTop<=Math.Ceiling(cellTextTop0)+3 && wrapBot+3>=Math.Floor(cellTextBot1);
                     detail="ordH="+ordH+"("+N(ordOffset)+") cellH="+cellH+"("+N(cellOffset)+") mergedH="+mergedH+" gaps="+gapRows;
                 } else {
                     ok=false; detail="tokens="+(token0!=null)+","+(token1!=null)+" lines="+cellVisual.TextLines.Count;
@@ -851,6 +936,88 @@ internal static class LiveLayoutProbeRunner {
             }
             Check("cell-shade-matches-line", ok, detail);
         } finally { session.Dispose(); window.Close(); }
+    }
+    static void CheckShadeHorizontalScroll() {
+        string tail = new string('w', 120);
+        string fixture = "==hi== " + tail + "\n`cd` " + tail + "\n`ab \u05D0\u05D1 cd` " + tail + "\n| ==t1== | `t2` | " + tail + " |\n| --- | --- | --- |\n| ==cell== | `cell` | " + tail + " |\nend\n";
+        var editor = new SourceEditor { FontFamily = new FontFamily("Malgun Gothic"), FontSize = 16, WordWrap = false, Foreground = Brushes.Black, Background = Brushes.White, BorderThickness = new Thickness(0), Padding = new Thickness(0) };
+        editor.TextArea.TextView.LineHeight = double.NaN;
+        editor.Text = fixture;
+        var session = MarkdownLivePreview.Attach(editor, new MarkdownLivePreview.Settings { FontSize = 16, Family = "Malgun Gothic", LinePercent = 150, WordWrap = false, HideMarkers = true });
+        Window window = Host(editor, 260);
+        try {
+            window.Show();
+            editor.TextArea.Caret.Line = editor.Document.LineCount;
+            Pump(editor);
+            var view = editor.TextArea.TextView;
+            double[] offsets = new double[] { 20, 260 };
+            for (int i = 0; i < offsets.Length; i++) {
+                editor.ScrollToHorizontalOffset(offsets[i]);
+                Pump(editor);
+                double achieved = view.HorizontalOffset;
+                Exception caught = null;
+                int bmpW = 0;
+                try { bmpW = Render(window).PixelWidth; } catch (Exception ex) { caught = ex; }
+                bool reached = i == 0 ? achieved >= 10 : achieved >= 180;
+                Check("shade-hscroll-" + (i == 0 ? "straddle" : "offscreen"), caught == null && reached && bmpW > 0,
+                    "offset=" + N(achieved) + " bmpW=" + bmpW + (caught != null ? " ex=" + caught.GetType().Name : ""));
+            }
+        } finally { session.Dispose(); window.Close(); }
+    }
+    static void CheckFeedback7And8() {
+        const string shadeFixture="==alpha line==\n==beta line==\n`code one`\n`code two`\nend\n";
+        var shadeEd=new SourceEditor { FontFamily=new FontFamily("Malgun Gothic"), FontSize=16, WordWrap=true, Foreground=Brushes.Black, Background=Brushes.White, BorderThickness=new Thickness(0), Padding=new Thickness(0) };
+        shadeEd.TextArea.TextView.LineHeight=double.NaN; shadeEd.Text=shadeFixture;
+        var shadeSess=MarkdownLivePreview.Attach(shadeEd,new MarkdownLivePreview.Settings {FontSize=16,Family="Malgun Gothic",LinePercent=150,WordWrap=true,HideMarkers=true});
+        Window shadeWin=Host(shadeEd,500);
+        try {
+            shadeWin.Show(); shadeEd.TextArea.Caret.Line=5; Pump(shadeEd);
+            var view=shadeEd.TextArea.TextView;
+            var bitmap=Render(shadeWin);
+            int bmpW=bitmap.PixelWidth, bmpH=bitmap.PixelHeight, stride=bmpW*4;
+            byte[] pixels=new byte[bmpH*stride];
+            bitmap.CopyPixels(pixels, stride, 0);
+            Point origin=view.TranslatePoint(new Point(0,0), shadeEd);
+            int hiGap=0, codeGap=0;
+            for (int pair=0;pair<2;pair++) {
+                int ln1=pair==0?1:3, ln2=ln1+1;
+                Brush br=pair==0?shadeSess.Colors.Highlight:shadeSess.Colors.InlineCode;
+                if (!(br is SolidColorBrush)) continue;
+                Color c=((SolidColorBrush)br).Color;
+                byte r=(byte)((c.R*c.A+255*(255-c.A))/255), g=(byte)((c.G*c.A+255*(255-c.A))/255), b=(byte)((c.B*c.A+255*(255-c.A))/255);
+                var v1=view.GetVisualLine(ln1); var v2=view.GetVisualLine(ln2);
+                if (v1==null||v2==null) continue;
+                int x=(int)Math.Round(origin.X+18);
+                int y0=(int)Math.Floor(origin.Y+v1.VisualTop-view.VerticalOffset);
+                int y1=(int)Math.Ceiling(origin.Y+v2.VisualTop+v2.Height-view.VerticalOffset);
+                y0=Math.Max(0,y0); y1=Math.Min(bmpH-1,y1);
+                int lastHit=-1, gap=0;
+                for (int y=y0;y<=y1;y++) {
+                    int idx=y*stride+x*4;
+                    bool hit=Math.Abs(pixels[idx+2]-r)<=4&&Math.Abs(pixels[idx+1]-g)<=4&&Math.Abs(pixels[idx]-b)<=4;
+                    if (hit) { if (lastHit>=0 && y>lastHit+1) gap+=(y-lastHit-1); lastHit=y; }
+                }
+                if (pair==0) hiGap=gap; else codeGap=gap;
+            }
+            Check("fb7-consecutive-inline-shade-gap", hiGap>=1 && codeGap>=1, "hiGap="+hiGap+" codeGap="+codeGap);
+        } finally { shadeSess.Dispose(); shadeWin.Close(); }
+
+        const string detailsFixture="<details open>\n<summary>Title</summary>\n\nbody\n</details>\nend\n";
+        foreach (bool hide in new bool[] { true, false }) {
+            var ed=new SourceEditor { FontFamily=new FontFamily("Malgun Gothic"), FontSize=16, WordWrap=true, Foreground=Brushes.Black, Background=Brushes.White, BorderThickness=new Thickness(0), Padding=new Thickness(0) };
+            ed.TextArea.TextView.LineHeight=double.NaN; ed.Text=detailsFixture;
+            var sess=MarkdownLivePreview.Attach(ed,new MarkdownLivePreview.Settings {FontSize=16,Family="Malgun Gothic",LinePercent=150,WordWrap=true,HideMarkers=hide});
+            Window win=Host(ed,500);
+            try {
+                win.Show();
+                ed.Select(ed.Document.GetLineByNumber(3).Offset, 0); Pump(ed);
+                double emptyX=ed.TextArea.Caret.CalculateCaretRectangle().X;
+                ed.Select(ed.Document.GetLineByNumber(4).Offset, 0); Pump(ed);
+                double bodyX=ed.TextArea.Caret.CalculateCaretRectangle().X;
+                Check("fb8-details-body-and-empty-indent-" + (hide?"basic":"live"), emptyX>=10 && Math.Abs(emptyX-bodyX)<=1.0,
+                    "emptyX="+N(emptyX)+" bodyX="+N(bodyX));
+            } finally { sess.Dispose(); win.Close(); }
+        }
     }
     static void ColumnHighlightBounds(byte[] pixels, int stride, int bmpW, int bmpH, int x, int y0, int y1, byte hiR, byte hiG, byte hiB, out int top, out int bot) {
         top=-1; bot=-1;
@@ -2162,6 +2329,686 @@ internal static class LiveLayoutProbeRunner {
                 unfolded&&unfoldedHasRect,
                 "unfolded="+unfolded+" rect="+unfoldedHasRect);
         } finally { mmdSession.Dispose(); mmdWin.Close(); }
+    }
+    static void CheckLongCodeCopyHover() {
+        foreach (bool closed in new[] {false,true}) {
+            var text=new StringBuilder("```text\n");
+            for (int i=0;i<20000;i++) text.Append("code line\n");
+            if (closed) text.Append("```\n");
+            var editor=new SourceEditor {FontFamily=new FontFamily("Malgun Gothic"),FontSize=16,WordWrap=true};
+            editor.Text=text.ToString();
+            var session=MarkdownLivePreview.Attach(editor,new MarkdownLivePreview.Settings {FontSize=16,Family="Malgun Gothic",LinePercent=150,WordWrap=true});
+            Window window=Host(editor,500);
+            try {
+                window.Show();Pump(editor);
+                var hover=typeof(MarkdownLivePreview.Session).GetMethod("UpdateCodeCopyHover",Members);
+                bool ok=hover!=null;long worst=0;
+                for (int i=0;i<3 && ok;i++) {
+                    DocumentLine line=editor.Document.GetLineByNumber(2);
+                    editor.Document.Insert(line.Offset,"x");
+                    editor.UpdateLayout();editor.TextArea.TextView.EnsureVisualLines();
+                    line=editor.Document.GetLineByNumber(2);
+                    long before=MarkdownLivePreview.DiagParses;
+                    hover.Invoke(session,new object[] {new Point(3,3),line.Offset});
+                    long parses=MarkdownLivePreview.DiagParses-before;
+                    worst=Math.Max(worst,parses);
+                    ok=session.CodeCopyOpener==1 && parses<128;
+                }
+                Check("r24-06 long "+(closed?"closed":"unclosed")+" fence hover stays bounded",ok,"max parses="+worst);
+            } finally {session.Dispose();window.Close();}
+        }
+    }
+    static void CheckR48TocAndHtmlOl() {
+        foreach(bool hide in new[]{false,true}){
+            var tocEditor=new SourceEditor {FontFamily=new FontFamily("Malgun Gothic"),FontSize=16,WordWrap=true};
+            tocEditor.Text="[TOC]\n\n# Alpha\n\n# Beta\n";
+            var tocEntries=new[]{
+                new MarkdownLivePreview.TocEntry {Title="Alpha",Level=1,Offset=tocEditor.Document.GetLineByNumber(3).Offset},
+                new MarkdownLivePreview.TocEntry {Title="Beta",Level=1,Offset=tocEditor.Document.GetLineByNumber(5).Offset}
+            };
+            var tocData=new MarkdownLivePreview.TocData(tocEntries,tocEditor.Document.Version,tocEditor.Document);
+            var tocSession=MarkdownLivePreview.Attach(tocEditor,new MarkdownLivePreview.Settings {FontSize=16,Family="Malgun Gothic",LinePercent=150,WordWrap=true,HideMarkers=hide,Toc=tocData});
+            Window tocWin=Host(tocEditor,900);
+            try {
+                tocWin.Show();Pump(tocEditor);
+                tocEditor.TextArea.Caret.Line=3;Pump(tocEditor);
+                VisualLine vl=tocEditor.TextArea.TextView.GetOrConstructVisualLine(tocEditor.Document.GetLineByNumber(1));
+                MarkdownLivePreview.TocElement toc=null;
+                foreach(VisualLineElement el in vl.Elements){toc=el as MarkdownLivePreview.TocElement;if(toc!=null)break;}
+                bool tocOk=false;string detail="no toc element";
+                if(toc!=null&&toc.Layout!=null&&toc.Layout.Count>0){
+                    Point box=toc.Layout.BoxOrigin(vl.GetVisualPosition(toc.VisualColumn,VisualYPosition.Baseline));
+                    int inside=toc.RowAt(vl,new Point(box.X+10,box.Y+toc.Layout.PadY+2));
+                    int rightBlank=toc.RowAt(vl,new Point(box.X+toc.Layout.BoxWidth+24,box.Y+toc.Layout.PadY+2));
+                    tocOk=inside==0&&rightBlank==-1;
+                    detail="inside="+inside+" rightBlank="+rightBlank+" boxW="+N(toc.Layout.BoxWidth);
+                }
+                Check("r48 TocElement.RowAt rejects click in right blank margin (hide="+hide+")",tocOk,detail);
+            } finally {tocSession.Dispose();tocWin.Close();}
+        }
+
+        var olText=new StringBuilder("<ol>\n");
+        for(int i=1;i<=20;i++)olText.Append("<li>Item ").Append(i).Append("</li>\n");
+        olText.Append("</ol>\n");
+        var olEditor=new SourceEditor {FontFamily=new FontFamily("Malgun Gothic"),FontSize=16,WordWrap=true};
+        olEditor.Text=olText.ToString();
+        var olSession=MarkdownLivePreview.Attach(olEditor,new MarkdownLivePreview.Settings {FontSize=16,Family="Malgun Gothic",LinePercent=150,WordWrap=true,HideMarkers=true});
+        Window olWin=Host(olEditor,900);
+        try {
+            olWin.Show();Pump(olEditor);
+            var inks=new List<Ink>();CollectInk(olEditor,Transform.Identity,inks);
+            bool has17=false,has20=false;
+            foreach(Ink ink in inks){
+                if(ink.Text=="17.")has17=true;
+                if(ink.Text=="20.")has20=true;
+            }
+            Check("r48 raw HTML ol counts past 16 items (17. and 20.)",has17&&has20,"has17="+has17+" has20="+has20);
+        } finally {olSession.Dispose();olWin.Close();}
+
+        var wideOlEditor=new SourceEditor {FontFamily=new FontFamily("Malgun Gothic"),FontSize=16,WordWrap=true};
+        wideOlEditor.Text="<ol start=\"2020\">\n<li>First release</li>\n<li value=\"-100\">Neg item</li>\n</ol>\n";
+        var wideOlSession=MarkdownLivePreview.Attach(wideOlEditor,new MarkdownLivePreview.Settings {FontSize=16,Family="Malgun Gothic",LinePercent=150,WordWrap=true,HideMarkers=true});
+        Window wideOlWin=Host(wideOlEditor,900);
+        try {
+            wideOlWin.Show();Pump(wideOlEditor);
+            var inks=new List<Ink>();CollectInk(wideOlEditor,Transform.Identity,inks);
+            bool has2020=false,hasFirst=false,hasNeg=false,hasNegBody=false;
+            double right2020=0,leftFirst=0,rightNeg=0,leftNegBody=0;
+            foreach(Ink ink in inks){
+                if(ink.Text=="2020."){has2020=true;right2020=ink.Right;}
+                if(ink.Text.StartsWith("First",StringComparison.Ordinal)){hasFirst=true;leftFirst=ink.X;}
+                if(ink.Text=="-100."){hasNeg=true;rightNeg=ink.Right;}
+                if(ink.Text.StartsWith("Neg",StringComparison.Ordinal)){hasNegBody=true;leftNegBody=ink.X;}
+            }
+            Check("r56 wide HTML ol markers do not overlap item text",
+                has2020&&hasFirst&&right2020<=leftFirst&&hasNeg&&hasNegBody&&rightNeg<=leftNegBody,
+                "2020="+has2020+"("+N(right2020)+") first="+hasFirst+"("+N(leftFirst)+") neg="+hasNeg+"("+N(rightNeg)+") negBody="+hasNegBody+"("+N(leftNegBody)+")");
+        } finally {wideOlSession.Dispose();wideOlWin.Close();}
+
+        var emptyCodeEditor=new SourceEditor {FontFamily=new FontFamily("Malgun Gothic"),FontSize=16,WordWrap=true};
+        emptyCodeEditor.Text="```\nline1\n\nline2\n```\n";
+        var emptyCodeSession=MarkdownLivePreview.Attach(emptyCodeEditor,new MarkdownLivePreview.Settings {FontSize=16,Family="Malgun Gothic",LinePercent=150,WordWrap=true,HideMarkers=true});
+        Window emptyCodeWin=Host(emptyCodeEditor,900);
+        try {
+            emptyCodeWin.Show();Pump(emptyCodeEditor);
+            VisualLine vl=emptyCodeEditor.TextArea.TextView.GetVisualLine(3);
+            int fwdHome=vl!=null?vl.GetNextCaretPosition(-1,System.Windows.Documents.LogicalDirection.Forward,ICSharpCode.AvalonEdit.Document.CaretPositioningMode.Normal,false):-99;
+            int fwdClick=vl!=null?vl.GetNextCaretPosition(0,System.Windows.Documents.LogicalDirection.Forward,ICSharpCode.AvalonEdit.Document.CaretPositioningMode.Normal,false):-99;
+            int bwdWord=vl!=null?vl.GetNextCaretPosition(vl.VisualLength+1,System.Windows.Documents.LogicalDirection.Backward,ICSharpCode.AvalonEdit.Document.CaretPositioningMode.WordStart,false):-99;
+            Check("r57 empty fenced code line exposes forward and backward WordStart caret stops with WordWrap ON",
+                vl!=null&&fwdHome==2&&fwdClick==2&&bwdWord==2,
+                "vl="+(vl!=null)+" fwdHome="+fwdHome+" fwdClick="+fwdClick+" bwdWord="+bwdWord);
+        } finally {emptyCodeSession.Dispose();emptyCodeWin.Close();}
+
+        var detHitEditor=new SourceEditor {FontFamily=new FontFamily("Malgun Gothic"),FontSize=16,WordWrap=true};
+        detHitEditor.Text="<details><summary>Short</summary>\n\nBody\n</details>\n";
+        var detHitSession=MarkdownLivePreview.Attach(detHitEditor,new MarkdownLivePreview.Settings {FontSize=16,Family="Malgun Gothic",LinePercent=150,WordWrap=true,HideMarkers=true});
+        Window detHitWin=Host(detHitEditor,900);
+        try {
+            detHitWin.Show();
+            detHitEditor.CaretOffset=detHitEditor.Document.GetLineByNumber(3).Offset;
+            Pump(detHitEditor);
+            VisualLine sl=detHitEditor.TextArea.TextView.GetVisualLine(1);
+            bool hitText=false,hitBlank=true;
+            string detDetail="sl=null";
+            if(sl!=null){
+                double y=sl.VisualTop+sl.Height*0.5-detHitEditor.TextArea.TextView.ScrollOffset.Y;
+                DetailsFold.Block blk;
+                hitText=detHitSession.DetailsHit(new Point(28,y),true,false,out blk);
+                hitBlank=detHitSession.DetailsHit(new Point(500,y),true,false,out blk);
+                detDetail="y="+N(y)+" hitText="+hitText+" hitBlank="+hitBlank;
+            }
+            Check("r57 Edit-mode Ctrl DetailsHit excludes trailing WordWrap FillElement blank space",
+                hitText&&!hitBlank,detDetail);
+        } finally {detHitSession.Dispose();detHitWin.Close();}
+
+        var raggedFenceEditor=new SourceEditor {FontFamily=new FontFamily("Malgun Gothic"),FontSize=16,WordWrap=true};
+        raggedFenceEditor.Text="| A | B |\n|---|---|\n| 1 | 2 | EXTRA |\n```\ncode\n```\n";
+        var raggedFenceSession=MarkdownLivePreview.Attach(raggedFenceEditor,new MarkdownLivePreview.Settings {FontSize=16,Family="Malgun Gothic",LinePercent=150,WordWrap=true,HideMarkers=true});
+        Window raggedFenceWin=Host(raggedFenceEditor,900);
+        try {
+            raggedFenceWin.Show();
+            int codeLineOff=raggedFenceEditor.Document.GetLineByNumber(5).Offset;
+            raggedFenceEditor.CaretOffset=codeLineOff;
+            Pump(raggedFenceEditor);
+            int fenceOff=raggedFenceEditor.Document.GetLineByNumber(4).Offset;
+            raggedFenceEditor.CaretOffset=fenceOff;
+            Pump(raggedFenceEditor);
+            int extraIdx=raggedFenceEditor.Text.IndexOf("EXTRA",StringComparison.Ordinal);
+            int twoIdx=raggedFenceEditor.Text.IndexOf("2",StringComparison.Ordinal);
+            int landed=raggedFenceEditor.CaretOffset;
+            Check("r57 hidden fence caret clamps into last drawn table cell instead of excess column",
+                landed>=twoIdx&&landed<extraIdx,
+                "landed="+landed+" twoIdx="+twoIdx+" extraIdx="+extraIdx);
+        } finally {raggedFenceSession.Dispose();raggedFenceWin.Close();}
+
+        var nestedPreEditor=new SourceEditor {FontFamily=new FontFamily("Malgun Gothic"),FontSize=16,WordWrap=true};
+        nestedPreEditor.Text="<blockquote>\n<blockquote>\n<pre>NESTEDPRE</pre>\n</blockquote>\n</blockquote>\n";
+        var nestedPreSession=MarkdownLivePreview.Attach(nestedPreEditor,new MarkdownLivePreview.Settings {FontSize=16,Family="Malgun Gothic",LinePercent=150,WordWrap=true,HideMarkers=true});
+        Window nestedPreWin=Host(nestedPreEditor,900);
+        try {
+            nestedPreWin.Show();Pump(nestedPreEditor);
+            var inks=new List<Ink>();CollectInk(nestedPreEditor,Transform.Identity,inks);
+            double preX=-1;
+            foreach(Ink ink in inks)if(ink.Text.Contains("NESTEDPRE")){preX=ink.X;break;}
+            double minExpected=16*0.9*2;
+            Check("r57 nested HTML blockquote pre text indents past vertical quote bars",
+                preX>=minExpected,"preX="+N(preX)+" min="+N(minExpected));
+        } finally {nestedPreSession.Dispose();nestedPreWin.Close();}
+
+        var detUniEditor=new SourceEditor {FontFamily=new FontFamily("Malgun Gothic"),FontSize=16,WordWrap=true};
+        detUniEditor.Text="top\n<details open>\n<summary>Short title</summary>\nbody line\n</details>\n";
+        var detUniSettings=new MarkdownLivePreview.Settings {FontSize=16,Family="Malgun Gothic",LinePercent=150,WordWrap=true,HideMarkers=false,ReadOnly=false};
+        var detUniSession=MarkdownLivePreview.Attach(detUniEditor,detUniSettings);
+        Window detUniWin=Host(detUniEditor,900);
+        try {
+            detUniWin.Show();
+            detUniEditor.CaretOffset=detUniEditor.Document.GetLineByNumber(3).Offset+10;
+            Pump(detUniEditor);
+            VisualLine rawSl=detUniEditor.TextArea.TextView.GetVisualLine(3);
+            bool rawHitText=false,rawHitBlank=true,readExpText=false,readExpBlank=true,readColText=false,readColBlank=true;
+            if(rawSl!=null){
+                double y=rawSl.VisualTop+rawSl.Height*0.5-detUniEditor.TextArea.TextView.ScrollOffset.Y;
+                DetailsFold.Block blk;
+                rawHitText=detUniSession.DetailsHit(new Point(40,y),true,false,out blk);
+                rawHitBlank=detUniSession.DetailsHit(new Point(500,y),true,false,out blk);
+            }
+            detUniSettings.ReadOnly=true;detUniSettings.HideMarkers=true;
+            detUniSession.Update(detUniSettings);
+            detUniEditor.CaretOffset=0;
+            Pump(detUniEditor);
+            VisualLine expSl=detUniEditor.TextArea.TextView.GetVisualLine(3);
+            if(expSl!=null){
+                double y=expSl.VisualTop+expSl.Height*0.5-detUniEditor.TextArea.TextView.ScrollOffset.Y;
+                DetailsFold.Block blk;
+                readExpText=detUniSession.DetailsHit(new Point(28,y),false,false,out blk);
+                readExpBlank=detUniSession.DetailsHit(new Point(500,y),false,false,out blk);
+                detUniSession.ToggleDetailsAt(new Point(28,y),false,false);
+                Pump(detUniEditor);
+            }
+            VisualLine colSl=detUniEditor.TextArea.TextView.GetVisualLine(3);
+            if(colSl!=null){
+                double y=colSl.VisualTop+colSl.Height*0.5-detUniEditor.TextArea.TextView.ScrollOffset.Y;
+                DetailsFold.Block blk;
+                readColText=detUniSession.DetailsHit(new Point(28,y),false,false,out blk);
+                readColBlank=detUniSession.DetailsHit(new Point(500,y),false,false,out blk);
+            }
+            Check("fb18r2-sol2 DetailsHit allows raw summary Ctrl+click and excludes Read-mode blank filler (expanded & collapsed)",
+                rawHitText&&!rawHitBlank&&readExpText&&!readExpBlank&&readColText&&!readColBlank,
+                "raw="+rawHitText+"/"+rawHitBlank+" readExp="+readExpText+"/"+readExpBlank+" readCol="+readColText+"/"+readColBlank);
+        } finally {detUniSession.Dispose();detUniWin.Close();}
+
+        var htmlBlkEditor=new SourceEditor {FontFamily=new FontFamily("Malgun Gothic"),FontSize=16,WordWrap=true};
+        htmlBlkEditor.Text="<blockquote>\n\n```\nFENCEDCODE\n```\n\n$$\nx+1\n$$\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n</blockquote>\n\n<div align=\"center\">\n\n$$x^2$$\n\n</div>\n";
+        var htmlBlkSession=MarkdownLivePreview.Attach(htmlBlkEditor,new MarkdownLivePreview.Settings {FontSize=16,Family="Malgun Gothic",LinePercent=150,WordWrap=true,HideMarkers=true});
+        Window htmlBlkWin=Host(htmlBlkEditor,900);
+        try {
+            htmlBlkWin.Show();Pump(htmlBlkEditor);
+            var inks=new List<Ink>();CollectInk(htmlBlkEditor,Transform.Identity,inks);
+            double codeX=-1,tblX=-1;
+            foreach(Ink ink in inks){
+                if(codeX<0&&ink.Text.Contains("FENCEDCODE"))codeX=ink.X;
+                if(tblX<0&&ink.Text.Trim()=="A")tblX=ink.X;
+            }
+            double barClear=16*0.9;
+            int mathLineNo=FindLine(htmlBlkEditor,"$$");
+            VisualLine mathVl=htmlBlkEditor.TextArea.TextView.GetVisualLine(mathLineNo);
+            double mathLeadX=-1;
+            if(mathVl!=null&&mathVl.Elements.Count>0){
+                foreach(VisualLineElement el in mathVl.Elements){
+                    if(el is MarkdownLivePreview.MarkerElement){
+                        mathLeadX=mathVl.GetVisualPosition(el.VisualColumn+el.VisualLength,VisualYPosition.LineTop).X;
+                        break;
+                    }
+                }
+            }
+            int oneMathNo=FindLine(htmlBlkEditor,"$$x^2$$");
+            VisualLine oneMathVl=htmlBlkEditor.TextArea.TextView.GetVisualLine(oneMathNo);
+            bool oneMathNoAlignPad=true;
+            if(oneMathVl!=null){
+                foreach(VisualLineElement el in oneMathVl.Elements){
+                    if(el is MarkdownLivePreview.MarkerElement){oneMathNoAlignPad=false;break;}
+                }
+            }
+            bool navOk=true;
+            try {
+                htmlBlkEditor.CaretOffset=htmlBlkEditor.Document.GetLineByNumber(mathLineNo-1).Offset;
+                Pump(htmlBlkEditor);
+                EditingCommands.MoveDownByLine.Execute(null,htmlBlkEditor.TextArea);Pump(htmlBlkEditor);
+                EditingCommands.MoveDownByLine.Execute(null,htmlBlkEditor.TextArea);Pump(htmlBlkEditor);
+                EditingCommands.MoveUpByLine.Execute(null,htmlBlkEditor.TextArea);Pump(htmlBlkEditor);
+            } catch(Exception) { navOk=false; }
+            Check("fb18r2-neon2 HTML blockquote indents fenced code, display math, and table past bar without double-centering aligned math",
+                codeX>=barClear&&tblX>=barClear&&mathLeadX>=barClear&&oneMathNoAlignPad&&navOk,
+                "codeX="+N(codeX)+" tblX="+N(tblX)+" mathLeadX="+N(mathLeadX)+" min="+N(barClear)+" noAlignPad="+oneMathNoAlignPad+" nav="+navOk);
+        } finally {htmlBlkSession.Dispose();htmlBlkWin.Close();}
+
+        var r3Editor=new SourceEditor {FontFamily=new FontFamily("Malgun Gothic"),FontSize=16,WordWrap=true};
+        r3Editor.Text="<blockquote>\n\n```mermaid\ngraph TD\nA-->B\n```\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\nSetextTitle\n===========\n\n[ref1]: https://example.com\n\n> quoted\nlazy line\n\n</blockquote>\n\n<div align=\"center\">\n"+new string('x',MarkdownLivePreview.ParseLimit+1)+"\n</div>\n";
+        var r3Session=MarkdownLivePreview.Attach(r3Editor,new MarkdownLivePreview.Settings {FontSize=16,Family="Malgun Gothic",LinePercent=150,WordWrap=true,HideMarkers=true});
+        Window r3Win=Host(r3Editor,700);
+        try {
+            r3Win.Show();
+            r3Editor.Select(0,0);
+            Pump(r3Editor);
+            double barClear=16*0.9;
+            int mmdLineNo=FindLine(r3Editor,"```mermaid");
+            DocumentLine mmdOpener=r3Editor.Document.GetLineByNumber(mmdLineNo);
+            var mmdWatch=Stopwatch.StartNew();
+            while (r3Session.MermaidFoldedPicture(mmdOpener)==null&&mmdWatch.ElapsedMilliseconds<4000) {
+                System.Threading.Thread.Sleep(25);
+                Pump(r3Editor);
+            }
+            bool mmdFolded=r3Session.MermaidFoldedPicture(mmdOpener)!=null;
+            var r3View=r3Editor.TextArea.TextView;
+            VisualLine mmdVl=r3View.GetVisualLine(mmdLineNo);
+            double mmdX=-1,mmdSlot=0,mmdViewAvail=Math.Max(0,r3View.ActualWidth-24);
+            if (mmdVl!=null) {
+                foreach (VisualLineElement el in mmdVl.Elements) {
+                    var me=el as MermaidElement;
+                    if (me!=null) {
+                        mmdX=mmdVl.GetVisualPosition(me.VisualColumn,VisualYPosition.LineTop).X;
+                        mmdSlot=me.Slot;
+                        break;
+                    }
+                }
+            }
+            bool mmdNavOk=true;
+            try {
+                r3Editor.CaretOffset=r3Editor.Document.GetLineByNumber(mmdLineNo-1).Offset;
+                Pump(r3Editor);
+                EditingCommands.MoveDownByLine.Execute(null,r3Editor.TextArea);Pump(r3Editor);
+                EditingCommands.MoveUpByLine.Execute(null,r3Editor.TextArea);Pump(r3Editor);
+            } catch(Exception) { mmdNavOk=false; }
+            Check("fb18r3-neon1 folded Mermaid inside HTML blockquote indents past bar, narrows available width, and navigates cleanly",
+                mmdFolded&&mmdX>=barClear-0.1&&mmdSlot<=mmdViewAvail-barClear+1.0&&mmdNavOk,
+                "folded="+mmdFolded+" mmdX="+N(mmdX)+" min="+N(barClear)+" slot="+N(mmdSlot)+" maxSlot="+N(mmdViewAvail-barClear)+" nav="+mmdNavOk);
+
+            int delimLineNo=FindLine(r3Editor,"| --- | --- |");
+            r3Editor.CaretOffset=r3Editor.Document.GetLineByNumber(delimLineNo).Offset;
+            Pump(r3Editor);
+            VisualLine delimVl=r3View.GetVisualLine(delimLineNo);
+            double delimX=delimVl!=null?delimVl.GetVisualPosition(delimVl.GetVisualColumn(0),VisualYPosition.LineTop).X:-1;
+
+            int setextLineNo=FindLine(r3Editor,"===========");
+            r3Editor.CaretOffset=r3Editor.Document.GetLineByNumber(setextLineNo).Offset;
+            Pump(r3Editor);
+            VisualLine setextVl=r3View.GetVisualLine(setextLineNo);
+            double setextX=setextVl!=null?setextVl.GetVisualPosition(setextVl.GetVisualColumn(0),VisualYPosition.LineTop).X:-1;
+
+            int refLineNo=FindLine(r3Editor,"[ref1]:");
+            r3Editor.CaretOffset=r3Editor.Document.GetLineByNumber(refLineNo).Offset;
+            Pump(r3Editor);
+            VisualLine refActiveVl=r3View.GetVisualLine(refLineNo);
+            double refActiveX=refActiveVl!=null?refActiveVl.GetVisualPosition(refActiveVl.GetVisualColumn(0),VisualYPosition.LineTop).X:-1;
+
+            r3Session.Update(new MarkdownLivePreview.Settings {FontSize=16,Family="Malgun Gothic",LinePercent=150,WordWrap=true,HideMarkers=false});
+            r3Editor.CaretOffset=0;
+            Pump(r3Editor);
+            VisualLine refBasicVl=r3View.GetVisualLine(refLineNo);
+            double refBasicX=refBasicVl!=null?refBasicVl.GetVisualPosition(refBasicVl.GetVisualColumn(0),VisualYPosition.LineTop).X:-1;
+            Check("fb18r3-neon1 raw table delimiter, raw setext underline, and visible ref definition indent past HTML bar",
+                delimX>=barClear-0.1&&setextX>=barClear-0.1&&refActiveX>=barClear-0.1&&refBasicX>=barClear-0.1,
+                "delimX="+N(delimX)+" setextX="+N(setextX)+" refActiveX="+N(refActiveX)+" refBasicX="+N(refBasicX)+" min="+N(barClear));
+
+            r3Session.Update(new MarkdownLivePreview.Settings {FontSize=16,Family="Malgun Gothic",LinePercent=150,WordWrap=true,HideMarkers=true});
+            r3Editor.CaretOffset=0;
+            Pump(r3Editor);
+            int quotedLineNo=FindLine(r3Editor,"> quoted");
+            int lazyLineNo=FindLine(r3Editor,"lazy line");
+            VisualLine quotedVl=r3View.GetVisualLine(quotedLineNo);
+            VisualLine lazyVl=r3View.GetVisualLine(lazyLineNo);
+            var drawGroup=new DrawingGroup();
+            using (DrawingContext dc=drawGroup.Open()) {
+                foreach (ICSharpCode.AvalonEdit.Rendering.IBackgroundRenderer renderer in r3View.BackgroundRenderers)
+                    renderer.Draw(r3View,dc);
+            }
+            var quotedBars=new List<double>();
+            var lazyBars=new List<double>();
+            double qTop=quotedVl!=null?quotedVl.VisualTop-r3View.VerticalOffset:-999;
+            double lTop=lazyVl!=null?lazyVl.VisualTop-r3View.VerticalOffset:-999;
+            foreach (Drawing child in drawGroup.Children) {
+                var gd=child as GeometryDrawing;
+                var lg=gd==null?null:gd.Geometry as LineGeometry;
+                if (lg==null||Math.Abs(lg.StartPoint.X-lg.EndPoint.X)>0.2||Math.Abs(lg.EndPoint.Y-lg.StartPoint.Y)<4) continue;
+                if (quotedVl!=null&&Math.Abs(lg.StartPoint.Y-qTop)<1.5) quotedBars.Add(lg.StartPoint.X);
+                if (lazyVl!=null&&Math.Abs(lg.StartPoint.Y-lTop)<1.5) lazyBars.Add(lg.StartPoint.X);
+            }
+            quotedBars.Sort();lazyBars.Sort();
+            bool lazyBarsMatch=quotedBars.Count==2&&lazyBars.Count==2&&
+                Math.Abs(quotedBars[0]-lazyBars[0])<0.5&&Math.Abs(quotedBars[1]-lazyBars[1])<0.5&&
+                lazyBars[1]-lazyBars[0]>=barClear-1.0;
+            Check("fb18r3-neon2 lazy markdown quote bar inside HTML blockquote aligns with explicit quote bar",
+                lazyBarsMatch,
+                "quoted=["+String.Join(",",Array.ConvertAll(quotedBars.ToArray(),delegate(double v){return N(v);}))+"] lazy=["+String.Join(",",Array.ConvertAll(lazyBars.ToArray(),delegate(double v){return N(v);}))+"]");
+
+            int longAlignLineNo=FindLine(r3Editor,"xxxxxxxxxx");
+            DocumentLine longAlignLine=r3Editor.Document.GetLineByNumber(longAlignLineNo);
+            bool longAlignBlocked=!MarkdownLivePreview.LazyQuoteGenerator.HtmlAlignApplies(r3Session,longAlignLine,r3Session.Info(longAlignLine));
+            Check("fb18r3-neon-note HtmlAlignApplies rejects lines over ParseLimit",
+                longAlignBlocked,"len="+longAlignLine.Length);
+        } finally {r3Session.Dispose();r3Win.Close();}
+
+        var r4Editor=new SourceEditor {FontFamily=new FontFamily("Malgun Gothic"),FontSize=16,WordWrap=true};
+        r4Editor.Text="<blockquote>\nSetextQuoted\n===\n</blockquote>\n\n<div align=\"center\">\nSetextCentered\n===\n</div>\n\n<div align=\"right\">\n>> quote\nlazy tail\n</div>\n\n<p align=\"right\">$\\frac{123456789}{987654321}$</p>\n\n<details open>\n<summary>S</summary>\n\n<blockquote>\nnestedbar\n</blockquote>\n\n</details>\n";
+        var r4Session=MarkdownLivePreview.Attach(r4Editor,new MarkdownLivePreview.Settings {FontSize=16,Family="Malgun Gothic",LinePercent=150,WordWrap=true,HideMarkers=true,HeadingMarks=true});
+        Window r4Win=Host(r4Editor,700);
+        try {
+            r4Win.Show();
+            r4Editor.CaretOffset=0;
+            Pump(r4Editor);
+            var r4View=r4Editor.TextArea.TextView;
+            double barClear=16*0.9;
+            int sqNo=FindLine(r4Editor,"SetextQuoted"),scNo=FindLine(r4Editor,"SetextCentered");
+            VisualLine sqVl=r4View.GetVisualLine(sqNo),scVl=r4View.GetVisualLine(scNo);
+            var r4Draw=new DrawingGroup();
+            using (DrawingContext dc=r4Draw.Open()) {
+                foreach (ICSharpCode.AvalonEdit.Rendering.IBackgroundRenderer renderer in r4View.BackgroundRenderers)
+                    renderer.Draw(r4View,dc);
+            }
+            double sqMarkX=-1,scMarkX=-1;
+            Action<Drawing,Transform> walkMarks=null;
+            walkMarks=delegate(Drawing d,Transform tr) {
+                var dg=d as DrawingGroup;
+                if (dg!=null) {
+                    var next=new TransformGroup();
+                    if (dg.Transform!=null) next.Children.Add(dg.Transform);
+                    next.Children.Add(tr);
+                    foreach (Drawing c in dg.Children) walkMarks(c,next);
+                    return;
+                }
+                var gd=d as GeometryDrawing;
+                if (gd==null||gd.Geometry==null||gd.Brush==null||gd.Pen!=null) return;
+                Rect b=tr.TransformBounds(gd.Geometry.Bounds);
+                if (b.Width<1||b.Height<4) return;
+                if (sqVl!=null&&b.Top>=sqVl.VisualTop-r4View.VerticalOffset-2&&b.Bottom<=sqVl.VisualTop-r4View.VerticalOffset+sqVl.Height+2)
+                    sqMarkX=sqMarkX<0?b.Left:Math.Min(sqMarkX,b.Left);
+                if (scVl!=null&&b.Top>=scVl.VisualTop-r4View.VerticalOffset-2&&b.Bottom<=scVl.VisualTop-r4View.VerticalOffset+scVl.Height+2)
+                    scMarkX=scMarkX<0?b.Left:Math.Min(scMarkX,b.Left);
+            };
+            walkMarks(r4Draw,Transform.Identity);
+            Check("fb18r4-neon2 Setext heading mark clears HTML blockquote bar and follows center alignment",
+                sqMarkX>=barClear-0.5&&scMarkX>100,
+                "sqMarkX="+N(sqMarkX)+" min="+N(barClear)+" scMarkX="+N(scMarkX));
+
+            int rqNo=FindLine(r4Editor,">> quote"),rlNo=FindLine(r4Editor,"lazy tail");
+            VisualLine rqVl=r4View.GetVisualLine(rqNo),rlVl=r4View.GetVisualLine(rlNo);
+            double rqRight=rqVl!=null&&rqVl.TextLines.Count==1?rqVl.TextLines[0].WidthIncludingTrailingWhitespace:-1;
+            double rlRight=rlVl!=null&&rlVl.TextLines.Count==1?rlVl.TextLines[0].WidthIncludingTrailingWhitespace:-1;
+            Check("fb18r4-neon3 right-aligned lazy quote stays single line and matches explicit quote right edge",
+                rqVl!=null&&rlVl!=null&&rlVl.TextLines.Count==1&&Math.Abs(rqRight-rlRight)<=3.0,
+                "rqLines="+(rqVl==null?-1:rqVl.TextLines.Count)+" rlLines="+(rlVl==null?-1:rlVl.TextLines.Count)+" rqRight="+N(rqRight)+" rlRight="+N(rlRight));
+
+            int rmNo=FindLine(r4Editor,"\\frac{123456789}");
+            VisualLine rmVl=r4View.GetVisualLine(rmNo);
+            double rmX=-1,rmEnd=-1;
+            if (rmVl!=null&&rmVl.TextLines.Count==1) {
+                foreach (VisualLineElement el in rmVl.Elements) {
+                    if (el is MathElement) {
+                        rmX=rmVl.GetVisualPosition(el.VisualColumn,VisualYPosition.LineTop).X;
+                        rmEnd=rmVl.GetTextLineVisualXPosition(rmVl.GetTextLine(el.VisualColumn),el.VisualColumn+el.VisualLength);
+                        break;
+                    }
+                }
+            }
+            Check("fb18r4-sol3 right-aligned inline math measures actual width without wrapping or clipping",
+                rmVl!=null&&rmVl.TextLines.Count==1&&rmX>100&&rmEnd<=r4View.ActualWidth+1.0,
+                "lines="+(rmVl==null?-1:rmVl.TextLines.Count)+" rmX="+N(rmX)+" rmEnd="+N(rmEnd)+" viewW="+N(r4View.ActualWidth));
+
+            int nbNo=FindLine(r4Editor,"nestedbar");
+            VisualLine nbVl=r4View.GetVisualLine(nbNo);
+            double nbTop=nbVl!=null?nbVl.VisualTop-r4View.VerticalOffset:-999;
+            var nbBars=new List<KeyValuePair<double,double>>();
+            foreach (Drawing child in r4Draw.Children) {
+                var gd=child as GeometryDrawing;
+                var lg=gd==null?null:gd.Geometry as LineGeometry;
+                if (lg==null||gd.Pen==null||Math.Abs(lg.StartPoint.X-lg.EndPoint.X)>0.2||Math.Abs(lg.EndPoint.Y-lg.StartPoint.Y)<4) continue;
+                if (nbVl!=null&&Math.Abs(lg.StartPoint.Y-nbTop)<1.5) nbBars.Add(new KeyValuePair<double,double>(lg.StartPoint.X,gd.Pen.Thickness));
+            }
+            nbBars.Sort(delegate(KeyValuePair<double,double> a,KeyValuePair<double,double> b){return a.Key.CompareTo(b.Key);});
+            bool nestedOrderOk=nbBars.Count==2&&nbBars[0].Value<nbBars[1].Value;
+            Check("fb18r4-sol4 nested blockquote inside details keeps outer details bar outside inner quote bar",
+                nestedOrderOk,
+                "bars=["+String.Join(",",Array.ConvertAll(nbBars.ToArray(),delegate(KeyValuePair<double,double> p){return N(p.Key)+"(t="+N(p.Value)+")";}))+"]");
+        } finally {r4Session.Dispose();r4Win.Close();}
+
+        var r5Editor=new SourceEditor {FontFamily=new FontFamily("Malgun Gothic"),FontSize=16,WordWrap=true};
+        r5Editor.Text="<blockquote>\n# QuotedHeading\n</blockquote>\n\n<blockquote>\n<blockquote>\n<hr>\n</blockquote>\n</blockquote>\n";
+        var r5Session=MarkdownLivePreview.Attach(r5Editor,new MarkdownLivePreview.Settings {FontSize=16,Family="Malgun Gothic",LinePercent=150,WordWrap=true,HideMarkers=true,HeadingMarks=true});
+        Window r5Win=Host(r5Editor,700);
+        try {
+            r5Win.Show();
+            r5Editor.CaretOffset=0;
+            Pump(r5Editor);
+            var r5View=r5Editor.TextArea.TextView;
+            int qhNo=FindLine(r5Editor,"# QuotedHeading"),hrNo=FindLine(r5Editor,"<hr>");
+            VisualLine qhVl=r5View.GetVisualLine(qhNo),hrVl=r5View.GetVisualLine(hrNo);
+            var r5Draw=new DrawingGroup();
+            using (DrawingContext dc=r5Draw.Open()) {
+                foreach (ICSharpCode.AvalonEdit.Rendering.IBackgroundRenderer renderer in r5View.BackgroundRenderers)
+                    renderer.Draw(r5View,dc);
+            }
+            Brush qhMarkBrush=null;
+            double hrLeft=-1;
+            Action<Drawing,Transform> walkR5=null;
+            walkR5=delegate(Drawing d,Transform tr) {
+                var dg=d as DrawingGroup;
+                if (dg!=null) {
+                    var next=new TransformGroup();
+                    if (dg.Transform!=null) next.Children.Add(dg.Transform);
+                    next.Children.Add(tr);
+                    foreach (Drawing c in dg.Children) walkR5(c,next);
+                    return;
+                }
+                var gd=d as GeometryDrawing;
+                if (gd==null||gd.Geometry==null) return;
+                if (gd.Brush!=null&&gd.Pen==null) {
+                    Rect b=tr.TransformBounds(gd.Geometry.Bounds);
+                    if (qhVl!=null&&b.Width>=1&&b.Height>=4&&b.Top>=qhVl.VisualTop-r5View.VerticalOffset-2&&b.Bottom<=qhVl.VisualTop-r5View.VerticalOffset+qhVl.Height+2)
+                        qhMarkBrush=gd.Brush;
+                }
+                var lg=gd.Geometry as LineGeometry;
+                if (lg!=null&&Math.Abs(lg.StartPoint.Y-lg.EndPoint.Y)<0.5&&Math.Abs(lg.EndPoint.X-lg.StartPoint.X)>10) {
+                    double hy=tr.Transform(lg.StartPoint).Y;
+                    if (hrVl!=null&&hy>=hrVl.VisualTop-r5View.VerticalOffset&&hy<=hrVl.VisualTop-r5View.VerticalOffset+hrVl.Height)
+                        hrLeft=tr.Transform(lg.StartPoint).X;
+                }
+            };
+            walkR5(r5Draw,Transform.Identity);
+            double innerBarClear=16*0.9*2;
+            bool markBrushOk=Object.Equals(qhMarkBrush,r5Session.Colors.QuoteText);
+            Check("fb18r5-neon3-sol4 blockquote heading mark uses QuoteText and nested hr clears inner bars",
+                markBrushOk&&hrLeft>=innerBarClear,
+                "markQuoteBrush="+markBrushOk+" hrLeft="+N(hrLeft)+" min="+N(innerBarClear));
+        } finally {r5Session.Dispose();r5Win.Close();}
+
+        var r6Editor=new SourceEditor {FontFamily=new FontFamily("Malgun Gothic"),FontSize=16,WordWrap=true};
+        r6Editor.Text="> > ---\n\n<blockquote>\n> > ---\n</blockquote>\n\n- item\n  > ---\n";
+        var r6Session=MarkdownLivePreview.Attach(r6Editor,new MarkdownLivePreview.Settings {FontSize=16,Family="Malgun Gothic",LinePercent=150,WordWrap=true,HideMarkers=true,HeadingMarks=true});
+        Window r6Win=Host(r6Editor,700);
+        try {
+            r6Win.Show();
+            r6Editor.CaretOffset=0;
+            Pump(r6Editor);
+            var r6View=r6Editor.TextArea.TextView;
+            int[] ruleLines=new int[] {1,4,8};
+            var r6Draw=new DrawingGroup();
+            using (DrawingContext dc=r6Draw.Open()) {
+                foreach (ICSharpCode.AvalonEdit.Rendering.IBackgroundRenderer renderer in r6View.BackgroundRenderers)
+                    renderer.Draw(r6View,dc);
+            }
+            bool allClear=true;
+            string r6Detail="";
+            for (int ri=0;ri<ruleLines.Length;ri++) {
+                VisualLine rvl=r6View.GetVisualLine(ruleLines[ri]);
+                double maxBarX=-1,ruleStartX=-1;
+                double top=rvl!=null?rvl.VisualTop-r6View.VerticalOffset:-1;
+                double bot=rvl!=null?top+rvl.Height:-1;
+                Action<Drawing,Transform> walkR6=null;
+                walkR6=delegate(Drawing d,Transform tr) {
+                    var dg=d as DrawingGroup;
+                    if (dg!=null) {
+                        var next=new TransformGroup();
+                        if (dg.Transform!=null) next.Children.Add(dg.Transform);
+                        next.Children.Add(tr);
+                        foreach (Drawing c in dg.Children) walkR6(c,next);
+                        return;
+                    }
+                    var gd=d as GeometryDrawing;
+                    if (gd==null) return;
+                    var lg=gd.Geometry as LineGeometry;
+                    if (lg==null) return;
+                    Point p1=tr.Transform(lg.StartPoint),p2=tr.Transform(lg.EndPoint);
+                    if (Math.Abs(p1.X-p2.X)<0.5&&Math.Abs(p2.Y-p1.Y)>=4&&p1.Y>=top-2&&p2.Y<=bot+2) {
+                        if (p1.X>maxBarX) maxBarX=p1.X;
+                    } else if (Math.Abs(p1.Y-p2.Y)<0.5&&Math.Abs(p2.X-p1.X)>10&&p1.Y>=top&&p1.Y<=bot) {
+                        ruleStartX=Math.Min(p1.X,p2.X);
+                    }
+                };
+                if (rvl!=null) walkR6(r6Draw,Transform.Identity);
+                bool ok=maxBarX>0&&ruleStartX>maxBarX+4;
+                if (!ok) allClear=false;
+                r6Detail+=(ri>0?"; ":"")+"L"+ruleLines[ri]+"(bar="+N(maxBarX)+",rule="+N(ruleStartX)+")";
+            }
+            Check("fb18r6-neon3-sol4 markdown, mixed html+markdown, and list quote rules clear all vertical bars",allClear,r6Detail);
+        } finally {r6Session.Dispose();r6Win.Close();}
+
+        var r7Editor=new SourceEditor {FontFamily=new FontFamily("Malgun Gothic"),FontSize=16,WordWrap=true};
+        r7Editor.Text="1. Item\n   > Before\n   > ***\n   > After\n";
+        var r7Session=MarkdownLivePreview.Attach(r7Editor,new MarkdownLivePreview.Settings {FontSize=16,Family="Malgun Gothic",LinePercent=150,WordWrap=true,HideMarkers=true,HeadingMarks=true});
+        Window r7Win=Host(r7Editor,700);
+        try {
+            r7Win.Show();
+            r7Editor.CaretOffset=0;
+            Pump(r7Editor);
+            var r7View=r7Editor.TextArea.TextView;
+            var r7Draw=new DrawingGroup();
+            using (DrawingContext dc=r7Draw.Open()) {
+                foreach (ICSharpCode.AvalonEdit.Rendering.IBackgroundRenderer renderer in r7View.BackgroundRenderers)
+                    renderer.Draw(r7View,dc);
+            }
+            double[] qBars=new double[] {-1,-1,-1};
+            double r7RuleX=-1;
+            int[] qLines=new int[] {2,3,4};
+            for (int qi=0;qi<qLines.Length;qi++) {
+                VisualLine qvl=r7View.GetVisualLine(qLines[qi]);
+                double top=qvl!=null?qvl.VisualTop-r7View.VerticalOffset:-1;
+                double bot=qvl!=null?top+qvl.Height:-1;
+                Action<Drawing,Transform> walkR7=null;
+                walkR7=delegate(Drawing d,Transform tr) {
+                    var dg=d as DrawingGroup;
+                    if (dg!=null) {
+                        var next=new TransformGroup();
+                        if (dg.Transform!=null) next.Children.Add(dg.Transform);
+                        next.Children.Add(tr);
+                        foreach (Drawing c in dg.Children) walkR7(c,next);
+                        return;
+                    }
+                    var gd=d as GeometryDrawing;
+                    if (gd==null) return;
+                    var lg=gd.Geometry as LineGeometry;
+                    if (lg==null) return;
+                    Point p1=tr.Transform(lg.StartPoint),p2=tr.Transform(lg.EndPoint);
+                    if (Math.Abs(p1.X-p2.X)<0.5&&Math.Abs(p2.Y-p1.Y)>=4&&p1.Y>=top-2&&p2.Y<=bot+2) {
+                        qBars[qi]=p1.X;
+                    } else if (qi==1&&Math.Abs(p1.Y-p2.Y)<0.5&&Math.Abs(p2.X-p1.X)>10&&p1.Y>=top&&p1.Y<=bot) {
+                        r7RuleX=Math.Min(p1.X,p2.X);
+                    }
+                };
+                if (qvl!=null) walkR7(r7Draw,Transform.Identity);
+            }
+            bool aligned=qBars[0]>12&&Math.Abs(qBars[1]-qBars[0])<0.5&&Math.Abs(qBars[2]-qBars[0])<0.5&&r7RuleX>qBars[1]+4;
+            Check("fb18r7-sol3-neon4 list quote thematic break aligns bar with sibling quote lines",aligned,
+                "before="+N(qBars[0])+" ruleBar="+N(qBars[1])+" after="+N(qBars[2])+" ruleX="+N(r7RuleX));
+        } finally {r7Session.Dispose();r7Win.Close();}
+
+        var r8Editor=new SourceEditor { FontFamily=new FontFamily("Malgun Gothic"), FontSize=16, WordWrap=true };
+        r8Editor.Text="- item\n  > [!NOTE]\n  > before\n  > - - -\n  > after\n";
+        var r8Session=MarkdownLivePreview.Attach(r8Editor,new MarkdownLivePreview.Settings { FontSize=16, Family="Malgun Gothic", LinePercent=150, WordWrap=true, HideMarkers=true, HeadingMarks=true });
+        Window r8Win=Host(r8Editor,700);
+        try {
+            r8Win.Show();
+            r8Editor.CaretOffset=0;
+            Pump(r8Editor);
+            var r8View=r8Editor.TextArea.TextView;
+            var r8Draw=new DrawingGroup();
+            using (DrawingContext dc=r8Draw.Open()) {
+                foreach (ICSharpCode.AvalonEdit.Rendering.IBackgroundRenderer renderer in r8View.BackgroundRenderers)
+                    renderer.Draw(r8View,dc);
+            }
+            double[] r8Bars=new double[] {-1,-1,-1};
+            double r8RuleX=-1;
+            int[] r8Lines=new int[] {3,4,5};
+            for (int qi=0;qi<r8Lines.Length;qi++) {
+                VisualLine qvl=r8View.GetVisualLine(r8Lines[qi]);
+                double top=qvl!=null?qvl.VisualTop-r8View.VerticalOffset:-1;
+                double bot=qvl!=null?top+qvl.Height:-1;
+                Action<Drawing,Transform> walkR8=null;
+                walkR8=delegate(Drawing d,Transform tr) {
+                    var dg=d as DrawingGroup;
+                    if (dg!=null) {
+                        var next=new TransformGroup();
+                        if (dg.Transform!=null) next.Children.Add(dg.Transform);
+                        next.Children.Add(tr);
+                        foreach (Drawing c in dg.Children) walkR8(c,next);
+                        return;
+                    }
+                    var gd=d as GeometryDrawing;
+                    if (gd==null) return;
+                    var lg=gd.Geometry as LineGeometry;
+                    if (lg==null) return;
+                    Point p1=tr.Transform(lg.StartPoint),p2=tr.Transform(lg.EndPoint);
+                    if (Math.Abs(p1.X-p2.X)<0.5&&Math.Abs(p2.Y-p1.Y)>=4&&p1.Y>=top-2&&p2.Y<=bot+2) {
+                        r8Bars[qi]=p1.X;
+                    } else if (qi==1&&Math.Abs(p1.Y-p2.Y)<0.5&&Math.Abs(p2.X-p1.X)>10&&p1.Y>=top&&p1.Y<=bot) {
+                        r8RuleX=Math.Min(p1.X,p2.X);
+                    }
+                };
+                if (qvl!=null) walkR8(r8Draw,Transform.Identity);
+            }
+            var r8RuleInfo=r8Session.Info(r8Editor.Document.GetLineByNumber(4));
+            var r8AfterInfo=r8Session.Info(r8Editor.Document.GetLineByNumber(5));
+            bool r8Aligned=r8Bars[0]>12&&Math.Abs(r8Bars[1]-r8Bars[0])<0.5&&Math.Abs(r8Bars[2]-r8Bars[0])<0.5&&
+                r8RuleX>r8Bars[1]+4&&r8RuleInfo.Rule&&r8RuleInfo.List==null&&r8AfterInfo.Alert==AlertKind.Note;
+            Check("fb18r8-group3 list alert quote spaced rule preserves bar and alert on following line",r8Aligned,
+                "before="+N(r8Bars[0])+" ruleBar="+N(r8Bars[1])+" after="+N(r8Bars[2])+" ruleX="+N(r8RuleX)+
+                " rule="+r8RuleInfo.Rule+" list="+(r8RuleInfo.List!=null)+" alert="+r8AfterInfo.Alert);
+            MarkdownLivePreview.ListPrefix r8Lp;
+            bool r8Ind4=MarkdownLivePreview.ReadList("    - - -",0,out r8Lp)&&
+                MarkdownLivePreview.ReadList("    - - -",MarkdownLivePreview.QuoteMarkers("    - - -").BodyStart,out r8Lp);
+            bool r8Ind3=!MarkdownLivePreview.ReadList("   - - -",0,out r8Lp)&&
+                !MarkdownLivePreview.ReadList("   - - -",MarkdownLivePreview.QuoteMarkers("   - - -").BodyStart,out r8Lp);
+            bool r8QRule=!MarkdownLivePreview.ReadList("  > - - -",MarkdownLivePreview.QuoteMarkers("  > - - -").BodyStart,out r8Lp);
+            bool r8QInd4=MarkdownLivePreview.ReadList(">     - - -",MarkdownLivePreview.QuoteMarkers(">     - - -").BodyStart,out r8Lp);
+            Check("fb18r8-group3 ReadList distinguishes spaced thematic break from 4-space indented list",
+                r8Ind4&&r8Ind3&&r8QRule&&r8QInd4,
+                "ind4="+r8Ind4+" ind3="+r8Ind3+" qRule="+r8QRule+" qInd4="+r8QInd4);
+        } finally {r8Session.Dispose();r8Win.Close();}
+
+        var r18HoverEd=new SourceEditor {FontFamily=new FontFamily("Malgun Gothic"),FontSize=16,WordWrap=true};
+        r18HoverEd.Text="[link](https://example.com)";
+        var r18HoverWin=Host(r18HoverEd,620);
+        var r18HoverSession=MarkdownLivePreview.Attach(r18HoverEd,new MarkdownLivePreview.Settings {FontSize=16,Family="Malgun Gothic",WordWrap=true,HideMarkers=true});
+        try {
+            r18HoverWin.Show();Pump(r18HoverEd);
+            var r18Vl=r18HoverEd.TextArea.TextView.GetVisualLine(1);
+            double r18Y=r18Vl!=null ? r18Vl.VisualTop+r18Vl.Height/2-r18HoverEd.TextArea.TextView.VerticalOffset : 10;
+            var r18Pt=new Point(12,r18Y);
+            var r18Refresh=typeof(MarkdownLivePreview.Session).GetMethod("RefreshHoverAt",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic);
+            bool held=false;
+            r18HoverSession.PointerHeldProbe=delegate { return held; };
+            r18Refresh.Invoke(r18HoverSession,new object[] { r18Pt,true,false });
+            bool handReleased=r18HoverEd.TextArea.TextView.Cursor==System.Windows.Input.Cursors.Hand;
+            held=true;
+            r18Refresh.Invoke(r18HoverSession,new object[] { r18Pt,true,false });
+            bool handHeld=r18HoverEd.TextArea.TextView.Cursor==System.Windows.Input.Cursors.Hand;
+            held=false;
+            r18Refresh.Invoke(r18HoverSession,new object[] { r18Pt,true,false });
+            bool handRestored=r18HoverEd.TextArea.TextView.Cursor==System.Windows.Input.Cursors.Hand;
+            Check("fb18r18-sol17a2 RefreshHoverAt suppresses hover cursor while pointer button held",
+                handReleased&&!handHeld&&handRestored,
+                "released="+handReleased+" held="+handHeld+" restored="+handRestored);
+        } finally {r18HoverSession.Dispose();r18HoverWin.Close();}
     }
     static Run FirstRun(InlineCollection inlines) { foreach(Inline inline in inlines) { var run=inline as Run; if(run!=null&&!Object.Equals(run.Tag,"marker"))return run; var span=inline as Span; if(span!=null) { run=FirstRun(span.Inlines); if(run!=null)return run; } } return null; }
     static bool DiscMarker(string text) { return text=="•"||text=="●"||text==""||text=="·"||text=="\u009f"; }

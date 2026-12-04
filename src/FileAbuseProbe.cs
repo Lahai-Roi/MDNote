@@ -334,21 +334,41 @@ internal static class FileAbuseProbe {
         try {
             SetField(window, "documentOperationBusy", false);
             try { Invoke(window, "CaptureTab"); } catch (Exception) { }
-            string value = GetText(window);
-            SetField(window, "saved", value);
+            SourceEditor activeSource = Source(window);
+            SavedBaseline activeBaseline = Field<SavedBaseline>(window, "savedBaseline");
+            if (activeBaseline != null && activeSource != null && activeSource.Document != null) {
+                SetField(window, "savedBaseline", SavedBaseline.Capture(activeSource.Document));
+                SetField(window, "saved", "");
+                SetField(window, "sourceSnapshotDirty", false);
+            } else {
+                string value = GetText(window);
+                SetField(window, "savedBaseline", null);
+                SetField(window, "saved", value);
+                SetField(window, "documentText", value);
+                SetField(window, "sourceSnapshotDirty", false);
+                SetField(window, "bufferTextElided", false);
+            }
             SetField(window, "savedTextMode", GetPlainText(window));
+            RequireProperty("savedNewline").SetValue(window, GetNewline(window), null);
             SetField(window, "recoveredDocument", false);
+            try { Invoke(window, "CaptureTab"); } catch (Exception) { }
             object documents = null;
             try { documents = FieldValue(window, "documents"); } catch (Exception) { }
             if (documents != null) {
-                foreach (object state in (IEnumerable)documents) {
-                    try {
-                        Type type = state.GetType();
-                        FieldInfo saved = type.GetField("Saved", Members);
-                        FieldInfo recovered = type.GetField("Recovered", Members);
-                        if (saved != null) saved.SetValue(state, value);
-                        if (recovered != null) recovered.SetValue(state, false);
-                    } catch (Exception) { }
+                foreach (object item in (IEnumerable)documents) {
+                    var state = item as MainWindow.DocumentTab;
+                    if (state == null) continue;
+                    if ((state.SavedBaseline != null || state.TextElided) && state.Source != null && state.Source.Document != null) {
+                        state.SavedBaseline = SavedBaseline.Capture(state.Source.Document);
+                        state.Saved = "";
+                    } else {
+                        state.SavedBaseline = null;
+                        state.Saved = state.Text ?? "";
+                    }
+                    state.SavedTextMode = state.TextMode ?? IsPlainFileName(state.Path ?? "");
+                    if (state.History != null) state.History.SavedNewline = state.Newline;
+                    state.Dirty = false;
+                    state.Recovered = false;
                 }
             }
             Progress("close-start " + currentCase);
@@ -596,6 +616,8 @@ internal static class FileAbuseProbe {
         samples.Add(MakeSample("md-crlf", "문서.md", mdCrlf, Utf8NoBom(mdCrlf), 65001, false, 0));
         samples.Add(MakeSample("md-bom-lf", "bom.md", mdBomLf, Utf8Bom(mdBomLf), 65001, false, 0));
         samples.Add(MakeSample("utf16le-bom", "utf16le.txt", utf16LeText, Utf16Le(utf16LeText), 1200, false, 0));
+        const string utf16LeLeadingNul = "\0앞\r\n둘째 줄\r\n";
+        samples.Add(MakeSample("utf16le-bom-leading-nul", "utf16le-nul.txt", utf16LeLeadingNul, Utf16Le(utf16LeLeadingNul), 1200, true, 1200));
         samples.Add(MakeSample("utf16be-bom", "utf16be.txt", utf16BeText, Utf16Be(utf16BeText), 1201, false, 0));
         samples.Add(MakeSample("utf32le-bom", "utf32le.txt", utf32LeText, Utf32Le(utf32LeText), 12000, false, 0));
         samples.Add(MakeSample("utf32be-bom", "utf32be.md", utf32BeText, Utf32Be(utf32BeText), 12001, false, 0));
@@ -617,6 +639,9 @@ internal static class FileAbuseProbe {
         samples.Add(MakeSample("one-line-200k", "oneline.txt", oneLineText, Utf8NoBom(oneLineText), 65001, false, 0));
         samples.Add(MakeSample("thirty-thousand-lines", "lines.txt", manyLinesText, Utf8NoBom(manyLinesText), 65001, false, 0));
 
+        OpenWhileWritingCase(mixedText);
+        LinkedSaveCase();
+        MixedNewlineToggleCase(mixedText);
         foreach (Sample sample in samples) CleanCase(sample);
         if (BudgetLeft()) RunRefusalCases();
         if (BudgetLeft()) RunEditCases(samples);
@@ -625,7 +650,96 @@ internal static class FileAbuseProbe {
         if (BudgetLeft()) RunAtomicCases();
         if (BudgetLeft()) RunConversionCases();
         if (BudgetLeft()) FolderOpenCase();
+        if (BudgetLeft()) FolderCreateNameCase();
+        if (BudgetLeft()) FolderCreateOpenCase();
         if (BudgetLeft()) RunEncodingRefusalCases();
+    }
+
+    static void OpenWhileWritingCase(string mixed) {
+        string dir = CaseDir("open-shared-writer");
+        byte[] original = Utf8Bom(mixed);
+        string file = WriteFile(dir, "mixed.txt", original);
+        BeginCase("open-shared-writer", "open mixed newlines while another handle holds write access, then clean-save after it closes");
+        MainWindow window = null;
+        try {
+            window = NewWindow();
+            using (var writer = new FileStream(file, FileMode.Open, FileAccess.Write, FileShare.ReadWrite)) {
+                window.LoadFile(file); Pump(120);
+                Check("shared-open-buffer", GetText(window) == NormalizeLineEndings(mixed, DetectNewline(mixed)), "decoded mixed-newline buffer", Esc(GetText(window)));
+                Check("shared-open-original", BytesEqual(Field<byte[]>(window, "documentOriginalBytes"), original), "original bytes", "stored bytes differ");
+            }
+            Check("shared-open-clean-save", SaveInPlace(window) && BytesEqual(File.ReadAllBytes(file), original), "original bytes on disk", "save failed or bytes differ");
+        } catch (Exception error) {
+            Check("no-exception", false, "no exception", OneLine(error.ToString()));
+        } finally { CloseQuiet(window); EndCase(); }
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    internal static extern bool CreateHardLinkW(string link, string target, IntPtr reserved);
+    static void LinkedSaveCase() {
+        string dir = CaseDir("save-hardlink");
+        const string original = "original longer than its replacement";
+        string primary = WriteFile(dir, "original.md", Utf8NoBom(original));
+        string alias = Path.Combine(dir, "alias.md");
+        BeginCase("save-hardlink", "refuse Save As to an alias held by a different window, then save through the alias without detaching it");
+        MainWindow owner = null, saver = null;
+        try {
+            if (!CreateHardLinkW(alias, primary, IntPtr.Zero)) throw new System.ComponentModel.Win32Exception(System.Runtime.InteropServices.Marshal.GetLastWin32Error());
+            owner = NewWindow(); owner.LoadFile(primary); Pump(120);
+            var originalEditor = Source(owner);
+            int tabs = owner.OpenDocumentCount;
+            EnqueueEncodingOpen(owner, alias, null);
+            Check("open-hardlink-deduplicates", WaitForOpenQueue(owner, 5000) && owner.OpenDocumentCount == tabs && Object.ReferenceEquals(originalEditor, Source(owner)), "same tab and editor", "alias opened a second tab");
+            saver = NewWindow();
+            int windows=Application.Current.Windows.Count;
+            var previousActive=DocumentActivation.ActiveWindow;
+            try{DocumentActivation.ActiveWindow=saver;DocumentActivation.DispatchFiles(Application.Current,new[]{alias});}
+            finally{DocumentActivation.ActiveWindow=previousActive;}
+            Check("forward-hardlink-deduplicates", Application.Current.Windows.Count==windows&&owner.OpenDocumentCount==tabs&&GetPath(saver)=="", "receiver stays blank", "forwarding created a second editor");
+            MainWindow.OpenLinkedDocument(alias,"");Pump(120);
+            Check("link-hardlink-deduplicates", Application.Current.Windows.Count==windows&&owner.OpenDocumentCount==tabs, "link activated existing window", "link created a second window");
+            string notice = null;
+            MainWindow.SaveTargetInUseNotice = delegate(string message) { notice = message; };
+            Check("saveas-held-alias", !SaveAsWithPicker(saver, alias) && notice != null && ReadUtf8(primary) == original, "refusal, original untouched", "no refusal or original changed");
+            string moved = Path.Combine(dir, "moved.md");
+            File.Move(primary, moved);
+            try {
+                notice = null;
+                Check("saveas-cached-alias-hold", !SaveAsWithPicker(saver, alias) && notice != null && ReadUtf8(alias) == original, "cached identity still refuses while the held spelling is unavailable", "hold was lost when the old path disappeared");
+                string local = Path.Combine(dir, "unrelated.md");
+                Check("save-unrelated-to-unavailable-tab", SaveAsWithPicker(saver, local) && File.Exists(local), "unrelated save succeeds", "unrelated save failed");
+            } finally { File.Move(moved, primary); }
+            CloseQuiet(owner); owner = null;
+            saver.LoadFile(alias); Pump(120);
+            EnterEdit(saver);
+            Source(saver).Document.Replace(0, Source(saver).Document.TextLength, "new"); Pump(100);
+            Check("save-hardlink-preserved", SaveInPlace(saver) && ReadUtf8(primary) == "new" && ReadUtf8(alias) == "new", "both names contain exactly new", "save failed, one name detached or length unchanged");
+            Check("save-hardlink-cleanup", TempFiles(dir).Length == 0 && Directory.GetFiles(dir, ".mdnote-*.bak").Length == 0, "no staged files or backups after success", "stage or backup remains");
+        } catch (Exception error) {
+            Check("no-exception", false, "no exception", OneLine(error.ToString()));
+        } finally { MainWindow.SaveTargetInUseNotice = null; CloseQuiet(saver); CloseQuiet(owner); EndCase(); }
+    }
+
+    static void MixedNewlineToggleCase(string mixed) {
+        string dir = CaseDir("mixed-newline-toggle");
+        byte[] original = Utf8Bom(mixed), expected = Utf8Bom("a\nb\nc\nd\n");
+        string file = WriteFile(dir, "mixed.txt", original);
+        BeginCase("mixed-newline-toggle", "open mixed CRLF/LF/CR -> save unchanged -> toggle -> save LF");
+        MainWindow window = null;
+        try {
+            window = NewWindow(); window.LoadFile(file); Pump(120);
+            bool saved = SaveInPlace(window);
+            byte[] disk = File.ReadAllBytes(file);
+            Check("pre-toggle-bytes", saved && BytesEqual(disk, original), BytesState(original), ByteDiff(original, disk));
+            EnterEdit(window); window.ToggleDocumentNewline(); Pump(120);
+            Check("toggle-buffer", window.DocumentNewlineCaption == "LF" && GetBuffer(window) == "a\nb\nc\nd\n", "LF buffer", Esc(GetBuffer(window)));
+            disk = File.ReadAllBytes(file);
+            Check("toggle-does-not-write", BytesEqual(disk, original), BytesState(original), ByteDiff(original, disk));
+            saved = SaveInPlace(window); disk = File.ReadAllBytes(file);
+            Check("post-toggle-bytes", saved && BytesEqual(disk, expected), BytesState(expected), ByteDiff(expected, disk));
+        } catch (Exception error) {
+            Check("no-exception", false, "no exception", OneLine(error.ToString()));
+        } finally { CloseQuiet(window); EndCase(); }
     }
 
     static void CleanCase(Sample sample) {
@@ -874,8 +988,8 @@ internal static class FileAbuseProbe {
     static void SaveAsKeepsUnknownEncodingCase() {
         if (!BudgetLeft()) return;
         string dir = CaseDir("saveas-keep-cp932");
-        string text = "日本語テスト\r\nこんにちは\r\n";
-        string file = WriteFile(dir, "sjis.txt", Cp932(text));
+        string spelled="あ";byte[] expected=Cp932(spelled);
+        string file = WriteFile(dir, "sjis.txt", expected);
         string target = Path.Combine(dir, "sjis-copy.txt");
         BeginCase("saveas-keep-cp932", "open forced cp932 -> Save As on the keep entry -> the copy must stay CP932");
         MainWindow window = null;
@@ -883,9 +997,12 @@ internal static class FileAbuseProbe {
             window = NewWindow();
             OpenForcedRequired(window, file, 932);
             Check("open-encoding", GetEncoding(window).CodePage == 932, "codepage=932", "codepage=" + GetEncoding(window).CodePage);
+            Check("open-alternate-spelling",GetBuffer(window)==spelled,Esc(spelled),Esc(GetBuffer(window)));
+            bool unchanged=SaveInPlace(window);
+            byte[] original=File.ReadAllBytes(file);
+            Check("clean-save-keeps-bytes",unchanged&&BytesEqual(original,expected),BytesState(expected),ByteDiff(expected,original));
             bool saved = SaveAsWithPicker(window, target);
             Check("saveas-ok", saved, "true", saved.ToString());
-            byte[] expected = Cp932(text);
             byte[] disk = File.Exists(target) ? File.ReadAllBytes(target) : null;
             Check("saveas-keeps-encoding-bytes", BytesEqual(disk, expected), BytesState(expected), ByteDiff(expected, disk));
             Check("saveas-keeps-encoding", GetEncoding(window).CodePage == 932, "codepage=932", "codepage=" + GetEncoding(window).CodePage);
@@ -1228,7 +1345,61 @@ internal static class FileAbuseProbe {
     }
 
     // ---------------------------------------------------------------- atomic save
+    static void RunImageWriteFailureCase() {
+        if (!BudgetLeft()) return;
+        string dir = CaseDir("atomic-image-rollback");
+        string stagedDir = Path.Combine(dir, "staged");
+        Directory.CreateDirectory(stagedDir);
+        string picture = WriteFile(stagedDir, "image.png", new byte[] { 1, 2, 3 });
+        string file = WriteFile(dir, "with-image.md", Utf8NoBom("original\n"));
+        string body = "![image](" + MarkdownCommands.ImageReference("", picture) + ")\n";
+        MainWindow window = null;
+        string previousStage = MainWindow.ImageTempFolderOverride;
+        BeginCase("atomic-image-rollback", "wait after temp flush -> verify the temporary image rewrite is read-only -> fail write -> restore editor and assets");
+        try {
+            MainWindow.ImageTempFolderOverride = stagedDir;
+            window = NewWindow(); window.LoadFile(file); EnterEdit(window);
+            Source(window).Document.Insert(0, body);
+            Source(window).Select(2, 3);
+            string originalBuffer = GetBuffer(window);
+            bool locked = false, rewritten = false;
+            Exception failure = null;
+            using (var observed = new ManualResetEventSlim(false)) {
+                MainWindow.AtomicWriteObserver = delegate(string phase) {
+                    if (phase != "durable-temp") return;
+                    if (window.Dispatcher.CheckAccess()) throw new InvalidOperationException("write is on the dispatcher");
+                    window.Dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(delegate {
+                        try {
+                            string rewrittenBuffer = GetBuffer(window);
+                            string assetFolder = Path.Combine(dir, "with-image");
+                            rewritten = rewrittenBuffer != originalBuffer && Directory.Exists(assetFolder) && Directory.GetFiles(assetFolder).Length == 1;
+                            SourceEditor editor = Source(window);
+                            editor.TextArea.PerformTextInput("must not insert");
+                            locked = editor.IsReadOnly && GetBuffer(window) == rewrittenBuffer;
+                        } finally { observed.Set(); }
+                    }));
+                    if (!observed.Wait(5000)) throw new TimeoutException("dispatcher did not inspect the pending write");
+                    throw new IOException("injected image save failure");
+                };
+                try { SaveInPlace(window); } catch (Exception error) { failure = error; }
+            }
+            Check("image-write-failure", failure is IOException && failure.Message == "injected image save failure", "injected write failure", failure == null ? "no error" : failure.ToString());
+            Check("image-rewrite-locked", locked && rewritten, "temporary links and asset copy are visible but read-only", "locked=" + locked + " rewritten=" + rewritten);
+            Check("image-rollback-editor", GetBuffer(window) == originalBuffer && HasUnsaved(window) && !Source(window).IsReadOnly && Source(window).SelectionStart == 2 && Source(window).SelectionLength == 3,
+                "original dirty buffer, selection and writable editor", "dirty=" + HasUnsaved(window) + " readonly=" + Source(window).IsReadOnly + " text=" + Esc(GetBuffer(window)));
+            Check("image-rollback-files", File.Exists(picture) && !Directory.Exists(Path.Combine(dir, "with-image")) && File.ReadAllText(file) == "original\n",
+                "original staged image and document, with no copied asset directory", "staged=" + File.Exists(picture) + " asset folder=" + Directory.Exists(Path.Combine(dir, "with-image")));
+        } catch (Exception error) {
+            Check("no-exception", false, "no exception", OneLine(error.ToString()));
+        } finally {
+            MainWindow.AtomicWriteObserver = null;
+            MainWindow.ImageTempFolderOverride = previousStage;
+            CloseQuiet(window); EndCase();
+        }
+    }
+
     static void RunAtomicCases() {
+        RunImageWriteFailureCase();
         if (!BudgetLeft()) return;
         string dir = CaseDir("atomic");
         string file = WriteFile(dir, "atomic.md", Utf8NoBom("원본 문장\r\n"));
@@ -1246,6 +1417,26 @@ internal static class FileAbuseProbe {
             MainWindow.AtomicWriteObserver = delegate(string phase) { phases.Add(phase); };
             bool saved = SaveInPlace(window);
             Check("atomic-save-ok", saved, "true", saved.ToString());
+            if (saved) {
+                DiskStamp stored = Field<DiskStamp>(window, "documentStamp");
+                DiskStamp actual = DiskStamp.Read(file, FileVersion.Read(file));
+                Check("atomic-saved-disk-stamp", stored != null && actual.Exists && !actual.Unavailable && !stored.Unavailable &&
+                    DiskFile.SamePath(stored.FullPath, actual.FullPath) && stored.SameFile(actual) && stored.Fingerprint == actual.Fingerprint,
+                    "stored stamp matches the saved path, file identity, time, length and fingerprint",
+                    stored == null ? "no stored stamp" : "stored path=" + stored.FullPath + ", length=" + stored.Length +
+                    ", UTC=" + stored.Utc.ToString("o") + ", same file=" + stored.SameFile(actual) +
+                    ", same fingerprint=" + (stored.Fingerprint == actual.Fingerprint) +
+                    "; disk length=" + actual.Length + ", UTC=" + actual.Utc.ToString("o"));
+                int prompts = 0;
+                var previousDialog = MainWindow.ExternalChangeDialog;
+                MainWindow.ExternalChangeDialog = delegate { prompts++; return false; };
+                try {
+                    window.RunExternalCheck();
+                    bool proceeds = window.ConfirmOverwriteExternalChange(file);
+                    Check("atomic-saved-no-external-prompt", prompts == 0 && proceeds, "0 prompts and overwrite allowed",
+                        "prompts=" + prompts + ", overwrite allowed=" + proceeds);
+                } finally { MainWindow.ExternalChangeDialog = previousDialog; }
+            }
             Check("atomic-phases", phases.Count == 2 && phases[0] == "durable-temp" && phases[1] == "committed",
                 "durable-temp then committed", String.Join(",", phases.ToArray()));
             byte[] expectedBytes = Utf8NoBom(expected);
@@ -1316,7 +1507,9 @@ internal static class FileAbuseProbe {
             string expectedDisk = NormalizeLineEndings(expectedPlain, newline);
             bool saved = SaveTo(window, target, 0, true);
             Check("convert-save-ok", saved, "true", saved.ToString());
-            Check("convert-buffer", GetText(window) == expectedPlain, "text=" + Esc(expectedPlain), "text=" + TextDiff(expectedPlain, GetText(window)));
+            // 2.7.0: conversion keeps the document newline
+            string expectedBuffer = NormalizeLineEndings(expectedPlain, GetNewline(window));
+            Check("convert-buffer", GetText(window) == expectedBuffer, "text=" + Esc(expectedBuffer), "text=" + TextDiff(expectedBuffer, GetText(window)));
             string diskText = File.Exists(target) ? ReadUtf8(target) : null;
             Check("convert-disk-text", diskText == expectedDisk, "text=" + Esc(expectedDisk), "text=" + TextDiff(expectedDisk, diskText));
             Check("convert-mode", GetPlainText(window), "TXT mode", "Markdown mode");
@@ -1368,7 +1561,8 @@ internal static class FileAbuseProbe {
             string expectedBackDisk = NormalizeLineEndings(expectedBack, GetNewline(reopened));
             bool toTxt = SaveTo(reopened, txtTarget, 0, true);
             Check("to-txt-ok", toTxt, "true", toTxt.ToString());
-            Check("to-txt-buffer", GetText(reopened) == expectedBack, "text=" + Esc(expectedBack), "text=" + TextDiff(expectedBack, GetText(reopened)));
+            string expectedBackBuffer = NormalizeLineEndings(expectedBack, GetNewline(reopened));
+            Check("to-txt-buffer", GetText(reopened) == expectedBackBuffer, "text=" + Esc(expectedBackBuffer), "text=" + TextDiff(expectedBackBuffer, GetText(reopened)));
             string backDisk = File.Exists(txtTarget) ? ReadUtf8(txtTarget) : null;
             Check("to-txt-disk", backDisk == expectedBackDisk, "text=" + Esc(expectedBackDisk), "text=" + TextDiff(expectedBackDisk, backDisk));
             Check("to-txt-mode", GetPlainText(reopened), "TXT mode", "Markdown mode");
@@ -1520,7 +1714,8 @@ internal static class FileAbuseProbe {
             bool laterSave = SaveTo(window, good, 0, true);
             Check("rollback-later-save", laterSave, "true", laterSave.ToString());
             Check("rollback-later-mode", GetPlainText(window), "TXT mode", "Markdown mode");
-            Check("rollback-later-text", GetText(window) == expectedPlain, "text=" + Esc(expectedPlain), "text=" + TextDiff(expectedPlain, GetText(window)));
+            string expectedBuffer = NormalizeLineEndings(expectedPlain, GetNewline(window));
+            Check("rollback-later-text", GetText(window) == expectedBuffer, "text=" + Esc(expectedBuffer), "text=" + TextDiff(expectedBuffer, GetText(window)));
         } catch (Exception error) {
             Check("no-exception", false, "no exception", "exception: " + OneLine(error.ToString()));
         } finally {
@@ -1604,7 +1799,8 @@ internal static class FileAbuseProbe {
             finally { Source(window).ResetCompositionSimulation(); }
             Check("ime-save-ok", saved, "true", saved.ToString());
             Check("ime-save-mode", GetPlainText(window), "TXT mode", "Markdown mode");
-            Check("ime-save-buffer", GetText(window) == expectedPlain, "text=" + Esc(expectedPlain), "text=" + TextDiff(expectedPlain, GetText(window)));
+            string expectedBuffer = NormalizeLineEndings(expectedPlain, GetNewline(window));
+            Check("ime-save-buffer", GetText(window) == expectedBuffer, "text=" + Esc(expectedBuffer), "text=" + TextDiff(expectedBuffer, GetText(window)));
             string disk = File.Exists(target) ? ReadUtf8(target) : null;
             string expectedDisk = NormalizeLineEndings(expectedPlain, GetNewline(window));
             Check("ime-save-disk", disk == expectedDisk, "text=" + Esc(expectedDisk), "text=" + TextDiff(expectedDisk, disk));
@@ -1755,6 +1951,24 @@ internal static class FileAbuseProbe {
             Check("async-idle", !Field<bool>(window, "documentOperationBusy") && !Field<bool>(window, "fileOpenRunning"), "busy=false, fileOpenRunning=false",
                 "busy=" + Field<bool>(window, "documentOperationBusy") + ", fileOpenRunning=" + Field<bool>(window, "fileOpenRunning"));
             Check("async-source-unchanged", BytesEqual(File.ReadAllBytes(file), Utf8NoBom(md)), "source bytes unchanged", "source bytes changed");
+
+            string chosen = WriteFile(dir, "chosen.txt", Utf8NoBom("keep the external file"));
+            string replacement = WriteFile(dir, "replacement.txt", File.ReadAllBytes(chosen));
+            MainWindow.SaveTargetPicker = delegate(string name) { return chosen; };
+            MainWindow.ConflictAnswer = null;
+            try {
+                var pending = (System.Threading.Tasks.Task<bool>)Invoke(window, "SaveTaskOnDispatcher", true);
+                bool queued = Field<bool>(window, "fileOpenRunning") && !pending.IsCompleted;
+                Check("async-identity-queued", queued, "the save is pending in the conversion queue", "the save did not queue");
+                // The queue cannot run until the dispatcher pumps. Replace the approved file
+                // now, with another file whose hash alone would still pass the approval check.
+                if (queued) File.Replace(replacement, chosen, null);
+                bool refused = false;
+                try { WaitTask(pending, 20000); } catch (SaveConflictException) { refused = true; }
+                Check("async-identity-refused", refused && ReadUtf8(chosen) == "keep the external file", "replacement kept and save refused", "target was overwritten or no conflict surfaced");
+                Check("async-identity-rollback", !GetPlainText(window) && GetPath(window) == path && GetBuffer(window) == before,
+                    "original Markdown mode, path and buffer", "conversion was not rolled back");
+            } finally { MainWindow.SaveTargetPicker = null; }
         } catch (Exception error) {
             Check("no-exception", false, "no exception", "exception: " + OneLine(error.ToString()));
         } finally {
@@ -1837,6 +2051,165 @@ internal static class FileAbuseProbe {
             CloseQuiet(window);
             EndCase();
         }
+    }
+
+    static void FolderCreateNameCase() {
+        string dir = CaseDir("folder-create-name");
+        BeginCase("folder-create-name", "validate leaf names, then attempt to create a generated file that already exists");
+        try {
+            string[] rejected = { "", "..", "../outside.md", "nested\\file.md", "bad?.md", "bad:name.md",
+                "CON", "nul.txt", "CoM1.backup.md", "LPT².txt", "CONOUT$", "trailing.", "trailing " };
+            foreach (string name in rejected) {
+                bool refused = false;
+                try { FolderFileCreator.DocumentFileName(name, ".md"); } catch (ArgumentException) { refused = true; }
+                Check("folder-create-invalid-name", refused, "reject [" + name + "]", refused ? "rejected" : "accepted");
+            }
+            foreach (string name in new[] { "archive.notes.MD", "archive.notes.Markdown", "archive.notes.TXT" }) {
+                string actual = FolderFileCreator.DocumentFileName(name, ".txt");
+                Check("folder-create-keeps-extension", actual == name && FolderTree.IsShownFile(actual), name, actual);
+            }
+            string dated = FolderFileCreator.DocumentFileName("회의록 2026.12.05", ".md");
+            string versioned = FolderFileCreator.DocumentFileName("v1.2 notes", ".txt");
+            Check("folder-create-adds-default-to-dotted-name", dated == "회의록 2026.12.05.md" && versioned == "v1.2 notes.txt"
+                && FolderTree.IsShownFile(dated) && FolderTree.IsShownFile(versioned), "both dotted names shown with their defaults", dated + ", " + versioned);
+            byte[] original = Utf8NoBom("내용이 있는 기존 문서\n");
+            string existing = WriteFile(dir, "existing.md", original);
+            bool collision = false;
+            try { FolderFileCreator.CreateNewDocument(dir, "existing", ".md"); } catch (IOException) { collision = true; }
+            Check("folder-create-collision", collision, "an IO error for the duplicate", collision ? "refused" : "created");
+            byte[] disk = File.ReadAllBytes(existing);
+            Check("folder-create-no-overwrite", BytesEqual(original, disk), BytesState(original), ByteDiff(original, disk));
+            // No enumeration or write at the drive root: exercise just the production ancestor walk.
+            const string driveRoot = @"X:\", child = @"X:\Sub", descendant = @"X:\Sub\Nested";
+            var expand = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            FolderTree.AddExpansionBranch(expand, driveRoot, descendant + "\\");
+            FolderTree.AddExpansionBranch(expand, driveRoot, driveRoot);
+            Check("folder-create-drive-root-branch", expand.SetEquals(new[] { child, descendant }), "only the two descendants", String.Join(", ", expand));
+        } catch (Exception error) {
+            Check("no-exception", false, "no exception", "exception: " + OneLine(error.ToString()));
+        } finally { EndCase(); }
+    }
+
+    static void FolderCreateOpenCase() {
+        string root = CaseDir("folder-create-open");
+        string keep = Directory.CreateDirectory(Path.Combine(root, "keep-open")).FullName;
+        string child = Directory.CreateDirectory(Path.Combine(root, "create-here")).FullName;
+        string source = WriteFile(root, "original.md", Utf8NoBom("# 원본\n"));
+        string keepFile = WriteFile(keep, "keep.md", new byte[0]);
+        BeginCase("folder-create-open", "make documents from the root, a collapsed folder and a file row -> verify disk, rebuilt tree and edit mode");
+        MainWindow window = null;
+        FieldInfo alwaysEditingField = RequireField(typeof(MainWindow), "alwaysEditing");
+        bool oldAlwaysEditing = (bool)alwaysEditingField.GetValue(null);
+        try {
+            window = NewWindow();
+            window.ConfigureActivationTest(true);
+            alwaysEditingField.SetValue(null, false);
+            window.LoadFile(source);
+            SetField(window, "outlinePanelOpen", true);
+            Invoke(window, "ShowOutlineTab", true);
+            var tree = Field<System.Windows.Controls.TreeView>(window, "folderTree");
+            var keepRow = WaitFolderProbeRow(tree.Items, keep);
+            if (!Check("folder-create-root-loaded", keepRow != null, "root lists its children", "keep-open row missing")) return;
+            keepRow.IsExpanded = true;
+            var keepFileRow = WaitFolderProbeRow(tree.Items, keepFile);
+            if (!Check("folder-create-expanded-setup", keepFileRow != null, "expanded sibling loaded", "sibling file missing")) return;
+            keepFileRow.IsSelected = true;
+            Check("folder-create-starts-in-read-mode", !GetEditing(window), "initial file in read mode", "editing=" + GetEditing(window));
+
+            // An empty-space invocation passes no row, even with a file in another folder selected.
+            string target = FolderCreateMenuTarget(window, null, root);
+            FolderCreateAndCheck(window, tree, root, target, "루트 메모", ".md", Path.Combine(root, "루트 메모.md"));
+
+            var childRow = WaitFolderProbeRow(tree.Items, child);
+            if (!Check("folder-create-child-collapsed", childRow != null && !childRow.IsExpanded, "target folder initially collapsed",
+                childRow == null ? "missing" : "expanded=" + childRow.IsExpanded)) return;
+            target = FolderCreateMenuTarget(window, childRow.Tag as FolderTreeEntry, child);
+            string explicitTxt = Path.Combine(child, "직접 지정.TXT");
+            var fileRow = FolderCreateAndCheck(window, tree, root, target, "직접 지정.TXT", ".md", explicitTxt);
+            Check("folder-create-keeps-expansion", WaitFolderProbeRow(tree.Items, keepFile) != null,
+                "previously expanded sibling is still expanded", "sibling file not visible");
+            if (fileRow == null) return;
+            target = FolderCreateMenuTarget(window, fileRow.Tag as FolderTreeEntry, child);
+            FolderCreateAndCheck(window, tree, root, target, "일반 텍스트 메모", ".txt", Path.Combine(child, "일반 텍스트 메모.txt"));
+            bool allClean = !HasUnsaved(window);
+            foreach (object item in (IEnumerable)FieldValue(window, "documents")) {
+                var tab = item as MainWindow.DocumentTab;
+                if (tab != null && (bool)Invoke(window, "TabHasUnsavedChanges", tab)) allClean = false;
+            }
+            Check("folder-create-all-tabs-clean", allClean, "all tabs clean after creating empty documents", "at least one tab reported unsaved changes");
+
+            // Force a synchronous rebuild failure after CreateNew succeeded; opening must still run.
+            var button = Field<System.Windows.Controls.Button>(window, "folderNewButton");
+            string created = Path.Combine(child, "refresh-failure.txt");
+            SetField(window, "folderNewButton", null);
+            try {
+                WaitTask((System.Threading.Tasks.Task)Invoke(window, "CreateAndOpenFolderFileAsync", root, child, "refresh-failure", ".txt"), 15000);
+            } finally { SetField(window, "folderNewButton", button); }
+            Check("folder-create-refresh-failure-keeps-file-and-opens", File.Exists(created) && GetPath(window) == created && GetEditing(window),
+                "file written and opened despite refresh failure", GetPath(window));
+        } catch (Exception error) {
+            Check("no-exception", false, "no exception", "exception: " + OneLine(error.ToString()));
+        } finally {
+            alwaysEditingField.SetValue(null, oldAlwaysEditing);
+            CloseQuiet(window);
+            EndCase();
+        }
+    }
+    static string FolderCreateMenuTarget(MainWindow window, FolderTreeEntry entry, string expected) {
+        bool opens = (bool)Invoke(window, "PrepareFolderTreeMenu", new object[] { entry });
+        string target = Field<string>(window, "folderMenuCreateDir");
+        Check("folder-create-menu-target", opens && target == expected, expected, target);
+        Visibility visibility = entry == null ? Visibility.Collapsed : Visibility.Visible;
+        Check("folder-create-menu-row-actions",
+            Field<System.Windows.Controls.MenuItem>(window, "folderRevealMenu").Visibility == visibility &&
+            Field<System.Windows.Controls.MenuItem>(window, "folderCopyMenu").Visibility == visibility,
+            "existing row actions are " + visibility, "incorrect row action visibility");
+        // Don't issue a file write against an unexpected target if the menu resolved the wrong directory.
+        if (!opens || target != expected) throw new InvalidOperationException("probe: unexpected new-document directory");
+        return target;
+    }
+    static System.Windows.Controls.TreeViewItem FolderCreateAndCheck(MainWindow window, System.Windows.Controls.TreeView tree,
+        string root, string target, string name, string expectedExtension, string expectedFile) {
+        string extension = (string)Invoke(window, "FolderNewDocumentExtension");
+        string defaultName = (string)Invoke(window, "FolderNewDocumentName", extension);
+        string caption = MainWindow.TranslatedText(Field<string>(window, "language"), "새 문서");
+        Check("folder-create-default-extension", extension == expectedExtension, expectedExtension, extension);
+        Check("folder-create-default-name", defaultName == caption + expectedExtension, caption + expectedExtension, defaultName);
+        int before = window.OpenDocumentCount;
+        WaitTask((System.Threading.Tasks.Task)Invoke(window, "CreateAndOpenFolderFileAsync", root, target, name, extension), 15000);
+        Check("folder-create-disk-empty", File.Exists(expectedFile) && new FileInfo(expectedFile).Length == 0, "created an empty " + expectedFile,
+            File.Exists(expectedFile) ? "created a non-empty file" : "file missing");
+        Check("folder-create-open-edit", String.Equals(GetPath(window), expectedFile, StringComparison.OrdinalIgnoreCase) &&
+            window.OpenDocumentCount == before + 1 && GetEditing(window) && !Source(window).IsReadOnly,
+            "a new writable tab for " + expectedFile,
+            "path=" + GetPath(window) + ", tabs=" + window.OpenDocumentCount + ", editing=" + GetEditing(window) + ", readOnly=" + Source(window).IsReadOnly);
+        Check("folder-create-open-format", GetPlainText(window) == IsPlainFileName(expectedFile), "plain=" + IsPlainFileName(expectedFile), "plain=" + GetPlainText(window));
+        Check("folder-create-root-preserved", Field<string>(window, "folderRootPath") == root, root, Field<string>(window, "folderRootPath"));
+        var row = WaitFolderProbeRow(tree.Items, expectedFile);
+        Check("folder-create-tree-refreshed", row != null && row.IsSelected, "new row visible and selected", row == null ? "row missing" : "selected=" + row.IsSelected);
+        return row;
+    }
+    static System.Windows.Controls.TreeViewItem WaitFolderProbeRow(System.Windows.Controls.ItemCollection items, string full) {
+        var timer = Stopwatch.StartNew();
+        do {
+            var row = FindFolderProbeRow(items, full);
+            if (row != null) return row;
+            Pump(25);
+        } while (timer.ElapsedMilliseconds < 10000);
+        return null;
+    }
+    static System.Windows.Controls.TreeViewItem FindFolderProbeRow(System.Windows.Controls.ItemCollection items, string full) {
+        foreach (object item in items) {
+            var row = item as System.Windows.Controls.TreeViewItem;
+            var entry = row == null ? null : row.Tag as FolderTreeEntry;
+            if (entry == null) continue;
+            if (String.Equals(entry.FullPath, full, StringComparison.OrdinalIgnoreCase)) return row;
+            if (entry.IsFolder && row.IsExpanded) {
+                var child = FindFolderProbeRow(row.Items, full);
+                if (child != null) return child;
+            }
+        }
+        return null;
     }
 
     // ---------------------------------------------------------------- encoding refusals on save

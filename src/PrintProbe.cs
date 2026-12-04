@@ -12,6 +12,9 @@ using System.Windows.Media.Imaging;
 using System.Windows.Xps;
 using System.Windows.Xps.Packaging;
 using System.Xml;
+using System.Threading.Tasks;
+using System.Windows.Controls;
+using System.Windows.Threading;
 
 namespace MDNote {
 // B6 release test: drive the app's own print-document builder in both print modes (Markdown and
@@ -88,6 +91,8 @@ internal static class PrintProbe {
         WriteSampleImage(Path.Combine(fixtures,"sample-image.png"));
         WriteWideImage(Path.Combine(fixtures,"wide-image.png"));
         RunRenderingRuleChecks(fixtures);
+        RunHtmlContainerChecks();
+        RunSharedParserChecks();
         foreach(DocCase c in cases){
             File.WriteAllText(Path.Combine(fixtures,c.Name+".md"),c.Text,new UTF8Encoding(false));
             File.WriteAllText(Path.Combine(fixtures,c.Name+".txt"),c.Text,new UTF8Encoding(false));
@@ -97,10 +102,218 @@ internal static class PrintProbe {
         // The image bound has to come from the page, not from a fixed number: the same picture on
         // a narrow page must shrink to that page's printable column.
         RunNarrowPageImage(window,fixtures);
+        RunPreviewChromeCheck(window);
+        RunPrintPictureChecks(window);
         RunSnapshotCheck(window);
         RunPrintBusyStateCheck(window);
+        window.Dispatcher.Invoke(new Action(delegate{RunPrintPreparationCheck(window);RunRemotePrintChecks(window,fixtures);}),DispatcherPriority.Background);
         // The probe window is left open: closing it would raise the unsaved-document prompt,
         // which would block the hidden desktop, and the process exit tears the window down.
+    }
+    static FlowDocument ParseSharedFixture(string text){return Markdown.Parse(text,14,"Segoe UI",Brushes.Black,false,null);}
+    static void RunSharedParserChecks(){
+        const string emojiRuns=":smile: \\:smile: `:smile:` &#58;smile:";
+        foreach(bool rich in new[]{false,true}){
+            bool previous=Markdown.RichCopy;
+            try{
+                Markdown.RichCopy=rich;
+                Check("shared-parser","n29-07-emoji-text-runs-"+rich,
+                    RunsText(FirstParagraph(ParseSharedFixture(emojiRuns)))=="\U0001F604 :smile: :smile: \U0001F604","");
+            }finally{Markdown.RichCopy=previous;}
+        }
+        foreach(string literal in new[]{"** 굵게**","*기울임 *","~~ 취소~~","a__b__c"})
+            Check("shared-parser","literal: "+literal,RunsText(FirstParagraph(ParseSharedFixture(literal)))==literal,"");
+        foreach(bool rich in new[]{false,true}){
+            bool previous=Markdown.RichCopy;
+            try{
+                Markdown.RichCopy=rich;
+                var tocEmoji=ParseSharedFixture("[TOC]\n\n# \\:smile:\n# `:smile:`\n# :smile:");
+                var tocFirst=tocEmoji.Blocks.FirstBlock as Paragraph;
+                var tocSecond=tocFirst==null?null:tocFirst.NextBlock as Paragraph;
+                var tocThird=tocSecond==null?null:tocSecond.NextBlock as Paragraph;
+                Check("shared-parser","toc-emoji-literals-"+rich,RunsText(tocFirst)==":smile:"&&RunsText(tocSecond)==":smile:"&&RunsText(tocThird)=="\U0001F604","");
+                var emoji=FirstParagraph(ParseSharedFixture("\\:smile: :smile: $x :smile: y$"));
+                string emojiText=RunsText(emoji);
+                Check("shared-parser","escaped-emoji-and-math-"+rich,emojiText.Contains(":smile:")&&emojiText.Contains("\U0001F604")&&!emojiText.Contains("\\:smile:")&&(!rich||emojiText.Contains("$x :smile: y$")),"");
+                var punctuation=FirstParagraph(ParseSharedFixture("word*\\!*"));
+                Check("shared-parser","escaped-punctuation-flanking-"+rich,RunsText(punctuation)=="word*!*"&&!(punctuation.Inlines.LastInline is Italic),"");
+                string note="[^n]: "+new string('a',9000)+" **first**\n    "+new string('b',9000)+" **second**";
+                var noteParagraph=FirstParagraph(ParseSharedFixture(note));
+                string noteText=RunsText(noteParagraph);
+                Check("shared-parser","long-footnote-inline-"+rich,noteText.Contains("first")&&noteText.Contains("second")&&!noteText.Contains("**"),"");
+                string longRefTarget="https://example.com/"+new string('a',16300);
+                string longRefLine=new string('x',100)+" **bold** [link][r]";
+                var longRefParagraph=FirstParagraph(ParseSharedFixture(longRefLine+"\n\n[r]: "+longRefTarget));
+                bool hasBold=false,hasLink=false;
+                if(longRefParagraph!=null)foreach(Inline item in longRefParagraph.Inlines){
+                    if(item is Bold)hasBold=true;
+                    var longLink=item as Hyperlink;
+                    if(longLink!=null&&Object.Equals(longLink.Tag,longRefTarget))hasLink=true;
+                }
+                string longRefText=RunsText(longRefParagraph);
+                Check("shared-parser","long-reference-inline-"+rich,hasBold&&hasLink&&longRefText.EndsWith(" bold link",StringComparison.Ordinal)&&!longRefText.Contains("**"),"");
+                string longRefNote="[^n]: "+new string('x',9000)+" **bold** [link][r]\n    "+new string('z',9000)+" **second**\n\n[r]: "+longRefTarget;
+                string longRefNoteText=RunsText(FirstParagraph(ParseSharedFixture(longRefNote)));
+                Check("shared-parser","long-reference-multiline-"+rich,longRefNoteText.Contains(" bold link\n")&&longRefNoteText.EndsWith(" second",StringComparison.Ordinal)&&!longRefNoteText.Contains("**"),"");
+            }finally{Markdown.RichCopy=previous;}
+        }
+        var code=FirstParagraph(ParseSharedFixture("*`a*`"));
+        Check("shared-parser","code-shields-emphasis",RunsText(code)=="*a*"&&code.Inlines.LastInline is Run&&Markdown.IsInlineCodeFont(code.Inlines.LastInline.FontFamily),"");
+        var highlight=FirstParagraph(ParseSharedFixture("==`a==b`=="));
+        var span=highlight==null?null:highlight.Inlines.FirstInline as Span;
+        Check("shared-parser","code-shields-highlight",span!=null&&span.Background!=null&&RunsText(highlight)=="a==b"&&span.Inlines.FirstInline is Run&&Markdown.IsInlineCodeFont(span.Inlines.FirstInline.FontFamily),"");
+        Check("shared-parser","pre-leading-blank",RunsText(FirstParagraph(ParseSharedFixture("<pre>\n\n**literal**\n</pre>")))=="\n**literal**","");
+        Check("shared-parser","unclosed-pre-literal",RunsText(FirstParagraph(ParseSharedFixture("<pre>\n**literal**")))=="**literal**","");
+        Check("shared-parser","table-followed-by-nbsp",RunsText(ParseSharedFixture("a | b\n--- | ---\n ").Blocks.LastBlock as Paragraph)==" ","");
+        string fragment;
+        Check("shared-parser","linked-document-without-base-folder",Markdown.LinkedDocumentPath("next.md#heading",@"C:\",out fragment)==null&&fragment=="#heading","");
+        Check("shared-parser","linked-document-with-base-folder",Markdown.LinkedDocumentPath("next.md#heading",@"C:\docs\current.md",out fragment)==@"C:\docs\next.md"&&fragment=="#heading","");
+        var n29Reference=ParseSharedFixture("> [source]: https://example.com/a");
+        var n29Section=n29Reference.Blocks.FirstBlock as Section;
+        Check("shared-parser","n29-02-quoted-reference",n29Section!=null&&RunsText(n29Section.Blocks.FirstBlock as Paragraph)=="[source]: https://example.com/a","");
+        var n29Notes=ParseSharedFixture("> [^a]: quoted\n\n[^a]: first\n\n[^a]: second");
+        string n29Text=new TextRange(n29Notes.ContentStart,n29Notes.ContentEnd).Text;
+        Check("shared-parser","n29-02-quoted-and-duplicate-notes",n29Text.Contains("[^a]: quoted")&&n29Text.Contains("1. first")&&n29Text.Contains("[^a]: second"),n29Text);
+        var n29Nested=ParseSharedFixture("<div>\n[^a]: first\n</div>\n\n[^a]: second");
+        string n29NestedText=new TextRange(n29Nested.ContentStart,n29Nested.ContentEnd).Text;
+        Check("shared-parser","n29-02-nested-note-owner",n29NestedText.Contains("1. first")&&n29NestedText.Contains("[^a]: second"),n29NestedText);
+        var n29Segments=new List<MarkdownPlainText.SelectionSegment>{
+            new MarkdownPlainText.SelectionSegment {Kind=MarkdownPlainText.SelectionSegmentKind.Markdown,Text="[^a]: first"},
+            new MarkdownPlainText.SelectionSegment {Kind=MarkdownPlainText.SelectionSegmentKind.CodeBlock,Text="code"},
+            new MarkdownPlainText.SelectionSegment {Kind=MarkdownPlainText.SelectionSegmentKind.Markdown,Text="[^a]: second"}};
+        var n29Rich=Markdown.ParseSegmentsForRichCopy(n29Segments,14,"Segoe UI",Brushes.Black,false,null);
+        string n29RichText=new TextRange(n29Rich.ContentStart,n29Rich.ContentEnd).Text;
+        Check("shared-parser","n29-02-segment-note-owner",n29RichText.Contains("1. first")&&n29RichText.Contains("[^a]: second"),n29RichText);
+        const string n29CopySource="prefix\n\n[^a]: first\n```\ncode\n```\n[^a]: second";
+        var n29CopyDoc=new ICSharpCode.AvalonEdit.Document.TextDocument(n29CopySource);
+        var n29Copy=Markdown.ParseSelectionForRichCopy(n29CopyDoc,0,n29CopyDoc.TextLength,true,14,"Segoe UI",Brushes.Black,false,null);
+        string n29CopyText=new TextRange(n29Copy.ContentStart,n29Copy.ContentEnd).Text;
+        Check("shared-parser","n29-02-selection-note-owner",n29CopyText.Contains("1. first")&&n29CopyText.Contains("[^a]: second"),n29CopyText);
+        var n29Links=ParseSharedFixture("[id]: https://example.com/a\n\n[id]: https://example.com/b");
+        var n29DuplicateLink=n29Links.Blocks.LastBlock as Paragraph;
+        Check("shared-parser","n29-02-duplicate-link-definition",RunsText(n29DuplicateLink)=="id: https://example.com/b",RunsText(n29DuplicateLink));
+        var lazyToc=ParseSharedFixture("# title\n\n> quote\n[TOC]");
+        var lazyTocQuote=lazyToc.Blocks.LastBlock as Section;
+        Check("shared-parser","toc-in-shared-lazy-quote",lazyTocQuote!=null&&lazyTocQuote.Blocks.Count==2&&RunsText(lazyTocQuote.Blocks.LastBlock as Paragraph)=="[TOC]","");
+        int rustDepth=0;bool rustComplete;
+        var rustTokens=Markdown.ScanCodeTokens("/* outer /* inner */ still */ let x = 1;","rust",null,true,ref rustDepth,out rustComplete);
+        Check("shared-parser","r52-rust-nested-block-comment",
+            rustComplete&&rustDepth==0&&rustTokens.Count>=2&&rustTokens[0].Kind==LiveCodeHighlight.TokenKind.Comment&&rustTokens[0].Length==29&&rustTokens[1].Kind==LiveCodeHighlight.TokenKind.Keyword,
+            "depth="+rustDepth+" count="+rustTokens.Count+(rustTokens.Count>0?" len0="+rustTokens[0].Length:""));
+        var r52Ol=ParseSharedFixture("<ol start=\"5\">\n<li>a</li>\n<li value=\"10\">b</li>\n<li>c</li>\n</ol>");
+        string r52OlText=new TextRange(r52Ol.ContentStart,r52Ol.ContentEnd).Text;
+        Check("shared-parser","r52-html-ol-start-and-li-value",
+            r52OlText.Contains("5.  a")&&r52OlText.Contains("10.  b")&&r52OlText.Contains("11.  c"),r52OlText);
+        var r52Rev=ParseSharedFixture("<ol reversed>\n<li>a</li>\n\n```\n<li>fake</li>\n```\n\n<li>b</li>\n</ol>");
+        string r52RevText=new TextRange(r52Rev.ContentStart,r52Rev.ContentEnd).Text;
+        Check("shared-parser","r52-html-ol-reversed-skips-fence",
+            r52RevText.Contains("2.  a")&&r52RevText.Contains("1.  b")&&!r52RevText.Contains("3.  a"),r52RevText);
+        var r53NestedUl=ParseSharedFixture("<ol>\n<li>first</li>\n<ul>\n<li>nested bullet</li>\n</ul>\n<li>second</li>\n</ol>");
+        string r53NestedUlText=new TextRange(r53NestedUl.ContentStart,r53NestedUl.ContentEnd).Text;
+        Check("shared-parser","r53-html-ol-preserves-nested-ul",
+            r53NestedUlText.Contains("1.  first")&&r53NestedUlText.Contains("•  nested bullet")&&r53NestedUlText.Contains("2.  second")&&!r53NestedUlText.Contains("3.  "),r53NestedUlText);
+        var r53MdBullet=ParseSharedFixture("<ol>\n<li>first</li>\n\n- md bullet\n\n<li>second</li>\n</ol>");
+        string r53MdBulletText=new TextRange(r53MdBullet.ContentStart,r53MdBullet.ContentEnd).Text;
+        Check("shared-parser","r53-html-ol-ignores-markdown-bullet",
+            r53MdBulletText.Contains("1.  first")&&r53MdBulletText.Contains("•\tmd bullet")&&!r53MdBulletText.Contains("2.  md bullet")&&r53MdBulletText.Contains("2.  second")&&!r53MdBulletText.Contains("3.  "),r53MdBulletText);
+        var r53AlignOl=ParseSharedFixture("<ol align=\"center\">\n<li>centered one</li>\n<li>centered two</li>\n</ol>");
+        string r53AlignOlText=new TextRange(r53AlignOl.ContentStart,r53AlignOl.ContentEnd).Text;
+        Check("shared-parser","r53-html-aligned-ol-numbered",
+            r53AlignOlText.Contains("1.  centered one")&&r53AlignOlText.Contains("2.  centered two"),r53AlignOlText);
+        var r54MultilineLi=ParseSharedFixture("<ol>\n<li>\nfirst\n</li>\n<li>second</li>\n</ol>");
+        string r54MultilineText=new TextRange(r54MultilineLi.ContentStart,r54MultilineLi.ContentEnd).Text;
+        Check("shared-parser","r54-html-multiline-li-numbered",
+            r54MultilineText.Contains("1.  first")&&r54MultilineText.Contains("2.  second")&&!r54MultilineText.Contains("1.  second"),r54MultilineText);
+        var r54DivInOl=ParseSharedFixture("<ol>\n<div align=\"center\">\n<li>inside div</li>\n</div>\n<li>after div</li>\n</ol>");
+        string r54DivInOlText=new TextRange(r54DivInOl.ContentStart,r54DivInOl.ContentEnd).Text;
+        Check("shared-parser","r54-html-ol-numbers-inside-html-section",
+            r54DivInOlText.Contains("1.  inside div")&&r54DivInOlText.Contains("2.  after div"),r54DivInOlText);
+        var r54QuoteLi=ParseSharedFixture("<ol>\n> <li>quoted</li>\n\n<li>real</li>\n</ol>");
+        string r54QuoteLiText=new TextRange(r54QuoteLi.ContentStart,r54QuoteLi.ContentEnd).Text;
+        Check("shared-parser","r54-html-ol-ignores-markdown-quote-li",
+            r54QuoteLiText.Contains("1.  real")&&!r54QuoteLiText.Contains("1.  quoted")&&!r54QuoteLiText.Contains("2.  real"),r54QuoteLiText);
+        var r55HeadingAlign=ParseSharedFixture("<h2 align=\"center\">\nCentered Title\n</h2>");
+        Paragraph r55AlignP=null;
+        foreach(Block b in r55HeadingAlign.Blocks){var sec=b as Section;if(sec!=null)r55AlignP=sec.Blocks.FirstBlock as Paragraph;else if(b is Paragraph)r55AlignP=(Paragraph)b;if(r55AlignP!=null)break;}
+        Check("shared-parser","r55-html-multiline-h2-align-center",
+            r55AlignP!=null&&r55AlignP.TextAlignment==TextAlignment.Center&&new TextRange(r55AlignP.ContentStart,r55AlignP.ContentEnd).Text.Contains("Centered Title"),
+            r55AlignP==null?"null":r55AlignP.TextAlignment.ToString());
+        var r55NestedAlign=ParseSharedFixture("<div align=\"right\">\n<h2 align=\"center\">\nInner Center\n</h2>\nOuter Right\n</div>");
+        TextAlignment innerAlign=TextAlignment.Left,outerAlign=TextAlignment.Left;
+        var alignWalk=new Stack<Block>();
+        foreach(Block b in r55NestedAlign.Blocks)alignWalk.Push(b);
+        while(alignWalk.Count>0){
+            Block cur=alignWalk.Pop();
+            var sec=cur as Section;if(sec!=null){foreach(Block child in sec.Blocks)alignWalk.Push(child);continue;}
+            var para=cur as Paragraph;if(para==null)continue;
+            string t=new TextRange(para.ContentStart,para.ContentEnd).Text;
+            if(t.Contains("Inner Center"))innerAlign=para.TextAlignment;
+            if(t.Contains("Outer Right"))outerAlign=para.TextAlignment;
+        }
+        Check("shared-parser","r55-html-nested-align-preserves-inner",
+            innerAlign==TextAlignment.Center&&outerAlign==TextAlignment.Right,
+            "inner="+innerAlign+" outer="+outerAlign);
+        var r55UnclosedLastLi=ParseSharedFixture("<ol>\n<li>\nFirst item\n<li>\nSecond item\n</ol>");
+        string r55UnclosedText=new TextRange(r55UnclosedLastLi.ContentStart,r55UnclosedLastLi.ContentEnd).Text;
+        Check("shared-parser","r55-html-unclosed-final-multiline-li",
+            r55UnclosedText.Contains("1.  First item")&&r55UnclosedText.Contains("2.  Second item"),r55UnclosedText);
+        var r55LeadingLi=ParseSharedFixture("<ol reversed>\n<li>First\n<li>Second\n</ol>");
+        string r55LeadingLiText=new TextRange(r55LeadingLi.ContentStart,r55LeadingLi.ContentEnd).Text;
+        Check("shared-parser","r55-html-leading-unclosed-li-reversed",
+            r55LeadingLiText.Contains("2.  First")&&r55LeadingLiText.Contains("1.  Second"),r55LeadingLiText);
+        const string quoteBoundary="1. first\n   > item quote\n> outer quote\n1. second";
+        var quoteSource=new ICSharpCode.AvalonEdit.Document.TextDocument(quoteBoundary);
+        foreach(bool rich in new[]{false,true}){
+            var doc=rich?Markdown.ParseSelectionForRichCopy(quoteSource,0,quoteBoundary.Length,true,14,"Segoe UI",Brushes.Black,false,null):ParseSharedFixture(quoteBoundary);
+            var lists=TopLists(doc);
+            var firstItem=lists.Count==2?lists[0].ListItems.FirstListItem:null;
+            var itemQuote=firstItem==null?null:firstItem.Blocks.LastBlock as Section;
+            var outerQuote=doc.Blocks.FirstBlock==null?null:doc.Blocks.FirstBlock.NextBlock as Section;
+            Check("shared-parser","item-to-document-quote-restarts-list-"+rich,
+                doc.Blocks.Count==3&&lists.Count==2&&lists[0].ListItems.Count==1&&lists[1].ListItems.Count==1&&
+                lists[0].StartIndex==1&&lists[1].StartIndex==1&&itemQuote!=null&&outerQuote!=null&&
+                FlowLines(itemQuote.Blocks)=="item quote"&&FlowLines(outerQuote.Blocks)=="outer quote",DescribeLists(lists));
+        }
+        var beyondMathLimit=ParseSharedFixture("$$"+new string(' ',63)+"\nx\n$$");
+        Check("shared-parser","display-math-opener-limit",beyondMathLimit.Blocks.Count==3&&RunsText(beyondMathLimit.Blocks.FirstBlock.NextBlock as Paragraph)=="x","");
+        const string invalidSource="$$\n\\mdnoteUnknownCommand{**x**}\n[key]: https://example.com\n$$";
+        foreach(bool rich in new[]{false,true}){
+            bool previous=Markdown.RichCopy;
+            try{
+                Markdown.RichCopy=rich;
+                var invalid=ParseSharedFixture(invalidSource+"\n[key]");
+                var math=invalid.Blocks.FirstBlock as Paragraph;
+                string contents=ParagraphText(math).Replace("\r\n","\n");
+                Check("shared-parser","invalid-math-and-reference-literal-"+rich,math!=null&&invalid.Blocks.Count==2&&contents==invalidSource&&RunsText(invalid.Blocks.LastBlock as Paragraph)=="[key]","");
+                var nested=FirstParagraph(ParseSharedFixture("***nested***"));
+                var outer=nested==null?null:nested.Inlines.FirstInline as Span;
+                var inner=outer==null?null:outer.Inlines.FirstInline as Span;
+                Check("shared-parser","nested-emphasis-"+rich,RunsText(nested)=="nested"&&
+                    (outer is Bold&&inner is Italic||outer is Italic&&inner is Bold),"");
+                var literalTokens=FirstParagraph(ParseSharedFixture("x [^missing] <span title='*literal*'> y"));
+                Check("shared-parser","literal-tokens-"+rich,RunsText(literalTokens)=="x [^missing] <span title='*literal*'> y","");
+                var tasks=TopLists(ParseSharedFixture("- [X] done\n- [ ] open"));
+                Check("shared-parser","task-cases-"+rich,tasks.Count==1&&tasks[0].ListItems.Count==2&&
+                    Object.Equals(tasks[0].ListItems.FirstListItem.Tag,"task:x")&&Object.Equals(tasks[0].ListItems.LastListItem.Tag,"task: "),"");
+            }finally{Markdown.RichCopy=previous;}
+        }
+    }
+    static void RunHtmlContainerChecks(){
+        foreach(string tag in new[]{"details","div"}){
+            string text="<"+tag+">\n```html\n</"+tag+">\n```\n</"+tag+">\n# after-container";
+            FlowDocument doc=Markdown.Parse(text,14,"Segoe UI",Brushes.Black,false,null);
+            var heading=doc.Blocks.LastBlock as Paragraph;
+            string plain=new TextRange(doc.ContentStart,doc.ContentEnd).Text;
+            Check("html",tag+" ignores fenced close",heading!=null&&Markdown.HeadingLevel(heading,14)==1&&plain.Contains("</"+tag+">"),plain.Trim());
+        }
+        bool oldRichCopy=Markdown.RichCopy;
+        try{
+            Markdown.RichCopy=true;
+            FlowDocument doc=Markdown.Parse("<details>\n<pre>\na\nb\n</pre>\n</details>",14,"Segoe UI",Brushes.Black,false,null);
+            var group=doc.Blocks.FirstBlock as Section;
+            var code=group==null?null:group.Blocks.FirstBlock as Paragraph;
+            Check("html","rich-copy pre has an explicit line break",code!=null&&code.Inlines.FirstInline!=null&&code.Inlines.FirstInline.NextInline is LineBreak,"");
+        }finally{Markdown.RichCopy=oldRichCopy;}
     }
     // Neon r5 K8: Print() builds the preview and the printed pages from the text, mode and image base it took before the
     // dialogs, so the document built from a snapshot must not read the active tab (the last case loaded above).
@@ -157,6 +370,202 @@ internal static class PrintProbe {
             InvokeProbe(window,"HideFileOpenOverlay");
         }
     }
+    static void RunPrintPreparationCheck(MainWindow window){
+        const string label="print-preparation";
+        var size=new Size(PageWidth,PageHeight);
+        var selectedSize=new Size(500,800);
+        var source=new StringBuilder();
+        while(source.Length<64*1024)source.Append("# A print heading with enough text to fill the generated fixture\n");
+        string markdown=source.ToString();
+        var oldObserver=Markdown.DiagnosticStage;
+        try{
+            int previewCalls=0,selectCalls=0,printCalls=0;
+            bool shownBeforeBuild=false,canceledMidBuild=false,buildComplete=false;
+            Markdown.DiagnosticStage=delegate(string stage,int count){
+                if(stage=="parse-complete")buildComplete=true;
+                if(stage!="parse-lines")return;
+                var overlay=ProbeField<Border>(window,"fileOpenOverlay");
+                if(count==0)shownBeforeBuild=overlay!=null&&overlay.IsVisible&&overlay.IsArrangeValid;
+                if(count!=500||overlay==null)return;
+                var panel=overlay.Child as StackPanel;
+                if(panel==null||panel.Children.Count==0)return;
+                var cancel=panel.Children[panel.Children.Count-1] as Button;
+                if(cancel==null)return;
+                window.Dispatcher.BeginInvoke(DispatcherPriority.Input,new Action(delegate{
+                    if(!buildComplete)canceledMidBuild=true;
+                    cancel.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                }));
+            };
+            var canceled=(Task<bool>)InvokeProbe(window,"PrintSnapshot",markdown,false,"","Malgun Gothic",size,
+                new Func<FlowDocument,bool>(delegate{previewCalls++;return true;}),new Func<Size?>(delegate{selectCalls++;return selectedSize;}),
+                new Action<DocumentPaginator>(delegate{printCalls++;}));
+            bool cancelResult=WaitForPrintPreparation(window,canceled);
+            Check(label,"overlay-before-build",shownBeforeBuild,"real overlay arranged at first rendered block");
+            Check(label,"cancel-mid-build-no-preview",canceledMidBuild&&!buildComplete&&!cancelResult&&previewCalls==0&&selectCalls==0&&printCalls==0,"preview="+previewCalls+" picker="+selectCalls+" print="+printCalls);
+            Check(label,"cancel-releases-overlay",PrintOverlayHidden(window)&&!ProbeField<bool>(window,"documentOperationBusy")&&ProbeField<object>(window,"fileOpenCancellation")==null,"");
+
+            int builds=0;
+            Markdown.DiagnosticStage=delegate(string stage,int count){if(stage=="parse-complete")builds++;};
+            FlowDocument previewDocument=null;
+            DocumentPaginator printedPaginator=null;
+            bool originalSize=false;
+            var confirmed=(Task<bool>)InvokeProbe(window,"PrintSnapshot",markdown,false,"","Malgun Gothic",size,
+                new Func<FlowDocument,bool>(delegate(FlowDocument document){previewDocument=document;originalSize=document.PageWidth==size.Width&&document.PageHeight==size.Height;return true;}),
+                new Func<Size?>(delegate{return selectedSize;}),new Action<DocumentPaginator>(delegate(DocumentPaginator paginator){printedPaginator=paginator;}));
+            bool confirmResult=WaitForPrintPreparation(window,confirmed);
+            Check(label,"confirmed-reuses-prepared-document",confirmResult&&builds==1&&previewDocument!=null&&printedPaginator!=null&&
+                Object.ReferenceEquals(printedPaginator.Source,previewDocument)&&originalSize&&printedPaginator.PageSize==selectedSize&&
+                previewDocument.PageWidth==selectedSize.Width&&previewDocument.PageHeight==selectedSize.Height,"builds="+builds);
+
+            bool smallOverlayHidden=false;
+            var small=(Task<bool>)InvokeProbe(window,"PrintSnapshot",new string('x',64*1024-1),true,"","Malgun Gothic",size,
+                new Func<FlowDocument,bool>(delegate{smallOverlayHidden=PrintOverlayHidden(window);return false;}),
+                new Func<Size?>(delegate{throw new InvalidOperationException("Printer picker called after closing preview");}),new Action<DocumentPaginator>(delegate{}));
+            Check(label,"below-threshold-synchronous",small.IsCompleted&&!small.GetAwaiter().GetResult()&&smallOverlayHidden,"");
+        }catch(Exception ex){Check(label,"exception",false,ex.ToString());}
+        finally{Markdown.DiagnosticStage=oldObserver;}
+    }
+    sealed class PrintImageServer : IDisposable {
+        readonly System.Net.Sockets.TcpListener listener;
+        readonly System.Threading.CancellationTokenSource stop=new System.Threading.CancellationTokenSource();
+        readonly byte[] bytes;readonly bool stall;
+        internal readonly string Url;
+        internal PrintImageServer(byte[] bytes,bool stall){
+            this.bytes=bytes;this.stall=stall;
+            listener=new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback,0);listener.Start();
+            int port=((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+            Url="http://127.0.0.1:"+port.ToString(CultureInfo.InvariantCulture)+"/"+Guid.NewGuid().ToString("N")+".png";
+            Task.Run((Func<Task>)Serve);
+        }
+        async Task Serve(){
+            try{
+                while(!stop.IsCancellationRequested){
+                    var client=await listener.AcceptTcpClientAsync();
+                    Task.Run((Func<Task>)(delegate{return Reply(client);}));
+                }
+            }catch(ObjectDisposedException){}catch(System.Net.Sockets.SocketException){}
+        }
+        async Task Reply(System.Net.Sockets.TcpClient client){
+            try{
+                using(client)using(var stream=client.GetStream()){
+                    var one=new byte[1];int matched=0;
+                    while(matched<4){int count=await stream.ReadAsync(one,0,1,stop.Token);if(count==0)return;byte expected=matched%2==0?(byte)13:(byte)10;matched=one[0]==expected?matched+1:(one[0]==13?1:0);}
+                    await Task.Delay(stall?10000:300,stop.Token);
+                    byte[] header=Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: "+bytes.Length.ToString(CultureInfo.InvariantCulture)+"\r\nConnection: close\r\n\r\n");
+                    await stream.WriteAsync(header,0,header.Length,stop.Token);await stream.WriteAsync(bytes,0,bytes.Length,stop.Token);
+                }
+            }catch(Exception){}
+        }
+        public void Dispose(){stop.Cancel();listener.Stop();}
+    }
+    static void RunRemotePrintChecks(MainWindow window,string fixtures){
+        const string label="print-remote-image";
+        byte[] png=File.ReadAllBytes(Path.Combine(fixtures,"sample-image.png"));
+        var size=new Size(PageWidth,PageHeight);
+        try{
+            using(var server=new PrintImageServer(png,false)){
+                FlowDocument previewDoc=null;DocumentPaginator printed=null;
+                string markdown="![remote]("+server.Url+")\n\n<img src=\""+server.Url+"\" width=\"160\">";
+                var task=(Task<bool>)InvokeProbe(window,"PrintSnapshot",markdown,false,"","Malgun Gothic",size,
+                    new Func<FlowDocument,bool>(delegate(FlowDocument doc){previewDoc=doc;return true;}),
+                    new Func<Size?>(delegate{return size;}),new Action<DocumentPaginator>(delegate(DocumentPaginator p){printed=p;}));
+                bool asynchronous=!task.IsCompleted;bool result=WaitForPrintPreparation(window,task);
+                var html=previewDoc==null?null:previewDoc.Blocks.LastBlock as Paragraph;
+                var container=html==null?null:html.Inlines.FirstInline as InlineUIContainer;
+                var picture=container==null?null:container.Child as Image;
+                var scan=printed==null?null:ScanPages(printed);
+                Check(label,"waits-and-draws-in-preview-and-print",asynchronous&&result&&previewDoc!=null&&CountImages(previewDoc)==2&&printed!=null&&Object.ReferenceEquals(printed.Source,previewDoc)&&scan.ImageMaxRight>PageMargin,"");
+                Check(label,"html-requested-width",picture!=null&&Math.Abs(picture.Width-160)<0.1&&picture.Height>0,"");
+            }
+            using(var server=new PrintImageServer(png,false)){
+                Image picture=null;double printedWidth=0,printedHeight=0;
+                string html="<img src=\""+server.Url+"\" width=\"600\" height=\"300\">";
+                var task=(Task<bool>)InvokeProbe(window,"PrintSnapshot",html,false,"","Malgun Gothic",size,
+                    new Func<FlowDocument,bool>(delegate(FlowDocument doc){
+                        var paragraph=FirstParagraph(doc);
+                        var container=paragraph==null?null:paragraph.Inlines.FirstInline as InlineUIContainer;
+                        picture=container==null?null:container.Child as Image;
+                        return picture!=null;
+                    }),new Func<Size?>(delegate{return new Size(300,800);}),
+                    new Action<DocumentPaginator>(delegate(DocumentPaginator paginator){printedWidth=picture.Width;printedHeight=picture.Height;}));
+                bool result=WaitForPrintPreparation(window,task);
+                Check("s17-03","remote-size-follows-narrow-paper",result&&picture!=null&&Math.Abs(printedWidth-236)<0.1&&Math.Abs(printedHeight-118)<0.1,
+                    "size="+F(printedWidth)+"x"+F(printedHeight));
+            }
+            using(var server=new PrintImageServer(png,true)){
+                InvokeProbe(window,"ResetCloseDeferral");
+                var task=(Task<bool>)InvokeProbe(window,"PrintSnapshot","![slow]("+server.Url+")",false,"","Malgun Gothic",size,
+                    new Func<FlowDocument,bool>(delegate{return false;}),new Func<Size?>(delegate{return null;}),new Action<DocumentPaginator>(delegate{}));
+                var owner=ProbeField<System.Threading.CancellationTokenSource>(window,"fileOpenCancellation");
+                bool deferred=(bool)InvokeProbe(window,"PrepareCloseDeferral");
+                bool cancelled=owner!=null&&owner.IsCancellationRequested;
+                bool result=WaitForPrintPreparation(window,task);
+                bool ready=!(bool)InvokeProbe(window,"PrepareCloseDeferral");
+                InvokeProbe(window,"ResetCloseDeferral");
+                Check("r22-01","close-waits-for-print-cancellation",deferred&&cancelled&&!result&&ready&&ProbeField<object>(window,"fileOpenCancellation")==null,
+                    "deferred="+deferred+" cancelled="+cancelled+" ready="+ready);
+            }
+            using(var server=new PrintImageServer(png,true)){
+                int previews=0;
+                var task=(Task<bool>)InvokeProbe(window,"PrintSnapshot","![slow]("+server.Url+")",false,"","Malgun Gothic",size,
+                    new Func<FlowDocument,bool>(delegate{previews++;return false;}),new Func<Size?>(delegate{return null;}),new Action<DocumentPaginator>(delegate{}));
+                var owner=ProbeField<System.Threading.CancellationTokenSource>(window,"fileOpenCancellation");
+                string next=Path.Combine(fixtures,"doc-korean.md");
+                InvokeProbe(window,"QueueFileOpen",next);
+                bool held=owner!=null&&Object.ReferenceEquals(owner,ProbeField<object>(window,"fileOpenCancellation"))&&!ProbeField<bool>(window,"fileOpenRunning");
+                if(owner!=null)owner.Cancel();
+                bool result=WaitForPrintPreparation(window,task);
+                var watch=System.Diagnostics.Stopwatch.StartNew();
+                while(watch.ElapsedMilliseconds<5000&&(ProbeField<bool>(window,"fileOpenRunning")||
+                    !String.Equals(ProbeField<string>(window,"path"),next,StringComparison.OrdinalIgnoreCase)))LongLineBench.Idle();
+                Check("r22-02","open-waits-for-print-owner",held&&!result&&previews==0&&
+                    String.Equals(ProbeField<string>(window,"path"),next,StringComparison.OrdinalIgnoreCase),"held="+held+" previews="+previews);
+            }
+            using(var server=new PrintImageServer(Encoding.ASCII.GetBytes("not an image"),false)){
+                FlowDocument previewDoc=null;
+                var task=(Task<bool>)InvokeProbe(window,"PrintSnapshot","![broken]("+server.Url+")",false,"","Malgun Gothic",size,
+                    new Func<FlowDocument,bool>(delegate(FlowDocument doc){previewDoc=doc;return false;}),
+                    new Func<Size?>(delegate{return null;}),new Action<DocumentPaginator>(delegate{}));
+                WaitForPrintPreparation(window,task);
+                Check(label,"invalid-image-fallback",previewDoc!=null&&CountImages(previewDoc)==0&&new TextRange(previewDoc.ContentStart,previewDoc.ContentEnd).Text.Contains("broken]"),"");
+            }
+            using(var server=new PrintImageServer(png,true)){
+                FlowDocument previewDoc=null;var timer=System.Diagnostics.Stopwatch.StartNew();
+                var task=(Task<bool>)InvokeProbe(window,"PrintSnapshot","![slow]("+server.Url+")",false,"","Malgun Gothic",size,
+                    new Func<FlowDocument,bool>(delegate(FlowDocument doc){previewDoc=doc;return false;}),
+                    new Func<Size?>(delegate{return null;}),new Action<DocumentPaginator>(delegate{}));
+                WaitForPrintPreparation(window,task);timer.Stop();
+                Check(label,"timeout-fallback",previewDoc!=null&&CountImages(previewDoc)==0&&new TextRange(previewDoc.ContentStart,previewDoc.ContentEnd).Text.Contains("slow]")&&timer.ElapsedMilliseconds<12000,"milliseconds="+timer.ElapsedMilliseconds);
+            }
+            using(var server=new PrintImageServer(png,true)){
+                int previews=0;
+                var task=(Task<bool>)InvokeProbe(window,"PrintSnapshot","![cancel]("+server.Url+")",false,"","Malgun Gothic",size,
+                    new Func<FlowDocument,bool>(delegate{previews++;return false;}),
+                    new Func<Size?>(delegate{return null;}),new Action<DocumentPaginator>(delegate{}));
+                bool overlay=!task.IsCompleted&&!PrintOverlayHidden(window);
+                var cancel=ProbeField<System.Threading.CancellationTokenSource>(window,"fileOpenCancellation");
+                if(cancel!=null)cancel.Cancel();
+                bool result=WaitForPrintPreparation(window,task);
+                Check(label,"cancel-wait-no-preview",overlay&&!result&&previews==0&&PrintOverlayHidden(window)&&!ProbeField<bool>(window,"documentOperationBusy"),"");
+            }
+        }catch(Exception ex){Check(label,"exception",false,ex.ToString());}
+    }
+    static bool PrintOverlayHidden(MainWindow window){
+        var overlay=ProbeField<Border>(window,"fileOpenOverlay");
+        return overlay==null||overlay.Visibility!=Visibility.Visible;
+    }
+    static bool WaitForPrintPreparation(MainWindow window,Task<bool> task){
+        if(!task.IsCompleted){
+            var frame=new DispatcherFrame();
+            var timer=new DispatcherTimer(DispatcherPriority.Background,window.Dispatcher){Interval=TimeSpan.FromSeconds(15)};
+            timer.Tick+=delegate{frame.Continue=false;};
+            task.ContinueWith(delegate{window.Dispatcher.BeginInvoke(DispatcherPriority.Normal,new Action(delegate{frame.Continue=false;}));},TaskScheduler.Default);
+            timer.Start();
+            try{Dispatcher.PushFrame(frame);}finally{timer.Stop();}
+        }
+        if(!task.IsCompleted)throw new TimeoutException("Print preparation did not finish");
+        return task.GetAwaiter().GetResult();
+    }
     static void RunNarrowPageImage(MainWindow window,string fixtures){
         const double narrowWidth=500.0,narrowHeight=800.0;
         string label="doc-wide-image-narrow";
@@ -178,6 +587,66 @@ internal static class PrintProbe {
         // file), 1 with no bound means the page walk found no laid-out picture.
         Check(label,"image-fits-narrow-page",scan.ImageMaxRight>PageMargin&&scan.ImageMaxRight<=contentRight+3.0,"imageRight="+F(scan.ImageMaxRight)+" contentRight="+F(contentRight));
         Check(label,"image-element",imageElements>0,"imageElements="+imageElements);
+    }
+    static void RunPreviewChromeCheck(MainWindow window){
+        var viewer=new FlowDocumentPageViewer();
+        var preview=(Window)InvokeProbe(window,"CreatePrintPreview",viewer);
+        try{
+            var footer=(StackPanel)((DockPanel)preview.Content).Children[0];
+            object appButtonStyle=window.FindResource(typeof(Button));
+            object appTextBoxStyle=window.FindResource(typeof(TextBox));
+            Check("preview-chrome","stock-viewer-separate-from-app-footer",
+                !Object.ReferenceEquals(viewer.TryFindResource(typeof(Button)),appButtonStyle)&&
+                !Object.ReferenceEquals(viewer.TryFindResource(typeof(TextBox)),appTextBoxStyle)&&
+                Object.ReferenceEquals(footer.TryFindResource(typeof(Button)),appButtonStyle),"");
+            Check("preview-chrome","stock-system-ink-and-surface",
+                Describe(viewer.Foreground)==Describe(SystemColors.ControlTextBrush)&&Describe(viewer.Background)==Describe(SystemColors.ControlBrush),
+                "foreground="+Describe(viewer.Foreground)+" background="+Describe(viewer.Background));
+        }finally{preview.Close();}
+    }
+    static void RunPrintPictureChecks(MainWindow window){
+        var formula=new StringBuilder("x_g");
+        for(int i=0;i<80;i++)formula.Append("+x_g");
+        var diagram=new StringBuilder("```mermaid\nflowchart LR\n");
+        for(int i=0;i<10;i++){
+            if(i>0)diagram.Append(" --> ");
+            diagram.Append('N').Append(i).Append("[Wide node ").Append(i).Append(']');
+        }
+        diagram.Append("\n```");
+        CheckPrintPicture(window,"display-math","$$\n"+formula+"\n$$",false);
+        CheckPrintPicture(window,"inline-math","$"+formula+"$",true);
+        CheckPrintPicture(window,"mermaid",diagram.ToString(),false);
+    }
+    static void CheckPrintPicture(MainWindow window,string label,string markdown,bool inline){
+        const double narrowWidth=360;
+        const double column=narrowWidth-2*PageMargin;
+        var document=window.CreatePrintDocument(PageWidth,PageHeight,markdown,false,"");
+        Image picture=null;
+        if(inline){
+            Paragraph paragraph=FirstParagraph(document);
+            if(paragraph!=null)foreach(Inline item in paragraph.Inlines){
+                var container=item as InlineUIContainer;
+                if(container!=null)picture=container.Child as Image;
+                if(picture!=null)break;
+            }
+        }else{
+            var container=document.Blocks.FirstBlock as BlockUIContainer;
+            if(container!=null)picture=container.Child as Image;
+        }
+        bool wide=picture!=null&&picture.Width>column&&picture.Height>0;
+        Check(label,"wide-vector-fixture",wide&&picture.Source is DrawingImage,picture==null?"no Image":F(picture.Width)+"x"+F(picture.Height));
+        if(!wide)return;
+        double width=picture.Width,height=picture.Height,descent=picture.Margin.Bottom;
+        var resize=typeof(MainWindow).GetMethod("SetPrintPageSize",BindingFlags.Static|BindingFlags.NonPublic);
+        var paginator=(DocumentPaginator)resize.Invoke(null,new object[]{document,narrowWidth,PageHeight});
+        var scan=ScanPages(paginator);
+        double factor=column/width;
+        Check(label,"scales-to-new-print-column",Math.Abs(picture.Width-column)<0.1&&Math.Abs(picture.Height-height*factor)<0.1&&picture.Stretch==Stretch.Uniform,
+            "size="+F(picture.Width)+"x"+F(picture.Height)+" expected="+F(column)+"x"+F(height*factor));
+        Check(label,"picture-drawn-within-page",scan.ImageMaxRight>PageMargin&&scan.ImageMaxRight<=narrowWidth-PageMargin+3.0,"imageRight="+F(scan.ImageMaxRight));
+        if(inline)Check(label,"inline-descent-scales",descent<0&&Math.Abs(picture.Margin.Bottom-descent*factor)<0.1,"margin="+F(picture.Margin.Bottom));
+        resize.Invoke(null,new object[]{document,PageWidth,PageHeight});
+        Check(label,"restores-wide-preview-size",Math.Abs(picture.Width-width)<0.1&&Math.Abs(picture.Height-height)<0.1,"size="+F(picture.Width)+"x"+F(picture.Height));
     }
     static void RunOne(MainWindow window,DocCase c,string fixtures,bool plain){
         string mode=plain?"txt":"md",label=c.Name+"-"+mode;
@@ -259,6 +728,49 @@ internal static class PrintProbe {
     // a pipe-less "---" under "a | b" that is a setext heading, and a data row's extra cells.
     static void RunRenderingRuleChecks(string fixtures){
         double size=16;
+        RunCodeColorChecks(size);
+        const string home="https://example.com";
+        const string copyTarget="https://example.com/guide";
+        const string selection="Read [Docs][guide] before installing. ![logo][img]";
+        var source=new ICSharpCode.AvalonEdit.Document.TextDocument("[guide]: "+copyTarget+"\n\n"+selection+
+            "\n\n[GUIDE]: https://example.invalid/wrong\n\n[img]: sample-image.png");
+        int selectionStart=source.GetLineByNumber(3).Offset;
+        int selectionEnd=source.GetLineByNumber(5).EndOffset;
+        var rich=Markdown.ParseSelectionForRichCopy(source,selectionStart,selectionEnd-selectionStart,false,size,
+            "Malgun Gothic",Brushes.Black,false,Path.Combine(fixtures,"rules.md"));
+        var richLink=FindHyperlink(rich);
+        using(var rtf=new MemoryStream()){
+            new TextRange(rich.ContentStart,rich.ContentEnd).Save(rtf,DataFormats.Rtf);
+            string serialized=Encoding.ASCII.GetString(rtf.ToArray());
+            Check("rules","s22-03-rich-copy-reference-link-and-image",richLink!=null&&richLink.NavigateUri!=null&&
+                richLink.NavigateUri.AbsoluteUri==copyTarget&&CountImages(rich)==1&&serialized.Contains("HYPERLINK")&&serialized.Contains(copyTarget),
+                "target="+(richLink==null?null:richLink.NavigateUri)+" images="+CountImages(rich));
+        }
+        string linkedLogo="[![logo][img]][home]\n\n[img]: sample-image.png\n[home]: "+home;
+        var linkedLogoDoc=Markdown.Parse(linkedLogo,size,"Malgun Gothic",Brushes.Black,false,Path.Combine(fixtures,"rules.md"));
+        var linkedLogoLink=FindHyperlink(linkedLogoDoc);
+        string linkedLogoText=MarkdownPlainText.Convert(linkedLogo);
+        Check("rules","r5-linked-reference-image",linkedLogoLink!=null&&Object.Equals(linkedLogoLink.Tag,home)&&CountImages(linkedLogoLink.Inlines)==1&&
+            linkedLogoText.TrimEnd('\n')=="[이미지: logo]","txt=["+linkedLogoText+"]");
+        foreach(string suffix in new[]{"[missing]","[]",""}){
+            string unresolved="[![logo][img]]"+suffix+"\n\n[img]: sample-image.png";
+            var unresolvedDoc=Markdown.Parse(unresolved,size,"Malgun Gothic",Brushes.Black,false,Path.Combine(fixtures,"rules.md"));
+            string unresolvedText=MarkdownPlainText.Convert(unresolved).TrimEnd('\n');
+            Check("rules","r5-unresolved-outer-reference-"+suffix,FindHyperlink(unresolvedDoc)==null&&CountImages(unresolvedDoc)==1&&
+                unresolvedText=="[[이미지: logo]]"+suffix,"txt=["+unresolvedText+"]");
+        }
+        const string missingImage="![**lo\\*go**][missing]";
+        var missingImageDoc=Markdown.Parse(missingImage,size,"Malgun Gothic",Brushes.Black,false,Path.Combine(fixtures,"rules.md"));
+        string missingImageText=new TextRange(missingImageDoc.ContentStart,missingImageDoc.ContentEnd).Text.TrimEnd('\r','\n');
+        Check("rules","r5-unresolved-image-literal",CountImages(missingImageDoc)==0&&missingImageText=="![lo*go][missing]"&&
+            MarkdownPlainText.Convert(missingImage)=="![lo*go][missing]","print=["+missingImageText+"] txt=["+MarkdownPlainText.Convert(missingImage)+"]");
+        const string tickTarget="https://example.com/`y";
+        string nestedTicks="[![logo](sample-image.png) `x]("+tickTarget+")";
+        var nestedTicksDoc=Markdown.Parse(nestedTicks,size,"Malgun Gothic",Brushes.Black,false,Path.Combine(fixtures,"rules.md"));
+        var nestedTicksLink=FindHyperlink(nestedTicksDoc);
+        string nestedTicksText=MarkdownPlainText.Convert(nestedTicks);
+        Check("rules","r5-nested-link-tick-boundary",nestedTicksLink!=null&&Object.Equals(nestedTicksLink.Tag,tickTarget)&&CountImages(nestedTicksLink.Inlines)==1&&
+            nestedTicksText=="[이미지: logo] `x","txt=["+nestedTicksText+"]");
         Paragraph heading=FirstParagraph(Markdown.Parse("### C#",size,"Malgun Gothic",Brushes.Black,false,""));
         Check("rules","heading-c-hash",heading!=null&&ParagraphText(heading)=="C#"&&Math.Abs(heading.FontSize-size*Markdown.HeadingScale(3))<0.01,"text=["+ParagraphText(heading)+"] size="+F(heading==null?0:heading.FontSize));
         Paragraph closing=FirstParagraph(Markdown.Parse("## 제목 ##",size,"Malgun Gothic",Brushes.Black,false,""));
@@ -278,9 +790,42 @@ internal static class PrintProbe {
         BitmapImage bitmap=image==null?null:image.Source as BitmapImage;
         string imagePath=bitmap==null||bitmap.UriSource==null?"":bitmap.UriSource.LocalPath;
         Check("rules","image-parens-title",image!=null&&imagePath.EndsWith("img_(1).png",StringComparison.OrdinalIgnoreCase)&&String.Equals(container.Tag as string,"image:![a](img_(1).png \"t\")",StringComparison.Ordinal),"path=["+imagePath+"] tag=["+(container==null?"":container.Tag as string)+"]");
+        string angleImageFile=Path.Combine(fixtures,"my photo.png");WriteSampleImage(angleImageFile);
+        FlowDocument angleRefs=Markdown.Parse("[doc][r]\n![pic][img]\n\n[r]: <my notes).md>\n[img]: <my photo.png>",size,"Malgun Gothic",Brushes.Black,false,Path.Combine(fixtures,"rules.md"));
+        Hyperlink angleRefLink=FindHyperlink(angleRefs);
+        Check("rules","reference-angle-link-destination",angleRefLink!=null&&Object.Equals(angleRefLink.Tag,"my notes).md")&&ParagraphText(angleRefs.Blocks.FirstBlock as Paragraph)=="doc","tag=["+(angleRefLink==null?"":angleRefLink.Tag as string)+"]");
+        var angleImageParagraph=angleRefs.Blocks.FirstBlock.NextBlock as Paragraph;
+        var angleImageContainer=angleImageParagraph==null?null:angleImageParagraph.Inlines.FirstInline as InlineUIContainer;
+        var angleImage=angleImageContainer==null?null:angleImageContainer.Child as Image;
+        var angleBitmap=angleImage==null?null:angleImage.Source as BitmapImage;
+        string angleImagePath=angleBitmap==null||angleBitmap.UriSource==null?"":angleBitmap.UriSource.LocalPath;
+        Check("rules","reference-angle-image-destination",String.Equals(angleImagePath,angleImageFile,StringComparison.OrdinalIgnoreCase),"path=["+angleImagePath+"]");
         FlowDocument setext=Markdown.Parse("이름 | 나이\n---",size,"Malgun Gothic",Brushes.Black,false,"");
         Paragraph setextParagraph=FirstParagraph(setext);
         Check("rules","setext-not-table",CountTables(setext)==0&&ParagraphText(setextParagraph)=="이름 | 나이"&&setextParagraph!=null&&Math.Abs(setextParagraph.FontSize-size*Markdown.HeadingScale(2))<0.01,"tables="+CountTables(setext)+" text=["+ParagraphText(setextParagraph)+"]");
+        FlowDocument adjacentRules=Markdown.Parse("> quote text\n---\n---\n***\n---",size,"Malgun Gothic",Brushes.Black,false,"");
+        Section adjacentQuote=adjacentRules.Blocks.FirstBlock as Section;
+        int adjacentRuleCount=0;
+        foreach(Block block in adjacentRules.Blocks)if(block is BlockUIContainer)adjacentRuleCount++;
+        Check("rules","setext-guard-quote-and-rules",adjacentRules.Blocks.Count==5&&adjacentRuleCount==4&&adjacentQuote!=null&&ParagraphText(adjacentQuote.Blocks.FirstBlock as Paragraph)=="quote text",DescribeQuote(adjacentRules));
+        FlowDocument indentedRules=Markdown.Parse("\t---\n\n　---\n\n- - -",size,"Malgun Gothic",Brushes.Black,false,"");
+        int ruleCount=0;
+        foreach(Block block in indentedRules.Blocks)if(block is BlockUIContainer)ruleCount++;
+        Check("rules","r4-hr-indentation",ruleCount==1&&FlowLines(indentedRules.Blocks).Contains("\t---\n\n　---"),"rule count="+ruleCount);
+        FlowDocument numeralHeadings=Markdown.Parse("1234567890. a\n===\n١. b\n===\n   Indented\n===\n--\n===",size,"Malgun Gothic",Brushes.Black,false,"");
+        bool allH1=numeralHeadings.Blocks.Count==4;
+        foreach(Block block in numeralHeadings.Blocks){var p=block as Paragraph;allH1&=p!=null&&Math.Abs(p.FontSize-size*Markdown.HeadingScale(1))<0.01;}
+        Check("rules","r4-setext-numerals-indent-and-unconsumed-dashes",allH1&&FlowLines(numeralHeadings.Blocks)=="1234567890. a\n١. b\nIndented\n--","block count="+numeralHeadings.Blocks.Count);
+        FlowDocument nestedAtxList=Markdown.Parse("- Setup\n\n  ## Windows\n\n  Install the package.\n\n- Verify",size,"Malgun Gothic",Brushes.Black,false,"");
+        System.Windows.Documents.List nestedAtxRoot=nestedAtxList.Blocks.FirstBlock as System.Windows.Documents.List;
+        Paragraph nestedAtxHeading=null;
+        if(nestedAtxRoot!=null&&nestedAtxRoot.ListItems.Count==2){
+            foreach(Block b in nestedAtxRoot.ListItems.FirstListItem.Blocks){
+                Paragraph p=b as Paragraph;
+                if(p!=null&&Math.Abs(p.FontSize-size*Markdown.HeadingScale(2))<0.01){nestedAtxHeading=p;break;}
+            }
+        }
+        Check("rules","list-atx-heading-in-item",nestedAtxList.Blocks.Count==1&&nestedAtxRoot!=null&&nestedAtxRoot.ListItems.Count==2&&nestedAtxHeading!=null&&ParagraphText(nestedAtxHeading)=="  Windows",FlowLines(nestedAtxList.Blocks));
         FlowDocument extra=Markdown.Parse("| a | b |\n| --- | --- |\n| 1 | 2 | 3 |",size,"Malgun Gothic",Brushes.Black,false,"");
         Table extraTable=FirstTable(extra);
         TableRow extraRow=null;
@@ -359,6 +904,9 @@ internal static class PrintProbe {
         // inside the quote: it becomes a paragraph of the quote's Section, so it shares the bar and the
         // quote text indent. The probe reads that structure, not pixels. A blank line, a heading, a list
         // item, or a line after a blank ">" line is outside the quote.
+        FlowDocument indentedLazy=Markdown.Parse("> a\n    b",size,"Malgun Gothic",Brushes.Black,false,"");
+        Section indentedLazyQuote=indentedLazy.Blocks.FirstBlock as Section;
+        Check("quote","n29-09-indented-lazy-quote",indentedLazy.Blocks.Count==1&&indentedLazyQuote!=null&&FlowLines(indentedLazyQuote.Blocks)=="a\nb","");
         FlowDocument lazyDoc=Markdown.Parse("> 인용 하나\n> 인용 둘\n게으른 줄",size,"Malgun Gothic",Brushes.Black,false,"");
         Section lazySection=lazyDoc.Blocks.FirstBlock as Section;
         Paragraph lazyLast=lazySection==null?null:lazySection.Blocks.LastBlock as Paragraph;
@@ -425,6 +973,14 @@ internal static class PrintProbe {
         // (CommonMark), so three "1." items print 1, 2, 3 from one List: the blank paragraph
         // moves into the item above it, which keeps the print text at the source's line order
         // (the same text the TXT conversion below emits) and lets WPF number the items in a row.
+        foreach(string content in new[]{"   ```js\n   x = 1;\n   ```","   $$\n   x\n   $$"}){
+            string n29List="1. First\n\n"+content+"\n\n1. Second";
+            var n29Lists=TopLists(ParseSharedFixture(n29List));
+            Check("lists","n29-08-owned-block-"+(content.IndexOf("$$",StringComparison.Ordinal)>=0?"math":"fence"),
+                n29Lists.Count==1&&n29Lists[0].StartIndex==1&&n29Lists[0].ListItems.Count==2,DescribeLists(n29Lists));
+        }
+        var n29Outside=TopLists(ParseSharedFixture("1. First\n\n```js\nx = 1;\n```\n\n1. Second"));
+        Check("lists","n29-08-unindented-fence-restarts",n29Outside.Count==2&&n29Outside[1].StartIndex==1,DescribeLists(n29Outside));
         string looseMarkdown="1. 하나\n\n1. 둘\n\n1. 셋";
         FlowDocument loose=Markdown.Parse(looseMarkdown,size,"Malgun Gothic",Brushes.Black,false,"");
         List<System.Windows.Documents.List> looseLists=TopLists(loose);
@@ -457,16 +1013,37 @@ internal static class PrintProbe {
         bool carryOne=carryLists.Count==1&&carryLists[0].ListItems.Count==2;
         bool carryTwo=carryLists.Count==2&&carryLists[0].ListItems.Count==1&&carryLists[1].ListItems.Count==1&&carryLists[1].StartIndex==2;
         Check("lists","print-number-carries-across-table",carryOne||carryTwo,DescribeLists(carryLists));
+        foreach(string gap in new[]{"","\n"}){
+            var htmlCarryDoc=Markdown.Parse("1. a\n"+gap+"<table>\n<tr><td>x</td></tr>\n</table>\n1. b",size,"Malgun Gothic",Brushes.Black,false,"");
+            var htmlCarryLists=TopLists(htmlCarryDoc);
+            Check("lists","print-html-table-number-"+(gap.Length==0?"carries":"resets"),CountTables(htmlCarryDoc)==1&&
+                htmlCarryLists.Count==2&&htmlCarryLists[0].ListItems.Count==1&&htmlCarryLists[1].ListItems.Count==1&&
+                htmlCarryLists[1].StartIndex==(gap.Length==0?2:1),DescribeLists(htmlCarryLists));
+        }
         // Neon r6 #7: a table inside a nested ordered list must keep outer levels when Inner two resumes.
         FlowDocument nestedCarryDoc=Markdown.Parse("1. Outer one\n   1. Inner one\n   | A | B |\n   | - | - |\n   | 1 | 2 |\n   1. Inner two\n1. Outer two",size,"Malgun Gothic",Brushes.Black,false,"");
         List<System.Windows.Documents.List> nestedCarryLists=TopLists(nestedCarryDoc);
-        bool innerTwoOk=false,outerTwoOk=false;
-        foreach(System.Windows.Documents.List list in nestedCarryLists){
-            string listText=new TextRange(list.ContentStart,list.ContentEnd).Text;
-            if(listText.Contains("Inner two")&&list.StartIndex==2)innerTwoOk=true;
-            if(listText.Contains("Outer two")&&list.StartIndex==2)outerTwoOk=true;
-        }
-        Check("lists","print-nested-table-keeps-outer-number",innerTwoOk&&outerTwoOk,DescribeLists(nestedCarryLists));
+        var outerFirst=nestedCarryLists.Count==1?nestedCarryLists[0].ListItems.FirstListItem:null;
+        var innerResumed=outerFirst==null?null:outerFirst.Blocks.LastBlock as System.Windows.Documents.List;
+        Check("lists","print-nested-table-keeps-outer-number",outerFirst!=null&&nestedCarryLists[0].StartIndex==1&&nestedCarryLists[0].ListItems.Count==2&&
+            innerResumed!=null&&innerResumed.StartIndex==2&&innerResumed.PreviousBlock is Table,DescribeLists(nestedCarryLists));
+        var ownedTableDoc=ParseSharedFixture("1. a\n   1. b\n\n      | h |\n      | --- |\n      > note\n   9. c\n9. d");
+        var ownedOuter=ownedTableDoc.Blocks.FirstBlock as System.Windows.Documents.List;
+        var ownedInner=ownedOuter==null?null:ownedOuter.ListItems.FirstListItem.Blocks.LastBlock as System.Windows.Documents.List;
+        var ownedFirst=ownedInner==null?null:ownedInner.ListItems.FirstListItem;
+        Check("lists","r28-nested-list-owns-table-and-quote",ownedFirst!=null&&ownedOuter.ListItems.Count==2&&ownedInner.ListItems.Count==2&&
+            ownedInner.StartIndex==1&&ownedFirst.Blocks.Count==4&&ownedFirst.Blocks.LastBlock is Section&&ownedFirst.Blocks.LastBlock.PreviousBlock is Table,"");
+        var afterQuote=ParseSharedFixture("> 5. in quote\n9. outside").Blocks.LastBlock as System.Windows.Documents.List;
+        Check("lists","r28-numbering-does-not-cross-quote",afterQuote!=null&&afterQuote.StartIndex==9,"");
+        var afterPre=ParseSharedFixture("<pre>\n"+String.Concat(System.Linq.Enumerable.Repeat("raw\n",MarkdownLivePreview.HtmlLineLimit))+"after\n===").Blocks.LastBlock as Paragraph;
+        Check("rules","r28-pre-expiry-resumes-heading",afterPre!=null&&Markdown.HeadingLevel(afterPre,14)==1&&RunsText(afterPre)=="after","");
+        const string bracketList="1. [ ] first\n2. second";
+        var bracketLists=TopLists(Markdown.Parse(bracketList,size,"Malgun Gothic",Brushes.Black,false,""));
+        Check("lists","ordered-brackets-remain-text",bracketLists.Count==1&&bracketLists[0].MarkerStyle==TextMarkerStyle.Decimal&&
+            bracketLists[0].ListItems.Count==2&&new TextRange(bracketLists[0].ContentStart,bracketLists[0].ContentEnd).Text.Contains("[ ] first"),DescribeLists(bracketLists));
+        var quotedToc=Markdown.Parse("# Heading\n\n> [TOC]",size,"Malgun Gothic",Brushes.Black,false,"");
+        var quotedTocSection=quotedToc.Blocks.LastBlock as Section;
+        Check("lists","quoted-toc-remains-text",quotedTocSection!=null&&new TextRange(quotedTocSection.ContentStart,quotedTocSection.ContentEnd).Text.Contains("[TOC]"),"quoted marker remains literal");
         // A "1." list whose items are not interrupted still counts 1, 2 from the one List.
         FlowDocument plainCarry=Markdown.Parse("1. 가\n1. 나\n1. 다",size,"Malgun Gothic",Brushes.Black,false,"");
         List<System.Windows.Documents.List> plainCarryLists=TopLists(plainCarry);
@@ -488,13 +1065,12 @@ internal static class PrintProbe {
         string preFenceTxt=MarkdownPlainText.Convert("<pre>\n```\ncode\n```\n</pre>");
         Check("rules","txt-pre-keeps-literal-fence",preFenceTxt=="```\ncode\n```","text=["+preFenceTxt.Replace("\n","\\n")+"]");
 
-        // R7-#7: deep quote nesting (beyond depth 32) stops recursing and keeps deeper markers as literal text.
         var deepBuilder=new StringBuilder();
         for(int d=0;d<80;d++)deepBuilder.Append("> ");
         deepBuilder.Append("deep");
         string deepQuoteMd=deepBuilder.ToString();
         var tailBuilder=new StringBuilder();
-        for(int d=0;d<80-32;d++)tailBuilder.Append("> ");
+        for(int d=0;d<80-6;d++)tailBuilder.Append("> ");
         tailBuilder.Append("deep");
         string deepExpectedLiteral=tailBuilder.ToString();
         string deepTxt=MarkdownPlainText.Convert(deepQuoteMd);
@@ -504,7 +1080,30 @@ internal static class PrintProbe {
         int nestedSections=0;
         Section curSection=deepPrint.Blocks.FirstBlock as Section;
         while(curSection!=null){nestedSections++;curSection=curSection.Blocks.FirstBlock as Section;}
-        Check("quote","print-deep-quote-capped",nestedSections==32&&deepPrintText==deepExpectedLiteral,"sections="+nestedSections+" text=["+deepPrintText+"]");
+        Check("quote","print-deep-quote-capped",nestedSections==6&&deepPrintText==deepExpectedLiteral,"sections="+nestedSections+" text=["+deepPrintText+"]");
+    }
+    static void RunCodeColorChecks(double size){
+        var body=new StringBuilder();
+        for(int i=0;i<280;i++)body.Append("return; // ").Append('x',64).Append('\n');
+        for(int i=0;i<300;i++)body.Append("int ");
+        body.Append('\n').Append('x',20000).Append("\nreturn;");
+        string code=body.ToString(),fenced="```cs\n"+code+"\n```";
+        var printed=Markdown.Parse(fenced,size,"Malgun Gothic",Brushes.Black,false,"");
+        var source=new ICSharpCode.AvalonEdit.Document.TextDocument(fenced);
+        var rich=Markdown.ParseSelectionForRichCopy(source,6,code.Length,false,size,"Malgun Gothic",Brushes.Black,false,"");
+        CheckCodeColorBlock("print",FirstParagraph(printed),code);
+        CheckCodeColorBlock("rich-copy-document",FirstParagraph(rich),code);
+    }
+    static void CheckCodeColorBlock(string name,Paragraph paragraph,string code){
+        int returns=0,ints=0;
+        if(paragraph!=null)foreach(Inline inline in paragraph.Inlines){
+            var run=inline as Run;
+            if(run==null||run.ReadLocalValue(TextElement.ForegroundProperty)==DependencyProperty.UnsetValue)continue;
+            if(run.Text=="return")returns++;
+            if(run.Text=="int")ints++;
+        }
+        string rendered=ParagraphText(paragraph).Replace("\r\n","\n").Replace('\r','\n').TrimEnd('\n');
+        Check("r5-code-line-budget",name,rendered==code&&returns==281&&ints==0,"colored return="+returns+" colored int="+ints);
     }
     // Every top-level list of a print document in block order; nested lists are read through
     // their item's blocks by the checks above.

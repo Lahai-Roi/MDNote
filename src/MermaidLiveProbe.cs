@@ -152,10 +152,12 @@ static class MermaidLiveProbe {
                 NewOpenerCase();
                 LeaveBrokenCase();
                 FenceAboveCase();
+                RemovedMermaidOrderCase();
                 PressCase();
                 OffScreenTopCase();
             } else Check("h-m: skipped, the engine gave no picture", false, EngineState());
             IdleTrimCase();
+            if (engine) { TimeoutRetryCase(); StationaryTimeoutCase(false); StationaryTimeoutCase(true); }
         } catch (Exception ex) {
             exit = 1;
             all = false;
@@ -169,6 +171,86 @@ static class MermaidLiveProbe {
         File.WriteAllText(Path.Combine(folder, "mermaid-live-probe.txt"), report.ToString(), new UTF8Encoding(false));
         File.WriteAllText(all && exit == 0 ? pass : fail, report.ToString(), new UTF8Encoding(false));
         return all && exit == 0 ? 0 : 1;
+    }
+
+    // Force the worker's execution-time-limit result, then retry the exact same source and render key.
+    static void TimeoutRetryCase() {
+        const string liveSource = "flowchart TD\n  A[LiveRetry] --> B[Done]";
+        const string outputSource = "flowchart TD\n  A[OutputRetry] --> B[Done]";
+        var text = new StringBuilder("Before\n\n```mermaid\n").Append(liveSource).Append("\n```\n\n");
+        for (int i = 0; i < 150; i++) text.Append("After\n");
+        int liveTimeouts = 0, outputTimeouts = 0;
+        var previousForce = MermaidEngine.DiagForceTimeLimit;
+        long? previousTimestamp = MermaidRender.DiagRetryTimestamp;
+        try {
+            MermaidEngine.DiagForceTimeLimit = delegate(string source) {
+                if (source == liveSource) { Interlocked.Increment(ref liveTimeouts); return true; }
+                if (source == outputSource) { Interlocked.Increment(ref outputTimeouts); return true; }
+                return false;
+            };
+            MermaidRender.DiagRetryTimestamp = 0;
+            long requests = MermaidRender.DiagRequests;
+            using (Env env = Open(text.ToString(), true, false)) {
+                bool settled = WaitFor(env, delegate { return Volatile.Read(ref liveTimeouts) > 0 && MermaidRender.PendingCount == 0; }, 5000);
+                PumpFor(env, 450);
+                Check("R3-19 live: a time limit keeps code visible and does not immediately retry",
+                    settled && MermaidRender.LastError == "time limit" && MermaidRender.DiagRequests == requests + 1 && !Shown(env, 3) && OwnLine(env, 4), EngineState());
+                env.Editor.ScrollToVerticalOffset(env.Editor.ExtentHeight);
+                Pump(env);
+                bool left = !OwnLine(env, 3);
+                MermaidEngine.DiagForceTimeLimit = delegate(string source) {
+                    if (source != outputSource) return false;
+                    Interlocked.Increment(ref outputTimeouts);
+                    return true;
+                };
+                MermaidRender.DiagRetryTimestamp = 10L * Stopwatch.Frequency;
+                env.Editor.ScrollToVerticalOffset(0);
+                bool recovered = WaitFor(env, delegate { return Shown(env, 3) && Folded(env, 3, 6); }, 5000);
+                Check("R3-19 live: scrolling back after cooldown renders the unchanged block",
+                    left && recovered && MermaidRender.DiagRequests == requests + 2, "left=" + left + " recovered=" + recovered + " " + EngineState());
+            }
+
+            long calls = MermaidOutput.DiagEngineCalls, hits = MermaidOutput.DiagCacheHits;
+            double width, height;
+            string failed = MermaidOutput.RenderSvg(outputSource, "Segoe UI", 16, out width, out height);
+            Check("R3-19 output: a time limit falls back without a cached result",
+                failed == null && Volatile.Read(ref outputTimeouts) == 1 && MermaidOutput.DiagEngineCalls == calls + 1 && width == 0 && height == 0,
+                "forced time limits=" + Volatile.Read(ref outputTimeouts));
+            MermaidEngine.DiagForceTimeLimit = null;
+            string recoveredSvg = MermaidOutput.RenderSvg(outputSource, "Segoe UI", 16, out width, out height);
+            bool recoveredSize = width > 0 && height > 0;
+            string cached = MermaidOutput.RenderSvg(outputSource, "Segoe UI", 16, out width, out height);
+            Check("R3-19 output: the unchanged source renders again and caches its success",
+                !String.IsNullOrEmpty(recoveredSvg) && recoveredSize && cached == recoveredSvg && MermaidOutput.DiagEngineCalls == calls + 2 && MermaidOutput.DiagCacheHits == hits + 1,
+                "engine calls=" + (MermaidOutput.DiagEngineCalls - calls) + " cache hits=" + (MermaidOutput.DiagCacheHits - hits));
+        } finally {
+            MermaidEngine.DiagForceTimeLimit = previousForce;
+            MermaidRender.DiagRetryTimestamp = previousTimestamp;
+        }
+    }
+
+    static void StationaryTimeoutCase(bool persistent) {
+        string source = "flowchart TD\n  A[Stationary " + (persistent ? "persistent" : "transient") + "] --> B[Done]";
+        int attempts = 0;
+        var previousForce = MermaidEngine.DiagForceTimeLimit;
+        try {
+            MermaidEngine.DiagForceTimeLimit = delegate(string actual) {
+                return actual == source && (Interlocked.Increment(ref attempts) == 1 || persistent);
+            };
+            long requests = MermaidRender.DiagRequests;
+            using (Env env = Open("Before\n\n```mermaid\n" + source + "\n```\n\nAfter", true, false)) {
+                // After initial layout, pump only the dispatcher: no edit, scroll, redraw or forced clock.
+                var frame = new DispatcherFrame();
+                var timer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(persistent ? 7200 : 6000) };
+                timer.Tick += delegate { timer.Stop(); frame.Continue = false; };
+                timer.Start();
+                try { Dispatcher.PushFrame(frame); } finally { timer.Stop(); }
+                bool shown = Shown(env, 3);
+                Check("R4-13 stationary " + (persistent ? "timeout retries only once" : "timeout recovers after cooldown"),
+                    Volatile.Read(ref attempts) == 2 && MermaidRender.DiagRequests == requests + 2 && MermaidRender.PendingCount == 0 &&
+                    (persistent ? !shown && OwnLine(env, 4) : shown && Folded(env, 3, 6)), EngineState());
+            }
+        } finally { MermaidEngine.DiagForceTimeLimit = previousForce; }
     }
 
     // (a) 2000 lines, code fences and the word "mermaid" in text but no mermaid block.
@@ -513,6 +595,56 @@ static class MermaidLiveProbe {
             bool back = WaitFor(env, delegate { return Shown(env, 84) && Folded(env, 84, 87); }, 3000);
             Check("k: the fence removed, the picture returns without a render", back && MermaidEngine.DiagRenders == renders,
                 "picture=" + back + " renders +" + (MermaidEngine.DiagRenders - renders));
+        }
+    }
+
+    static void RemovedMermaidOrderCase() {
+        const string block="```mermaid\nflowchart TD\n A-->B\n```\n\n";
+        using (Env env=Open("start\n\n"+block+block+block+"end\n",true,false)) {
+            Caret(env,1,1);
+            bool ready=WaitFor(env,delegate {return env.Session.MermaidBlockCount==3 && MermaidRender.PendingCount==0;},5000);
+            PumpFor(env,400);
+            var flags=System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic;
+            Type type=typeof(MarkdownLivePreview.Session);
+            type.GetMethod("EnsureMermaidOrder",flags).Invoke(env.Session,null);
+            var order=(System.Collections.IList)type.GetField("mermaidOrder",flags).GetValue(env.Session);
+            if (!ready || order==null || order.Count<3) { Check("r18-09 following block invalidated",false,"three Mermaid records not ready");return; }
+            object first=order[0], second=order[1];
+            Type blockType=first.GetType();
+            var openerField=blockType.GetField("Opener",flags);
+            var dirtyField=blockType.GetField("Dirty",flags);
+            bool clean=!(bool)dirtyField.GetValue(second);
+            object watch=type.GetField("mermaidWatch",flags).GetValue(env.Session);
+            if (watch!=null) watch.GetType().GetMethod("Remove").Invoke(watch,new object[] {second});
+            object stale=Activator.CreateInstance(blockType,true);
+            var foreign=new TextDocument("detached");
+            openerField.SetValue(stale,foreign.GetLineByNumber(1));
+            order.Insert(0,stale);
+            var firstLine=(DocumentLine)openerField.GetValue(first);
+            type.GetMethod("MermaidChanging",flags).Invoke(env.Session,new object[] {firstLine,firstLine.NextLine});
+            bool dirty=(bool)dirtyField.GetValue(second);
+            Check("r18-09 following block invalidated",clean&&dirty,"initiallyClean="+clean+" invalidated="+dirty);
+        }
+        using (Env env=Open("start\n\n"+block+block+"end\n",true,false)) {
+            Caret(env,1,1);
+            bool ready=WaitFor(env,delegate {return env.Session.MermaidBlockCount==2 && MermaidRender.PendingCount==0;},5000);
+            PumpFor(env,400);
+            var flags=System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic;
+            Type type=typeof(MarkdownLivePreview.Session);
+            type.GetMethod("EnsureMermaidOrder",flags).Invoke(env.Session,null);
+            var order=(System.Collections.IList)type.GetField("mermaidOrder",flags).GetValue(env.Session);
+            if (!ready || order==null || order.Count<2) { Check("r52 single-line fence info edit keeps following clean",false,"two Mermaid records not ready");return; }
+            object first=order[0], second=order[1];
+            Type blockType=first.GetType();
+            var openerField=blockType.GetField("Opener",flags);
+            var dirtyField=blockType.GetField("Dirty",flags);
+            var firstLine=(DocumentLine)openerField.GetValue(first);
+            env.Editor.Document.Insert(firstLine.EndOffset,"x");
+            bool cleanAfterInfo=!(bool)dirtyField.GetValue(second);
+            Check("r52 single-line fence info edit keeps following clean",cleanAfterInfo,"secondDirty="+(!cleanAfterInfo));
+            env.Editor.Document.Remove(firstLine.Offset,1);
+            bool dirtyAfterBreak=(bool)dirtyField.GetValue(second);
+            Check("r52 single-line fence break invalidates following",dirtyAfterBreak,"secondDirty="+dirtyAfterBreak);
         }
     }
 

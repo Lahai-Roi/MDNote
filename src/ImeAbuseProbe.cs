@@ -674,8 +674,7 @@ internal static class ImeAbuseProbe {
     // delimiter row keeps input out, and an empty line under a table keeps its separator. The
     // expected value is therefore measured, not assumed: type the same clauses through the same
     // TextInput path on the same surface, record the text and caret, then undo back. The
-    // redirected click/late paths are different by design (CompositionCommitEntering/
-    // AcceptLateImeCommit insert at the remembered composition point) and keep the raw expectation.
+    // redirected click/late paths use the remembered composition point and preserve the table separator.
     static bool BuildReferences(StepContext c,string[] clauses) {
         if(clauses.Length==0)return true;
         c.RefTexts=new string[clauses.Length];
@@ -772,15 +771,14 @@ internal static class ImeAbuseProbe {
         int at=c.Point;
         if(c.Editor.CellClamp!=null)at=c.Editor.CellClamp(at);
         at=Math.Max(0,Math.Min(at,c.Before.Length));
+        int landed, textEnd;
+        string expected=ExpectedRedirectedText(c,at,clause,out landed,out textEnd);
         c.Note.Invoke(c.Editor,new object[]{(long)GCS_RESULTSTR,clause,0});
         Deliver(c,clause);
         End(c);
         Pump();
-        // 11-05 rule: a result at the outer edge of a closed bold/italic/strike run lands inside the pair on this route too
-        // (seed 2 live step 4 click:ja), so the write point is the same InsidePoint the plain commit expects.
-        int landed=InsidePoint(c.Before,at,clause);
-        int caret=clicked>=landed?clicked+clause.Length:clicked;
-        CheckCommitted(c,c.Before.Insert(landed,clause),caret,clause);
+        int caret=clicked==at?textEnd:clicked>=landed?clicked+expected.Length-c.Before.Length:clicked;
+        CheckCommitted(c,expected,caret,clause);
         CheckHistory(c,1);
     }
     // A key the IME does not consume (an arrow, Home/End) commits first and then acts; only the
@@ -878,6 +876,8 @@ internal static class ImeAbuseProbe {
         Keyboard.ClearFocus();
         Pump();
         bool away=!c.Editor.TextArea.IsKeyboardFocusWithin;
+        int landed, textEnd;
+        string expected=ExpectedRedirectedText(c,c.Point,clause,out landed,out textEnd);
         c.Note.Invoke(c.Editor,new object[]{(long)GCS_RESULTSTR,clause,0});
         bool adopted=false;
         if(away)adopted=c.Editor.AcceptLateImeCommit(clause);
@@ -886,7 +886,7 @@ internal static class ImeAbuseProbe {
         Pump();
         if(away)Check(c,"focus loss adopts the result at the remembered caret",adopted,"AcceptLateImeCommit declined the counted result");
         else Skipped("focus","keyboard focus could not be cleared in this run");
-        CheckCommitted(c,ExpectedText(c,clause),ExpectedCaret(c,clause),clause);
+        CheckCommitted(c,expected,textEnd,clause);
         try{c.Editor.TextArea.Focus();Pump();}catch(Exception){}
         CheckHistory(c,1);
     }
@@ -1057,15 +1057,13 @@ internal static class ImeAbuseProbe {
         return -1;
     }
     // ---------------------------------------------------------------- invariants
-    static string ExpectedText(StepContext c,string insert) {
-        if(c==null||c.Before==null)return insert;
-        if(c.SelectionLength>0){
-            int start=Math.Max(0,Math.Min(c.SelectionStart,c.Before.Length));
-            int length=Math.Min(c.SelectionLength,c.Before.Length-start);
-            return c.Before.Remove(start,length).Insert(start,insert);
-        }
-        int at=Math.Max(0,Math.Min(c.Point,c.Before.Length));
-        return c.Before.Insert(InsidePoint(c.Before,at,insert),insert);
+    static string ExpectedRedirectedText(StepContext c,int at,string insert,out int landed,out int textEnd) {
+        var session=MarkdownLivePreview.SessionFor(c.Editor);
+        string newline=null;
+        int gap=session==null?0:session.TableGapMode(at,out newline);
+        landed=gap==0?InsidePoint(c.Before,at,insert):at;
+        textEnd=landed+insert.Length+((gap&1)!=0?newline.Length:0);
+        return c.Before.Insert(landed,((gap&1)!=0?newline:"")+insert+((gap&2)!=0?newline:""));
     }
     // 11-05 rule (HANDOFF.md:115, MarkdownLivePreview.InsertCommitInsideRun): a result written at the
     // outer edge of a closed inline style's closing run (bold, italic, strikethrough) lands inside
@@ -1110,14 +1108,6 @@ internal static class ImeAbuseProbe {
     }
     static bool IsStyleMarker(char ch) {
         return ch=='*'||ch=='_'||ch=='~';
-    }
-    // 11-06: a result written inside the closing run keeps the caret inside the pair too
-    // (Point - run + length), so the next syllable continues the style.
-    static int ExpectedCaret(StepContext c,string insert) {
-        int insertLength=insert==null?0:insert.Length;
-        if(c.SelectionLength>0)return c.SelectionStart+insertLength;
-        int at=c.Before==null?c.Point:Math.Max(0,Math.Min(c.Point,c.Before.Length));
-        return (c.Before==null?at:InsidePoint(c.Before,at,insert))+insertLength;
     }
     static bool CheckCommitted(StepContext c,string expectedText,int expectedCaret,string insert) {
         string text=DocText(c.Editor);

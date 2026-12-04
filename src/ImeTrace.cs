@@ -3,8 +3,6 @@ using System.Globalization;
 using System.IO;
 using System.Text;
 namespace MDNote {
-// MDNOTE_IME_TRACE=<file>: live-view IME diagnostics for the syllable a menu focus change eats.
-// The path is read once; with the variable unset every Write call is one field check.
 internal static class ImeTrace {
     static readonly string tracePath=Environment.GetEnvironmentVariable("MDNOTE_IME_TRACE");
     static readonly object gate=new object();

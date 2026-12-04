@@ -7,20 +7,16 @@ using System.Windows;
 using System.Windows.Media;
 using System.Xml;
 namespace MDNote {
-// Theme overrides for the Pele CSS custom properties. Pele's SVG carries its own light values
-// (var(--pele-fg,#1f1f1f)); a dark page overrides the variables here instead of rewriting the markup.
 internal sealed class SvgTheme {
     internal Dictionary<string, string> Vars = new Dictionary<string, string>();
     internal string FontFamily;
     internal double PixelsPerDip = 1.0;
 }
-// Pele (Mermaid) SVG -> frozen WPF Drawing. Only what the Pele renderer emits is understood: nested g/svg,
-// shapes (path/rect/circle/polygon), text with absolute tspans, presentation attributes with inheritance,
-// CSS custom properties from the root style, translate/scale/rotate/matrix transforms. Unknown elements are
-// skipped and counted; nothing here throws to the caller.
 static class SvgToWpf {
     internal const int MaxElements = 5000;
+#if PROBES
     internal static int DiagLastElements, DiagLastSkipped;
+#endif
 
     sealed class TooManyException : Exception { }
 
@@ -28,13 +24,17 @@ static class SvgToWpf {
         internal SvgTheme Theme;
         internal Dictionary<string, string> Props = new Dictionary<string, string>();
         internal Dictionary<string, Pen> Pens = new Dictionary<string, Pen>();
-        internal int Elements, Skipped;
+        internal int Elements;
+#if PROBES
+        internal int Skipped;
+#endif
     }
 
-    // Returns a frozen DrawingGroup sized to the viewBox (origin 0,0), or null with error set.
     internal static Drawing Convert(string svg, SvgTheme theme, out double width, out double height, out string error) {
         width = 0; height = 0; error = null;
+#if PROBES
         DiagLastElements = 0; DiagLastSkipped = 0;
+#endif
         Ctx ctx = new Ctx();
         ctx.Theme = theme == null ? new SvgTheme() : theme;
         try {
@@ -53,8 +53,7 @@ static class SvgToWpf {
             if (double.IsNaN(rootH) || rootH <= 0) rootH = hasViewBox ? vbH : 0;
             if (rootW <= 0 || rootH <= 0) { error = "no size"; return null; }
             DrawingGroup drawing = new DrawingGroup();
-            // The viewBox box maps onto the root width/height; Pele keeps them equal, so this is the identity
-            // for its output but still makes a hand-scaled file land in the reported size.
+            drawing.Opacity = ElementOpacity(root, ctx);
             double scaleX = vbW > 0 ? rootW / vbW : 1;
             double scaleY = vbH > 0 ? rootH / vbH : 1;
             if (hasViewBox && (vbX != 0 || vbY != 0 || scaleX != 1 || scaleY != 1)) {
@@ -63,17 +62,23 @@ static class SvgToWpf {
             }
             WalkChildren(root, rootStyle, drawing, ctx, 0);
             drawing.Freeze();
+#if PROBES
             DiagLastElements = ctx.Elements;
             DiagLastSkipped = ctx.Skipped;
+#endif
             width = rootW;
             height = rootH;
             return drawing;
         } catch (TooManyException) {
+#if PROBES
             DiagLastElements = ctx.Elements; DiagLastSkipped = ctx.Skipped;
+#endif
             error = "too many elements";
             return null;
         } catch (Exception ex) {
+#if PROBES
             DiagLastElements = ctx.Elements; DiagLastSkipped = ctx.Skipped;
+#endif
             error = ex.GetType().Name + ": " + ex.Message;
             return null;
         }
@@ -99,7 +104,6 @@ static class SvgToWpf {
 
     static double AttrNum(XmlElement el, string name, double fallback) { return Num(Attr(el, name), fallback); }
 
-    // "4px", "1.5", "0.22" -> number; percentages and junk keep the fallback.
     static double Num(string text, double fallback) {
         if (text == null) return fallback;
         string value = text.Trim();
@@ -110,7 +114,6 @@ static class SvgToWpf {
         return fallback;
     }
 
-    // Points lists, dash arrays and viewBoxes: numbers separated by commas or whitespace.
     static List<double> ParseNumbers(string text) {
         List<double> list = new List<double>();
         if (text == null) return list;
@@ -140,8 +143,6 @@ static class SvgToWpf {
         return width > 0 && height > 0;
     }
 
-    // SVG transform list -> one matrix. The list applies right to left ("translate(a) rotate(b)" rotates first),
-    // so each new operation is composed in front of the running matrix.
     static Matrix ParseTransform(string text) {
         Matrix matrix = Matrix.Identity;
         if (text == null) return matrix;
@@ -194,8 +195,6 @@ static class SvgToWpf {
         return matrix;
     }
 
-    // A nested <svg class="pele-icon" x y width height viewBox> maps its viewBox onto the x/y box:
-    // content -> (content - viewBox origin) * scale + (x, y), written straight into one row-vector matrix.
     static Matrix NestedSvgMatrix(XmlElement el) {
         double vbX, vbY, vbWidth, vbHeight;
         if (!ParseViewBox(Attr(el, "viewBox"), out vbX, out vbY, out vbWidth, out vbHeight)) return Matrix.Identity;
@@ -207,8 +206,6 @@ static class SvgToWpf {
         return new Matrix(scaleX, 0, 0, scaleY, AttrNum(el, "x", 0) - vbX * scaleX, AttrNum(el, "y", 0) - vbY * scaleY);
     }
 
-    // var(--name[, fallback]) chains. theme.Vars wins over the SVG's own definitions and over the fallback,
-    // then the root style's custom properties, then the fallback text.
     static string ResolveValue(string raw, Ctx ctx, int depth) {
         if (raw == null) return null;
         string value = raw.Trim();
@@ -242,8 +239,6 @@ static class SvgToWpf {
         return -1;
     }
 
-    // none/currentColor/var()/hex/rgb()/named -> a Color. Returns false with none=true for values that should
-    // paint nothing (none, transparent, an unresolved var without fallback).
     static bool ResolveColor(string raw, SvgStyle style, Ctx ctx, out bool none, out Color color) {
         none = false;
         color = Colors.Black;
@@ -273,7 +268,6 @@ static class SvgToWpf {
                 for (int i = 0; i < hex.Length; i++) expanded.Append(hex[i]).Append(hex[i]);
                 hex = expanded.ToString();
             }
-            // #rrggbb -> opaque ARGB; #rrggbbaa -> the same with its alpha in front.
             if (hex.Length == 6) hex = "ff" + hex;
             else if (hex.Length == 8) hex = hex.Substring(6, 2) + hex.Substring(0, 6);
             if (hex.Length != 8) return false;
@@ -311,8 +305,6 @@ static class SvgToWpf {
 
     static double Clamp(double value, double min, double max) { return value < min ? min : (value > max ? max : value); }
 
-    // Presentation properties after inheritance from svg/g. Values that may hold var() stay raw here and are
-    // resolved when painting, so a theme override reaches them.
     sealed class SvgStyle {
         internal string Fill = "#000000";
         internal string Stroke = "none";
@@ -347,7 +339,6 @@ static class SvgToWpf {
         return list;
     }
 
-    // The last value for a style property ("rx" on rects comes from the style attribute, never as an attribute).
     static string StyleProperty(XmlElement el, string name) {
         string found = null;
         List<KeyValuePair<string, string>> declarations = ParseDeclarations(Attr(el, "style"));
@@ -357,9 +348,32 @@ static class SvgToWpf {
         return found;
     }
 
-    // Attributes first, then the style declarations in order (a style property overrides its attribute).
-    // Custom properties (--_fg and friends) are collected before anything is resolved, since the same style
-    // text may already use them.
+    static double OpacityValue(string raw, Ctx ctx, double fallback) {
+        string value = ResolveValue(raw, ctx, 0);
+        if (value == null) return fallback;
+        bool percent = value.EndsWith("%", StringComparison.Ordinal);
+        if (percent) value = value.Substring(0, value.Length - 1).Trim();
+        double number;
+        if (!double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out number) || double.IsNaN(number) || double.IsInfinity(number)) return fallback;
+        return Clamp(percent ? number / 100 : number, 0, 1);
+    }
+
+    static double ElementOpacity(XmlElement el, Ctx ctx) {
+        double opacity = OpacityValue(Attr(el, "opacity"), ctx, 1);
+        foreach (KeyValuePair<string, string> pair in ParseDeclarations(Attr(el, "style")))
+            if (pair.Key == "opacity") opacity = OpacityValue(pair.Value, ctx, opacity);
+        return opacity;
+    }
+
+    static void AddDrawing(DrawingGroup target, Drawing drawing, double opacity) {
+        if (opacity >= 1) { target.Children.Add(drawing); return; }
+        DrawingGroup group = new DrawingGroup();
+        group.Opacity = opacity;
+        group.Children.Add(drawing);
+        group.Freeze();
+        target.Children.Add(group);
+    }
+
     static void ApplyAttributes(XmlElement el, SvgStyle style, Ctx ctx) {
         List<KeyValuePair<string, string>> declarations = ParseDeclarations(Attr(el, "style"));
         foreach (KeyValuePair<string, string> pair in declarations) {
@@ -384,7 +398,6 @@ static class SvgToWpf {
             if (pair.Key.StartsWith("--", StringComparison.Ordinal)) continue;
             ApplyPresentation(pair.Key, pair.Value, style, ctx);
         }
-        // One Pele sample writes style="italic" (no property name); read it the way the eye would.
         string styleText = Attr(el, "style");
         if (declarations.Count == 0 && styleText != null) {
             string bare = styleText.Trim().ToLowerInvariant();
@@ -436,7 +449,6 @@ static class SvgToWpf {
         return value.Replace("\"", string.Empty).Replace("'", string.Empty).Trim();
     }
 
-    // "font:16px sans-serif" (Pele's only form) and the usual CSS shorthand with style/weight in front.
     static void ApplyFontShorthand(string raw, SvgStyle style, Ctx ctx) {
         string value = ResolveValue(raw, ctx, 0) ?? raw;
         string[] tokens = value.Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
@@ -470,7 +482,6 @@ static class SvgToWpf {
         }
     }
 
-    // "system-ui" and the like are not font names; Pele's own fallback chain ends in Segoe UI, MDNote's UI font.
     static readonly string[] BadFamilyNames = new string[] { "system-ui", "-apple-system", "ui-sans-serif", "ui-serif", "ui-monospace", "sans-serif", "serif", "monospace", "cursive", "fantasy" };
 
     static string PickFontFamily(SvgStyle style) {
@@ -487,7 +498,6 @@ static class SvgToWpf {
         return "Segoe UI";
     }
 
-    // Pens repeat a few times per picture (one width, colour and dash set per edge group); brushes are cheap.
     static Pen MakePen(SvgStyle style, Ctx ctx) {
         if (style.Stroke == null) return null;
         bool none;
@@ -567,25 +577,35 @@ static class SvgToWpf {
             } catch (TooManyException) {
                 throw;
             } catch (Exception) {
+#if PROBES
                 ctx.Skipped++;
+#endif
             }
         }
     }
 
     static void WalkElement(XmlElement el, SvgStyle inherited, DrawingGroup target, Ctx ctx, int depth) {
         string name = el.LocalName;
-        if (name == "defs" || name == "style" || name == "script") { ctx.Skipped++; return; }
-        // title/desc are Pele's hover tooltips: understood, deliberately not drawn, not a skip.
+        if (name == "defs" || name == "style" || name == "script") {
+#if PROBES
+            ctx.Skipped++;
+#endif
+            return;
+        }
         if (name == "title" || name == "desc") return;
-        // A tspan is read as a run by its text parent; one met out here has no place to sit.
-        if (name == "tspan") { ctx.Skipped++; return; }
+        if (name == "tspan") {
+#if PROBES
+            ctx.Skipped++;
+#endif
+            return;
+        }
         if (name == "g" || name == "svg") {
             SvgStyle style = inherited.Copy();
             ApplyAttributes(el, style, ctx);
             Matrix matrix = ParseTransform(Attr(el, "transform"));
-            // A nested svg's x/y box (Pele icons) places the content first, its own transform list wraps around it.
             if (name == "svg") matrix = Matrix.Multiply(NestedSvgMatrix(el), matrix);
             DrawingGroup group = new DrawingGroup();
+            group.Opacity = ElementOpacity(el, ctx);
             if (!matrix.IsIdentity) group.Transform = Frozen(new MatrixTransform(matrix));
             WalkChildren(el, style, group, ctx, depth + 1);
             if (group.Children.Count > 0) {
@@ -594,12 +614,17 @@ static class SvgToWpf {
             }
             return;
         }
-        if (name == "rect" || name == "circle" || name == "ellipse" || name == "polygon" || name == "polyline" || name == "path") {
+        if (name == "rect" || name == "circle" || name == "ellipse" || name == "polygon" || name == "polyline" || name == "line" || name == "path") {
             SvgStyle style = inherited.Copy();
             ApplyAttributes(el, style, ctx);
             Geometry geometry = BuildGeometry(el, style, ctx);
-            if (geometry == null) { ctx.Skipped++; return; }
-            Brush brush = MakeBrush(style, ctx);
+            if (geometry == null) {
+#if PROBES
+                ctx.Skipped++;
+#endif
+                return;
+            }
+            Brush brush = name == "line" ? null : MakeBrush(style, ctx);
             Pen pen = MakePen(style, ctx);
             if (brush == null && pen == null) return;
             Matrix matrix = ParseTransform(Attr(el, "transform"));
@@ -610,26 +635,28 @@ static class SvgToWpf {
             }
             GeometryDrawing shape = new GeometryDrawing(brush, pen, Frozen(geometry));
             shape.Freeze();
-            target.Children.Add(shape);
+            AddDrawing(target, shape, ElementOpacity(el, ctx));
             return;
         }
         if (name == "text") {
             ApplyTextTransform(el, inherited, target, ctx);
             return;
         }
+#if PROBES
         ctx.Skipped++;
+#endif
     }
 
-    // A text with its own transform is drawn into a small group carrying that matrix.
     static void ApplyTextTransform(XmlElement el, SvgStyle inherited, DrawingGroup target, Ctx ctx) {
         Matrix matrix = ParseTransform(Attr(el, "transform"));
-        if (matrix.IsIdentity) {
-            if (!DrawText(el, inherited, target, ctx)) ctx.Skipped++;
+        DrawingGroup group = new DrawingGroup();
+        if (!matrix.IsIdentity) group.Transform = Frozen(new MatrixTransform(matrix));
+        if (!DrawText(el, inherited, group, ctx)) {
+#if PROBES
+            ctx.Skipped++;
+#endif
             return;
         }
-        DrawingGroup group = new DrawingGroup();
-        group.Transform = Frozen(new MatrixTransform(matrix));
-        if (!DrawText(el, inherited, group, ctx)) { ctx.Skipped++; return; }
         if (group.Children.Count > 0) {
             group.Freeze();
             target.Children.Add(group);
@@ -668,6 +695,10 @@ static class SvgToWpf {
             if (!(rx > 0) || !(ry > 0)) return null;
             return new EllipseGeometry(new Point(AttrNum(el, "cx", 0), AttrNum(el, "cy", 0)), rx, ry);
         }
+        if (name == "line") {
+            return new LineGeometry(new Point(AttrNum(el, "x1", 0), AttrNum(el, "y1", 0)),
+                new Point(AttrNum(el, "x2", 0), AttrNum(el, "y2", 0)));
+        }
         if (name == "polygon" || name == "polyline") {
             List<double> numbers = ParseNumbers(Attr(el, "points"));
             if (numbers.Count < 4) return null;
@@ -690,12 +721,10 @@ static class SvgToWpf {
         return null;
     }
 
-    // Text: the SVG y is the baseline. One run per piece of direct text and per tspan, each placed at its own
-    // absolute x/y (Pele wraps and lays out multi-line labels itself); a piece without x/y follows the previous
-    // one. text-anchor shifts a chunk (the pieces that share a start x) by its measured width.
     static bool DrawText(XmlElement el, SvgStyle inherited, DrawingGroup target, Ctx ctx) {
         SvgStyle style = inherited.Copy();
         ApplyAttributes(el, style, ctx);
+        target.Opacity = ElementOpacity(el, ctx);
         double anchorX = AttrNum(el, "x", double.NaN);
         double anchorY = AttrNum(el, "y", double.NaN);
         double dx = AttrNum(el, "dx", 0);
@@ -708,32 +737,28 @@ static class SvgToWpf {
                 if (node.NodeType == XmlNodeType.Text || node.NodeType == XmlNodeType.CDATA || node.NodeType == XmlNodeType.SignificantWhitespace) plain.Append(node.Value);
                 continue;
             }
-            // Text children count toward the element cap like any other element.
             ctx.Elements++;
             if (ctx.Elements > MaxElements) throw new TooManyException();
             if (child.LocalName == "tspan") {
-                AddRun(runs, plain.ToString(), anchorX, anchorY, 0, 0, style);
+                AddRun(runs, plain.ToString(), anchorX, anchorY, 0, 0, style, 1);
                 plain.Length = 0;
                 SvgStyle runStyle = style.Copy();
                 ApplyAttributes(child, runStyle, ctx);
-                AddRun(runs, child.InnerText, AttrNum(child, "x", double.NaN), AttrNum(child, "y", double.NaN), AttrNum(child, "dx", 0), AttrNum(child, "dy", 0), runStyle);
+                AddRun(runs, child.InnerText, AttrNum(child, "x", double.NaN), AttrNum(child, "y", double.NaN), AttrNum(child, "dx", 0), AttrNum(child, "dy", 0), runStyle, ElementOpacity(child, ctx));
                 continue;
             }
             if (child.LocalName == "title" || child.LocalName == "desc") continue;
         }
-        AddRun(runs, plain.ToString(), anchorX, anchorY, 0, 0, style);
+        AddRun(runs, plain.ToString(), anchorX, anchorY, 0, 0, style, 1);
         if (runs.Count == 0) return false;
         DrawTextRuns(runs, anchorX, anchorY, dx, dy, target, ctx);
-        // An empty text is the only failure here: a fill of none or an unusable font is understood and drawn as
-        // nothing, which is not the same as an element the converter could not read.
         return true;
     }
 
-    static void AddRun(List<TextRun> runs, string text, double x, double y, double dx, double dy, SvgStyle style) {
+    static void AddRun(List<TextRun> runs, string text, double x, double y, double dx, double dy, SvgStyle style, double opacity) {
         if (text == null || text.Length == 0) return;
-        // Whitespace-only pieces are the source file's formatting between tspans, not content.
         if (text.Trim().Length == 0) return;
-        runs.Add(new TextRun(text, x, y, dx, dy, style));
+        runs.Add(new TextRun(text, x, y, dx, dy, style, opacity));
     }
 
     static void ApplyAnchor(List<TextRun> runs, int first, int last) {
@@ -749,12 +774,12 @@ static class SvgToWpf {
 
     sealed class TextRun {
         internal string Text;
-        internal double X, Y, Dx, Dy;
+        internal double X, Y, Dx, Dy, Opacity;
         internal bool HasX, HasY;
         internal SvgStyle Style;
         internal FormattedText Formatted;
-        internal TextRun(string text, double x, double y, double dx, double dy, SvgStyle style) {
-            Text = text; X = x; Y = y; Dx = dx; Dy = dy; Style = style;
+        internal TextRun(string text, double x, double y, double dx, double dy, SvgStyle style, double opacity) {
+            Text = text; X = x; Y = y; Dx = dx; Dy = dy; Style = style; Opacity = opacity;
             HasX = !double.IsNaN(x); HasY = !double.IsNaN(y);
         }
     }
@@ -770,7 +795,6 @@ static class SvgToWpf {
                 new Typeface(new FontFamily(PickFontFamily(style)), fontStyle, weight, FontStretches.Normal),
                 size, Brushes.Black, null, TextFormattingMode.Ideal, pixelsPerDip);
         } catch (Exception) {
-            // A family WPF cannot use should not cost the whole picture.
             try {
                 return new FormattedText(text, CultureInfo.InvariantCulture, FlowDirection.LeftToRight,
                     new Typeface(new FontFamily("Segoe UI"), fontStyle, weight, FontStretches.Normal),
@@ -781,9 +805,10 @@ static class SvgToWpf {
         }
     }
 
-    static void DrawFormatted(FormattedText formatted, double x, double y, DrawingGroup target) {
+    static void DrawFormatted(FormattedText formatted, double x, double y, DrawingGroup target, double opacity) {
         DrawingGroup group = new DrawingGroup();
         using (DrawingContext context = group.Open()) context.DrawText(formatted, new Point(x, y));
+        group.Opacity = opacity;
         group.Freeze();
         target.Children.Add(group);
     }
@@ -810,9 +835,6 @@ static class SvgToWpf {
         return alpha > 0;
     }
 
-    // Runs are laid out in file order: a run with its own x sits there (Pele places every tspan absolutely), one
-    // without x follows the previous run's right edge. A run without y keeps the current baseline. The text
-    // element's own dx/dy shift the first run. A chunk of pieces sharing a start x moves as one under text-anchor.
     static void DrawTextRuns(List<TextRun> runs, double textX, double textY, double textDx, double textDy, DrawingGroup target, Ctx ctx) {
         int chunkFirst = 0;
         double cursorX = double.IsNaN(textX) ? 0 : textX;
@@ -847,7 +869,7 @@ static class SvgToWpf {
         for (int i = 0; i < runs.Count; i++) {
             TextRun run = runs[i];
             if (run.Formatted == null) continue;
-            DrawFormatted(run.Formatted, run.X, run.Y - run.Formatted.Baseline, target);
+            DrawFormatted(run.Formatted, run.X, run.Y - run.Formatted.Baseline, target, run.Opacity);
         }
     }
 }

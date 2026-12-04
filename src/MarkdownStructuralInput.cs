@@ -5,27 +5,15 @@ using System.Text;
 using ICSharpCode.AvalonEdit.Document;
 
 namespace MDNote {
-// P5: structural keys as pure source transformations. Enter continues a list, a quote or
-// the indentation of a fenced code block and ends an empty item at its own level; Tab/Shift+Tab
-// indent list items; Backspace removes a list marker, one indentation unit or one quote level.
-// Every function reads the caret line and a bounded number of neighbours only, never the whole
-// document, and returns edits in descending offset order plus the caret position after the
-// edit. Null means "not handled": the host lets the editor run its own key behaviour.
 internal static class MarkdownStructuralInput {
     const int NeighbourLimit = 200;
+    const int MaxListNumber = 999999999;
     const int FenceScanLimit = 400;
-    // Bound of the scan for a table in the middle of a selection (SelectionCoversTable). This is
-    // a work bound, not a table's row cap: a selection too long to read is reported as covering a
-    // table, so the key is swallowed instead of replacing the selection with a tab character.
-    const int SelectionScanLimit = 2000;
 
-    // Prefix slots of one line. The rules match MarkdownCommands.ParsePrefix, so a line is
-    // a list item exactly when the P4 toolbar commands think it is. That parser's helpers
-    // are private to MarkdownCommands and this task keeps that file untouched, so the few
-    // slots needed here are parsed locally with the same rules.
     sealed class LineSlots {
-        internal int IndentEnd;
-        internal int QuoteEnd;
+        internal MarkdownLivePreview.QuotePrefix Quote;
+        internal int IndentEnd { get { return Quote.IndentEnd; } }
+        internal int QuoteEnd { get { return Quote.BodyStart; } }
         internal int ListStart;
         internal int ListEnd;
         internal bool HasList;
@@ -33,6 +21,7 @@ internal static class MarkdownStructuralInput {
         internal char BulletChar;
         internal char OrderedSeparator;
         internal int NumberLength;
+        internal string RawNumber;
     }
 
     #region Shared helpers
@@ -46,7 +35,6 @@ internal static class MarkdownStructuralInput {
         return document.GetText(line.Offset, line.Length);
     }
 
-    // The selection ending exactly at column 0 of the next line does not touch that line.
     static List<DocumentLine> TouchedLines(TextDocument document, int start, int length) {
         List<DocumentLine> lines = new List<DocumentLine>();
         DocumentLine first = document.GetLineByOffset(start);
@@ -62,81 +50,31 @@ internal static class MarkdownStructuralInput {
         return lines;
     }
 
-    // Newline of the caret line; a last line without a delimiter reuses the previous
-    // line's style instead of hard-coding a platform newline.
-    static string NewlineFor(TextDocument document, DocumentLine line) {
-        if (line.DelimiterLength > 0) return document.GetText(line.EndOffset, line.DelimiterLength);
-        DocumentLine previous = line.PreviousLine;
-        if (previous != null && previous.DelimiterLength > 0) return document.GetText(previous.EndOffset, previous.DelimiterLength);
-        return "\n";
-    }
-
-    // A marker's separator: the renderer and MarkdownCommands.ParsePrefix treat a space and a
-    // tab alike after ">", a bullet and an ordered marker, so the structural keys read the same
-    // line the screen draws ("-\titem" is a list item here too).
     static bool IsSpaceOrTab(char c) {
         return c == ' ' || c == '\t';
     }
 
     static LineSlots ParseSlots(string text) {
         LineSlots slots = new LineSlots();
-        int length = text.Length;
-        int i = 0;
-        while (i < length && (text[i] == ' ' || text[i] == '\t')) i++;
-        slots.IndentEnd = i;
-        while (i < length && text[i] == '>') {
-            i++;
-            if (i < length && IsSpaceOrTab(text[i])) i++;
-        }
-        slots.QuoteEnd = i;
-        // The item's own room inside the quote counts like a top-level indentation: the renderer
-        // finds the marker after these spaces (ReadList skips them), so ">   1. a" is a nested
-        // quoted list item and the structural keys have to read the same line the same way.
-        while (i < length && (text[i] == ' ' || text[i] == '\t')) i++;
-        slots.ListStart = i;
-        slots.ListEnd = i;
-
-        int markerEnd = -1;
-        if (i < length) {
-            char c = text[i];
-            if ((c == '-' || c == '*' || c == '+') && i + 1 < length && IsSpaceOrTab(text[i + 1])) {
-                markerEnd = i + 2;
-                slots.HasList = true;
-                slots.Kind = ListKind.Bullet;
-                slots.BulletChar = c;
-            } else if (c >= '0' && c <= '9') {
-                int j = i;
-                while (j < length && j - i < 9 && text[j] >= '0' && text[j] <= '9') j++;
-                if (j < length && (text[j] == '.' || text[j] == ')') && j + 1 < length && IsSpaceOrTab(text[j + 1])) {
-                    markerEnd = j + 2;
-                    slots.HasList = true;
-                    slots.Kind = ListKind.Number;
-                    slots.OrderedSeparator = text[j];
-                    slots.NumberLength = j - i;
-                }
-            }
-        }
+        slots.Quote = MarkdownLivePreview.QuoteMarkers(text);
+        MarkdownLivePreview.ListPrefix list;
+        slots.HasList = MarkdownLivePreview.ReadList(text, slots.QuoteEnd, out list);
+        slots.ListStart = list.Start;
+        slots.ListEnd = slots.HasList ? list.Body : list.Start;
         if (slots.HasList) {
-            slots.ListEnd = markerEnd;
-            // The box does not need a space after it: the renderer ends the box at "]" ("- [x]done"
-            // is a checked task whose body is "done"), so Enter, Tab and Backspace read the same
-            // marker the screen draws. Only a separator that is really there is stepped over.
-            if (slots.Kind == ListKind.Bullet && markerEnd + 2 < length
-                && text[markerEnd] == '[' && text[markerEnd + 2] == ']'
-                && (text[markerEnd + 1] == ' ' || text[markerEnd + 1] == 'x' || text[markerEnd + 1] == 'X')) {
-                slots.Kind = ListKind.Task;
-                slots.ListEnd = markerEnd + 3;
-                if (markerEnd + 3 < length && IsSpaceOrTab(text[markerEnd + 3])) slots.ListEnd++;
-            }
+            slots.Kind = list.Ordered ? ListKind.Number : list.Task ? ListKind.Task : ListKind.Bullet;
+            if (list.Ordered) {
+                slots.OrderedSeparator = list.Delimiter;
+                slots.RawNumber = list.RawNumber;
+                slots.NumberLength = slots.RawNumber.Length;
+            } else slots.BulletChar = text[list.Start];
         }
         return slots;
     }
 
-    // Post-edit position of an original offset. Selection starts move after an insertion
-    // at exactly that offset; selection ends stop before it.
     static int MapPosition(List<SourceEdit> edits, int position, bool includeInsertionAtPosition) {
         int delta = 0;
-        for (int i = 0; i < edits.Count; i++) {
+        for (int i = edits.Count - 1; i >= 0; i--) {
             SourceEdit edit = edits[i];
             if (edit.Offset + edit.Length <= position) {
                 if (edit.Length > 0 || includeInsertionAtPosition || edit.Offset + edit.Length < position) {
@@ -152,69 +90,56 @@ internal static class MarkdownStructuralInput {
     }
 
     static void MapSelection(CommandResult result, int originalStart, int originalEnd) {
+        result.SortEdits();
         bool caret = originalStart == originalEnd;
         int start = MapPosition(result.Edits, originalStart, true);
         int end = MapPosition(result.Edits, originalEnd, caret);
         if (end < start) end = start;
         result.SelectionStart = start;
         result.SelectionLength = end - start;
-        result.SortEdits();
     }
 
     static bool IsFenceLine(TextDocument document, DocumentLine line) {
         return MarkdownLivePreview.ContainerBlockAt(document, line, MarkdownLivePreview.CommandBlockScanLimit).IsFenceLine;
     }
 
-    // Fenced code only (kept for the probes that ask exactly that); the keys themselves guard with
-    // IsVerbatim below. Uses ContainerBlockAt (attached BlockCache O(1) when live; bounded zero-alloc container walk up to
-    // CommandBlockScanLimit when detached) so front matter, <pre>, <table>, and $$ match the renderer
-    // while structural keys work accurately across large tables (e.g. >2000 rows).
+#if PROBES
     internal static bool IsInsideFence(TextDocument document, DocumentLine line) {
         if (document == null || line == null) return false;
         MarkdownLivePreview.LineBlockInfo info = MarkdownLivePreview.ContainerBlockAt(document, line, MarkdownLivePreview.CommandBlockScanLimit);
         return !info.StateKnown || info.InFence;
     }
+#endif
 
-    // The structural keys' guard: a verbatim line (LineBlockInfo.IsVerbatim - front matter, a fence,
-    // <pre>, display math, an HTML table, delimiter lines included) is literal text, never a list,
-    // quote or table row the keys may rewrite. The same rule MarkdownCommands' guards use.
     static bool IsVerbatim(TextDocument document, DocumentLine line) {
         return MarkdownLivePreview.IsVerbatimLine(document, line);
     }
 
-    // Same answer as MarkdownCommands.TouchesCode: the first touched line decides the block
-    // and a verbatim delimiter line itself is never a structural key target.
     static bool TouchesVerbatim(TextDocument document, List<DocumentLine> lines) {
         return MarkdownLivePreview.TouchesVerbatim(document, lines);
     }
     #endregion
 
     #region Enter
-    // Text inserted after the newline for the caret at column. Null means no rule applies
-    // at this position. nextNumber is the new ordered number when the line continues an
-    // ordered item; 0 means no renumbering is needed.
-    static string ContinuationFor(TextDocument document, DocumentLine line, string text, LineSlots slots, int column, out int nextNumber, out string indent) {
-        nextNumber = 0;
-        indent = text.Substring(0, slots.IndentEnd);
+    static string ContinuationFor(TextDocument document, DocumentLine line, string text, LineSlots slots, int column, out int nextNumber) {
         if (IsVerbatim(document, line)) {
-            // E1c: inside a fence (or any verbatim block) only the leading whitespace is repeated.
+            nextNumber = 0;
             if (column < slots.IndentEnd) return null;
-            return indent;
+            return text.Substring(0, slots.IndentEnd);
         }
+        return ContinuationForText(text, slots, column, out nextNumber);
+    }
+
+    static string ContinuationForText(string text, LineSlots slots, int column, out int nextNumber) {
+        nextNumber = 0;
         bool quoted = slots.QuoteEnd > slots.IndentEnd;
         if (column == 0 && (slots.HasList || quoted)) return null;
         if (slots.HasList) {
-            // A caret inside the task box counts as inside the marker: ParseSlots already ends a
-            // task's ListEnd after the box, so a body that itself starts with "[a]" is not a second box.
             int markerEnd = slots.ListEnd;
             if (column < markerEnd) {
-                // The caret is inside the marker: a quote line still continues its quote.
                 if (quoted && column >= slots.QuoteEnd) return text.Substring(0, slots.QuoteEnd);
                 return null;
             }
-            // Renumbering compares the item's own prefix, which includes the quote and the room
-            // after it, so "> 1. a" and ">   1. b" are items at two different levels.
-            indent = text.Substring(0, slots.ListStart);
             return ListContinuation(text, slots, out nextNumber);
         }
         if (quoted) {
@@ -224,34 +149,199 @@ internal static class MarkdownStructuralInput {
         return null;
     }
 
-    // E1a/E1b: the same indentation (and quote prefix) followed by the same marker kind.
-    // Task items always continue as "- [ ] ".
     static string ListContinuation(string text, LineSlots slots, out int nextNumber) {
         nextNumber = 0;
         string head = text.Substring(0, slots.ListStart);
-        if (slots.Kind == ListKind.Task) return head + "- [ ] ";
+        if (slots.Kind == ListKind.Task) return head + slots.BulletChar.ToString() + " [ ] ";
         if (slots.Kind == ListKind.Number) {
-            int current = 1;
-            int.TryParse(text.Substring(slots.ListStart, slots.NumberLength), NumberStyles.None, CultureInfo.InvariantCulture, out current);
-            nextNumber = current + 1;
-            return head + nextNumber.ToString(CultureInfo.InvariantCulture) + slots.OrderedSeparator.ToString() + " ";
+            int current = ListNumber(text, slots);
+            nextNumber = NextListNumber(current);
+            return OrderedListPrefix(head, nextNumber, slots.OrderedSeparator);
         }
         return head + slots.BulletChar.ToString() + " ";
     }
 
-    // A caret strictly inside a run of inline marker characters ("**", "~~", "`", "__") would
-    // be split in two by Enter, leaving one half at each line end. The split point moves to the
-    // run's outer edge first: the start of a run that follows content-less text (an opener) and
-    // the end of a run that follows text (a closer), so "**굵게**" keeps one pair on one line.
-    // A run with text on both sides (literal markup) takes the nearer end. Bounded to the line.
-    // The cell's Enter path (MarkdownTableCommands.EnterInCell) asks for the single-marker edge.
+    internal static int NextListNumber(int current) {
+        return Math.Min(current + 1, MaxListNumber);
+    }
+
+    internal static string OrderedListPrefix(string head, int number, char separator) {
+        return head + number.ToString(CultureInfo.InvariantCulture) + separator.ToString() + " ";
+    }
+
+    internal static string PasteContinuationPrefix(string text, int column, out int nextNumber) {
+        return ContinuationForText(text, ParseSlots(text), column, out nextNumber);
+    }
+
+    internal static void RenumberAfterPaste(TextDocument document, CommandResult result, string prefix, int deleteAt = -1, int deleteEnd = -1, bool includeAnchor = false) {
+        if (result.Edits.Count != 1) return;
+        SourceEdit edit = result.Edits[0];
+        if (includeAnchor) {
+            int previousLength = edit.Text.Length;
+            edit = NumberInsertedListRun(document, edit, prefix);
+            result.Edits[0] = edit;
+            result.SelectionStart += edit.Text.Length - previousLength;
+        }
+        int breakAt = edit.Text.LastIndexOfAny(new[] { '\r', '\n' });
+        int end = edit.Offset + edit.Length;
+        DocumentLine anchor = document.GetLineByOffset(end);
+        if (end > anchor.EndOffset) return;
+        DocumentLine first = document.GetLineByOffset(edit.Offset);
+        string before = breakAt < 0 ? document.GetText(first.Offset, edit.Offset - first.Offset) : string.Empty;
+        int insertedEnd = before.Length + edit.Text.Length - (breakAt + 1);
+        string tail = before + edit.Text.Substring(breakAt + 1) + document.GetText(end, anchor.EndOffset - end);
+        LineSlots prefixSlots = ParseSlots(prefix);
+        int prefixLength = prefixSlots.ListStart;
+        string head = prefix.Substring(0, prefixLength);
+        bool removedOrderedItem = PasteRemovesOrderedItem(document, head, prefixSlots, deleteAt, deleteEnd);
+        string blankHead = head.TrimEnd(' ', '\t');
+        string line = tail;
+        int insertedStart = before.Length, shallowestChild = int.MaxValue;
+        string original = LineText(document, anchor);
+        LineSlots originalSlots = ParseSlots(original);
+        int originalWidth = originalSlots.HasList && originalSlots.Kind == ListKind.Number && SameListKind(prefixSlots, originalSlots) &&
+            originalSlots.ListStart == prefixLength && original.StartsWith(head, StringComparison.Ordinal)
+            ? MarkerContentWidth(original, originalSlots) : 0;
+        while (true) {
+            if (!IsBlankText(line) && (blankHead.Length == 0 || line.TrimEnd(' ', '\t') != blankHead)) {
+                if (!line.StartsWith(head, StringComparison.Ordinal)) return;
+                if (!IsBlankText(line.Substring(prefixLength))) {
+                    LineSlots slots = ParseSlots(line);
+                    int indentEnd;
+                    if (!ListChildIndentEnd(line, head, slots, out indentEnd)) return;
+                    int indent = IndentColumns(line, prefixLength, indentEnd);
+                    if (indent == 0) {
+                        if (!slots.HasList || slots.Kind != ListKind.Number || !SameListKind(prefixSlots, slots) ||
+                            shallowestChild < MarkerContentWidth(line, slots)) return;
+                        bool touched = PasteTouchesOrderedMarker(slots, insertedStart, insertedEnd, removedOrderedItem);
+                        if (!touched) {
+                            if (!includeAnchor || edit.Length != 0 || edit.Offset != anchor.Offset || breakAt < 0) return;
+                        } else {
+                            int delta = originalWidth == 0 ? 0 : MarkerContentWidth(line, slots) - originalWidth;
+                            if (includeAnchor && edit.Length == 0 && edit.Offset == anchor.Offset &&
+                                originalSlots.HasList && originalSlots.Kind == ListKind.Number && SameListKind(prefixSlots, originalSlots) &&
+                                originalSlots.ListStart == prefixLength && original.StartsWith(head, StringComparison.Ordinal))
+                                RenumberIncludingAnchor(document, result, anchor, head, ListNumber(line, slots) + 1, slots.OrderedSeparator);
+                            else RenumberAfter(document, result, anchor, head, ListNumber(line, slots) + 1, originalWidth, delta, slots.OrderedSeparator);
+                            result.SortEdits();
+                            return;
+                        }
+                    } else shallowestChild = Math.Min(shallowestChild, indent);
+                }
+            }
+            if (breakAt < 0) return;
+            int stop = breakAt;
+            if (edit.Text[stop] == '\n' && stop > 0 && edit.Text[stop - 1] == '\r') stop--;
+            breakAt = stop > 0 ? edit.Text.LastIndexOfAny(new[] { '\r', '\n' }, stop - 1) : -1;
+            line = edit.Text.Substring(breakAt + 1, stop - breakAt - 1);
+            insertedStart = breakAt < 0 ? edit.Offset - first.Offset : 0;
+            if (insertedStart > 0) line = document.GetText(first.Offset, insertedStart) + line;
+            insertedEnd = line.Length;
+        }
+    }
+
+    static SourceEdit NumberInsertedListRun(TextDocument document, SourceEdit edit, string prefix) {
+        if (edit.Length != 0 || String.IsNullOrEmpty(edit.Text)) return edit;
+        DocumentLine anchor = document.GetLineByOffset(edit.Offset);
+        if (edit.Offset != anchor.Offset || (edit.Text[edit.Text.Length - 1] != '\r' && edit.Text[edit.Text.Length - 1] != '\n')) return edit;
+        string original = LineText(document, anchor);
+        LineSlots target = ParseSlots(original), prefixSlots = ParseSlots(prefix);
+        if (!target.HasList || target.Kind != ListKind.Number || !SameListKind(prefixSlots, target) ||
+            IsListRunBoundary(MarkdownLivePreview.BlockAt(document, anchor, false, MarkdownLivePreview.CommandBlockScanLimit))) return edit;
+        string head = original.Substring(0, target.ListStart);
+        if (prefixSlots.ListStart != head.Length || !prefix.StartsWith(head, StringComparison.Ordinal)) return edit;
+        int remaining = NeighbourLimit + 1;
+        bool complete;
+        var previous = new List<DocumentLine>();
+        ScanListRun(document, anchor, true, Math.Max(1, anchor.LineNumber - NeighbourLimit), head, null, previous, ref remaining, out complete, target.OrderedSeparator);
+        if (!complete || previous.Count == 0) return edit;
+        string previousText = LineText(document, previous[0]);
+        int expected = ListNumber(previousText, ParseSlots(previousText)) + 1;
+        var built = new StringBuilder(edit.Text.Length);
+        int at = 0, childWidth = 0, childDelta = 0, items = 0;
+        while (at < edit.Text.Length) {
+            int end = at;
+            while (end < edit.Text.Length && edit.Text[end] != '\r' && edit.Text[end] != '\n') end++;
+            string line = edit.Text.Substring(at, end - at);
+            if (!IsBlankText(line)) {
+                LineSlots slots = ParseSlots(line);
+                int indentEnd;
+                if (!ListChildIndentEnd(line, head, slots, out indentEnd)) return edit;
+                int indent = IndentColumns(line, head.Length, indentEnd);
+                if (indent == 0) {
+                    if (!slots.HasList || slots.Kind != ListKind.Number || !SameListKind(target, slots) || expected >= MaxListNumber) return edit;
+                    string digits = expected.ToString(CultureInfo.InvariantCulture);
+                    childWidth = MarkerContentWidth(line, slots);
+                    childDelta = digits.Length - slots.NumberLength;
+                    if (childDelta < 0 && InsertedChildrenCross(edit.Text, end, head, childWidth, childDelta)) childDelta = 0;
+                    built.Append(line, 0, slots.ListStart).Append(digits).Append(line, slots.ListStart + slots.NumberLength, line.Length - slots.ListStart - slots.NumberLength);
+                    expected++;
+                    items++;
+                } else {
+                    if (items == 0 || indent < childWidth) return edit;
+                    built.Append(ShiftIndent(line.Substring(0, indentEnd), childDelta)).Append(line.Substring(indentEnd));
+                }
+            } else built.Append(line);
+            if (end < edit.Text.Length && edit.Text[end] == '\r') built.Append(edit.Text[end++]);
+            if (end < edit.Text.Length && edit.Text[end] == '\n') built.Append(edit.Text[end++]);
+            at = end;
+        }
+        return items == 0 ? edit : new SourceEdit(edit.Offset, edit.Length, built.ToString());
+    }
+
+    static bool InsertedChildrenCross(string text, int afterLine, string head, int childWidth, int childDelta) {
+        if (childDelta >= 0) return false;
+        int at = afterLine;
+        if (at < text.Length && text[at] == '\r') at++;
+        if (at < text.Length && text[at] == '\n') at++;
+        while (at < text.Length) {
+            int end = at;
+            while (end < text.Length && text[end] != '\r' && text[end] != '\n') end++;
+            string line = text.Substring(at, end - at);
+            if (!IsBlankText(line)) {
+                LineSlots slots = ParseSlots(line);
+                int indentEnd;
+                if (!ListChildIndentEnd(line, head, slots, out indentEnd)) return false;
+                int indent = IndentColumns(line, head.Length, indentEnd);
+                if (indent < childWidth) return false;
+                int origin = indentEnd < slots.QuoteEnd ? 0 : ListIndentOrigin(slots);
+                if (ChildShiftCrosses(line, origin, indentEnd, childDelta)) return true;
+            }
+            at = end;
+            if (at < text.Length && text[at] == '\r') at++;
+            if (at < text.Length && text[at] == '\n') at++;
+        }
+        return false;
+    }
+
+    static bool PasteRemovesOrderedItem(TextDocument document, string head, LineSlots prefixSlots, int deleteAt, int deleteEnd) {
+        if (deleteAt < 0 || deleteEnd <= deleteAt) return false;
+        DocumentLine first = document.GetLineByOffset(deleteAt);
+        int remaining = NeighbourLimit;
+        for (DocumentLine line = first.NextLine; line != null && line.Offset <= deleteEnd && remaining-- > 0; line = line.NextLine) {
+            if (deleteAt > line.PreviousLine.EndOffset) continue;
+            string text = LineText(document, line);
+            if (IsBlankText(text)) continue;
+            LineSlots slots = ParseSlots(text);
+            int indentEnd;
+            if (!ListChildIndentEnd(text, head, slots, out indentEnd)) break;
+            if (indentEnd != head.Length) continue;
+            if (IsVerbatim(document, line)) break;
+            if (!slots.HasList || !SameListKind(prefixSlots, slots)) continue;
+            return true;
+        }
+        return false;
+    }
+
+    static bool PasteTouchesOrderedMarker(LineSlots slots, int insertedStart, int insertedEnd, bool removedOrderedItem) {
+        int markerEnd = slots.ListStart + slots.NumberLength + 1;
+        return (removedOrderedItem && markerEnd <= insertedStart) ||
+            (insertedStart < insertedEnd && slots.ListStart < insertedEnd && markerEnd > insertedStart);
+    }
+
     internal static int MarkerRunEdge(string text, int column) {
         return MarkerRunEdge(text, column, false);
     }
-    // singleMarkerEdge: the cell's Enter writes a "<br>" and must not turn an inert marker run
-    // into an opener. Ordinary Enter keeps its old edges: a lone "*" that is a list bullet or a
-    // line's first character is a structural marker, and moving its split would write the line
-    // break on the wrong side of the bullet.
     internal static int MarkerRunEdge(string text, int column, bool singleMarkerEdge) {
         if (text == null || column <= 0 || column >= text.Length) return column;
         char c = text[column];
@@ -262,13 +352,6 @@ internal static class MarkdownStructuralInput {
             end = column;
             while (end < text.Length && text[end] == c) end++;
         } else {
-            // The caret right after a marker run is that run's other edge. A run with whitespace
-            // on its right and no content on its left is inert ("** " in a cell's padding); a
-            // split there would put the new break's non-space character after the marker and
-            // turn it into an opener ("** <br>" becomes "**<br>", pairing a run in another cell
-            // across the row's pipes). Moving the split to the run's start keeps the whitespace
-            // on its right, so the marker stays literal. The run's length does not matter: a
-            // marker run that whitespace follows can never open emphasis.
             char before = text[column - 1];
             if (!IsMarkerChar(before)) return column;
             start = column;
@@ -278,8 +361,6 @@ internal static class MarkdownStructuralInput {
             return column;
         }
         if (end - start < 2) return column;
-        // Only a caret strictly inside the run is a split point; the run's own edges are the
-        // positions Enter must keep (a caret before "**ab**" writes its line there).
         if (column <= start || column >= end) return column;
         char after = end < text.Length ? text[end] : '\0';
         bool contentAfter = end < text.Length && !char.IsWhiteSpace(after);
@@ -290,17 +371,12 @@ internal static class MarkdownStructuralInput {
     static bool IsMarkerChar(char c) {
         return c == '*' || c == '~' || c == '`' || c == '_';
     }
-    // Text that can precede a closing marker: a word character or the closing punctuation of
-    // a link/image/code unit. Whitespace or line start means the run cannot be a closer.
     static bool HasContentBefore(string text, int start) {
         if (start <= 0) return false;
         char before = text[start - 1];
         return char.IsLetterOrDigit(before) || before == ')' || before == ']' || before == '}' || before == '!' || before == '?';
     }
 
-    // The Enter key. The editor's own newline text path (Shift+Enter, an IME Enter) calls the
-    // overload below with endEmptyItem false and keeps its existing output, so only the plain
-    // key ends an empty item.
     internal static CommandResult Enter(TextDocument document, int selectionStart, int selectionLength) {
         return Enter(document, selectionStart, selectionLength, true);
     }
@@ -309,38 +385,24 @@ internal static class MarkdownStructuralInput {
         return Enter(document, selectionStart, selectionLength, endEmptyItem, true);
     }
 
-    // markerEdge false: the caller (the live preview's inline Enter) already settled the split
-    // point from the parsed pairs, so H9's raw-run snap must not move it again. "**a**|*b*" is a
-    // closer and an opener that read as one "***" run to MarkerRunEdge, which pushed the break
-    // past the opener and left "*" on both lines. With markerEdge true (every other caller) the
-    // snap is unchanged.
-    internal static CommandResult Enter(TextDocument document, int selectionStart, int selectionLength, bool endEmptyItem, bool markerEdge) {
+    internal static CommandResult Enter(TextDocument document, int selectionStart, int selectionLength, bool endEmptyItem, bool markerEdge, string selectedNewline = NewlineConverter.DefaultNewline) {
         if (!Validate(document, selectionStart, selectionLength)) return null;
         bool selected = selectionLength > 0;
         int selectionEnd = selectionStart + selectionLength;
         DocumentLine line = document.GetLineByOffset(selectionStart);
         string text = LineText(document, line);
         int column = selectionStart - line.Offset;
-        // H9: Enter inside a marker run splits at the run's outer edge, never inside it.
         bool moved = false;
         if (markerEdge && !selected && !IsVerbatim(document, line)) {
             int edge = MarkerRunEdge(text, column);
             if (edge != column) { column = edge; selectionStart = line.Offset + edge; moved = true; }
         }
         LineSlots slots = ParseSlots(text);
-        // C2: Enter on an empty quote line leaves the quote instead of repeating its prefix, so a
-        // heading typed next is outside it. A quoted list item's marker goes first and the next
-        // Enter takes the quote. The caret must be past the prefix: at column zero the key still
-        // makes room above the quote.
         int contentStart = slots.HasList ? slots.ListEnd : slots.QuoteEnd;
         if (!selected && slots.QuoteEnd > slots.IndentEnd && column >= contentStart && !IsVerbatim(document, line)) {
             CommandResult exit = ExitEmptyQuote(line, text, slots);
             if (exit != null) return exit;
         }
-        // E1d: an empty item never continues itself. An indented one moves one level out on the
-        // spot and a top-level one ends the list, so Enter on the item that Enter just wrote
-        // leaves that item instead of adding another blank one. Cheap checks first; the fence
-        // scan runs only for a list line whose body is blank.
         if (endEmptyItem && !selected && slots.HasList && slots.QuoteEnd == slots.IndentEnd
             && column >= slots.ListEnd && IsBlankText(text.Substring(slots.ListEnd))
             && !IsVerbatim(document, line)) {
@@ -348,14 +410,10 @@ internal static class MarkdownStructuralInput {
             if (emptyItem != null) return emptyItem;
         }
         int nextNumber;
-        string indent;
-        string continuation = ContinuationFor(document, line, text, slots, column, out nextNumber, out indent);
-        // A line with no continuation of its own is normally left to the editor. When the H9
-        // snap moved the split point, the newline must go at that edge instead, so the command
-        // supplies just the line break (no continuation prefix).
+        string continuation = ContinuationFor(document, line, text, slots, column, out nextNumber);
         if (continuation == null && !selected) {
             if (!moved) return null;
-            string edgeNewline = NewlineFor(document, line);
+            string edgeNewline = NewlineConverter.ForLine(document, line, selectedNewline);
             CommandResult edgeResult = new CommandResult();
             edgeResult.Add(selectionStart, 0, edgeNewline);
             edgeResult.SelectionStart = selectionStart + edgeNewline.Length;
@@ -363,20 +421,27 @@ internal static class MarkdownStructuralInput {
             return edgeResult;
         }
 
-        string newline = NewlineFor(document, line);
+        string newline = NewlineConverter.ForLine(document, line, selectedNewline);
         string inserted = newline + (continuation == null ? string.Empty : continuation);
         CommandResult result = new CommandResult();
-        // E0: a selection is replaced by the newline plus whatever the line would continue.
         if (selected) result.Add(selectionStart, selectionLength, inserted);
         else result.Add(selectionStart, 0, inserted);
 
         if (nextNumber > 0) {
-            // Renumber starts on the line after the remainder, so no edit can land inside
-            // the replaced range.
-            DocumentLine renumberFrom;
-            if (selected) renumberFrom = document.GetLineByOffset(selectionEnd).NextLine;
-            else renumberFrom = line.NextLine;
-            AddRenumber(document, result, renumberFrom, indent, nextNumber + 1);
+            DocumentLine remainder = selected ? document.GetLineByOffset(selectionEnd) : line;
+            string prefix = text.Substring(0, slots.ListStart);
+            string tail = remainder == line ? text : LineText(document, remainder);
+            LineSlots tailSlots = remainder == line ? slots : ParseSlots(tail);
+            int width = 0, delta = 0;
+            if (tailSlots.HasList && tailSlots.Kind == ListKind.Number && tailSlots.ListStart == prefix.Length
+                && tail.StartsWith(prefix, StringComparison.Ordinal)) {
+                width = MarkerContentWidth(tail, tailSlots);
+                int split = (selected ? selectionEnd : selectionStart) - remainder.Offset;
+                int newWidth = continuation.Length - prefix.Length;
+                while (split < tail.Length && IsSpaceOrTab(tail[split])) newWidth += tail[split++] == '\t' ? 4 : 1;
+                delta = newWidth - width;
+            }
+            RenumberAfter(document, result, remainder, prefix, nextNumber + 1, width, delta, slots.OrderedSeparator);
         }
 
         result.SortEdits();
@@ -385,26 +450,19 @@ internal static class MarkdownStructuralInput {
         return result;
     }
 
-    // C2: an empty quoted line loses one level and nothing is inserted, so the line the user is
-    // leaving becomes the line they type on. An empty quoted list item drops its marker first
-    // ("> - " becomes "> "); the next Enter takes the innermost quote level ("> > " becomes
-    // "> ", "> " becomes an empty line). Outer quote levels and the line's own indentation stay.
     static CommandResult ExitEmptyQuote(DocumentLine line, string text, LineSlots slots) {
         int from;
         if (slots.HasList) {
-            // The marker is the whole content: "> - ", "> 5. " and "> - [ ] " lose the marker.
             if (!IsBlankText(text.Substring(slots.ListEnd))) return null;
             from = slots.ListStart;
         } else {
-            // A quote line with any text on it keeps the prefix (the ordinary Enter rule).
             if (!IsBlankText(text.Substring(slots.QuoteEnd))) return null;
             int levelStart;
             int levelEnd;
-            if (!FindQuoteLevelEnd(text, slots, slots.QuoteEnd, out levelStart, out levelEnd)) return null;
+            if (!FindQuoteLevelEnd(slots, slots.QuoteEnd, out levelStart, out levelEnd)) return null;
             from = levelStart;
         }
         CommandResult result = new CommandResult();
-        // The rest of the line is blank, so removing the level also takes its trailing spaces.
         result.Add(line.Offset + from, text.Length - from, string.Empty);
         result.SelectionStart = line.Offset + from;
         result.SelectionLength = 0;
@@ -412,41 +470,18 @@ internal static class MarkdownStructuralInput {
         return result;
     }
 
-    // E1d: Enter on an empty list item leaves the line it is on instead of writing another empty
-    // item, the rule Word, Typora, Obsidian and Notion share. An indented item moves one indent
-    // unit out on the spot ("  - " becomes "- ", "\t1. " becomes "1. "); a top-level item loses
-    // its marker and becomes the empty paragraph line that ends the list ("- ", "1. " and
-    // "- [ ] " become ""). Nothing is inserted, so the caret line is the line the key leaves and
-    // the next Enter is the ordinary paragraph break. A quoted item keeps the C2 rule above: its
-    // marker goes first and the quote level after it. The caller has already checked the fence,
-    // the caret being past the marker and that only blank text follows it.
     static CommandResult ExitEmptyListItem(TextDocument document, DocumentLine line, string text, LineSlots slots, int caret) {
         CommandResult result = new CommandResult();
         if (slots.IndentEnd > 0) {
-            // One unit goes - the width Tab writes and Shift+Tab removes - so the marker moves
-            // out a level and keeps its own marker text ("  - " -> "- "). Numbered runs at the
-            // level the item leaves and the one it joins stay consecutive, exactly like Shift+Tab.
-            int remove = IndentRemoveLength(text, slots.IndentEnd);
-            result.Add(line.Offset, remove, string.Empty);
-            if (slots.Kind == ListKind.Number) {
-                List<DocumentLine> moved = new List<DocumentLine>();
-                moved.Add(line);
-                RenumberTabRuns(document, result, moved, true);
+            string prefix = AddTabIndentEdit(document, result, line, text, slots, true, null);
+            if (slots.Kind == ListKind.Number && prefix != null) {
+                var moved = new Dictionary<int, ListMove>();
+                moved.Add(line.LineNumber, new ListMove { Prefix = prefix, EditIndex = result.Edits.Count - 1 });
+                RenumberTabRuns(document, result, new List<DocumentLine> { line }, moved);
             }
-            // The caret keeps its place in the marker's own text: every edit that ends at or
-            // before it moves it by its width change - the indent unit, this line's renumbered
-            // marker ("9." -> "10.") and a renumbered run above it. An edit below cannot.
-            int delta = 0;
-            for (int i = 0; i < result.Edits.Count; i++) {
-                SourceEdit edit = result.Edits[i];
-                if (edit.Offset + edit.Length <= caret) delta += edit.Text.Length - edit.Length;
-            }
-            result.SelectionStart = caret + delta;
-            result.SelectionLength = 0;
-            result.SortEdits();
+            MapSelection(result, caret, caret);
             return result;
         }
-        // Top level: the marker and the blank tail go, so an empty paragraph line ends the list.
         result.Add(line.Offset, text.Length, string.Empty);
         result.SelectionStart = line.Offset;
         result.SelectionLength = 0;
@@ -454,103 +489,35 @@ internal static class MarkdownStructuralInput {
         return result;
     }
 
-    // E1a renumbering: consecutive items at the same indentation, at most 200 lines. A
-    // bullet or task item at that indentation keeps its place in the run but does not
-    // consume a number. A deeper item between them (a child of the item above) is skipped the
-    // same way TabSiblingRun skips it: it neither joins this level nor ends the run, so the
-    // siblings after it are renumbered too.
-    static void AddRenumber(TextDocument document, CommandResult result, DocumentLine start, string indent, int next) {
-        DocumentLine current = start;
-        int scanned = 0;
-        while (current != null && scanned < NeighbourLimit) {
-            string text = LineText(document, current);
-            LineSlots slots = ParseSlots(text);
-            if (!slots.HasList) break;
-            string own = text.Substring(0, slots.ListStart);
-            if (string.CompareOrdinal(own, indent) != 0) {
-                if (own.Length > indent.Length && own.StartsWith(indent, StringComparison.Ordinal)) {
-                    current = current.NextLine;
-                    scanned++;
-                    continue;
-                }
-                break;
-            }
-            if (slots.Kind == ListKind.Number) {
-                string expected = next.ToString(CultureInfo.InvariantCulture);
-                if (string.CompareOrdinal(text.Substring(slots.ListStart, slots.NumberLength), expected) != 0) {
-                    result.Add(current.Offset + slots.ListStart, slots.NumberLength, expected);
-                }
-                next++;
-            }
-            current = current.NextLine;
-            scanned++;
-        }
-    }
     #endregion
 
     #region Autoformat
-    // Autoformat, live surface. The basic view's only text trigger is a committed space
-    // (StructuralInput.cs:109 AutoFormatListPrefix): when the space is typed and the whole text
-    // before the caret on a plain top-level paragraph is "-", "*", "+" or "N." (1-9 digits, value
-    // > 0), the paragraph becomes a list item and the writer emits the canonical form
-    // (ListEditing.cs:15 ConvertParagraphToNewList, MarkdownWriter.cs:42): every bullet is written
-    // as "- " and an ordered item as "<value>. ". Nothing else is a trigger there - "> " and
-    // "- [ ] " stay literal, and an indented marker, a heading, a quote, an existing list item and
-    // a table cell all decline, because the marker must be the entire text before the caret.
-    //
-    // The live surface's authority is the Markdown source, and it already reads "- " / "N. " as a
-    // list item, so the port is exactly the writer's canonical form: "*" and "+" become "-", and a
-    // typed number with leading zeros ("007.") becomes its value ("7."). Where the basic view would
-    // have written what the source already holds ("- ", "1. ") this returns null and the editor
-    // inserts the space itself.
-    //
-    // The space and the marker rewrite are one result, so the host applies them as one undo entry:
-    // one Ctrl+Z restores the exact text from before the space.
     internal static CommandResult AutoFormatListMarker(TextDocument document, int selectionStart, int selectionLength) {
         if (!Validate(document, selectionStart, selectionLength)) return null;
         if (selectionLength != 0) return null;
         DocumentLine line = document.GetLineByOffset(selectionStart);
         int column = selectionStart - line.Offset;
-        // The marker is the whole text before the caret and at most nine digits plus a dot, so
-        // ordinary typing inside a sentence costs one range check and one character read.
         if (column < 1 || column > 10) return null;
         char first = document.GetCharAt(line.Offset);
-        // '*' and '+' are the bullets the writer does not emit itself; a digit may start an ordered
-        // marker. '-' already is canonical and everything else is not a marker (indented markers
-        // included, exactly like the basic view).
         if (first != '*' && first != '+' && (first < '0' || first > '9')) return null;
 
         int replaced;
         string canonical;
         if (column == 1) {
-            // One character before the caret can only be a lone bullet; a lone digit is not a
-            // marker yet (the dot has not been typed).
             if (first != '*' && first != '+') return null;
             canonical = "-";
             replaced = 1;
         } else {
-            if (document.GetCharAt(selectionStart - 1) != '.') return null;
-            int digits = column - 1;
-            int value = 0;
-            for (int i = 0; i < digits; i++) {
-                char c = document.GetCharAt(line.Offset + i);
-                if (c < '0' || c > '9') return null;
-                value = value * 10 + (c - '0');
-            }
+            MarkdownLivePreview.ListPrefix list;
+            if (!MarkdownLivePreview.ReadList(document.GetText(line.Offset, column) + " ", out list)
+                || !list.Ordered || list.Delimiter != '.' || list.MarkerEnd != column) return null;
+            string raw = list.RawNumber;
+            int value = int.Parse(raw, NumberStyles.None, CultureInfo.InvariantCulture);
             if (value < 1) return null;
             canonical = value.ToString(CultureInfo.InvariantCulture);
-            // "12." already is the canonical form, so the space would be the whole edit and the
-            // editor's own insert is right; "007." is where this rule has to rewrite the digits.
-            if (canonical.Length == digits) {
-                bool same = true;
-                for (int i = 0; i < digits; i++) if (document.GetCharAt(line.Offset + i) != canonical[i]) { same = false; break; }
-                if (same) return null;
-            }
-            replaced = digits;
+            if (canonical == raw) return null;
+            replaced = raw.Length;
         }
-        // Only a marker that Markdown does not already read as what it wants changes anything, so a
-        // "12." line converts nothing and keeps the ordinary insert; the fence and table checks run
-        // after that rejection so a normal space inside a sentence never scans either.
         if (IsVerbatim(document, line)) return null;
         if (TableAtCaret(document, selectionStart)) return null;
 
@@ -565,11 +532,6 @@ internal static class MarkdownStructuralInput {
     #endregion
 
     #region Tab
-    static string IndentUnit(string text, int indentEnd) {
-        if (indentEnd > 0 && text[0] == '\t') return "\t";
-        return "  ";
-    }
-
     static int IndentRemoveLength(string text, int indentEnd) {
         if (indentEnd <= 0) return 0;
         if (text[0] == '\t') return 1;
@@ -578,80 +540,79 @@ internal static class MarkdownStructuralInput {
         return spaces;
     }
 
-    // 11-01 user: one Tab must nest the item and one Shift+Tab must lift it. Two spaces only nest
-    // under a "- " item; under "1. " (or "10. ") the child starts at the parent's content column,
-    // so a fixed two-space unit took two presses there. The unit is the previous sibling's marker
-    // width, and Shift+Tab removes down to the parent's own indent. Only nearby lines are read
-    // (NeighbourScan); a key press, not typing, so the short scan is fine.
     const int NeighbourScan = 64;
-    // units: the unit each touched line already got in this key press (by line number). Lines of
-    // one selection move together, so a previous sibling that is itself being moved hands its own
-    // unit on instead of its marker width (otherwise "1. a / 1. b" selected became 2 and 3 spaces).
     static string TabIndentUnit(TextDocument document, DocumentLine line, string text, LineSlots slots, Dictionary<int, string> units) {
         string unit = ScanTabIndentUnit(document, line, text, slots, units);
         units[line.LineNumber] = unit;
         return unit;
     }
+    static int ListIndentOrigin(LineSlots slots) {
+        return slots.QuoteEnd > slots.IndentEnd ? slots.QuoteEnd : 0;
+    }
+    static char ListMarker(LineSlots slots) { return slots.Kind == ListKind.Number ? slots.OrderedSeparator : slots.BulletChar; }
+    static bool SameTabIndentContainer(string text, LineSlots own, int origin, string other, LineSlots slots) {
+        return slots.HasList && origin == ListIndentOrigin(slots)
+            && (origin == 0 || string.CompareOrdinal(text, 0, other, 0, origin) == 0)
+            && (IndentColumns(text, origin, own.ListStart) != IndentColumns(other, origin, slots.ListStart)
+                || MarkdownLivePreview.SameListKind(own.Kind == ListKind.Number, false, ListMarker(own),
+                    slots.Kind == ListKind.Number, false, ListMarker(slots)));
+    }
+    static bool SameListKind(LineSlots left, LineSlots right) {
+        return MarkdownLivePreview.SameListKind(left.Kind == ListKind.Number, left.Kind == ListKind.Task, ListMarker(left),
+            right.Kind == ListKind.Number, right.Kind == ListKind.Task, ListMarker(right));
+    }
     static string ScanTabIndentUnit(TextDocument document, DocumentLine line, string text, LineSlots slots, Dictionary<int, string> units) {
-        string unit = IndentUnit(text, slots.IndentEnd);
-        if (unit != "  " || slots.QuoteEnd > slots.IndentEnd) return unit;
-        // The nearest indent of an item that stays under an earlier sibling: the level that
-        // sibling's children already use, which this item joins ("1. a / __1. x / 2. b").
+        int origin = ListIndentOrigin(slots);
+        string unit = slots.ListStart > origin && text[origin] == '\t' ? "\t" : "  ";
+        int indent = IndentColumns(text, origin, slots.ListStart);
         int childIndent = -1;
         DocumentLine previous = line.PreviousLine;
         for (int i = 0; previous != null && i < NeighbourScan; i++, previous = previous.PreviousLine) {
             string other = LineText(document, previous);
             if (other.Trim().Length == 0) continue;
             LineSlots slot = ParseSlots(other);
-            if (!slot.HasList || slot.QuoteEnd > slot.IndentEnd) return unit;
-            if (slot.IndentEnd < slots.IndentEnd) return unit;
-            if (slot.IndentEnd > slots.IndentEnd) {
-                if (!units.ContainsKey(previous.LineNumber) && other[0] == ' ' && (childIndent < 0 || slot.IndentEnd < childIndent)) childIndent = slot.IndentEnd;
+            if (!SameTabIndentContainer(text, slots, origin, other, slot) ||
+                IsListRunBoundary(MarkdownLivePreview.BlockAt(document, previous, false, MarkdownLivePreview.CommandBlockScanLimit))) break;
+            int otherIndent = IndentColumns(other, origin, slot.ListStart);
+            if (otherIndent < indent) break;
+            if (otherIndent > indent) {
+                if (!units.ContainsKey(previous.LineNumber) && (childIndent < 0 || otherIndent < childIndent)) childIndent = otherIndent;
                 continue;
             }
             string moved;
             if (units.TryGetValue(previous.LineNumber, out moved)) return moved;
-            if (childIndent > 0) {
-                int step = childIndent - slots.IndentEnd;
-                if (step >= 2 && step <= 8) return new string(' ', step);
-            }
-            int width = slot.ListEnd - slot.ListStart;
-            return width > 2 && width <= 8 ? new string(' ', width) : unit;
+            int width = Math.Max(2, MarkerContentWidth(other, slot));
+            int step = childIndent - indent;
+            if (step < width || step > 8) step = width;
+            return unit == "\t" && step <= 4 ? unit : new string(' ', step);
         }
         return unit;
     }
     static int TabRemoveLength(TextDocument document, DocumentLine line, string text, LineSlots slots) {
-        int remove = IndentRemoveLength(text, slots.IndentEnd);
-        if (remove <= 0 || text[0] == '\t') return remove;
+        int origin = ListIndentOrigin(slots);
+        int end = slots.ListStart;
+        if (end == origin) return 0;
+        int remove = origin == 0 ? IndentRemoveLength(text, end)
+            : text[end - 1] == '\t' || end - origin == 1 || text[end - 2] == '\t' ? 1 : 2;
+        int indent = IndentColumns(text, origin, end);
         DocumentLine previous = line.PreviousLine;
         for (int i = 0; previous != null && i < NeighbourScan; i++, previous = previous.PreviousLine) {
             string other = LineText(document, previous);
             if (other.Trim().Length == 0) continue;
             LineSlots slot = ParseSlots(other);
-            if (!slot.HasList || slot.QuoteEnd > slot.IndentEnd) return remove;
-            if (slot.IndentEnd >= slots.IndentEnd) continue;
-            // A parent indented with a tab cannot be compared by character count with a line
-            // indented with spaces ("\t- a / __- b" are the same level), so the line-start rule stays.
-            if (other.IndexOf('\t', 0, slot.IndentEnd) >= 0) return remove;
-            int lift = slots.IndentEnd - slot.IndentEnd;
-            for (int k = 0; k < lift; k++) if (text[k] != ' ') return remove;
-            return lift;
+            if (!SameTabIndentContainer(text, slots, origin, other, slot) ||
+                IsListRunBoundary(MarkdownLivePreview.BlockAt(document, previous, false, MarkdownLivePreview.CommandBlockScanLimit))) break;
+            int otherIndent = IndentColumns(other, origin, slot.ListStart);
+            if (otherIndent >= indent) continue;
+            int lift = indent - otherIndent;
+            for (int k = 0; k < end - origin; k++) {
+                lift -= text[origin == 0 ? k : end - 1 - k] == '\t' ? 4 : 1;
+                if (lift == 0) return k + 1;
+                if (lift < 0) break;
+            }
+            break;
         }
         return remove;
-    }
-
-    // One indent unit of a quoted item's own room, the part between the quote prefix and the
-    // marker (">   - a" has two spaces there). Tab writes its unit at ListStart, so Shift+Tab
-    // removes the same unit from the end of that room; the quote markers and the line's outer
-    // indent stay. A line without a quote has no such room and keeps the line-start rule.
-    static int QuotedListIndentLength(string text, LineSlots slots) {
-        int start = slots.QuoteEnd;
-        int end = slots.ListStart;
-        if (start >= end) return 0;
-        if (text[end - 1] == '\t') return 1;
-        int spaces = 0;
-        while (spaces < end - start && spaces < 2 && text[end - 1 - spaces] == ' ') spaces++;
-        return spaces;
     }
 
     internal static CommandResult Tab(TextDocument document, int selectionStart, int selectionLength, bool shift) {
@@ -659,32 +620,20 @@ internal static class MarkdownStructuralInput {
         return Tab(document, selectionStart, selectionLength, shift, out swallowed);
     }
 
-    // swallowed: the key is consumed with no edit and no move - a selection that crosses table or
-    // verbatim structure keeps itself exactly as it was (Sol r2 #4). The live host answers it as it
-    // is; its own table normalisation (the row-end slot, the delimiter row, the append past the last
-    // drawn cell) is for cell moves and must never turn this answer into a move or a new row.
-    internal static CommandResult Tab(TextDocument document, int selectionStart, int selectionLength, bool shift, out bool swallowed) {
+    internal static CommandResult Tab(TextDocument document, int selectionStart, int selectionLength, bool shift, out bool swallowed,
+        Func<DocumentLine, int> navigableCells = null, Func<DocumentLine, bool> isTableHeader = null) {
         swallowed = false;
         if (!Validate(document, selectionStart, selectionLength)) return null;
-        // Inside a pipe table Tab/Shift+Tab are cell navigation and never move the table: the
-        // table only moves from Ctrl+[ / Ctrl+] and the two tool-row buttons. Leaving the key to
-        // the editor was not enough, because the editor then inserts an indent at the line start
-        // (which is exactly what moves the table's first line).
         if (selectionLength == 0) {
-            CommandResult cell = TableTab(document, selectionStart, shift);
+            CommandResult cell = TableTab(document, selectionStart, shift, navigableCells);
             if (cell != null) return cell;
         } else {
-            CommandResult cell = TableTabFromSelection(document, selectionStart, selectionLength, shift, out swallowed);
+            CommandResult cell = TableTabFromSelection(document, selectionStart, selectionLength, shift, navigableCells, isTableHeader, out swallowed);
             if (cell != null) return cell;
         }
         List<DocumentLine> lines = TouchedLines(document, selectionStart, selectionLength);
         if (lines.Count == 0) return null;
-        // A verbatim block keeps its text literal, like the P4 commands.
         if (TouchesVerbatim(document, lines)) {
-            // A selection that holds both verbatim and ordinary lines would hand the key to the
-            // editor's TabForward, which indents the verbatim lines too (a "$$" opener indented
-            // by a tab stops being a math block). Swallow it, keeping the selection; one wholly
-            // inside a verbatim block (or whose state is unknown) keeps the editor's plain indent.
             List<DocumentLine> ordinary = MarkdownLivePreview.NonVerbatimLines(document, lines);
             if (ordinary.Count > 0 && ordinary.Count < lines.Count) {
                 swallowed = true;
@@ -699,276 +648,450 @@ internal static class MarkdownStructuralInput {
 
         CommandResult result = new CommandResult();
         var units = new Dictionary<int, string>();
+        var moved = new Dictionary<int, ListMove>();
         for (int i = 0; i < lines.Count; i++) {
             DocumentLine line = lines[i];
             string text = LineText(document, line);
-            LineSlots slots = ParseSlots(text);
-            if (!shift) {
-                string unit = TabIndentUnit(document, line, text, slots, units);
-                result.Add(line.Offset + slots.ListStart, 0, unit);
-            } else if (slots.QuoteEnd > slots.IndentEnd) {
-                // A quoted item's indentation lives after the quote prefix, not at column 0.
-                // Removing it there is the outdent; the quote (and the indent in front of it)
-                // stays, so Shift+Tab undoes what Tab wrote inside the quote.
-                int remove = QuotedListIndentLength(text, slots);
-                if (remove > 0) result.Add(line.Offset + slots.ListStart - remove, remove, string.Empty);
-            } else {
-                int remove = TabRemoveLength(document, line, text, slots);
-                if (remove > 0) result.Add(line.Offset, remove, string.Empty);
-            }
+            string prefix = AddTabIndentEdit(document, result, line, text, ParseSlots(text), shift, units);
+            if (prefix != null) moved.Add(line.LineNumber, new ListMove { Prefix = prefix, EditIndex = result.Edits.Count - 1 });
         }
-        // J5: the moved items change levels, so the numbered runs they leave and join must stay
-        // consecutive. One pass per level reads only that level's sibling runs (bounded by
-        // NeighbourLimit); the first item's number is kept and its run counts on from there.
-        RenumberTabRuns(document, result, lines, shift);
-        // Shift+Tab on lines without indentation still returns a result (no edits, same
-        // selection) so the host swallows the key instead of inserting a tab character.
+        RenumberTabRuns(document, result, lines, moved);
         MapSelection(result, selectionStart, selectionStart + selectionLength);
         return result;
     }
-    // The old and new levels of the moved ordered items, renumbered as consecutive runs with one
-    // pass per level. The moved items of one level number as one block in document order, so a
-    // multi-line selection indented together keeps 1, 2, 3 instead of counting each line on its
-    // own ("1. a / 2. b" used to become "1. / 1."). A bullet or task item keeps its place in the
-    // run but does not consume a number (the same rule Enter uses while continuing a list).
-    static void RenumberTabRuns(TextDocument document, CommandResult result, List<DocumentLine> touched, bool shift) {
-        var skip = new HashSet<int>();
-        for (int i = 0; i < touched.Count; i++) skip.Add(touched[i].LineNumber);
-        // The prefix each moved line has after the move; a line the key leaves alone is absent.
-        var moved = new Dictionary<int, string>();
-        var units = new Dictionary<int, string>();
-        for (int i = 0; i < touched.Count; i++) {
-            string newPrefix;
-            if (!MovedPrefix(document, touched[i], shift, units, out newPrefix)) continue;
-            moved[touched[i].LineNumber] = newPrefix;
-        }
+    const int TabRunLimit = 2 * NeighbourLimit + 1;
+
+    struct ListMove {
+        internal string Prefix;
+        internal int EditIndex;
+    }
+
+    static void RenumberTabRuns(TextDocument document, CommandResult result, List<DocumentLine> touched, Dictionary<int, ListMove> moved) {
         if (moved.Count == 0) return;
-        var seen = new HashSet<string>();
-        // The old levels lose the items: the first numbered item that stays keeps its number, so
-        // the rest of that level stay consecutive (the moved items are skipped, not counted).
+        var anchors = new SortedDictionary<string, List<DocumentLine>>(StringComparer.Ordinal);
         for (int i = 0; i < touched.Count; i++) {
             DocumentLine line = touched[i];
+            ListMove move;
+            if (!moved.TryGetValue(line.LineNumber, out move)) continue;
             string text = LineText(document, line);
             LineSlots slots = ParseSlots(text);
-            string newPrefix;
-            if (!moved.TryGetValue(line.LineNumber, out newPrefix)) continue;
             if (slots.Kind != ListKind.Number) continue;
-            List<DocumentLine> oldRun = TabSiblingRun(document, line, text.Substring(0, slots.ListStart), skip);
-            if (oldRun.Count == 0 || !seen.Add("old:" + RunKey(oldRun))) continue;
-            int oldStart = -1;
-            for (int r = 0; r < oldRun.Count && oldStart < 0; r++) {
-                LineSlots other = ParseSlots(LineText(document, oldRun[r]));
-                if (other.Kind == ListKind.Number) oldStart = NumberOfLine(document, oldRun[r]);
-            }
-            if (oldStart > 0) RenumberRun(document, result, oldRun, oldStart);
+            AddTabRunAnchor(anchors, text.Substring(0, slots.ListStart), line);
+            AddTabRunAnchor(anchors, move.Prefix, line);
         }
-        // The new levels gain them, in document order: a moved block that leads its level restarts
-        // at 1 and one that follows an existing numbered item continues that run; a run led by
-        // bullets keeps the moved item's own number.
-        for (int i = 0; i < touched.Count; i++) {
-            DocumentLine line = touched[i];
-            LineSlots slots = ParseSlots(LineText(document, line));
-            string newPrefix;
-            if (!moved.TryGetValue(line.LineNumber, out newPrefix)) continue;
-            if (slots.Kind != ListKind.Number) continue;
-            List<DocumentLine> newRun = TabRunAfterMove(document, line, newPrefix, moved, skip);
-            if (!seen.Add("new:" + RunKey(newRun))) continue;
-            int anchorAt = newRun.IndexOf(line);
-            int first = 1;
-            if (anchorAt > 0) {
-                first = -1;
-                for (int r = 0; r <= anchorAt && first < 0; r++) {
-                    LineSlots other = ParseSlots(LineText(document, newRun[r]));
-                    if (other.Kind == ListKind.Number) first = NumberOfLine(document, newRun[r]);
+        int min = Math.Max(1, touched[0].LineNumber - NeighbourLimit);
+        int last = touched[touched.Count - 1].LineNumber;
+        int max = last + Math.Min(NeighbourLimit, document.LineCount - last);
+        int remaining = 2 * NeighbourLimit + 8 * touched.Count;
+        var childIndents = new Dictionary<ChildIndentKey, int>();
+        foreach (var level in anchors) {
+            if (remaining == 0) break;
+            string prefix = level.Key;
+            List<DocumentLine> at = level.Value;
+            var run = new List<DocumentLine>();
+            int scannedThrough = 0;
+            for (int i = 0; i < at.Count && remaining > 0;) {
+                DocumentLine anchor = at[i];
+                int number = anchor.LineNumber;
+                string own = moved[number].Prefix;
+                bool inRun = InListRun(own, prefix);
+                run.Clear();
+                bool upperComplete = true, lowerComplete;
+                int first = number;
+                if (inRun || number - 1 > scannedThrough) {
+                    first = ScanListRun(document, anchor, true, min, prefix, moved, run, ref remaining, out upperComplete);
+                    if (remaining == 0) break;
+                    run.Reverse();
                 }
-                if (first < 0) first = NumberOfLine(document, line);
+                if (!inRun) {
+                    if (upperComplete && number - first <= TabRunLimit)
+                        PlanListRenumber(document, result, run, prefix, moved, 0, null, 0, 0, max, ref remaining, childIndents);
+                    run.Clear();
+                    first = number + 1;
+                    upperComplete = true;
+                } else if (own.Length == prefix.Length && run.Count < TabRunLimit) run.Add(anchor);
+                int end = ScanListRun(document, anchor, false, max, prefix, moved, run, ref remaining, out lowerComplete);
+                if (upperComplete && lowerComplete && end - first < TabRunLimit)
+                    PlanListRenumber(document, result, run, prefix, moved, 0, null, 0, 0, max, ref remaining, childIndents);
+                scannedThrough = end;
+                do { i++; } while (i < at.Count && at[i].LineNumber <= end);
             }
-            RenumberRun(document, result, newRun, first);
         }
+        ApplyChildIndents(document, result, moved, childIndents);
     }
-    // One run as a key for the once-per-level rule above: two anchors of the same run name the
-    // same line span.
-    static string RunKey(List<DocumentLine> run) {
-        return run[0].LineNumber.ToString(CultureInfo.InvariantCulture) + "-"
-            + run[run.Count - 1].LineNumber.ToString(CultureInfo.InvariantCulture);
+
+    static void AddTabRunAnchor(SortedDictionary<string, List<DocumentLine>> anchors, string prefix, DocumentLine line) {
+        List<DocumentLine> lines;
+        if (!anchors.TryGetValue(prefix, out lines)) anchors.Add(prefix, lines = new List<DocumentLine>());
+        lines.Add(line);
     }
-    // The line's prefix at its new level, false when the key does not move it (a line without a
-    // list marker, or a Shift+Tab whose indent unit is not there).
-    static bool MovedPrefix(TextDocument document, DocumentLine line, bool shift, Dictionary<int, string> units, out string newPrefix) {
-        newPrefix = null;
-        string text = LineText(document, line);
-        LineSlots slots = ParseSlots(text);
-        if (!slots.HasList) return false;
-        string oldPrefix = text.Substring(0, slots.ListStart);
+    static string AddTabIndentEdit(TextDocument document, CommandResult result, DocumentLine line, string text, LineSlots slots, bool shift, Dictionary<int, string> units) {
+        string prefix = text.Substring(0, slots.ListStart);
         if (!shift) {
-            newPrefix = oldPrefix + TabIndentUnit(document, line, text, slots, units);
-        } else if (slots.QuoteEnd > slots.IndentEnd) {
-            int remove = QuotedListIndentLength(text, slots);
-            if (remove <= 0 || slots.ListStart - remove < slots.QuoteEnd) return false;
-            newPrefix = text.Substring(0, slots.ListStart - remove);
-        } else {
-            int remove = TabRemoveLength(document, line, text, slots);
-            if (remove <= 0 || remove > slots.ListStart) return false;
-            newPrefix = text.Substring(remove, slots.ListStart - remove);
+            string unit = TabIndentUnit(document, line, text, slots, units);
+            result.Add(line.Offset + slots.ListStart, 0, unit);
+            return prefix + unit;
         }
-        if (string.CompareOrdinal(oldPrefix, newPrefix) == 0) {
-            newPrefix = null;
-            return false;
+        int remove = TabRemoveLength(document, line, text, slots);
+        if (remove <= 0) return null;
+        int at = ListIndentOrigin(slots) == 0 ? 0 : slots.ListStart - remove;
+        result.Add(line.Offset + at, remove, string.Empty);
+        return prefix.Remove(at, remove);
+    }
+
+    static string ListPrefixAt(DocumentLine line, string text, LineSlots slots, Dictionary<int, ListMove> moved) {
+        ListMove move;
+        if (moved != null && moved.TryGetValue(line.LineNumber, out move)) return move.Prefix;
+        return text.Substring(0, slots.ListStart);
+    }
+
+    static bool InListRun(string own, string prefix) {
+        if (!own.StartsWith(prefix, StringComparison.Ordinal)) return false;
+        for (int i = prefix.Length; i < own.Length; i++) if (!IsSpaceOrTab(own[i])) return false;
+        return true;
+    }
+
+    static bool ListChildIndentEnd(string line, string head, LineSlots slots, out int end) {
+        if (slots.ListStart >= head.Length && InListRun(line.Substring(0, slots.ListStart), head)) {
+            end = slots.ListStart;
+            return true;
+        }
+        if (slots.Quote.Depth > 0 && slots.IndentEnd > head.Length && InListRun(line.Substring(0, slots.IndentEnd), head)) {
+            end = slots.IndentEnd;
+            return true;
+        }
+        end = 0;
+        return false;
+    }
+
+    internal static bool ChildShiftCrosses(string line, int origin, int indentEnd, int delta) {
+        if (delta >= 0 || line == null || origin < 0 || indentEnd <= origin || indentEnd >= line.Length) return false;
+        int before = IndentColumns(line, origin, indentEnd);
+        return before > 3 && before + delta <= 3 && MarkdownLivePreview.StartsShallowBlock(line, indentEnd);
+    }
+
+    struct ChildIndentKey : IEquatable<ChildIndentKey> {
+        internal DocumentLine Line;
+        internal int End;
+        public bool Equals(ChildIndentKey other) { return ReferenceEquals(Line, other.Line) && End == other.End; }
+        public override bool Equals(object obj) { return obj is ChildIndentKey && Equals((ChildIndentKey)obj); }
+        public override int GetHashCode() { return unchecked((Line == null ? 0 : Line.GetHashCode()) * 397 ^ End); }
+    }
+
+    internal static bool IsListRunBoundary(MarkdownLivePreview.LineBlockInfo block) {
+        return !block.StateKnown || block.InTable || block.IsVerbatim || block.Kind != MarkdownLivePreview.LineBlockKind.None;
+    }
+
+    internal static bool ScanMovedListRun(TextDocument document, DocumentLine anchor, DocumentLine last, int limit, out List<DocumentLine> run) {
+        run = new List<DocumentLine>();
+        string anchorText = LineText(document, anchor);
+        LineSlots anchorSlots = ParseSlots(anchorText);
+        MarkdownLivePreview.ListPrefix list;
+        if (!anchorSlots.HasList || anchorSlots.Kind != ListKind.Number ||
+            !MarkdownLivePreview.ReadList(anchorText, anchorSlots.QuoteEnd, out list)) return false;
+        int baseIndent = IndentColumns(anchorText, 0, anchorSlots.IndentEnd);
+        int indent = baseIndent + list.Indent;
+        int content = baseIndent + list.Content;
+        int quoteDepth = anchorSlots.Quote.Depth;
+        for (DocumentLine line = last.NextLine; line != null; line = line.NextLine) {
+            if (line.LineNumber > limit) return false;
+            MarkdownLivePreview.LineBlockInfo block = MarkdownLivePreview.BlockAt(document, line, false, MarkdownLivePreview.CommandBlockScanLimit);
+            if (!block.StateKnown) return false;
+            MarkdownLivePreview.BlockState before = block.Before;
+            if (before.Fence != '\0' || before.Math > 0 || before.HtmlTable > 0 ||
+                MarkdownLivePreview.IsHtmlPre(before) || MarkdownLivePreview.HasDetailsContainer(before)) continue;
+            string text = LineText(document, line);
+            LineSlots slots = ParseSlots(text);
+            MarkdownLivePreview.ListPrefix current;
+            MarkdownLivePreview.ReadList(text, slots.QuoteEnd, out current);
+            int currentIndent = IndentColumns(text, 0, slots.IndentEnd) + current.Indent;
+            if (IsListRunBoundary(block) && (block.InTable || currentIndent < content)) break;
+            if (slots.ListStart >= text.Length || currentIndent >= content) continue;
+            if (!slots.HasList || !SameListKind(anchorSlots, slots) || currentIndent != indent || slots.Quote.Depth != quoteDepth) break;
+            run.Add(line);
         }
         return true;
     }
-    // The consecutive items at one level around a moved line, read as if the move had happened:
-    // a touched line counts at its new prefix, and a touched line that moves to another level
-    // neither joins this run nor ends it (the items that stay become neighbours).
-    static List<DocumentLine> TabRunAfterMove(TextDocument document, DocumentLine line, string prefix, Dictionary<int, string> moved, HashSet<int> touched) {
-        var up = new List<DocumentLine>();
-        int scanned = 0;
-        for (DocumentLine current = line.PreviousLine; current != null && scanned < NeighbourLimit; current = current.PreviousLine, scanned++) {
-            string text = LineText(document, current);
+
+    static bool IsListGap(MarkdownLivePreview.LineBlockInfo block, int quoteDepth) {
+        return block.After.ListGap && block.Before.List != null && block.Before.List == block.After.List &&
+            block.Before.Quote == quoteDepth && block.After.Quote == quoteDepth;
+    }
+
+    static MarkdownLivePreview.ListState ListLevel(MarkdownLivePreview.ListState list, int indent, char delimiter) {
+        for (; list != null; list = list.Parent)
+            if (list.Indent == indent && list.Ordered && list.Delimiter == delimiter) return list;
+        return null;
+    }
+
+    static int ScanListRun(TextDocument document, DocumentLine anchor, bool up, int limit, string prefix,
+        Dictionary<int, ListMove> moved, List<DocumentLine> run, ref int remaining, out bool complete, char delimiter = '\0') {
+        if (delimiter == '\0') delimiter = ParseSlots(LineText(document, anchor)).OrderedSeparator;
+        int edge = anchor.LineNumber;
+        var quote = MarkdownLivePreview.QuoteMarkers(prefix);
+        int indent = IndentColumns(prefix, quote.Depth == 0 ? 0 : quote.BodyStart, prefix.Length);
+        bool crossedGap = false;
+        MarkdownLivePreview.ListState anchorLevel = null;
+        complete = true;
+        for (DocumentLine line = up ? anchor.PreviousLine : anchor.NextLine; line != null; line = up ? line.PreviousLine : line.NextLine) {
+            if (remaining == 0) { complete = false; break; }
+            remaining--;
+            string text = LineText(document, line);
             LineSlots slots = ParseSlots(text);
-            if (!slots.HasList) break;
-            string own = EffectivePrefix(text, slots, current, moved);
-            if (string.CompareOrdinal(own, prefix) == 0) { up.Insert(0, current); continue; }
-            if (touched.Contains(current.LineNumber)) continue;
-            // A nested item of an earlier sibling sits between the anchor and that sibling's own
-            // level; it neither joins nor ends the run.
-            if (own.Length > prefix.Length && own.StartsWith(prefix, StringComparison.Ordinal)) continue;
-            break;
+            bool gap = !slots.HasList && slots.ListStart == text.Length;
+            bool continuation = !slots.HasList && !gap;
+            bool sameLevel = false;
+            if (!gap && !continuation) {
+                string own = ListPrefixAt(line, text, slots, moved);
+                if (!InListRun(own, prefix)) break;
+                sameLevel = own.Length == prefix.Length;
+                if (sameLevel && !MarkdownLivePreview.SameListKind(true, false, delimiter,
+                    slots.Kind == ListKind.Number, slots.Kind == ListKind.Task, ListMarker(slots))) break;
+            }
+            int number = line.LineNumber;
+            MarkdownLivePreview.LineBlockInfo block = MarkdownLivePreview.BlockAt(document, line, false, MarkdownLivePreview.CommandBlockScanLimit);
+            if (IsListRunBoundary(block)) { complete = block.StateKnown; break; }
+            if (continuation) {
+                var anchorBlock = MarkdownLivePreview.BlockAt(document, anchor, false, MarkdownLivePreview.CommandBlockScanLimit);
+                var expected = ListLevel(anchorBlock.After.List, indent, delimiter);
+                var level = ListLevel(block.After.List, indent, delimiter);
+                if (!anchorBlock.StateKnown || expected == null || level == null || level.Start != expected.Start ||
+                    block.After.Quote != quote.Depth) break;
+            }
+            if (gap) {
+                if (!IsListGap(block, quote.Depth)) break;
+                if (!crossedGap && moved == null) {
+                    var anchorBlock = MarkdownLivePreview.BlockAt(document, anchor, false, MarkdownLivePreview.CommandBlockScanLimit);
+                    anchorLevel = ListLevel(anchorBlock.After.List, indent, delimiter);
+                }
+                crossedGap = true;
+            }
+            if (anchorLevel != null) {
+                var level = ListLevel(block.After.List, indent, delimiter);
+                if (level == null || level.Start != anchorLevel.Start) break;
+            }
+            if (!gap && (up ? number < limit : number > limit)) { complete = false; break; }
+            edge = number;
+            if (sameLevel && run.Count < TabRunLimit) run.Add(line);
         }
-        var down = new List<DocumentLine>();
-        scanned = 0;
-        for (DocumentLine current = line.NextLine; current != null && scanned < NeighbourLimit; current = current.NextLine, scanned++) {
-            string text = LineText(document, current);
+        return edge;
+    }
+
+    static void RenumberAfter(TextDocument document, CommandResult result, DocumentLine anchor, string prefix,
+        int expected, int anchorWidth, int anchorDelta, char delimiter) {
+        int max = anchor.LineNumber + Math.Min(NeighbourLimit, document.LineCount - anchor.LineNumber);
+        int remaining = 2 * (NeighbourLimit + 1) + 1;
+        var run = new List<DocumentLine>();
+        bool complete;
+        ScanListRun(document, anchor, false, max, prefix, null, run, ref remaining, out complete, delimiter);
+        if (!complete) return;
+        var childIndents = new Dictionary<ChildIndentKey, int>();
+        PlanListRenumber(document, result, run, prefix, null, expected, anchor, anchorWidth, anchorDelta, max, ref remaining, childIndents);
+        ApplyChildIndents(document, result, null, childIndents);
+    }
+
+    static void RenumberIncludingAnchor(TextDocument document, CommandResult result, DocumentLine anchor, string prefix,
+        int expected, char delimiter) {
+        int max = anchor.LineNumber + Math.Min(NeighbourLimit, document.LineCount - anchor.LineNumber);
+        int remaining = 2 * (NeighbourLimit + 1) + 1;
+        var run = new List<DocumentLine>();
+        bool complete;
+        ScanListRun(document, anchor, false, max, prefix, null, run, ref remaining, out complete, delimiter);
+        if (!complete || IsListRunBoundary(MarkdownLivePreview.BlockAt(document, anchor, false, MarkdownLivePreview.CommandBlockScanLimit))) return;
+        run.Insert(0, anchor);
+        var childIndents = new Dictionary<ChildIndentKey, int>();
+        PlanListRenumber(document, result, run, prefix, null, expected, null, 0, 0, max, ref remaining, childIndents);
+        ApplyChildIndents(document, result, null, childIndents);
+    }
+
+    static int ListNumber(string text, LineSlots slots) {
+        return int.Parse(slots.RawNumber, NumberStyles.None, CultureInfo.InvariantCulture);
+    }
+
+    static int MarkerContentWidth(string text, LineSlots slots) {
+        int width;
+        MarkdownPlainText.ListContentColumn(text.Substring(slots.ListStart), out width);
+        return width;
+    }
+
+    static int IndentColumns(string text, int start, int end) {
+        int columns = 0;
+        for (int i = start; i < end; i++) columns += text[i] == '\t' ? 4 : 1;
+        return columns;
+    }
+
+    static bool StageChildIndents(TextDocument document, DocumentLine parent, string prefix, int width, int delta,
+        Dictionary<int, ListMove> moved, int max, ref int remaining, Dictionary<ChildIndentKey, int> staged) {
+        return StageChildIndents(document, parent, prefix, width, delta, moved, max, ref remaining, staged, false);
+    }
+
+    static bool StageChildIndents(TextDocument document, DocumentLine parent, string prefix, int width, int delta,
+        Dictionary<int, ListMove> moved, int max, ref int remaining, Dictionary<ChildIndentKey, int> staged, bool strict) {
+        if (delta == 0) return true;
+        LineSlots parentSlots = strict ? ParseSlots(LineText(document, parent)) : null;
+        int quoteDepth = MarkdownLivePreview.QuoteMarkers(prefix).Depth;
+        int parentIndent = strict ? IndentColumns(prefix, 0, parentSlots.IndentEnd) + IndentColumns(prefix, parentSlots.QuoteEnd, prefix.Length) : 0;
+        var local = new List<KeyValuePair<ChildIndentKey, int>>();
+        for (DocumentLine line = parent.NextLine; line != null; line = line.NextLine) {
+            if (remaining == 0) return false;
+            remaining--;
+            string text = LineText(document, line);
             LineSlots slots = ParseSlots(text);
-            if (!slots.HasList) break;
-            string own = EffectivePrefix(text, slots, current, moved);
-            if (string.CompareOrdinal(own, prefix) == 0) { down.Add(current); continue; }
-            if (touched.Contains(current.LineNumber)) continue;
-            if (own.Length > prefix.Length && own.StartsWith(prefix, StringComparison.Ordinal)) continue;
-            break;
-        }
-        var run = new List<DocumentLine>(up);
-        run.Add(line);
-        run.AddRange(down);
-        return run;
-    }
-    // The prefix a line has after the move: its new one for a moved line, its own otherwise.
-    static string EffectivePrefix(string text, LineSlots slots, DocumentLine line, Dictionary<int, string> moved) {
-        string value;
-        if (moved.TryGetValue(line.LineNumber, out value)) return value;
-        return text.Substring(0, slots.ListStart);
-    }
-    static int NumberOfLine(TextDocument document, DocumentLine line) {
-        string text = LineText(document, line);
-        LineSlots slots = ParseSlots(text);
-        int value = 0;
-        if (slots.Kind == ListKind.Number) int.TryParse(text.Substring(slots.ListStart, slots.NumberLength), NumberStyles.None, CultureInfo.InvariantCulture, out value);
-        return value > 0 ? value : 1;
-    }
-    // The list items that stay at one level around `line`, read from the level it is leaving:
-    // the anchor and every line in skip (the other moved items) are left out, so the run is what
-    // remains there once the move has happened.
-    static List<DocumentLine> TabSiblingRun(TextDocument document, DocumentLine line, string prefix, HashSet<int> skip) {
-        var up = new List<DocumentLine>();
-        int scanned = 0;
-        for (DocumentLine current = line.PreviousLine; current != null && scanned < NeighbourLimit; current = current.PreviousLine, scanned++) {
-            string text = LineText(document, current);
-            LineSlots slots = ParseSlots(text);
-            if (!slots.HasList) break;
-            if (skip.Contains(current.LineNumber)) continue;
-            string own = text.Substring(0, slots.ListStart);
-            if (string.CompareOrdinal(own, prefix) != 0) {
-                // A nested item of an earlier sibling sits between the anchor and that sibling's
-                // own level; it neither joins nor ends the run.
-                if (own.Length > prefix.Length && own.StartsWith(prefix, StringComparison.Ordinal)) continue;
+            if (slots.ListStart == text.Length && slots.Quote.Depth <= quoteDepth) {
+                if (!strict) {
+                    var gap = MarkdownLivePreview.BlockAt(document, line, false, MarkdownLivePreview.CommandBlockScanLimit);
+                    if (IsListRunBoundary(gap) || !IsListGap(gap, quoteDepth)) break;
+                }
+                if (line.LineNumber > max) return false;
+                continue;
+            }
+            string own = ListPrefixAt(line, text, slots, moved);
+            int end;
+            bool inRun;
+            if (InListRun(own, prefix)) {
+                end = slots.ListStart;
+                inRun = true;
+            } else if (ListChildIndentEnd(text, prefix, slots, out end)) {
+                own = text.Substring(0, end);
+                inRun = true;
+            } else {
+                inRun = false;
+            }
+            if (!inRun) {
+                int indent = IndentColumns(text, 0, slots.IndentEnd) + IndentColumns(text, slots.QuoteEnd, slots.ListStart);
+                if (strict && indent >= parentIndent + width) return false;
                 break;
             }
-            up.Insert(0, current);
-        }
-        var down = new List<DocumentLine>();
-        scanned = 0;
-        for (DocumentLine current = line.NextLine; current != null && scanned < NeighbourLimit; current = current.NextLine, scanned++) {
-            string text = LineText(document, current);
-            LineSlots slots = ParseSlots(text);
-            if (!slots.HasList) break;
-            if (skip.Contains(current.LineNumber)) continue;
-            string own = text.Substring(0, slots.ListStart);
-            if (string.CompareOrdinal(own, prefix) != 0) {
-                // A nested item of a later sibling sits between those two items the same way the
-                // up scan's does: it neither joins nor ends the run, so the siblings keep
-                // numbering past it.
-                if (own.Length > prefix.Length && own.StartsWith(prefix, StringComparison.Ordinal)) continue;
-                break;
+            if (IndentColumns(own, prefix.Length, own.Length) < width || end == text.Length) break;
+            MarkdownLivePreview.LineBlockInfo block = MarkdownLivePreview.BlockAt(document, line, false, MarkdownLivePreview.CommandBlockScanLimit);
+            if (IsListRunBoundary(block)) return !strict && block.StateKnown;
+            if (!slots.HasList && block.After.List == null) { if (strict) return false; break; }
+            if (line.LineNumber > max) return false;
+            var key = new ChildIndentKey { Line = line, End = end };
+            if (delta < 0) {
+                int origin = end < slots.QuoteEnd ? 0 : ListIndentOrigin(slots);
+                string effective = end == slots.ListStart && moved != null && moved.ContainsKey(line.LineNumber)
+                    ? own + text.Substring(end) : text;
+                int effectiveEnd = ReferenceEquals(effective, text) ? end : own.Length;
+                int priorDelta;
+                staged.TryGetValue(key, out priorDelta);
+                if (ChildShiftCrosses(effective, origin, effectiveEnd, priorDelta + delta)) return true;
             }
-            down.Add(current);
+            local.Add(new KeyValuePair<ChildIndentKey, int>(key, delta));
         }
-        var run = new List<DocumentLine>(up);
-        run.AddRange(down);
-        return run;
+        for (int i = 0; i < local.Count; i++) {
+            var entry = local[i];
+            int prior;
+            staged.TryGetValue(entry.Key, out prior);
+            staged[entry.Key] = prior + entry.Value;
+        }
+        return true;
     }
-    static void RenumberRun(TextDocument document, CommandResult result, List<DocumentLine> run, int start) {
-        int expected = start;
+
+    internal static bool PlanMovedListNumbers(TextDocument document, List<SourceEdit> numbers, int max, int budget, out List<SourceEdit> edits) {
+        edits = null;
+        var staged = new Dictionary<ChildIndentKey, int>();
+        for (int i = 0; i < numbers.Count; i++) {
+            SourceEdit number = numbers[i];
+            DocumentLine line = document.GetLineByOffset(number.Offset);
+            string text = LineText(document, line);
+            LineSlots slots = ParseSlots(text);
+            if (!slots.HasList || slots.Kind != ListKind.Number || line.Offset + slots.ListStart != number.Offset ||
+                slots.NumberLength != number.Length) return false;
+            int delta = number.Text.Length - number.Length;
+            string prefix = text.Substring(0, slots.ListStart);
+            if (!StageChildIndents(document, line, prefix, MarkerContentWidth(text, slots), delta, null, max, ref budget, staged, true)) return false;
+        }
+        CommandResult result = new CommandResult();
+        result.Edits.AddRange(numbers);
+        ApplyChildIndents(document, result, null, staged);
+        result.SortEdits();
+        edits = result.Edits;
+        return true;
+    }
+
+    static void PlanListRenumber(TextDocument document, CommandResult result, List<DocumentLine> run, string prefix,
+        Dictionary<int, ListMove> moved, int expected, DocumentLine anchor, int anchorWidth, int anchorDelta,
+        int max, ref int remaining, Dictionary<ChildIndentKey, int> childIndents) {
+        int firstEdit = result.Edits.Count;
+        var staged = new Dictionary<ChildIndentKey, int>();
+        if (anchorDelta != 0 && !StageChildIndents(document, anchor, prefix, anchorWidth, anchorDelta, moved, max, ref remaining, staged)) return;
         for (int i = 0; i < run.Count; i++) {
-            string text = LineText(document, run[i]);
+            DocumentLine line = run[i];
+            string text = LineText(document, line);
             LineSlots slots = ParseSlots(text);
-            if (slots.Kind != ListKind.Number) continue;
-            int current = 0;
-            int.TryParse(text.Substring(slots.ListStart, slots.NumberLength), NumberStyles.None, CultureInfo.InvariantCulture, out current);
-            if (current != expected) result.Add(run[i].Offset + slots.ListStart, slots.NumberLength, expected.ToString(CultureInfo.InvariantCulture));
+            int current = ListNumber(text, slots);
+            if (expected == 0) expected = i == 0 && moved != null && moved.ContainsKey(line.LineNumber) ? 1 : Math.Max(1, current);
+            if (expected > MaxListNumber) {
+                result.Edits.RemoveRange(firstEdit, result.Edits.Count - firstEdit);
+                return;
+            }
+            if (current != expected) {
+                string digits = expected.ToString(CultureInfo.InvariantCulture);
+                int delta = digits.Length - slots.NumberLength;
+                if (delta != 0 && !StageChildIndents(document, line, prefix, MarkerContentWidth(text, slots), delta, moved, max, ref remaining, staged)) {
+                    result.Edits.RemoveRange(firstEdit, result.Edits.Count - firstEdit);
+                    return;
+                }
+                result.Add(line.Offset + slots.ListStart, slots.NumberLength, digits);
+            }
             expected++;
+        }
+        foreach (var child in staged) {
+            int prior;
+            childIndents.TryGetValue(child.Key, out prior);
+            childIndents[child.Key] = prior + child.Value;
+        }
+    }
+
+    internal static string ShiftIndent(string prefix, int delta) {
+        if (delta > 0) return prefix + new string(' ', delta);
+        int end = prefix.Length;
+        while (delta < 0 && end > 0 && IsSpaceOrTab(prefix[end - 1])) delta += prefix[--end] == '\t' ? 4 : 1;
+        return prefix.Substring(0, end) + new string(' ', Math.Max(0, delta));
+    }
+
+    static void ApplyChildIndents(TextDocument document, CommandResult result, Dictionary<int, ListMove> moved,
+        Dictionary<ChildIndentKey, int> childIndents) {
+        foreach (var child in childIndents) {
+            if (child.Value == 0) continue;
+            DocumentLine line = child.Key.Line;
+            int indentEnd = child.Key.End;
+            string text = LineText(document, line);
+            LineSlots slots = ParseSlots(text);
+            string before = text.Substring(0, indentEnd);
+            string source = indentEnd == slots.ListStart ? ListPrefixAt(line, text, slots, moved) : before;
+            string after = ShiftIndent(source, child.Value);
+            int start = 0, end = before.Length, newEnd = after.Length;
+            while (start < end && start < newEnd && before[start] == after[start]) start++;
+            while (end > start && newEnd > start && before[end - 1] == after[newEnd - 1]) { end--; newEnd--; }
+            var edit = new SourceEdit(line.Offset + start, end - start, after.Substring(start, newEnd - start));
+            ListMove move;
+            if (indentEnd == slots.ListStart && moved != null && moved.TryGetValue(line.LineNumber, out move)) result.Edits[move.EditIndex] = edit;
+            else if (start < end || start < newEnd) result.Edits.Add(edit);
         }
     }
     #endregion
 
-    #region Table indentation
-    // A pipe table written inside a list item is just its lines indented by the item's content
-    // indent, so outdent/indent are one-unit prefix edits like the list Tab rule. They are NOT
-    // bound to Tab/Shift+Tab: inside a table those keys stay cell navigation, so the table move
-    // runs from the table tool row (and from any command the host routes here).
-    //
-    // The row rule, the two-line header rule and the extent cap are MarkdownTableCommands.FindTable's
-    // own (that file's MaxExpandLines): the screen, the table commands and these keys must call the
-    // same lines a table at any size, so no path decides "not a table" on its own. Rows may carry a
-    // list item's content indent; neither rule requires the indent to be absent.
+    #region Table navigation
 
-    // The table that owns the offset, as line numbers: the two-line header rule names the first
-    // line and the contiguous pipe rows below it are the table, exactly as the renderer and the
-    // table commands read it.
     static bool FindTableLines(TextDocument document, int offset, out int firstLine, out int lastLine) {
         bool truncated;
         return FindTableLines(document, offset, out firstLine, out lastLine, out truncated);
     }
 
-    // truncated: an edge scan stopped at the row cap with another row behind it, so the answer
-    // cannot name the table's real edges. A caller that cannot decide does nothing - it keeps the
-    // table rules or swallows its key - and never falls through to the editor's own edit, which
-    // would delete the "|" or write a tab character into the table.
     static bool FindTableLines(TextDocument document, int offset, out int firstLine, out int lastLine, out bool truncated) {
         return MarkdownTableCommands.FindTable(document, offset, out firstLine, out lastLine, out truncated);
     }
 
-    // True when the caret sits in a pipe table (used by the hosts to decide whether the
-    // table move applies before they touch the document).
     internal static bool TableAtCaret(TextDocument document, int offset) {
         int firstLine;
         int lastLine;
         return FindTableLines(document, offset, out firstLine, out lastLine);
     }
 
-    // Tab/Shift+Tab inside a table are cell navigation: move to the next/previous cell and select
-    // its content, so typing replaces the cell and repeated Tab walks the table. A caret in the
-    // indentation before the first pipe, on a pipe, or anywhere else on a table line enters at the
-    // first cell. The one edit is Tab in the last cell of the table's last row, which appends an
-    // empty row (MarkdownTableCommands.AddRowAtEnd, the row AddRowBelow writes); every other key
-    // only moves the selection, so the table's shape cannot change from these keys. The table only
-    // moves from Ctrl+[ / Ctrl+] and the tool row. At the table's start Shift+Tab has no cell in
-    // that direction: the key stays where its anchor is, and a null answer would let the editor's
-    // TabForward insert a tab or replace text. A pipe row whose table lies past the extent cap is
-    // swallowed for the same reason: a null there would reach that editor edit too.
-    static CommandResult TableTab(TextDocument document, int selectionStart, bool shift) {
+    static CommandResult TableTab(TextDocument document, int selectionStart, bool shift, Func<DocumentLine, int> navigableCells) {
         DocumentLine line = document.GetLineByOffset(selectionStart);
-        // A line inside a fence is literal text, never a row the renderer draws, so Tab keeps
-        // its ordinary meaning there (the same for every verbatim block).
         if (IsVerbatim(document, line)) return null;
         int firstLine;
         int lastLine;
@@ -976,73 +1099,56 @@ internal static class MarkdownStructuralInput {
         bool found = FindTableLines(document, selectionStart, out firstLine, out lastLine, out truncated);
         if (truncated) return TableStay(selectionStart);
         if (!found) return null;
-        return TableCellMove(document, firstLine, lastLine, line, selectionStart - line.Offset, shift, selectionStart, true);
+        return TableCellMove(document, firstLine, lastLine, line, selectionStart, 0, shift, navigableCells);
     }
 
-    // The move itself for one anchor (the caret, or a selection's edge): the column is the
-    // anchor's own column and stayAt is where the key rests when no cell lies in that direction.
-    // allowAppend is the Tab-in-the-last-cell rule: only the caret or a selection inside the
-    // anchor row's last cell may add the row, so an append can never take a selection that
-    // crossed a "|" with it.
-    static CommandResult TableCellMove(TextDocument document, int firstLine, int lastLine, DocumentLine line, int caret, bool shift, int stayAt, bool allowAppend) {
+    static CommandResult TableCellMove(TextDocument document, int firstLine, int lastLine, DocumentLine line,
+        int selectionStart, int selectionLength, bool shift, Func<DocumentLine, int> navigableCells) {
+        int anchor = shift ? selectionStart : selectionStart + selectionLength;
+        int caret = anchor - line.Offset;
+        DocumentLine target = line;
         string text = LineText(document, line);
         List<int[]> cells = RowCells(text);
-        if (cells.Count == 0) return TableStay(stayAt);
-        int column = CellSpanAt(cells, caret);
-        int targetLine = line.LineNumber;
+        int count = NavigableCellCount(line, cells.Count, firstLine, navigableCells);
         int targetColumn;
-        if (column < 0) {
-            // Outside the brackets (the indentation before the leading pipe, a separator pipe,
-            // or past the row's last cell): Tab takes the first cell starting at or after the
-            // caret and Shift+Tab the last one before it, so the key never moves backwards on
-            // its own.
-            targetColumn = CellAtOrAfter(cells, caret);
-            if (shift) targetColumn = CellBefore(cells, caret);
-            if (targetColumn < 0) return TableStay(stayAt);
-        } else {
-            targetColumn = shift ? column - 1 : column + 1;
+        if (line.LineNumber == firstLine + 1) targetColumn = shift ? -1 : count;
+        else {
+            if (count == 0) return TableStay(anchor);
+            int column = CellSpanAt(cells, caret);
+            targetColumn = column >= 0 ? column + (shift ? -1 : 1)
+                : shift ? CellBefore(cells, caret) : CellAtOrAfter(cells, caret);
+            if (column < 0 && targetColumn < 0) return TableStay(anchor);
+            if (shift) targetColumn = Math.Min(targetColumn, count - 1);
         }
-        if (targetColumn < 0) {
-            targetLine = PreviousCellRow(document, firstLine, line.LineNumber, out targetColumn);
-            if (targetLine <= 0) return TableStay(stayAt);
-        } else if (targetColumn >= cells.Count) {
-            // Past the row's last cell the next cell is the next row's first one; the delimiter
-            // row is structure and never a target. At the table's end there is no next row: Tab
-            // appends one empty row and puts the caret in its first cell (Word/Typora), while an
-            // append the table rules refuse stays where the key started. A Shift+Tab move never
-            // reaches this branch (its target is a cell on the same row or above).
-            targetLine = NextCellRow(document, firstLine, lastLine, line.LineNumber, out targetColumn);
-            if (targetLine <= 0) {
-                if (!shift && allowAppend) {
+        if (targetColumn < 0 || targetColumn >= count) {
+            bool append = count > 0 && (selectionLength == 0 ||
+                (selectionStart >= line.Offset + cells[count - 1][0] && selectionStart + selectionLength <= line.Offset + cells[count - 1][1]));
+            for (target = shift ? line.PreviousLine : line.NextLine;
+                 target != null && target.LineNumber >= firstLine && target.LineNumber <= lastLine;
+                 target = shift ? target.PreviousLine : target.NextLine) {
+                text = LineText(document, target);
+                cells = RowCells(text);
+                count = NavigableCellCount(target, cells.Count, firstLine, navigableCells);
+                if (count > 0) break;
+            }
+            if (target == null || target.LineNumber < firstLine || target.LineNumber > lastLine) {
+                if (!shift && append) {
                     CommandResult added = MarkdownTableCommands.AddRowAtEnd(document, line.Offset);
                     if (added != null) return added;
                 }
-                return TableStay(stayAt);
+                return TableStay(anchor);
             }
+            targetColumn = shift ? count - 1 : 0;
         }
-        DocumentLine target = document.GetLineByNumber(targetLine);
-        string targetText = LineText(document, target);
-        List<int[]> targetCells = RowCells(targetText);
-        if (targetColumn < 0 || targetColumn >= targetCells.Count) return TableStay(stayAt);
-        int[] span = CellContent(targetText, targetCells[targetColumn]);
+        int[] span = CellContent(text, cells[targetColumn]);
         CommandResult result = new CommandResult();
         result.SelectionStart = target.Offset + span[0];
         result.SelectionLength = Math.Max(0, span[1] - span[0]);
         return result;
     }
 
-    // A selection inside a table is navigation too, never a text edit: the editor's own Tab
-    // replaces the selected text (and the "|" in it) with one tab, which ends the table. Tab
-    // collapses onto the cell after the selection end and Shift+Tab onto the cell before the
-    // selection start. Both moves, and the row append at the table's end, belong to a selection
-    // that lies inside one table: one that starts or ends outside it (a paragraph above, a line
-    // below), and one whose edge the extent cap cannot place, is swallowed - the key writes
-    // nothing, moves nothing and keeps the selection as it was (swallowed, Sol r2 #4) - so a
-    // selection that crossed the table from outside never edits it, in either view. The append
-    // itself happens only for the caret or a selection inside that row's last cell; Shift+Tab and
-    // an append the table rules refuse rest on the key's own anchor (the selection end for Tab,
-    // the start for Shift+Tab) and write nothing.
-    static CommandResult TableTabFromSelection(TextDocument document, int selectionStart, int selectionLength, bool shift, out bool swallowed) {
+    static CommandResult TableTabFromSelection(TextDocument document, int selectionStart, int selectionLength, bool shift,
+        Func<DocumentLine, int> navigableCells, Func<DocumentLine, bool> isTableHeader, out bool swallowed) {
         swallowed = false;
         int selectionEnd = selectionStart + selectionLength;
         int anchor = shift ? selectionStart : selectionEnd;
@@ -1050,59 +1156,49 @@ internal static class MarkdownStructuralInput {
         int firstLine = 0;
         int lastLine = 0;
         bool truncated = false;
-        // A verbatim block is literal text: its lines are never table rows, so an anchor inside one
-        // has no cell to move to. That skips only the cell move: a table elsewhere in the selection
-        // is still structure, so the coverage check below still swallows the key (otherwise the
-        // editor's own TabForward indents every selected line and breaks the table rows).
         bool anchorVerbatim = IsVerbatim(document, anchorLine);
         if (!anchorVerbatim && FindTableLines(document, anchor, out firstLine, out lastLine, out truncated)) {
             if (truncated) return SwallowSelection(selectionStart, selectionLength, out swallowed);
             DocumentLine first = document.GetLineByNumber(firstLine);
             DocumentLine last = document.GetLineByNumber(lastLine);
             if (selectionStart < first.Offset || selectionEnd > last.EndOffset) return SwallowSelection(selectionStart, selectionLength, out swallowed);
-            // The cell move answers the direction; at the table's end Tab appends a row and
-            // Shift+Tab, or a Tab whose append was refused, rests on its own anchor (the
-            // selection end for Tab and the selection start for Shift+Tab, like StayTab).
-            bool append = AppendAllowed(document, anchorLine, selectionStart, selectionEnd);
-            return TableCellMove(document, firstLine, lastLine, anchorLine, anchor - anchorLine.Offset, shift, anchor, append);
+            return TableCellMove(document, firstLine, lastLine, anchorLine, selectionStart, selectionLength, shift, navigableCells);
         }
         if (truncated) return SwallowSelection(selectionStart, selectionLength, out swallowed);
-        // The anchor is outside a table, but a table elsewhere in the selection is still
-        // structure: the key writes nothing and keeps the selection.
-        if (!SelectionCoversTable(document, selectionStart, selectionLength)) return null;
+        if (!SelectionCoversTable(document, selectionStart, selectionLength, isTableHeader)) return null;
         return SwallowSelection(selectionStart, selectionLength, out swallowed);
     }
 
-    // The swallowed Tab over a selection that crosses structure: no edit, no move, the selection
-    // kept as it was, and swallowed set so the host returns it untouched.
     static CommandResult SwallowSelection(int selectionStart, int selectionLength, out bool swallowed) {
         swallowed = true;
         return KeepSelection(selectionStart, selectionLength);
     }
 
-    // The caret, or a selection that lies inside one cell, is the "Tab at the end of the last
-    // cell" the append belongs to. A selection that reaches into an earlier cell of the row has
-    // crossed a "|", so adding a row for it would change the table from a selection that also
-    // holds ordinary text: that key only collapses.
-    static bool AppendAllowed(TextDocument document, DocumentLine anchorLine, int selectionStart, int selectionEnd) {
-        if (selectionStart >= selectionEnd) return true;
-        List<int[]> cells = RowCells(LineText(document, anchorLine));
-        if (cells.Count == 0) return false;
-        int[] last = cells[cells.Count - 1];
-        int from = selectionStart - anchorLine.Offset;
-        int to = selectionEnd - anchorLine.Offset;
-        return from >= last[0] && to <= last[1];
+    static int NavigableCellCount(DocumentLine row, int count, int firstLine, Func<DocumentLine, int> navigableCells) {
+        if (row.LineNumber == firstLine + 1) return 0;
+        int limit = navigableCells == null ? -1 : navigableCells(row);
+        return limit < 0 ? count : Math.Min(count, limit);
     }
 
-    // True when a table lies inside the selection even though both endpoints are outside it.
-    // The two endpoints are answered by the table rule itself, so a selection that starts in the
-    // middle of a table's row still covers that table; between them only a header line has to be
-    // found, because every row of a table sits at or below its header. That is two line reads per
-    // line and no table scan. A selection longer than SelectionScanLimit lines, and an edge the
-    // extent cap cannot place, are reported as covering a table: the key is then swallowed
-    // instead of reaching the editor's own TabForward, which is the safe answer when the scan
-    // cannot decide.
-    static bool SelectionCoversTable(TextDocument document, int selectionStart, int selectionLength) {
+    static bool LooksLikeTableDelimiterRow(TextDocument document, DocumentLine line) {
+        if (line == null || line.Length == 0 || line.Length > MarkdownLivePreview.ParseLimit) return false;
+        int offset = line.Offset, len = line.Length, i = 0;
+        while (i < len) {
+            char c = document.GetCharAt(offset + i);
+            if (c == ' ' || c == '\t' || c == '>') { i++; continue; }
+            break;
+        }
+        bool hasDash = false;
+        for (; i < len; i++) {
+            char c = document.GetCharAt(offset + i);
+            if (c == '-') { hasDash = true; continue; }
+            if (c == ' ' || c == '\t' || c == '|' || c == ':') continue;
+            return false;
+        }
+        return hasDash;
+    }
+
+    static bool SelectionCoversTable(TextDocument document, int selectionStart, int selectionLength, Func<DocumentLine, bool> isTableHeader) {
         int selectionEnd = selectionStart + selectionLength;
         int firstLine;
         int lastLine;
@@ -1115,77 +1211,42 @@ internal static class MarkdownStructuralInput {
         }
         DocumentLine first = document.GetLineByOffset(selectionStart);
         DocumentLine last = document.GetLineByOffset(Math.Max(selectionStart, selectionEnd - 1));
-        int scanned = 0;
-        for (DocumentLine current = first.NextLine; current != null && current.LineNumber < last.LineNumber; current = current.NextLine) {
-            if (scanned >= SelectionScanLimit) return true;
-            scanned++;
-            // A header-looking pair inside a verbatim block is sample text, not a table.
-            if (MarkdownTableCommands.IsHeaderRow(document, current) && !IsVerbatim(document, current)) return true;
+        if (first.LineNumber + 1 >= last.LineNumber) return false;
+        int pos = first.NextLine.Offset;
+        int limit = last.Offset;
+        while (pos < limit) {
+            int pipe = document.IndexOf('|', pos, limit - pos);
+            if (pipe < 0) return false;
+            DocumentLine current = document.GetLineByOffset(pipe);
+            DocumentLine next = current.NextLine;
+            if (next != null && LooksLikeTableDelimiterRow(document, next)) {
+                if (isTableHeader != null ? isTableHeader(current) : MarkdownTableCommands.IsHeaderRow(document, current))
+                    return true;
+            }
+            pos = current.EndOffset + current.DelimiterLength;
         }
         return false;
     }
 
-    // No cell lies past the table's last cell (Shift+Tab at an end, or a Tab whose append was
-    // refused): the key stays at the caret with no edits, so the editor's own TabForward never
-    // inserts a tab or replaces the cell the previous Tab selected.
     static CommandResult TableStay(int caret) {
         return StayAt(caret);
     }
 
-    // Column whose cell bracket holds the column, or -1 when the caret is outside every cell
-    // (the indentation before the leading pipe, or on a pipe).
     static int CellSpanAt(List<int[]> cells, int column) {
         for (int i = 0; i < cells.Count; i++) if (column >= cells[i][0] && column <= cells[i][1]) return i;
         return -1;
     }
 
-    // First cell that starts at or after the caret, or -1.
     static int CellAtOrAfter(List<int[]> cells, int column) {
         for (int i = 0; i < cells.Count; i++) if (cells[i][0] >= column) return i;
         return -1;
     }
 
-    // Last cell that ends before the caret, or -1.
     static int CellBefore(List<int[]> cells, int column) {
         for (int i = cells.Count - 1; i >= 0; i--) if (cells[i][1] <= column) return i;
         return -1;
     }
 
-    // Last cell of the closest row above that has cells. The delimiter row is structure and is
-    // stepped over, never selected; returns 0 when there is none in this table.
-    static int PreviousCellRow(TextDocument document, int firstLine, int fromLine, out int column) {
-        column = 0;
-        DocumentLine current = document.GetLineByNumber(fromLine).PreviousLine;
-        while (current != null && current.LineNumber >= firstLine) {
-            if (current.LineNumber == firstLine + 1) { current = current.PreviousLine; continue; }
-            List<int[]> cells = RowCells(LineText(document, current));
-            if (cells.Count > 0) { column = cells.Count - 1; return current.LineNumber; }
-            current = current.PreviousLine;
-        }
-        return 0;
-    }
-
-    // First cell of the closest row below that has cells. The delimiter row is structure and is
-    // stepped over, never selected; returns 0 when there is none in this table.
-    static int NextCellRow(TextDocument document, int firstLine, int lastLine, int fromLine, out int column) {
-        column = 0;
-        DocumentLine current = document.GetLineByNumber(fromLine).NextLine;
-        while (current != null && current.LineNumber <= lastLine) {
-            if (current.LineNumber == firstLine + 1) { current = current.NextLine; continue; }
-            List<int[]> cells = RowCells(LineText(document, current));
-            if (cells.Count > 0) return current.LineNumber;
-            current = current.NextLine;
-        }
-        return 0;
-    }
-
-    // Cell brackets of one row, as the renderer and MarkdownTableCommands read the same row:
-    // MarkdownLivePreview.SplitCells (which MarkdownTableCommands.CellsAt also uses) names the
-    // cells, so a pipe escaped as "\|" is cell text (while any unescaped pipe splits a cell even
-    // inside a `code` span) and a row's leading or trailing pipe owns no cell. Around each cell only its padding and the one
-    // separator pipe are widened back into the bracket, so the gap scan needs no pipe rules of
-    // its own: a caret in a cell's padding stays that cell's (the bracket begins after the pipe
-    // in front of it and ends at the pipe behind it), and a trailing pipe leaves no empty slot.
     static List<int[]> RowCells(string text) {
         List<int[]> cells = new List<int[]>();
         List<MarkdownLivePreview.Cell> spans = MarkdownLivePreview.SplitCells(text);
@@ -1197,10 +1258,6 @@ internal static class MarkdownStructuralInput {
         return cells;
     }
 
-    // Cell content span (trimmed of the padding spaces) used as the new selection. A cell that
-    // holds nothing but padding answers its own caret stop instead (MarkdownTableCommands
-    // .EmptyCellStop), so the next typed character lands between the cell's two padding spaces
-    // ("|  |" becomes "| x |"), the same spot an add-row or a click leaves the caret on.
     static int[] CellContent(string text, int[] cell) {
         int[] span = TrimSpan(text, cell[0], cell[1]);
         if (span[0] != span[1]) return span;
@@ -1214,123 +1271,22 @@ internal static class MarkdownStructuralInput {
         return new int[] { start, end };
     }
 
-    // One indent unit off every line: a table inside a list item loses the item's continuation
-    // indent, so the list ends there and the table becomes a top-level block. The item's own
-    // blank continuation line right under the table goes with it (that is what "ends the list"
-    // means in the source), so outdent and indent stay exact inverses. Lines with no indent are
-    // left alone; a table that is not indented is not moved (null), so the host can leave the
-    // key/button to its other meaning.
-    internal static CommandResult OutdentTable(TextDocument document, int selectionStart, int selectionLength) {
-        if (!Validate(document, selectionStart, selectionLength)) return null;
-        int firstLine;
-        int lastLine;
-        if (!FindTableLines(document, selectionStart, out firstLine, out lastLine)) return null;
-        if (TouchesFenceAt(document, firstLine)) return null;
-        CommandResult result = new CommandResult();
-        for (int number = firstLine; number <= lastLine; number++) {
-            DocumentLine line = document.GetLineByNumber(number);
-            string text = LineText(document, line);
-            int remove = IndentRemoveLength(text, LeadingIndent(text));
-            if (remove > 0) result.Add(line.Offset, remove, string.Empty);
-        }
-        if (result.Edits.Count == 0) return null;
-        // The item's own continuation line right under the table ends the list with it, so the
-        // outdent and the indent stay exact inverses (one blank line, not a whole run).
-        DocumentLine next = document.GetLineByNumber(lastLine).NextLine;
-        if (next != null && IsBlankText(LineText(document, next))) {
-            string text = LineText(document, next);
-            int remove = IndentRemoveLength(text, LeadingIndent(text));
-            if (remove > 0) result.Add(next.Offset, remove, string.Empty);
-        }
-        MapSelection(result, selectionStart, selectionStart + selectionLength);
-        return result;
-    }
-
-    // One indent unit before every line, so the table joins the list item directly above it.
-    // Without a list directly above there is nothing to indent under, so the command declines.
-    // A table that already sits at the level of that item's content indent has nowhere deeper to
-    // go: a second unit would turn it into an indented code block, so this is a no-op (the basic
-    // view's RichTableIndent declines for the same reason). A blank line directly under the table
-    // joins the item as well, which keeps the outdent and the indent exact inverses of each other.
-    internal static CommandResult IndentTable(TextDocument document, int selectionStart, int selectionLength) {
-        if (!Validate(document, selectionStart, selectionLength)) return null;
-        int firstLine;
-        int lastLine;
-        if (!FindTableLines(document, selectionStart, out firstLine, out lastLine)) return null;
-        if (TouchesFenceAt(document, firstLine)) return null;
-        DocumentLine above = AboveTable(document, firstLine);
-        if (above == null || !ParseSlots(LineText(document, above)).HasList) return null;
-        // The deepest indent a list item above can own: its own list indentation plus one unit
-        // (the item's content indent). A table already there is inside the item; a second unit
-        // would turn it into an indented code block, so the command declines.
-        string aboveText = LineText(document, above);
-        LineSlots aboveSlots = ParseSlots(aboveText);
-        int itemIndent = aboveSlots.ListStart;
-        int contentIndent = itemIndent + IndentUnit(aboveText, aboveSlots.IndentEnd).Length;
-        if (LeadingIndent(LineText(document, document.GetLineByNumber(firstLine))) >= contentIndent) return null;
-        CommandResult result = new CommandResult();
-        for (int number = firstLine; number <= lastLine; number++) {
-            DocumentLine line = document.GetLineByNumber(number);
-            string text = LineText(document, line);
-            result.Add(line.Offset, 0, IndentUnit(text, LeadingIndent(text)));
-        }
-        // The item's own blank continuation line under the table joins it too, so indent is an
-        // exact inverse of outdent. A completely empty line stays empty: indenting it only left
-        // trailing whitespace behind (the outdent then removed it again), and an empty line is a
-        // continuation line of the item either way. The document's own final empty line (the
-        // newline that ends the last table row) keeps no indent either.
-        DocumentLine next = document.GetLineByNumber(lastLine).NextLine;
-        if (next != null && next.Length > 0 && IsBlankText(LineText(document, next)) && LeadingIndent(LineText(document, next)) == 0) {
-            result.Add(next.Offset, 0, IndentUnit(LineText(document, next), 0));
-        }
-        MapSelection(result, selectionStart, selectionStart + selectionLength);
-        return result;
-    }
-
     static bool IsBlankText(string text) {
         for (int i = 0; i < text.Length; i++) if (text[i] != ' ' && text[i] != '\t') return false;
         return true;
     }
 
-    static int LeadingIndent(string text) {
-        int i = 0;
-        while (i < text.Length && (text[i] == ' ' || text[i] == '\t')) i++;
-        return i;
-    }
-
-    // Nearest non-blank line above the table, at most NeighbourLimit lines away.
-    static DocumentLine AboveTable(TextDocument document, int firstLine) {
-        DocumentLine previous = document.GetLineByNumber(firstLine).PreviousLine;
-        int scanned = 0;
-        while (previous != null && scanned < NeighbourLimit) {
-            if (LineText(document, previous).Trim().Length > 0) return previous;
-            previous = previous.PreviousLine;
-            scanned++;
-        }
-        return null;
-    }
-
-    // A pipe row inside a verbatim block is literal text, not a table.
-    static bool TouchesFenceAt(TextDocument document, int lineNumber) {
-        return IsVerbatim(document, document.GetLineByNumber(lineNumber));
-    }
     #endregion
 
     #region Backspace
-    static bool FindQuoteLevelEnd(string text, LineSlots slots, int column, out int levelStart, out int levelEnd) {
-        levelStart = 0;
-        levelEnd = 0;
-        int i = slots.IndentEnd;
-        while (i < slots.QuoteEnd) {
-            int start = i;
-            i++;
-            if (i < slots.QuoteEnd && IsSpaceOrTab(text[i])) i++;
-            if (i == column) {
-                levelStart = start;
-                levelEnd = i;
-                return true;
-            }
+    static bool FindQuoteLevelEnd(LineSlots slots, int column, out int levelStart, out int levelEnd) {
+        for (int i = 0; i < slots.Quote.Depth; i++) {
+            if (slots.Quote.MarkerEnd(i) != column) continue;
+            levelStart = slots.Quote.MarkerStart(i);
+            levelEnd = column;
+            return true;
         }
+        levelStart = levelEnd = 0;
         return false;
     }
 
@@ -1343,27 +1299,22 @@ internal static class MarkdownStructuralInput {
         DocumentLine line = document.GetLineByOffset(caretOffset);
         int column = caretOffset - line.Offset;
         string text = LineText(document, line);
-        // F1: a fence line is structure, like a table row (Basic view only; Live / 원문 edit raw source).
-        // Backspace at its edge would join it with a neighbour or shorten its marker run. A fence
-        // pair is one unit (11-06 user: the closing ``` must be deletable): the key takes the
-        // block's two fence lines and keeps every other line as plain text, the same change the
-        // toolbar code button makes. A fence still being typed (no closer) has no pair, so
-        // DeleteFenceBlock answers null and the ordinary character delete runs there.
         MarkdownLivePreview.LineBlockInfo lineInfo = MarkdownLivePreview.ContainerBlockAt(document, line, MarkdownLivePreview.CommandBlockScanLimit);
-        if (pairFences && FenceBoundaryBackspace(document, line, lineInfo, text, column)) return MarkdownCommands.DeleteFenceBlock(document, caretOffset, false);
+        DocumentLine fence = pairFences ? BackspaceFenceLine(document, line, lineInfo, text, column) : null;
+        if (fence != null) return MarkdownCommands.DeleteFenceBlockAtLine(document, fence, caretOffset);
         if (!lineInfo.StateKnown || lineInfo.IsVerbatim) return null;
         LineSlots slots = ParseSlots(text);
 
-        // B1: right after the marker (or task box). The indentation stays.
         if (slots.HasList && column == slots.ListEnd) {
             CommandResult result = new CommandResult();
             result.Add(line.Offset + slots.ListStart, slots.ListEnd - slots.ListStart, string.Empty);
             result.SelectionStart = line.Offset + slots.ListStart;
             result.SelectionLength = 0;
+            MarkdownCommands.GuardSetextAfterEdits(document, result, true);
+            result.SortEdits();
             return result;
         }
 
-        // B2: right after the indentation of a line without a list marker.
         if (!slots.HasList && column == slots.IndentEnd && slots.IndentEnd > 0) {
             int remove = IndentRemoveLength(text, slots.IndentEnd);
             if (remove <= 0) return null;
@@ -1371,27 +1322,25 @@ internal static class MarkdownStructuralInput {
             result.Add(line.Offset, remove, string.Empty);
             result.SelectionStart = caretOffset - remove;
             result.SelectionLength = 0;
+            MarkdownCommands.GuardSetextAfterEdits(document, result, true);
+            result.SortEdits();
             return result;
         }
 
-        // B3: right after one quote level.
         int levelStart;
         int levelEnd;
-        if (FindQuoteLevelEnd(text, slots, column, out levelStart, out levelEnd)) {
+        if (FindQuoteLevelEnd(slots, column, out levelStart, out levelEnd)) {
             CommandResult result = new CommandResult();
             result.Add(line.Offset + levelStart, levelEnd - levelStart, string.Empty);
             result.SelectionStart = line.Offset + levelStart;
             result.SelectionLength = 0;
+            MarkdownCommands.GuardSetextAfterEdits(document, result, true);
+            result.SortEdits();
             return result;
         }
         return null;
     }
 
-    // Delete at the end of an ordered item, or Backspace at the start of the line below it, takes the line break between the
-    // two lines, and the ordered items that follow keep counting from this item (the same renumbering Enter writes, AddRenumber):
-    // the line that joined is no longer an item, and a blank or plain line that kept two runs apart is gone, so a run "2, 3" that
-    // now meets "2" reads "2, 3, 4" and a run that lost an item closes its gap. Null when the key is not that join or nothing after
-    // the item needs a new number; the editor's own delete then runs as before.
     internal static CommandResult JoinOrdered(TextDocument document, int caretOffset, bool back) {
         if (!Validate(document, caretOffset, 0)) return null;
         DocumentLine caretLine = document.GetLineByOffset(caretOffset);
@@ -1410,12 +1359,17 @@ internal static class MarkdownStructuralInput {
         string upperText = LineText(document, upper);
         LineSlots slots = ParseSlots(upperText);
         if (!slots.HasList || slots.Kind != ListKind.Number) return null;
-        if (IsFenceLine(document, upper) || IsFenceLine(document, lower) || IsVerbatim(document, upper)) return null;
-        int number;
-        if (!Int32.TryParse(upperText.Substring(slots.ListStart, slots.NumberLength), NumberStyles.None, CultureInfo.InvariantCulture, out number)) return null;
+        if (IsVerbatim(document, upper)) return null;
+        MarkdownLivePreview.LineBlockInfo lowerBlock = MarkdownLivePreview.ContainerBlockAt(document, lower, MarkdownLivePreview.CommandBlockScanLimit);
+        if (!lowerBlock.StateKnown || lowerBlock.IsFenceLine) return null;
+        if (lowerBlock.IsVerbatim) return StayAt(caretOffset);
+        LineSlots lowerSlots = ParseSlots(LineText(document, lower));
+        if (lowerSlots.HasList && lowerSlots.ListStart == slots.ListStart &&
+            !SameListKind(slots, lowerSlots)) return null;
+        int number = ListNumber(upperText, slots);
         CommandResult result = new CommandResult();
         result.Add(upper.EndOffset, upper.DelimiterLength, string.Empty);
-        AddRenumber(document, result, lower.NextLine, upperText.Substring(0, slots.ListStart), number + 1);
+        RenumberAfter(document, result, lower, upperText.Substring(0, slots.ListStart), number + 1, 0, 0, slots.OrderedSeparator);
         if (result.Edits.Count < 2) return null;
         result.SortEdits();
         result.SelectionStart = back ? caretOffset - upper.DelimiterLength : caretOffset;
@@ -1423,32 +1377,17 @@ internal static class MarkdownStructuralInput {
         return result;
     }
 
-    // True when Backspace at this column would join a fence line with the line next to it, or
-    // delete one of the fence's own marker characters. A blank line may still be joined: the
-    // fence line keeps its text and its tail, so the block does not change.
-    static bool FenceBoundaryBackspace(TextDocument document, DocumentLine line, MarkdownLivePreview.LineBlockInfo lineInfo, string text, int column) {
+    static DocumentLine BackspaceFenceLine(TextDocument document, DocumentLine line, MarkdownLivePreview.LineBlockInfo lineInfo, string text, int column) {
         if (column == 0) {
             DocumentLine previous = line.PreviousLine;
-            if (previous == null) return false;
-            // Joining text into a fence line puts it after the marker run: a closing fence stops
-            // closing and an opening fence turns the first code line into its info string.
-            if (IsFenceLine(document, previous)) return HasVisibleChar(text);
-            // A fence line needs its run at the start of the line; joining it onto a non-empty
-            // line moves the run into the middle. An empty line before it adds nothing, so that
-            // blank line can still be joined away.
-            if (lineInfo.IsFenceLine) return previous.Length > 0;
-            return false;
+            if (previous == null) return null;
+            if (IsFenceLine(document, previous)) return HasVisibleChar(text) ? previous : null;
+            return lineInfo.IsFenceLine && previous.Length > 0 ? line : null;
         }
-        if (!lineInfo.IsFenceLine) return false;
-        char character;
-        int length;
-        bool tailBlank;
-        if (!MarkdownLivePreview.TryReadFence(text, out character, out length, out tailBlank)) return false;
-        int runStart = 0;
-        while (runStart < text.Length && text[runStart] == ' ') runStart++;
-        // Backspace deletes the character just before the caret; a marker character there would
-        // shorten the run that makes the line a fence.
-        return column > runStart && column <= runStart + length;
+        if (!lineInfo.IsFenceLine) return null;
+        int runStart, length;
+        if (!MarkdownLivePreview.TryReadFence(document, line, out runStart, out length)) return null;
+        return column > runStart && column <= runStart + length ? line : null;
     }
 
     static bool HasVisibleChar(string text) {
@@ -1456,28 +1395,31 @@ internal static class MarkdownStructuralInput {
         return false;
     }
 
-    // F2 (Delete): true when forward-deleting at this caret would join a fence line with the next
-    // one or remove one of its marker characters - the other direction of the Backspace rule
-    // above. The host's Delete key asks this and then takes the block's fence pair away
-    // (MarkdownCommands.DeleteFenceBlock). Joining a blank neighbour changes nothing about a
-    // fence, so that Delete stays ordinary, like the blank join of Backspace. Only the caret line
-    // and its neighbour are read, and a long marker run is read no further than the answer needs.
     internal static bool DeleteAtFenceBoundary(TextDocument document, int caretOffset) {
         return DeleteAtFenceBoundary(document, caretOffset, MarkdownLivePreview.IsBasicView(document));
     }
 
     internal static bool DeleteAtFenceBoundary(TextDocument document, int caretOffset, bool pairFences) {
-        if (!pairFences || document == null || caretOffset < 0 || caretOffset > document.TextLength) return false;
+        return pairFences && ForwardDeleteFenceLine(document, caretOffset) != null;
+    }
+
+    internal static CommandResult DeleteFenceForward(TextDocument document, int caretOffset, bool pairFences) {
+        DocumentLine fence = pairFences ? ForwardDeleteFenceLine(document, caretOffset) : null;
+        return fence == null ? null : MarkdownCommands.DeleteFenceBlockAtLine(document, fence, caretOffset);
+    }
+
+    static DocumentLine ForwardDeleteFenceLine(TextDocument document, int caretOffset) {
+        if (!Validate(document, caretOffset, 0)) return null;
         DocumentLine line = document.GetLineByOffset(caretOffset);
         int column = caretOffset - line.Offset;
         int start;
         int end;
-        if (FenceRun(document, line, column, out start, out end) && IsFenceLine(document, line)) {
-            if (column >= start && column < end) return true;
-            return line.NextLine != null && column >= line.Length && LineHasVisibleChar(document, line.NextLine);
+        if (FenceRun(document, line, out start, out end)) {
+            if (column >= start && column < end) return line;
+            return line.NextLine != null && column >= line.Length && LineHasVisibleChar(document, line.NextLine) ? line : null;
         }
         DocumentLine next = line.NextLine;
-        return next != null && column >= line.Length && line.Length > 0 && FenceRun(document, next, 0, out start, out end) && IsFenceLine(document, next);
+        return next != null && column >= line.Length && line.Length > 0 && FenceRun(document, next, out start, out end) ? next : null;
     }
 
     static bool LineHasVisibleChar(TextDocument document, DocumentLine line) {
@@ -1488,28 +1430,13 @@ internal static class MarkdownStructuralInput {
         return false;
     }
 
-    // A fence line's leading marker run as line columns [start, end). The run is read only as far
-    // as the answer needs it: three markers prove the line is a fence, and one marker past
-    // `column` proves the caret is inside the run.
-    static bool FenceRun(TextDocument document, DocumentLine line, int column, out int start, out int end) {
-        start = -1;
-        end = -1;
-        int at = line.Offset;
-        int spaces = 0;
-        while (at < line.EndOffset && spaces < 3 && document.GetCharAt(at) == ' ') { at++; spaces++; }
-        if (at >= line.EndOffset) return false;
-        char c = document.GetCharAt(at);
-        if (c != '`' && c != '~') return false;
-        int run = 0;
-        int limit = Math.Max(3, column - (at - line.Offset) + 1);
-        while (at < line.EndOffset && run < limit && document.GetCharAt(at) == c) { at++; run++; }
-        if (run < 3) return false;
-        start = at - run - line.Offset;
-        end = at - line.Offset;
-        return true;
+    static bool FenceRun(TextDocument document, DocumentLine line, out int start, out int end) {
+        int length;
+        bool found = MarkdownLivePreview.TryReadFence(document, line, out start, out length);
+        end = found ? start + length : -1;
+        return found && IsFenceLine(document, line);
     }
 
-    // A no-edit result that keeps the caret: the host swallows the key instead of editing.
     static CommandResult StayAt(int caret) {
         CommandResult stay = new CommandResult();
         stay.SelectionStart = caret;
@@ -1517,7 +1444,6 @@ internal static class MarkdownStructuralInput {
         return stay;
     }
 
-    // A no-edit result that keeps the whole selection (the swallowed key over structure).
     static CommandResult KeepSelection(int selectionStart, int selectionLength) {
         CommandResult kept = new CommandResult();
         kept.SelectionStart = selectionStart;

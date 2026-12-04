@@ -252,8 +252,12 @@ static class UpdateCheckProbe {
         SourceEditor editor=Field<SourceEditor>(window,"source");
         editor.Select(5,0);editor.Focus();Pump();
         int caretBefore=editor.CaretIndex;object focusBefore=Focused();
+        window.ToolbarLanguage("en");Pump();
+        Check("BH-15 open strip re-translates message, details and skip box",window.UpdateStripText=="Version "+Newer()+" is available.  Details"&&window.UpdateStripLinkCount==1&&window.UpdateStripSkipText=="Skip this version",window.UpdateStripText);
         offerCalls=0;nextOpen=true;
-        window.ClickUpdateStripDetails();Pump();
+        try{window.ClickUpdateStripDetails();Pump();}
+        finally{window.ToolbarLanguage("ko");Pump();}
+        Check("BH-15 open strip switches back without losing the link",window.UpdateStripText=="새 버전("+Newer()+")이 나왔습니다.  자세히"&&window.UpdateStripLinkCount==1,window.UpdateStripText);
         Check("e3 details opens the dialog once",offerCalls==1,"offer="+offerCalls);
         Check("e3 dialog gets the version and the release link",lastOfferVersion==Newer().ToString()&&lastOfferUrl=="https://github.com/Lahai-Roi/MDNote/releases/tag/v"+Newer(),lastOfferVersion+" "+lastOfferUrl);
         Check("e3 release page button opens the link",opened.Count==1&&opened[0]==lastOfferUrl,String.Join(",",opened.ToArray()));
@@ -319,6 +323,22 @@ static class UpdateCheckProbe {
         noticeCalls=0;jsonFactory=delegate{throw new InvalidOperationException("offline");};
         target=UpdateChecker.Completed+1;UpdateChecker.Run(window);WaitDone(target);
         Check("e5 failure: notice",noticeCalls==1&&offerCalls==0,"notice="+noticeCalls);
+        // R40-06: manual click during an in-flight auto check promotes delivery to manual
+        UpdateChecker.ResetForProbe();
+        MainWindow.autoUpdateCheck=true;MainWindow.updateCheckedDate=Yesterday();MainWindow.skippedUpdateVersion="";
+        window.HideUpdateStrip();jsonCalls=0;offerCalls=0;noticeCalls=0;
+        var started=new System.Threading.ManualResetEventSlim(false);
+        var release=new System.Threading.ManualResetEventSlim(false);
+        jsonFactory=delegate{started.Set();release.Wait(5000);return Json(Cur());};
+        target=UpdateChecker.Completed+1;
+        UpdateChecker.ScheduleAuto(window);
+        DateTime waitStart=DateTime.UtcNow;
+        while(!started.IsSet&&(DateTime.UtcNow-waitStart).TotalSeconds<5){Pump();System.Threading.Thread.Sleep(10);}
+        UpdateChecker.Run(window);
+        release.Set();
+        WaitDone(target);
+        started.Dispose();release.Dispose();
+        Check("R40-06 manual check during in-flight auto check delivers manual notice",noticeCalls==1&&offerCalls==0&&!window.UpdateStripVisible,"notice="+noticeCalls+" offer="+offerCalls+" strip="+window.UpdateStripVisible);
     }
     static void CaseOffFailureUpToDate(MainWindow window){
         bool done=AutoRun(window,Yesterday(),false,"",delegate{return Json(Newer());});
@@ -378,6 +398,11 @@ static class UpdateCheckProbe {
         // a stored choice: both values are written and read back
         var on=new ViewPreferences {AutoUpdateChoice=true};var off=new ViewPreferences {AutoUpdateChoice=false};
         Check("f on is stored too",on.Serialize().IndexOf("autoUpdateCheck=\"true\"")>=0&&off.Serialize().IndexOf("autoUpdateCheck=\"false\"")>=0,"");
+        MainWindow.autoUpdateChoice=null;installerValue=1;
+        try{
+            UpdateChecker.PortableHook=delegate{return true;};
+            Check("R40-05 USB portable ignores installer auto-update value",!MainWindow.autoUpdateCheck,"");
+        }finally{UpdateChecker.PortableHook=null;}
         installerValue=null;
     }
     static void CaseFirstWindowOnly(MainWindow first,MainWindow second){

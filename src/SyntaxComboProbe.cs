@@ -64,6 +64,7 @@ internal static class SyntaxComboProbe {
             OverlapCases(window, check);
             CellPasteCase(window, check);
             ReviewCases(window, check);
+            GuardedImeCommitCases(window, check);
             ReviewSpaceCommitCases(window, check);
             ShownCases(window, check);
         } catch (Exception ex) {
@@ -1187,6 +1188,74 @@ internal static class SyntaxComboProbe {
         }
     }
 
+    static void GuardedImeCommitCases(MainWindow window, Action<string,bool,string> check) {
+        const string table="| a | b |\n| --- | --- |\n| c |d|";
+        const string clause="한|\n글\\", escaped="한\\|<br>글\\\\";
+        foreach(string route in new[]{"normal","redirected","late"}) {
+            Load(window,table);
+            var editor=Source(window);
+            int at=table.Length-1;
+            editor.Select(at,0);Pump();
+            bool handled=DeliverGuardedImeCommit(editor,at,route,clause);
+            int caret=editor.CaretOffset;
+            check("IME "+route+" escapes table pipe, line break, and trailing backslash",handled&&
+                editor.Document.Text==table.Insert(at,escaped)&&caret==at+escaped.Length,
+                "text=["+Flat(editor.Document.Text)+"], caret="+caret);
+            Undo(window);
+            check("IME "+route+" guarded table edit undoes in one step",editor.Document.Text==table,"text=["+Flat(editor.Document.Text)+"]");
+        }
+        foreach(string route in new[]{"redirected","late"}) {
+            foreach(bool above in new[]{false,true}) {
+                string seed=above?"before\n\n\n"+table+"\nafter":table+"\n\nafter";
+                Load(window,seed);
+                var editor=Source(window);
+                int at=above?"before\n\n".Length:table.Length+1;
+                editor.Select(at,0);Pump();
+                bool handled=DeliverGuardedImeCommit(editor,at,route,"한","글");
+                string wanted=seed.Insert(at,above?"한글\n":"\n한글");
+                check("IME "+route+" split commit preserves the gap "+(above?"above":"below"),handled&&
+                    editor.Document.Text==wanted&&editor.CaretOffset==at+(above?2:3),"text=["+Flat(editor.Document.Text)+"], caret="+editor.CaretOffset);
+            }
+            const string fence="```\nx\n```\nafter";
+            Load(window,fence);
+            var fenceEditor=Source(window);
+            fenceEditor.Select(fence.Length,0);Pump();
+            int fenceAt=fenceEditor.Document.GetLineByNumber(3).Offset;
+            bool routed=DeliverGuardedImeCommit(fenceEditor,fenceAt,route,"한");
+            check("IME "+route+" leaves the hidden fence intact and preserves the moved caret",routed&&
+                fenceEditor.Document.Text=="```\nx한\n```\nafter"&&fenceEditor.CaretOffset==fence.Length+1,
+                "text=["+Flat(fenceEditor.Document.Text)+"], caret="+fenceEditor.CaretOffset);
+            fenceEditor.IsReadOnly=true;
+            try {
+                string before=fenceEditor.Document.Text;
+                int priorCaret=fenceEditor.CaretOffset;
+                bool consumed=DeliverGuardedImeCommit(fenceEditor,priorCaret,route,"한");
+                check("IME "+route+" consumes the result without changing read-only text",consumed&&
+                    fenceEditor.Document.Text==before&&fenceEditor.CaretOffset==priorCaret,"text=["+Flat(fenceEditor.Document.Text)+"]");
+            } finally { fenceEditor.IsReadOnly=false; }
+        }
+    }
+    static bool DeliverGuardedImeCommit(SourceEditor editor,int at,string route,params string[] parts) {
+        bool late=route=="late";
+        if(late)Keyboard.ClearFocus();
+        int length=0;
+        foreach(string part in parts)length+=part.Length;
+        if(parts.Length>1)editor.SimulateImeComposition();
+        editor.SimulateImeCommit(length);
+        if(route!="normal") {
+            typeof(SourceEditor).GetField("imeCommitTarget",Members).SetValue(editor,at);
+            typeof(SourceEditor).GetField("imeCommitTargetDocument",Members).SetValue(editor,editor.Document);
+            typeof(SourceEditor).GetField("imeCommitTargetTick",Members).SetValue(editor,Environment.TickCount);
+        }
+        bool handled=true;
+        try {
+            foreach(string part in parts) {
+                if(late)handled=editor.AcceptLateImeCommit(part)&&handled;
+                else editor.TextArea.PerformTextInput(part);
+            }
+            return handled&&!editor.ImeBusy&&!editor.Document.IsInUpdate;
+        } finally { editor.ResetCompositionSimulation();Pump(); }
+    }
     // Review X8: each closing-edge move is one app-history action, and commits which arrive
     // before the preview's TextEntering handler must take the same pending space inside.
     static void ReviewSpaceCommitCases(MainWindow window, Action<string,bool,string> check) {

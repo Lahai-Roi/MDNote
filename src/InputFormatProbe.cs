@@ -144,6 +144,9 @@ internal static class InputFormatProbeRunner {
             VerifyOverlapFormatting(window,check);
             VerifyHighlightToggles(window,check);
             VerifyFenceDeletes(window,check);
+            VerifyBasicLineJoinDeletes(window,check);
+            VerifySharedKeyPlans(window,check);
+            VerifyStructureGateMatrix(window,check);
             // The picker polling and save-dialog ownership checks do not use the removed rich
             // surface; the source-only window still runs their product paths.
             VerifyPickerTimer(window,check);VerifySaveDialog(window,check);
@@ -887,8 +890,9 @@ internal static class InputFormatProbeRunner {
                 string s1Back=editor.Document.Text;
                 Reset(window,doc);editor.Select(deStart,closeStart-deStart);Pump();FenceProbeCut(window);
                 string s1Cut=editor.Document.Text;
-                check("basic fence: selection joining text onto closer removes both fences",
-                    s1Del=="coafter"&&s1Back=="coafter"&&s1Cut=="coafter",
+                string s1Want="```text"+nl+"co"+nl+"```"+nl+"after";
+                check("basic fence: selection ending at closer column 0 keeps both fences",
+                    s1Del==s1Want&&s1Back==s1Want&&s1Cut==s1Want,
                     "del=["+Flat(s1Del)+"] back=["+Flat(s1Back)+"] cut=["+Flat(s1Cut)+"]");
                 // Direct single-fence selection + Cut.
                 Reset(window,doc);editor.Select(deStart,closeStart+3-deStart);Pump();FenceProbeCut(window);
@@ -900,12 +904,12 @@ internal static class InputFormatProbeRunner {
                 // S2: ends at opening fence column 0 with non-empty prefix "bef".
                 string doc="before"+nl+"```text"+nl+"code"+nl+"```"+nl+"after";
                 int openStart=doc.IndexOf("```text",StringComparison.Ordinal);
-                string want="befcode"+nl+"after";
+                string want="bef"+nl+"```text"+nl+"code"+nl+"```"+nl+"after";
                 Reset(window,doc);editor.Select(3,openStart-3);Pump();FenceProbeKey(window,Key.Delete);
                 string s2Del=editor.Document.Text;
                 Reset(window,doc);editor.Select(3,openStart-3);Pump();FenceProbeCut(window);
                 string s2Cut=editor.Document.Text;
-                check("basic fence: selection joining text onto opener removes both fences",
+                check("basic fence: selection ending at opener column 0 keeps the block",
                     s2Del==want&&s2Cut==want,
                     "del=["+Flat(s2Del)+"] cut=["+Flat(s2Cut)+"] want=["+Flat(want)+"]");
             }
@@ -1058,6 +1062,37 @@ internal static class InputFormatProbeRunner {
                     &&pairInfo.StateKnown&&pairInfo.IsFenceOpener&&pairInfo.Fence==MarkdownLivePreview.FenceStatus.Unknown,
                     "tailKnown="+tailInfo.StateKnown+" tailFence="+tailInfo.Fence+" openerFence="+pairInfo.Fence);
             }
+            // R41-01: attached long document (>2000 lines below caret) resolves open/closed fences definitively.
+            {
+                Call(window,"SetLiveMode",false);Pump();
+                var sb=new StringBuilder();
+                sb.Append("```");
+                for(int i=0;i<MarkdownLivePreview.KeystrokeBlockScanLimit+50;i++)sb.Append(nl).Append("line");
+                Reset(window,sb.ToString());
+                var session=Field<MarkdownLivePreview.Session>(window,"livePreview");
+                DocumentLine line1=editor.Document.GetLineByNumber(1);
+                bool unclosedEditable=session!=null&&session.EditableFence(line1);
+                editor.Select(line1.EndOffset,0);Pump();
+                FenceProbeKey(window,Key.Return);
+                bool unclosedClosed=editor.Document.LineCount==MarkdownLivePreview.KeystrokeBlockScanLimit+53
+                    &&editor.Document.GetText(editor.Document.GetLineByNumber(3))=="```";
+                check("R41-01 attached long doc unclosed fence stays editable and Enter closes it",
+                    unclosedEditable&&unclosedClosed,
+                    "editable="+unclosedEditable+" closed="+unclosedClosed+" lines="+editor.Document.LineCount);
+                sb.Append(nl).Append("```");
+                Reset(window,sb.ToString());
+                session=Field<MarkdownLivePreview.Session>(window,"livePreview");
+                line1=editor.Document.GetLineByNumber(1);
+                bool closedNotEditable=session!=null&&!session.EditableFence(line1);
+                int beforeCount=editor.Document.LineCount;
+                editor.Select(line1.EndOffset,0);Pump();
+                FenceProbeKey(window,Key.Return);
+                bool closedNoExtraFence=editor.Document.LineCount==beforeCount+1
+                    &&editor.Document.GetText(editor.Document.GetLineByNumber(2))=="";
+                check("R41-01 attached long doc closed fence stays non-editable and does not auto-close",
+                    closedNotEditable&&closedNoExtraFence,
+                    "notEditable="+closedNotEditable+" noExtra="+closedNoExtraFence);
+            }
             // Live view (HideMarkers = false) edits raw source: Backspace on an empty code-block line
             // deletes only that line break and keeps the closing fence so the rest of the document
             // never turns into code.
@@ -1171,6 +1206,800 @@ internal static class InputFormatProbeRunner {
             Call(window,"SetLiveMode",true);Pump();
         }
     }
+    static void VerifyBasicLineJoinDeletes(MainWindow window,Action<string,bool,string> check){
+        Call(window,"SetLiveMode",false);Pump();
+        try{
+            const string fence="```js\nlet x = 1;\n```", table="| a | b |\n| --- | --- |", front="---\ntitle: a\n---";
+            BasicLineJoinCase(window,check,"Delete before fence removes both fences", "**hello‸**\n"+fence,Key.Delete,false,"**hello**\nlet x = 1;",9);
+            BasicLineJoinCase(window,check,"Backspace after fence removes both fences",fence+"\n**‸hello**",Key.Back,false,"let x = 1;\n**hello**",11);
+            BasicLineJoinCase(window,check,"Backspace refuses front matter join",front+"\n**‸hello**",Key.Back,false,front+"\n**hello**",-1);
+            BasicLineJoinCase(window,check,"Ctrl+Backspace refuses front matter join",front+"\n**‸hello**",Key.Back,true,front+"\n**hello**",-1);
+            BasicLineJoinCase(window,check,"Backspace refuses table delimiter join",table+"\n**‸hello**",Key.Back,false,table+"\n**hello**",-1);
+            BasicLineJoinCase(window,check,"Delete moves to first table cell","**hello‸**\n"+table,Key.Delete,false,"**hello**\n"+table,12);
+            BasicLineJoinCase(window,check,"Ctrl+Delete moves to first table cell","hello‸\n"+table,Key.Delete,true,"hello\n"+table,8);
+            string rows=table+"\n| 1 | 2 |";
+            BasicLineJoinCase(window,check,"Ctrl+Backspace moves to last table cell",rows+"\n‸hello",Key.Back,true,rows+"\nhello",rows.Length-2);
+            const string math="$$\nx^2\n$$";
+            BasicLineJoinCase(window,check,"Backspace refuses math closing join",math+"\n‸결과",Key.Back,false,math+"\n결과",-1);
+            BasicLineJoinCase(window,check,"Ctrl+Backspace refuses math closing join",math+"\n**‸결과**",Key.Back,true,math+"\n**결과**",-1);
+            BasicLineJoinCase(window,check,"Delete refuses math opening join","앞‸\n"+math,Key.Delete,false,"앞\n"+math,-1);
+            BasicLineJoinCase(window,check,"Ctrl+Backspace at document start keeps the formatted word","**‸bold** end",Key.Back,true,"**bold** end",-1);
+            BasicLineJoinCase(window,check,"Ctrl+Delete at document end keeps the formatted word","start **bold‸**",Key.Delete,true,"start **bold**",-1);
+            BasicLineJoinCase(window,check,"Backspace joins ordinary text over hidden markers","prev\n**‸hello**",Key.Back,false,"prev**hello**",4);
+            BasicLineJoinCase(window,check,"Ctrl+Delete joins ordinary text over hidden markers","**hello‸**\r\nnext word",Key.Delete,true,"**hello**next word",9);
+            BasicLineJoinCase(window,check,"Ctrl+Backspace joins only the CRLF","prev word\r\n‸hello",Key.Back,true,"prev wordhello",9);
+            foreach(string block in new[]{"$$x^2$$","<pre>a &lt; b</pre>","***","[TOC]","> [!NOTE]","[ref]: https://example.com"}){
+                foreach(bool word in new[]{false,true}){
+                    BasicLineJoinCase(window,check,"Backspace preserves "+block,block+"\n‸after",Key.Back,word,block+"\nafter",-1);
+                    BasicLineJoinCase(window,check,"Delete preserves "+block,"before‸\n"+block,Key.Delete,word,"before\n"+block,-1);
+                }
+            }
+        }finally{Call(window,"SetLiveMode",true);Pump();}
+    }
+    static void VerifySharedKeyPlans(MainWindow window,Action<string,bool,string> check){
+        var editor=Field<SourceEditor>(window,"source");
+        var oldWriter=MainWindow.CutClipboardWriterHook;
+        bool oldWholeLine=editor.Options.CutCopyWholeLine;
+        var cutKey=new KeyBinding(ApplicationCommands.Cut,Key.F24,ModifierKeys.None);
+        var wordBackKey=new KeyBinding(EditingCommands.DeletePreviousWord,Key.F23,ModifierKeys.None);
+        var wordDeleteKey=new KeyBinding(EditingCommands.DeleteNextWord,Key.F22,ModifierKeys.None);
+        editor.TextArea.InputBindings.Add(cutKey);
+        editor.TextArea.InputBindings.Add(wordBackKey);editor.TextArea.InputBindings.Add(wordDeleteKey);
+        try{
+            editor.Options.CutCopyWholeLine=true;
+            foreach(bool live in new[]{true,false}){
+                Call(window,"SetLiveMode",live);Pump();
+                string mode=live?"live ":"basic ";
+                var session=Field<MarkdownLivePreview.Session>(window,"livePreview");
+                check(mode+"shared key planner attached",session!=null&&session.Options.HideMarkers!=live,"session="+(session!=null));
+                if(session==null)continue;
+                const string fenced="```\nabc\n```";
+                int body=fenced.IndexOf("abc",StringComparison.Ordinal);
+                int writes=0;
+                MainWindow.CutClipboardWriterHook=delegate{writes++;return false;};
+                Reset(window,fenced);editor.Select(body+1,0);Pump();
+                Call(window,"CutFromMenu");Pump();
+                check(mode+"whole-line Cut is atomic if copying fails",writes==1&&editor.Document.Text==fenced,Flat(editor.Document.Text));
+                MainWindow.CutClipboardWriterHook=delegate{writes++;return true;};
+                RaiseProbeKey(editor,Key.F24);
+                string keyCut=editor.Document.Text;
+                Reset(window,fenced);editor.Select(body+1,0);Pump();
+                Call(window,"CutFromMenu");Pump();
+                string expectedCut=live?"```\n```":"```\n\n```";
+                check(mode+"keyboard Cut and menu Cut remove the same line content",
+                    writes==3&&keyCut==expectedCut&&editor.Document.Text==expectedCut,
+                    "key="+Flat(keyCut)+" menu="+Flat(editor.Document.Text)+" writes="+writes);
+
+                foreach(string block in new[]{"$$x^2$$","<pre>a &lt; b</pre>","***","[TOC]","> [!NOTE]","[ref]: https://example.com"}){
+                    if(live&&block.StartsWith("[ref]",StringComparison.Ordinal))continue;
+                    if(!live)foreach(bool back in new[]{false,true})foreach(bool word in new[]{false,true}){
+                        string joinText=back?block+"\nafter":"before\n"+block;
+                        int edge=back?block.Length+1:"before".Length;
+                        Reset(window,joinText);editor.Select(edge,0);Pump();
+                        if(word)RaiseProbeKey(editor,back?Key.F23:Key.F22);else FenceProbeKey(window,back?Key.Back:Key.Delete);
+                        string keyText=editor.Document.Text;
+                        Reset(window,joinText);editor.Select(edge,0);Pump();
+                        (word?(back?EditingCommands.DeletePreviousWord:EditingCommands.DeleteNextWord)
+                            :(back?EditingCommands.Backspace:EditingCommands.Delete)).Execute(null,editor.TextArea);Pump();
+                        check(mode+"block join "+block+" back="+back+" word="+word,
+                            keyText==joinText&&editor.Document.Text==joinText,
+                            "key="+Flat(keyText)+" command="+Flat(editor.Document.Text));
+                    }
+                    string protectedText="before\n"+block+"\nafter";int blockStart="before\n".Length;
+                    Reset(window,protectedText);
+                    int safeEnd=session.ProtectedSelectionEnd(2,blockStart);
+                    int cutWrites=0;MainWindow.CutClipboardWriterHook=delegate{cutWrites++;return true;};
+                    var cutOutcome=session.TryGuardedReplace(blockStart,0,null,MarkdownLivePreview.EditOrigin.Cut);Pump();
+                    check(mode+"protected block selection and whole-line Cut "+block,
+                        safeEnd=="before".Length&&cutOutcome==MarkdownLivePreview.GuardOutcome.Refused&&cutWrites==0&&editor.Document.Text==protectedText,
+                        "safeEnd="+safeEnd+" cut="+cutOutcome+" writes="+cutWrites+" text="+Flat(editor.Document.Text));
+                }
+                MainWindow.CutClipboardWriterHook=delegate{return true;};
+                const string ordered="1. a\n2. b\n3. c";
+                foreach(bool back in new[]{false,true}){
+                    Reset(window,ordered);editor.Select(back?5:4,0);Pump();
+                    FenceProbeKey(window,back?Key.Back:Key.Delete);
+                    string keyDelete=editor.Document.Text;
+                    Reset(window,ordered);editor.Select(back?5:4,0);Pump();
+                    (back?EditingCommands.Backspace:EditingCommands.Delete).Execute(null,editor.TextArea);Pump();
+                    string expectedJoin=!live&&back?"1. a\nb\n3. c":"1. a2. b\n2. c";
+                    check(mode+(back?"Backspace":"Delete")+" key and command use the same ordered edit",
+                        keyDelete==expectedJoin&&editor.Document.Text==expectedJoin,
+                        "key="+Flat(keyDelete)+" command="+Flat(editor.Document.Text));
+                }
+
+                foreach(bool back in new[]{false,true}){
+                    bool blankBoundary=!live&&back;
+                    string wordSeed=blankBoundary?"1. a\n\n3. c":ordered;
+                    string expectedWord=blankBoundary?"1. a\n2. c":"1. a2. b\n2. c";
+                    int edge=back?5:4;
+                    Reset(window,wordSeed);editor.Select(edge,0);Pump();
+                    int keyStart=editor.CaretOffset;
+                    RaiseProbeKey(editor,back?Key.F23:Key.F22);
+                    string keyWord=editor.Document.Text;int keyCaret=editor.CaretOffset;
+                    Reset(window,wordSeed);editor.Select(edge,0);Pump();
+                    int commandStart=editor.CaretOffset;
+                    (back?EditingCommands.DeletePreviousWord:EditingCommands.DeleteNextWord).Execute(null,editor.TextArea);Pump();
+                    check(mode+(back?"Ctrl+Backspace":"Ctrl+Delete")+" key and command renumber after a line join",
+                        keyStart==edge&&commandStart==edge&&keyWord==expectedWord&&editor.Document.Text==keyWord&&keyCaret==4&&editor.CaretOffset==4,
+                        "starts="+keyStart+"/"+commandStart+" expected="+edge+" key="+Flat(keyWord)+"/"+keyCaret+
+                        " command="+Flat(editor.Document.Text)+"/"+editor.CaretOffset);
+                }
+                const string tableEdge="| a | b |\n| --- | --- |\n| 1 | 2 |\nhello";
+                int tableEnd=tableEdge.LastIndexOf('\n'),tableTarget=tableEnd-2;
+                Reset(window,tableEdge);editor.Select(tableEnd+1,0);Pump();RaiseProbeKey(editor,Key.F23);
+                int keyEdge=editor.CaretOffset;string keyEdgeText=editor.Document.Text;
+                Reset(window,tableEdge);editor.Select(tableEnd+1,0);Pump();EditingCommands.DeletePreviousWord.Execute(null,editor.TextArea);Pump();
+                check(mode+"Ctrl+Backspace key and command step into the last table cell",
+                    keyEdgeText==tableEdge&&editor.Document.Text==tableEdge&&keyEdge==tableTarget&&editor.CaretOffset==tableTarget,
+                    "key="+keyEdge+" command="+editor.CaretOffset+" target="+tableTarget+" text="+Flat(editor.Document.Text));
+
+                const string tableGap="  | \\|**** |  |\n  | :---: | :-: |\n  |  |  |\n  | 나 | 2\\|**0 |\n  | 가 \\| 나 \\| 다 |  |\n\n\n| x | y | z |끝 문단입니다.가나다";
+                const string expectedGap="  | \\|**** |  |\n  | :---: | :-: |\n  |  |  |\n  | 나 | 2\\|**0 |\n  | 가 \\| 나 \\| 다 |  |\n\n| x | y | z |끝 문단입니다.가나다";
+                int gapAt=tableGap.IndexOf("\n\n\n",StringComparison.Ordinal)+1;
+                Reset(window,tableGap);editor.Select(gapAt,0);Pump();
+                for(int press=0;press<4;press++)FenceProbeKey(window,Key.Delete);
+                string keyGap=editor.Document.Text;
+                int keyGapCaret=editor.CaretOffset;
+                Reset(window,tableGap);editor.Select(gapAt,0);Pump();
+                for(int press=0;press<4;press++){EditingCommands.Delete.Execute(null,editor.TextArea);Pump();}
+                check(mode+"Delete key and command do not pull a piped line into an adjacent table",
+                    keyGap==expectedGap&&editor.Document.Text==expectedGap&&keyGapCaret==gapAt&&editor.CaretOffset==gapAt,
+                    "key="+Flat(keyGap)+" caret="+keyGapCaret+" command="+Flat(editor.Document.Text)+" caret="+editor.CaretOffset);
+                Reset(window,expectedGap);editor.Select(gapAt,0);Pump();
+                EditingCommands.DeleteNextWord.Execute(null,editor.TextArea);Pump();
+                check(mode+"Ctrl+Delete does not pull a piped line into an adjacent table",
+                    editor.Document.Text==expectedGap&&editor.CaretOffset==gapAt,
+                    "text="+Flat(editor.Document.Text)+" caret="+editor.CaretOffset);
+
+                const string markerBelow="| a | b |\n| --- | --- |\n| 1 | 2 |\n- | x | y |";
+                int markerAt=markerBelow.LastIndexOf('\n')+1;
+                Reset(window,markerBelow);editor.Select(markerAt,2);Pump();
+                EditingCommands.Backspace.Execute(null,editor.TextArea);Pump();
+                check(mode+"deleting a list marker under a table does not turn the line into a table row",
+                    editor.Document.Text==markerBelow,"text="+Flat(editor.Document.Text));
+                const string escapedBelow="| a | b |\n| --- | --- |\n| 1 | 2 |\n\\\\\\|x";
+                int escapedAt=escapedBelow.LastIndexOf('\n')+1;
+                Reset(window,escapedBelow);editor.Select(escapedAt,0);Pump();
+                FenceProbeKey(window,Key.Delete);
+                string keyEscaped=editor.Document.Text;
+                int keyEscapedCaret=editor.CaretOffset;
+                Reset(window,escapedBelow);editor.Select(escapedAt,0);Pump();
+                EditingCommands.Delete.Execute(null,editor.TextArea);Pump();
+                check(mode+"Delete key and command do not unescape a pipe directly below a table",
+                    keyEscaped==escapedBelow&&editor.Document.Text==escapedBelow&&keyEscapedCaret==escapedAt&&editor.CaretOffset==escapedAt,
+                    "key="+Flat(keyEscaped)+" caret="+keyEscapedCaret+" command="+Flat(editor.Document.Text)+" caret="+editor.CaretOffset);
+
+                const string table="| H1 | H2 |\n| --- | --- |\n| first | last | hidden |\n| next | end |";
+                int last=table.IndexOf("last",StringComparison.Ordinal), target=table.IndexOf(live?"hidden":"next",StringComparison.Ordinal);
+                Reset(window,table);editor.Select(last+1,0);Pump();
+                RaiseProbeKey(editor,Key.Tab);
+                int keyTab=editor.SelectionStart, keyLength=editor.SelectionLength;
+                Reset(window,table);editor.Select(last+1,0);Pump();
+                EditingCommands.TabForward.Execute(null,editor.TextArea);Pump();
+                check(mode+"Tab honors the navigable column count once",
+                    keyTab==target&&keyLength==(live?6:4)&&editor.SelectionStart==keyTab&&editor.SelectionLength==keyLength&&editor.Document.Text==table,
+                    "key="+keyTab+"/"+keyLength+" command="+editor.SelectionStart+"/"+editor.SelectionLength);
+
+                Reset(window,fenced);int close=fenced.LastIndexOf("```",StringComparison.Ordinal);
+                editor.Select(body+1,close-body-1);Pump();
+                var range=session.PlanProtectedRange(body+1,close,false,true);
+                var paste=session.PrepareGuardedPaste(body+1,close-body-1);
+                check(mode+"selection ending at the closing fence preserves its preceding newline",
+                    range.End==close-1&&range.Refusal==MarkdownLivePreview.Session.SelectionRefusal.None&&
+                    paste==MarkdownLivePreview.GuardOutcome.PassThrough&&editor.SelectionStart+editor.SelectionLength==range.End&&editor.Document.Text==fenced,
+                    "end="+range.End+" selection end="+(editor.SelectionStart+editor.SelectionLength)+" refusal="+range.Refusal);
+                Reset(window,fenced);editor.Select(body+1,close-body-1);Pump();
+                RaiseProbeKey(editor,Key.Enter);
+                check(mode+"Enter replaces only the protected selection range",editor.Document.Text=="```\na\n\n```",Flat(editor.Document.Text));
+            }
+        }finally{
+            editor.TextArea.InputBindings.Remove(cutKey);
+            editor.TextArea.InputBindings.Remove(wordBackKey);editor.TextArea.InputBindings.Remove(wordDeleteKey);
+            editor.Options.CutCopyWholeLine=oldWholeLine;
+            MainWindow.CutClipboardWriterHook=oldWriter;
+            Call(window,"SetLiveMode",true);Pump();
+        }
+    }
+    static void VerifyStructureGateMatrix(MainWindow window,Action<string,bool,string> check){
+        var editor=Field<SourceEditor>(window,"source");
+        var oldWriter=MainWindow.CutClipboardWriterHook;
+        bool oldWholeLine=editor.Options.CutCopyWholeLine;
+        var bindings=new[]{new KeyBinding(EditingCommands.DeletePreviousWord,Key.F23,ModifierKeys.None),
+            new KeyBinding(EditingCommands.DeleteNextWord,Key.F22,ModifierKeys.None),new KeyBinding(ApplicationCommands.Cut,Key.F24,ModifierKeys.None)};
+        foreach(var binding in bindings)editor.TextArea.InputBindings.Add(binding);
+        var keys=new[]{Key.Back,Key.Delete,Key.F23,Key.F22,Key.F24};
+        var commands=new[]{EditingCommands.Backspace,EditingCommands.Delete,EditingCommands.DeletePreviousWord,EditingCommands.DeleteNextWord,ApplicationCommands.Cut};
+        string[][] fixtures={
+            new[]{"table header","| h | j |\n| --- | --- |\n| a | b |","0"},
+            new[]{"table delimiter","| h | j |\n| --- | --- |\n| a | b |","1"},
+            new[]{"table row","| h | j |\n| --- | --- |\n| a | b |","2"},
+            new[]{"fence opener","```lang\ncode\n```","0"},new[]{"fence body","```lang\ncode\n```","1"},new[]{"fence closer","```lang\ncode\n```","2"},
+            new[]{"math","$$\nx^2\n$$","2"},new[]{"front matter","---\nkey: value\n---","2"},
+            new[]{"HTML block","<pre>\ncode\n</pre>","2"},new[]{"HTML table","<table>\n<tr><td>v</td></tr>\n</table>","2"},
+            new[]{"setext","Title\n===","1"},new[]{"rule","***","0"},new[]{"TOC","[TOC]","0"},
+            new[]{"alert head","> [!NOTE]\n> body","0"},new[]{"reference definition","[ref]: target","0"},new[]{"one-line pre","<pre>code</pre>","0"}
+        };
+        try{
+            editor.Options.CutCopyWholeLine=true;
+            MainWindow.CutClipboardWriterHook=delegate{return true;};
+            foreach(bool live in new[]{true,false}){
+                Call(window,"SetLiveMode",live);Pump();
+                var session=Field<MarkdownLivePreview.Session>(window,"livePreview");
+                foreach(string block in new[]{"$$\na\nb\n$$","<table>\n<tr><td>a</td></tr>\n<tr><td>b</td></tr>\n</table>"}){
+                    string lookahead=block+"\n\nafter";
+                    Reset(window,lookahead);
+                    int closer=block.LastIndexOf('\n')+1;
+                    check("structure gate matrix lookahead "+(live?"live ":"basic ")+block[0],
+                        session!=null&&session.StructureGate(closer,1,string.Empty)&&editor.Document.Text==lookahead,
+                        Flat(lookahead));
+                }
+                const string emptyCells="| a | b | c |\n| --- | --- | --- |\n| <br>word<br><br> | <br> |   |\n|  |  |   |\n\nend";
+                const string acrossEmpty="  |\n|  |  |  ";
+                int emptyAt=emptyCells.IndexOf(acrossEmpty,StringComparison.Ordinal);
+                Reset(window,emptyCells);
+                check("structure gate rejects merging surviving table rows "+live,
+                    session.StructureGate(emptyAt,acrossEmpty.Length,string.Empty),Flat(emptyCells));
+                foreach(bool key in new[]{true,false}){
+                    Reset(window,emptyCells);editor.Select(emptyAt,acrossEmpty.Length);Pump();
+                    if(key)RaiseProbeKey(editor,Key.Back);else EditingCommands.Backspace.Execute(null,editor.TextArea);
+                    Pump();
+                    check("Backspace consumes a selection across empty table cells "+live+" key="+key,
+                        editor.Document.Text==emptyCells&&editor.SelectionLength==0,Flat(editor.Document.Text)+" selection="+editor.SelectionLength);
+                }
+                const string listBelow="| a | b |\n- | -\n| x | y |\n| m | n |\n- ##### span style\\=\"font-size:";
+                const string pipes="| x | y | z |";
+                int listAt=listBelow.IndexOf("span",StringComparison.Ordinal);
+                Reset(window,listBelow);editor.Select(listAt,0);Pump();
+                Call(window,"PasteData",new DataObject(DataFormats.UnicodeText,pipes),false);Pump();
+                check("a piped list item pasted directly below a table stays outside it "+live,
+                    editor.Document.Text==listBelow.Insert(listAt,pipes)&&session.Info(editor.Document.GetLineByNumber(2)).Delimiter&&
+                    session.Info(editor.Document.GetLineByNumber(4)).Table&&!session.Info(editor.Document.GetLineByNumber(5)).Table,
+                    Flat(editor.Document.Text));
+                const string fencePayload="```csharp\nint x = 1;\n```";
+                const string prose="leftright\n\nafter";
+                foreach(int pasteAt in new[]{0,4}){
+                    Reset(window,prose);editor.Select(pasteAt,0);Pump();
+                    Call(window,"PasteData",new DataObject(DataFormats.UnicodeText,fencePayload),false);Pump();
+                    string got=editor.Document.Text.Replace("\r\n","\n");
+                    string expected=prose.Insert(pasteAt,(pasteAt==0?"":"\n")+fencePayload+"\n");
+                    Call(window,"Undo");Pump();
+                    check("paste isolates a fenced block and undoes in one step "+live+" at="+pasteAt,
+                        got==expected&&editor.Document.Text==prose,Flat(got));
+                }
+                foreach(string blockPayload in new[]{"title\n===","$$\nx^2\n$$","<pre>code</pre>","## heading","- item"}){
+                    Reset(window,prose);editor.Select(4,0);Pump();
+                    Call(window,"PasteData",new DataObject(DataFormats.UnicodeText,blockPayload),false);Pump();
+                    string placed=editor.Document.Text.Replace("\r\n","\n");
+                    check("shared placement preserves the pasted block and its neighbors "+live+" "+Flat(blockPayload),
+                        placed.StartsWith("left\n",StringComparison.Ordinal)&&placed.EndsWith("\nright\n\nafter",StringComparison.Ordinal)&&
+                        placed.IndexOf("\n"+blockPayload+"\n",StringComparison.Ordinal)>=0,Flat(placed));
+                }
+                const string tableAbove="| A | B |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |\n| 5 | 6 |";
+                const string listTableSeed=tableAbove+"\n- | x | y | z |끝 문단입니다.가나다";
+                const string pastedTable="| 가 | 나 |\n| --- | --- |\n| 다 | 라 |\n";
+                Reset(window,listTableSeed);Call(window,"ClearStatusNotice");
+                editor.Select(tableAbove.Length+1,2);Pump();
+                Call(window,"PasteData",new DataObject(DataFormats.UnicodeText,pastedTable),false);Pump();
+                string listTableAfter=editor.Document.Text;
+                string notice=Field<string>(window,"statusNotice");
+                bool refused=listTableAfter==listTableSeed&&notice==(string)Call(window,"T","이 항목은 구조에 걸려 바꿀 수 없습니다");
+                int originalFirst,originalLast,pastedFirst,pastedLast;
+                int pastedAt=listTableAfter.IndexOf("| 가 | 나 |",StringComparison.Ordinal);
+                bool separate=pastedAt>=0&&MarkdownTableCommands.FindTable(editor.Document,0,out originalFirst,out originalLast)&&
+                    originalFirst==1&&originalLast==5&&MarkdownTableCommands.FindTable(editor.Document,pastedAt,out pastedFirst,out pastedLast)&&
+                    pastedFirst>originalLast&&pastedLast>=pastedFirst+2;
+                if(!refused){Call(window,"Undo");Pump();}
+                check("pasted table replacing list marker stays separate and undoes "+live,
+                    (refused||separate)&&editor.Document.Text==listTableSeed,
+                    "refused="+refused+" separate="+separate+" after="+Flat(listTableAfter)+" undo="+Flat(editor.Document.Text));
+                Call(window,"ClearStatusNotice");
+                const string literalMarks="** a호 **#";
+                Reset(window,literalMarks);editor.Select(3,2);Pump();
+                EditingCommands.Delete.Execute(null,editor.TextArea);Pump();
+                check("deleting between literal asterisks does not rebalance emphasis "+live,
+                    MarkdownLivePreview.InlineTokens(literalMarks).Count==0&&editor.Document.Text=="**  **#",Flat(editor.Document.Text));
+                foreach(string[] edit in new[]{
+                    new[]{"unclosed fence opener","```\nHello world","3","``\nHello world"},
+                    new[]{"unclosed math opener","$$\nHello world","2","$\nHello world"},
+                    new[]{"setext underline","Title\n=","7",live?"Title\n":"Title"},
+                    new[]{"closing fence at document end","```js\nlet a = 1;\n```","16","```js\nlet a = 1;\n```"}}){
+                    if(!live&&edit[0].StartsWith("closing",StringComparison.Ordinal))continue;
+                    foreach(bool key in new[]{true,false}){
+                        bool forward=edit[0].StartsWith("closing",StringComparison.Ordinal);
+                        Reset(window,edit[1]);editor.Select(int.Parse(edit[2]),0);Pump();
+                        if(key)RaiseProbeKey(editor,forward?Key.Delete:Key.Back);
+                        else (forward?EditingCommands.Delete:EditingCommands.Backspace).Execute(null,editor.TextArea);
+                        Pump();
+                        check("structure gate "+edit[0]+" "+live+" key="+key,editor.Document.Text.Replace("\r\n","\n")==edit[3],Flat(editor.Document.Text));
+                    }
+                }
+                const string twoTables="| A | B |\n| --- | --- |\n| 1 | 2 |\n\n| C | D |\n| --- | --- |\n| 3 | 4 |";
+                int between=twoTables.IndexOf("\n\n",StringComparison.Ordinal)+1;
+                Reset(window,twoTables);editor.Select(between,0);Pump();
+                editor.TextArea.PerformTextInput("x");Pump();
+                check("typing between two tables keeps a blank line on both sides "+live,
+                    editor.Document.Text.Replace("\r\n","\n")==twoTables.Insert(between,"\nx\n"),Flat(editor.Document.Text));
+                VerifyR30WriteOwners(window,editor,live,bindings,check);
+                VerifyR31GateOwners(window,editor,session,live,bindings,check);
+                const string transfer="abc\n\nbody";
+                Reset(window,transfer);editor.Select(1,1);Pump();
+                Call(window,"PasteData",new DataObject(DataFormats.UnicodeText,"x"),false);Pump();
+                bool pasted=editor.Document.Text=="axc\n\nbody"&&MatrixOuterRowsStable(new TextDocument(transfer),editor.Document);
+                Call(window,"Undo");Pump();
+                check("structure gate matrix paste "+live,pasted&&editor.Document.Text==transfer,Flat(editor.Document.Text));
+                Reset(window,transfer);editor.Select(0,1);Pump();
+                Call(window,"MoveSelectionThroughOwners",0,1,transfer.Length);Pump();
+                bool moved=editor.Document.Text=="bc\n\nbodya"&&MatrixOuterRowsStable(new TextDocument(transfer),editor.Document);
+                Call(window,"Undo");Pump();
+                check("structure gate matrix drag "+live,moved&&editor.Document.Text==transfer,Flat(editor.Document.Text));
+                if(!live){
+                    VerifyFenceLanding(window,check,editor);
+                    const string formula="before\n\n$$\nx^2\n$$\n\nafter";
+                    foreach(bool back in new[]{false,true}){
+                        var word=back?EditingCommands.DeletePreviousWord:EditingCommands.DeleteNextWord;
+                        Reset(window,formula);var body=editor.Document.GetLineByNumber(4);
+                        editor.Select(back?body.EndOffset:body.Offset,0);Pump();word.Execute(null,editor.TextArea);Pump();
+                        string emptied=editor.Document.Text;
+                        bool bodyKept=emptied==formula.Replace("x^2",string.Empty)&&MarkdownLivePreview.BlockAt(editor.Document,editor.Document.GetLineByNumber(4)).InMath;
+                        Reset(window,formula);var closer=editor.Document.GetLineByNumber(5);
+                        editor.Select(back?closer.EndOffset:closer.Offset,0);Pump();word.Execute(null,editor.TextArea);Pump();
+                        check("structure gate matrix math body editable and closer protected "+word.Name,
+                            bodyKept&&editor.Document.Text==formula,"body="+Flat(emptied)+" closer="+Flat(editor.Document.Text));
+                    }
+                } else {
+                    Reset(window,"[id]: first\n[id]: second\n\n[id]");
+                    session.Info(editor.Document.GetLineByNumber(1));Pump();
+                    check("live only the registered reference definition gets definition formatting",
+                        session.Info(editor.Document.GetLineByNumber(1)).RefDefinition&&!session.Info(editor.Document.GetLineByNumber(2)).RefDefinition,
+                        Flat(editor.Document.Text));
+                }
+                foreach(var fixture in fixtures){
+                    bool front=fixture[0]=="front matter";
+                    string seed=(front?"":"before\n\n")+fixture[1]+"\n\nafter";
+                    int focus=int.Parse(fixture[2])+(front?1:3);
+                    var baseline=new TextDocument(seed);
+                    for(int line=focus-1;line<=focus+1;line++)foreach(bool end in new[]{false,true}){
+                        var row=baseline.GetLineByNumber(line);
+                        int at=end?row.EndOffset:row.Offset;
+                        string tag="structure gate matrix "+(live?"live ":"basic ")+fixture[0]+" "+line+(end?" end ":" start ");
+                        for(int op=0;op<keys.Length;op++){
+                            Reset(window,seed);editor.Select(at,0);Pump();RaiseProbeKey(editor,keys[op]);
+                            string keyText=editor.Document.Text;int keyCaret=editor.CaretOffset;
+                            Reset(window,seed);editor.Select(at,0);Pump();commands[op].Execute(null,editor.TextArea);Pump();
+                            string commandText=editor.Document.Text;
+                            bool parity=keyText==commandText&&keyCaret==editor.CaretOffset;
+                            bool stable=MatrixOuterRowsStable(baseline,editor.Document);
+                            if(commandText!=seed){Call(window,"Undo");Pump();}
+                            check(tag+commands[op].Name,parity&&stable&&editor.Document.Text==seed,
+                                "parity="+parity+" stable="+stable+" key="+Flat(keyText)+" command="+Flat(commandText));
+                        }
+                        foreach(string text in new[]{"x","|"}){
+                            Reset(window,seed);editor.Select(at,0);Pump();Type(window,text);
+                            string typed=editor.Document.Text;
+                            if(typed!=seed){Call(window,"Undo");Pump();}
+                            check(tag+"type "+text,editor.Document.Text==seed,Flat(typed));
+                        }
+                    }
+                }
+            }
+            var previewButton=Field<System.Windows.Controls.Primitives.ToggleButton>(window,"preview");
+            bool prevRaw=previewButton.IsChecked==true;
+            try{
+                previewButton.IsChecked=true;Call(window,"SwitchSurface");Pump();
+                Reset(window,"xxa\nxxb");R30Box(editor,1,1,2,3);
+                editor.ClearSelectionForImeComposition();Pump();
+                bool rawKeptOnStart=editor.Document.Text=="xxa\nxxb";
+                editor.CancelCompositionSession();Pump();
+                bool rawKeptOnCancel=editor.Document.Text=="xxa\nxxb";
+                R30Box(editor,1,1,2,3);
+                editor.ClearSelectionForImeComposition();Pump();
+                editor.TextArea.PerformTextInput("한");Pump();
+                bool rawCommitted=editor.Document.Text=="한a\n한b";
+                Call(window,"Undo");Pump();
+                check("R34 raw source rectangle IME cancel preserves text and commit undoes in one step",
+                    rawKeptOnStart&&rawKeptOnCancel&&rawCommitted&&editor.Document.Text=="xxa\nxxb",
+                    "start="+rawKeptOnStart+" cancel="+rawKeptOnCancel+" commit="+rawCommitted+" afterUndo="+Flat(editor.Document.Text));
+            }finally{
+                previewButton.IsChecked=prevRaw;Call(window,"SwitchSurface");Pump();
+            }
+        }finally{
+            foreach(var binding in bindings)editor.TextArea.InputBindings.Remove(binding);
+            editor.Options.CutCopyWholeLine=oldWholeLine;
+            MainWindow.CutClipboardWriterHook=oldWriter;
+            Call(window,"SetLiveMode",true);Pump();
+        }
+    }
+    static void VerifyR31GateOwners(MainWindow window,SourceEditor editor,MarkdownLivePreview.Session session,bool live,KeyBinding[] bindings,Action<string,bool,string> check){
+        string mode=live?"R31 live ":"R31 basic ";
+        const string table="| A | B |\n| --- | --- |\n| 1 | 2 |";
+        const string ime=table+"\n- a | b\n- c | d";
+        Reset(window,ime);R30Box(editor,4,1,5,3);
+        var imeBox=editor.TextArea.Selection;
+        bool imeSelected=imeBox.Length==4;
+        editor.ClearSelectionForImeComposition();Pump();
+        check(mode+"rectangle IME pre-clear refuses table absorption",imeSelected&&
+            Object.ReferenceEquals(imeBox,editor.TextArea.Selection)&&editor.Document.Text==ime,Flat(editor.Document.Text));
+        Reset(window,"xxa\nxxb");editor.Select(0,2);
+        editor.ClearSelectionForImeComposition();Pump();
+        check(mode+"ordinary stream IME pre-clear still deletes selection",editor.Document.Text=="a\nxxb",Flat(editor.Document.Text));
+
+        const string move="hello\nworld\n\n"+ime;
+        Reset(window,move);R30Box(editor,7,1,8,3);
+        var box=editor.TextArea.Selection as ICSharpCode.AvalonEdit.Editing.RectangleSelection;
+        bool moved=box!=null&&(bool)Call(window,"MoveRectangleTo",box,0);
+        Pump();check(mode+"disjoint rectangle move refuses table absorption",box!=null&&box.Length==4&&!moved&&
+            editor.Document.Text==move,Flat(editor.Document.Text));
+        check(mode+"piped list item ends table extent",session.LastTableRow(editor.Document.GetLineByNumber(6)),Flat(editor.Document.Text));
+
+        bool spaces=editor.Options.ConvertTabsToSpaces;
+        int indentation=editor.Options.IndentationSize;
+        var modifiers=MainWindow.ShortcutModifiersProbe;
+        try{
+            editor.Options.ConvertTabsToSpaces=false;
+            editor.Options.IndentationSize=4;
+            foreach(bool key in new[]{true,false}){
+                const string indentedFence="plain\n\t```\nuntouched";
+                Reset(window,indentedFence);editor.Select("plain\n\t".Length,0);Pump();
+                MainWindow.ShortcutModifiersProbe=ModifierKeys.Shift;
+                if(key)RaiseProbeKey(editor,Key.Tab);else EditingCommands.TabBackward.Execute(null,editor.TextArea);
+                Pump();check(mode+"caret Shift+Tab cannot open a fence key="+key,editor.Document.Text==indentedFence,Flat(editor.Document.Text));
+                MainWindow.ShortcutModifiersProbe=ModifierKeys.None;
+                foreach(string block in new[]{"```js\ncode\n```","---\ntitle: a\n---","$$\nx^2\n$$","<pre>\ncode\n</pre>"}){
+                    editor.Options.ConvertTabsToSpaces=block[0]=='<';
+                    foreach(int row in new[]{1,3}){
+                        Reset(window,block);editor.Select(editor.Document.GetLineByNumber(row).Offset,0);Pump();
+                        if(key)RaiseProbeKey(editor,Key.Tab);else EditingCommands.TabForward.Execute(null,editor.TextArea);
+                        Pump();string[] was=block.Split('\n'),now=editor.Document.Text.Split('\n');
+                        check(mode+"caret Tab protects "+block[0]+" row="+row+" key="+key,(session.Options.HideMarkers?now.Length==was.Length&&now[0]==was[0]&&now[2]==was[2]&&now[1].Trim()==was[1]:editor.Document.Text==block),Flat(editor.Document.Text));
+                    }
+                }
+                editor.Options.ConvertTabsToSpaces=false;
+                foreach(string ordinary in new[]{"prose","```\ncode\n```"}){
+                    int at=ordinary[0]=='`'?6:2;
+                    Reset(window,ordinary);editor.Select(at,0);Pump();
+                    if(key)RaiseProbeKey(editor,Key.Tab);else EditingCommands.TabForward.Execute(null,editor.TextArea);
+                    Pump();check(mode+"ordinary caret Tab key="+key+" "+ordinary[0],editor.Document.Text==ordinary.Insert(at,"\t"),Flat(editor.Document.Text));
+                }
+            }
+        }finally{
+            editor.Options.ConvertTabsToSpaces=spaces;
+            editor.Options.IndentationSize=indentation;
+            MainWindow.ShortcutModifiersProbe=modifiers;
+        }
+        const string header="- foo | bar\n| --- | --- |\n| 1 | 2 |";
+        foreach(bool key in new[]{true,false}){
+            var deleteKeys=new[]{Key.Back,Key.Delete,bindings[0].Key};
+            var deletes=new[]{EditingCommands.Backspace,EditingCommands.Delete,EditingCommands.DeletePreviousWord};
+            for(int i=0;i<deletes.Length;i++){
+                Reset(window,header);editor.Select(i==1?4:5,0);Pump();
+                if(key)RaiseProbeKey(editor,deleteKeys[i]);else deletes[i].Execute(null,editor.TextArea);
+                Pump();string expected=header.Remove(i==2?2:4,i==2?3:1);
+                var head=session.Info(editor.Document.GetLineByNumber(1));
+                check(mode+"list-prefixed table header "+deletes[i].Name+" key="+key,head.Header&&editor.Document.Text==expected,Flat(editor.Document.Text));
+            }
+            foreach(string soft in new[]{"===","<pre>","<div>"}){
+                string prefix=soft=="==="?"Title\n":"";
+                string seed=prefix+soft+"\nafter";
+                Reset(window,seed);editor.Select(prefix.Length+soft.Length+1,0);Pump();
+                if(key)RaiseProbeKey(editor,Key.Back);else EditingCommands.Backspace.Execute(null,editor.TextArea);
+                Pump();check(mode+"line join at "+soft+" key="+key,editor.Document.Text==prefix+soft+"after",Flat(editor.Document.Text));
+            }
+            foreach(string opener in new[]{"```","<pre>","<div>"}){
+                Reset(window,opener+"\nafter");editor.Select(0,0);Pump();
+                if(key)RaiseProbeKey(editor,bindings[2].Key);else ApplicationCommands.Cut.Execute(null,editor.TextArea);
+                Pump();check(mode+"whole-line Cut at unclosed "+opener+" key="+key,editor.Document.Text=="after",Flat(editor.Document.Text));
+            }
+        }
+        foreach(string row in new[]{"===","```","<pre>","<div>"}){
+            const string above="Title\n";
+            Reset(window,above+row+"\nafter");
+            int end=session.ProtectedSelectionEnd(1,above.Length);
+            check(mode+"selection and zero-width edits at "+row,end==above.Length&&session.CanInsertZeroWidthAt(above.Length)==(!session.Options.HideMarkers||row!="==="),"end="+end);
+        }
+        VerifyR32GateFixes(window,editor,session,live,check);
+    }
+    static void VerifyR32GateFixes(MainWindow window,SourceEditor editor,MarkdownLivePreview.Session session,bool live,Action<string,bool,string> check){
+        string mode=live?"R32 live ":"R32 basic ";
+        const string pre="<pre>\nalpha\nbeta\ngamma\n</pre>";
+        Reset(window,pre);
+        editor.Select(pre.IndexOf("beta",StringComparison.Ordinal),0);Pump();
+        EditingCommands.Backspace.Execute(null,editor.TextArea);Pump();
+        check(mode+"closed pre backspace join",editor.Document.Text=="<pre>\nalphabeta\ngamma\n</pre>",Flat(editor.Document.Text));
+
+        Reset(window,pre);
+        editor.Select(pre.IndexOf("alpha",StringComparison.Ordinal)+5,0);Pump();
+        EditingCommands.Delete.Execute(null,editor.TextArea);Pump();
+        check(mode+"closed pre delete join",editor.Document.Text=="<pre>\nalphabeta\ngamma\n</pre>",Flat(editor.Document.Text));
+
+        Reset(window,pre);
+        int betaAt=pre.IndexOf("beta",StringComparison.Ordinal);
+        editor.Select(betaAt+1,2);Pump();
+        EditingCommands.EnterParagraphBreak.Execute(null,editor.TextArea);Pump();
+        check(mode+"closed pre selection enter",editor.Document.Text.Replace("\r\n","\n")=="<pre>\nalpha\nb\na\ngamma\n</pre>",Flat(editor.Document.Text));
+
+        Reset(window,pre);
+        int betaEnd=pre.IndexOf("beta",StringComparison.Ordinal)+4;
+        check(mode+"closed pre multiline paste gate allows",!session.StructureGate(betaEnd,0," one\ntwo"),"refused");
+        check(mode+"closed pre whole-line cut gate allows",!session.StructureGate(betaAt,5,""),"refused");
+        check(mode+"closed pre split gate refuses",session.StructureGate(betaAt,4,"</pre>\n<pre>"),"allowed");
+
+        string nearLimit="<pre>\n"+String.Concat(System.Linq.Enumerable.Repeat("x\n",MarkdownLivePreview.HtmlLineLimit-1))+"</pre>";
+        Reset(window,nearLimit);
+        int nearAt=nearLimit.IndexOf("x\n",StringComparison.Ordinal);
+        check(mode+"closed pre HtmlLineLimit overflow refuses",session.StructureGate(nearAt,0,"y\nz\n"),"allowed");
+
+        const string details="<details>\n<summary>t</summary>\nalpha\nbeta\ngamma\n</details>";
+        Reset(window,details);
+        editor.Select(details.IndexOf("beta",StringComparison.Ordinal),0);Pump();
+        EditingCommands.Backspace.Execute(null,editor.TextArea);Pump();
+        check(mode+"closed details backspace join",editor.Document.Text=="<details>\n<summary>t</summary>\nalphabeta\ngamma\n</details>",Flat(editor.Document.Text));
+        Reset(window,details);
+        int dBetaEnd=details.IndexOf("beta",StringComparison.Ordinal)+4;
+        check(mode+"closed details multiline paste gate allows",!session.StructureGate(dBetaEnd,0," one\ntwo"),"refused");
+
+        Reset(window,"xxa\nxxb");R30Box(editor,1,1,2,3);
+        Call(window,"ClearStatusNotice");
+        bool plainRefused=editor.RefuseRectangleImeStart(IntPtr.Zero);
+        if(editor.Document.Text=="xxa\nxxb")editor.ClearSelectionForImeComposition();
+        Pump();
+        check(mode+"rectangle IME pre-clear defers write so cancel keeps selection",!plainRefused&&editor.Document.Text=="xxa\nxxb","refused="+plainRefused+" text="+Flat(editor.Document.Text));
+        editor.CancelCompositionSession();Pump();
+        check(mode+"rectangle IME cancel leaves source untouched",editor.Document.Text=="xxa\nxxb","text="+Flat(editor.Document.Text));
+        R30Box(editor,1,1,2,3);
+        plainRefused=editor.RefuseRectangleImeStart(IntPtr.Zero);
+        editor.ClearSelectionForImeComposition();Pump();
+        editor.TextArea.PerformTextInput("한");Pump();
+        bool committed=editor.Document.Text=="한a\n한b";
+        Call(window,"Undo");Pump();
+        check(mode+"rectangle IME ordinary box commits and restores in one undo",!plainRefused&&committed&&editor.Document.Text=="xxa\nxxb","refused="+plainRefused+" committed="+committed+" afterUndo="+Flat(editor.Document.Text));
+
+        Reset(window,"a\nb");R30Box(editor,1,1,2,1);
+        Call(window,"ClearStatusNotice");
+        bool zeroRefused=editor.RefuseRectangleImeStart(IntPtr.Zero);
+        Pump();
+        editor.TextArea.PerformTextInput("ㅎ");Pump();
+        check(mode+"rectangle IME zero-width column allowed and commits",!zeroRefused&&editor.Document.Text=="ㅎa\nㅎb","refused="+zeroRefused+" text="+Flat(editor.Document.Text));
+
+        const string tbl="| A | B |\n| --- | --- |\n| 1 | 2 |\n- a | b\n- c | d";
+        Reset(window,tbl);R30Box(editor,4,1,5,3);
+        var clearOutcome=editor.ClearSelectionForImeComposition();Pump();
+        check(mode+"rectangle IME protected pre-clear returns Refused",clearOutcome==MarkdownLivePreview.GuardOutcome.Refused&&editor.Document.Text==tbl,"outcome="+clearOutcome+" text="+Flat(editor.Document.Text));
+
+        string nestedOverflow="<details open>\n<summary>t</summary>\n"+String.Concat(System.Linq.Enumerable.Repeat("x\n",MarkdownLivePreview.HtmlLineLimit-7))+"```\ncode\n```\n\n</details>";
+        Reset(window,nestedOverflow);
+        int beforeFenceEnd=editor.Document.GetLineByNumber(MarkdownLivePreview.HtmlLineLimit-5).EndOffset;
+        check(mode+"nested fence inside details still refuses HtmlLineLimit overflow",session.StructureGate(beforeFenceEnd,0," updated\nnew1\nnew2"),"allowed");
+        string nestedRoom="<details open>\n<summary>t</summary>\n"+String.Concat(System.Linq.Enumerable.Repeat("x\n",MarkdownLivePreview.HtmlLineLimit-10))+"```\ncode\n```\n\n</details>";
+        Reset(window,nestedRoom);
+        int roomEnd=editor.Document.GetLineByNumber(MarkdownLivePreview.HtmlLineLimit-8).EndOffset;
+        check(mode+"nested fence inside details allows growth within HtmlLineLimit",!session.StructureGate(roomEnd,0," updated\nnew1"),"refused");
+
+        const string collapsed="<details>\n<summary>제목</summary>\n\n본문 1\n본문 2\n</details>\n다음 줄";
+        Reset(window,collapsed);
+        editor.Select(editor.Document.GetLineByNumber(2).EndOffset,0);Pump();
+        EditingCommands.Delete.Execute(null,editor.TextArea);Pump();
+        check(mode+"delete at end of collapsed summary expands without deleting body",editor.Document.Text==collapsed&&!session.IsDetailsCollapsedLine(editor.Document.GetLineByNumber(4)),Flat(editor.Document.Text));
+
+        const string collapsedTrailing="<details>\n<summary>제목</summary>\n\n본문 1\n</details>\n";
+        Reset(window,collapsedTrailing);
+        editor.Select(editor.Document.GetLineByNumber(6).Offset,0);Pump();
+        EditingCommands.Backspace.Execute(null,editor.TextArea);Pump();
+        string expectedTrailing=live?"<details>\n<summary>제목</summary>\n\n본문 1\n</details>":collapsedTrailing;
+        check(mode+"backspace on empty line after collapsed details keeps body and closer",editor.Document.Text==expectedTrailing,Flat(editor.Document.Text));
+
+        const string replaceAroundDetails="alpha OLD\n<details>\n<summary>t</summary>\nbody\n</details>\nomega OLD";
+        Reset(window,replaceAroundDetails);
+        var detailsOpenerBefore=editor.Document.GetLineByNumber(2);
+        editor.Select(editor.Document.GetLineByNumber(4).Offset,0);Pump();
+        editor.Select(0,0);Pump();
+        bool expandedBefore=!session.IsDetailsCollapsedLine(editor.Document.GetLineByNumber(4));
+        Call(window,"ShowReplace");Pump();
+        Field<CheckBox>(window,"matchRegex").IsChecked=false;
+        Field<TextBox>(window,"query").Text="OLD";Field<TextBox>(window,"replacement").Text="NEW";Pump();
+        Call(window,"ReplaceAll");Pump();
+        bool expandedAfter=!session.IsDetailsCollapsedLine(editor.Document.GetLineByNumber(4));
+        string afterReplaceAll=editor.Document.Text;
+        Call(window,"Undo");Pump();
+        bool expandedAfterUndo=!session.IsDetailsCollapsedLine(editor.Document.GetLineByNumber(4));
+        bool sameOpenerUndo=Object.ReferenceEquals(detailsOpenerBefore,editor.Document.GetLineByNumber(2));
+        string afterReplaceUndo=editor.Document.Text;
+        Call(window,"Redo");Pump();
+        bool expandedAfterRedo=!session.IsDetailsCollapsedLine(editor.Document.GetLineByNumber(4));
+        bool sameOpenerRedo=Object.ReferenceEquals(detailsOpenerBefore,editor.Document.GetLineByNumber(2));
+        string afterReplaceRedo=editor.Document.Text;
+        check(mode+"R34/R35 Replace All and Undo/Redo preserve expanded details fold between matches",
+            expandedBefore&&expandedAfter&&expandedAfterUndo&&expandedAfterRedo&&sameOpenerUndo&&sameOpenerRedo&&
+            afterReplaceAll=="alpha NEW\n<details>\n<summary>t</summary>\nbody\n</details>\nomega NEW"&&
+            afterReplaceUndo==replaceAroundDetails&&afterReplaceRedo==afterReplaceAll,
+            "before="+expandedBefore+" after="+expandedAfter+" undo="+expandedAfterUndo+" redo="+expandedAfterRedo+" sameUndo="+sameOpenerUndo+" sameRedo="+sameOpenerRedo+" text="+Flat(afterReplaceUndo));
+
+        var pipeLines=new StringBuilder("first\n");
+        for(int i=0;i<2005;i++)pipeLines.Append("event | INFO | ready\n");
+        pipeLines.Append("last");
+        string manyPipes=pipeLines.ToString();
+        Reset(window,manyPipes);
+        editor.Select(0,editor.Document.TextLength);Pump();
+        EditingCommands.TabForward.Execute(null,editor.TextArea);Pump();
+        bool pipesIndented=editor.Document.GetText(editor.Document.GetLineByNumber(1))=="\tfirst"&&
+            editor.Document.GetText(editor.Document.GetLineByNumber(2007))=="\tlast";
+        EditingCommands.TabBackward.Execute(null,editor.TextArea);Pump();
+        bool pipesUnindented=editor.Document.Text==manyPipes;
+        check(mode+"R34 Tab/Shift+Tab indents >2000 non-table pipe lines",pipesIndented&&pipesUnindented,"indented="+pipesIndented+" unindented="+pipesUnindented);
+    }
+    static void VerifyR30WriteOwners(MainWindow window,SourceEditor editor,bool live,KeyBinding[] bindings,Action<string,bool,string> check){
+        string mode=live?"R30 live ":"R30 basic ";
+        const string table="| A | B |\n| --- | --- |\n| 1 | 2 |";
+        const string second="| C | D |\n| --- | --- |\n| 3 | 4 |";
+        const string yaml="---\ntitle: Note\n---\n\n";
+        foreach(bool all in new[]{false,true}){
+            if(live||all)R30Replace(window,editor,check,mode,yaml+table,"---","—",yaml+table,all);
+            R30Replace(window,editor,check,mode,"foo --- bar","---","—","foo — bar",all);
+            if(live){
+                R30Replace(window,editor,check,mode,"```\ncode\n```","```","x","```\ncode\n```",all);
+                R30Replace(window,editor,check,mode,"$$\nx^2\n$$","$$","x","$$\nx^2\n$$",all);
+                R30Replace(window,editor,check,mode,table,"| --- | --- |","x",table,all);
+            }
+        }
+        R30Replace(window,editor,check,mode,yaml+table+"\n\nfoo --- bar","---","—",yaml+table+"\n\nfoo — bar",true);
+        foreach(bool all in new[]{false,true}){
+            string list=table+"\n- x | y";
+            R30Replace(window,editor,check,mode,list,"- x","x",list,all);
+        }
+        var enterOps=new[]{EditingCommands.EnterParagraphBreak,EditingCommands.EnterLineBreak};
+        foreach(string marked in new[]{"bef«ore\n$$\nx»^2\n$$", "---\ntitle: «a\n---\n\nbo»dy",
+            "bef«ore\n```js\nlet» a = 1;\n```\nafter", "bef«ore\n<pre>\nco»de\n</pre>\nafter",
+            "bef«ore\n<table>\n<tr»><td>a</td></tr>\n</table>\nafter",table.Replace("2 |","«2 |")+"\n\n»foo | bar"}){
+            foreach(var command in enterOps){
+                string seed=R30Select(window,editor,marked);command.Execute(null,editor.TextArea);Pump();
+                check(mode+"Enter command "+command.Name+" "+Flat(marked),editor.Document.Text==seed,Flat(editor.Document.Text));
+            }
+            string before=R30Select(window,editor,marked);RaiseProbeKey(editor,Key.Enter);
+            check(mode+"Enter key "+Flat(marked),editor.Document.Text==before,Flat(editor.Document.Text));
+        }
+        R30Select(window,editor,"ab«cd»ef");RaiseProbeKey(editor,Key.Enter);
+        check(mode+"ordinary selection Enter",editor.Document.Text.Replace("\r\n","\n")=="ab\nef",Flat(editor.Document.Text));
+        foreach(string marked in new[]{"$$\n«x^2\n$$»","---\n«title: a\n---»","```js\n«let a = 1;\n```»","<pre>\n«x\n</pre>»",
+            "$$\nx^2\n«$$»","---\ntitle: a\n«---»","```\ncode\n«```»"}){
+            foreach(int path in new[]{0,1,2}){
+                string seed=R30Select(window,editor,marked);
+                if(path==0)RaiseProbeKey(editor,Key.Tab);
+                else (path==1?EditingCommands.TabForward:EditingCommands.TabBackward).Execute(null,editor.TextArea);
+                Pump();check(mode+"Tab "+path+" "+Flat(marked),editor.Document.Text==seed,Flat(editor.Document.Text));
+            }
+        }
+        foreach(bool up in new[]{true,false}){
+            string seed=table+"\n\n"+second;
+            Reset(window,seed);editor.Select(table.Length+1,0);Pump();Call(window,"RunLineMove",false,up);Pump();
+            check(mode+"move blank between tables up="+up,editor.Document.Text==seed,Flat(editor.Document.Text));
+        }
+        Reset(window,table+"\n\nfoo | bar");editor.Select(editor.Document.TextLength,0);Pump();Call(window,"RunLineMove",false,true);Pump();
+        check(mode+"move piped prose up",editor.Document.Text==table+"\n\nfoo | bar",Flat(editor.Document.Text));
+        Reset(window,"a\nb");editor.Select(0,0);Pump();Call(window,"RunLineMove",false,false);Pump();
+        check(mode+"ordinary Alt+Down",editor.Document.Text=="b\na",Flat(editor.Document.Text));
+        foreach(string[] action in new[]{new[]{table+"\n- | x | y |","LiveList"},new[]{table+"\n> | x | y |","LiveQuote"},
+            new[]{table+"\n## | x | y |","LiveHeading"},new[]{"> ```\nHello","LiveQuote"},new[]{table+"\n\n---\n"+second,"LiveRule"}}){
+            string seed=action[0];int caretLine=action[1]=="LiveRule"?5:seed.StartsWith(">",StringComparison.Ordinal)?1:4;
+            Reset(window,seed);editor.Select(editor.Document.GetLineByNumber(caretLine).EndOffset,0);Pump();
+            if(action[1]=="LiveList")Call(window,"LiveList",ListKind.Bullet);
+            else if(action[1]=="LiveHeading")Call(window,"LiveHeading",0);
+            else Call(window,action[1]);
+            Pump();check(mode+action[1]+" preserves structure "+Flat(seed),editor.Document.Text==seed,Flat(editor.Document.Text));
+        }
+        Reset(window,"ordinary");Call(window,"LiveList",ListKind.Bullet);Pump();
+        check(mode+"ordinary bullet toggle",editor.Document.Text=="- ordinary",Flat(editor.Document.Text));
+        var ops=new[]{EditingCommands.Backspace,EditingCommands.Delete,EditingCommands.DeletePreviousWord,EditingCommands.DeleteNextWord};
+        var keys=new[]{Key.Back,Key.Delete,bindings[0].Key,bindings[1].Key};
+        string piped=table+"\n- a | b\n- c | d";
+        for(int path=0;path<9;path++){
+            Reset(window,piped);R30Box(editor,4,1,5,3);
+            if(path<4)RaiseProbeKey(editor,keys[path]);
+            else if(path<8)ops[path-4].Execute(null,editor.TextArea);
+            else editor.TextArea.PerformTextInput("x");
+            Pump();check(mode+"rectangle gate "+path,editor.Document.Text==piped,Flat(editor.Document.Text));
+        }
+        Reset(window,"xxa\nxxb");R30Box(editor,1,1,2,3);EditingCommands.Delete.Execute(null,editor.TextArea);Pump();
+        check(mode+"ordinary rectangle Delete",editor.Document.Text=="a\nb",Flat(editor.Document.Text));
+        Reset(window,"alpha\nTitle\n===");R30Box(editor,1,1,2,1);RaiseProbeKey(editor,Key.Tab);
+        check(mode+"rectangle Tab may change a soft Setext heading",editor.Document.Text!="alpha\nTitle\n===",Flat(editor.Document.Text));
+        const string indentedFence="plain\n\t```\nuntouched";
+        Reset(window,indentedFence);R30Box(editor,1,1,2,2);EditingCommands.TabBackward.Execute(null,editor.TextArea);Pump();
+        check(mode+"rectangle Shift+Tab cannot absorb an untouched row into a fence",editor.Document.Text==indentedFence,Flat(editor.Document.Text));
+    }
+    static void R30Replace(MainWindow window,SourceEditor editor,Action<string,bool,string> check,string mode,string seed,string query,string value,string expected,bool all){
+        Reset(window,seed);editor.Select(0,0);Call(window,"ShowReplace");Pump();
+        Field<CheckBox>(window,"matchRegex").IsChecked=false;
+        Field<TextBox>(window,"query").Text=query;Field<TextBox>(window,"replacement").Text=value;Pump();
+        Call(window,all?"ReplaceAll":"ReplaceOne");Pump();
+        check(mode+(all?"Replace All ":"Replace ")+Flat(seed),editor.Document.Text==expected,Flat(editor.Document.Text));
+        Call(window,"CloseSearch");Pump();
+    }
+    static string R30Select(MainWindow window,SourceEditor editor,string marked){
+        int start=marked.IndexOf('«'),end=marked.IndexOf('»');
+        string seed=marked.Remove(end,1).Remove(start,1);
+        Reset(window,seed);editor.Select(start,end-start-1);Pump();return seed;
+    }
+    static void R30Box(SourceEditor editor,int first,int col,int last,int lastCol){
+        var area=editor.TextArea;
+        var start=new ICSharpCode.AvalonEdit.TextViewPosition(first,col);
+        var end=new ICSharpCode.AvalonEdit.TextViewPosition(last,lastCol);
+        area.Caret.Position=end;
+        area.Selection=new ICSharpCode.AvalonEdit.Editing.RectangleSelection(area,start,end);
+    }
+    static void VerifyFenceLanding(MainWindow window,Action<string,bool,string> check,SourceEditor editor){
+        foreach(string top in new[]{"---\ntitle: a\n---","```\ncode\n```"})foreach(bool table in new[]{true,false}){
+            string seed=top+(table?"\n| A | B |\n| --- | --- |\n| 1 | 2 |":"\n# Heading");
+            foreach(string input in new[]{"x","|","paste"}){
+                Reset(window,seed);editor.Select(0,0);Pump();
+                editor.Select(top.LastIndexOf('\n')+1,0);
+                if(input=="paste"){
+                    var session=Field<MarkdownLivePreview.Session>(window,"livePreview");
+                    var previous=session.HostPaste;
+                    session.HostPaste=delegate{return (bool)Call(window,"PasteData",new DataObject(DataFormats.UnicodeText,"x"),false);};
+                    try{session.TryGuardedReplace(editor.CaretOffset,0,null,MarkdownLivePreview.EditOrigin.Paste);}
+                    finally{session.HostPaste=previous;}
+                    Pump();
+                }else Type(window,input);
+                string actual=editor.Document.Text;
+                var row=editor.Document.GetLineByNumber(4);
+                string text=editor.Document.GetText(row);
+                var block=MarkdownLivePreview.BlockAt(editor.Document,row);
+                string inserted=input=="paste"?"x":input;
+                bool intact=table?block.InTable&&MarkdownLivePreview.SplitCells(text).Count==2&&text.StartsWith("|",StringComparison.Ordinal):
+                    text.StartsWith("# ",StringComparison.Ordinal);
+                check("basic hidden closer landing "+top[0]+" "+(table?"table ":"heading ")+input,
+                    actual.StartsWith(top+"\n",StringComparison.Ordinal)&&intact&&text.Contains(inserted=="|"&&table?"\\|":inserted),Flat(actual));
+            }
+        }
+    }
+    static bool MatrixOuterRowsStable(TextDocument before,TextDocument after){
+        int first=1,oldLast=before.LineCount,newLast=after.LineCount;
+        while(first<=oldLast&&first<=newLast&&before.GetText(before.GetLineByNumber(first))==after.GetText(after.GetLineByNumber(first))){
+            if(!MatrixSameBlock(before,first,after,first))return false;
+            first++;
+        }
+        while(oldLast>=first&&newLast>=first&&before.GetText(before.GetLineByNumber(oldLast))==after.GetText(after.GetLineByNumber(newLast))){
+            if(!MatrixSameBlock(before,oldLast,after,newLast))return false;
+            oldLast--;newLast--;
+        }
+        return true;
+    }
+    static bool MatrixSameBlock(TextDocument before,int oldNumber,TextDocument after,int newNumber){
+        var a=MarkdownLivePreview.BlockAt(before,before.GetLineByNumber(oldNumber));
+        var b=MarkdownLivePreview.BlockAt(after,after.GetLineByNumber(newNumber));
+        return a.StateKnown&&b.StateKnown&&a.Kind==b.Kind&&a.InTable==b.InTable&&a.After.TableHeader==b.After.TableHeader&&
+            a.InFrontMatter==b.InFrontMatter&&a.IsFenceOpener==b.IsFenceOpener&&a.IsFenceCloser==b.IsFenceCloser&&
+            a.InMath==b.InMath&&a.InHtmlPre==b.InHtmlPre&&a.InHtmlTable==b.InHtmlTable&&a.IsThematicBreak==b.IsThematicBreak&&a.IsToc==b.IsToc;
+    }
+    static void RaiseProbeKey(SourceEditor editor,Key key){
+        var source=PresentationSource.FromVisual(editor.TextArea);
+        var preview=new KeyEventArgs(Keyboard.PrimaryDevice,source,0,key){RoutedEvent=Keyboard.PreviewKeyDownEvent};
+        editor.TextArea.RaiseEvent(preview);
+        if(!preview.Handled){
+            var down=new KeyEventArgs(Keyboard.PrimaryDevice,source,0,key){RoutedEvent=Keyboard.KeyDownEvent};
+            editor.TextArea.RaiseEvent(down);
+        }
+        Pump();
+    }
+    static void BasicLineJoinCase(MainWindow window,Action<string,bool,string> check,string name,string marked,Key key,bool word,string expected,int expectedCaret){
+        int inner=marked.IndexOf('‸');string text=marked.Remove(inner,1);
+        int raw=key==Key.Back?text.LastIndexOf('\n',Math.Max(0,inner-1))+1:text.IndexOf('\n',inner);
+        if(key==Key.Delete&&raw<0)raw=text.Length;
+        if(key==Key.Delete&&raw>0&&text[raw-1]=='\r')raw--;
+        var editor=Field<SourceEditor>(window,"source");
+        foreach(int start in inner==raw?new[]{raw}:new[]{raw,inner}){
+            Reset(window,text);editor.Select(start,0);Pump();
+            int before=editor.CaretOffset;
+            var session=Field<MarkdownLivePreview.Session>(window,"livePreview");
+            bool basic=session!=null&&session.Options.HideMarkers;
+            if(word){(key==Key.Back?EditingCommands.DeletePreviousWord:EditingCommands.DeleteNextWord).Execute(null,editor.TextArea);Pump();}
+            else FenceProbeKey(window,key);
+            int want=expectedCaret<0?start:expectedCaret;
+            check("basic join: "+name+(start==raw?" (raw edge)":" (hidden edge)"),
+                basic&&before==start&&editor.Document.Text==expected&&editor.CaretOffset==want,
+                "basic="+basic+" start="+before+"/"+start+" caret="+editor.CaretOffset+"/"+want+" text=["+Flat(editor.Document.Text)+"]");
+        }
+    }
     static void FenceProbeKey(MainWindow window,Key key){
         var editor=Field<SourceEditor>(window,"source");
         PresentationSource source=PresentationSource.FromVisual(editor);
@@ -1263,7 +2092,7 @@ internal static class InputFormatProbeRunner {
         Field<Button>(window,name).RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));Pump();
     }
     static void FocusSize(MainWindow window,ComboBox combo){window.Activate();combo.ApplyTemplate();var text=combo.Template.FindName("PART_EditableTextBox",combo) as TextBox;if(text!=null){text.Focus();Keyboard.Focus(text);}else combo.Focus();Pump();}
-    static void ChooseSize(MainWindow window,ComboBox combo,string size){FocusSize(window,combo);combo.IsDropDownOpen=true;Pump();var item=combo.ItemContainerGenerator.ContainerFromItem(size) as ComboBoxItem;if(item!=null)item.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice,Environment.TickCount,MouseButton.Left){RoutedEvent=UIElement.PreviewMouseDownEvent,Source=item});combo.SelectedItem=size;combo.IsDropDownOpen=false;Pump();}
+    static void ChooseSize(MainWindow window,ComboBox combo,string size){FocusSize(window,combo);combo.IsDropDownOpen=true;Pump();var item=combo.ItemContainerGenerator.ContainerFromItem(size) as ComboBoxItem;if(item==null)throw new InvalidOperationException("probe: size item not generated: "+size);item.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice,Environment.TickCount,MouseButton.Left){RoutedEvent=UIElement.PreviewMouseUpEvent,Source=item});Pump();if(combo.IsDropDownOpen){combo.IsDropDownOpen=false;Pump();}}
     static string Save(MainWindow window,string outDir,ref int serial){Call(window,"FinishComposition");string path=Path.Combine(outDir,"saved-"+(++serial)+".md");Call(window,"SaveToPath",path,new UTF8Encoding(false),false);return File.ReadAllText(path);}
     static void Pump(){LongLineBench.Idle();Dispatcher.CurrentDispatcher.Invoke(DispatcherPriority.ApplicationIdle,new Action(delegate{}));LongLineBench.Idle();}
     static FieldInfo RequireField(string name){var field=typeof(MainWindow).GetField(name,Members);if(field==null)throw new MissingMemberException("probe: MainWindow has no field '"+name+"'");return field;}

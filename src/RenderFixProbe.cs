@@ -580,6 +580,12 @@ static class RenderFixProbe {
                 Check("review9 layout settles without a redraw loop "+pass,MarkdownLivePreview.DiagLineBuilds==builds,"extra builds="+(MarkdownLivePreview.DiagLineBuilds-builds));
             }
         } finally {Close();}
+        try {
+            string deep="> > > > > > > > > > > > > > > | a | b |\r\n> > > > > > > > > > > > > > > | --- | --- |\r\n> > > > > > > > > > > > > > > | x | y |\r\n\r\nend\r\n";
+            Open(deep,180,dir);
+            long builds=MarkdownLivePreview.DiagLineBuilds;Pump();Pump();Pump();
+            Check("fb18r15 deep indent table settles without redraw loop",MarkdownLivePreview.DiagLineBuilds==builds,"extra builds="+(MarkdownLivePreview.DiagLineBuilds-builds));
+        } finally {Close();}
     }
 
     // 6. The session can attach while the editor is still parentless (Ideal text mode) and the
@@ -743,7 +749,8 @@ static class RenderFixProbe {
     //     muted source row). The summary row keeps its fold sign and title, the body stays, and
     //     the caret line shows its own tag again until the caret leaves it.
     static void RunDetailsTags(string dir) {
-        const string text="<details>\r\n<summary>펼친 상자 제목</summary>\r\n\r\n안의 내용입니다.\r\n\r\n</details>\r\n\r\n끝\r\n";
+        // 2.7.0: a <details> without "open" starts collapsed, so this expanded-block case asks for "open".
+        const string text="<details open>\r\n<summary>펼친 상자 제목</summary>\r\n\r\n안의 내용입니다.\r\n\r\n</details>\r\n\r\n끝\r\n";
         try {
             Open(text,900,dir,true);
             window.UpdateLayout();Pump();
@@ -762,7 +769,7 @@ static class RenderFixProbe {
             int[] offsets;
             string[] visible=session.VisibleText(out offsets).Split('\n');
             bool visibleOk=visible.Length>=6&&visible[0].Length==0&&visible[5].Length==0&&
-                visible[1]=="▸ 펼친 상자 제목"&&visible[3]=="안의 내용입니다.";
+                visible[1]=="펼친 상자 제목"&&visible[3]=="안의 내용입니다.";
             Check("basic view keeps the details title and body",visibleOk,
                 "visible=["+(visible.Length>0?Escape(visible[0]):"-")+"|"+(visible.Length>1?Escape(visible[1]):"-")+"|"+
                 (visible.Length>3?Escape(visible[3]):"-")+"|"+(visible.Length>5?Escape(visible[5]):"-")+"]");
@@ -772,7 +779,7 @@ static class RenderFixProbe {
             editor.Select(document.GetLineByNumber(8).Offset,0);editor.UpdateLayout();Pump();
             string hiddenAgain=Glyphs(view.GetVisualLine(1));
             Check("basic view shows a block tag on the caret line only",
-                revealed.IndexOf("<details>",StringComparison.Ordinal)>=0&&hiddenAgain.Length==0,
+                revealed.IndexOf("<details open>",StringComparison.Ordinal)>=0&&hiddenAgain.Length==0,
                 "caret=["+Escape(revealed)+"], left=["+Escape(hiddenAgain)+"]");
         } finally {Close();}
     }

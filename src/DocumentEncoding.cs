@@ -1,17 +1,129 @@
 ﻿using System;using System.IO;using System.Text;using System.Windows;using System.Windows.Controls;
-namespace MDNote {public partial class MainWindow {
+using ICSharpCode.AvalonEdit;using ICSharpCode.AvalonEdit.Document;using ICSharpCode.AvalonEdit.Editing;
+namespace MDNote {
+internal static class NewlineConverter {
+    internal static string Caption(string newline){return newline=="\r\n"?"CRLF":newline=="\r"?"CR":"LF";}
+    internal const string DefaultNewline="\n";
+    internal static string RestoreChoice(string value,string detected,string stored,string loadedFingerprint,string storedFingerprint){
+        if(detected==DefaultNewline&&(stored=="\r\n"||stored=="\r")&&!String.IsNullOrEmpty(storedFingerprint)
+            &&String.Equals(loadedFingerprint,storedFingerprint,StringComparison.Ordinal)&&value.IndexOf('\n')<0&&value.IndexOf('\r')<0)return stored;
+        return detected;
+    }
+    internal static string ForLine(TextDocument document,DocumentLine line,string selectedNewline=DefaultNewline){
+        if(line.DelimiterLength>0)return document.GetText(line.EndOffset,line.DelimiterLength);
+        var previous=line.PreviousLine;
+        return previous!=null&&previous.DelimiterLength>0?document.GetText(previous.EndOffset,previous.DelimiterLength):selectedNewline;
+    }
+    internal static string DelimiterAt(char current,char next){return current=='\n'?"\n":current=='\r'?(next=='\n'?"\r\n":"\r"):null;}
+    static byte DelimiterCode(string newline){return (byte)(newline=="\r\n"?3:newline=="\r"?2:1);}
+    static string DelimiterFromCode(byte code){return code==3?"\r\n":code==2?"\r":"\n";}
+    internal static void Normalize(TextDocument document,string targetNewline,out string previousNewline,out byte[] previousMixed,SourceEditor editor=null){
+        Apply(document,targetNewline,null,null,null,true,out previousNewline,out previousMixed,editor);
+    }
+    internal static bool Replay(TextDocument document,string targetNewline,string expectedNewline,byte[] targetMixed,byte[] expectedMixed,SourceEditor editor=null){
+        string previous;byte[] mixed;
+        return Apply(document,targetNewline,expectedNewline,targetMixed,expectedMixed,false,out previous,out mixed,editor);
+    }
+    static bool Apply(TextDocument document,string targetNewline,string expectedNewline,byte[] targetMixed,byte[] expectedMixed,bool captureMixed,out string previousNewline,out byte[] previousMixed,SourceEditor editor){
+        previousNewline=null;previousMixed=null;
+        if(document.LineCount<=1)return expectedMixed==null&&targetMixed==null;
+        string value=document.Text;int delimiter=0;bool changed=false;
+        for(int i=0;i<value.Length;i++){
+            string found=DelimiterAt(value[i],i+1<value.Length?value[i+1]:'\0');if(found==null)continue;
+            if(expectedMixed!=null){
+                if(delimiter>=expectedMixed.Length||expectedMixed[delimiter]!=DelimiterCode(found))return false;
+            }else if(expectedNewline!=null&&expectedNewline!=found)return false;
+            if(previousMixed==null&&expectedMixed==null&&previousNewline!=null&&previousNewline!=found){
+                if(!captureMixed)return false;
+                previousMixed=new byte[document.LineCount-1];
+                byte first=DelimiterCode(previousNewline);
+                for(int n=0;n<delimiter;n++)previousMixed[n]=first;
+                previousNewline=null;
+            }
+            if(previousMixed!=null)previousMixed[delimiter]=DelimiterCode(found);
+            else if(delimiter==0)previousNewline=found;
+            if(targetMixed!=null&&delimiter>=targetMixed.Length)return false;
+            string target=targetMixed==null?targetNewline:DelimiterFromCode(targetMixed[delimiter]);
+            if(found!=target)changed=true;
+            delimiter++;
+            i+=found.Length-1;
+        }
+        if((expectedMixed!=null&&delimiter!=expectedMixed.Length)||(targetMixed!=null&&delimiter!=targetMixed.Length))return false;
+        if(previousMixed!=null&&delimiter!=previousMixed.Length)Array.Resize(ref previousMixed,delimiter);
+        if(changed){
+            Action apply=delegate{
+                for(int i=value.Length-1;i>=0;i--){
+                    char c=value[i];if(c!='\r'&&c!='\n')continue;
+                    bool pair=c=='\n'&&i>0&&value[i-1]=='\r';
+                    int start=pair?--i:i;
+                    string found=value.Substring(start,pair?2:1);
+                    delimiter--;
+                    string target=targetMixed==null?targetNewline:DelimiterFromCode(targetMixed[delimiter]);
+                    if(found==target)continue;
+                    int prefix=0;while(prefix<found.Length&&prefix<target.Length&&found[prefix]==target[prefix])prefix++;
+                    int suffix=0;while(suffix<found.Length-prefix&&suffix<target.Length-prefix&&found[found.Length-1-suffix]==target[target.Length-1-suffix])suffix++;
+                    document.Replace(start+prefix,found.Length-prefix-suffix,target.Substring(prefix,target.Length-prefix-suffix));
+                }
+            };
+            if(editor!=null)editor.RunBulkUpdate(apply);
+            else using(document.RunUpdate()){apply();}
+        }
+        return true;
+    }
+    internal struct SelectionState {
+        TextViewPosition start,end,caret;bool empty,rectangle;
+        internal static SelectionState Capture(SourceEditor editor){
+            var area=editor.TextArea;var selection=area.Selection;
+            return new SelectionState {start=selection.StartPosition,end=selection.EndPosition,caret=area.Caret.Position,empty=selection.IsEmpty,rectangle=selection is RectangleSelection};
+        }
+        static int Offset(TextDocument document,TextViewPosition position){
+            var line=document.GetLineByNumber(Math.Max(1,Math.Min(position.Line,document.LineCount)));
+            return line.Offset+Math.Max(0,Math.Min(position.Column-1,line.Length));
+        }
+        internal void Restore(SourceEditor editor){
+            var area=editor.TextArea;var document=editor.Document;
+            area.Caret.Position=caret;
+            if(rectangle)area.Selection=new RectangleSelection(area,start,end);
+            else if(empty)area.ClearSelection();
+            else area.Selection=Selection.Create(area,Offset(document,start),Offset(document,end));
+        }
+    }
+}
+public partial class MainWindow {
+string savedNewline {get{return History.SavedNewline;}set{History.SavedNewline=value;}}
+internal string DocumentNewlineCaption {get{return NewlineConverter.Caption(documentNewline);}}
+internal bool CanToggleDocumentNewline {get{return NewlineToggleAvailable&&!documentOperationBusy&&source.Document!=null&&!source.Document.IsInUpdate;}}
+internal bool NewlineToggleAvailable {get{return editing&&!loading&&!SaveAlreadyPending&&source!=null;}}
+internal void ToggleDocumentNewline(){
+    if(!CanToggleDocumentNewline)return;
+    RunAfterCompositionOrNow(delegate{
+        if(!CanToggleDocumentNewline||CompositionOwnsStore())return;
+        source.EndTypingRun();
+        string before=documentNewline,after=before=="\r\n"?"\n":"\r\n",beforeBuffer;
+        byte[] beforeMixed;
+        var selection=NewlineConverter.SelectionState.Capture(source);
+        double top=source.VerticalOffset,left=source.HorizontalOffset;
+        bool applying=DocumentHistory.Applying;
+        loading=true;DocumentHistory.Applying=true;
+        try{
+            NewlineConverter.Normalize(source.Document,after,out beforeBuffer,out beforeMixed,source);
+            documentNewline=after;selection.Restore(source);
+        }finally{DocumentHistory.Applying=applying;loading=false;}
+        History.RecordNewlineToggle(before,after,beforeBuffer,beforeMixed,selection);
+        SyncSourceHistorySnapshot();RefreshAfterNewlineChange(top,left);UpdateTools();
+    });
+}
+void RefreshAfterNewlineChange(double top,double left){
+    sourceOutlineDirty=true;UpdateTitle();if(searchTextPending)RefreshSearchNow();RefreshOutline();
+    if(tocData!=null&&livePreview!=null&&LivePreviewAttached&&livePreview.TocSeen)EnsureTocHeadingsSoon();
+    source.Focus();
+    if(caretRowCheck!=null&&caretRowCheck.Status==System.Windows.Threading.DispatcherOperationStatus.Pending){caretRowCheck.Abort();caretRowCheck=null;}
+    source.UpdateLayout();source.ScrollToVerticalOffset(top);source.ScrollToHorizontalOffset(left);
+}
 static bool FormatMismatch(string filename,bool textMode){string extension=Path.GetExtension(filename).ToLowerInvariant();return (extension==".txt"&&!textMode)||((extension==".md"||extension==".markdown")&&textMode);}
-// 2.2.0: "ANSI" is the legacy code page of this Windows, as Notepad reads it: CP949 on Korean, GBK
-// on Simplified Chinese, Big5 on Traditional Chinese, Shift-JIS on Japanese, Windows-1252 on English
-// and Western European, 1251 on Russian, and so on (before 2.2.0 it was CP949 everywhere). With the
-// "Beta: UTF-8 worldwide" option the system page is 65001, which the UTF-8 attempt already covered,
-// so the UI language's legacy page is used instead.
 internal static int AnsiCodePage(){int page;try{page=Encoding.Default.CodePage;if(page==65001||page<=0)page=System.Globalization.CultureInfo.CurrentUICulture.TextInfo.ANSICodePage;}catch(Exception){page=1252;}return page==65001||page<=0?1252:page;}
 static Encoding StrictEncoding(int index){switch(index){case 1:return new UTF8Encoding(true,true);case 2:return new UnicodeEncoding(false,true,true);case 4:return new UnicodeEncoding(true,true,true);case 3:return Encoding.GetEncoding(AnsiCodePage(),EncoderFallback.ExceptionFallback,DecoderFallback.ExceptionFallback);default:return new UTF8Encoding(false,true);}}
-// The Save As combo's "keep" entry names the document's own encoding. It is spelled with the same
-// words the Open-with-encoding menu uses, so a Shift-JIS/GBK/Big5/CP1252/UTF-32 document shows a
-// name the user already saw there instead of an index the fixed entries cannot express.
-static string EncodingCaption(Encoding encoding){
+internal static string EncodingCaption(Encoding encoding){
     switch(encoding.CodePage){
         case 65001:return encoding.GetPreamble().Length>0?"UTF-8 (BOM)":"UTF-8";
         case 1200:return "UTF-16 LE";
@@ -27,31 +139,38 @@ static string EncodingCaption(Encoding encoding){
     }
 }
 static string EncodingCaptionForCodePage(int codePage){
-    switch(codePage){
-        case 65001:return "UTF-8";
-        case 1200:return "UTF-16 LE";
-        case 1201:return "UTF-16 BE";
-        case 12000:return "UTF-32 LE";
-        case 12001:return "UTF-32 BE";
-        case 949:return "ANSI (CP949)";
-        case 932:return "Shift JIS";
-        case 936:return "GBK";
-        case 950:return "Big5";
-        case 1252:return "Windows-1252";
-        default:try{return EncodingCaption(Encoding.GetEncoding(codePage));}catch(Exception){return "CP"+codePage;}
-    }
+    try{return EncodingCaption(codePage==65001?new UTF8Encoding(false):Encoding.GetEncoding(codePage));}catch(Exception){return "CP"+codePage;}
 }
-// The path the Save As dialog starts with: the document's own full path so the dialog opens in its
-// folder, the same folder with the converted extension for a format-changing save, and a recovered
-// draft's original file while the tab's own path field stays "" (RC9Tests).
+internal static string SaveEncodingCaption(int index){return index==3?"ANSI (CP"+AnsiCodePage()+")":EncodingCaption(StrictEncoding(index));}
+static string ChooseNewline(int crlf,int lf,int cr){return crlf==0&&lf==0?(cr>0?"\r":NewlineConverter.DefaultNewline):crlf>=lf?"\r\n":"\n";}
+static string DetectNewline(string value){
+    if(value.IndexOf('\r')<0)return NewlineConverter.DefaultNewline;
+    int crlf=0,lf=0,cr=0;
+    for(int i=0;i<value.Length;i++){
+        string found=NewlineConverter.DelimiterAt(value[i],i+1<value.Length?value[i+1]:'\0');
+        if(found=="\r\n"){crlf++;i++;}else if(found=="\n")lf++;else if(found=="\r")cr++;
+    }
+    return ChooseNewline(crlf,lf,cr);
+}
+static string NormalizeLineEndings(string value,string newline){
+    if(newline=="\n"&&value.IndexOf('\r')<0||newline=="\r"&&value.IndexOf('\n')<0)return value;
+    StringBuilder converted=null;int run=0;
+    for(int i=0;i<value.Length;i++){
+        string found=NewlineConverter.DelimiterAt(value[i],i+1<value.Length?value[i+1]:'\0');
+        if(found==null)continue;
+        if(found!=newline){
+            if(converted==null)converted=new StringBuilder(value.Length);
+            converted.Append(value,run,i-run).Append(newline);run=i+found.Length;
+        }
+        i+=found.Length-1;
+    }
+    return converted==null?value:converted.Append(value,run,value.Length-run).ToString();
+}
 static string SaveAsDefaultPath(string documentPath,string recoveredOriginal,bool mismatch,bool plain){
     string original=documentPath;
     if(original==null||original.Length==0)original=recoveredOriginal;
     if(original==null||original.Length==0)return null;
     if(!mismatch)return original;
-    /* A recovery record can hold a bare file name (no directory) and a root path has none either.
-       The bare name converts in place; a root has no file name to convert, so let SaveAsync pick
-       its own default instead of letting Path.Combine throw on a null directory. */
     string directory=Path.GetDirectoryName(original);
     if(directory==null)return null;
     string stem=Path.GetFileNameWithoutExtension(original);
@@ -59,85 +178,71 @@ static string SaveAsDefaultPath(string documentPath,string recoveredOriginal,boo
     return Path.Combine(directory,stem+(plain?".txt":".md"));
 }
 
-// StreamReader BOM autodetection replaces a strict decoder with a permissive one.
-// Choose the encoding ourselves so malformed BOM documents cannot be silently saved lossy.
+// StreamReader's BOM autodetection can replace the strict decoder with a permissive one.
 static string ReadTextFile(string name,out Encoding encoding){string version;return ReadTextFileVersion(name,out encoding,out version);}
 static string ReadTextFileVersion(string name,out Encoding encoding,out string version){byte[] bytes;string newline;bool alreadyNormalized;return ReadTextStreamVersion(name,null,false,out encoding,out version,out bytes,out newline,out alreadyNormalized);}
 static string ReadTextFileVersion(string name,out Encoding encoding,out string version,out byte[] bytes){string newline;bool alreadyNormalized;return ReadTextStreamVersion(name,null,true,out encoding,out version,out bytes,out newline,out alreadyNormalized);}
 static string ReadTextFileForOpen(string name,int? codePage,out Encoding encoding,out string version,out byte[] bytes,out string newline,out bool alreadyNormalized){return ReadTextStreamVersion(name,codePage,true,out encoding,out version,out bytes,out newline,out alreadyNormalized);}
-static string ReadTextStreamVersion(string name,int? codePage,bool needMixedBytes,out Encoding encoding,out string version,out byte[] bytes,out string newline,out bool alreadyNormalized){
+static string ReadTextStreamVersion(string name,int? codePage,bool needMixedBytes,out Encoding encoding,out string version,out byte[] bytes,out string newline,out bool alreadyNormalized,Action<DiskStamp> takeStamp=null){
     const int ChunkBytes=16384;
-    // FileShare.Read as File.ReadAllBytes did: no writer can change the file between the decode/hash pass and the raw-byte pass below.
-    using(var stream=new FileStream(name,FileMode.Open,FileAccess.Read,FileShare.Read,ChunkBytes,FileOptions.SequentialScan)){
+    using(var stream=new FileStream(name,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete,ChunkBytes,FileOptions.SequentialScan)){
+        if(takeStamp!=null)takeStamp(DiskFile.StampFromHandle(name,stream.SafeFileHandle,null));
+        long limit=stream.Length;
         byte[] byteBuf=new byte[ChunkBytes];
-        int firstCount=ReadStreamChunk(stream,byteBuf);
-        int offset=0;
-        bool bom=true;
-        if(codePage.HasValue){
-            int detected=0;
-            if(firstCount>=4&&byteBuf[0]==0xFF&&byteBuf[1]==0xFE&&byteBuf[2]==0&&byteBuf[3]==0){offset=4;detected=12000;}
-            else if(firstCount>=4&&byteBuf[0]==0&&byteBuf[1]==0&&byteBuf[2]==0xFE&&byteBuf[3]==0xFF){offset=4;detected=12001;}
-            else if(firstCount>=3&&byteBuf[0]==0xEF&&byteBuf[1]==0xBB&&byteBuf[2]==0xBF){offset=3;detected=65001;}
-            else if(firstCount>=2&&byteBuf[0]==0xFF&&byteBuf[1]==0xFE){offset=2;detected=1200;}
-            else if(firstCount>=2&&byteBuf[0]==0xFE&&byteBuf[1]==0xFF){offset=2;detected=1201;}
-            else bom=false;
-            if(offset>0&&detected!=codePage.Value)throw new InvalidDataException(TranslatedText(SavedLanguage(),"선택한 인코딩과 파일의 BOM이 다릅니다. 자동 감지 또는 BOM에 맞는 인코딩을 선택해 주세요."));
-            switch(codePage.Value){
-                case 65001:encoding=new UTF8Encoding(offset>0,true);break;
-                case 1200:encoding=new UnicodeEncoding(false,offset>0,true);break;
-                case 1201:encoding=new UnicodeEncoding(true,offset>0,true);break;
-                case 12000:encoding=new UTF32Encoding(false,offset>0,true);break;
-                case 12001:encoding=new UTF32Encoding(true,offset>0,true);break;
-                default:encoding=Encoding.GetEncoding(codePage.Value,EncoderFallback.ExceptionFallback,DecoderFallback.ExceptionFallback);break;
-            }
-        }else{
-            if(firstCount>=4&&byteBuf[0]==0xFF&&byteBuf[1]==0xFE&&byteBuf[2]==0&&byteBuf[3]==0){encoding=new UTF32Encoding(false,true,true);offset=4;}
-            else if(firstCount>=4&&byteBuf[0]==0&&byteBuf[1]==0&&byteBuf[2]==0xFE&&byteBuf[3]==0xFF){encoding=new UTF32Encoding(true,true,true);offset=4;}
-            else if(firstCount>=3&&byteBuf[0]==0xEF&&byteBuf[1]==0xBB&&byteBuf[2]==0xBF){encoding=StrictEncoding(1);offset=3;}
-            else if(firstCount>=2&&byteBuf[0]==0xFF&&byteBuf[1]==0xFE){encoding=StrictEncoding(2);offset=2;}
-            else if(firstCount>=2&&byteBuf[0]==0xFE&&byteBuf[1]==0xFF){encoding=StrictEncoding(4);offset=2;}
-            else{encoding=StrictEncoding(0);bom=false;}
+        int firstCount=ReadStreamChunk(stream,byteBuf,(int)Math.Min(byteBuf.Length,limit));
+        int offset=0,detected=0;
+        if(codePage!=1200&&firstCount>=4&&byteBuf[0]==0xFF&&byteBuf[1]==0xFE&&byteBuf[2]==0&&byteBuf[3]==0){offset=4;detected=12000;}
+        else if(firstCount>=4&&byteBuf[0]==0&&byteBuf[1]==0&&byteBuf[2]==0xFE&&byteBuf[3]==0xFF){offset=4;detected=12001;}
+        else if(firstCount>=3&&byteBuf[0]==0xEF&&byteBuf[1]==0xBB&&byteBuf[2]==0xBF){offset=3;detected=65001;}
+        else if(firstCount>=2&&byteBuf[0]==0xFF&&byteBuf[1]==0xFE){offset=2;detected=1200;}
+        else if(firstCount>=2&&byteBuf[0]==0xFE&&byteBuf[1]==0xFF){offset=2;detected=1201;}
+        bool bom=offset>0;
+        if(bom&&codePage.HasValue&&detected!=codePage.Value)throw new InvalidDataException(TranslatedText(SavedLanguage(),"선택한 인코딩과 파일의 BOM이 다릅니다. 자동 감지 또는 BOM에 맞는 인코딩을 선택해 주세요."));
+        int selectedPage=codePage??(bom?detected:65001);
+        switch(selectedPage){
+            case 65001:encoding=new UTF8Encoding(bom,true);break;
+            case 1200:encoding=new UnicodeEncoding(false,bom,true);break;
+            case 1201:encoding=new UnicodeEncoding(true,bom,true);break;
+            case 12000:encoding=new UTF32Encoding(false,bom,true);break;
+            case 12001:encoding=new UTF32Encoding(true,bom,true);break;
+            default:encoding=Encoding.GetEncoding(selectedPage,EncoderFallback.ExceptionFallback,DecoderFallback.ExceptionFallback);break;
         }
         string text;
         int crlf,lf,cr;
         try{
-            text=DecodeStreamText(stream,byteBuf,firstCount,offset,encoding,out version,out crlf,out lf,out cr);
+            text=DecodeStreamText(stream,byteBuf,firstCount,offset,limit,encoding,out version,out crlf,out lf,out cr);
         }catch(DecoderFallbackException){
             if(bom||codePage.HasValue)throw;
             encoding=StrictEncoding(3);
             stream.Position=0;
-            firstCount=ReadStreamChunk(stream,byteBuf);
-            text=DecodeStreamText(stream,byteBuf,firstCount,0,encoding,out version,out crlf,out lf,out cr);
+            firstCount=ReadStreamChunk(stream,byteBuf,(int)Math.Min(byteBuf.Length,limit));
+            text=DecodeStreamText(stream,byteBuf,firstCount,0,limit,encoding,out version,out crlf,out lf,out cr);
         }
-        if(crlf==0&&lf==0){newline=cr>0?"\r":"\n";alreadyNormalized=true;}
-        else{
-            newline=crlf>=lf?"\r\n":"\n";
-            alreadyNormalized=newline=="\r\n"?(lf==0&&cr==0):(crlf==0&&cr==0);
-        }
+        newline=ChooseNewline(crlf,lf,cr);
+        alreadyNormalized=newline=="\r"||(newline=="\r\n"?(lf==0&&cr==0):(crlf==0&&cr==0));
         bytes=null;
         if(!alreadyNormalized&&needMixedBytes){
-            stream.Position=0;
-            long len=stream.Length;
-            if(len>0&&len<=Int32.MaxValue){
+            long len=stream.Position;
+            if(len<=Int32.MaxValue){
+                stream.Position=0;
                 bytes=new byte[(int)len];
-                int got=0;
-                while(got<bytes.Length){int n=stream.Read(bytes,got,bytes.Length-got);if(n<=0)break;got+=n;}
-                if(got<bytes.Length)Array.Resize(ref bytes,got);
-            }else if(len==0)bytes=new byte[0];
+                if(ReadStreamChunk(stream,bytes,bytes.Length)!=bytes.Length||!String.Equals(FileVersion.Of(bytes),version,StringComparison.Ordinal))
+                    throw new IOException(new System.ComponentModel.Win32Exception(1237).Message);
+            }
         }
         return text;
     }
 }
-static int ReadStreamChunk(FileStream stream,byte[] buffer){
+static int ReadStreamChunk(FileStream stream,byte[] buffer,int count){
     int total=0;
-    while(total<buffer.Length){
-        int n=stream.Read(buffer,total,buffer.Length-total);
+    while(total<count){
+        int n=stream.Read(buffer,total,count-total);
         if(n<=0)break;
         total+=n;
     }
     return total;
 }
-static string DecodeStreamText(FileStream stream,byte[] byteBuf,int firstCount,int firstOffset,Encoding encoding,out string version,out int crlf,out int lf,out int cr){
+static string DecodeStreamText(FileStream stream,byte[] byteBuf,int firstCount,int firstOffset,long limit,Encoding encoding,out string version,out int crlf,out int lf,out int cr){
     Decoder decoder=encoding.GetDecoder();
     char[] charBuf=new char[encoding.GetMaxCharCount(byteBuf.Length)];
     byte[] emptyBytes=new byte[0];
@@ -151,7 +256,8 @@ static string DecodeStreamText(FileStream stream,byte[] byteBuf,int firstCount,i
         for(;;){
             if(!first){
                 byteStart=0;
-                chunkCount=stream.Read(byteBuf,0,byteBuf.Length);
+                int count=(int)Math.Min(byteBuf.Length,limit-stream.Position);
+                chunkCount=count>0?stream.Read(byteBuf,0,count):0;
             }
             first=false;
             if(chunkCount<=0)break;
@@ -184,28 +290,13 @@ static void CountStreamNewlines(char[] chars,int count,ref int crlf,ref int lf,r
         else cr++;
     }
     for(;i<count;i++){
-        char c=chars[i];
-        if(c=='\r'){
-            if(i+1<count){if(chars[i+1]=='\n'){crlf++;i++;}else cr++;}
-            else pendingCr=true;
-        }else if(c=='\n')lf++;
+        string found=NewlineConverter.DelimiterAt(chars[i],i+1<count?chars[i+1]:'\0');
+        if(found=="\r\n"){crlf++;i++;}
+        else if(found=="\n")lf++;
+        else if(found=="\r"){if(i+1==count)pendingCr=true;else cr++;}
     }
 }
-// Saving changes bytes, not the editing buffer or its history. `saved` is the exact buffer
-// snapshot at the save point, not the normalized/converted file text: the O(1) dirty checks,
-// tab state and recovery checks all compare in that same representation. Disk conflicts use
-// documentFingerprint instead. Keeping this snapshot also leaves history offsets byte-exact.
-// The rich source mirror is untouched as well, so the next rich edit can still take the delta
-// path; AcceptSerializedEdit verifies that delta against the mirror before it applies one.
-// Save As to the other format is the exception: the tab ends in the file's mode (RC7), so the
-// mode switch runs first through the explicit toggle's one-step conversion and the file is then
-// written from the converted buffer. Ordinary saves never switch mode or convert the buffer.
-// Every save normalizes the file to documentNewline (output only); the buffer and its history
-// keep their newlines.
 bool saveInProgress;
-// Above ToggleTextMode's deferral threshold a format-changing Save As must not duplicate the
-// conversion synchronously: it goes through the queued async conversion (and its overlay) and the
-// file is written only after that conversion finished.
 bool FormatChangeNeedsAsync(string target,bool changeFormat){
     if(!changeFormat)return false;
     string extension=Path.GetExtension(target).ToLowerInvariant();
@@ -215,44 +306,56 @@ bool FormatChangeNeedsAsync(string target,bool changeFormat){
     int length=documentText.Length;if(source.Document.TextLength>length)length=source.Document.TextLength;
     return length>=256*1024;
 }
-/* Probes and RC9Tests call SaveToPath / SaveToPathAsync by name through reflection with their three
-   arguments, so their arity stays; the path a conflict prompt approved travels through the Core
-   variants below as a parameter of that one retry save (never as window state). */
 bool SaveToPath(string target,Encoding encoding,bool changeFormat){return SaveToPathCore(target,encoding,changeFormat,null,null,null,null);}
 bool SaveToPathCore(string target,Encoding encoding,bool changeFormat,string approvedPath,string approvedVersion=null,string expectedPath=null,string expectedVersion=null){
     FlushDocumentChanges();
-    if(!FormatChangeNeedsAsync(target,changeFormat))return SaveToPathNow(target,encoding,changeFormat,approvedPath,approvedVersion,expectedPath,expectedVersion);
+    if(!FormatChangeNeedsAsync(target,changeFormat)){
+        using(var reservation=ReserveSaveTarget(DiskFile.Resolve(target)))
+            return SaveToPathNow(target,encoding,changeFormat,approvedPath,approvedVersion,expectedPath,expectedVersion,reservation.Target);
+    }
     var previous=System.Threading.SynchronizationContext.Current;bool set=Dispatcher.CheckAccess()&&previous==null;
     if(set)System.Threading.SynchronizationContext.SetSynchronizationContext(new System.Windows.Threading.DispatcherSynchronizationContext(Dispatcher));
     try{return WaitForSaveTask(SaveToPathAsyncCore(target,encoding,changeFormat,approvedPath,approvedVersion,expectedPath,expectedVersion));}
     finally{if(set)System.Threading.SynchronizationContext.SetSynchronizationContext(previous);}
 }
-System.Threading.Tasks.Task<bool> SaveToPathAsync(string target,Encoding encoding,bool changeFormat){return SaveToPathAsyncCore(target,encoding,changeFormat,null,null,null,null);}
-async System.Threading.Tasks.Task<bool> SaveToPathAsyncCore(string target,Encoding encoding,bool changeFormat,string approvedPath,string approvedVersion=null,string expectedPath=null,string expectedVersion=null,Action<bool> afterWrite=null){
+System.Threading.Tasks.Task<bool> SaveToPathAsync(string target,Encoding encoding,bool changeFormat){
+    var previous=System.Threading.SynchronizationContext.Current;
+    bool set=Dispatcher.CheckAccess()&&previous==null;
+    if(set)System.Threading.SynchronizationContext.SetSynchronizationContext(new System.Windows.Threading.DispatcherSynchronizationContext(Dispatcher));
+    try{return SaveToPathAsyncCore(target,encoding,changeFormat,null,null,null,null);}
+    finally{if(set)System.Threading.SynchronizationContext.SetSynchronizationContext(previous);}
+}
+async System.Threading.Tasks.Task<bool> SaveToPathAsyncCore(string target,Encoding encoding,bool changeFormat,string approvedPath,string approvedVersion=null,string expectedPath=null,string expectedVersion=null,Action<bool> afterWrite=null,SaveTargetReservation reservation=null,bool imageRewrite=false){
     FlushDocumentChanges();
-    if(!FormatChangeNeedsAsync(target,changeFormat)){
-        bool directSaved=SaveToPathNow(target,encoding,changeFormat,approvedPath,approvedVersion,expectedPath,expectedVersion);
-        if(afterWrite!=null)afterWrite(directSaved);
-        return directSaved;
-    }
     if(saveInProgress)return false;
+    bool ownReservation=reservation==null;
+    if(ownReservation&&(documentOperationBusy||fileOpenRunning))return false;
+    if(ownReservation)reservation=ReserveSaveTarget(DiskFile.Resolve(target));
     saveInProgress=true;
     try{
-        bool targetPlain=String.Equals(Path.GetExtension(target),".txt",StringComparison.OrdinalIgnoreCase);
-        FileOperation operation=QueueModeConversionForSaveAsync(targetPlain,target,encoding,approvedPath,approvedVersion,expectedPath,expectedVersion,afterWrite);
-        return await operation.Completion.Task;
-    }finally{saveInProgress=false;}
+        if(FormatChangeNeedsAsync(target,changeFormat)){
+            SetSaveRewriteLock(true);
+            bool targetPlain=String.Equals(Path.GetExtension(target),".txt",StringComparison.OrdinalIgnoreCase);
+            return await RunModeConversionForSaveAsync(targetPlain,target,reservation.Target,encoding,approvedPath,approvedVersion,expectedPath,expectedVersion,afterWrite);
+        }
+        bool directSaved=await SaveToPathPreparedAsync(target,encoding,changeFormat,approvedPath,approvedVersion,expectedPath,expectedVersion,reservation.Target,true,imageRewrite);
+        if(afterWrite!=null)afterWrite(directSaved);
+        return directSaved;
+    }finally{
+        saveInProgress=false;
+        if(ownReservation){try{SetSaveRewriteLock(false);}finally{reservation.Dispose();StartFileOpenDrain();}}
+    }
 }
-bool SaveToPathNow(string target,Encoding encoding,bool changeFormat,string approvedPath=null,string approvedVersion=null,string expectedPath=null,string expectedVersion=null){
-    string extension=Path.GetExtension(target).ToLowerInvariant();bool switched=false;
+bool SaveToPathNow(string target,Encoding encoding,bool changeFormat,string approvedPath=null,string approvedVersion=null,string expectedPath=null,string expectedVersion=null,DiskFile.Target resolvedTarget=null){
+    return SaveToPathPreparedAsync(target,encoding,changeFormat,approvedPath,approvedVersion,expectedPath,expectedVersion,resolvedTarget,false,false).GetAwaiter().GetResult();
+}
+async System.Threading.Tasks.Task<bool> SaveToPathPreparedAsync(string target,Encoding encoding,bool changeFormat,string approvedPath,string approvedVersion,string expectedPath,string expectedVersion,DiskFile.Target resolvedTarget,bool background,bool imageRewrite){
+    bool switched=false;
+    string extension=Path.GetExtension(target).ToLowerInvariant();
     if(changeFormat&&(extension==".txt"||extension==".md"||extension==".markdown")){
         bool targetPlain=extension==".txt";
         if(targetPlain!=PlainText){
-            /* The conversion is committed before the write can fail, so its mode entry is held
-               back and the tab is put back as it was when the write does not happen. The explicit
-               toggle's one-step conversion runs synchronously here: ToggleTextMode defers to
-               RunAfterComposition while an IME store still owns the text, and the save then saw
-               the old mode and returned false without saving or converting anything. */
+            // The save needs the converted mode synchronously; the UI toggle can defer it while the IME owns the text store.
             saveConversionDeferred=true;
             bool beforeEditing=editing,beforePreview=preview.IsChecked==true;
             try{FinishComposition();ToggleTextModeNow();}
@@ -260,95 +363,102 @@ bool SaveToPathNow(string target,Encoding encoding,bool changeFormat,string appr
             finally{saveConversionDeferred=false;}
             switched=targetPlain==PlainText;
             if(!switched){RollbackSaveConversionView(beforeEditing,beforePreview);return false;}
-            bool saved;
-            try{saved=WriteConvertedToPath(target,encoding,switched,approvedPath,approvedVersion,expectedPath,expectedVersion);}
-            catch{RollbackSaveConversionView(beforeEditing,beforePreview);throw;}
-            if(!saved){RollbackSaveConversionView(beforeEditing,beforePreview);return false;}
-            FinishSaveConversion(activeDocument);
-            return saved;
+            try{
+                if(background)SetSaveRewriteLock(true);
+                await WriteConvertedToPathAsync(target,encoding,true,approvedPath,approvedVersion,expectedPath,expectedVersion,resolvedTarget,background);
+            }catch{RollbackSaveConversionView(beforeEditing,beforePreview);throw;}
+            return true;
         }
     }
-    return WriteConvertedToPath(target,encoding,switched,approvedPath,approvedVersion,expectedPath,expectedVersion);
+    if(background&&imageRewrite)SetSaveRewriteLock(true);
+    await WriteConvertedToPathAsync(target,encoding,false,approvedPath,approvedVersion,expectedPath,expectedVersion,resolvedTarget,background);
+    return true;
 }
-/* True when a path is held by a tab other than the active document, or by another window. The
-   active document's own file is the ordinary save target and is excluded by the caller (UI bug
-   hunt 4 item 2). */
-bool SaveTargetHeldElsewhere(string full){
-    foreach(var document in documents){
-        if(Object.ReferenceEquals(document,activeDocument))continue;
-        string held=document.Path;
-        if(held==null||held.Length==0)continue;
-        string other;
-        try{other=Path.GetFullPath(held);}catch(Exception){continue;}
-        if(String.Equals(other,full,StringComparison.OrdinalIgnoreCase))return true;
-    }
-    MainWindow owner=WindowWithFile(Application.Current,full);
-    return owner!=null&&!Object.ReferenceEquals(owner,this);
+bool CanPreserveSaveBytes(Encoding encoding,bool switched){
+    return !switched&&!HasUnsavedChanges&&documentFingerprint!=null&&documentFingerprint!="missing"
+        &&encoding.CodePage==documentEncoding.CodePage&&encoding.GetPreamble().Length==documentEncoding.GetPreamble().Length;
 }
-bool WriteConvertedToPath(string target,Encoding encoding,bool switched,string approvedPath=null,string approvedVersion=null,string expectedPath=null,string expectedVersion=null){
-    bool plain=PlainText;string original=text;
-    /* Newlines are normalized for the file only, exactly like an ordinary save; the buffer (and the
-       history offsets recorded for it) keeps the newlines the conversion produced. */
-    string output=NormalizeLineEndings(original,documentNewline);
-    byte[] originalBytes=!switched&&BufferMatchesSavedString(original)&&documentOriginalBytes!=null&&encoding.CodePage==documentEncoding.CodePage&&encoding.GetPreamble().Length==documentEncoding.GetPreamble().Length?documentOriginalBytes:null;
-    encoding.GetByteCount(output);
-    string fullTarget=Path.GetFullPath(target);
-    /* A Save As onto a file another tab or window already holds would leave two editors on one
-       path, each later refusing the other's save as a conflict (UI bug hunt 4 item 2). Saving the
-       document's own file is not a duplicate. */
-    bool ownPath=false;
-    if(path!=null&&path.Length>0){try{ownPath=String.Equals(Path.GetFullPath(path),fullTarget,StringComparison.OrdinalIgnoreCase);}catch(Exception){}}
-    if(!ownPath&&SaveTargetHeldElsewhere(fullTarget))throw new SaveTargetInUseException();
-    using(var lease=new SaveLease(target)){
-        /* The conflict retry's own write: answering "yes" and then keeping the same file name
-           approves replacing only the disk version the prompt named. Revalidate both before writing
-           the temp file and right before the atomic replace after the temp file is flushed. */
-        CheckSaveConflict(fullTarget,approvedPath,approvedVersion,expectedPath,expectedVersion);
-        /* The exact bytes this save writes: the unchanged-file shortcut's original bytes, or the
-           encoding's preamble plus the encoded output (the same bytes the writer produces). */
-        byte[] content=originalBytes;
-        if(content==null){byte[] preamble=encoding.GetPreamble();byte[] body=encoding.GetBytes(output);if(preamble.Length==0)content=body;else{content=new byte[preamble.Length+body.Length];Array.Copy(preamble,0,content,0,preamble.Length);Array.Copy(body,0,content,preamble.Length,body.Length);}}
-        WriteDocumentAtomic(target,output,encoding,content,(Func<bool>)delegate{return CheckSaveConflict(fullTarget,approvedPath,approvedVersion,expectedPath,expectedVersion);});
-        /* The fingerprint is the hash of what this save wrote, not a re-read of the file: a write
-           landing between our commit and that read would otherwise be adopted as this window's own
-           version and the next save would overwrite it without a prompt (review item 2). */
-        documentFingerprint=FileVersion.Of(content);documentFingerprintPath=fullTarget;
+bool saveRewriteLocked,saveUnlockMeasurementPending;
+void SetSaveRewriteLock(bool value){
+    if(saveRewriteLocked==value)return;
+    saveRewriteLocked=value;documentOperationBusy=value;LayoutMode();UpdateTools();
+    if(!value&&saveUnlockMeasurementPending){saveUnlockMeasurementPending=false;MeasureFileOpen("editing-unlocked");}
+}
+async System.Threading.Tasks.Task WriteConvertedToPathAsync(string target,Encoding encoding,bool switched,string approvedPath,string approvedVersion,string expectedPath,string expectedVersion,DiskFile.Target resolvedTarget,bool background=true,Action beforeCommit=null){
+    bool plain=PlainText;string newline=documentNewline;
+    var tab=activeDocument;
+    var editor=source;
+    var document=editor==null?null:editor.Document;
+    var version=document==null?null:document.Version;
+    string original=text;
+    SavedBaseline snapshot=null;
+    if(original.Length>=SavedBaseline.LargeThresholdChars){
+        if(document!=null&&!sourceMirrorOutdated&&document.TextLength==original.Length)snapshot=SavedBaseline.Capture(document);
+        else snapshot=new SavedBaseline(new StringTextSource(original),null);
     }
-    // The save point is the buffer as it stands after the mode switch. Undoing the conversion
-    // entry (Ctrl+Z) returns the previous mode and text, which is then dirty against this file.
+    string previousAssetBase=DocumentAssetBasePath(resolvedTarget);
+    string baseline=SaveConflictBaseline(resolvedTarget,approvedPath,approvedVersion,expectedPath,expectedVersion);
+    byte[] content=CanPreserveSaveBytes(encoding,switched)?documentOriginalBytes:null;
+    bool keepCachedBytes=content!=null;
+    if(content==null){
+        string output=NormalizeLineEndings(original,newline);
+        byte[] preamble=encoding.GetPreamble();byte[] body=encoding.GetBytes(output);
+        if(preamble.Length==0)content=body;else{content=new byte[preamble.Length+body.Length];Array.Copy(preamble,0,content,0,preamble.Length);Array.Copy(body,0,content,preamble.Length,body.Length);}
+    }
+    Action<string> observe=null;
+#if PROBES
+    if(Program.IsSelfTest&&AtomicWriteObserver!=null){var observer=AtomicWriteObserver;observe=delegate(string phase){if(phase!="writing-temp")observer(phase);};}
+#endif
+    Func<DiskStamp> commit=delegate{
+        string commitVersion=CheckSaveConflict(resolvedTarget,baseline,approvedPath,approvedVersion);
+        string fingerprint=FileVersion.Of(content);
+        var stamp=DiskFile.Write(resolvedTarget,content,commitVersion,observe,beforeCommit,captureStamp:true)??DiskStamp.FromFingerprint(resolvedTarget.Name,fingerprint);
+        stamp.Fingerprint=fingerprint;
+        return stamp;
+    };
+    if(background){if(source!=null)source.BreakTypingRun();History.SealTypingRun();}
+    var committedStamp=background?await System.Threading.Tasks.Task.Run(commit):commit();
+    if(!Object.ReferenceEquals(tab,activeDocument)||!Object.ReferenceEquals(editor,source)||(editor!=null&&!Object.ReferenceEquals(document,editor.Document)))return;
+    bool currentPlain=PlainText;
+    bool saveCompletedCurrentState=(document==null||Object.ReferenceEquals(version,document.Version))&&currentPlain==plain&&documentNewline==newline;
+    documentFingerprint=committedStamp.Fingerprint;documentFingerprintPath=resolvedTarget.Name;
+    TakeLoadedFileStamp(documentFingerprintPath,committedStamp);
+    if(!keepCachedBytes)documentOriginalBytes=null;
     if(explicitCodePage.HasValue&&(encoding.CodePage!=explicitCodePage.Value||encoding.GetPreamble().Length!=documentEncoding.GetPreamble().Length))explicitCodePage=null;
-    documentOriginalBytes=originalBytes;path=target;textMode=plain;
-    recoveredDocument=false;ForgetRecovery(activeDocument);documentEncoding=encoding;
-    StoreSavedBaseline(original,true);
-    if(source!=null)source.BreakTypingRun();
-    History.SealTypingRun();
-    RememberRecent(target);CaptureTab();UpdateTitle();return true;
+    path=target;if(PlainText!=currentPlain)textMode=currentPlain;
+    recoveredDocument=false;documentEncoding=encoding;
+    bool assetBaseChanged=FolderChangedTo(NormalizedFolder(previousAssetBase),DocumentAssetBasePath());
+    if(switched)FinishSaveConversion(tab);
+    StoreCommittedBaseline(original,snapshot,newline,plain,saveCompletedCurrentState,assetBaseChanged);
+    if(saveCompletedCurrentState){if(source!=null)source.BreakTypingRun();History.SealTypingRun();ForgetRecovery(activeDocument);}
+    if(assetBaseChanged)UpdateUndoRedoTools();
+    RememberRecent(target);CaptureTab();FolderDocumentSaved();UpdateTitle();
 }
-// Callers that cannot await (the close prompt's synchronous Confirm, tab close, tests) still get
-// the asynchronous conversion: start it on the dispatcher and pump until it finishes. Only the UI
-// thread can pump; another thread just waits for the dispatcher work.
-bool WaitForSaveTask(System.Threading.Tasks.Task<bool> task){
+bool WaitForSaveTask(System.Threading.Tasks.Task<bool> task,int timeoutMilliseconds=300000){
     if(task.IsCompleted)return task.GetAwaiter().GetResult();
     if(!Dispatcher.CheckAccess())return task.GetAwaiter().GetResult();
     var frame=new System.Windows.Threading.DispatcherFrame();
     var timer=new System.Windows.Threading.DispatcherTimer(System.Windows.Threading.DispatcherPriority.Background);timer.Interval=TimeSpan.FromMilliseconds(10);
-    long started=System.Diagnostics.Stopwatch.GetTimestamp();
-    timer.Tick+=delegate{if(task.IsCompleted||(System.Diagnostics.Stopwatch.GetTimestamp()-started)*1000.0/System.Diagnostics.Stopwatch.Frequency>=300000.0){timer.Stop();frame.Continue=false;}};
+    long started=System.Diagnostics.Stopwatch.GetTimestamp(),modalAtStart=ModalDialogTicks;
+    timer.Tick+=delegate{
+        if(!task.IsCompleted){
+            if(modalDialogDepth>0||fileOpenSaveCommitting)return;
+            long elapsed=System.Diagnostics.Stopwatch.GetTimestamp()-started-(ModalDialogTicks-modalAtStart);
+            if(elapsed*1000.0/System.Diagnostics.Stopwatch.Frequency<timeoutMilliseconds)return;
+        }
+        timer.Stop();frame.Continue=false;
+    };
     timer.Start();
     try{System.Windows.Threading.Dispatcher.PushFrame(frame);}finally{timer.Stop();}
     if(!task.IsCompleted){CancelFileOpen();return false;}
     return task.GetAwaiter().GetResult();
 }
-// The probe/test entry points run before Application.Run installs the dispatcher's
-// SynchronizationContext; without one the conversion's awaits would resume on the thread pool.
 System.Threading.Tasks.Task<bool> SaveTaskOnDispatcher(bool saveAs){return SaveOnDispatcher(saveAs,null,null);}
-/* The conflict retry, carrying the path and disk version its prompt approved (one prompt per save). Only this call
-   passes it; a probe can call it by name to start an approved save without the prompt. */
 System.Threading.Tasks.Task<bool> RetrySaveOnDispatcher(string approvedPath,string approvedVersion){return SaveOnDispatcher(true,approvedPath,approvedVersion);}
-System.Threading.Tasks.Task<bool> SaveOnDispatcher(bool saveAs,string approvedPath,string approvedVersion=null){
+System.Threading.Tasks.Task<bool> SaveOnDispatcher(bool saveAs,string approvedPath,string approvedVersion=null,DiskFile.Target approvedTarget=null){
     var previous=System.Threading.SynchronizationContext.Current;bool set=Dispatcher.CheckAccess()&&previous==null;
     if(set)System.Threading.SynchronizationContext.SetSynchronizationContext(new System.Windows.Threading.DispatcherSynchronizationContext(Dispatcher));
-    try{return SaveAsync(saveAs,approvedPath,approvedVersion);}
+    try{return SaveAsync(saveAs,approvedPath,approvedVersion,approvedTarget);}
     finally{if(set)System.Threading.SynchronizationContext.SetSynchronizationContext(previous);}
 }
 }}

@@ -13,9 +13,9 @@ using ICSharpCode.AvalonEdit.Rendering;
 
 namespace MDNote {
 public partial class MainWindow {
-    const string LinkProbeText = "# 제목\n\n본문 [인라인](https://example.invalid/inline) 링크와 각주[^1] 및 [문서][docs] 참조.\n\n[^1]: 각주 정의 텍스트\n\n[docs]: https://example.invalid/docs\n";
+    const string LinkProbeText = "# 제목\n\n본문 `[^1]`와 \\[^1] 예제, [인라인](https://example.invalid/inline) 링크와 각주[^1] 및 [문서][docs] 참조.\n\n[^1]: 각주 정의 텍스트\n\n[docs]: <https://example.invalid/my docs> \"title\"\n[DOCS]: https://example.invalid/second\n";
     const string LinkProbeInline = "https://example.invalid/inline";
-    const string LinkProbeDocs = "https://example.invalid/docs";
+    const string LinkProbeDocs = "https://example.invalid/my docs";
     // #anchor fixture: Korean and spaced headings, a duplicate pair (the first must win), one
     // fenced block for the copy menu, and a link to a heading that does not exist.
     const string LinkProbeAnchorText =
@@ -27,11 +27,13 @@ public partial class MainWindow {
         "\n"+
         "## Hello World\n"+
         "\n"+
-        "## 같은 이름\n"+
+        "# :tada: Release\n"+
         "\n"+
         "## 같은 이름\n"+
         "\n"+
-        "[위로](#맨-위-제목) [한글](#한글-제목) [대소문자](#HELLO-WORLD) [중복](#같은-이름) [없음](#없는-제목)\n"+
+        "## 같은 이름\n"+
+        "\n"+
+        "[위로](#맨-위-제목) [한글](#한글-제목) [대소문자](#HELLO-WORLD) [go](#tada-release) [중복](#같은-이름) [중복2](#같은-이름-1) [없음](#없는-제목)\n"+
         "\n"+
         "```text\n"+
         "alpha\n"+
@@ -53,6 +55,7 @@ public partial class MainWindow {
         Markdown.LinkOpener=delegate(string url,string document){opened=url;};
         MainWindow live=null;
         try {
+            LinkProbeOfflinePaths(check);
             // The live view is the only surface left: read mode is the live read surface at any
             // size, and edit mode is the AvalonEdit source with the same transformer runs.
             ProbeDefaults.Live=true;
@@ -65,7 +68,7 @@ public partial class MainWindow {
             DocumentLine noteLine=live.source.Document.GetLineByNumber(5);
             DocumentLine refLine=live.source.Document.GetLineByNumber(7);
             string bodyText=live.source.Document.GetText(bodyLine),noteText=live.source.Document.GetText(noteLine),refText=live.source.Document.GetText(refLine);
-            int noteStart=bodyText.IndexOf("[^1]",StringComparison.Ordinal),inlineAt=bodyText.IndexOf("[인라인]",StringComparison.Ordinal),referenceAt=bodyText.IndexOf("[문서]",StringComparison.Ordinal);
+            int noteStart=bodyText.LastIndexOf("[^1]",StringComparison.Ordinal),inlineAt=bodyText.IndexOf("[인라인]",StringComparison.Ordinal),referenceAt=bodyText.IndexOf("[문서]",StringComparison.Ordinal);
             int noteIdAt=noteText.IndexOf('^')+1,noteBodyAt=noteText.IndexOf(':')+2,refBodyAt=0;
             MarkdownLivePreview.LineInfo bodyInfo=session.Info(bodyLine),noteInfo=session.Info(noteLine),refInfo=session.Info(refLine);
             bool refStyle=noteStart>=0&&LinkProbeHasStyle(bodyInfo,noteStart+2,MarkdownLivePreview.Style.Link|MarkdownLivePreview.Style.Superscript);
@@ -101,7 +104,7 @@ public partial class MainWindow {
             check("live reference link resolves its definition",ctrlReferenceLive&&urls.Count==1&&urls[0]=="ref:docs"&&opened==LinkProbeDocs,"urls="+LinkProbeJoin(urls)+", opened="+(opened==null?"-":opened));
             urls.Clear();bool markerLive=session.ActivateLinkAt(noteLine.Offset+1,true);
             int selectedLine=live.source.Document.GetLineByOffset(Math.Min(live.source.SelectionStart,live.source.Document.TextLength)).LineNumber;
-            check("live definition marker selects the first reference",markerLive&&urls.Count==0&&live.source.SelectedText=="[^1]"&&selectedLine==3,"urls="+urls.Count+", selected='"+live.source.SelectedText+"', line="+selectedLine);
+            check("live definition marker selects the first reference",markerLive&&urls.Count==0&&live.source.SelectedText=="[^1]"&&selectedLine==3&&live.source.SelectionStart==bodyLine.Offset+noteStart,"urls="+urls.Count+", selected='"+live.source.SelectedText+"', line="+selectedLine);
             // Link hover tooltip: the definition check above left the caret on the body line, and
             // a revealed line draws Markdown source, so park the caret on the blank line 2 first.
             live.source.Select(live.source.Document.GetLineByNumber(2).Offset,0);LinkProbePump(live);
@@ -177,17 +180,22 @@ public partial class MainWindow {
             DocumentLine topLine=LinkProbeLineWith(anchorDocument,"# 맨 위 제목");
             DocumentLine koreanLine=LinkProbeLineWith(anchorDocument,"## 한글 제목");
             DocumentLine caseLine=LinkProbeLineWith(anchorDocument,"## Hello World");
+            DocumentLine emojiLine=LinkProbeLineWith(anchorDocument,"# :tada: Release");
             DocumentLine duplicateLine=LinkProbeLineWith(anchorDocument,"## 같은 이름");
+            DocumentLine duplicateLine2=null;
+            for(int ln=duplicateLine==null?1:duplicateLine.LineNumber+1;ln<=anchorDocument.LineCount;ln++){var cand=anchorDocument.GetLineByNumber(ln);if(anchorDocument.GetText(cand)=="## 같은 이름"){duplicateLine2=cand;break;}}
             DocumentLine anchorBody=LinkProbeLineWith(anchorDocument,"본문 문단.");
             DocumentLine alphaLine=LinkProbeLineWith(anchorDocument,"alpha");
             DocumentLine anchorAfter=LinkProbeLineWith(anchorDocument,"펜스 밖 문단.");
             int topAt=LinkProbeOffsetOf(anchorDocument,"[위로](#맨-위-제목)");
             int koreanAt=LinkProbeOffsetOf(anchorDocument,"[한글](#한글-제목)");
             int caseAt=LinkProbeOffsetOf(anchorDocument,"[대소문자](#HELLO-WORLD)");
+            int emojiAt=LinkProbeOffsetOf(anchorDocument,"[go](#tada-release)");
             int duplicateAt=LinkProbeOffsetOf(anchorDocument,"[중복](#같은-이름)");
+            int duplicate2At=LinkProbeOffsetOf(anchorDocument,"[중복2](#같은-이름-1)");
             int missingAt=LinkProbeOffsetOf(anchorDocument,"[없음](#없는-제목)");
-            bool anchorFixture=topLine!=null&&koreanLine!=null&&caseLine!=null&&duplicateLine!=null&&anchorBody!=null&&alphaLine!=null&&anchorAfter!=null&&
-                topAt>=0&&koreanAt>=0&&caseAt>=0&&duplicateAt>=0&&missingAt>=0;
+            bool anchorFixture=topLine!=null&&koreanLine!=null&&caseLine!=null&&emojiLine!=null&&duplicateLine!=null&&anchorBody!=null&&alphaLine!=null&&anchorAfter!=null&&
+                topAt>=0&&koreanAt>=0&&caseAt>=0&&emojiAt>=0&&duplicateAt>=0&&missingAt>=0;
             check("anchor fixture keeps its headings, links and fence",anchorFixture,"korean line="+(koreanLine==null?0:koreanLine.LineNumber)+", offsets="+koreanAt+"/"+missingAt);
             if(!anchorFixture)throw new InvalidOperationException("the anchor fixture lost a heading or a link");
 
@@ -206,9 +214,17 @@ public partial class MainWindow {
             int caseCaret=anchorDocument.GetLineByOffset(Math.Min(live.source.CaretIndex,anchorDocument.TextLength)).LineNumber;
             check("live #anchor matches case-insensitively",caseJump&&caseCaret==caseLine.LineNumber,"line="+caseCaret+"/"+caseLine.LineNumber);
             live.source.Select(anchorAfter.Offset,0);urls.Clear();
+            bool emojiJump=anchorSession.ActivateLinkAt(emojiAt+1,true);
+            check("live #anchor keeps emoji shortcode in heading id",emojiJump&&live.source.CaretIndex==emojiLine.Offset&&urls.Count==1&&urls[0]=="#tada-release",
+                "caret="+live.source.CaretIndex+"/"+emojiLine.Offset+", urls="+LinkProbeJoin(urls));
+            live.source.Select(anchorAfter.Offset,0);urls.Clear();
             bool duplicateJump=anchorSession.ActivateLinkAt(duplicateAt+1,true);
             check("live #anchor takes the first duplicate heading",duplicateJump&&live.source.CaretIndex==duplicateLine.Offset,
                 "caret="+live.source.CaretIndex+"/"+duplicateLine.Offset);
+            live.source.Select(anchorAfter.Offset,0);urls.Clear();
+            bool duplicate2Jump=duplicate2At>=0&&duplicateLine2!=null&&anchorSession.ActivateLinkAt(duplicate2At+1,true);
+            check("R40-04 live #anchor-1 jumps to the second duplicate heading",duplicate2Jump&&live.source.CaretIndex==duplicateLine2.Offset,
+                "caret="+live.source.CaretIndex+"/"+(duplicateLine2==null?-1:duplicateLine2.Offset));
             live.source.Select(anchorAfter.Offset,0);int beforeMissing=live.source.CaretIndex;urls.Clear();opened=null;
             bool missingJump=anchorSession.ActivateLinkAt(missingAt+1,true);
             check("live #anchor with no matching heading moves nothing",
@@ -246,6 +262,10 @@ public partial class MainWindow {
             int readCaret=anchorDocument.GetLineByOffset(Math.Min(live.source.CaretIndex,anchorDocument.TextLength)).LineNumber;
             check("live read plain click follows #anchor",readAnchor&&readCaret==koreanLine.LineNumber&&urls.Count==1&&urls[0]=="#한글-제목",
                 "line="+readCaret+"/"+koreanLine.LineNumber+", urls="+LinkProbeJoin(urls));
+            live.source.Select(anchorAfter.Offset,0);urls.Clear();
+            bool readEmoji=anchorSession.ActivateLinkAt(emojiAt+1,false);
+            check("live read follows emoji shortcode anchor",readEmoji&&live.source.CaretIndex==emojiLine.Offset&&urls.Count==1&&urls[0]=="#tada-release",
+                "caret="+live.source.CaretIndex+"/"+emojiLine.Offset+", urls="+LinkProbeJoin(urls));
             var readCodeItem=live.PrepareBodyMenu(alphaLine.Offset).Items[0] as System.Windows.Controls.MenuItem;
             check("live read mode keeps the fence copy menu",readCodeItem!=null&&readCodeItem.Visibility==Visibility.Visible&&readCodeItem.IsEnabled,"readOnly="+anchorSession.Options.ReadOnly);
             anchorSession.LinkActivated-=capture;
@@ -259,6 +279,23 @@ public partial class MainWindow {
             check("r11 outline skips #/setext/``` inside $$ math",mathToc.Count==1&&mathToc[0].Title=="Real Math","count="+mathToc.Count+(mathToc.Count>0?", first="+mathToc[0].Title:""));
             var fmToc=ScanTocEntries("---\nnote: |\n  ```\n# Not FM\n---\n\n# Real FM\n");
             check("r11 outline skips # and ``` inside front matter",fmToc.Count==1&&fmToc[0].Title=="Real FM","count="+fmToc.Count+(fmToc.Count>0?", first="+fmToc[0].Title:""));
+            string emojiAnchorHtml=HtmlExporter.Convert("[TOC]\n\n# :tada: Release\n\n[go](#tada-release)","","");
+            check("emoji heading HTML toc target matches source shortcode id",
+                emojiAnchorHtml.Contains("<a href=\"#tada-release\">\U0001F389 Release</a>")&&
+                emojiAnchorHtml.Contains("<h1 id=\"tada-release\">\U0001F389 Release</h1>")&&emojiAnchorHtml.Contains("<a href=\"#tada-release\">go</a>"),null);
+            check("emoji anchor label keeps shortcodes inside formatting and decodes entities",
+                AnchorLabel("**:tada:** &amp; \\:smile:")==":tada: & :smile:",null);
+            string emojiHeadings="[TOC]\n\n# `:smile:`\n# \\:smile:\n# :smile:\n## **:smile:**\n# <code>:smile:</code>\n# $:smile:$";
+            var emojiToc=ScanTocEntries(emojiHeadings);
+            string smile=EmojiShortcodes.Lookup("smile");
+            check("r9 toc preserves code and escaped shortcodes while converting plain shortcodes",
+                !String.IsNullOrEmpty(smile)&&emojiToc.Count==6&&emojiToc[0].Title==":smile:"&&emojiToc[1].Title==":smile:"&&
+                emojiToc[2].Title==smile&&emojiToc[3].Title==smile&&emojiToc[4].Title==":smile:"&&emojiToc[5].Title=="$:smile:$",
+                "count="+emojiToc.Count);
+            var emojiOutline=ScanSourceOutline(new StringTextSource(emojiHeadings),System.Threading.CancellationToken.None);
+            check("r9 outline labels remain unchanged",emojiOutline.Count==5&&emojiOutline[0].Title==":smile:"&&
+                emojiOutline[1].Title==":smile:"&&emojiOutline[2].Title==":smile:"&&emojiOutline[2].Children.Count==1&&
+                emojiOutline[2].Children[0].Title==":smile:","count="+emojiOutline.Count);
             var inlineToc=ScanTocEntries("paragraph\n```foo```\n\n# Real Inline\n");
             char fc;int fl;bool ftb;
             check("r11 outline does not open fence on ```foo```",inlineToc.Count==1&&inlineToc[0].Title=="Real Inline"&&!MarkdownLivePreview.TryReadFence("```foo```".ToCharArray(),9,out fc,out fl,out ftb)&&MarkdownLivePreview.TryReadFence("```js".ToCharArray(),5,out fc,out fl,out ftb),"count="+inlineToc.Count);
@@ -352,13 +389,15 @@ public partial class MainWindow {
             live.SetOutlinePanel(true);LinkProbePump(live);
             int outlineBefore=live.outline.Items.Count;
             live.source.Document.Insert(1,"x");
-            LinkProbePump(live);
+            LinkProbeWaitForOutline(live);
             bool outlineUpdatedAfterBreak=live.outline.Items.Count==1;
             live.source.Document.Remove(1,1);
-            LinkProbePump(live);
+            LinkProbeWaitForOutline(live);
             bool outlineUpdatedAfterRestore=live.outline.Items.Count==0;
             check("r12 breaking and restoring <pre> refreshes open Outline panel",outlineBefore==0&&outlineUpdatedAfterBreak&&outlineUpdatedAfterRestore,
                 "before="+outlineBefore+", broken="+outlineUpdatedAfterBreak+", restored="+outlineUpdatedAfterRestore);
+            VerifyR15OutlineAndShortcut(check);
+            VerifyR16OutlineFreshness(live,check);
         }catch(Exception ex){all=false;exit=2;report.Append("EXCEPTION ").Append(ex).Append('\n');}
         finally {
             Markdown.LinkOpener=null;ProbeDefaults.Live=oldDefault;
@@ -375,6 +414,257 @@ public partial class MainWindow {
         return exit;
     }
 
+    static void VerifyR15OutlineAndShortcut(Action<string,bool,string> check){
+        var window=new MainWindow {ShowInTaskbar=false,ShowActivated=false,Width=900,Height=700};
+        var previous=ShortcutStore.Current;
+        try{
+            window.Show();window.Left=-20000;LinkProbePump(window);
+            var first=window.activeDocument;
+            window.CreateTab();LinkProbePump(window);
+            window.textMode=false;window.activeDocument.TextMode=false;window.SetMode(true);window.SetLiveMode(true);
+            window.SetOutlinePanel(true);window.ShowOutlineTab(false);LinkProbePump(window);
+            for(int phase=0;phase<2;phase++){
+                if(phase==1){
+                    bool closed=window.CloseTab(first);LinkProbePump(window);
+                    check("r15-06 close first tab",closed&&window.documents.Count==1,"closed="+closed);
+                }
+                string[] openers={"```","~~~","<pre>","<table>","$$"};
+                string[] closers={"```","~~~","</pre>","</table>","$$"};
+                for(int i=0;i<openers.Length;i++){
+                    string fixture="[TOC]\n\n"+openers[i]+"\n# Hidden\n"+closers[i]+"\n\n# Outside\n";
+                    window.SetText(fixture);LinkProbePump(window);window.RefreshOutline();LinkProbePump(window);
+                    bool tracked=Object.ReferenceEquals(window.outlineTrackedDocument,window.source.Document)&&Object.ReferenceEquals(window.outlineDocChangedSource,window.source);
+                    int at=fixture.IndexOf(openers[i],StringComparison.Ordinal);
+                    if(i<2)window.source.Document.Remove(at,1);else window.source.Document.Insert(at,"x");
+                    LinkProbePump(window);
+                    LinkProbeWaitFor(window,delegate{return window.tocData!=null&&Object.ReferenceEquals(window.tocData.Version,window.source.Document.Version)&&window.tocData.Entries.Length>=1;},1500);
+                    bool outline=window.outline.Items.Count>=1&&OutlineText((System.Windows.DependencyObject)window.outline.Items[0]).Contains("Hidden");
+                    bool toc=window.tocData!=null&&Object.ReferenceEquals(window.tocData.Version,window.source.Document.Version)&&window.tocData.Entries.Length>=1&&window.tocData.Entries[0].Title=="Hidden";
+                    check("r15-06 delimiter "+openers[i]+" phase "+phase,tracked&&outline&&toc,"tracked="+tracked+" outline="+outline+" toc="+toc);
+                }
+                window.SetText("```\ncode\n```\n\n# Outside\n");LinkProbePump(window);window.RefreshOutline();LinkProbePump(window);
+                object row=window.outline.Items.Count==0?null:window.outline.Items[0];
+                foreach(string marker in new[]{"#","=","-",">"}){
+                    int at=window.source.Document.GetLineByNumber(2).EndOffset;
+                    window.source.Document.Insert(at,marker);LinkProbePump(window);
+                }
+                check("r15-06 code edits keep outline phase "+phase,row!=null&&window.outline.Items.Count>0&&Object.ReferenceEquals(row,window.outline.Items[0]),"same="+(window.outline.Items.Count>0&&Object.ReferenceEquals(row,window.outline.Items[0])));
+            }
+            window.SetText("[TOC]\n\nbody\n\n# Parent\n## Child\n");LinkProbePump(window);
+            var root=window.outline.Items.Count==1?window.outline.Items[0] as TreeViewItem:null;
+            var child=root!=null&&root.Items.Count==1?root.Items[0] as TreeViewItem:null;
+            var doc=window.source.Document;
+            int bodyEnd=doc.GetLineByNumber(3).EndOffset;
+            doc.Insert(bodyEnd,">");doc.Insert(bodyEnd+1,"-");
+            bool pendingSmall=!Object.ReferenceEquals(window.displayedOutlineVersion,doc.Version);
+            LinkProbeWaitForOutline(window);
+            bool reused=root!=null&&child!=null&&window.outline.Items.Count==1&&Object.ReferenceEquals(window.outline.Items[0],root)&&
+                root.Items.Count==1&&Object.ReferenceEquals(root.Items[0],child);
+            int childOffset=doc.GetLineByNumber(6).Offset;
+            var jump=child==null?null:child.Tag as OutlineJump;
+            bool currentJump=jump!=null&&jump.Document==doc&&Object.ReferenceEquals(jump.Version,doc.Version)&&jump.Offset==childOffset;
+            bool currentToc=window.tocData!=null&&Object.ReferenceEquals(window.tocData.Version,doc.Version)&&window.tocData.Entries.Length==2&&window.tocData.Entries[1].Offset==childOffset;
+            check("r22-11 deferred outline keeps rows and updates jump and [TOC] offsets",pendingSmall&&reused&&currentJump&&currentToc,
+                "pending="+pendingSmall+", reused="+reused+", jump="+currentJump+", toc="+currentToc);
+
+            window.SetText("[TOC]\n\n# Before\n");LinkProbePump(window);window.RefreshOutline();LinkProbePump(window);
+            object oldRow=window.outline.Items.Count==0?null:window.outline.Items[0];
+            window.ShowOutlineTab(true);LinkProbePump(window);
+            int heading=window.source.Document.GetLineByNumber(3).EndOffset;
+            window.source.Document.Insert(heading,"X");LinkProbePump(window);
+            LinkProbeWaitFor(window,delegate{return window.tocData!=null&&Object.ReferenceEquals(window.tocData.Version,window.source.Document.Version)&&window.tocData.Entries.Length==1&&window.tocData.Entries[0].Title=="BeforeX";},1500);
+            bool deferred=window.sourceOutlineDirty&&window.outline.Items.Count>0&&Object.ReferenceEquals(oldRow,window.outline.Items[0]);
+            bool hiddenToc=window.tocData!=null&&Object.ReferenceEquals(window.tocData.Version,window.source.Document.Version)&&window.tocData.Entries.Length==1&&window.tocData.Entries[0].Title=="BeforeX";
+            window.ShowOutlineTab(false);LinkProbePump(window);
+            check("r15-08 files tab defers tree while toc updates",deferred&&hiddenToc&&!window.sourceOutlineDirty&&window.outline.Items.Count>0&&OutlineText((System.Windows.DependencyObject)window.outline.Items[0]).Contains("BeforeX"),"deferred="+deferred+" toc="+hiddenToc);
+            var large=new StringBuilder("# Large\n");for(int line=0;line<2100;line++)large.Append("body line\n");
+            window.SetText(large.ToString());window.RefreshOutline();
+            var pending=window.sourceOutlineTask;var largeVersion=window.source.Document.Version;
+            window.ShowOutlineTab(true);
+            LinkProbeWaitFor(window,delegate{return pending!=null&&pending.IsCompleted;},2000);
+            bool unpublished=pending!=null&&pending.IsCompleted&&!Object.ReferenceEquals(window.displayedOutlineVersion,largeVersion);
+            window.ShowOutlineTab(false);
+            LinkProbeWaitFor(window,delegate{return Object.ReferenceEquals(window.displayedOutlineVersion,largeVersion);},2000);
+            check("r15-08 pending large outline publishes only after opening outline",unpublished&&Object.ReferenceEquals(window.displayedOutlineVersion,largeVersion),"hidden="+unpublished+" largeIsCurrent="+Object.ReferenceEquals(largeVersion,window.source.Document.Version)+" shownIsCurrent="+Object.ReferenceEquals(window.displayedOutlineVersion,window.source.Document.Version)+" dirty="+window.sourceOutlineDirty+" filesTab="+window.outlineFilesTab+" visible="+window.outline.Visibility+" panel="+window.outlinePanelOpen+" task="+(window.sourceOutlineTask==null?"null":window.sourceOutlineTask.Status.ToString())+" pendingNodes="+(window.pendingSourceOutlineNodes!=null));
+
+            ShortcutGesture key;ShortcutProfile secondaryOnly,both;string conflict;
+            if(!ShortcutGesture.TryCreate(System.Windows.Input.ModifierKeys.None,System.Windows.Input.Key.F13,out key)||
+               !ShortcutStore.Defaults.TrySetBinding("edit.copyPlain",1,key,true,out both,out conflict)||
+               !both.TrySetBinding("edit.copyPlain",0,default(ShortcutGesture),false,out secondaryOnly,out conflict))throw new InvalidOperationException("Cannot prepare shortcut profile");
+            bool primaryKept=both.DisplayText("edit.copyPlain") == both.GetBinding("edit.copyPlain").Primary.ToDisplayText();
+            bool bothShown=both.DisplayText("edit.copyPlain",true).Contains(" / F13");
+            ShortcutStore.Apply(secondaryOnly);LinkProbePump(window);
+            MenuItem top=null;foreach(var pair in window.shortcutMenus)if(pair.Value=="edit.copyPlain"){top=pair.Key;break;}
+            var menu=window.PrepareBodyMenu(0);MenuItem body=null;
+            foreach(object entry in menu.Items){var item=entry as MenuItem;string id;if(item!=null&&window.shortcutMenus.TryGetValue(item,out id)&&id=="edit.copyPlain"){body=item;break;}}
+            check("r15-15 secondary-only labels in menu and context menu",primaryKept&&bothShown&&secondaryOnly.DisplayText("edit.copyPlain")=="F13"&&secondaryOnly.DisplayText("edit.copyPlain",true)=="F13"&&top!=null&&top.InputGestureText=="F13"&&body!=null&&body.InputGestureText=="F13","top="+(top==null?"null":top.InputGestureText)+" body="+(body==null?"null":body.InputGestureText));
+
+            window.editing=true;window.preview.IsChecked=true;window.UpdateLivePreview();LinkProbePump(window);
+            string srcDoc="# Intro\n\nline\n\n## 목표 제목\n\n> ## 인용 제목\n\n세텍스트 제목\n---\n\n| # a | b |\n| - | - |\n";
+            window.source.Document.Text=srcDoc;window.source.Select(0,0);LinkProbePump(window);
+            bool sourceDetached=!window.LivePreviewAttached&&!window.PlainText;
+            int expectedGoal=srcDoc.IndexOf("## 목표 제목",StringComparison.Ordinal);
+            window.OpenLiveAnchor("#목표-제목");LinkProbePump(window);
+            int landedGoal=window.source.CaretOffset;
+            int expectedQuote=srcDoc.IndexOf("> ## 인용 제목",StringComparison.Ordinal);
+            window.OpenLiveAnchor("#인용-제목");LinkProbePump(window);
+            int landedQuote=window.source.CaretOffset;
+            int expectedSetext=srcDoc.IndexOf("세텍스트 제목",StringComparison.Ordinal);
+            window.OpenLiveAnchor("#세텍스트-제목");LinkProbePump(window);
+            int landedSetext=window.source.CaretOffset;
+            bool skQuote,skSetext,skTable;
+            string hbQuote=MarkdownLivePreview.HeadingBodyAt(window.source.Document,window.source.Document.GetLineByOffset(expectedQuote),20000,out skQuote);
+            string hbSetext=MarkdownLivePreview.HeadingBodyAt(window.source.Document,window.source.Document.GetLineByOffset(expectedSetext),20000,out skSetext);
+            int tableRowOff=srcDoc.IndexOf("| # a | b |",StringComparison.Ordinal);
+            string hbTable=MarkdownLivePreview.HeadingBodyAt(window.source.Document,window.source.Document.GetLineByOffset(tableRowOff),20000,out skTable);
+            check("fb18r18-issue9 source view anchor jumps and HeadingBodyAt match WalkHeadings",
+                sourceDetached&&landedGoal==expectedGoal&&landedQuote==expectedQuote&&landedSetext==expectedSetext&&
+                skQuote&&hbQuote=="인용 제목"&&skSetext&&hbSetext=="세텍스트 제목"&&skTable&&hbTable==null,
+                "detached="+sourceDetached+" goal="+landedGoal+"/"+expectedGoal+" quote="+landedQuote+"/"+expectedQuote+" setext="+landedSetext+"/"+expectedSetext+" hb="+hbQuote+"|"+hbSetext+"|"+(hbTable??"null"));
+
+            var huge=new StringBuilder(22000*8);
+            for(int i=0;i<20050;i++)huge.Append("line ").Append(i).Append('\n');
+            huge.Append("## 끝 목표 제목\n");
+            string hugeText=huge.ToString();
+            int hugeExpected=hugeText.IndexOf("## 끝 목표 제목",StringComparison.Ordinal);
+            window.source.Document.Text=hugeText;window.source.Select(0,0);LinkProbePump(window);
+            window.OpenLiveAnchor("#끝-목표-제목");
+            window.source.Document.Insert(0,"x");
+            LinkProbeWaitFor(window,delegate{return window.source.CaretOffset==hugeExpected+1;},4000);
+            check("fb18r18-issue9 source view async >20k lines anchor jump survives edit during scan",
+                window.source.CaretOffset==hugeExpected+1,
+                "caret="+window.source.CaretOffset+" expected="+(hugeExpected+1));
+            window.preview.IsChecked=false;window.UpdateLivePreview();LinkProbePump(window);
+        }finally{
+            ShortcutStore.Apply(previous);
+            window.saved=window.text;window.savedBaseline=null;window.recoveredDocument=false;window.savedTextMode=window.PlainText;window.Close();
+        }
+    }
+
+    static void VerifyR16OutlineFreshness(MainWindow window,Action<string,bool,string> check){
+        window.SetOutlinePanel(false);window.ShowOutlineTab(false);window.SetMode(true);
+        window.loading=true;window.preview.IsChecked=true;window.loading=false;window.SwitchSurface();LinkProbePump(window);
+        bool raw=window.livePreview==null;
+        var large=new StringBuilder("body line\n");for(int i=0;i<2100;i++)large.Append("body line\n");large.Append("\n# Large Heading\n");
+        window.SetText(large.ToString());LinkProbePump(window);
+        window.SetOutlinePanel(true);
+        var initial=window.sourceOutlineTask;
+        bool pending=initial!=null&&!initial.IsCompleted&&window.outline.Items.Count==0;
+        window.source.Document.Insert(4,"x");
+        var editedVersion=window.source.Document.Version;
+        LinkProbeWaitFor(window,delegate{return Object.ReferenceEquals(window.displayedOutlineVersion,editedVersion);},3000);
+        var largeRow=window.outline.Items.Count==1?window.outline.Items[0] as SourceOutlineNode:null;
+        bool current=Object.ReferenceEquals(window.displayedOutlineVersion,editedVersion);
+        check("s16-01 first large outline retries after body typing",pending&&current&&largeRow!=null&&largeRow.Title=="Large Heading"&&largeRow.Offset==window.source.Document.GetLineByNumber(2103).Offset,"initial pending="+pending+", current="+current);
+
+        VerifyR16RawOutlineEdit(window,check,"s16-02 heading space","# 제목\n\nbody\n",1,1," ","",1,0,"제목",raw);
+        VerifyR16RawOutlineEdit(window,check,"r16-07 fence close","```\ncode\n```\n\n# Outside\n",3,3,"","js",1,0,"Outside",raw);
+        VerifyR16RawOutlineEdit(window,check,"r16-07 math close","$$\n# Revealed\n$$\n\n# Outside\n",3,2,"","x$$",1,2,"Outside",raw);
+        VerifyR16RawOutlineEdit(window,check,"s17-02 quote paragraph","> \nTitle\n===\n",1,2,"","x",1,0,"Title",raw);
+        VerifyR16RawOutlineEdit(window,check,"s17-02 nested quote paragraph","> > \nTitle\n===\n",1,4,"","x",1,0,"Title",raw);
+
+        window.SetOutlinePanel(false);
+        window.loading=true;window.preview.IsChecked=false;window.loading=false;window.SwitchSurface();
+        foreach(bool files in new[]{false,true}){
+            window.ShowOutlineTab(files);window.SetOutlinePanel(files);
+            window.SetText("[TOC]\n\n# Existing\n\nNew heading\n");
+            window.source.Select(window.source.Document.GetLineByNumber(5).Offset,0);LinkProbePump(window);
+            string step=files?"files tab":"panel closed";
+            bool baseline=LinkProbeRenderedToc(window,1,"Existing");
+            window.headingButtons[0].RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            bool applied=LinkProbeRenderedToc(window,2,"New heading");
+            window.Undo();bool undone=LinkProbeRenderedToc(window,1,"Existing");
+            window.Redo();bool redone=LinkProbeRenderedToc(window,2,"New heading");
+            bool hidden=files?window.outlinePanelOpen&&window.outlineFilesTab:!window.outlinePanelOpen;
+            check("r16-04 toolbar heading/undo/redo refresh rendered [TOC] on "+step,baseline&&applied&&undone&&redone&&hidden,
+                "initial="+baseline+", applied="+applied+", undone="+undone+", redone="+redone+", tree hidden="+hidden);
+        }
+        window.SetOutlinePanel(false);
+    }
+    static void VerifyR16RawOutlineEdit(MainWindow window,Action<string,bool,string> check,string name,string fixture,int line,int column,string oldText,string newText,int beforeCount,int afterCount,string restoredTitle,bool raw){
+        window.SetText(fixture);LinkProbePump(window);LinkProbeWaitForOutline(window);
+        int before=window.outline.Items.Count;
+        var document=window.source.Document;
+        int at=document.GetLineByNumber(line).Offset+column;
+        document.Replace(at,oldText.Length,newText);LinkProbeWaitForOutline(window);
+        int after=window.outline.Items.Count;
+        document.Replace(at,newText.Length,oldText);LinkProbeWaitForOutline(window);
+        int restored=window.outline.Items.Count;
+        bool title=restored>0&&OutlineText((DependencyObject)window.outline.Items[0]).Contains(restoredTitle);
+        check(name+" with raw outline",raw&&before==beforeCount&&after==afterCount&&restored==beforeCount&&title,
+            "raw="+raw+", before="+before+", edited="+after+", restored="+restored);
+    }
+    static bool LinkProbeRenderedToc(MainWindow window,int count,string lastTitle){
+        bool rendered=false;
+        LinkProbeWaitFor(window,delegate{
+            var session=window.livePreview;
+            if(session==null||session.Toc==null||!Object.ReferenceEquals(session.Toc.Version,window.source.Document.Version)||
+                session.Toc.Entries.Length!=count||session.Toc.Entries[count-1].Title!=lastTitle)return false;
+            var line=window.source.TextArea.TextView.GetVisualLine(1);
+            if(line==null)return false;
+            foreach(var element in line.Elements){
+                var toc=element as MarkdownLivePreview.TocElement;
+                if(toc!=null&&toc.Layout!=null&&toc.Layout.Count==count){rendered=true;return true;}
+            }
+            return false;
+        },2000);
+        return rendered;
+    }
+
+    static void LinkProbeOfflinePaths(Action<string,bool,string> check){
+        const string drive=@"C:\docs\a (b).md", share=@"\\server\share\notes.txt";
+        string encodedDrive=MarkdownCommands.SerializeLinkDestination(drive),encodedShare=MarkdownCommands.SerializeLinkDestination(share);
+        string fragment;
+        string localDrive=Markdown.LinkedDocumentPath(encodedDrive+"?q=test#part","",out fragment);
+        bool driveOk=localDrive==drive&&fragment=="#part";
+        string localShare=Markdown.LinkedDocumentPath(encodedShare,"",out fragment);
+        string percentName=Markdown.LinkedDocumentPath(@"C:%5Cdocs%5C50%2520.md","",out fragment);
+        check("r4 encoded drive and UNC resolve without a saved base",driveOk&&localShare==share&&percentName==@"C:\docs\50%20.md",localDrive+" | "+localShare+" | "+percentName);
+        foreach(string rawPath in new[]{@"C:\docs\50%20off#1.md",@"\\server\share\50%20off#1.txt"}){
+            var body=new TextDocument("file");
+            CommandResult inserted=MarkdownCommands.InsertLink(body,0,4,rawPath);
+            string markdown=inserted==null||inserted.Edits.Count!=1?"":inserted.Edits[0].Text;
+            int destination=markdown.IndexOf("](",StringComparison.Ordinal);
+            int end=markdown.LastIndexOf(')');
+            string target=destination>=0&&end>destination+2?markdown.Substring(destination+2,end-destination-2):"";
+            string actual=Markdown.LinkedDocumentPath(target+"?view=1#jump","",out fragment);
+            check("r5 Insert Link preserves literal percent and hash in "+rawPath,actual==rawPath&&fragment=="#jump",markdown);
+        }
+        string html=HtmlExporter.Convert("[drive]("+encodedDrive+") [share]("+encodedShare+") [web](https://example.invalid/a%2Fb)","","");
+        check("r4 HTML exports rooted file paths without rewriting escaped web URLs",
+            html.Contains("href=\""+new Uri(drive,UriKind.Absolute).AbsoluteUri+"\"")&&html.Contains("href=\"file://server/share/notes.txt\"")&&html.Contains("href=\"https://example.invalid/a%2Fb\""),null);
+        var rich=new FlowDocument();var paragraph=new Paragraph();var richLink=new Hyperlink(new Run("rich"));
+        richLink.Tag=@"C:\docs\some (file)<name>.txt";paragraph.Inlines.Add(richLink);rich.Blocks.Add(paragraph);
+        check("r4 rich-text writer uses shared destination serialization",MarkdownWriter.Write(rich).Contains("](C:%5Cdocs%5Csome%20%28file%29%3Cname%3E.txt)"),null);
+
+        const string badge="[![Build](missing.png)](https://example.invalid/ci)";
+        const string nested="[see [1]](https://example.invalid/nested)";
+        string links=badge+"\n\n"+nested+"\n\n[1]: https://example.invalid/not-the-nested-link";
+        string linksHtml=HtmlExporter.Convert(links,"","");
+        var print=Markdown.Parse(links,16,"Malgun Gothic",Brushes.Black,false,"");
+        var first=print.Blocks.FirstBlock as Paragraph;
+        var badgeLink=first==null?null:first.Inlines.FirstInline as Hyperlink;
+        string linksTxt=MarkdownPlainText.Convert(links);
+        check("r4 linked images and balanced labels agree in print, HTML and TXT",
+            badgeLink!=null&&Object.Equals(badgeLink.Tag,"https://example.invalid/ci")&&badgeLink.Inlines.FirstInline is Run&&
+            ((Run)badgeLink.Inlines.FirstInline).Text=="[이미지: Build]"&&
+            linksHtml.Contains("<a href=\"https://example.invalid/ci\"><img src=\"missing.png\" alt=\"Build\"></a>")&&
+            linksHtml.Contains("<a href=\"https://example.invalid/nested\">see [1]</a>")&&
+            linksTxt.StartsWith("[이미지: Build]\n\nsee [1]\n",StringComparison.Ordinal),LinkProbeShow(linksTxt));
+
+        const string formula=@"\{x\} a \\ b \ dx *raw*";
+        string references="<pre>\n[a]: https://example.invalid/pre\n[^pre]: fake\n</pre>\n\n$$\n"+formula+"\n- minus\n# hash\n[^math]: fake\n$$\n\n"+
+            "[ref][a] foot[^real]\n\n[a]: https://example.invalid/first\n[A]: https://example.invalid/second\n[^real]: real";
+        string refsHtml=HtmlExporter.Convert(references,"","");
+        string refsTxt=MarkdownPlainText.Convert(references);
+        var table=new ReferenceTable();table.Scan(references.Split('\n'),0);
+        check("r4 definitions are first-wins and literal containers do not consume note numbers",
+            table.Links.Count==1&&table.Links["A"]=="https://example.invalid/first"&&table.Notes.Count==1&&table.Number("real")==1&&
+            refsHtml.Contains("href=\"https://example.invalid/first\"")&&refsTxt.Contains("ref foot1"),LinkProbeShow(refsTxt));
+        check("r4 TXT preserves display math literally without the delimiters",
+            refsTxt.Contains(formula+"\n- minus\n# hash\n[^math]: fake\n")&&!refsTxt.Contains("$$")&&MarkdownPlainText.Convert("$$ "+formula+" $$")==formula,null);
+    }
+
     static void LinkProbePump(Window window) {
         window.UpdateLayout();
         var frame=new DispatcherFrame();
@@ -383,6 +673,9 @@ public partial class MainWindow {
         window.UpdateLayout();
         var main=window as MainWindow;
         if(main!=null&&main.source!=null)main.source.TextArea.TextView.EnsureVisualLines();
+    }
+    static void LinkProbeWaitForOutline(MainWindow window){
+        LinkProbeWaitFor(window,delegate{return Object.ReferenceEquals(window.displayedOutlineVersion,window.source.Document.Version);},1500);
     }
     static void LinkProbeWaitFor(Window window,Func<bool> done,int timeoutMs){
         var deadline=DateTime.UtcNow.AddMilliseconds(timeoutMs);

@@ -42,6 +42,8 @@ internal static class LineMoveProbe {
             RunEdgeCases();
             RunRound2Cases();
             RunSolFenceCases();
+            RunVerbatimCases();
+            RunDetailsCases();
             RunR5CommandCases();
             RunInlineGuardCases();
             RunWebAddressCases();
@@ -72,6 +74,17 @@ internal static class LineMoveProbe {
 
     #region Cases
     static void RunMoveCases() {
+        Case("setext title moves with underline", "down", "^Title\n====\npara", "para\n^Title\n====");
+        Case("setext underline moves with title", "down", "Title\n^----\npara", "para\nTitle\n^----");
+        Case("paragraph moves above setext heading", "up", "Title\n====\n^para", "^para\nTitle\n====");
+        Case("R39-01 paragraph down onto dash divider preserves divider", "down", "^para\n\n---", "\n^para\n***");
+        Case("R39-01 dash divider up under paragraph preserves divider", "up", "para\n\n^---", "para\n^***\n");
+        Case("R39-01 paragraph up across dash divider preserves divider", "up", "para\n\n---\n^other", "para\n\n^other\n***");
+        Case("R39-01 atx heading down onto dash divider keeps dashes", "down", "^# Heading\n\n---", "\n^# Heading\n---");
+        Case("R52 moving dash divider to line 1 creating front matter is blocked", "up", "key: val\n^---\n---", null);
+        Case("R52 moving line down over dash divider creating front matter is blocked", "down", "^key: val\n---\n---", null);
+        Case("paragraph moves below setext heading", "down", "^para\nTitle\n----", "Title\n----\n^para");
+        Case("setext underline duplicates with title", "dup-down", "Title\n^====", "Title\n====\nTitle\n^====");
         Case("single line up", "up", "a\n^b\nc", "^b\na\nc");
         Case("single line down", "down", "^a\nb\nc", "b\n^a\nc");
         Case("selection keeps its columns", "up", "a\nb{cd}e\nf", "b{cd}e\na\nf");
@@ -90,15 +103,49 @@ internal static class LineMoveProbe {
     }
 
     static void RunListCases() {
+        Case("underindented ordered marker does not move as a child", "down", "10. ^A\n  11. B\ntail", "  11. B\n10. ^A\ntail");
+        Case("ordered child at content column stays with parent", "dup-down", "10. ^A\n    - child\nend", "10. A\n    - child\n11. ^A\n    - child\nend");
+        Case("underindented ordered marker is not duplicated with parent", "dup-down", "10. ^A\n  11. B", "10. A\n11. ^A\n  11. B");
         Case("item with children over previous sibling", "up", "- a\n  - a1\n- ^b\n  - b1\n- c", "- ^b\n  - b1\n- a\n  - a1\n- c");
         Case("item with children over next sibling", "down", "- ^a\n  - a1\n- b\n  - b1\n- c", "- b\n  - b1\n- ^a\n  - a1\n- c");
+        Case("r15-14 quoted item moves without outside paragraph", "up",
+            "> - item 1\n> - ^item 2\n\n  outside", "> - ^item 2\n> - item 1\n\n  outside");
+        Case("r15-14 quoted item duplicates without outside paragraph", "dup-down",
+            "> - item 1\n> - ^item 2\n\n  outside", "> - item 1\n> - item 2\n> - ^item 2\n\n  outside");
+        Case("r15-14 quoted child remains with item", "dup-down",
+            "> - ^item\n>   child\n\n  outside", "> - item\n>   child\n> - ^item\n>   child\n\n  outside");
         Case("nested item stays at its level", "down", "- a\n  - ^a1\n  - a2", "- a\n  - a2\n  - ^a1");
         Case("item jumps a parent's children to its sibling", "up", "- a\n  - b1\n- ^c", "- ^c\n- a\n  - b1");
+        Case("item moves above sibling ending in an indented setext heading", "up",
+            "- item 1\n  heading\n  ---\n- ^item 2", "- ^item 2\n- item 1\n  heading\n  ---");
+        Case("item moves above a top-level setext heading as a pair", "up",
+            "heading\n---\n- ^item", "- ^item\nheading\n---");
         Case("blank line between items stays between", "up", "- a\n\n- ^b", "- ^b\n\n- a");
         Case("ordered items renumber", "down", "1. ^a\n2. b\n3. c", "1. b\n2. ^a\n3. c");
+        Case("ordered items inside a quote renumber without touching a plain list", "down",
+            ">> 1. ^a\n> > 2. b\n3. c", "> > 1. b\n>> 2. ^a\n3. c");
         Case("ordered items with children renumber", "up", "1. a\n   - x\n2. ^b\n3. c", "1. ^b\n2. a\n   - x\n3. c");
         Case("lazy numbering is left alone", "up", "1. a\n1. ^b\n1. c", "1. ^b\n1. a\n1. c");
         Case("renumber across 9 and 10", "down", "9. ^a\n10. b", "9. b\n10. ^a");
+        Case("move down across marker width preserves children", "down",
+            "9. ^First\n   - child a\n10. Second\n    - child b", "9. Second\n   - child b\n10. ^First\n    - child a");
+        Case("move up across marker width preserves children", "up",
+            "9. First\n   - child a\n10. ^Second\n    - child b", "9. ^Second\n   - child b\n10. First\n    - child a");
+        Case("move across marker width preserves selection and CRLF", "down",
+            "9. {First\n   - child a}\n10. Second\n    - child b", "9. Second\n   - child b\n10. {First\n    - child a}", true);
+        Case("move across 99 and 100 preserves children", "down",
+            "99. ^First\n    - child a\n100. Second\n     - child b", "99. Second\n    - child b\n100. ^First\n     - child a");
+        Case("move quoted items across marker width preserves children", "down",
+            "> 9. ^First\n>    - child a\n> 10. Second\n>     - child b",
+            "> 9. Second\n>    - child b\n> 10. ^First\n>     - child a");
+        Case("move across marker width shifts nested continuations and blank-separated children", "down",
+            "9. ^First\n   - child\n     continuation\n\n   - next\n10. Second\n    - other",
+            "9. Second\n   - other\n10. ^First\n    - child\n      continuation\n\n    - next");
+        Case("move across marker width preserves tab indentation", "down",
+            "9. ^First\n   - child\n10. Second\n\t- other", "9. Second\n   - other\n10. ^First\n    - child");
+        Case("move leaves all numbers unchanged if a dependent block cannot be planned", "down",
+            "9. ^First\n   ```\n   code\n   ```\n10. Second\n    - child",
+            "10. Second\n    - child\n9. ^First\n   ```\n   code\n   ```");
         Case("plain line passes a list item with its children", "down", "^x\n- a\n  - a1\ny", "- a\n  - a1\n^x\ny");
     }
 
@@ -119,15 +166,53 @@ internal static class LineMoveProbe {
 
     static void RunDuplicateCases() {
         Case("duplicate down", "dup-down", "^a\nb", "a\n^a\nb");
+        Case("duplicate at the nine-digit limit retains the raw number", "dup-down",
+            "999999999. ^a", "999999999. a\n999999999. ^a");
+        Case("duplicate uses the raw number rather than the display number", "dup-down",
+            "1000000. ^a", "1000000. a\n1000001. ^a");
         Case("duplicate up keeps the selection on the copy", "dup-up", "^a\nb", "^a\na\nb");
         Case("duplicate selection down", "dup-down", "x\n{ab}\ny", "x\nab\n{ab}\ny");
         Case("duplicate selection up", "dup-up", "x\n{ab}\ny", "x\n{ab}\nab\ny");
         Case("duplicate last line without newline down", "dup-down", "a\n^b", "a\nb\n^b");
         Case("duplicate last line without newline up", "dup-up", "a\n^b", "a\n^b\nb");
         Case("duplicate CRLF down", "dup-down", "^a\nb", "a\n^a\nb", true);
+        Case("first delimiter uses selected CRLF (Markdown, duplicate up)", "dup-up", "a^b", "a^b\nab", true);
         Case("duplicate item with children", "dup-down", "- ^a\n  - a1\n- b", "- a\n  - a1\n- ^a\n  - a1\n- b");
         Case("duplicate ordered item renumbers the run", "dup-down", "1. ^a\n2. b\n3. c", "1. a\n2. ^a\n3. b\n4. c");
         Case("duplicate ordered item up renumbers the run", "dup-up", "1. ^a\n2. b", "1. ^a\n2. a\n3. b");
+        Case("duplicate keeps following numbered table header", "dup-down",
+            "1. ^Parent\n2. Topic | Value\n--- | ---\nx | y",
+            "1. Parent\n2. ^Parent\n2. Topic | Value\n--- | ---\nx | y");
+        Case("duplicate up keeps following numbered table header", "dup-up",
+            "1. ^Parent\n2. Topic | Value\n--- | ---\nx | y",
+            "1. ^Parent\n2. Parent\n2. Topic | Value\n--- | ---\nx | y");
+        Case("duplicate renumbers plain siblings but not a following table", "dup-down",
+            "1. ^Parent\n2. Sibling\n3. Topic | Value\n--- | ---\nx | y",
+            "1. Parent\n2. ^Parent\n3. Sibling\n3. Topic | Value\n--- | ---\nx | y");
+        Case("move across numbered table header leaves it unchanged", "down",
+            "1. ^Parent\n2. Topic | Value\n--- | ---\nx | y",
+            "2. Topic | Value\n--- | ---\nx | y\n1. ^Parent");
+        Case("move up across numbered table header leaves it unchanged", "up",
+            "1. Topic | Value\n--- | ---\nx | y\n2. ^Parent",
+            "2. ^Parent\n1. Topic | Value\n--- | ---\nx | y");
+        Case("duplicate still renumbers list text containing a pipe", "dup-down",
+            "1. ^Parent\n2. Topic | Value\n3. Last",
+            "1. Parent\n2. ^Parent\n3. Topic | Value\n4. Last");
+        Case("duplicate does not renumber past a separate fenced block", "dup-down",
+            "1. ^Parent\n```\ncode\n```\n2. Later",
+            "1. Parent\n2. ^Parent\n```\ncode\n```\n2. Later");
+        Case("duplicate down across marker width preserves copied children", "dup-down",
+            "9. ^First\n   - child a\n10. Second\n    - child b",
+            "9. First\n   - child a\n10. ^First\n    - child a\n11. Second\n    - child b");
+        Case("duplicate up across marker width preserves copied children", "dup-up",
+            "9. ^First\n   - child a\n10. Second\n    - child b",
+            "9. ^First\n   - child a\n10. First\n    - child a\n11. Second\n    - child b");
+        Case("duplicate shifts the following sibling's children across marker width", "dup-down",
+            "8. ^First\n   - child a\n9. Second\n   - child b",
+            "8. First\n   - child a\n9. ^First\n   - child a\n10. Second\n    - child b");
+        Case("duplicate leaves all numbers unchanged if a dependent block cannot be planned", "dup-down",
+            "8. ^First\n9. Second\n   ```\n   code\n   ```",
+            "8. First\n8. ^First\n9. Second\n   ```\n   code\n   ```");
         Case("duplicate table body row", "dup-down", "| a |\n|---|\n| ^1 |", "| a |\n|---|\n| 1 |\n| ^1 |");
         Case("duplicate table header does nothing", "dup-down", "| ^a |\n|---|\n| 1 |", null);
         Case("duplicate in TXT is plain", "txt-dup-down", "- ^a\n  - a1", "- a\n- ^a\n  - a1");
@@ -275,6 +360,77 @@ internal static class LineMoveProbe {
         Case("R12-#7: list item above indented closed fence still moves fence with it", "down", "^- item\n  ```\ncol0\n  ```\nafter", "after\n^- item\n  ```\ncol0\n  ```");
     }
 
+    static void RunVerbatimCases() {
+        VerbatimMoveCases("HTML pre", "<pre>", "alpha", "beta", "</pre>");
+        VerbatimMoveCases("display math", "$$", "alpha", "beta", "$$");
+        VerbatimMoveCases("HTML table", "<table>", "<tr><td>alpha</td></tr>", "<tr><td>beta</td></tr>", "</table>");
+        Case("line below front matter cannot jump the header ending in dots", "up", "---\na: 1\nb: 2\n...\n^paragraph", null);
+        Case("S7-06 moving body up keeps front matter ending in dashes at the top", "up", "---\ntitle: Notes\n---\n^Body", null);
+        Case("front matter body cannot swap with its opener", "up", "---\n^a: 1\nb: 2\n---\nparagraph", null);
+        Case("front matter body cannot swap with its closer", "down", "---\na: 1\n^b: 2\n---\nparagraph", null);
+        Case("front matter delimiter cannot move alone", "down", "---\na: 1\n^---\nparagraph", null);
+        Case("unclosed HTML pre body cannot move", "down", "<pre>\n^alpha\nbeta", null);
+        Case("HTML pre closer beyond the HTML line cap", "down", "^paragraph\n<pre>\n" + Repeat("code\n", 200) + "</pre>", null);
+        Case("list-owned HTML pre is not split at unindented content", "up", "- a\n  <pre>\ncol0\n</pre>\n^- b", "^- b\n- a\n  <pre>\ncol0\n</pre>");
+        Case("a list item with a partial HTML pre selection cannot move", "up", "p\n{- a\n  <pre>\ncol0}\n</pre>", null);
+        Case("HTML pre nested in another HTML container has its own extent", "down", "<div>\n^p\n<pre>\na\n</pre>\n</div>", "<div>\n<pre>\na\n</pre>\n^p\n</div>");
+        string[] singles = { "<pre>alpha</pre>", "$$ alpha $$", "<table><tr><td>alpha</td></tr></table>" };
+        foreach (string line in singles) {
+            Case("single-line block jumped down " + line, "down", "^paragraph\n" + line, line + "\n^paragraph");
+            Case("single-line block jumped up " + line, "up", line + "\n^paragraph", "^paragraph\n" + line);
+            string selected = line.Replace("alpha", "{alpha}");
+            string original = "before\n" + selected + "\nafter";
+            Case("single-line block moves up " + line, "up", original, selected + "\nbefore\nafter");
+            Case("single-line block moves down " + line, "down", original, "before\nafter\n" + selected);
+            Case("single-line block duplicates up " + line, "dup-up", original, "before\n" + selected + "\n" + line + "\nafter");
+            Case("single-line block duplicates down " + line, "dup-down", original, "before\n" + line + "\n" + selected + "\nafter");
+        }
+    }
+
+    static void RunDetailsCases() {
+        const string block = "<details>\n<summary>title</summary>\nbody\n</details>";
+        const string summaryCaret = "<details>\n<summary>ti^tle</summary>\nbody\n</details>";
+        Case("BH-05 the line below jumps over closed details", "up", block + "\n^outside", "^outside\n" + block);
+        Case("BH-05 the line above jumps over closed details", "down", "^outside\n" + block, block + "\n^outside");
+        Case("BH-05 moving the summary moves all details", "down", summaryCaret + "\noutside", "outside\n" + summaryCaret);
+        Case("BH-05 moving the opener moves all details", "up", "outside\n^" + block, "^" + block + "\noutside");
+        Case("BH-05 duplicating the summary copies all details", "dup-down", summaryCaret, block + "\n" + summaryCaret, true);
+        Case("BH-05 duplicating the closer copies all details", "dup-up", block.Replace("</details>", "^</details>"),
+            block.Replace("</details>", "^</details>") + "\n" + block);
+        Case("BH-05 selection starting outside cannot cut a details block", "dup-down", "{outside\n<details>\n<summary>title</summary>}\nbody\n</details>", null);
+        Case("BH-05 an unpaired details opener cannot be crossed", "down", "^outside\n<details>\n<summary>title</summary>\nbody", null);
+        Case("BH-05 a details-looking tag in fenced code is not a container", "down", "```\n^<details>\nliteral\n```", "```\nliteral\n^<details>\n```");
+        string nested = "<details open>\n<summary>outer</summary>\n```\n</details>\n```\n" + block + "\n</details>";
+        Case("BH-05 nested details and apparent closers in code stay with outer details", "up", nested + "\n^outside", "^outside\n" + nested);
+        Case("BH-05 a list-owned details block moves with its parent", "up", "- a\n  " + block + "\n- ^b", "- ^b\n- a\n  " + block);
+        string numberedDetails = "\n   " + block.Replace("body", "2. not a sibling");
+        Case("BH-05 ordered duplicate does not renumber the details body", "dup-down", "1. ^first" + numberedDetails + "\n2. second",
+            "1. first" + numberedDetails + "\n2. ^first" + numberedDetails + "\n3. second");
+        TextDocument doc = new TextDocument(block);
+        int first, last;
+        bool unknown;
+        bool found = MarkdownLivePreview.TryVerbatimBlockExtent(doc, doc.GetLineByNumber(1), 3, out first, out last, out unknown);
+        Tally("BH-05 details extent over caller bound is unknown", !found && unknown, null);
+    }
+
+    static void VerbatimMoveCases(string name, string opener, string a, string b, string closer) {
+        string block = opener + "\n" + a + "\n" + b + "\n" + closer;
+        Case(name + " jumped down atomically", "down", "^paragraph\n" + block, block + "\n^paragraph");
+        Case(name + " jumped up atomically", "up", block + "\n^paragraph", "^paragraph\n" + block);
+        Case(name + " interior moves as plain lines", "down", opener + "\n^" + a + "\n" + b + "\n" + closer, opener + "\n" + b + "\n^" + a + "\n" + closer);
+        Case(name + " interior stays below opener", "up", opener + "\n^" + a + "\n" + b + "\n" + closer, null);
+        Case(name + " interior stays above closer", "down", opener + "\n" + a + "\n^" + b + "\n" + closer, null);
+        Case(name + " opener cannot move alone", "up", "paragraph\n^" + block, null);
+        Case(name + " closer cannot move alone", "down", opener + "\n" + a + "\n" + b + "\n^" + closer + "\nparagraph", null);
+        Case(name + " selection ending inside block cannot move", "up", "p\n{paragraph\n" + opener + "\n" + a + "}\n" + b + "\n" + closer, null);
+        Case(name + " unclosed opener cannot be crossed", "down", "^paragraph\n" + opener + "\n" + a, null);
+        TextDocument doc = new TextDocument(block);
+        int first, last;
+        bool unknown;
+        bool found = MarkdownLivePreview.TryVerbatimBlockExtent(doc, doc.GetLineByNumber(1), 3, out first, out last, out unknown);
+        Tally(name + " extent over caller bound is unknown", !found && unknown, null);
+    }
+
     static void CheckR5(string name, bool ok, string detail) {
         cases++;
         if (ok) {
@@ -365,6 +521,11 @@ internal static class LineMoveProbe {
         Touch("a task box is not a link", "- [ ] {task}", false);
         Touch("parentheses in prose", "text {a(b)c} more", false);
         Touch("escaped bracket", "x \\[{y}\\] z", false);
+        Touch("link spelling inside code", "`[{x}](y)`", false);
+        Touch("email autolink", "<u@{host}.example>", true);
+        Touch("incomplete definition", "{[id]}:", false);
+        Cut("quoted greater-than inside a tag", "<span title=\"a>{b}\">x</span>", true);
+        Cut("punctuation-blocked emphasis remains literal when selected", "a{*\"b} the rest\"*", false);
     }
 
     static void RunWebAddressCases() {
@@ -390,6 +551,7 @@ internal static class LineMoveProbe {
         HtmlCase("html fragment with an image", "<html><body><!--StartFragment--><img src=\"x.png\">https://example.com<!--EndFragment--></body></html>", "https://example.com", false);
         HtmlCase("html without fragment markers", "<html><body>https://example.com</body></html>", "https://example.com", false);
         HtmlCase("html visible text is the address inside markup", "<html><body><!--StartFragment--><b>https://example.com</b><!--EndFragment--></body></html>", "https://example.com", true);
+        HtmlCase("quoted greater-than does not end a clipboard tag", Fragment("<span title='a>b'>https://example.com</span>"), "https://example.com", true);
         // 2.6.0 review (Neon bug hunt 17): malformed or huge CF_HTML must neither hang nor match.
         string address = "https://example.com";
         HtmlTimed("html many unclosed anchors", Fragment(Repeat("<a href=\"x\">", 1200)), address, false);
@@ -454,7 +616,7 @@ internal static class LineMoveProbe {
         ParseMarked(crlf ? input.Replace("\n", "\r\n") : input, out text, out start, out length);
         TextDocument document = new TextDocument(text);
         CommandResult result = duplicate
-            ? LineMoveCommands.Duplicate(document, start, length, up, markdown)
+            ? LineMoveCommands.Duplicate(document, start, length, up, markdown, crlf ? "\r\n" : "\n")
             : LineMoveCommands.Move(document, start, length, up, markdown);
         if (expected == null) {
             if (result == null) return true;
@@ -595,7 +757,10 @@ internal static class LineMoveHostProbe {
             string markdown = Write(dir, "linemove-host.md", Alpha);
             string plain = Write(dir, "linemove-host.txt", "one\ntwo\nthree");
             MoveCases(markdown);
+            VerbatimUndoCase(markdown);
             PlainCases(plain);
+            FirstDelimiterCases(Write(dir, "linemove-first-delimiter.txt", "one"));
+            MarkdownFirstDelimiterCases(markdown);
             UrlCases(dir);
         } finally {
             List<System.Windows.Window> open = new List<System.Windows.Window>();
@@ -687,6 +852,16 @@ internal static class LineMoveHostProbe {
             bool left = SendKey(window, System.Windows.Input.Key.Left, alt);
             note("plain Down and Alt+Left are left to the editor", !handled && !left, "down=" + handled + " altLeft=" + left);
 
+            ResetCase(window, "alpha\nbeta\ngamma\ndelta", false);
+            var area = editor.TextArea;
+            area.Selection = new ICSharpCode.AvalonEdit.Editing.RectangleSelection(area,
+                new ICSharpCode.AvalonEdit.TextViewPosition(1, 2), new ICSharpCode.AvalonEdit.TextViewPosition(3, 3));
+            handled = SendKey(window, down, alt);
+            Pump();
+            note("R10-12 rectangle moves all three lines", handled && editor.Document.Text == "delta\nalpha\nbeta\ngamma" &&
+                editor.Document.GetText(editor.SelectionStart, editor.SelectionLength) == "alpha\nbeta\ngamma", "text=[" + editor.Document.Text + "]");
+            ResetCase(window, Alpha, false);
+
             window.SetMode(false);
             Pump(200);
             editor.Select(0, 0);
@@ -694,6 +869,51 @@ internal static class LineMoveHostProbe {
             bool copied = SendKey(window, down, shiftAlt);
             Pump(100);
             note("reading mode: Alt+Down and Shift+Alt+Down are handled and change nothing", handled && copied && editor.Document.Text == Alpha && editor.IsReadOnly, "handled=" + handled + "/" + copied + " readOnly=" + editor.IsReadOnly + " text=[" + editor.Document.Text + "]");
+        } finally {
+            Discard(window);
+            window.Close();
+        }
+    }
+
+    static void VerbatimUndoCase(string markdown) {
+        MainWindow window = OpenDoc(markdown, true);
+        try {
+            const string block = "<pre>\nalpha\nbeta\n</pre>";
+            const string original = "paragraph\n" + block + "\nafter";
+            ResetCase(window, original, false);
+            SourceEditor editor = SourceOf(window);
+            editor.Select(1, 3);
+            Pump();
+            bool handled = SendKey(window, System.Windows.Input.Key.Down, System.Windows.Input.ModifierKeys.Alt);
+            Pump();
+            note("Alt+Down jumps a whole HTML pre and preserves the selection", handled &&
+                editor.Document.Text == block + "\nparagraph\nafter" && editor.SelectionStart == block.Length + 2 && editor.SelectionLength == 3,
+                "text=[" + editor.Document.Text + "]");
+            Call(window, "Undo");
+            Pump();
+            note("one undo step restores a whole HTML pre jump", editor.Document.Text == original,
+                "text=[" + editor.Document.Text + "]");
+
+            const string numbered = "9. First\n   - child a\n10. Second\n    - child b";
+            ResetCase(window, numbered, false);
+            editor.Select(3, 0);
+            handled = SendKey(window, System.Windows.Input.Key.Down, System.Windows.Input.ModifierKeys.Alt);
+            Pump();
+            note("Alt+Down preserves children across marker width", handled && editor.Document.Text ==
+                "9. Second\n   - child b\n10. First\n    - child a", "text=[" + editor.Document.Text + "]");
+            Call(window, "Undo");
+            Pump();
+            note("one undo restores move and dependent indentation", editor.Document.Text == numbered, "text=[" + editor.Document.Text + "]");
+
+            ResetCase(window, numbered, false);
+            editor.Select(3, 0);
+            handled = SendKey(window, System.Windows.Input.Key.Down, System.Windows.Input.ModifierKeys.Alt | System.Windows.Input.ModifierKeys.Shift);
+            Pump();
+            note("duplicate preserves children across marker width", handled && editor.Document.Text ==
+                "9. First\n   - child a\n10. First\n    - child a\n11. Second\n    - child b", "text=[" + editor.Document.Text + "]");
+            Call(window, "Undo");
+            Pump();
+            note("one undo restores duplicate and dependent indentation", editor.Document.Text == numbered, "text=[" + editor.Document.Text + "]");
         } finally {
             Discard(window);
             window.Close();
@@ -723,6 +943,84 @@ internal static class LineMoveHostProbe {
         }
     }
 
+    static void FirstDelimiterCases(string path) {
+        MainWindow window = OpenDoc(path, true);
+        try {
+            SourceEditor editor = SourceOf(window);
+            window.ToggleDocumentNewline();
+            Pump();
+            editor.Select(0, 0);
+            bool handled = SendKey(window, System.Windows.Input.Key.Down, System.Windows.Input.ModifierKeys.Alt | System.Windows.Input.ModifierKeys.Shift);
+            Pump();
+            note("one-line TXT: duplicate uses the selected CRLF", handled && window.DocumentNewlineCaption == "CRLF" && editor.Document.Text == "one\r\none" && editor.CaretIndex == 5, "handled=" + handled + " text=[" + editor.Document.Text + "]");
+            editor.Select(editor.Document.TextLength, 0);
+            var data = new System.Windows.DataObject();
+            data.SetData(System.Windows.DataFormats.UnicodeText, "\ntwo\nthree");
+            Call(window, "PasteData", data, false);
+            Pump();
+            const string crlf = "one\r\none\r\ntwo\r\nthree";
+            note("TXT paste uses the same delimiter as duplicate", editor.Document.Text == crlf, "text=[" + editor.Document.Text + "]");
+            window.ToggleDocumentNewline();
+            Pump();
+            note("newline toggle works after duplicate and paste", window.DocumentNewlineCaption == "LF" && editor.Document.Text == "one\none\ntwo\nthree", "text=[" + editor.Document.Text + "]");
+            Call(window, "Undo");
+            Pump();
+            note("one undo restores all CRLF delimiters and the caption", window.DocumentNewlineCaption == "CRLF" && editor.Document.Text == crlf, "text=[" + editor.Document.Text + "]");
+
+            editor.EndTypingRun();
+            // Insert directly to exercise the mixed editing buffer: ordinary file open and paste normalize.
+            editor.Document.Insert(editor.Document.TextLength, "\nmixed\rtail\r");
+            Pump();
+            const string mixed = crlf + "\nmixed\rtail\r";
+            const string lf = "one\none\ntwo\nthree\nmixed\ntail\n";
+            var status = (System.Windows.Controls.Primitives.ButtonBase)FieldOf(window, "newlineToggle");
+            note("mixed delimiter fixture starts at CRLF", editor.Document.Text == mixed && status.IsEnabled && window.DocumentNewlineCaption == "CRLF", "text=[" + editor.Document.Text + "] enabled=" + status.IsEnabled + " caption=" + window.DocumentNewlineCaption + " content=" + status.Content);
+            status.RaiseEvent(new System.Windows.RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+            Pump();
+            note("mixed delimiter status switch normalizes all breaks to LF", editor.Document.Text == lf && window.DocumentNewlineCaption == "LF", "text=[" + editor.Document.Text + "]");
+            Call(window, "Undo");
+            Pump();
+            note("mixed delimiter undo restores exact text and CRLF status", editor.Document.Text == mixed && window.DocumentNewlineCaption == "CRLF", "text=[" + editor.Document.Text + "]");
+            Call(window, "Undo");
+            Pump();
+            note("the edit before mixed normalization still undoes at the original offset", editor.Document.Text == crlf && window.DocumentNewlineCaption == "CRLF", "text=[" + editor.Document.Text + "]");
+            Call(window, "Redo");
+            Pump();
+            note("redone earlier edit recreates the original mixed buffer", editor.Document.Text == mixed, "text=[" + editor.Document.Text + "]");
+            Call(window, "Redo");
+            Pump();
+            note("mixed delimiter redo normalizes all breaks to LF again", editor.Document.Text == lf && window.DocumentNewlineCaption == "LF", "text=[" + editor.Document.Text + "]");
+        } finally {
+            Call(window, "DiscardEditExitChanges");
+            Discard(window);
+            window.Close();
+        }
+    }
+
+    static void MarkdownFirstDelimiterCases(string path) {
+        MainWindow window = OpenDoc(path, true);
+        try {
+            SourceEditor editor = SourceOf(window);
+            string[] inputs = { "- word", "**word**" };
+            string[] expected = { "- word\r\n- ", "**wo**\r\n**rd**" };
+            int[] positions = { 6, 4 };
+            for (int i = 0; i < inputs.Length; i++) {
+                ResetCase(window, inputs[i], false);
+                window.ToggleDocumentNewline();
+                editor.Select(positions[i], 0);
+                Pump();
+                var result = Call(window, "SourceEnter") as CommandResult;
+                if (result != null) Call(window, "ApplyKeyResult", result);
+                Pump();
+                note("first Markdown delimiter follows CRLF: " + inputs[i], window.DocumentNewlineCaption == "CRLF" && editor.Document.Text == expected[i], "text=[" + editor.Document.Text + "]");
+                Call(window, "DiscardEditExitChanges");
+            }
+        } finally {
+            Discard(window);
+            window.Close();
+        }
+    }
+
     // TryPasteUrlAsLink with an in-memory DataObject: the address over a selection, no clipboard involved.
     static void UrlCases(string dir) {
         string livePath = Write(dir, "linemove-url.md", "seed");
@@ -731,10 +1029,10 @@ internal static class LineMoveHostProbe {
         MainWindow rawWindow = OpenDoc(rawPath, true);
         try {
             string address = "https://example.com";
-            UrlCase(liveWindow, "prose line with a pipe is no table: the link is made", "foo | bar", 0, 9, address, true, "[foo | bar](https://example.com)", false);
-            UrlCase(liveWindow, "prose line with a pipe, address holding a pipe", "foo | bar", 0, 3, "https://example.com/a|b", true, "[foo](https://example.com/a|b) | bar", false);
-            UrlCase(liveWindow, "address with a bracket-free word", "plain word here", 6, 4, address, true, "plain [word](https://example.com) here", false);
-            UrlCase(liveWindow, "a ( in the address is written as %28", "plain word here", 6, 4, "https://en.wikipedia.org/wiki/Foo_(bar)", true, "plain [word](https://en.wikipedia.org/wiki/Foo_%28bar%29) here", false);
+            UrlCase(liveWindow, "prose line with a pipe is no table: the link is made", "foo | bar", 0, 9, address, true, "<ins>[foo | bar](https://example.com)</ins>", false);
+            UrlCase(liveWindow, "prose line with a pipe, address holding a pipe", "foo | bar", 0, 3, "https://example.com/a|b", true, "<ins>[foo](https://example.com/a|b)</ins> | bar", false);
+            UrlCase(liveWindow, "address with a bracket-free word", "plain word here", 6, 4, address, true, "plain <ins>[word](https://example.com)</ins> here", false);
+            UrlCase(liveWindow, "parentheses in the selected text's link target are encoded", "plain word here", 6, 4, "https://en.wikipedia.org/wiki/Foo_(bar)", true, "plain <ins>[word](https://en.wikipedia.org/wiki/Foo_%28bar%29)</ins> here", false);
             UrlCase(liveWindow, "over an existing link label", "see [foo](https://old.example) now", 5, 3, address, false, "see [foo](https://old.example) now", false);
             UrlCase(rawWindow, "over an existing link label in the 원문 view", "see [foo](https://old.example) now", 5, 3, address, false, "see [foo](https://old.example) now", true);
             UrlCase(liveWindow, "selection that cuts a bold pair", "**hello** world", 5, 7, address, false, "**hello** world", false);
@@ -744,25 +1042,30 @@ internal static class LineMoveHostProbe {
             // 11-29: code stays verbatim in the 원문 view too (no live preview to say "code" there).
             UrlCase(rawWindow, "inside a fenced block in the 원문 view", "```\nword here\n```", 4, 4, address, false, "```\nword here\n```", true);
             UrlCase(rawWindow, "inside an inline code span in the 원문 view", "a `code word` b", 3, 4, address, false, "a `code word` b", true);
-            UrlCase(rawWindow, "plain prose in the 원문 view still links", "plain word here", 6, 4, address, true, "plain [word](https://example.com) here", true);
+            UrlCase(rawWindow, "plain prose in the 원문 view still links", "plain word here", 6, 4, address, true, "plain <ins>[word](https://example.com)</ins> here", true);
             // 11-29 Neon review: <code> tags are code too; in a table row a backtick pair does not cross a "|".
             UrlCase(rawWindow, "inside a <code> tag in the 원문 view", "a <code>foo</code> b", 8, 3, address, false, "a <code>foo</code> b", true);
-            UrlCase(rawWindow, "table cell between backticks of other cells in the 원문 view", "| a | b | c |\n|---|---|---|\n| x `y | target | z` w |", 37, 6, address, true, "| a | b | c |\n|---|---|---|\n| x `y | [target](https://example.com) | z` w |", true);
+            UrlCase(rawWindow, "table cell between backticks of other cells in the 원문 view", "| a | b | c |\n|---|---|---|\n| x `y | target | z` w |", 37, 6, address, true, "| a | b | c |\n|---|---|---|\n| x `y | <ins>[target](https://example.com)</ins> | z` w |", true);
             UrlCase(rawWindow, "mismatched table header/delimiter keeps line inline-code in the 원문 view", "| a | b |\n| --- |\n| `y | target | z` |", 25, 6, address, false, "| a | b |\n| --- |\n| `y | target | z` |", true);
-            UrlCase(rawWindow, "backticks on two lines of a paragraph do not make inline code in the 원문 view", "`open\ntarget\nclose`", 6, 6, address, true, "`open\n[target](https://example.com)\nclose`", true);
+            UrlCase(rawWindow, "backticks on two lines of a paragraph do not make inline code in the 원문 view", "`open\ntarget\nclose`", 6, 6, address, true, "`open\n<ins>[target](https://example.com)</ins>\nclose`", true);
             // A browser link copy (HTML) pasted into a fenced block in the 원문 view stays plain text, as in the live views.
             RawHtmlPasteCase(rawWindow);
             // 11-29: a <pre> block is code in the 원문 view as in the live preview; a fence opened more than 2000 lines up too.
             UrlCase(rawWindow, "inside a <pre> block in the 원문 view", "<pre>\nword here\n</pre>", 6, 4, address, false, "<pre>\nword here\n</pre>", true);
-            UrlCase(rawWindow, "after a closed <pre> block in the 원문 view still links", "<pre>\nx\n</pre>\nword here", 15, 4, address, true, "<pre>\nx\n</pre>\n[word](https://example.com) here", true);
-            // 11-29 user: an address pasted at a caret (no selection) becomes a link showing the address itself.
-            UrlCase(liveWindow, "caret paste writes an autolink", "a b", 2, 0, address, true, "a <https://example.com>b", false);
-            UrlCase(rawWindow, "caret paste writes an autolink in the 원문 view", "a b", 2, 0, address, true, "a <https://example.com>b", true);
-            UrlCase(liveWindow, "caret paste keeps a ( in the autolink", "x ", 2, 0, "https://en.wikipedia.org/wiki/Foo_(bar)", true, "x <https://en.wikipedia.org/wiki/Foo_(bar)>", false);
-            UrlCase(liveWindow, "caret paste after ! is no image and needs no escape", "x!", 2, 0, address, true, "x!<https://example.com>", false);
+            UrlCase(rawWindow, "after a closed <pre> block in the 원문 view still links", "<pre>\nx\n</pre>\nword here", 15, 4, address, true, "<pre>\nx\n</pre>\n<ins>[word](https://example.com)</ins> here", true);
+            // A pasted address is both label and target; only the target's parentheses are encoded.
+            string addressLink = "[https://example.com](https://example.com)";
+            string underlinedLink = "<ins>" + addressLink + "</ins>";
+            UrlCase(liveWindow, "caret paste writes an underlined link", "a b", 2, 0, address, true, "a " + underlinedLink + "b", false);
+            UrlCase(rawWindow, "caret paste writes an underlined link in the 원문 view", "a b", 2, 0, address, true, "a " + underlinedLink + "b", true);
+            UrlCase(liveWindow, "caret paste keeps parentheses in the link label only", "x ", 2, 0, "https://en.wikipedia.org/wiki/Foo_(bar)", true, "x <ins>[https://en.wikipedia.org/wiki/Foo_(bar)](https://en.wikipedia.org/wiki/Foo_%28bar%29)</ins>", false);
+            UrlCase(liveWindow, "caret paste after ! needs no escape before a new underline", "x!", 2, 0, address, true, "x!" + underlinedLink, false);
+            UrlCase(liveWindow, "caret paste after ! inside an underline escapes the bang", "<ins>x! tail</ins>", 7, 0, address, true, "<ins>x\\!" + addressLink + " tail</ins>", false);
+            var parsedLink = MarkdownLivePreview.ParseInlineText(SourceOf(liveWindow).Document.Text, false);
+            note("address paste: escaped bang inside underline stays a link", parsedLink.Links != null && parsedLink.Links.Count == 1 && parsedLink.Links[0].Start == 8 && parsedLink.Links[0].Url == address, "expected one link immediately after the escaped bang");
             UrlCase(liveWindow, "caret paste inside a link label stays plain", "see [foo](https://old.example) now", 6, 0, address, false, "see [foo](https://old.example) now", false);
             UrlCase(rawWindow, "caret paste inside a link label in the 원문 view stays plain", "see [foo](https://old.example) now", 6, 0, address, false, "see [foo](https://old.example) now", true);
-            UrlCase(liveWindow, "caret paste right after a link links", "see [foo](https://old.example) now", 30, 0, address, true, "see [foo](https://old.example)<https://example.com> now", false);
+            UrlCase(liveWindow, "caret paste right after a link creates a second link", "see [foo](https://old.example) now", 30, 0, address, true, "see [foo](https://old.example)" + underlinedLink + " now", false);
             UrlCase(rawWindow, "caret paste inside an inline code span in the 원문 view stays plain", "a `code` b", 4, 0, address, false, "a `code` b", true);
             string far = "```\n" + new StringBuilder().Insert(0, "a\n", 2500).ToString() + "word here\n```";
             UrlCase(rawWindow, "inside a fence opened 2500 lines up in the 원문 view", far, 4 + 5000, 4, address, false, far, true);

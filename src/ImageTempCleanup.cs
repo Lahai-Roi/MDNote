@@ -1,38 +1,27 @@
 using System;using System.IO;using System.Text;using System.Collections.Generic;using System.Diagnostics;using System.Runtime.InteropServices;using System.Threading.Tasks;using System.Windows;using System.Windows.Threading;
 using ICSharpCode.AvalonEdit.Document;
 namespace MDNote {
-/* Automatic cleanup of the shared temp picture folder (user, 2026-11-04): a picture pasted or dropped
-   into a document is first written to Documents\MDNote\images (MainWindow.PastedImageTempFolder) and
-   moves beside the document on save, so every picture the text no longer links stays there for ever.
-   Once per launch, ~20 seconds after the first window restored the session and the crash drafts, a
-   picture directly in that folder is moved to the Recycle Bin when all of these hold:
-     - it is older than 7 days (newer of creation and last write time);
-     - no open tab of any window names it (the live editor text, not the last saved text);
-     - no crash draft or session draft on disk names it (a postponed draft may still be restored);
-     - no other MDNote process is running (its unsaved pastes may not be in a draft yet).
-   Never File.Delete: the Recycle Bin keeps a wrong guess recoverable. Subfolders, non-picture files
-   and anything over 64 MB (the bin may delete such a file for good) are left alone. A read that
-   fails on any draft abandons the whole run, because a skipped draft could hide a link. Nothing
-   here shows UI or throws, and a self-test, a probe with the folder override and RecoveryStore
-   disabled never run it. */
 static class ImageTempCleanup {
+#if PROBES
     internal static Action<List<string>> RecycleOverride;
+#endif
     const int StaleDays=7,DelaySeconds=20;
     const long ReadCap=50L*1024*1024,ItemCap=64L*1024*1024;
     static readonly string[] pictureExtensions=new string[]{".png",".jpg",".jpeg",".gif",".bmp",".webp",".tif",".tiff",".ico",".svg",".jfif"};
     static bool scheduled;
-    // Called once from the first window's Loaded handler, after the session and the crash prompt.
     internal static void ScheduleOnce(){
         try{
             if(scheduled)return;
-            if(!RecoveryStore.Enabled||Program.IsSelfTest||MainWindow.ImageTempFolderOverride!=null)return;
+            if(!RecoveryStore.Enabled||Program.IsSelfTest)return;
+#if PROBES
+            if(MainWindow.ImageTempFolderOverride!=null)return;
+#endif
             scheduled=true;
             var timer=new DispatcherTimer {Interval=TimeSpan.FromSeconds(DelaySeconds)};
             timer.Tick+=delegate{timer.Stop();RunOnUiThread();};
             timer.Start();
         }catch(Exception){}
     }
-    // UI thread: only the open text is collected here; every file touch happens on a pool thread.
     static void RunOnUiThread(){
         try{
             if(OtherInstanceRunning())return;
@@ -45,7 +34,6 @@ static class ImageTempCleanup {
             Task.Run(delegate{try{Sweep(folder,openSnapshots,openTexts,ui);}catch(Exception){}});
         }catch(Exception){}
     }
-    // UI thread: the text of every document open in any window right now.
     static bool CollectOpen(List<ITextSource> openSnapshots,List<string> openTexts){
         var application=Application.Current;
         if(application==null)return false;
@@ -55,9 +43,6 @@ static class ImageTempCleanup {
         }
         return true;
     }
-    // Pool thread, just before recycling: a document opened (or a link typed) while the sweep ran is not in
-    // the first capture, so the files about to go are checked once more against what is open now. Any
-    // failure or a UI thread that does not answer keeps every file.
     static List<string> SpareReopened(List<string> doomed,Dispatcher ui){
         var freshSnapshots=new List<ITextSource>();
         var freshTexts=new List<string>();
@@ -74,6 +59,7 @@ static class ImageTempCleanup {
         for(int i=0;i<doomed.Count;i++)if(!spared[i])still.Add(doomed[i]);
         return still;
     }
+#if PROBES
     internal static void RunProbeCleanup(MainWindow window,string folder){
         if(window==null||String.IsNullOrEmpty(folder))return;
         var openSnapshots=new List<ITextSource>();
@@ -81,7 +67,7 @@ static class ImageTempCleanup {
         window.AddOpenDocumentTexts(openSnapshots,openTexts);
         Sweep(folder,openSnapshots,openTexts,null);
     }
-    // A failed process query counts as "another one is running": the cleanup is the optional side.
+#endif
     static bool OtherInstanceRunning(){
         try{
             using(Process me=Process.GetCurrentProcess()){
@@ -98,8 +84,6 @@ static class ImageTempCleanup {
         foreach(string known in pictureExtensions)if(String.Equals(extension,known,StringComparison.OrdinalIgnoreCase))return true;
         return false;
     }
-    // The spellings a link can carry for one file name: raw, the drop's own escaping
-    // (MarkdownCommands.EscapeImageReference), spaces as %20, and the full percent-escape.
     static string[] NameVariants(string name){
         var result=new List<string>();
         result.Add(name);
@@ -110,7 +94,6 @@ static class ImageTempCleanup {
         foreach(string other in others)if(!result.Contains(other))result.Add(other);
         return result.ToArray();
     }
-    // Marks every candidate whose name appears in the text; returns how many are still unmarked.
     static int MarkReferenced(string haystack,List<string[]> variants,bool[] keep){
         int open=0;
         if(String.IsNullOrEmpty(haystack)){
@@ -147,7 +130,6 @@ static class ImageTempCleanup {
         }
         return remaining;
     }
-    // Pool thread. openSnapshots (immutable ITextSource) and openTexts are private to this call now (the UI thread built them and let go).
     static void Sweep(string folder,List<ITextSource> openSnapshots,List<string> openTexts,Dispatcher ui){
         if(!Directory.Exists(folder))return;
         string full=Path.GetFullPath(folder);
@@ -172,8 +154,6 @@ static class ImageTempCleanup {
         int maxVariantLength=MaxVariantLength(variants);
         foreach(var snapshot in openSnapshots)if(MarkReferenced(snapshot,variants,keep,maxVariantLength)==0)return;
         foreach(string openText in openTexts)if(MarkReferenced(openText,variants,keep)==0)return;
-        /* Crash drafts and session drafts share one folder. A draft is UTF-16 after a header of
-           arbitrary byte length, so it is decoded at both byte alignments. */
         string root=RecoveryStore.Root;
         if(Directory.Exists(root)){
             foreach(string draft in Directory.GetFiles(root,"*.draft",SearchOption.AllDirectories)){
@@ -195,24 +175,31 @@ static class ImageTempCleanup {
         for(int i=0;i<candidates.Count;i++)if(!keep[i])doomed.Add(candidates[i].FullName);
         if(doomed.Count>0&&ui!=null)doomed=SpareReopened(doomed,ui);
         if(doomed.Count>0){
-            if(RecycleOverride!=null)RecycleOverride(doomed);
-            else ToRecycleBin(doomed);
+#if PROBES
+            if(RecycleOverride!=null){RecycleOverride(doomed);return;}
+#endif
+            ToRecycleBin(doomed);
         }
     }
-    /* One file per SHFileOperation call: a locked file or a bad path fails only itself, not the rest.
-       A path of 260+ characters is skipped (the shell's old-style path limit; the bin could not take it).
-       SHFileOperation takes a double-null-terminated list; the marshaller adds the last terminator. */
+    internal static bool SupportsRecycleBin(string path){
+        try{
+            if(String.IsNullOrEmpty(path))return false;
+            string root=Path.GetPathRoot(path);
+            if(String.IsNullOrEmpty(root)||root.StartsWith(@"\\",StringComparison.Ordinal))return false;
+            return new DriveInfo(root).DriveType==DriveType.Fixed;
+        }catch(Exception){return false;}
+    }
+    // SHFileOperation requires paths shorter than MAX_PATH and a double-NUL list; the marshaller supplies the final NUL.
     static void ToRecycleBin(List<string> files){
         foreach(string file in files){
             try{
-                if(file==null||file.Length>=260)continue;
+                if(file==null||file.Length>=260||!SupportsRecycleBin(file))continue;
                 RecycleBatch(file+"\0");
             }catch(Exception){}
         }
     }
     const uint FO_DELETE=3;
-    // FOF_SILENT 0x4 | FOF_NOCONFIRMATION 0x10 | FOF_ALLOWUNDO 0x40 | FOF_NOERRORUI 0x400 | FOF_WANTNUKEWARNING 0x4000
-    // (the last one: a drive without a Recycle Bin asks instead of deleting for good)
+    // FOF_WANTNUKEWARNING prompts before permanent deletion even with FOF_NOCONFIRMATION set.
     const ushort DeleteFlags=0x4454;
     static void RecycleBatch(string list){
         if(IntPtr.Size==4){var op=new ShFileOp32 {wFunc=FO_DELETE,pFrom=list,fFlags=DeleteFlags};SHFileOperation32(ref op);}
@@ -228,12 +215,8 @@ static class ImageTempCleanup {
     [DllImport("shell32.dll",CharSet=CharSet.Unicode,EntryPoint="SHFileOperationW")]
     static extern int SHFileOperation64(ref ShFileOp64 operation);
 }
-/* MainWindow side of the cleanup: DocumentTab is private to the window, so the tab texts are read here. */
 public partial class MainWindow {
     internal static string TempFolderForCleanup(){return PastedImageTempFolder();}
-    // The text this window's tabs hold right now: cheap immutable snapshots of every live TextDocument,
-    // plus fallback stored strings only when no live document holds that tab's text.
-    // No catch here on purpose: a tab that cannot be read abandons the whole run (RunOnUiThread), since a missed tab could hide a link.
     internal void AddOpenDocumentTexts(List<ITextSource> snapshots,List<string> into){
         if(source!=null&&source.Document!=null)AddCleanupSnapshot(snapshots,source.Document.CreateSnapshot());
         if(source==null||source.Document==null||sourceMirrorOutdated)AddCleanupText(into,documentText);

@@ -18,9 +18,7 @@ public static partial class Markdown {
     // Rich copy (RTF) only: WPF's RTF writer drops UI containers, so every picture/control site emits its text instead.
     [ThreadStatic] internal static bool RichCopy;
     [ThreadStatic] static int quoteDepth;
-    // The rule line of the RTF copy: an empty paragraph carrying the line as its bottom border.
-    // 2.5.0 (user 11-15, Word paste): WPF's RTF writer turns a "\n" inside a Run into a space, so a code block
-    // (and a mermaid source) arrived in Word as one line. Rich copy only: every "\n" becomes a LineBreak (\line).
+    // WPF's RTF writer serializes a newline inside a Run as a space, not an RTF line break.
     static void RichCopyLineBreaks(Paragraph paragraph){
         var runs=new System.Collections.Generic.List<Run>();CollectRuns(paragraph.Inlines,runs);
         foreach(Run run in runs){
@@ -29,14 +27,14 @@ public static partial class Markdown {
             for(int k=1;k<parts.Length;k++){var line=new LineBreak();siblings.InsertAfter(after,line);var next=new Run(parts[k]){Foreground=run.Foreground,FontWeight=run.FontWeight,FontStyle=run.FontStyle};siblings.InsertAfter(line,next);after=next;}
         }
     }
-    // RTF names a font by one string, so a WPF fallback list ("Consolas, Malgun Gothic") reached Word as an unknown
-    // font and fell back to the default; rich copy keeps the first family of every list.
-    // WPF's XamlToRtfConverter also emits RTF \b ONLY for FontWeights.Bold (700) and drops SemiBold/ExtraBold/Black
-    // to \b0, so rich copy normalizes any bold weight (>= 600) to FontWeights.Bold before TextRange.Save.
+    // Word treats a WPF fallback list as one unknown font name, and WPF's RTF writer emits \b only for FontWeights.Bold (700).
     static void RichCopyFonts(DependencyObject node){
         var element=node as TextElement;
         if(element!=null){
-            if(element.ReadLocalValue(TextElement.FontFamilyProperty)!=DependencyProperty.UnsetValue){string source=element.FontFamily.Source;int comma=source.IndexOf(',');if(comma>0)element.FontFamily=new FontFamily(source.Substring(0,comma).Trim());}
+            if(element.ReadLocalValue(TextElement.FontFamilyProperty)!=DependencyProperty.UnsetValue){
+                FontFamily font=element.FontFamily;string source=font.Source;int comma=source.IndexOf(',');
+                if(comma>0)element.FontFamily=new FontFamily(element is Inline&&IsInlineCodeFont(font)?"Consolas":source.Substring(0,comma).Trim());
+            }
             if(element.ReadLocalValue(TextElement.FontWeightProperty)!=DependencyProperty.UnsetValue&&element.FontWeight.ToOpenTypeWeight()>=600&&element.FontWeight!=FontWeights.Bold)element.FontWeight=FontWeights.Bold;
         }
         var document=node as FlowDocument;
@@ -48,21 +46,17 @@ public static partial class Markdown {
     }
     static void CollectRuns(InlineCollection inlines,System.Collections.Generic.List<Run> runs){foreach(Inline inline in inlines){var run=inline as Run;if(run!=null){runs.Add(run);continue;}var span=inline as Span;if(span!=null)CollectRuns(span.Inlines,runs);}}
     static Paragraph RichCopyRule(bool dark){return new Paragraph {FontSize=2,LineHeight=Double.NaN,BorderBrush=dark?Brush(110,118,130):Brush(220,222,226),BorderThickness=new Thickness(0,0,0,1),Margin=new Thickness(0,10,0,10)};}
-    internal static Action<string,int> DiagnosticStage=null;static void Stage(string name,int count){var observer=DiagnosticStage;if(observer!=null)observer(name,count);}
-    // Links and images are not in this pattern: their target ends at MarkdownPlainText.TargetEnd
-    // (balanced parentheses, an <angle> destination, a quoted title), the same scan the TXT
-    // renderer and the live preview use, so Inline finds them itself (LinkAt). With the two
-    // alternatives gone the groups are: 5 code, 6/7 bold, 8 strike, 9/10 italic, 11 highlight
-    // (the lookarounds keep "== x ==" literal, the live parser's own flanking rule).
-    static readonly Regex token=new Regex(@"(<span\s+[^>]*>)([\s\S]*?)</span>|(<font\s+[^>]*>)([\s\S]*?)</font>|(?<!`)(?<ticks>`+)(?!`)([^\n]*?)(?<!`)\k<ticks>(?!`)|\*\*(.+?)\*\*|__(.+?)__|~~(.+?)~~|\*([^*\n]+)\*|(?<!\w)_([^_\n]+)_(?!\w)|==(?=\S)(.+?)(?<=\S)==|<br\s*/?>",RegexOptions.IgnoreCase);
+#if PROBES
+    internal static Action<string,int> DiagnosticStage=null;
+#endif
+    static void Stage(string name,int count){
+#if PROBES
+        var observer=DiagnosticStage;if(observer!=null)observer(name,count);
+#endif
+    }
     internal static bool IsInlineCodeFont(FontFamily font){return font!=null&&(String.Equals(font.Source,"Consolas, Malgun Gothic",StringComparison.OrdinalIgnoreCase)||font.Source.EndsWith(", Consolas, Malgun Gothic",StringComparison.OrdinalIgnoreCase));}
     internal static FontFamily InlineCodeFont(string family){return new FontFamily(family+", Consolas, Malgun Gothic");}
-    // The print view's emoji: a ":name:" Run's text becomes the character (the TXT converter
-    // keeps the shortcode). Inline code runs keep their literal text: their font is the code
-    // face the check above reads, so "<code>" and `x` never turn into an emoji.
     static void EmojiInlines(InlineCollection inlines){EmojiInlines(inlines,false);}
-    // code: inside an inline code span (or a <code>/<kbd>/<samp> tag), whose text stays literal
-    // even when the Run itself carries no family (the code face sits on the Span).
     static void EmojiInlines(InlineCollection inlines,bool code){
         foreach(Inline inline in inlines){
             var run=inline as Run;
@@ -81,10 +75,8 @@ public static partial class Markdown {
     internal static int HeadingLevel(Paragraph paragraph,double normal){if(paragraph.FontWeight.ToOpenTypeWeight()<600||paragraph.FontSize<=normal*1.05)return 0;double ratio=paragraph.FontSize/normal,best=Double.MaxValue;int found=0;for(int level=1;level<=6;level++){double distance=Math.Abs(ratio-HeadingScale(level));if(distance<best){best=distance;found=level;}}return found;}
     static int ImageDecodeWidth(Uri uri){if(!uri.IsFile)return 0;try{using(var image=System.Drawing.Image.FromFile(uri.LocalPath))return Math.Min(1400,image.Width);}catch{return 0;}}
     static SolidColorBrush Brush(byte r,byte g,byte b){return new SolidColorBrush(Color.FromRgb(r,g,b));}
-    // ---- GitHub-allowed block HTML in the print path ---------------------------------------
     static InlineHtml.Tag HtmlTagLine(string line){int start;return InlineHtml.BlockTagLine(line,out start);}
-    static InlineHtml.Tag HtmlSingleLine(string line){InlineHtml.Tag open;return InlineHtml.SingleLineBlock(line,out open)?open:null;}
-    // 1 = center, 2 = right, 0 = none.
+    static InlineHtml.Tag HtmlSingleLine(string line){InlineHtml.Tag open;return MarkdownPlainText.SingleLineHtmlBlock(line,out open)?open:null;}
     static int HtmlAlignValue(InlineHtml.Tag tag,string line){
         if(tag.Name=="center")return 1;
         string align=InlineHtml.Attribute(line,tag,"align");
@@ -92,27 +84,83 @@ public static partial class Markdown {
         if(String.Equals(align,"right",StringComparison.OrdinalIgnoreCase))return 2;
         return 0;
     }
-    // The line holding the matching close of the container opened before `from`, within the
-    // same 200-line bound the live view uses, or -1.
-    static int HtmlCloseIndex(string[] lines,int from,string name){
-        int depth=1,limit=Math.Min(lines.Length,from+200);
-        for(int i=from;i<limit;i++){
-            InlineHtml.Tag tag=HtmlTagLine(lines[i]);
-            if(tag==null||tag.Name!=name)continue;
-            if(tag.Closing){if(--depth==0)return i;}
-            else depth++;
+    static int HtmlBodyEnd(string[] lines,int opener,int frontMatter,ref MarkdownLivePreview.BlockState state,ref int stepped,Action checkpoint,out int last){
+        int depth=state.HtmlDepth,since=state.HtmlOriginLine();
+        for(int next=opener+1;next<lines.Length;next++){
+            if(checkpoint!=null)CheckPrintParse(checkpoint);
+            MarkdownLivePreview.LineBlockInfo block;
+            var following=MarkdownLivePreview.StepOutputBlock(lines,next,frontMatter,state,out block);
+            if(following.HtmlDepth<depth||following.HtmlOriginLine()!=since){
+                InlineHtml.Tag tag=HtmlTagLine(lines[next]);
+                if(tag!=null&&tag.Closing&&next+1-since<=MarkdownLivePreview.HtmlLineLimit&&following.HtmlDepth==depth-1){state=following;stepped=last=next;}
+                else last=next-1;
+                return next;
+            }
+            state=following;stepped=next;
         }
-        return -1;
+        last=lines.Length-1;return lines.Length;
     }
-    static string HtmlInnerText(string[] lines,int from,int to){
-        var text=new StringBuilder();
-        for(int i=from;i<to;i++){if(text.Length>0)text.Append('\n');text.Append(lines[i]);}
-        return text.ToString();
+    static bool TryHtmlLiStart(string line,out InlineHtml.Tag tag,out string inlineBody,out bool closedOnLine){
+        tag=HtmlTagLine(line);
+        if(tag!=null&&!tag.Closing&&tag.Name=="li"){inlineBody=null;closedOnLine=false;return true;}
+        tag=HtmlSingleLine(line);
+        if(tag!=null&&tag.Name=="li"){inlineBody=line.Substring(tag.End,tag.CloseStart-tag.End);closedOnLine=true;return true;}
+        int start;
+        tag=InlineHtml.LeadingBlockTag(line,out start);
+        if(tag!=null&&!tag.Closing&&tag.Name=="li"){inlineBody=line.Substring(tag.End).TrimStart(' ','\t');closedOnLine=false;return true;}
+        tag=null;inlineBody=null;closedOnLine=false;return false;
+    }
+    static int HtmlAlignedTagEnd(string[] lines,int opener,string name,int frontMatter,ref MarkdownLivePreview.BlockState state,ref int stepped,Action checkpoint,out int last){
+        int depth=state.HtmlDepth,since=state.HtmlOriginLine(),nested=1;
+        var savedState=state;int savedStepped=stepped;
+        int maxNext=Math.Min(lines.Length,opener+1+MarkdownLivePreview.HtmlLineLimit);
+        for(int next=opener+1;next<maxNext;next++){
+            if(checkpoint!=null)CheckPrintParse(checkpoint);
+            MarkdownLivePreview.LineBlockInfo block;
+            var following=MarkdownLivePreview.StepOutputBlock(lines,next,frontMatter,state,out block);
+            if(depth>0&&(following.HtmlDepth<depth||following.HtmlOriginLine()!=since))break;
+            if(block.Before.Fence=='\0'&&block.Before.Math==0&&block.Before.HtmlTable==0&&!MarkdownLivePreview.IsHtmlPre(block.Before)&&following.HtmlDepth==depth){
+                InlineHtml.Tag tag=HtmlTagLine(lines[next]);
+                if(tag!=null&&tag.Name==name){
+                    if(tag.Closing){if(--nested==0){state=following;stepped=last=next;return next;}}
+                    else nested++;
+                }
+            }
+            state=following;stepped=next;
+        }
+        state=savedState;stepped=savedStepped;last=opener;return -1;
+    }
+    static int HtmlLiBodyEnd(string[] lines,int opener,int frontMatter,bool inHtmlList,ref MarkdownLivePreview.BlockState state,ref int stepped,Action checkpoint,out int last,out bool foundEnd){
+        int depth=state.HtmlDepth,since=state.HtmlOriginLine();
+        var savedState=state;int savedStepped=stepped;
+        int maxNext=Math.Min(lines.Length,opener+1+MarkdownLivePreview.HtmlLineLimit);
+        foundEnd=false;
+        for(int next=opener+1;next<maxNext;next++){
+            if(checkpoint!=null)CheckPrintParse(checkpoint);
+            MarkdownLivePreview.LineBlockInfo block;
+            var following=MarkdownLivePreview.StepOutputBlock(lines,next,frontMatter,state,out block);
+            if(depth>0&&(following.HtmlDepth<depth||following.HtmlOriginLine()!=since)){
+                last=next-1;foundEnd=true;return next;
+            }
+            if(block.Before.Fence=='\0'&&block.Before.Math==0&&block.Before.HtmlTable==0&&!MarkdownLivePreview.IsHtmlPre(block.Before)&&following.HtmlDepth==depth){
+                InlineHtml.Tag tag=HtmlTagLine(lines[next]);
+                if(tag!=null&&tag.Name=="li"){
+                    if(tag.Closing){state=following;stepped=last=next;foundEnd=true;return next;}
+                    last=next-1;foundEnd=true;return next;
+                }
+                InlineHtml.Tag nextLi;string nextBody;bool nextClosed;
+                if(TryHtmlLiStart(lines[next],out nextLi,out nextBody,out nextClosed)){last=next-1;foundEnd=true;return next;}
+            }
+            state=following;stepped=next;
+        }
+        if(!inHtmlList){state=savedState;stepped=savedStepped;last=opener;return opener;}
+        last=maxNext-1;foundEnd=true;return maxNext;
     }
     static void MoveBlocks(FlowDocument source,BlockCollection target){
         while(source.Blocks.FirstBlock!=null){Block block=source.Blocks.FirstBlock;source.Blocks.Remove(block);target.Add(block);}
     }
     static void ApplyHtmlAlignment(Block block,TextAlignment align){
+        if(block.Resources.Contains("HtmlAligned"))return;
         var paragraph=block as Paragraph;
         if(paragraph!=null){paragraph.TextAlignment=align;return;}
         var section=block as Section;
@@ -120,113 +168,288 @@ public static partial class Markdown {
         var list=block as System.Windows.Documents.List;
         if(list!=null){foreach(ListItem item in list.ListItems)foreach(Block child in item.Blocks)ApplyHtmlAlignment(child,align);}
     }
-    // <ol> items: the same bullet paragraph the <li> branch made, numbered in document order.
-    static void NumberHtmlItems(FlowDocument document){
-        int number=1;
-        foreach(Block block in document.Blocks){
+    static void EnumerateUnownedHtmlListItems(BlockCollection blocks,Action<Paragraph> visit){
+        foreach(Block block in blocks){
             var paragraph=block as Paragraph;
-            if(paragraph==null)continue;
+            if(paragraph!=null){
+                if(paragraph.Resources.Contains("HtmlLi")&&!paragraph.Resources.Contains("HtmlListOwned"))visit(paragraph);
+                continue;
+            }
+            var section=block as Section;
+            if(section!=null&&section.Resources.Contains("HtmlListContainer"))EnumerateUnownedHtmlListItems(section.Blocks,visit);
+        }
+    }
+    static void MarkHtmlListItemsOwned(FlowDocument document){
+        EnumerateUnownedHtmlListItems(document.Blocks,delegate(Paragraph paragraph){paragraph.Resources["HtmlListOwned"]=true;});
+    }
+    static void NumberHtmlItems(FlowDocument document,string olLine,InlineHtml.Tag olTag){
+        var items=new List<Paragraph>();
+        EnumerateUnownedHtmlListItems(document.Blocks,delegate(Paragraph paragraph){
             var run=paragraph.Inlines.FirstInline as Run;
-            if(run==null||run.Text!="•  ")continue;
+            if(run!=null&&run.Text=="•  ")items.Add(paragraph);
+        });
+        if(items.Count==0)return;
+        bool reversed,hasStart;int start;
+        MarkdownLivePreview.ReadHtmlOlAttributes(olLine,olTag,out reversed,out start,out hasStart);
+        long number=hasStart?(long)start:(reversed?(long)items.Count:1L);
+        long step=reversed?-1L:1L;
+        for(int i=0;i<items.Count;i++){
+            Paragraph paragraph=items[i];
+            var run=paragraph.Inlines.FirstInline as Run;
+            if(run==null)continue;
+            paragraph.Resources["HtmlListOwned"]=true;
+            if(paragraph.Resources.Contains("HtmlLiValue")&&paragraph.Resources["HtmlLiValue"] is int)number=(int)paragraph.Resources["HtmlLiValue"];
             run.Text=number.ToString(System.Globalization.CultureInfo.InvariantCulture)+".  ";
-            number++;
+            number+=step;
         }
     }
     static Paragraph HtmlCodeParagraph(string code,double size,bool dark){
-        return new Paragraph(new Run(code)){FontFamily=new FontFamily("Consolas, Malgun Gothic"),FontSize=size*.9,Background=dark?Brush(55,61,73):Brush(235,238,242),BorderBrush=dark?Brush(91,103,120):Brush(173,184,198),BorderThickness=new Thickness(1),Padding=new Thickness(14),Margin=new Thickness(0,6,0,12)};
+        return CodeParagraph(code,size,dark,null);
     }
-    // Front matter belongs to the document root only: the quote and block-HTML branches parse their inner text by
-    // calling Parse again, and a "---" ... "---" pair inside "> ---" must stay two rules (Neon r5 K12).
-    const int MaxQuoteDepth=32;
+    static Paragraph CodeParagraph(string code,double size,bool dark,string language){
+        var p=new Paragraph(new Run(code)){FontFamily=new FontFamily("Consolas, Malgun Gothic"),FontSize=size*.9,Background=dark?Brush(55,61,73):Brush(235,238,242),BorderBrush=dark?Brush(91,103,120):Brush(173,184,198),BorderThickness=new Thickness(1),Padding=new Thickness(14),Margin=new Thickness(0,6,0,12)};
+        p.Resources["HtmlCode"]=true;
+        if(!String.IsNullOrEmpty(language))DecorateCode(p,language,dark);
+        if(RichCopy){RichCopyLineBreaks(p);p.FontFamily=new FontFamily("Consolas");}
+        return p;
+    }
     const int MaxParseDepth=64;
     [ThreadStatic] static int parseCoreDepth;
+    [ThreadStatic] static int parseLineOffset;
+    [ThreadStatic] static int htmlListDepth;
     [ThreadStatic] static bool skipFrontMatter;
-    // Context-aware rich copy (RTF): consumes the shared MarkdownPlainText.ClassifySelection segments so
-    // code blocks, YAML front matter, HTML <pre>, display-math interiors, single table cells and cut
-    // inline code spans match plain copy and never re-parse literal code or inline cells as block Markdown.
+    static FlowDocument ParseAtLineOffset(string text,int lineOffset,double size,string family,Brush foreground,bool dark,string file,string imageLabel){
+        int previous=parseLineOffset;parseLineOffset=lineOffset;
+        try{return Parse(text,size,family,foreground,dark,file,imageLabel);}finally{parseLineOffset=previous;}
+    }
+    [ThreadStatic] static IReadOnlyDictionary<string,string> richCopyDocumentLinks;
     internal static FlowDocument ParseSelectionForRichCopy(ICSharpCode.AvalonEdit.Document.TextDocument sourceDocument,int start,int length,bool extendPrefix,double size,string family,Brush foreground,bool dark,string file,string imageLabel=null){
         List<MarkdownPlainText.SelectionSegment> segments=MarkdownPlainText.ClassifySelection(sourceDocument,start,length,extendPrefix);
-        return ParseSegmentsForRichCopy(segments,size,family,foreground,dark,file,imageLabel);
+        return ParseSegmentsForRichCopy(segments,size,family,foreground,dark,file,imageLabel,MarkdownLivePreview.CopyReferenceDestinations(sourceDocument,segments));
     }
-    internal static FlowDocument ParseSegmentsForRichCopy(List<MarkdownPlainText.SelectionSegment> segments,double size,string family,Brush foreground,bool dark,string file,string imageLabel=null){
+    internal static FlowDocument ParseSegmentsForRichCopy(List<MarkdownPlainText.SelectionSegment> segments,double size,string family,Brush foreground,bool dark,string file,string imageLabel=null,IReadOnlyDictionary<string,string> documentLinks=null){
         var doc=new FlowDocument {FontFamily=new FontFamily(family),FontSize=size,Foreground=foreground,PagePadding=new Thickness(18,24,0,24),ColumnWidth=100000};
         if(segments==null||segments.Count==0)return doc;
         bool previousRichCopy=RichCopy;
         bool previousSkipFrontMatter=skipFrontMatter;
+        ReferenceContext previousContext=referenceContext;
+        var previousDocumentLinks=richCopyDocumentLinks;
         RichCopy=true;
         skipFrontMatter=true;
+        richCopyDocumentLinks=documentLinks;
         try{
+            referenceContext=new ReferenceContext {Family=family};
+            MarkdownPlainText.ScanSegmentReferences(segments,referenceContext);
+            if(richCopyDocumentLinks==null)richCopyDocumentLinks=RichCopySourceReferences(segments);
+            ReferenceTable sourceReferences=referenceContext.WithDocumentLinks(richCopyDocumentLinks);
+            int lineOffset=0;
             for(int i=0;i<segments.Count;i++){
                 MarkdownPlainText.SelectionSegment seg=segments[i];
+                string text=RichCopySourceLinks(seg,sourceReferences);
+                int segmentOffset=MarkdownPlainText.SegmentLineOffset(seg,lineOffset);lineOffset=segmentOffset+MarkdownPlainText.SegmentLineCount(seg);
                 if(seg.Kind==MarkdownPlainText.SelectionSegmentKind.Markdown){
-                    FlowDocument part=Parse(seg.Text,size,family,foreground,dark,file,imageLabel);
+                    FlowDocument part=ParseAtLineOffset(text,segmentOffset,size,family,foreground,dark,file,imageLabel);
                     MoveBlocks(part,doc.Blocks);
                 }else if(seg.Kind==MarkdownPlainText.SelectionSegmentKind.InlineMarkdown){
-                    ReferenceContext previousContext=referenceContext;
-                    if(previousContext==null)referenceContext=new ReferenceContext {Family=family};
-                    try{
-                        Paragraph p=Para(seg.Text,size,dark,file,imageLabel??"[이미지: ");
-                        RichCopyLineBreaks(p);
-                        doc.Blocks.Add(p);
-                    }finally{
-                        referenceContext=previousContext;
-                    }
-                }else{
-                    var p=new Paragraph(new Run(seg.Text)){FontFamily=new FontFamily("Consolas, Malgun Gothic"),FontSize=size*.9,Background=dark?Brush(55,61,73):Brush(235,238,242),BorderBrush=dark?Brush(91,103,120):Brush(173,184,198),BorderThickness=new Thickness(1),Padding=new Thickness(14),Margin=new Thickness(0,6,0,12)};
-                    if(seg.Kind==MarkdownPlainText.SelectionSegmentKind.CodeBlock&&!String.IsNullOrEmpty(seg.Language))DecorateCode(p,seg.Language,dark);
+                    Paragraph p=Para(text,size,dark,file,imageLabel??"[이미지: ",!seg.PreserveLineEnd);
                     RichCopyLineBreaks(p);
-                    p.FontFamily=new FontFamily("Consolas");
                     doc.Blocks.Add(p);
+                }else{
+                    string language=seg.Kind==MarkdownPlainText.SelectionSegmentKind.CodeBlock?seg.Language:null;
+                    doc.Blocks.Add(CodeParagraph(seg.Text,size,dark,language));
                 }
             }
             RichCopyFonts(doc);
         }finally{
+            referenceContext=previousContext;
             RichCopy=previousRichCopy;
             skipFrontMatter=previousSkipFrontMatter;
+            richCopyDocumentLinks=previousDocumentLinks;
         }
         return doc;
     }
+    static IReadOnlyDictionary<string,string> RichCopySourceReferences(List<MarkdownPlainText.SelectionSegment> segments){
+        foreach(var seg in segments){
+            if(seg.SourceSlices==null)continue;
+            foreach(var slice in seg.SourceSlices){
+                if(slice.Document==null||slice.Line.IndexOf('[')<0)continue;
+                var probe=new List<MarkdownPlainText.SelectionSegment>();
+                probe.Add(new MarkdownPlainText.SelectionSegment {Kind=MarkdownPlainText.SelectionSegmentKind.InlineMarkdown,Text=slice.Line});
+                return MarkdownLivePreview.CopyReferenceDestinations(slice.Document,probe);
+            }
+        }
+        return null;
+    }
+    struct RichCopyLinkEdit {internal int Start,Length;internal string Text;}
+    static string RichCopySourceLinks(MarkdownPlainText.SelectionSegment seg,ReferenceTable references){
+        if(seg.SourceSlices==null||seg.SourceSlices.Count==0||seg.Text==null)return seg.Text;
+        var edits=new List<RichCopyLinkEdit>();
+        foreach(var slice in seg.SourceSlices){
+            int end=slice.Start+slice.Length;
+            if(slice.Start==0&&end==slice.Line.Length)continue;
+            foreach(var token in MarkdownLivePreview.InlineTokens(slice.Line,table:slice.Table,references:references)){
+                bool angle=token.Kind==MarkdownLivePreview.InlineTokenKind.Autolink;
+                if(!angle&&token.Kind!=MarkdownLivePreview.InlineTokenKind.Link&&token.Kind!=MarkdownLivePreview.InlineTokenKind.Reference)continue;
+                if(slice.Start<=token.Start&&end>=token.End)continue;
+                int a=Math.Max(slice.Start,token.BodyStart),b=Math.Min(end,token.BodyEnd);
+                if(a>=b)continue;
+                int from=Math.Max(slice.Start,token.Start),to=Math.Min(end,token.End);
+                string body=slice.Line.Substring(a,b-a),replacement;
+                if(angle){
+                    string target=slice.Line.Substring(token.BodyStart,token.BodyEnd-token.BodyStart);
+                    if(target.IndexOf(':')<0)target="mailto:"+target;
+                    replacement="["+body+"](<"+target+">)";
+                }else if(token.Kind==MarkdownLivePreview.InlineTokenKind.Reference&&token.Destination!=null)
+                    replacement="["+body+"]("+token.Destination+")";
+                else replacement="["+body+slice.Line.Substring(token.BodyEnd,token.End-token.BodyEnd);
+                int mappedFrom=slice.OffsetMap==null?from-slice.Start:slice.OffsetMap[from-slice.Start];
+                int mappedTo=slice.OffsetMap==null?to-slice.Start:slice.OffsetMap[to-slice.Start];
+                edits.Add(new RichCopyLinkEdit {Start=slice.SegmentStart+mappedFrom,Length=mappedTo-mappedFrom,Text=replacement});
+            }
+        }
+        if(edits.Count==0)return seg.Text;
+        edits.Sort(delegate(RichCopyLinkEdit a,RichCopyLinkEdit b){return b.Start.CompareTo(a.Start);});
+        string result=seg.Text;
+        foreach(var edit in edits)result=result.Remove(edit.Start,edit.Length).Insert(edit.Start,edit.Text);
+        return result;
+    }
+    [ThreadStatic] static Action printParseCheckpoint;
+    [ThreadStatic] static PrintImageBatch printParseImages;
+    internal static FlowDocument ParseForPrint(string text,double size,string family,Brush foreground,string file,string imageLabel,Action checkpoint,PrintImageBatch images=null){
+        var previous=printParseCheckpoint;var previousImages=printParseImages;printParseCheckpoint=checkpoint;printParseImages=images;
+        try{return Parse(text,size,family,foreground,false,file,imageLabel);}
+        finally{printParseCheckpoint=previous;printParseImages=previousImages;}
+    }
+    static void CheckPrintParse(Action checkpoint){
+        var references=referenceContext;var documentLinks=richCopyDocumentLinks;var images=printParseImages;int coreDepth=parseCoreDepth,quotes=quoteDepth,lineOffset=parseLineOffset,htmlLists=htmlListDepth;bool rich=RichCopy,skip=skipFrontMatter;
+        referenceContext=null;richCopyDocumentLinks=null;parseCoreDepth=0;parseLineOffset=0;quoteDepth=0;htmlListDepth=0;RichCopy=false;skipFrontMatter=false;printParseCheckpoint=null;printParseImages=null;
+        try{checkpoint();}
+        finally{referenceContext=references;richCopyDocumentLinks=documentLinks;parseCoreDepth=coreDepth;parseLineOffset=lineOffset;quoteDepth=quotes;htmlListDepth=htmlLists;RichCopy=rich;skipFrontMatter=skip;printParseCheckpoint=checkpoint;printParseImages=images;}
+    }
     static FlowDocument ParseCore(string text,double size,string family,Brush foreground,bool dark,string file,string imageLabel) {
-        MermaidOutput.BeginDocument();bool frontMatterRoot=parseCoreDepth++==0;try{
+        MermaidOutput.BeginDocument();bool frontMatterRoot=parseCoreDepth++==0;int previousHtmlListDepth=htmlListDepth;if(frontMatterRoot)htmlListDepth=0;try{
         var doc=new FlowDocument {FontFamily=new FontFamily(family),FontSize=size,Foreground=foreground,PagePadding=new Thickness(18,24,0,24),ColumnWidth=100000};
         string[] lines=text.Replace("\r\n","\n").Replace('\r','\n').Split('\n');
-        // The [TOC] heading list, scanned once per document from the outline's own rule.
         List<MarkdownLivePreview.TocEntry> tocEntries=null;
-        // YAML front matter is not printed (the live view's box and the HTML export drop it too).
-        for(int i=frontMatterRoot&&!skipFrontMatter?MarkdownLivePreview.FrontMatterEnd(lines):0;i<lines.Length;i++) {
+        var checkpoint=printParseCheckpoint;
+        int frontMatter=frontMatterRoot&&!skipFrontMatter?MarkdownLivePreview.FrontMatterEnd(lines):0;
+        int stepped=frontMatter-1;
+        var blockState=new MarkdownLivePreview.BlockState();
+        var listItems=new Dictionary<Block,ParsedListItem>();
+        var listOwners=new Dictionary<Block,MarkdownLivePreview.ListState>();
+        for(int i=frontMatter;i<lines.Length;i++) {
+            if(checkpoint!=null)CheckPrintParse(checkpoint);
             if(i%500==0)Stage("parse-lines",i);int start=i;string line=lines[i];
+            if(stepped+1<i)blockState=MarkdownLivePreview.AdvanceBlocks(lines,stepped+1,i-1,frontMatter,blockState);
+            MarkdownLivePreview.LineBlockInfo blockInfo;
+            blockState=MarkdownLivePreview.StepOutputBlock(lines,i,frontMatter,blockState,out blockInfo);
+            stepped=i;
             int mathLast;string mathSource;
-            if(TryDisplayMath(lines,i,out mathLast,out mathSource)&&MathRender.Check(mathSource)){
-                if(RichCopy){Add(doc,new Paragraph(new Run(String.Join("\n",lines,start,mathLast-start+1))){TextAlignment=TextAlignment.Center,LineHeight=Double.NaN,Margin=new Thickness(0,8,0,12)},lines,start,mathLast,"math");i=mathLast;continue;}
+            mathLast=i+blockInfo.After.Math;
+            bool displayMath=MarkdownLivePreview.TryOneLineMath(blockInfo,out mathSource);
+            if(!displayMath&&blockInfo.Before.Math==0&&mathLast>i){
+                var body=new StringBuilder();
+                for(int k=i+1;k<mathLast;k++){if(checkpoint!=null)CheckPrintParse(checkpoint);if(k>i+1)body.Append(' ');body.Append(lines[k].Trim());}
+                mathSource=body.ToString();displayMath=true;
+            }
+            if(displayMath){
                 double mathAscent,mathDescent;
-                FrameworkElement mathPicture=MathRender.CreatePicture(mathSource,true,size,MathInk(dark),family,out mathAscent,out mathDescent);
-                if(mathPicture!=null){mathPicture.HorizontalAlignment=HorizontalAlignment.Center;Add(doc,new BlockUIContainer(mathPicture){Margin=new Thickness(0,8,0,12)},lines,start,mathLast,"math");i=mathLast;continue;}
+                FrameworkElement picture=!RichCopy&&MathRender.Check(mathSource)?MathRender.CreatePicture(mathSource,true,size,MathInk(dark),family,out mathAscent,out mathDescent):null;
+                Block mathBlock;
+                if(picture!=null){picture.HorizontalAlignment=HorizontalAlignment.Center;mathBlock=new BlockUIContainer(picture){Margin=new Thickness(0,8,0,12)};}
+                else{
+                    var literal=new Paragraph(new Run(String.Join("\n",lines,start,mathLast-start+1))){TextAlignment=TextAlignment.Center,LineHeight=Double.NaN,Margin=new Thickness(0,8,0,12)};
+                    if(RichCopy)RichCopyLineBreaks(literal);
+                    mathBlock=literal;
+                }
+                Add(doc,mathBlock,lines,start,mathLast,"math");if(blockInfo.After.List!=null)listOwners[mathBlock]=blockInfo.After.List;i=mathLast;continue;
             }
-            char fenceMarker;int count;bool tailBlank;
-            if(MarkdownLivePreview.TryReadFence(line,out fenceMarker,out count,out tailBlank)) {
-                int infoAt=0;while(infoAt<line.Length&&line[infoAt]==' ')infoAt++;
-                string info=line.Substring(infoAt+count);
-                var code=new StringBuilder();bool firstCodeLine=true;
-                char closeMarker;int closeCount;bool closeBlank;
-                while(++i<lines.Length&&!(MarkdownLivePreview.TryReadFence(lines[i],out closeMarker,out closeCount,out closeBlank)&&closeMarker==fenceMarker&&closeCount>=count&&closeBlank)){if(!firstCodeLine)code.Append('\n');firstCodeLine=false;code.Append(lines[i]);}
-                if(!RichCopy&&MermaidOutput.IsMermaidInfo(info)){FrameworkElement mermaidPicture=MermaidOutput.CreatePicture(code.ToString(),family,size,dark);if(mermaidPicture!=null){mermaidPicture.HorizontalAlignment=HorizontalAlignment.Center;Add(doc,new BlockUIContainer(mermaidPicture){Margin=new Thickness(0,8,0,12)},lines,start,i,"mermaid");continue;}}
-                var p=new Paragraph(new Run(code.ToString())){FontFamily=new FontFamily("Consolas, Malgun Gothic"),FontSize=size*.9,Background=dark?Brush(55,61,73):Brush(235,238,242),BorderBrush=dark?Brush(91,103,120):Brush(173,184,198),BorderThickness=new Thickness(1),Padding=new Thickness(14),Margin=new Thickness(0,6,0,12)};DecorateCode(p,info.Trim(),dark);if(RichCopy){RichCopyLineBreaks(p);p.FontFamily=new FontFamily("Consolas");/* RTF writes the WPF fallback list as one font name Word cannot find */}Add(doc,p,lines,start,i,"code:"+info.Trim());continue;
+            MarkdownLivePreview.OutputCodeRange code;
+            MarkdownLivePreview.BlockState afterCode;
+            if(MarkdownLivePreview.TryOutputCodeRange(lines,i,frontMatter,blockInfo,out code,out afterCode,checkpoint==null?null:(Action)delegate{CheckPrintParse(checkpoint);})){
+                blockState=afterCode;stepped=i=code.Last;
+                string body=code.Body(lines);
+                if(!code.Start.Fence){Add(doc,HtmlCodeParagraph(body,size,dark),lines,start,i,code.Start.Single?"html:pre":"htmlpre");continue;}
+                string language=code.Info??"";
+                if(!RichCopy&&MermaidOutput.IsMermaidInfo(language)){FrameworkElement picture=MermaidOutput.CreatePicture(body,family,size,dark);if(picture!=null){picture.HorizontalAlignment=HorizontalAlignment.Center;var diagram=new BlockUIContainer(picture){Margin=new Thickness(0,8,0,12)};Add(doc,diagram,lines,start,i,"mermaid");if(blockInfo.After.List!=null)listOwners[diagram]=blockInfo.After.List;continue;}}
+                var codeBlock=CodeParagraph(body,size,dark,language);Add(doc,codeBlock,lines,start,i,"code:"+language);if(blockInfo.After.List!=null)listOwners[codeBlock]=blockInfo.After.List;continue;
             }
-            // GitHub-allowed block HTML: tag-only containers keep their content (a centered
-            // group, a quote, a details group, a pre body), single-line elements become their
-            // heading/rule/list/description paragraph, and an unmatched opener draws nothing.
+            InlineHtml.Tag liTag;string liInlineBody;bool liClosedOnLine;
+            if(TryHtmlLiStart(line,out liTag,out liInlineBody,out liClosedOnLine)){
+                int liValue;bool hasLiValue=MarkdownLivePreview.TryHtmlLiValue(line,liTag,out liValue);
+                if(liClosedOnLine){
+                    var liPara=Para(liInlineBody,size,dark,file,imageLabel);
+                    InsertFirst(liPara,new Run("•  "){Tag="marker"});
+                    liPara.Resources["HtmlLi"]=true;
+                    if(hasLiValue)liPara.Resources["HtmlLiValue"]=liValue;
+                    liPara.Margin=new Thickness(18,2,0,4);
+                    Add(doc,liPara,lines,start,i,"html:li");continue;
+                }
+                bool inHtmlList=htmlListDepth>0||blockInfo.After.HtmlDepth>0;
+                int liClose;bool liFoundEnd;
+                int liEnd=HtmlLiBodyEnd(lines,i,frontMatter,inHtmlList,ref blockState,ref stepped,checkpoint,out liClose,out liFoundEnd);
+                if(liInlineBody!=null){
+                    var firstPara=Para(liInlineBody,size,dark,file,imageLabel);
+                    InsertFirst(firstPara,new Run("•  "){Tag="marker"});
+                    firstPara.Resources["HtmlLi"]=true;
+                    if(hasLiValue)firstPara.Resources["HtmlLiValue"]=liValue;
+                    firstPara.Margin=new Thickness(18,2,0,4);
+                    Add(doc,firstPara,lines,start,liFoundEnd?liClose:i,"html:li");
+                    if(liFoundEnd&&liEnd>i+1){
+                        string liRest=String.Join("\n",lines,i+1,liEnd-i-1);
+                        FlowDocument liChild=parseCoreDepth>=MaxParseDepth?null:ParseAtLineOffset(liRest,parseLineOffset+start+1,size,family,foreground,dark,file,imageLabel);
+                        if(liChild!=null)MoveBlocks(liChild,doc.Blocks);
+                        else if(liRest.Length>0)Add(doc,Para(liRest,size,dark,file,imageLabel),lines,start+1,liClose,"html:li");
+                    }
+                    if(liFoundEnd)i=liClose;
+                    continue;
+                }
+                if(!liFoundEnd){
+                    var markerOnly=new Paragraph(new Run("•  "){Tag="marker"}){Margin=new Thickness(18,2,0,4)};
+                    markerOnly.Resources["HtmlLi"]=true;
+                    if(hasLiValue)markerOnly.Resources["HtmlLiValue"]=liValue;
+                    Add(doc,markerOnly,lines,start,i,"html:li");
+                    continue;
+                }
+                string liInner=liEnd>i+1?String.Join("\n",lines,i+1,liEnd-i-1):"";
+                FlowDocument liBlockChild=parseCoreDepth>=MaxParseDepth?null:ParseAtLineOffset(liInner,parseLineOffset+start+1,size,family,foreground,dark,file,imageLabel);
+                Paragraph firstBlockPara=liBlockChild!=null?liBlockChild.Blocks.FirstBlock as Paragraph:null;
+                bool canAttach=firstBlockPara!=null&&!firstBlockPara.Resources.Contains("HtmlLi")&&!firstBlockPara.Resources.Contains("HtmlCode");
+                if(canAttach){
+                    InsertFirst(firstBlockPara,new Run("•  "){Tag="marker"});
+                    firstBlockPara.Resources["HtmlLi"]=true;
+                    if(hasLiValue)firstBlockPara.Resources["HtmlLiValue"]=liValue;
+                    firstBlockPara.Margin=new Thickness(18,2,0,4);
+                    MoveBlocks(liBlockChild,doc.Blocks);
+                }else{
+                    var markerPara=liBlockChild==null&&liInner.Length>0?Para(liInner,size,dark,file,imageLabel):new Paragraph();
+                    InsertFirst(markerPara,new Run("•  "){Tag="marker"});
+                    markerPara.Resources["HtmlLi"]=true;
+                    if(hasLiValue)markerPara.Resources["HtmlLiValue"]=liValue;
+                    markerPara.Margin=new Thickness(18,2,0,4);
+                    Add(doc,markerPara,lines,start,liClose,"html:li");
+                    if(liBlockChild!=null)MoveBlocks(liBlockChild,doc.Blocks);
+                }
+                i=liClose;continue;
+            }
+            InlineHtml.Tag htmlSummary=null;
             InlineHtml.Tag htmlTag=HtmlTagLine(line);
+            if(htmlTag==null)InlineHtml.DetailsSummaryLine(line,out htmlTag,out htmlSummary);
             if(htmlTag!=null){
                 if(htmlTag.Name=="hr"&&!htmlTag.Closing){if(RichCopy){Add(doc,RichCopyRule(dark),lines,start,i,"htmlhr");continue;}Add(doc,new BlockUIContainer(new System.Windows.Controls.Border {Height=1,Background=dark?Brush(110,118,130):Brush(220,222,226),Margin=new Thickness(0,10,0,10)}),lines,start,i,"htmlhr");continue;}
                 if(htmlTag.Closing)continue;
-                int htmlClose=HtmlCloseIndex(lines,i+1,htmlTag.Name);
-                if(htmlClose<0)continue;
-                string htmlInner=HtmlInnerText(lines,i+1,htmlClose);
-                if(htmlTag.Name=="pre"){
-                    Add(doc,HtmlCodeParagraph(htmlInner,size,dark),lines,start,htmlClose,"htmlpre");i=htmlClose;continue;
+                int htmlClose;int htmlEnd;
+                int htmlAlign=HtmlAlignValue(htmlTag,line);
+                if(blockInfo.After.HtmlDepth<=blockInfo.Before.HtmlDepth){
+                    if(htmlAlign==0)continue;
+                    htmlEnd=HtmlAlignedTagEnd(lines,i,htmlTag.Name,frontMatter,ref blockState,ref stepped,checkpoint,out htmlClose);
+                    if(htmlEnd<0)continue;
+                }else{
+                    htmlEnd=HtmlBodyEnd(lines,i,frontMatter,ref blockState,ref stepped,checkpoint,out htmlClose);
                 }
+                string htmlInner=String.Join("\n",lines,i+1,htmlEnd-i-1);
                 if(htmlTag.Name=="blockquote"){
-                    if(quoteDepth<MaxQuoteDepth)Add(doc,QuoteSection(htmlInner,size,family,foreground,dark,file,imageLabel),lines,start,htmlClose,"htmlquote");
+                    if(quoteDepth<MarkdownLivePreview.MaxQuoteMarkers){var quoteBlock=QuoteSection(htmlInner,size,family,foreground,dark,file,imageLabel,true,true);quoteBlock.Resources["HtmlListContainer"]=true;Add(doc,quoteBlock,lines,start,htmlClose,"htmlquote");}
                     else Add(doc,Para(htmlInner,size,dark,file,imageLabel),lines,start,htmlClose,"htmlquote");
                     i=htmlClose;continue;
                 }
@@ -234,20 +457,36 @@ public static partial class Markdown {
                     Add(doc,Para(htmlInner,size,dark,file,imageLabel),lines,start,htmlClose,"html");
                     i=htmlClose;continue;
                 }
-                int htmlAlign=HtmlAlignValue(htmlTag,line);
-                FlowDocument htmlChild=Parse(htmlInner,size,family,foreground,dark,file,imageLabel);
+                bool entersHtmlList=htmlTag.Name=="ol"||htmlTag.Name=="ul";
+                if(entersHtmlList)htmlListDepth++;
+                FlowDocument htmlChild;
+                try{htmlChild=ParseAtLineOffset(htmlInner,parseLineOffset+start+1,size,family,foreground,dark,file,imageLabel);}
+                finally{if(entersHtmlList)htmlListDepth--;}
                 if(htmlAlign!=0){
+                    if(htmlTag.Name=="ol")NumberHtmlItems(htmlChild,line,htmlTag);
+                    else if(htmlTag.Name=="ul")MarkHtmlListItemsOwned(htmlChild);
                     var aligned=new Section();
+                    aligned.Resources["HtmlListContainer"]=true;
                     MoveBlocks(htmlChild,aligned.Blocks);
                     ApplyHtmlAlignment(aligned,htmlAlign==2?TextAlignment.Right:TextAlignment.Center);
+                    aligned.Resources["HtmlAligned"]=true;
                     Add(doc,aligned,lines,start,htmlClose,"htmlalign");i=htmlClose;continue;
                 }
                 if(htmlTag.Name=="details"){
                     var group=new Section();
+                    group.Resources["HtmlListContainer"]=true;
+                    if(htmlSummary!=null){
+                        var summaryPara=Para(line.Substring(htmlSummary.End,htmlSummary.CloseStart-htmlSummary.End),size,dark,file,imageLabel);
+                        summaryPara.FontWeight=FontWeights.Bold;
+                        InsertFirst(summaryPara,new Run("▸  "){Tag="marker",Foreground=MutedInk(dark)});
+                        summaryPara.Margin=new Thickness(0,6,0,4);
+                        group.Blocks.Add(summaryPara);
+                    }
                     MoveBlocks(htmlChild,group.Blocks);
                     Add(doc,group,lines,start,htmlClose,"htmldetails");
                 }else{
-                    if(htmlTag.Name=="ol")NumberHtmlItems(htmlChild);
+                    if(htmlTag.Name=="ol")NumberHtmlItems(htmlChild,line,htmlTag);
+                    else if(htmlTag.Name=="ul")MarkHtmlListItemsOwned(htmlChild);
                     MoveBlocks(htmlChild,doc.Blocks);
                 }
                 i=htmlClose;continue;
@@ -257,19 +496,14 @@ public static partial class Markdown {
                 string htmlBody=line.Substring(htmlOpen.End,htmlOpen.CloseStart-htmlOpen.End);
                 string htmlName=htmlOpen.Name;
                 Paragraph htmlParagraph=null;
-                if(htmlName.Length==2&&htmlName[0]=='h'&&htmlName[1]>='1'&&htmlName[1]<='6'){
-                    int htmlLevel=htmlName[1]-'0';
-                    htmlParagraph=Para(htmlBody,size,dark,file,imageLabel);
+                MarkdownLivePreview.HeadingRange htmlHeading;
+                if(MarkdownLivePreview.TryHtmlHeading(htmlOpen,out htmlHeading)){
+                    int htmlLevel=htmlHeading.Level;
+                    htmlParagraph=Para(htmlHeading.Body(line),size,dark,file,imageLabel);
                     htmlParagraph.FontSize=size*HeadingScale(htmlLevel);
                     htmlParagraph.FontWeight=FontWeights.Bold;
                     htmlParagraph.LineHeight=Double.NaN;
                     htmlParagraph.Margin=new Thickness(0,htmlLevel==1?8:18,0,10);
-                }else if(htmlName=="pre"){
-                    htmlParagraph=HtmlCodeParagraph(htmlBody,size,dark);
-                }else if(htmlName=="li"){
-                    htmlParagraph=Para(htmlBody,size,dark,file,imageLabel);
-                    InsertFirst(htmlParagraph,new Run("•  "){Tag="marker"});
-                    htmlParagraph.Margin=new Thickness(18,2,0,4);
                 }else if(htmlName=="dt"){
                     htmlParagraph=Para(htmlBody,size,dark,file,imageLabel);
                     htmlParagraph.FontWeight=FontWeights.Bold;
@@ -290,64 +524,106 @@ public static partial class Markdown {
                 }else{
                     htmlParagraph=Para(htmlBody,size,dark,file,imageLabel);
                     int htmlAlign=HtmlAlignValue(htmlOpen,line);
-                    if(htmlAlign==1)htmlParagraph.TextAlignment=TextAlignment.Center;
-                    else if(htmlAlign==2)htmlParagraph.TextAlignment=TextAlignment.Right;
+                    if(htmlAlign==1){htmlParagraph.TextAlignment=TextAlignment.Center;htmlParagraph.Resources["HtmlAligned"]=true;}
+                    else if(htmlAlign==2){htmlParagraph.TextAlignment=TextAlignment.Right;htmlParagraph.Resources["HtmlAligned"]=true;}
                 }
                 Add(doc,htmlParagraph,lines,start,i,"html:"+htmlName);continue;
             }
-            /* Same opener-length limit as the editor's block state (MarkdownCodeMap.HtmlTableOpenAt): a longer line stays source in every view (Opus r7 #2). */
-            if(quoteDepth==0&&line.Length<=MarkdownLivePreview.ParseLimit&&HtmlTableRender.IsTableOpener(line)){
-                int htmlTableClose=HtmlTableModel.FindCloseLine(lines,i);
-                if(htmlTableClose>=i){
-                    string htmlTableSource=HtmlTableModel.JoinSource(lines,i,htmlTableClose);
-                    HtmlTableModel htmlTable=htmlTableSource!=null?HtmlTableModel.Parse(htmlTableSource):null;
-                    if(htmlTable!=null){AddHtmlTable(doc,htmlTable,lines,start,htmlTableClose,size,dark);i=htmlTableClose;continue;}
-                }
+            if(quoteDepth==0&&blockInfo.InHtmlTable&&blockInfo.Before.HtmlTable==0){
+                int htmlTableClose=i+blockInfo.After.HtmlTable;
+                string htmlTableSource=HtmlTableModel.JoinSource(lines,i,htmlTableClose);
+                HtmlTableModel htmlTable=htmlTableSource!=null?HtmlTableModel.Parse(htmlTableSource):null;
+                if(htmlTable!=null){AddHtmlTable(doc,htmlTable,lines,start,htmlTableClose,size,dark);listOwners[doc.Blocks.LastBlock]=MarkdownLivePreview.OutputTableOwner(blockInfo);i=htmlTableClose;continue;}
             }
-            if(String.IsNullOrWhiteSpace(line)){var blank=Para("",size,dark,file,imageLabel);int indent=line.Replace("\t","    ").Length;if(indent>0)blank.Margin=new Thickness(indent*size*.5,0,0,0);Add(doc,blank,lines,start,i,indent>0?"unlisted-indent:"+indent:"blank");continue;}
-            // A lone "[TOC]": paper gets a plain indented heading list (the live Basic view draws
-            // its box; print has no click targets). The list is the outline's scan, capped at 200.
-            if(MarkdownPlainText.TocLine(line)){
+            if(MarkdownPlainText.BlankLine(line)){var blank=Para("",size,dark,file,imageLabel);int indent=line.Replace("\t","    ").Length;if(indent>0)blank.Margin=new Thickness(indent*size*.5,0,0,0);Add(doc,blank,lines,start,i,indent>0?"unlisted-indent:"+indent:"blank");if(blockInfo.After.List!=null)listOwners[blank]=blockInfo.After.List;continue;}
+            if(quoteDepth==0&&MarkdownLivePreview.IsTocAt(blockInfo)){
                 if(tocEntries==null)tocEntries=MainWindow.ScanTocEntries(text);
                 for(int t=0;t<tocEntries.Count;t++){
                     MarkdownLivePreview.TocEntry entry=tocEntries[t];
                     int tocLevel=Math.Max(1,Math.Min(6,entry.Level));
                     var tocParagraph=new Paragraph(new Run(entry.Title??"")){FontSize=size*.95,Margin=new Thickness((tocLevel-1)*18,0,0,2)};
-                    EmojiInlines(tocParagraph.Inlines);
                     Add(doc,tocParagraph,lines,start,i,"toc");
                 }
                 continue;
             }
-            string definitionId,definitionBody;bool note;if(TryDefinition(line,out definitionId,out definitionBody,out note)){if(note){while(i+1<lines.Length&&(lines[i+1].StartsWith("    ")||lines[i+1].StartsWith("\t"))){definitionBody+="\n"+lines[++i].TrimStart();}string noteId=definitionId;var paragraph=Para(definitionBody,size,dark,file,imageLabel);paragraph.FontSize=size*.9;paragraph.Foreground=MutedInk(dark);var markerRun=new Run(NoteNumber(noteId)+"."){Tag="marker",FontSize=size*.75,BaselineAlignment=BaselineAlignment.Superscript,Foreground=AccentInk(dark)};var marker=new Hyperlink {Foreground=AccentInk(dark),ToolTip="[^"+noteId+"]"};marker.Inlines.Add(markerRun);marker.Resources["FootnoteRef"]=noteId;if(paragraph.Inlines.FirstInline==null)paragraph.Inlines.Add(marker);else paragraph.Inlines.InsertBefore(paragraph.Inlines.FirstInline,marker);paragraph.Inlines.InsertAfter(marker,new Run(" "){Tag="marker"});Add(doc,paragraph,lines,start,i,"footnote:"+noteId);}else{var label=new TextBlock {Text=line,FontSize=size*.9,Foreground=MutedInk(dark),TextWrapping=TextWrapping.NoWrap};var paragraph=new Paragraph {Margin=new Thickness(0),LineHeight=Double.NaN};if(RichCopy)paragraph.Inlines.Add(new Run(line){FontSize=size*.9,Foreground=MutedInk(dark)});else paragraph.Inlines.Add(new InlineUIContainer(label));Add(doc,paragraph,lines,start,i,"reference");}continue;}/* #1: a 0.1px hidden paragraph collapsed the whole RichTextBox layout (extent 0) in the app view */
-            if(i+1<lines.Length&&MarkdownPlainText.TableStart(line,lines[i+1])) {
+            string definitionId,definitionBody;bool note;if(ReferenceTable.CanDefine(blockInfo,quoteDepth)&&TryDefinition(line,out definitionId,out definitionBody,out note)&&referenceContext!=null&&(note?referenceContext.OwnedNoteNumber(definitionId,parseLineOffset+start,quoteDepth)>0:referenceContext.OwnsLink(definitionId,parseLineOffset+start,quoteDepth))){if(note){ReferenceTable.FootnoteBodyRange range;if(ReferenceTable.TryFootnoteBodyRange(lines,i,blockInfo,out range)){var body=new StringBuilder(definitionBody);while(i+1<range.EndLineExclusive){string continuation=lines[++i];body.Append('\n').Append(continuation,ReferenceTable.FootnoteContinuationStart(continuation),continuation.Length-ReferenceTable.FootnoteContinuationStart(continuation));}definitionBody=body.ToString();}string noteId=definitionId;var paragraph=Para(definitionBody,size,dark,file,imageLabel);paragraph.FontSize=size*.9;paragraph.Foreground=MutedInk(dark);int noteNumber=referenceContext==null?0:referenceContext.OwnedNoteNumber(noteId,parseLineOffset+start,quoteDepth);Inline marker;if(noteNumber>0){var markerRun=new Run(noteNumber+"."){Tag="marker",FontSize=size*.75,BaselineAlignment=BaselineAlignment.Superscript,Foreground=AccentInk(dark)};var link=new Hyperlink {Foreground=AccentInk(dark),ToolTip="[^"+noteId+"]"};link.Inlines.Add(markerRun);link.Resources["FootnoteRef"]=noteId;marker=link;}else marker=new Run("[^"+noteId+"]:"){Tag="marker"};if(paragraph.Inlines.FirstInline==null)paragraph.Inlines.Add(marker);else paragraph.Inlines.InsertBefore(paragraph.Inlines.FirstInline,marker);paragraph.Inlines.InsertAfter(marker,new Run(" "){Tag="marker"});Add(doc,paragraph,lines,start,i,"footnote:"+noteId);}else{var label=new TextBlock {Text=line,FontSize=size*.9,Foreground=MutedInk(dark),TextWrapping=TextWrapping.NoWrap};var paragraph=new Paragraph {Margin=new Thickness(0),LineHeight=Double.NaN};if(RichCopy)paragraph.Inlines.Add(new Run(line){FontSize=size*.9,Foreground=MutedInk(dark)});else paragraph.Inlines.Add(new InlineUIContainer(label));Add(doc,paragraph,lines,start,i,"reference");}continue;}
+            MarkdownLivePreview.TableShape shape;
+            if(i+1<lines.Length&&blockInfo.After.TableHeader&&MarkdownLivePreview.TryTableShape(line,lines[i+1],out shape)) {
                 var table=new Table {CellSpacing=0,Margin=new Thickness(0,6,0,12)};var group=new TableRowGroup();table.RowGroups.Add(group);
                 string[] headers=Cells(line);for(int c=0;c<headers.Length;c++)table.Columns.Add(new TableColumn());
-                string[] alignments=Cells(lines[i+1]);AddRow(group,headers,true,size,dark,file,imageLabel);AlignRow(group.Rows[group.Rows.Count-1],alignments);i++;
-                while(i+1<lines.Length&&!String.IsNullOrWhiteSpace(lines[i+1])&&MarkdownTableCommands.HasTablePipe(lines[i+1])) {i++;AddRow(group,FitCells(Cells(lines[i]),headers.Length),false,size,dark,file,imageLabel);AlignRow(group.Rows[group.Rows.Count-1],alignments);}
-                Add(doc,table,lines,start,i,"table");continue;
+                AddRow(group,headers,true,size,dark,file,imageLabel,MarkdownPlainText.HasOpenTrailingCell(line)?headers.Length-1:-1);AlignRow(group.Rows[group.Rows.Count-1],shape.Alignments);
+                MarkdownLivePreview.LineBlockInfo rowBlock;
+                blockState=MarkdownLivePreview.StepOutputBlock(lines,++i,frontMatter,blockState,out rowBlock);stepped=i;
+                while(i+1<lines.Length&&!MarkdownPlainText.BlankLine(lines[i+1])){
+                    if(checkpoint!=null)CheckPrintParse(checkpoint);
+                    var nextState=MarkdownLivePreview.StepOutputBlock(lines,i+1,frontMatter,blockState,out rowBlock);
+                    if(!MarkdownLivePreview.IsTableRowStateAt(rowBlock))break;
+                    i++;stepped=i;blockState=nextState;
+                    string[] rawCells=Cells(lines[i]);
+                    AddRow(group,FitCells(rawCells,headers.Length),false,size,dark,file,imageLabel,MarkdownPlainText.HasOpenTrailingCell(lines[i])?rawCells.Length-1:-1);AlignRow(group.Rows[group.Rows.Count-1],shape.Alignments);
+                }
+                Add(doc,table,lines,start,i,"table");listOwners[table]=MarkdownLivePreview.OutputTableOwner(blockInfo);continue;
             }
-            // CommonMark ATX heading, the same MarkdownPlainText.AtxHeading the TXT converter reads:
-            // up to three leading spaces/tabs, and a closing "#" run only when a space or tab sets
-            // it off ("### C#" keeps its "#", "## 제목 ##" loses the pair).
-            int headingLevel;string headingBody;
-            if(MarkdownPlainText.AtxHeading(line,out headingLevel,out headingBody)){var p=Para(headingBody,size,dark,file,imageLabel);p.FontSize=size*HeadingScale(headingLevel);p.FontWeight=FontWeights.Bold;p.LineHeight=Double.NaN;p.Margin=new Thickness(0,headingLevel==1?8:18,0,10);Add(doc,p,lines,start,i,"h:"+headingLevel);continue;}
-            // Setext underline: one or more "=" (H1) or two or more "-" (H2), the same rule as the
-            // live preview (MarkdownLivePreview.SetextUnderlineLevel) and the TXT converter. A
-            // single "-" is a list marker being typed, not an underline.
-            if(i+1<lines.Length&&!Regex.IsMatch(line,@"^[ \t]*(?:[-+*]|\d+[.)])[ \t]")&&Regex.IsMatch(lines[i+1],@"^[ \t]{0,3}(=+|-{2,})[ \t]*$")){var p=Para(line,size,dark,file,imageLabel);int level=lines[i+1].Trim()[0]=='='?1:2;p.FontSize=size*(level==1?2:1.6);p.FontWeight=FontWeights.Bold;p.LineHeight=Double.NaN;i++;Add(doc,p,lines,start,i,"h:"+level);continue;}
-            if(Regex.IsMatch(line,@"^\s{0,3}([-*_])(?:\s*\1){2,}\s*$")){if(RichCopy){Add(doc,RichCopyRule(dark),lines,start,i,"rule");continue;}Add(doc,new BlockUIContainer(new System.Windows.Controls.Border {Height=1,Background=dark?Brush(110,118,130):Brush(220,222,226),Margin=new Thickness(0,10,0,10)}),lines,start,i,"rule");continue;}
-            if(quoteDepth<MaxQuoteDepth){
-                var quote=Regex.Match(line,@"^[ \t]*>[ \t]?(.*)$");
-                if(quote.Success){var body=new StringBuilder(quote.Groups[1].Value);var lazy=new HtmlExporter.LazyQuote();lazy.Line(quote.Groups[1].Value);while(i+1<lines.Length){var next=Regex.Match(lines[i+1],@"^[ \t]*>[ \t]?(.*)$");if(next.Success){i++;body.Append('\n').Append(next.Groups[1].Value);lazy.Line(next.Groups[1].Value);}else if(lazy.Continues(lines,i+1)){i++;body.Append('\n').Append(lines[i].TrimStart(' ','\t'));}else break;}var section=QuoteSection(body.ToString(),size,family,foreground,dark,file,imageLabel);Add(doc,section,lines,start,i,"quote");continue;}
+            MarkdownLivePreview.HeadingRange heading;
+            MarkdownLivePreview.LineBlockInfo underline;
+            bool hasHeading=MarkdownLivePreview.TryOutputHeading(lines,i,frontMatter,blockInfo,out heading,out underline);
+            MarkdownLivePreview.ListPrefix prefix;
+            bool isItem=MarkdownLivePreview.TryOutputListItem(line,blockInfo,out prefix);
+            if(hasHeading&&!isItem){
+                var p=Para(heading.Body(line),size,dark,file,imageLabel);p.FontSize=size*HeadingScale(heading.Level);p.FontWeight=FontWeights.Bold;p.LineHeight=Double.NaN;
+                var headingOwner=MarkdownLivePreview.OutputHeadingOwner(blockInfo,underline);
+                if(headingOwner!=null){
+                    listOwners[p]=headingOwner;
+                    int lead=underline.StateKnown?heading.BodyStart:heading.OpenStart;
+                    if(lead>0)InsertFirst(p,new Run(line.Substring(0,lead)));
+                }else p.Margin=new Thickness(0,heading.Level==1?8:18,0,10);
+                if(underline.StateKnown){blockState=underline.After;stepped=++i;}
+                Add(doc,p,lines,start,i,"h:"+heading.Level);continue;
             }
-            var list=Regex.Match(line,@"^([ \t]*)(?:([-+*])|(\d+)[.)])[ \t]+(.*)$");
-            if(list.Success){string body=list.Groups[4].Value;string prefix=list.Groups[1].Value+(list.Groups[3].Success?list.Groups[3].Value+". ":"- ");string bullet=list.Groups[3].Success?prefix:"•  ";var check=Regex.Match(body,@"^\[([ xX])\][ \t]*(.*)$");bool task=check.Success;if(check.Success){bullet=check.Groups[1].Value==" "?"☐  ":"☑  ";prefix+="["+(check.Groups[1].Value==" "?" ":"x")+"] ";body=check.Groups[2].Value;}int itemHeadingLevel;string itemHeadingBody;if(MarkdownPlainText.AtxHeading(body,out itemHeadingLevel,out itemHeadingBody)){var itemParagraph=Para(itemHeadingBody,size,dark,file,imageLabel);itemParagraph.FontSize=size*HeadingScale(itemHeadingLevel);itemParagraph.FontWeight=FontWeights.Bold;itemParagraph.LineHeight=Double.NaN;itemParagraph.Margin=new Thickness(0,itemHeadingLevel==1?8:18,0,10);if(task)InsertFirst(itemParagraph,TaskBox(itemParagraph,check.Groups[1].Value!=" "));Add(doc,itemParagraph,lines,start,i,"list:"+prefix);continue;}if(quoteDepth<MaxQuoteDepth){var itemQuote=Regex.Match(body,@"^>[ \t]?(.*)$");if(itemQuote.Success){var itemSection=QuoteSection(itemQuote.Groups[1].Value,size,family,foreground,dark,file,imageLabel);if(task){var itemFirst=itemSection.Blocks.FirstBlock as Paragraph;if(itemFirst!=null)InsertFirst(itemFirst,TaskBox(itemFirst,check.Groups[1].Value!=" ",QuoteTaskBoxWidth));}Add(doc,itemSection,lines,start,i,"listquote:"+prefix);continue;}}var p=Para(body,size,dark,file,imageLabel);Inline marker;if(check.Success)marker=TaskBox(p,check.Groups[1].Value!=" ");else marker=new Run(bullet){Tag="marker"};InsertFirst(p,marker);p.Margin=new Thickness(12+Math.Min(100,list.Groups[1].Length*5),2,0,4);Add(doc,p,lines,start,i,"list:"+prefix);continue;}
-            Add(doc,Para(line,size,dark,file,imageLabel),lines,start,i,"");
-        }Stage("nest-start",lines.Length);NestLists(doc,new ParseContext {Size=size,Family=family,Foreground=foreground,Dark=dark,File=file,ImageLabel=imageLabel});Stage("parse-complete",lines.Length);return doc;
-        }finally{parseCoreDepth--;MermaidOutput.EndDocument();}
+            if(MarkdownLivePreview.IsOutputThematicBreak(line,blockInfo)){if(RichCopy){Add(doc,RichCopyRule(dark),lines,start,i,"rule");continue;}Add(doc,new BlockUIContainer(new System.Windows.Controls.Border {Height=1,Background=dark?Brush(110,118,130):Brush(220,222,226),Margin=new Thickness(0,10,0,10)}),lines,start,i,"rule");continue;}
+            var quote=MarkdownLivePreview.QuoteMarkers(line,quoteDepth);
+            if(quote.Depth>0){
+                var itemOwner=MarkdownLivePreview.ItemQuoteOwnerAt(blockInfo);
+                string body=MarkdownLivePreview.CollectQuoteRun(lines,frontMatter,quoteDepth,itemOwner,line.Substring(quote.FirstBodyStart),false,ref i,ref blockState,
+                    checkpoint==null?null:(Action)delegate{CheckPrintParse(checkpoint);});
+                stepped=i;
+                var section=QuoteSection(body,size,family,foreground,dark,file,imageLabel);
+                if(itemOwner!=null)listOwners[section]=itemOwner;
+                Add(doc,section,lines,start,i,"quote");continue;
+            }
+            if(isItem){
+                string body=line.Substring(prefix.Body),rawPrefix=line.Substring(0,prefix.Body);
+                bool checkedBox=prefix.Checked;
+                Block itemBlock;
+                if(hasHeading){
+                    var p=Para(heading.Body(line),size,dark,file,imageLabel);
+                    p.FontSize=size*HeadingScale(heading.Level);p.FontWeight=FontWeights.Bold;p.LineHeight=Double.NaN;
+                    p.Margin=new Thickness(0,heading.Level==1?8:18,0,10);
+                    if(prefix.Task)InsertFirst(p,TaskBox(p,checkedBox));
+                    itemBlock=p;
+                }else{
+                    var itemQuote=MarkdownLivePreview.QuoteMarkers(body,quoteDepth);
+                    if(itemQuote.Depth>0){
+                        var section=QuoteSection(body.Substring(itemQuote.FirstBodyStart),size,family,foreground,dark,file,imageLabel);
+                        var first=section.Blocks.FirstBlock as Paragraph;
+                        if(prefix.Task&&first!=null)InsertFirst(first,TaskBox(first,checkedBox,QuoteTaskBoxWidth));
+                        itemBlock=section;
+                    }else{
+                        var p=Para(body,size,dark,file,imageLabel);
+                        Inline marker=prefix.Task?TaskBox(p,checkedBox):new Run(prefix.Ordered?rawPrefix:"•  "){Tag="marker"};
+                        InsertFirst(p,marker);p.Margin=new Thickness(12+Math.Min(100,prefix.Start*5),2,0,4);
+                        itemBlock=p;
+                    }
+                }
+                listItems.Add(itemBlock,new ParsedListItem {Prefix=prefix,Item=blockInfo.After.List});
+                Add(doc,itemBlock,lines,start,i,(itemBlock is Section?"listquote:":"list:")+rawPrefix);continue;
+            }
+            var continuationPara=Para(line,size,dark,file,imageLabel);
+            if(blockInfo.After.List!=null)listOwners[continuationPara]=blockInfo.After.List;
+            Add(doc,continuationPara,lines,start,i,"");
+        }Stage("nest-start",lines.Length);NestLists(doc,listItems,listOwners,new ParseContext {Size=size,Family=family,Foreground=foreground,Dark=dark,File=file,ImageLabel=imageLabel});Stage("parse-complete",lines.Length);return doc;
+        }finally{htmlListDepth=previousHtmlListDepth;parseCoreDepth--;MermaidOutput.EndDocument();}
     }
-    // Printing only: a list's marker slot sits in its margin, so list content starts at the item
-    // text x and FlowDocument draws the marker left of it (the live projection's own rule).
     internal static void SetListIndent(System.Windows.Documents.List list){
         double ideal,error=0;
         var item=list.Parent as ListItem;
@@ -362,8 +638,7 @@ public static partial class Markdown {
         if(list.Margin!=margin)list.Margin=margin;
     }
     static double ListSlot(System.Windows.Documents.List list){return list.MarkerStyle==TextMarkerStyle.Decimal?MarkdownLivePreview.NumberSlot(list.FontFamily,list.FontSize):18;}
-    // A bullet under an ordered item would need a negative margin and FlowDocument rejects those, so
-    // that list starts at its parent's text; the error is subtracted from the next-level margins.
+    // FlowDocument list margins cannot go negative when a child marker needs less space than its parent's marker.
     static double ListError(System.Windows.Documents.List list){
         if(list==null)return 0;
         var chain=new List<System.Windows.Documents.List>();
@@ -381,96 +656,81 @@ public static partial class Markdown {
         }
         return error;
     }
-    // Content is the column where the item's own text starts (its marker plus the spaces after
-    // it): a following marker left of that column is outside the item and opens a sibling list,
-    // not a child (CommonMark: "1. " content starts at column 3, so a two-space bullet is not
-    // nested). MarkdownPlainText.ListContentColumn is the one scan for this value.
-    // A space/tab-only line does not end a list either (CommonMark: a loose list). It stays a
-    // block of its own until the next block arrives: if that block is a list item the blank line
-    // moves into the deepest open item, so one List numbers the items on and the print text keeps
-    // the source's blank line where it was (the TXT conversion and the ReadableText oracle are
-    // compared line for line, and a blank left between two Lists would sit after both). A blank
-    // line after the end of the list stays where it is and the block below clears the levels,
-    // which keeps an unchanged list's original text for copy and save.
-    sealed class ListLevel {internal int Indent;internal int Content;internal System.Windows.Documents.List List;internal ListItem Last;internal bool Ordered,Task;internal int Number;}
-    /* The live view keeps a list open across a table that directly follows an item (MarkdownLivePreview.BlockCache), so
-       the item after the table is numbered 2, 3, ... while this parser closes the lists at the table and a fresh List
-       restarted at the source number ("1. 1. 1." in print and RTF copy, Sol r2 N8). The levels open at the table are
-       copied here with the number each had reached, and the next marker that the live rule reads as a sibling of one
-       of them continues from it. */
-    static List<ListLevel> CarryLevels(List<ListLevel> levels){
-        var copy=new List<ListLevel>();
-        foreach(ListLevel level in levels)copy.Add(new ListLevel {Indent=level.Indent,Content=level.Content,Ordered=level.Ordered,Task=level.Task,Number=level.Ordered&&level.List!=null?level.List.StartIndex+level.List.ListItems.Count-1:0});
-        return copy;
-    }
-    // The number of the item the marker at `indent` follows (NextList's pop rule), or 0 when it opens a new list.
-    static int CarriedNumber(List<ListLevel> carried,int indent,bool ordered,bool task){
-        int top=carried.Count-1;
-        while(top>=0&&(carried[top].Indent>indent||(carried[top].Indent==indent&&(carried[top].Ordered!=ordered||carried[top].Task!=task))||(carried[top].Indent<indent&&indent<carried[top].Content)))top--;
-        if(top<0||carried[top].Indent!=indent||!ordered||carried[top].Number<=0||carried[top].Number>=999999)return 0;
-        return carried[top].Number;
-    }
+    sealed class ListLevel {internal MarkdownLivePreview.ListState Item;internal System.Windows.Documents.List List;internal ListItem Last;}
+    struct ParsedListItem {internal MarkdownLivePreview.ListPrefix Prefix;internal MarkdownLivePreview.ListState Item;}
     sealed class ParseContext {internal double Size;internal string Family;internal Brush Foreground;internal bool Dark;internal string File;internal string ImageLabel;}
-    static void NestLists(FlowDocument document,ParseContext context){
-        var blocks=new List<Block>();foreach(Block block in document.Blocks)blocks.Add(block);var levels=new List<ListLevel>();var originals=new Dictionary<System.Windows.Documents.List,List<string>>();System.Windows.Documents.List rootList=null;var pending=new List<Block>();List<ListLevel> carried=null;
-        foreach(Block block in blocks){var paragraph=block as Paragraph;var section=block as Section;var meta=block.Tag as BlockMeta;string kind=meta==null?"":meta.Kind;bool listParagraph=paragraph!=null&&kind.StartsWith("list:");bool listQuote=section!=null&&kind.StartsWith("listquote:");if(!listParagraph&&!listQuote){if(carried!=null&&levels.Count==0&&kind=="blank"&&meta!=null&&MarkdownPlainText.BlankLine(meta.Original))continue;if((kind=="blank"||kind.StartsWith("unlisted-indent:"))&&MarkdownPlainText.BlankLine(meta.Original)&&levels.Count>0){/* a U+3000-only line is content for the live view and TXT, so it ends the list there */pending.Add(block);continue;}if(paragraph!=null&&kind==""&&meta!=null&&levels.Count>0&&rootList!=null&&ContinueItem(document,paragraph,meta,levels,pending,originals[rootList]))continue;if(paragraph!=null&&kind.StartsWith("h:")&&meta!=null&&levels.Count>0&&rootList!=null&&ContinueSetext(document,paragraph,meta,levels,pending,originals[rootList]))continue;if(section!=null&&kind=="quote"&&meta!=null&&levels.Count>0&&rootList!=null&&ContinueQuote(document,section,meta,levels,pending,originals[rootList],context))continue;carried=block is Table&&pending.Count==0&&levels.Count>0?CarryLevels(levels):null;pending.Clear();levels.Clear();continue;}if(pending.Count>0){if(levels.Count>0&&levels[levels.Count-1].Last!=null)foreach(Block blank in pending){document.Blocks.Remove(blank);levels[levels.Count-1].Last.Blocks.Add(blank);var blankMeta=blank.Tag as BlockMeta;if(blankMeta!=null&&rootList!=null)originals[rootList].Add(blankMeta.Original);}pending.Clear();}string prefix=listParagraph?kind.Substring(5):kind.Substring(10);var marker=Regex.Match(prefix,@"^(\s*)(?:(\d+)\. |- )(\[[ xX]\] )?");if(!marker.Success){carried=null;levels.Clear();continue;}int indent=marker.Groups[1].Value.Replace("\t","    ").Length;bool ordered=marker.Groups[2].Success,task=marker.Groups[3].Success;int content;if(!MarkdownPlainText.ListContentColumn(meta.Original,out content))content=indent+(ordered?marker.Groups[2].Value.Length+2:2);
-            while(levels.Count>0&&(levels[levels.Count-1].Indent>indent||(levels[levels.Count-1].Indent==indent&&(levels[levels.Count-1].Ordered!=ordered||levels[levels.Count-1].Task!=task))||(levels[levels.Count-1].Indent<indent&&indent<levels[levels.Count-1].Content)))levels.RemoveAt(levels.Count-1);
-            ListLevel level=levels.Count==0?null:levels[levels.Count-1];if(level==null||level.Indent<indent){var list=new System.Windows.Documents.List {MarkerStyle=task?TextMarkerStyle.None:ordered?TextMarkerStyle.Decimal:TextMarkerStyle.Disc,Margin=new Thickness(18,2,0,5),Padding=new Thickness(0)};MarkHistoryReferences(list);if(ordered){int first;list.StartIndex=Int32.TryParse(marker.Groups[2].Value,out first)&&first>0&&first<1000000?first:1;if(level==null&&carried!=null){int carriedNumber=CarriedNumber(carried,indent,ordered,task);if(carriedNumber>0)list.StartIndex=carriedNumber+1;}}if(level==null){document.Blocks.InsertBefore(block,list);rootList=list;originals[list]=new List<string>();}else if(level.Last!=null)level.Last.Blocks.Add(list);SetListIndent(list);level=new ListLevel {Indent=indent,List=list,Ordered=ordered,Task=task};levels.Add(level);}
-            if(carried!=null){carried.RemoveAll(delegate(ListLevel item){return item.Indent>=indent||(item.Indent<indent&&indent<item.Content);});if(carried.Count==0)carried=null;}level.Content=content; // each item is its own container for the next marker
-            originals[rootList].Add(meta.Original);document.Blocks.Remove(block);string body=meta.Original.Length>=prefix.Length?meta.Original.Substring(prefix.Length):"";string tag=task?(prefix.Contains("[x]")?"task:x":"task: "):null;if(listQuote){section.Margin=new Thickness(0,2,0,4);MarkdownWriter.Track(section,"quote",body);var quoteItem=new ListItem();quoteItem.Blocks.Add(section);if(tag!=null)quoteItem.Tag=tag;level.List.ListItems.Add(quoteItem);level.Last=quoteItem;}else{if(!task&&paragraph.Inlines.FirstInline!=null&&Object.Equals(paragraph.Inlines.FirstInline.Tag,"marker"))paragraph.Inlines.Remove(paragraph.Inlines.FirstInline);paragraph.Margin=new Thickness(0,2,0,4);MarkdownWriter.Track(paragraph,"",body);var item=new ListItem(paragraph);if(tag!=null)item.Tag=tag;level.List.ListItems.Add(item);level.Last=item;}
-        }foreach(var original in originals)MarkdownWriter.Track(original.Key,"listblock",String.Join("\n",original.Value));
+    static void NestLists(FlowDocument document,Dictionary<Block,ParsedListItem> listItems,Dictionary<Block,MarkdownLivePreview.ListState> owners,ParseContext context){
+        if(listItems.Count==0)return;
+        var blocks=new List<Block>();foreach(Block block in document.Blocks)blocks.Add(block);
+        var levels=new List<ListLevel>();var originals=new Dictionary<System.Windows.Documents.List,List<string>>();
+        var pending=new List<Block>();
+        var checkpoint=printParseCheckpoint;
+        foreach(Block block in blocks){
+            if(checkpoint!=null)CheckPrintParse(checkpoint);
+            var meta=block.Tag as BlockMeta;
+            ParsedListItem parsed;
+            if(!listItems.TryGetValue(block,out parsed)){
+                MarkdownLivePreview.ListState owner;
+                owners.TryGetValue(block,out owner);
+                int keep=levels.Count-1;
+                while(keep>=0&&levels[keep].Item!=owner)keep--;
+                if(keep<0){pending.Clear();levels.Clear();continue;}
+                if(meta.Kind=="blank"||meta.Kind.StartsWith("unlisted-indent:",StringComparison.Ordinal)){
+                    if(keep+1<levels.Count)levels.RemoveRange(keep+1,levels.Count-keep-1);
+                    pending.Add(block);continue;
+                }
+                var original=originals[levels[0].List];
+                bool canJoin=pending.Count==0&&keep==levels.Count-1;
+                AttachListBlanks(document,pending,levels[levels.Count-1].Last,original);
+                if(keep+1<levels.Count)levels.RemoveRange(keep+1,levels.Count-keep-1);
+                document.Blocks.Remove(block);
+                var target=levels[keep].Last;
+                var quote=meta.Kind=="quote"?block as Section:null;
+                if(quote!=null)AppendListQuote(target,quote,meta,canJoin,context);
+                else{
+                    if(meta.Kind=="")block.Margin=new Thickness(0,2,0,4);
+                    target.Blocks.Add(block);
+                }
+                original.Add(meta.Original);
+                continue;
+            }
+            if(levels.Count>0)AttachListBlanks(document,pending,levels[levels.Count-1].Last,originals[levels[0].List]);
+            var prefix=parsed.Prefix;var item=parsed.Item;
+            while(levels.Count>0&&levels[levels.Count-1].Item!=item.Parent&&
+                !MarkdownLivePreview.OutputListSiblings(levels[levels.Count-1].Item,item))levels.RemoveAt(levels.Count-1);
+            ListLevel level=levels.Count==0?null:levels[levels.Count-1];
+            if(level==null||!MarkdownLivePreview.OutputListSiblings(level.Item,item)){
+                var list=new System.Windows.Documents.List {MarkerStyle=prefix.Task?TextMarkerStyle.None:prefix.Ordered?TextMarkerStyle.Decimal:TextMarkerStyle.Disc,Margin=new Thickness(18,2,0,5),Padding=new Thickness(0)};
+                MarkHistoryReferences(list);if(prefix.Ordered)list.StartIndex=item.Number;
+                if(level==null){document.Blocks.InsertBefore(block,list);originals[list]=new List<string>();}
+                else level.Last.Blocks.Add(list);
+                SetListIndent(list);level=new ListLevel {List=list};levels.Add(level);
+            }
+            level.Item=item;
+            originals[levels[0].List].Add(meta.Original);document.Blocks.Remove(block);
+            var paragraph=block as Paragraph;
+            if(!prefix.Task&&paragraph!=null&&paragraph.Inlines.FirstInline!=null&&Object.Equals(paragraph.Inlines.FirstInline.Tag,"marker"))paragraph.Inlines.Remove(paragraph.Inlines.FirstInline);
+            block.Margin=new Thickness(0,2,0,4);
+            MarkdownWriter.Track(block,paragraph==null?"quote":"",meta.Original.Substring(prefix.Body));
+            var listItem=new ListItem();listItem.Blocks.Add(block);if(prefix.Task)listItem.Tag=prefix.Checked?"task:x":"task: ";
+            level.List.ListItems.Add(listItem);level.Last=listItem;
+        }
+        foreach(var original in originals)MarkdownWriter.Track(original.Key,"listblock",String.Join("\n",original.Value));
     }
-    // A plain paragraph line indented to an open item's content column is that item's continuation
-    // paragraph (CommonMark), so it joins the item and the list stays open. Items deeper than the one
-    // it continues are closed (dropped from levels), and the blank lines held back since the last
-    // item go in first, as they do for a marker. The line keeps its own indentation, so the TXT
-    // conversion, the writer's original text and the live view read the same line.
-    // MarkdownPlainText.Render and MarkdownLivePreview.ContinuationList apply the same rule.
-    static bool ContinueItem(FlowDocument document,Paragraph paragraph,BlockMeta meta,List<ListLevel> levels,List<Block> pending,List<string> original){
-        string line=meta.Original;int column=0;
-        for(int at=0;at<line.Length&&(line[at]==' '||line[at]=='\t');at++)column+=line[at]=='\t'?4:1;
-        int keep=-1;
-        for(int k=levels.Count-1;k>=0&&keep<0;k--)if(column>=levels[k].Content)keep=k;
-        if(keep<0||levels[keep].Last==null)return false;
-        ListItem holder=levels[levels.Count-1].Last;
-        if(holder!=null)foreach(Block blank in pending){document.Blocks.Remove(blank);holder.Blocks.Add(blank);var blankMeta=blank.Tag as BlockMeta;if(blankMeta!=null)original.Add(blankMeta.Original);}
+    static void AttachListBlanks(FlowDocument document,List<Block> pending,ListItem item,List<string> original){
+        foreach(Block blank in pending){document.Blocks.Remove(blank);item.Blocks.Add(blank);original.Add(((BlockMeta)blank.Tag).Original);}
         pending.Clear();
-        if(levels.Count>keep+1)levels.RemoveRange(keep+1,levels.Count-keep-1);
-        document.Blocks.Remove(paragraph);paragraph.Margin=new Thickness(0,2,0,4);levels[keep].Last.Blocks.Add(paragraph);original.Add(line);
-        return true;
     }
-    // A quote indented to an open item's content column ("  > text" under "- > text" or "- text") is a quote
-    // inside that item (CommonMark). Right after a quote the item's own line opened it joins that quote, so
-    // both lines are one Section (one bar); after a blank line, a nested list or a paragraph it is a quote of
-    // its own in the item. The item's blank lines held back since its last block go in first, as for a marker.
-    // The quote's own text drops the indentation; the list's original keeps every source line, so a list
-    // that was not edited is written back unchanged. MarkdownLivePreview.QuoteContinuationList and
-    // MarkdownPlainText.ItemQuoteLine apply the same rule.
-    static bool ContinueQuote(FlowDocument document,Section section,BlockMeta meta,List<ListLevel> levels,List<Block> pending,List<string> original,ParseContext context){
-        string source=meta.Original;int lineEnd=source.IndexOf('\n');string first=lineEnd<0?source:source.Substring(0,lineEnd);
-        int keep=-1;
-        for(int k=levels.Count-1;k>=0&&keep<0;k--)if(MarkdownPlainText.ItemQuoteLine(first,levels[k].Content))keep=k;
-        if(keep<0||levels[keep].Last==null)return false;
+    static void AppendListQuote(ListItem target,Section section,BlockMeta meta,bool canJoin,ParseContext context){
         var trimmed=new StringBuilder();bool firstLine=true;
-        foreach(string quoteLine in source.Split('\n')){if(!firstLine)trimmed.Append('\n');firstLine=false;trimmed.Append(quoteLine.TrimStart(' ','\t'));}
-        ListItem target=levels[keep].Last;
-        Section joined=null;
-        if(pending.Count==0&&keep==levels.Count-1)joined=target.Blocks.LastBlock as Section;
-        BlockMeta joinedMeta=null;
-        if(joined!=null)joinedMeta=joined.Tag as BlockMeta;
+        foreach(string quoteLine in meta.Original.Split('\n')){if(!firstLine)trimmed.Append('\n');firstLine=false;trimmed.Append(quoteLine.TrimStart(' ','\t'));}
+        Section joined=canJoin?target.Blocks.LastBlock as Section:null;
+        BlockMeta joinedMeta=joined==null?null:joined.Tag as BlockMeta;
         if(joinedMeta==null||joinedMeta.Kind!="quote")joined=null;
-        ListItem holder=levels[levels.Count-1].Last;
-        if(holder!=null)foreach(Block blank in pending){document.Blocks.Remove(blank);holder.Blocks.Add(blank);var blankMeta=blank.Tag as BlockMeta;if(blankMeta!=null)original.Add(blankMeta.Original);}
-        pending.Clear();
-        if(levels.Count>keep+1)levels.RemoveRange(keep+1,levels.Count-keep-1);
-        document.Blocks.Remove(section);
         if(joined!=null){
-            // A "[!NOTE]" on a line joined to the item's open quote is plain text of that quote (the live view reads it the same way): the
-            // incoming section was parsed as a quote of its own, so an alert there is parsed again without the alert reading.
             Section incoming=section;
             var incomingTitle=section.Blocks.FirstBlock as Paragraph;var incomingMeta=incomingTitle==null?null:incomingTitle.Tag as BlockMeta;
             if(incomingMeta!=null&&incomingMeta.Kind.StartsWith("alert:")&&context!=null)incoming=QuoteSection(QuoteBodyOf(trimmed.ToString()),context.Size,context.Family,context.Foreground,context.Dark,context.File,context.ImageLabel,false);
-            // A task item keeps its box inside the first quote line, so the later lines indent by the box and its gap and their text starts where line 1's text does.
             string taskTag=target.Tag as string;bool task=taskTag!=null&&taskTag.StartsWith("task:");
             while(incoming.Blocks.FirstBlock!=null){Block moved=incoming.Blocks.FirstBlock;incoming.Blocks.Remove(moved);if(task)moved.Margin=new Thickness(moved.Margin.Left+QuoteTaskBoxWidth+QuoteTaskBoxGap,moved.Margin.Top,moved.Margin.Right,moved.Margin.Bottom);joined.Blocks.Add(moved);}
             MarkdownWriter.Track(joined,"quote",joinedMeta.Original+"\n"+trimmed.ToString());
@@ -479,78 +739,40 @@ public static partial class Markdown {
             MarkdownWriter.Track(section,"quote",trimmed.ToString());
             target.Blocks.Add(section);
         }
-        original.Add(source);
-        return true;
     }
-    // The text of a quote after one level of markers: two lines "> a" and "> [!NOTE]" give "a" and "[!NOTE]". A line without a marker (a lazy line) stays as it is.
     static string QuoteBodyOf(string quoteLines){
         var result=new StringBuilder();bool first=true;
         foreach(string line in quoteLines.Split('\n')){
             if(!first)result.Append('\n');first=false;
-            string text=line.TrimStart(' ','\t');
-            if(text.StartsWith(">")){text=text.Substring(1);if(text.Length>0&&(text[0]==' '||text[0]=='\t'))text=text.Substring(1);}
-            result.Append(text);
+            var quote=MarkdownLivePreview.QuoteMarkers(line);
+            result.Append(quote.Depth>0?line.Substring(quote.FirstBodyStart):line.TrimStart(' ','\t'));
         }
         return result.ToString();
     }
-    static int ColumnOf(string line){int column=0;for(int at=0;at<line.Length&&(line[at]==' '||line[at]=='\t');at++)column+=line[at]=='\t'?4:1;return column;}
-    // A setext heading ("b" over "===") whose text line is indented to an open item's content column is a heading inside that item
-    // (CommonMark), and the list stays open: the live view reads the pair the same way (MarkdownLivePreview.ContinuationList keeps the
-    // list open on both lines). The item the heading sits in is the deepest one its text line reaches; the underline line then closes the
-    // items deeper than the deepest one it reaches itself. When the underline reaches none the list ends there, as before.
-    // MarkdownPlainText.Render and HtmlExport.BlockWriter apply the same rule.
-    static bool ContinueSetext(FlowDocument document,Paragraph paragraph,BlockMeta meta,List<ListLevel> levels,List<Block> pending,List<string> original){
-        string[] pair=meta.Original.Split('\n');
-        if(pair.Length!=2||MarkdownPlainText.HorizontalRuleLine(pair[0]))return false;
-        int firstColumn=ColumnOf(pair[0]),underlineColumn=ColumnOf(pair[1]);
-        int keep=-1;
-        for(int k=levels.Count-1;k>=0&&keep<0;k--)if(firstColumn>=levels[k].Content)keep=k;
-        if(keep<0||levels[keep].Last==null)return false;
-        int close=-1;
-        for(int k=keep;k>=0&&close<0;k--)if(underlineColumn>=levels[k].Content)close=k;
-        if(close<0)return false;
-        ListItem target=levels[keep].Last;
-        ListItem holder=levels[levels.Count-1].Last;
-        if(holder!=null)foreach(Block blank in pending){document.Blocks.Remove(blank);holder.Blocks.Add(blank);var blankMeta=blank.Tag as BlockMeta;if(blankMeta!=null)original.Add(blankMeta.Original);}
-        pending.Clear();
-        if(levels.Count>close+1)levels.RemoveRange(close+1,levels.Count-close-1);
-        document.Blocks.Remove(paragraph);target.Blocks.Add(paragraph);original.Add(meta.Original);
-        return true;
-    }
     static void Add(FlowDocument doc,Block block,string[] lines,int from,int to,string kind){MarkHistoryReferences(block);doc.Blocks.Add(block);MarkdownWriter.Track(block,kind,String.Join("\n",lines,from,Math.Min(to,lines.Length-1)-from+1));}
-    // Keep the global-reference dependency on roots too: responsive parsing moves roots out of
-    // their temporary documents, and reference-looking table rows can participate in the scan.
     static readonly DependencyProperty historyGlobalReferencesProperty=DependencyProperty.RegisterAttached("HistoryGlobalReferences",typeof(bool),typeof(Markdown),new PropertyMetadata(false));
     internal static bool HistoryHasGlobalReferences(Block block){return (bool)block.GetValue(historyGlobalReferencesProperty);}
     static void MarkHistoryReferences(FrameworkContentElement element){if(referenceContext!=null&&(referenceContext.Links.Count>0||referenceContext.Notes.Count>0))element.SetValue(historyGlobalReferencesProperty,true);}
-    // A task item whose text is a quote ("- [ ] > a") keeps its box inside the quote's first paragraph. The box gets this fixed
-    // width so the quote's later lines (ContinueQuote) can indent by exactly box + gap and start their text where line 1's text starts.
     const double QuoteTaskBoxWidth=16;
     const double QuoteTaskBoxGap=6;
     static Inline TaskBox(Paragraph paragraph,bool done){return TaskBox(paragraph,done,0);}
     static Inline TaskBox(Paragraph paragraph,bool done,double width){if(RichCopy)return new Run(done?"☑ ":"☐ "){Tag="marker"};var box=new CheckBox {IsChecked=done,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,QuoteTaskBoxGap,0),ToolTip=new ToolTip {Content="체크/해제 | 저장 필요",Padding=new Thickness(6,3,6,3),MinHeight=0,Height=Double.NaN}};if(width>0)box.Width=width;var marker=new InlineUIContainer(box){Tag="marker",BaselineAlignment=BaselineAlignment.Center};box.ToolTipOpening+=delegate{var owner=Window.GetWindow(box) as MainWindow;if(owner!=null)((ToolTip)box.ToolTip).Content=new TextBlock {Text=owner.TaskTooltip(),FontSize=12,LineHeight=Double.NaN,LineStackingStrategy=LineStackingStrategy.MaxHeight,Margin=new Thickness(0)};};return marker;}
     static void InsertFirst(Paragraph paragraph,Inline inline){if(paragraph.Inlines.FirstInline==null)paragraph.Inlines.Add(inline);else paragraph.Inlines.InsertBefore(paragraph.Inlines.FirstInline,inline);}
-    // A GitHub alert / Obsidian callout is a quote whose first line is "[!TYPE]" (MarkdownPlainText.AlertMarker):
-    // the section gets a 4 px bar in the type's colour and a title paragraph (icon plus the text after the
-    // marker, else the default English title) in front of the body. A quote without the marker is unchanged.
-    static Section QuoteSection(string body,double size,string family,Brush foreground,bool dark,string file,string imageLabel){return QuoteSection(body,size,family,foreground,dark,file,imageLabel,true);}
-    // alerts false: the first line is plain quote text even when it reads "[!NOTE]" (a line joined to an item's open quote
-    // is not the first line of a quote, so it opens no alert; ContinueQuote).
-    static Section QuoteSection(string body,double size,string family,Brush foreground,bool dark,string file,string imageLabel,bool alerts){
+    static Section QuoteSection(string body,double size,string family,Brush foreground,bool dark,string file,string imageLabel){return QuoteSection(body,size,family,foreground,dark,file,imageLabel,true,false);}
+    static Section QuoteSection(string body,double size,string family,Brush foreground,bool dark,string file,string imageLabel,bool alerts,bool keepHtmlList=false){
         int alertEnd=0,alertTitle=0;string alertWord=null;int newline=body.IndexOf('\n');
         string firstLine=newline<0?body:body.Substring(0,newline);
         AlertKind alert=alerts?MarkdownPlainText.AlertMarker(firstLine,0,out alertEnd,out alertTitle,out alertWord):AlertKind.None;
+        int previousHtmlListDepth=htmlListDepth;
+        if(!keepHtmlList)htmlListDepth=0;
         quoteDepth++;
         FlowDocument child=null;
         try{child=alert==AlertKind.None?Parse(body,size,family,foreground,dark,file,imageLabel):newline<0?null:Parse(body.Substring(newline+1),size,family,foreground,dark,file,imageLabel);}
-        finally{quoteDepth--;}
+        finally{quoteDepth--;htmlListDepth=previousHtmlListDepth;}
         var section=new Section {BorderThickness=new Thickness(alert==AlertKind.None?3:4,0,0,0),BorderBrush=alert==AlertKind.None?(dark?Brush(152,162,181):Brush(130,140,160)):AlertBrush(alert,dark),Padding=new Thickness(14,5,8,5),Margin=new Thickness(0,5,0,10),Foreground=dark?Brush(194,200,210):Brush(95,103,116)};
         if(alert!=AlertKind.None)section.Blocks.Add(AlertTitle(alert,alertWord,alertTitle<firstLine.Length?firstLine.Substring(alertTitle).TrimEnd(' ','\t'):null,firstLine,size,dark,file,imageLabel));
         while(child!=null&&child.Blocks.FirstBlock!=null){var block=child.Blocks.FirstBlock;child.Blocks.Remove(block);section.Blocks.Add(block);}return section;}
     static SolidColorBrush AlertBrush(AlertKind kind,bool dark){var brush=new SolidColorBrush((Color)ColorConverter.ConvertFromString(AlertArt.Hex(kind,dark)));brush.Freeze();return brush;}
-    // The alert's title line: the type's icon (a tagged "marker" inline, so rich copy skips it) and the title
-    // in the type's colour, semi-bold. A title typed after the marker keeps its inline markup; the paragraph
-    // is tracked with the marker line as its source, so saving and copying write "[!TYPE] title" back.
     static Paragraph AlertTitle(AlertKind kind,string word,string own,string source,double size,bool dark,string file,string imageLabel){
         var title=own!=null?Para(own,size,dark,file,imageLabel):new Paragraph(new Run(MarkdownPlainText.AlertDefaultTitle(kind,word))){Margin=new Thickness(0),LineHeight=Double.NaN};
         SolidColorBrush color=AlertBrush(kind,dark);
@@ -560,25 +782,15 @@ public static partial class Markdown {
         Geometry dots=AlertIcons.Dots(kind);
         if(dots!=null)canvas.Children.Add(new System.Windows.Shapes.Path {Data=dots,Fill=color});
         var box=new Viewbox {Width=Math.Round(size*.85),Height=Math.Round(size*.85),Child=canvas,Margin=new Thickness(0,0,6,0)};
-        if(!RichCopy)InsertFirst(title,new InlineUIContainer(box) {Tag="marker",BaselineAlignment=BaselineAlignment.Center}); // the icon has no text form; the RTF writer dropped it anyway
+        if(!RichCopy)InsertFirst(title,new InlineUIContainer(box) {Tag="marker",BaselineAlignment=BaselineAlignment.Center});
         MarkdownWriter.Track(title,"alert:"+source,source);
         return title;
     }
-    static bool IsBlock(string[] lines,int i){return Regex.IsMatch(lines[i],@"^[ \t]{0,3}(#{1,6}[ \t]|>|`{3,}|~{3,}|[-+*][ \t]|\d+[.)][ \t]|([-*_])(?:\s*\2){2,}\s*$)")||(i+1<lines.Length&&(Regex.IsMatch(lines[i+1],@"^[ \t]*(=+|-{2,})[ \t]*$")||MarkdownPlainText.TableStart(lines[i],lines[i+1])));}
-    // A table's second line as MarkdownPlainText.TableDelimiter reads it: the same GFM row the live
-    // renderer and the TXT converter accept, so "---" under "이름 | 나이" is a setext underline here
-    // too and never opens a table.
     static bool TableDelimiterLine(string line){return MarkdownPlainText.TableDelimiter(line);}
-    // The print/rich-copy split is the live renderer's own GFM rule (MarkdownLivePreview.TablePipes):
-    // an ODD backslash run escapes the pipe, and every "\|" becomes "|" before inline parsing
-    // (including inside `code` spans). MarkdownPlainText.Cells is that scan.
     static string[] Cells(string line){return MarkdownPlainText.Cells(line);}
-    // #5: a source row can carry more or fewer cells than the header (a merged-cell paste or a
-    // hand-edited row). A WPF table column is fixed by the header, so a data row pads with empty
-    // cells and drops the overflow; MarkdownPlainText applies the same rule, so print and TXT agree.
     static string[] FitCells(string[] cells,int count){if(cells.Length==count)return cells;var fit=new string[count];for(int i=0;i<count;i++)fit[i]=i<cells.Length?cells[i]:"";return fit;}
-    static void AlignRow(TableRow row,string[] alignment){for(int i=0;i<row.Cells.Count&&i<alignment.Length;i++){string marker=alignment[i].Trim();TextAlignment value=marker.StartsWith(":")&&marker.EndsWith(":")?TextAlignment.Center:marker.EndsWith(":")?TextAlignment.Right:TextAlignment.Left;row.Cells[i].TextAlignment=value;/* N14: a colon marker is an explicit alignment; the paragraph keeps its own value so the writer can tell ":---" from a plain "---" */if(marker.StartsWith(":")||marker.EndsWith(":")){var paragraph=row.Cells[i].Blocks.FirstBlock as Paragraph;if(paragraph!=null)paragraph.TextAlignment=value;}}}
-    static void AddRow(TableRowGroup group,string[] cells,bool header,double size,bool dark,string file,string imageLabel){var row=new TableRow();group.Rows.Add(row);foreach(string cell in cells){var c=new TableCell(Para(cell.Trim(),size,dark,file,imageLabel)){BorderBrush=dark?Brush(112,124,142):Brush(173,184,198),BorderThickness=new Thickness(.5),Padding=new Thickness(10,6,10,6)};if(header){c.FontWeight=FontWeights.Bold;c.Background=dark?Brush(68,77,92):Brush(225,231,238);}row.Cells.Add(c);}}
+    static void AlignRow(TableRow row,List<MarkdownLivePreview.TableAlignment> alignment){for(int i=0;i<row.Cells.Count&&i<alignment.Count;i++){var marker=alignment[i];TextAlignment value=marker==MarkdownLivePreview.TableAlignment.Center?TextAlignment.Center:marker==MarkdownLivePreview.TableAlignment.Right?TextAlignment.Right:TextAlignment.Left;row.Cells[i].TextAlignment=value;if(marker!=MarkdownLivePreview.TableAlignment.Default){var paragraph=row.Cells[i].Blocks.FirstBlock as Paragraph;if(paragraph!=null)paragraph.TextAlignment=value;}}}
+    static void AddRow(TableRowGroup group,string[] cells,bool header,double size,bool dark,string file,string imageLabel,int openTrailingCell=-1){var row=new TableRow();group.Rows.Add(row);for(int i=0;i<cells.Length;i++){var c=new TableCell(Para(cells[i].Trim(),size,dark,file,imageLabel,i==openTrailingCell)){BorderBrush=dark?Brush(112,124,142):Brush(173,184,198),BorderThickness=new Thickness(.5),Padding=new Thickness(10,6,10,6)};if(header){c.FontWeight=FontWeights.Bold;c.Background=dark?Brush(68,77,92):Brush(225,231,238);}row.Cells.Add(c);}}
     static void AddHtmlTableInlines(InlineCollection dest,HtmlTableRun[] runs,bool dark){
         if(runs==null)return;
         var codeFont=new FontFamily("Consolas, Malgun Gothic");
@@ -591,7 +803,12 @@ public static partial class Markdown {
             if(r.Bold)run.FontWeight=FontWeights.Bold;
             if(r.Italic)run.FontStyle=FontStyles.Italic;
             if(r.Code){run.FontFamily=codeFont;run.Background=codeBg;}
-            if(r.Strike)run.TextDecorations=TextDecorations.Strikethrough;
+            if(r.Strike||r.Underline){
+                var decorations=new TextDecorationCollection();
+                if(r.Strike)decorations.Add(TextDecorations.Strikethrough[0]);
+                if(r.Underline)decorations.Add(TextDecorations.Underline[0]);
+                run.TextDecorations=decorations;
+            }
             dest.Add(run);
         }
     }
@@ -605,7 +822,9 @@ public static partial class Markdown {
         var table=new Table{CellSpacing=0,Margin=new Thickness(0,6,0,12)};
         var group=new TableRowGroup();table.RowGroups.Add(group);
         for(int c=0;c<model.ColumnCount;c++)table.Columns.Add(new TableColumn());
+        var checkpoint=printParseCheckpoint;
         for(int r=0;r<model.Rows.Length;r++){
+            if(checkpoint!=null)CheckPrintParse(checkpoint);
             HtmlTableRow srcRow=model.Rows[r];var row=new TableRow();group.Rows.Add(row);
             for(int c=0;c<srcRow.Cells.Length;c++){
                 HtmlTableCell srcCell=srcRow.Cells[c];
@@ -624,132 +843,117 @@ public static partial class Markdown {
         }
         Add(doc,table,lines,start,close,"htmltable");
     }
-    static Paragraph Para(string value,double size,bool dark,string file,string imageLabel){var p=new Paragraph{Margin=new Thickness(0),LineHeight=Double.NaN};Inline(p.Inlines,ExpandReferences(ProtectEscapes(value)),size,dark,file,imageLabel,0);EmojiInlines(p.Inlines);return p;}
-    // #4: CommonMark backslash escapes. Single reversible escape codec owned by MarkdownPlainText
-    // (shared by TXT, print/RTF and HTML export) so real U+E000..U+E01F PUA characters in documents
-    // survive untouched while escaped punctuation stays protected during inline parsing.
+    static Paragraph Para(string value,double size,bool dark,string file,string imageLabel,bool stripLineEnd=true){
+        var p=new Paragraph{Margin=new Thickness(0),LineHeight=Double.NaN};
+        var parts=MarkdownPlainText.PrepareInline(value,referenceContext,richCopyDocumentLinks,stripLineEnd);
+        for(int i=0;i<parts.Length;i++){
+            if(i>0)p.Inlines.Add(new Run("\n"));
+            Inline(p.Inlines,parts[i].Value,size,dark,file,imageLabel,parts.Length>1?1:0,false,parts[i].Limit);
+        }
+        return p;
+    }
     internal const string EscapablePunctuation=MarkdownPlainText.EscapablePunctuation;
     internal static string ProtectEscapes(string value){return MarkdownPlainText.ProtectEscapes(value);}
     internal static string RestoreEscapes(string value){return MarkdownPlainText.RestoreEscapes(value);}
     internal static string RestoreCodeEscapes(string value){return MarkdownPlainText.RestoreCodeEscapes(value);}
-    // Math pictures for the print / plain renderer: vector drawings from MathRender (the same engine and
-    // syntax rules as the live preview). The ink colour follows the document's dark flag.
     static Brush MathInk(bool dark){return dark?Brush(235,235,235):Brush(32,33,36);}
-    static bool AddMathPicture(InlineCollection dest,string value,int at,int open,int close,double size,bool dark){
-        string source=RestoreCodeEscapes(value.Substring(open+1,close-open-1));
+    static bool AddMathPicture(InlineCollection dest,string value,MarkdownLivePreview.InlineToken token,double size,bool dark){
+        string source=RestoreCodeEscapes(value.Substring(token.BodyStart,token.BodyEnd-token.BodyStart));
         if(!MathRender.Check(source))return false;
-        if(RichCopy){if(open>at)dest.Add(new Run(RestoreEscapes(MarkdownPlainText.DecodeEntities(value.Substring(at,open-at)))));dest.Add(new Run(RestoreCodeEscapes(value.Substring(open,close-open+1))){Tag="math"});return true;}
+        if(RichCopy){dest.Add(new Run(RestoreCodeEscapes(value.Substring(token.Start,token.End-token.Start))){Tag="math"});return true;}
         double ascent,descent;
         FrameworkElement picture=MathRender.CreatePicture(source,false,size,MathInk(dark),referenceContext==null?"Malgun Gothic":referenceContext.Family,out ascent,out descent);
         if(picture==null)return false;
-        if(open>at)dest.Add(new Run(RestoreEscapes(MarkdownPlainText.DecodeEntities(value.Substring(at,open-at)))));
         picture.Margin=new Thickness(0,0,0,-descent);
         dest.Add(new InlineUIContainer(picture){BaselineAlignment=BaselineAlignment.Baseline,Tag="math"});
         return true;
     }
-    // A display formula starting at lines[i]: one line "$$ x $$", a "$$" ... "$$" block or a ```math fence
-    // (no blank line inside, the closer within MathRender.BlockLines lines). last = its final line.
-    static bool TryDisplayMath(string[] lines,int i,out int last,out string source){
-        last=i;source=null;string line=lines[i];
-        if(MathRender.OneLineDisplay(line,out source))return true;
-        char marker='\0';int markerLength=0;bool dollar=MathRender.IsDollarLine(line);
-        if(!dollar&&!MathRender.IsMathFence(line,out marker,out markerLength))return false;
-        var body=new StringBuilder();
-        for(int k=1;k<=MathRender.BlockLines;k++){
-            int at=i+k;if(at>=lines.Length)return false;
-            string text=lines[at];
-            if(String.IsNullOrWhiteSpace(text))return false;
-            bool closer=dollar?MathRender.IsDollarLine(text):Regex.IsMatch(text,@"^ {0,3}"+Regex.Escape(new string(marker,markerLength))+Regex.Escape(marker.ToString())+@"*[ \t]*$");
-            if(closer){last=at;source=body.ToString();return true;}
-            if(body.Length>0)body.Append(' ');
-            body.Append(text.Trim());
-        }
-        return false;
-    }
-    static void Inline(InlineCollection dest,string value,double size,bool dark,string file,string imageLabel,int depth){
-        if(depth>12){dest.Add(new Run(RestoreEscapes(value)));return;}
-        // A backslash at a line's end is a hard line break: the character is markup and hides, the
-        // live view's line-end rule (every source line is already its own block here, and a
-        // multi-line footnote keeps its own newline). An escaped pair arrives as a sentinel, never
-        // this raw backslash, so "\\" still restores to one "\".
-        if(depth==0&&value.IndexOf('\\')>=0){
-            if(value[value.Length-1]=='\\')value=value.Substring(0,value.Length-1);
-            if(value.IndexOf("\\\n",StringComparison.Ordinal)>=0)value=value.Replace("\\\n","\n");
-        }
-        int at=0,p=0,index=0;var matches=token.Matches(value);var html=InlineHtml.Parse(value);
-        while(p<value.Length){
-            while(index<matches.Count&&matches[index].Index<p)index++; // a match inside a link, image or span is read again by the recursion
-            bool image;int labelStart,labelEnd,addressStart,addressEnd,end;
-            // Inline math "$x$" (the live preview's rules, MathRender.InlineEnd): a vector picture on the
-            // text baseline. The span is skipped whole, so "_" and "*" inside a formula are never emphasis.
-            // "$$" is never inline, and a formula that does not parse stays as typed.
-            if(value[p]=='$'){
-                if(p+1<value.Length&&value[p+1]=='$'){p+=2;continue;}
-                int mathBudget=value.Length*4+16,mathClose=MathRender.InlineEnd(value,p,ref mathBudget);
-                if(mathClose>p+1&&AddMathPicture(dest,value,at,p,mathClose,size,dark)){at=mathClose+1;p=at;continue;}
+    static void Inline(InlineCollection dest,string value,double size,bool dark,string file,string imageLabel,int depth,bool insideLink=false,int limit=MarkdownLivePreview.ParseLimit){
+        if(depth>12){dest.Add(new Run(MarkdownPlainText.NormalizeInlineText(value)));return;}
+        if(depth==0&&value.IndexOf("\\\n",StringComparison.Ordinal)>=0)value=value.Replace("\\\n","\n");
+        string[] lines=MarkdownPlainText.SplitLongInlineLines(value,limit);
+        if(lines!=null){
+            for(int i=0;i<lines.Length;i++){
+                if(i>0)dest.Add(new Run("\n"));
+                Inline(dest,lines[i],size,dark,file,imageLabel,depth+1,insideLink,limit);
             }
-            if(LinkAt(value,p,out image,out labelStart,out labelEnd,out addressStart,out addressEnd,out end)){
-                if(p>at)dest.Add(new Run(RestoreEscapes(MarkdownPlainText.DecodeEntities(value.Substring(at,p-at)))));
-                string address,title;TargetParts(value,addressStart,addressEnd,out address,out title);
-                if(image)AddImage(dest,value,p,end,value.Substring(labelStart,labelEnd-labelStart),address,file,imageLabel);
-                else AddLink(dest,value.Substring(labelStart,labelEnd-labelStart),address,size,dark,file,imageLabel,depth);
-                at=end;p=end;continue;
-            }
-            if(value[p]=='<'){
-                InlineHtml.Tag tag;
-                if(html.TryGetValue(p,out tag)){
-                    if(p>at)dest.Add(new Run(RestoreEscapes(MarkdownPlainText.DecodeEntities(value.Substring(at,p-at)))));
-                    AddHtml(dest,value,tag,html,size,dark,file,imageLabel,depth);
-                    at=tag.CloseEnd;p=at;continue;
+            return;
+        }
+        int at=0;Dictionary<int,InlineHtml.Tag> html=null;
+        foreach(var m in MarkdownLivePreview.InlineTokens(value,limit:limit)){
+            if(m.Start<at)continue;
+            if(m.Kind==MarkdownLivePreview.InlineTokenKind.Reference||m.Kind==MarkdownLivePreview.InlineTokenKind.HtmlLiteral||
+                m.Kind==MarkdownLivePreview.InlineTokenKind.Footnote&&(insideLink||referenceContext==null||
+                !referenceContext.Notes.ContainsKey(RestoreEscapes(value.Substring(m.BodyStart,m.BodyEnd-m.BodyStart)))))continue;
+            AddInlineText(dest,value,at,m.Start);
+            switch(m.Kind){
+                case MarkdownLivePreview.InlineTokenKind.Html:
+                    if(m.Tag==null)dest.Add(new LineBreak());
+                    else{
+                        if(m.Tag.Name=="picture"&&html==null)html=InlineHtml.Parse(value);
+                        AddHtml(dest,value,m.Tag,html,size,dark,file,imageLabel,depth,insideLink,limit);
+                    }
+                    break;
+                case MarkdownLivePreview.InlineTokenKind.HtmlComment:break;
+                case MarkdownLivePreview.InlineTokenKind.Math:
+                    if(!AddMathPicture(dest,value,m,size,dark))dest.Add(new Run(RestoreCodeEscapes(value.Substring(m.Start,m.End-m.Start))));
+                    break;
+                case MarkdownLivePreview.InlineTokenKind.Code:
+                    dest.Add(new Run(RestoreCodeEscapes(value.Substring(m.BodyStart,m.BodyEnd-m.BodyStart))){FontFamily=InlineCodeFont(referenceContext==null?"Malgun Gothic":referenceContext.Family),Background=Brushes.Transparent});
+                    break;
+                case MarkdownLivePreview.InlineTokenKind.Footnote:{
+                    string id=RestoreEscapes(value.Substring(m.BodyStart,m.BodyEnd-m.BodyStart));
+                    AddLink(dest,NoteNumber(id).ToString(System.Globalization.CultureInfo.InvariantCulture),"#mdnote-footnote-"+Uri.EscapeDataString(id),size,dark,file,imageLabel,depth,false,limit);
+                    break;
                 }
-                InlineHtml.Tag literal=InlineHtml.Read(value,p);
-                if(literal!=null){p=literal.End;continue;}
-                // An HTML comment that closes on this same line is markup and hides, exactly as in
-                // the live view; one that spans lines is not tracked here and stays literal.
-                int comment=MarkdownPlainText.CommentEnd(value,p);
-                if(comment>p){
-                    if(p>at)dest.Add(new Run(RestoreEscapes(MarkdownPlainText.DecodeEntities(value.Substring(at,p-at)))));
-                    at=comment;p=comment;continue;
+                case MarkdownLivePreview.InlineTokenKind.Link:
+                case MarkdownLivePreview.InlineTokenKind.Image:{
+                    string content=value.Substring(m.BodyStart,m.BodyEnd-m.BodyStart),address,title;
+                    MarkdownPlainText.TargetParts(value,m.TargetStart,m.TargetEnd,out address,out title);
+                    if(m.Kind==MarkdownLivePreview.InlineTokenKind.Image)AddImage(dest,value,m.Start,m.End,content,address,file,imageLabel);
+                    else AddLink(dest,content,address,size,dark,file,imageLabel,depth,insideLink,limit);
+                    break;
                 }
-                // A CommonMark angle autolink (<https://…>, <mailto:…>, <a@b.c>) is a link without
-                // its brackets; a bare email address opens as a mail link.
-                int autolink=MarkdownPlainText.AutolinkEnd(value,p);
-                if(autolink>p){
-                    if(p>at)dest.Add(new Run(RestoreEscapes(MarkdownPlainText.DecodeEntities(value.Substring(at,p-at)))));
-                    string target=value.Substring(p+1,autolink-p-2);
+                case MarkdownLivePreview.InlineTokenKind.Autolink:{
+                    string target=value.Substring(m.BodyStart,m.BodyEnd-m.BodyStart);
                     string url=RestoreCodeEscapes(target.IndexOf(':')<0?"mailto:"+target:target);
-                    var link=new Hyperlink {Foreground=dark?Brush(120,180,255):Brush(37,99,210),Tag=url,ToolTip=url};
-                    link.Inlines.Add(new Run(RestoreCodeEscapes(target)));
-                    dest.Add(link);
-                    at=autolink;p=autolink;continue;
+                    var run=new Run(RestoreCodeEscapes(target));
+                    if(insideLink)dest.Add(run);
+                    else{
+                        var link=new Hyperlink {Foreground=dark?Brush(120,180,255):Brush(37,99,210),Tag=url,ToolTip=url};
+                        SetRichCopyNavigateUri(link,url);link.Inlines.Add(run);dest.Add(link);
+                    }
+                    break;
                 }
+                case MarkdownLivePreview.InlineTokenKind.Strong:
+                case MarkdownLivePreview.InlineTokenKind.Emphasis:
+                case MarkdownLivePreview.InlineTokenKind.Highlight:
+                case MarkdownLivePreview.InlineTokenKind.Strike:{
+                    Span span;
+                    if(m.Kind==MarkdownLivePreview.InlineTokenKind.Strong)span=new Bold {FontWeight=FontWeights.ExtraBold};
+                    else if(m.Kind==MarkdownLivePreview.InlineTokenKind.Emphasis)span=new Italic();
+                    else span=new Span();
+                    if(m.Kind==MarkdownLivePreview.InlineTokenKind.Highlight)span.Background=HighlightBrush(dark);
+                    Inline(span.Inlines,value.Substring(m.BodyStart,m.BodyEnd-m.BodyStart),size,dark,file,imageLabel,depth+1,insideLink,limit);
+                    if(m.Kind==MarkdownLivePreview.InlineTokenKind.Strike)StrikeRuns(span.Inlines);
+                    dest.Add(span);
+                    break;
+                }
+                default:AddInlineText(dest,value,m.Start,m.End);break;
             }
-            if(index>=matches.Count){p++;continue;}
-            Match m=matches[index];
-            if(m.Index>p){p++;continue;}
-            if(m.Index>at)dest.Add(new Run(RestoreEscapes(MarkdownPlainText.DecodeEntities(value.Substring(at,m.Index-at)))));at=m.Index+m.Length;
-            if(m.Groups[1].Success||m.Groups[3].Success){var span=new Span();string attrs=m.Groups[1].Success?m.Groups[1].Value:m.Groups[3].Value;string content=m.Groups[1].Success?m.Groups[2].Value:m.Groups[4].Value;
-                string tag=m.Groups[1].Success?"span":"font";int nesting=1;foreach(Match closing in Regex.Matches(value.Substring(m.Index+attrs.Length),@"</?"+tag+@"\b[^>]*>",RegexOptions.IgnoreCase)){if(closing.Value.StartsWith("</"))nesting--;else nesting++;if(nesting==0){int closeAt=m.Index+attrs.Length+closing.Index;content=value.Substring(m.Index+attrs.Length,closeAt-m.Index-attrs.Length);at=closeAt+closing.Length;break;}}
-                var color=Regex.Match(attrs,@"(?:color\s*:\s*|\bcolor\s*=\s*[""']?)(#[a-fA-F0-9]{3,8}\b|[a-zA-Z]+)");
-                if(color.Success){try{span.Foreground=new SolidColorBrush((Color)ColorConverter.ConvertFromString(color.Groups[1].Value));}catch{}}
-                var fs=Regex.Match(attrs,@"font-size\s*:\s*(\d+(?:\.\d+)?)\s*(px|pt|em|%)?",RegexOptions.IgnoreCase);
-                if(fs.Success){double n;if(Double.TryParse(fs.Groups[1].Value,System.Globalization.NumberStyles.Float,System.Globalization.CultureInfo.InvariantCulture,out n)){string unit=fs.Groups[2].Value.ToLowerInvariant();span.FontSize=Math.Max(6,Math.Min(120,unit=="em"?n*size:unit=="%"?n*size/100:unit=="pt"?n*96/72:n));}}
-                Inline(span.Inlines,content,size,dark,file,imageLabel,depth+1);dest.Add(span);
-            } else if(m.Groups[5].Success){dest.Add(new Run(RestoreCodeEscapes(UnpadCode(m.Groups[5].Value))){FontFamily=InlineCodeFont(referenceContext==null?"Malgun Gothic":referenceContext.Family),Background=Brushes.Transparent});}
-            else if(m.Groups[6].Success||m.Groups[7].Success){var b=new Bold {FontWeight=FontWeights.ExtraBold};Inline(b.Inlines,m.Groups[6].Success?m.Groups[6].Value:m.Groups[7].Value,size,dark,file,imageLabel,depth+1);dest.Add(b);}
-            else if(m.Groups[8].Success){var s=new Span();Inline(s.Inlines,m.Groups[8].Value,size,dark,file,imageLabel,depth+1);StrikeRuns(s.Inlines);dest.Add(s);}
-            else if(m.Groups[11].Success){var s=new Span {Background=HighlightBrush(dark)};Inline(s.Inlines,m.Groups[11].Value,size,dark,file,imageLabel,depth+1);dest.Add(s);}
-            else if(m.Groups[9].Success||m.Groups[10].Success){var s=new Italic();Inline(s.Inlines,m.Groups[9].Success?m.Groups[9].Value:m.Groups[10].Value,size,dark,file,imageLabel,depth+1);dest.Add(s);}
-            else dest.Add(new LineBreak());
-            p=at;
-        }if(at<value.Length)dest.Add(new Run(RestoreEscapes(MarkdownPlainText.DecodeEntities(value.Substring(at)))));
+            at=m.End;
+        }
+        AddInlineText(dest,value,at,value.Length);
     }
-    static void AddHtml(InlineCollection dest,string value,InlineHtml.Tag tag,Dictionary<int,InlineHtml.Tag> html,double size,bool dark,string file,string imageLabel,int depth){
+    static void AddInlineText(InlineCollection dest,string value,int start,int end){
+        if(end>start)dest.Add(new Run(MarkdownPlainText.NormalizeInlineText(value.Substring(start,end-start))));
+    }
+    static void AddHtml(InlineCollection dest,string value,InlineHtml.Tag tag,Dictionary<int,InlineHtml.Tag> html,double size,bool dark,string file,string imageLabel,int depth,bool insideLink,int limit){
         string name=tag.Name;
         if(name=="picture"){
             InlineHtml.Tag image=InlineHtml.PictureImage(html,tag);
-            if(image!=null)AddHtml(dest,value,image,html,size,dark,file,imageLabel,depth);
-            else dest.Add(new Run(RestoreEscapes(value.Substring(tag.Start,tag.CloseEnd-tag.Start))));
+            if(image!=null)AddHtml(dest,value,image,html,size,dark,file,imageLabel,depth,insideLink,limit);
+            else dest.Add(new Run(RestoreEscapes(MarkdownPlainText.EmojiText(value.Substring(tag.Start,tag.CloseEnd-tag.Start)))));
             return;
         }
         if(name=="img"){
@@ -759,7 +963,7 @@ public static partial class Markdown {
         if(name=="br"){dest.Add(new LineBreak());return;}
         if(name=="wbr"){dest.Add(new Run("​"));return;}
         string content=value.Substring(tag.End,tag.CloseStart-tag.End);
-        if(name=="a"){AddLink(dest,content,InlineHtml.Attribute(value,tag,"href"),size,dark,file,imageLabel,depth);return;}
+        if(name=="a"){AddLink(dest,content,InlineHtml.Attribute(value,tag,"href"),size,dark,file,imageLabel,depth,insideLink,limit);return;}
         var span=new Span{Tag="html:"+name};double childSize=size;
         MarkdownLivePreview.Style style=MarkdownLivePreview.HtmlStyle(name);
         if((style&MarkdownLivePreview.Style.Bold)!=0)span.FontWeight=FontWeights.ExtraBold;
@@ -770,7 +974,7 @@ public static partial class Markdown {
         if(name=="small"){childSize=size*.85;span.FontSize=childSize;}
         if(name=="u"||name=="ins")span.TextDecorations=TextDecorations.Underline;
         if(name=="abbr"||name=="dfn"||name=="time"){
-            span.ToolTip=InlineHtml.Attribute(value,tag,name=="time"?"datetime":"title");
+            span.ToolTip=RestoreEscapes(InlineHtml.Attribute(value,tag,name=="time"?"datetime":"title"));
             if(name!="time"){
                 var pen=new Pen(MutedInk(dark),1){DashStyle=DashStyles.Dot};pen.Freeze();
                 var decorations=new TextDecorationCollection();decorations.Add(new TextDecoration(TextDecorationLocation.Underline,pen,0,TextDecorationUnit.FontRecommended,TextDecorationUnit.Pixel));
@@ -778,16 +982,16 @@ public static partial class Markdown {
             }
         }
         if(name=="span"||name=="font"){
-            string attrs=value.Substring(tag.Start,tag.End-tag.Start);
+            string attrs=InlineHtml.StyleSource(value,tag);
             var color=Regex.Match(attrs,@"(?:color\s*:\s*|\bcolor\s*=\s*[""']?)(#[a-fA-F0-9]{3,8}\b|[a-zA-Z]+)");
             if(color.Success){try{span.Foreground=new SolidColorBrush((Color)ColorConverter.ConvertFromString(color.Groups[1].Value));}catch{}}
-            var fs=Regex.Match(attrs,@"font-size\s*:\s*(\d+(?:\.\d+)?)\s*(px|pt|em|%)?",RegexOptions.IgnoreCase);
-            double n;if(fs.Success&&Double.TryParse(fs.Groups[1].Value,System.Globalization.NumberStyles.Float,System.Globalization.CultureInfo.InvariantCulture,out n)){
-                string unit=fs.Groups[2].Value.ToLowerInvariant();childSize=Math.Max(6,Math.Min(120,unit=="em"?n*size:unit=="%"?n*size/100:unit=="pt"?n*96/72:n));span.FontSize=childSize;
-            }
+            double px,em;
+            if(InlineHtml.TryFontSize(attrs,out px,out em)){childSize=em>0?InlineHtml.SpanFontPixels(em*size):px;span.FontSize=childSize;}
         }
-        if(InlineHtml.Code(name))span.Inlines.Add(new Run(RestoreEscapes(MarkdownPlainText.DecodeEntities(content))));
-        else Inline(span.Inlines,content,childSize,dark,file,imageLabel,depth+1);
+        if(InlineHtml.Code(name)||name=="pre"){
+            if(name=="pre")span.FontFamily=InlineCodeFont(referenceContext==null?"Malgun Gothic":referenceContext.Family);
+            span.Inlines.Add(new Run(MarkdownPlainText.HtmlCodeText(content,name)));
+        }else Inline(span.Inlines,content,childSize,dark,file,imageLabel,depth+1,insideLink,limit);
         if((style&MarkdownLivePreview.Style.Strike)!=0)StrikeRuns(span.Inlines);
         if(name=="q"){if(span.Inlines.FirstInline==null)span.Inlines.Add(new Run("“"));else span.Inlines.InsertBefore(span.Inlines.FirstInline,new Run("“"));span.Inlines.Add(new Run("”"));}
         if(name=="kbd"){
@@ -798,114 +1002,100 @@ public static partial class Markdown {
         }
         dest.Add(span);
     }
-    // A link "[label](target)" or image "![alt](target)" at p. The closing ")" comes from
-    // MarkdownPlainText.TargetEnd, the TXT renderer's and the live preview's scan: a balanced
-    // parenthesis in the path, an <angle> destination and a quoted title are all understood, so
-    // "[w](https://x/A_(b))" keeps its path and "![a](img_(1).png "t")" hides the title.
-    static bool LinkAt(string value,int p,out bool image,out int labelStart,out int labelEnd,out int addressStart,out int addressEnd,out int end){
-        image=false;labelStart=0;labelEnd=0;addressStart=0;addressEnd=0;end=0;
-        char c=value[p];
-        if(c=='!'){if(p+1>=value.Length||value[p+1]!='[')return false;image=true;}
-        else if(c!='[')return false;
-        int bracket=image?p+1:p;
-        int close=value.IndexOf(']',bracket+1);
-        if(close<0||close+1>=value.Length||value[close+1]!='(')return false;
-        if(!image&&close<=p+1)return false; // a link label needs one character
-        int url=MarkdownPlainText.TargetEnd(value,close+2);
-        if(url<=close+2)return false; // "[]()" is text, the same rule the TXT renderer reads
-        labelStart=bracket+1;labelEnd=close;addressStart=close+2;addressEnd=url;end=url+1;
-        return true;
+    static void SetRichCopyNavigateUri(Hyperlink link,string url){
+        Uri uri;if(RichCopy&&Uri.TryCreate(url,UriKind.Absolute,out uri)&&(uri.Scheme==Uri.UriSchemeHttp||uri.Scheme==Uri.UriSchemeHttps||uri.Scheme==Uri.UriSchemeMailto))link.NavigateUri=uri;
     }
-    // "(dest)" or "(dest \"title\")": the title is not part of the URL (Hyperlink.Tag) or of the
-    // image path; an <angle> destination may hold spaces.
-    static void TargetParts(string value,int start,int stop,out string address,out string title){
-        address="";title="";
-        int at=start;
-        while(at<stop&&Char.IsWhiteSpace(value[at]))at++;
-        bool angle=false;
-        if(at<stop&&value[at]=='<'){
-            int gt=value.IndexOf('>',at+1);
-            // Only a closed <...> followed by whitespace, the title or the end is a destination;
-            // "<u>v" would otherwise lose its tail.
-            if(gt>at&&gt<stop&&(gt+1==stop||Char.IsWhiteSpace(value[gt+1]))){address=value.Substring(at+1,gt-at-1);at=gt+1;angle=true;}
+    static void AddLink(InlineCollection dest,string label,string address,double size,bool dark,string file,string imageLabel,int depth,bool insideLink,int limit){
+        if(insideLink||address.Length==0){Inline(dest,label,size,dark,file,imageLabel,depth+1,insideLink,limit);return;}
+        string url=RestoreCodeEscapes(address);bool footnote=url.StartsWith("#mdnote-footnote-");var link=new Hyperlink{Foreground=footnote?AccentInk(dark):(dark?Brush(120,180,255):Brush(37,99,210))};if(footnote)link.Inlines.Add(new Run(label){FontSize=size*.75,BaselineAlignment=BaselineAlignment.Superscript});else Inline(link.Inlines,label,size,dark,file,imageLabel,depth+1,true,limit);link.Tag=url;if(footnote)link.Resources["FootnoteId"]=Uri.UnescapeDataString(url.Substring(17));link.ToolTip=url;
+        if(!footnote)SetRichCopyNavigateUri(link,url);
+        dest.Add(link);
+    }
+    internal sealed class PrintImageBatch {
+        readonly List<PrintImage> images=new List<PrintImage>();
+        internal bool HasPending {get{foreach(var image in images)if(!image.Completion.Task.IsCompleted)return true;return false;}}
+        internal System.Threading.Tasks.Task WaitTask(){var tasks=new List<System.Threading.Tasks.Task>();foreach(var image in images)tasks.Add(image.Completion.Task);return System.Threading.Tasks.Task.WhenAll(tasks);}
+        internal void Add(InlineCollection dest,InlineUIContainer container,BitmapImage bitmap,string alt,string raw,string label,double width,double height){images.Add(new PrintImage(dest,container,bitmap,alt,raw,label,width,height));}
+        internal void Finish(bool apply){foreach(var image in images)image.Finish(apply);images.Clear();}
+    }
+    sealed class PrintImage {
+        readonly InlineCollection dest;readonly InlineUIContainer container;readonly BitmapImage bitmap;
+        readonly string alt,raw,label;readonly double width,height;
+        internal readonly System.Threading.Tasks.TaskCompletionSource<bool> Completion=new System.Threading.Tasks.TaskCompletionSource<bool>(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
+        bool failed;
+        internal PrintImage(InlineCollection dest,InlineUIContainer container,BitmapImage bitmap,string alt,string raw,string label,double width,double height){
+            this.dest=dest;this.container=container;this.bitmap=bitmap;this.alt=alt;this.raw=raw;this.label=label;this.width=width;this.height=height;
+            if(bitmap.IsDownloading){bitmap.DownloadCompleted+=Downloaded;bitmap.DownloadFailed+=Failed;bitmap.DecodeFailed+=Failed;}
+            else Completion.TrySetResult(true);
         }
-        if(!angle){
-            int tokenEnd=at;
-            while(tokenEnd<stop&&!Char.IsWhiteSpace(value[tokenEnd]))tokenEnd++;
-            address=value.Substring(at,tokenEnd-at);
-            at=tokenEnd;
-        }
-        while(at<stop&&Char.IsWhiteSpace(value[at]))at++;
-        if(at<stop&&(value[at]=='"'||value[at]=='\'')){
-            char quote=value[at];
-            int close=value.IndexOf(quote,at+1);
-            if(close>at&&close<stop)title=value.Substring(at+1,close-at-1);
+        void Downloaded(object sender,EventArgs e){Completion.TrySetResult(true);}
+        void Failed(object sender,ExceptionEventArgs e){failed=true;Completion.TrySetResult(false);}
+        internal void Finish(bool apply){
+            bitmap.DownloadCompleted-=Downloaded;bitmap.DownloadFailed-=Failed;bitmap.DecodeFailed-=Failed;
+            if(!apply)return;
+            try{
+                if(failed||!Completion.Task.IsCompleted||bitmap.IsDownloading||bitmap.Width<=0||bitmap.Height<=0)throw new IOException("Image unavailable");
+                SizeImage((Image)container.Child,bitmap,width,height);
+            }catch{
+                dest.InsertBefore(container,MissingImage(alt,raw,label));dest.Remove(container);container.Child=null;
+            }
         }
     }
-    // The link Run of the old regex branch, now from LinkAt: a footnote reference keeps its
-    // superscript number, every other link reads its label as inline text.
-    static void AddLink(InlineCollection dest,string label,string address,double size,bool dark,string file,string imageLabel,int depth){
-        string url=RestoreCodeEscapes(address);bool footnote=url.StartsWith("#mdnote-footnote-");var link=new Hyperlink{Foreground=footnote?AccentInk(dark):(dark?Brush(120,180,255):Brush(37,99,210))};if(footnote)link.Inlines.Add(new Run(label){FontSize=size*.75,BaselineAlignment=BaselineAlignment.Superscript});else Inline(link.Inlines,label,size,dark,file,imageLabel,depth+1);link.Tag=url;if(footnote)link.Resources["FootnoteId"]=Uri.UnescapeDataString(url.Substring(17));link.ToolTip=url;dest.Add(link);
+    static Run MissingImage(string alt,string raw,string imageLabel){return new Run(MarkdownPlainText.EmojiText(imageLabel??"[이미지: ")+RestoreEscapes(MarkdownPlainText.EmojiText(alt))+"]"){Foreground=Brush(130,140,155),Tag="image:"+RestoreCodeEscapes(raw)};}
+    static void SizeImage(Image image,BitmapSource bitmap,double requestedWidth,double requestedHeight){
+        image.Width=bitmap.Width;
+        if((requestedWidth>0||requestedHeight>0)&&bitmap.Width>0&&bitmap.Height>0){double w,h;InlineHtml.ImageSize(bitmap.Width,bitmap.Height,requestedWidth,requestedHeight,700,out w,out h);image.Width=w;image.Height=h;image.Stretch=Stretch.Fill;image.StretchDirection=System.Windows.Controls.StretchDirection.Both;}
     }
-    // The image Run of the old regex branch: the path is the target without its title, so
-    // "![a](img_(1).png "t")" opens "img_(1).png"; a failed load keeps the "[이미지: alt]" Run.
-    // The reference percent-encodes '#', '?' and '%' (MarkdownCommands.ImageReference), and the
-    // decoded path is escaped again for the Uri, so a name holding them opens under its own name.
     static void AddImage(InlineCollection dest,string value,int start,int end,string alt,string address,string file,string imageLabel,double requestedWidth=0,double requestedHeight=0){
         string raw=value.Substring(start,end-start);
-        try{string location=Uri.UnescapeDataString(RestoreCodeEscapes(address));Uri uri=ImageUri(location,file);if(!uri.IsFile&&uri.Scheme!="https"&&uri.Scheme!="http")throw new IOException("Unsupported image URI");var bitmap=new BitmapImage();bitmap.BeginInit();bitmap.CacheOption=uri.IsFile?BitmapCacheOption.OnLoad:BitmapCacheOption.Default;bitmap.UriSource=uri;bitmap.DecodePixelWidth=ImageDecodeWidth(uri);bitmap.EndInit();var image=new Image {Source=bitmap,Width=bitmap.Width,Stretch=Stretch.Uniform,StretchDirection=System.Windows.Controls.StretchDirection.DownOnly,MaxWidth=700,MaxHeight=700,ToolTip=RestoreEscapes(alt)};if((requestedWidth>0||requestedHeight>0)&&bitmap.Width>0&&bitmap.Height>0){double w,h;InlineHtml.ImageSize(bitmap.Width,bitmap.Height,requestedWidth,requestedHeight,700,out w,out h);image.Width=w;image.Height=h;image.Stretch=Stretch.Fill;image.StretchDirection=System.Windows.Controls.StretchDirection.Both;}/* No RichTextBox surface exists in this build (InlineCodeBackground.cs:5), so the old ActualWidth FindAncestor binding never resolved and MaxWidth came back as no limit. 700 is the width a surface without a page gets (the RTF copy); the print path binds MaxWidth to the page's printable column in InlineCodeBackground.RestorePrintBackground. */dest.Add(new InlineUIContainer(image){Tag="image:"+RestoreCodeEscapes(raw)});}
-        catch{dest.Add(new Run((imageLabel??"[이미지: ")+RestoreEscapes(alt)+"]"){Foreground=Brush(130,140,155),Tag="image:"+RestoreCodeEscapes(raw)});}
+        try{
+            Uri uri=ImageUri(RestoreCodeEscapes(address),file);if(uri==null)throw new IOException("Unsupported image URI");
+            BitmapSource bitmap;BitmapImage remote=null;
+            if(uri.IsFile)bitmap=MarkdownLivePreview.DecodeImageFileWithExif(uri.LocalPath,ImageDecodeWidth(uri));
+            else{remote=new BitmapImage();remote.BeginInit();remote.CacheOption=BitmapCacheOption.Default;remote.UriSource=uri;remote.DecodePixelWidth=ImageDecodeWidth(uri);remote.EndInit();bitmap=remote;}
+            var image=new Image {Source=bitmap,Stretch=Stretch.Uniform,StretchDirection=System.Windows.Controls.StretchDirection.DownOnly,MaxWidth=700,MaxHeight=700,ToolTip=RestoreEscapes(alt)};
+            var container=new InlineUIContainer(image){Tag="image:"+RestoreCodeEscapes(raw)};
+            bool pendingPrint=remote!=null&&printParseImages!=null&&!RichCopy&&(uri.Scheme==Uri.UriSchemeHttp||uri.Scheme==Uri.UriSchemeHttps);
+            if(pendingPrint){dest.Add(container);printParseImages.Add(dest,container,remote,alt,raw,imageLabel,requestedWidth,requestedHeight);}
+            else{SizeImage(image,bitmap,requestedWidth,requestedHeight);dest.Add(container);}
+        }catch{dest.Add(MissingImage(alt,raw,imageLabel));}
     }
-    // The image target as a Uri: an http(s) address downloads, every other target is a file path
-    // relative to the document's folder (an absolute one keeps its drive). A '#' or a '?' in a
-    // local path starts a fragment or a query for the Uri class and a lone '%' is an invalid
-    // escape, so LocalImageUri escapes them once more; Uri.LocalPath decodes them back, and the
-    // bitmap then opens the file under the name it really has (a#b.png, 50%.png).
     static Uri ImageUri(string location,string file){
-        Uri uri;
-        if(Uri.TryCreate(location,UriKind.Absolute,out uri)){
-            if(uri.Scheme=="https"||uri.Scheme=="http")return uri;
-            if(!uri.IsFile)throw new IOException("Unsupported image URI");
-            return LocalImageUri(uri.LocalPath);
-        }
-        if(String.IsNullOrEmpty(file))throw new IOException("Save document first");
-        return LocalImageUri(Path.GetFullPath(Path.Combine(Path.GetDirectoryName(file),location)));
+        return MarkdownCommands.ResolveImageUri(location,MarkdownLivePreview.DocumentBaseFolder(file));
     }
-    internal static Uri LocalImageUri(string fullPath){
-        // new Uri(path) keeps "%23" literally in LocalPath; UriBuilder escapes # % ? and round-trips them.
-        if(fullPath.IndexOfAny(new[]{'#','%','?'})<0||fullPath.StartsWith(@"\\"))return new Uri(fullPath,UriKind.Absolute);
-        UriBuilder builder=new UriBuilder();builder.Scheme=Uri.UriSchemeFile;builder.Host="";builder.Path=fullPath;return builder.Uri;
-    }
-    // CommonMark code-span padding: one leading and one trailing space hide when both are there and
-    // the content is not all spaces, the live view's inline rule. MarkdownPlainText calls this same
-    // helper, so print and TXT read one rule.
     internal static string UnpadCode(string value){return value.Length>=2&&value.StartsWith(" ")&&value.EndsWith(" ")&&value.Trim(' ').Length>0?value.Substring(1,value.Length-2):value;}
     static void StrikeRuns(InlineCollection inlines){foreach(Inline inline in inlines){if(inline is Run)inline.TextDecorations=TextDecorations.Strikethrough;else if(inline is Span)StrikeRuns(((Span)inline).Inlines);}}
-    // The ==highlight== background, the same pair the live preview's Palette carries (light #FFF1A8,
-    // dark #6B5A1A): text keeps its colour, only the box behind it changes.
     static Brush HighlightBrush(bool dark){return dark?Brush(107,90,26):Brush(255,241,168);}
     static Brush MutedInk(bool dark){return dark?Brush(173,180,190):Brush(104,112,120);}
     static Brush AccentInk(bool dark){return dark?Brush(120,180,255):Brush(37,99,210);}
-    // Set by --link-probe so a simulated click never opens a browser.
+    internal static string LinkedDocumentPath(string url,string file,out string fragment){
+        string suffix;bool windowsPath;
+        string target=MarkdownCommands.LocalDestinationPath(url,true,out windowsPath,out suffix);
+        int hash=suffix.IndexOf('#');
+        fragment=hash<0?string.Empty:suffix.Substring(hash);
+        if(String.IsNullOrEmpty(target))return null;
+        if(!windowsPath){
+            if(target.IndexOf(':')>=0)return null;
+            string folder=MarkdownLivePreview.DocumentBaseFolder(file);
+            if(String.IsNullOrEmpty(folder))return null;
+            target=Path.Combine(folder,target);
+        }
+        string local=Path.GetFullPath(target);
+        string ext=Path.GetExtension(local).ToLowerInvariant();
+        return ext==".md"||ext==".markdown"||ext==".txt"?local:null;
+    }
+#if PROBES
     internal static Action<string,string> LinkOpener=null;
-    internal static void OpenLink(string url,string file,Func<string,string> translate=null){
-        try{Action<string,string> opener=LinkOpener;if(opener!=null){opener(url,file);return;}if(Program.IsSelfTest)return;Uri uri;if(Uri.TryCreate(url,UriKind.Absolute,out uri)&&(uri.Scheme=="http"||uri.Scheme=="https"||uri.Scheme=="mailto")){Process.Start(new ProcessStartInfo(uri.AbsoluteUri){UseShellExecute=true});return;}
-            if(url.StartsWith("#"))return;
-            if(file==""||Uri.IsWellFormedUriString(url,UriKind.Absolute))return;
-            /* A relative document link may carry a "#heading" fragment ("notes.md#회의", also
-               written with a percent-encoded path or a query). The fragment is not part of the
-               file name: splitting it before the extension test is what lets ".md#회의" open at
-               all, where the old read took the extension "#회의" and answered nothing. */
-            string target=url,fragment=string.Empty;
-            int hash=target.IndexOf('#');
-            if(hash>=0){fragment=target.Substring(hash);target=target.Substring(0,hash);}
-            int query=target.IndexOf('?');
-            if(query>=0)target=target.Substring(0,query);
-            if(target.Length==0)return;
-            string local=System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Path.GetDirectoryName(file),Uri.UnescapeDataString(target)));
-            string ext=System.IO.Path.GetExtension(local).ToLowerInvariant();
-            if(ext==".md"||ext==".markdown"||ext==".txt")MainWindow.OpenLinkedDocument(local,fragment);
-        }catch(Exception ex){string message=translate==null?"링크를 열 수 없습니다.\n":translate("링크를 열 수 없습니다.\n");MessageBox.Show(message+ex.Message,"MDNote");}
+#endif
+    internal static void OpenLink(string url,string file,Func<string,string> translate,Action<string> showNotice,MainWindow origin=null){
+        try{
+#if PROBES
+            Action<string,string> opener=LinkOpener;if(opener!=null){opener(url,file);return;}
+#endif
+            if(Program.IsSelfTest)return;Uri uri;if(Uri.TryCreate(url,UriKind.Absolute,out uri)&&(uri.Scheme=="http"||uri.Scheme=="https"||uri.Scheme=="mailto")){Process.Start(new ProcessStartInfo(uri.AbsoluteUri){UseShellExecute=true});return;}
+            string fragment,local=LinkedDocumentPath(url,file,out fragment);
+            if(local!=null)MainWindow.OpenLinkedDocument(local,fragment,origin);
+        }catch(Exception ex){string message=translate==null?"링크를 열 수 없습니다.\n":translate("링크를 열 수 없습니다.\n");if(showNotice!=null)showNotice(message+ex.Message);else MessageBox.Show(message+ex.Message,"MDNote");}
     }
 }
 public partial class MainWindow {
@@ -918,8 +1108,6 @@ public partial class MainWindow {
         if(!window.IsVisible){if(owner==null)return;window.Show();}window.Activate();
         IntPtr handle=new System.Windows.Interop.WindowInteropHelper(window).Handle;
         if(handle==IntPtr.Zero)return;
-        // A taskbar close is deferred out of WM_SYSCOMMAND. Re-raise the actual owner/dialog,
-        // not ActiveWindow (which may be a different MDNote window), without leaving it topmost.
         if(!window.Topmost){SetWindowPos(handle,new IntPtr(-1),0,0,0,0,0x43);SetWindowPos(handle,new IntPtr(-2),0,0,0,0,0x43);}
         BringWindowToTop(handle);SetForegroundWindow(handle);window.Activate();
     }
@@ -936,70 +1124,122 @@ public partial class MainWindow {
     void ShowSaveConfirmation(Window dialog){
         var previous=saveConfirmationDialog;saveConfirmationDialog=dialog;
         EventHandler ready=delegate{ForegroundSaveWindow(dialog);};dialog.ContentRendered+=ready;
-        // K3: a close queued while this prompt was open is processed once the prompt is answered.
-        try{PrepareSaveOwner();dialog.ShowDialog();}finally{dialog.ContentRendered-=ready;saveConfirmationDialog=previous;ResumeDeferredCloses();}
+        try{PrepareSaveOwner();dialog.ShowDialog();}finally{dialog.ContentRendered-=ready;saveConfirmationDialog=previous;if(saveConfirmationDialog==null)NotifyDocumentDialogClosed();}
     }
-    /* A relative document link: a file that a tab or another window already holds is activated
-       exactly like File > Open (user rule A26), and a "#heading" fragment then moves the caret in
-       that document; a file no window holds opens in its own window, and the fragment is applied
-       once the open has finished. */
+#if PROBES
     internal static bool ForceAsyncLinkOpenInProbe;
-    internal static void OpenLinkedDocument(string file,string fragment){
-        MainWindow owner=WindowWithFile(Application.Current,file);
-        if(owner!=null){if(owner.ActivateOpenedFile(file))owner.GoToLinkAnchor(file,fragment);return;}
+#endif
+    static readonly List<long> pendingLinkedReadStarts=new List<long>();
+    static bool HasActivePendingLinkedRead(double maxMs){
+        for(int i=0;i<pendingLinkedReadStarts.Count;i++)if(CloseWaitMilliseconds(pendingLinkedReadStarts[i])<maxMs)return true;
+        return false;
+    }
+    internal static void OpenLinkedDocument(string file,string fragment){OpenLinkedDocument(file,fragment,null);}
+    internal static void OpenLinkedDocument(string file,string fragment,MainWindow origin){
+        var app=Application.Current;
+        string full=DiskFile.FullNameOrNull(file);
+        if(app==null||full==null||ActivateLinkedFile(full,fragment,null))return;
+        bool tabOwned=origin!=null&&origin.openInTabs;
+        string folderError=TranslatedText(SavedLanguage(),"폴더는 열 수 없습니다. MDNote는 파일만 열 수 있습니다.");
+#if PROBES
+        if(Program.IsSelfTest&&!ForceAsyncLinkOpenInProbe){CompleteLinkedOpen(full,fragment,ReadOpenCandidate(full,null,folderError,System.Threading.CancellationToken.None),origin,tabOwned);return;}
+#endif
+        long readStarted=0;
+        if(!tabOwned){readStarted=Stopwatch.GetTimestamp();pendingLinkedReadStarts.Add(readStarted);}
+        System.Threading.Tasks.Task.Run(delegate{return ReadOpenCandidate(full,null,folderError,System.Threading.CancellationToken.None);}).ContinueWith(delegate(System.Threading.Tasks.Task<OpenedFile> read){
+            app.Dispatcher.BeginInvoke(DispatcherPriority.Background,new Action(delegate{
+                try{
+                    if(app.Dispatcher.HasShutdownStarted||read.Status!=System.Threading.Tasks.TaskStatus.RanToCompletion)return;
+                    CompleteLinkedOpen(full,fragment,read.Result,origin,tabOwned);
+                }finally{
+                    if(!tabOwned){pendingLinkedReadStarts.Remove(readStarted);ResumeDeferredCloses();}
+                }
+            }));
+        },System.Threading.Tasks.TaskScheduler.Default);
+    }
+    sealed class DeferredLinkedOpen {internal string Full,Fragment;internal OpenedFile Loaded;internal MainWindow Origin;internal bool TabOwned;}
+    static readonly Queue<DeferredLinkedOpen> deferredLinkedOpens=new Queue<DeferredLinkedOpen>();
+    static bool flushingDeferredLinkedOpens;
+    internal static void FlushDeferredLinkedOpens(){
+        if(flushingDeferredLinkedOpens||deferredLinkedOpens.Count==0)return;
+        var app=Application.Current;
+        if(HasOpenDocumentDialog(app))return;
+        flushingDeferredLinkedOpens=true;
+        try{
+            while(deferredLinkedOpens.Count>0&&!HasOpenDocumentDialog(app)){
+                var item=deferredLinkedOpens.Dequeue();
+                CompleteLinkedOpen(item.Full,item.Fragment,item.Loaded,item.Origin,item.TabOwned);
+            }
+        }finally{flushingDeferredLinkedOpens=false;}
+    }
+    static void CompleteLinkedOpen(string full,string fragment,OpenedFile loaded,MainWindow origin,bool tabOwned){
+        if(ActivateLinkedFile(full,fragment,loaded.Target))return;
+        if(tabOwned){
+            if(origin==null||origin.placementClosed||!origin.IsLoaded)return;
+            if(origin.IsClosePending()){
+                if(HasOpenDocumentDialog(Application.Current))
+                    deferredLinkedOpens.Enqueue(new DeferredLinkedOpen {Full=full,Fragment=fragment,Loaded=loaded,Origin=origin,TabOwned=true});
+                return;
+            }
+            origin.OpenFileWithAnchor(full,fragment,false,loaded);
+            return;
+        }
+        if(HasOpenDocumentDialog(Application.Current)){
+            deferredLinkedOpens.Enqueue(new DeferredLinkedOpen {Full=full,Fragment=fragment,Loaded=loaded,Origin=origin,TabOwned=false});
+            return;
+        }
         var window=new MainWindow();
-        window.OpenFileWithAnchor(file,fragment,true);
+        window.OpenFileWithAnchor(full,fragment,true,loaded);
         window.Show();
     }
-    /* The open queue's completion reports after the document is applied and laid out, so the jump
-       sees the new text; a self-test open is synchronous and jumps at once. A cancelled or failed
-       open reports false and moves nothing (the queue shows its own error), and closes the freshly
-       created empty window so a broken link never leaves a blank "새 문서" window behind. */
-    internal void OpenFileWithAnchor(string file,string fragment,bool closeOnFailure=false){
-        if(Program.IsSelfTest&&!ForceAsyncLinkOpenInProbe){LoadFile(file);GoToLinkAnchor(file,fragment);return;}
-        var operation=new FileOperation {Name=file};
+    static bool ActivateLinkedFile(string full,string fragment,DiskFile.Target target){
+        var owner=FindFileWindow(Application.Current,full,target);
+        if(owner==null||!owner.ActivateMatchedFile(full,target))return false;
+        owner.GoToLinkAnchor(full,fragment,target);
+        return true;
+    }
+    void OpenFileWithAnchor(string file,string fragment,bool closeOnFailure,OpenedFile loaded){
+        var operation=new FileOperation {Name=file,Prepared=loaded};
         operation.Completion=new System.Threading.Tasks.TaskCompletionSource<bool>(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
         EnqueueFileOperation(operation);
         MainWindow target=this;
         operation.Completion.Task.ContinueWith(delegate(System.Threading.Tasks.Task<bool> task){
             bool opened=false;
-            try{opened=task.Result;}catch(Exception){opened=false;} // a failed open keeps the error the queue already reported
-            target.Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background,new Action(delegate{
-                if(!opened){
-                    if(closeOnFailure&&!target.fileOpenClosed&&!target.placementClosed&&target.documents.Count==1&&target.path==""&&target.IsActiveTextEmpty&&!target.HasSavedBaseline&&!target.recoveredDocument&&!target.HasUnsavedChanges){
-                        target.closeApproved=true;
-                        target.Close();
-                    }
-                    return;
+            try{opened=task.Result;}catch(Exception){opened=false;}
+            var app=Application.Current;
+            var dispatcher=app!=null?app.Dispatcher:target.Dispatcher;
+            if(dispatcher==null||dispatcher.HasShutdownStarted)return;
+            dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background,new Action(delegate{
+                var currentApp=Application.Current;
+                if(currentApp==null||currentApp.Dispatcher.HasShutdownStarted)return;
+                var owner=opened?FindFileWindow(currentApp,file,loaded.Target):null;
+                if(owner!=null)owner.GoToLinkAnchor(file,fragment,loaded.Target);
+                MainWindow blankCandidate=operation.HandoffWindow??(closeOnFailure?target:null);
+                bool closeCandidate=operation.HandoffWindow!=null?(!opened||owner!=blankCandidate):(!opened||owner!=target&&operation.Document==null);
+                if(blankCandidate!=null&&closeCandidate&&!blankCandidate.fileOpenClosed&&!blankCandidate.placementClosed&&blankCandidate.documents.Count==1&&blankCandidate.path==""&&blankCandidate.IsActiveTextEmpty&&!blankCandidate.HasSavedBaseline&&!blankCandidate.recoveredDocument&&!blankCandidate.HasUnsavedChanges){
+                    blankCandidate.closeApproved=true;
+                    blankCandidate.Close();
                 }
-                target.GoToLinkAnchor(file,fragment);
             }));
         },System.Threading.Tasks.TaskScheduler.Default);
     }
-    // A fragment is the live view's own "#heading" rule (OpenLiveAnchor: AnchorRule over the lines
-    // the preview draws as headings). The jump belongs to the document the link named: a tab
-    // switch during the open leaves the caret where the user put it. A TXT document has no
-    // headings, and a preview that is still attaching after the open gets one retry when that
-    // frame settles.
-    internal void GoToLinkAnchor(string file,string fragment){
+    void GoToLinkAnchor(string file,string fragment,DiskFile.Target target){
         if(String.IsNullOrEmpty(fragment))return;
-        TryGoToLinkAnchor(file,fragment,true);
+        if(DeferTabActivation){
+            pendingActivateAnchorFile=file;pendingActivateAnchorFragment=fragment;pendingActivateAnchorTarget=target;
+            return;
+        }
+        TryGoToLinkAnchor(file,fragment,target,true);
     }
-    void TryGoToLinkAnchor(string file,string fragment,bool retry){
-        if(!String.Equals(path,file,StringComparison.OrdinalIgnoreCase))return;
+    void TryGoToLinkAnchor(string file,string fragment,DiskFile.Target target,bool retry){
+        if(activeDocument==null||!TabMatchesFile(activeDocument,file,target))return;
         if(PlainText||source==null||source.Document==null)return;
-        if(LivePreviewAttached){OpenLiveAnchor(fragment);return;}
-        if(!retry)return;
-        Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background,new Action(delegate{TryGoToLinkAnchor(file,fragment,false);}));
+        if(LivePreviewAttached||!LivePreviewWanted||!retry){OpenLiveAnchor(fragment);return;}
+        Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background,new Action(delegate{TryGoToLinkAnchor(file,fragment,target,false);}));
     }
 }
 public static class Program {
     [STAThread] public static int Main(string[] args) {
-        /* 2.4.0 memory study (user 2026-11-09): CPU drawing is the default (32-60 MB less, same typing
-           and scrolling speed); 보기 > GPU 가속 사용 turns hardware drawing back on. MDNOTE_SOFTWARE_RENDER
-           overrides it for benches and probes (1 = software, 0 = hardware); a probe run keeps hardware
-           unless the variable is set (IsSelfTest is not set yet at this point, so the helper recognises
-           the "--" entry points itself). */
         System.Windows.Media.RenderOptions.ProcessRenderMode=ViewPreferences.StartupRenderMode(args);
 #if PROBES
         if(args.Length==2&&args[0]=="--livepreview-spike"){IsSelfTest=false;return LivePreviewSpike.RunWindow(args[1]);}
@@ -1066,6 +1306,7 @@ public static class Program {
         if(args.Length==2&&args[0]=="--indent-width-probe"){IsSelfTest=true;return MainWindow.VerifyIndentWidth(args[1]);}
         if(args.Length==2&&args[0]=="--body-menu-probe"){IsSelfTest=true;return MainWindow.VerifyBodyMenu(args[1]);}
         if(args.Length==2&&args[0]=="--edit-extras-probe"){IsSelfTest=true;return EditExtrasProbe.Run(args[1]);}
+        if(args.Length==2&&args[0]=="--document-stats-probe"){IsSelfTest=true;return MainWindow.VerifyDocumentStats(args[1]);}
         if(args.Length==2&&args[0]=="--line-move-probe"){IsSelfTest=true;return MainWindow.VerifyLineMove(args[1]);}
         if(args.Length==2&&args[0]=="--mermaid-undo-probe"){IsSelfTest=true;return MainWindow.VerifyMermaidUndo(args[1]);}
         if(args.Length==2&&args[0]=="--md2txt-probe"){IsSelfTest=true;return MainWindow.VerifyMarkdownPlainText(args[1]);}
@@ -1088,15 +1329,10 @@ public static class Program {
         if(args.Length>=3&&(args[0]=="--activation-server"||args[0]=="--activation-client"))return DocumentActivation.ActivationTest(args);
         if(args.Length>1&&args[0]=="--benchmark"){IsSelfTest=true;var timer=Stopwatch.StartNew();var benchmarkApp=new Application();var benchmarkWindow=new MainWindow();benchmarkWindow.Show();benchmarkWindow.UpdateLayout();timer.Stop();File.WriteAllText(args[1],"Main-to-first-layout milliseconds: "+timer.ElapsedMilliseconds+"\r\nWorking set bytes: "+Process.GetCurrentProcess().WorkingSet64+"\r\nManaged heap bytes: "+GC.GetTotalMemory(false)+"\r\nPreference writes disabled; blank document; excludes time before managed Main.\r\n");benchmarkWindow.Close();benchmarkApp.Shutdown();return 0;}
 #endif
-        // The hidden probe runner supplies one output folder. Keep the legacy sample + PNG
-        // form, and support that same folder contract without bypassing the hidden desktop.
 #if PROBES
         if(args.Length==2&&args[0]=="--selftest"){Directory.CreateDirectory(args[1]);return SelfTest(new[]{"--selftest",Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"마크다운 작성 예제.md"),Path.Combine(args[1],"selftest.png")});}
         if(args.Length>0&&args[0]=="--selftest")return SelfTest(args);
 #endif
-        /* 이전 세션 계속하기 (Recovery.cs) restores at every launch, with or without a document
-           argument: the argument file then becomes a tab of the first restored window (or selects
-           the restored tab that already holds it). */
         return DocumentActivation.Run(args);
     }
     internal static bool IsSelfTest;
@@ -1107,8 +1343,6 @@ public static class Program {
             string sample=File.ReadAllText(args[1]);
             var doc=Markdown.Parse(sample,16,"Malgun Gothic",Brushes.Black,false,args[1]);
             bool table=false,code=false;foreach(Block b in doc.Blocks){if(b is Table)table=true;if(b.Background!=null)code=true;}if(!table||!code)throw new Exception("Block rendering failed");
-            // Inline rendering is checked on its own fixture: the example document quotes markers
-            // inside inline code, so literal markers in the sample body are not a failed render.
             var inline=Markdown.Parse("**굵게** 그리고 <span style=\"color:#B91C1C\">색</span>",16,"Malgun Gothic",Brushes.Black,false,"");
             string plain=new TextRange(inline.ContentStart,inline.ContentEnd).Text;
             if(!plain.Contains("굵게")||!plain.Contains("색")||plain.Contains("**")||plain.Contains("<span style="))throw new Exception("Inline rendering failed");
@@ -1116,7 +1350,6 @@ public static class Program {
             Markdown.Parse("<span style=\"color:invalid;font-size:999999px\">text</span>\n\n[link](javascript:alert)",16,"Malgun Gothic",Brushes.Black,false,"");
             var window=new MainWindow();window.Width=940;window.Height=900;window.Show();window.UpdateLayout();window.ExportGuideAssets();window.VerifyWorkflow(System.IO.Path.GetDirectoryName(args[2]));window.SamplePath(args[1]);window.SetText(sample);window.UpdateLayout();
             Snapshot(window,args[2]);window.SetMode(true);window.UpdateLayout();Snapshot(window,args[2]+"-edit.png");window.CaptureCode(args[2]+"-code.png");
-            // Clear the unsaved sample so test shutdown never opens a save prompt.
             window.SetText("");window.Close();File.WriteAllText(args[2]+".result.txt","PASS: live read/edit surface, typing, toolbar bold with undo/redo, save and reopen, live find, MD/TXT conversion roundtrip, multi-page print layout without changing editor state, guide documents, taskbar icon",Encoding.UTF8);return 0;
         }catch(Exception ex){File.WriteAllText(args[2]+".result.txt",ex.ToString());return 1;}
     }

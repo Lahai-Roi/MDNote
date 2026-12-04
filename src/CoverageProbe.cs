@@ -501,14 +501,13 @@ namespace MDNote
             Check(arityFailures == 0, "All translation rows have 4 non-Korean target entries (badArity=" + arityFailures.ToString(CultureInfo.InvariantCulture) + ")", lines, failures);
             Check(placeholderFailures == 0, "All translation rows preserve exact {0}/{1}... placeholders from Korean source (mismatches=" + placeholderFailures.ToString(CultureInfo.InvariantCulture) + ")", lines, failures);
 
-            string[] shortcutLabels = (string[])Field(null, typeof(MainWindow), "ShortcutLabels");
-            Check(shortcutLabels != null && shortcutLabels.Length > 0, "ShortcutLabels present for localization check", lines, failures);
-            if (shortcutLabels != null && codes != null)
+            Check(ShortcutCatalog.Commands.Count > 0, "Shortcut catalog present for localization check", lines, failures);
+            if (codes != null)
             {
                 bool allShortcutsOk = true;
-                for (int i = 0; i < shortcutLabels.Length; i++)
+                foreach (var command in ShortcutCatalog.Commands)
                 {
-                    string label = shortcutLabels[i];
+                    string label = command.LabelKey;
                     for (int c = 0; c < codes.Length; c++)
                     {
                         string rendered = MainWindow.TranslatedText(codes[c], label);
@@ -519,7 +518,7 @@ namespace MDNote
                         }
                     }
                 }
-                Check(allShortcutsOk, "Every ShortcutLabels entry translates cleanly in all 5 languages", lines, failures);
+                Check(allShortcutsOk, "Every shortcut catalog label renders in all 5 languages", lines, failures);
             }
 
             foreach (KeyValuePair<string, List<string>> pair in englishReverseMap)

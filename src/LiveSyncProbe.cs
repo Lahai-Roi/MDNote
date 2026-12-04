@@ -157,6 +157,11 @@ internal static class LiveSyncProbe {
             bool movedLive=moved.Count==1;
             foreach(MainWindow window in moved)movedLive&=ReadProperty<bool>(window,"CodeMode")&&ShowsSource(window)&&ReadProperty<bool>(window,"LivePreviewAttached");
             check("moving a tab keeps the live surface",movedLive,"windows="+moved.Count);
+            CheckFencedCodeLimits(a,check);
+            CheckWholeLineTableCut(a,check);
+            CheckTransitionAfterTabSwitch(c,check);
+            CheckHorizontalClamp(a,check);
+            CheckOverflowSubmenu(c,check);
         }catch(Exception ex){check("exception",false,ex.ToString().Replace('\r',' ').Replace('\n',' '));}
         finally{
             foreach(var window in new[]{huge,readLive,iTxt,saveTxt,tabsBasic,tabs,k,j,h,g,f,e,d,c,b,a})if(window!=null){
@@ -173,6 +178,422 @@ internal static class LiveSyncProbe {
         }
         File.WriteAllText(all?passFile:failFile,report.ToString(),new UTF8Encoding(false));
         return all?0:1;
+    }
+    static void CheckTransitionAfterTabSwitch(MainWindow window,Action<string,bool,string> check){
+        Invoke(window,"BeginViewTransition");
+        var mask=ReadField<Canvas>(window,"transitionMask");
+        var area=ReadField<Grid>(window,"area");
+        bool first=mask!=null&&area.Children.Contains(mask);
+        Invoke(window,"EndViewTransition",false);Pump();
+        Invoke(window,"CreateTab");Pump();
+        bool detached=mask!=null&&!area.Children.Contains(mask);
+        Invoke(window,"BeginViewTransition");
+        bool attached=mask!=null&&area.Children.Contains(mask)&&mask.Visibility==Visibility.Visible;
+        check("r18-08 transition mask reattaches after tab switch",first&&detached&&attached,
+            "first="+first+", detached="+detached+", reattached="+attached);
+        Invoke(window,"EndViewTransition",false);Pump();
+    }
+    static void CheckHorizontalClamp(MainWindow window,Action<string,bool,string> check){
+        Invoke(window,"SetWrap",false);
+        Invoke(window,"SetText",new string('W',400));Pump();
+        var source=ReadField<SourceEditor>(window,"source");
+        source.Select(150,0);Pump();
+        var view=source.TextArea.TextView;
+        Rect rect=source.GetRectFromCharacterIndex(source.CaretIndex);
+        double left=view.TranslatePoint(new Point(0,0),source).X;
+        double right=view.TranslatePoint(new Point(view.ActualWidth,0),source).X;
+        if(!rect.IsEmpty)source.ScrollToHorizontalOffset(Math.Max(0,source.HorizontalOffset+rect.Left-(left+right)/2));
+        window.UpdateLayout();Pump();
+        rect=source.GetRectFromCharacterIndex(source.CaretIndex);
+        left=view.TranslatePoint(new Point(0,0),source).X;
+        right=view.TranslatePoint(new Point(view.ActualWidth,0),source).X;
+        double before=source.HorizontalOffset;
+        bool visible=!rect.IsEmpty&&rect.Left>=left&&rect.Right<=right&&before>0;
+        double spacing=ReadField<double>(window,"linePercent");
+        Invoke(window,"SetLinePercent",spacing==150?125.0:150.0);Pump();
+        double afterSpacing=source.HorizontalOffset;
+        Rect spacingRect=source.GetRectFromCharacterIndex(source.CaretIndex);
+        double size=ReadField<double>(window,"fontSize");
+        Invoke(window,"SetBaseFont",ReadField<string>(window,"family"),size>8?size-1:size+1);Pump();
+        double afterSize=source.HorizontalOffset;
+        Rect sizeRect=source.GetRectFromCharacterIndex(source.CaretIndex);
+        left=view.TranslatePoint(new Point(0,0),source).X;
+        right=view.TranslatePoint(new Point(view.ActualWidth,0),source).X;
+        check("r21-05 visible caret keeps horizontal offset through settings",visible&&!spacingRect.IsEmpty&&spacingRect.Left>=left&&spacingRect.Right<=right&&
+            !sizeRect.IsEmpty&&sizeRect.Left>=left&&sizeRect.Right<=right&&Math.Abs(afterSpacing-before)<.5&&Math.Abs(afterSize-afterSpacing)<.5,
+            "initial caret="+rect+", spacing caret="+spacingRect+", size caret="+sizeRect+", viewport="+left+".."+right+", offset="+before+" -> "+afterSpacing+" -> "+afterSize);
+    }
+    static void CheckOverflowSubmenu(MainWindow window,Action<string,bool,string> check){
+        var menu=ReadField<ContextMenu>(window,"ribbonOverflowMenu");
+        var item=new MenuItem {Header="probe"};item.Items.Add(new MenuItem {Header="child"});
+        menu.Items.Add(item);
+        Invoke(window,"HookOverflowSubmenu",item);
+        try{
+            menu.PlacementTarget=ReadField<SourceEditor>(window,"source");menu.IsOpen=true;Pump();
+            item.IsSubmenuOpen=true;Pump();
+            var popup=(System.Windows.Controls.Primitives.Popup)Invoke(window,"OverflowSubmenuPopup",item);
+            object state=null;
+            if(popup!=null){
+                object states=ReadStatic<object>("overflowSubmenuStates");
+                object[] lookup={popup,null};
+                if((bool)states.GetType().GetMethod("TryGetValue").Invoke(states,lookup))state=lookup[1];
+            }
+            int firstRuns=state==null?0:(int)state.GetType().GetField("DropRuns",Members).GetValue(state);
+            double firstOffset=popup==null?Double.NaN:popup.VerticalOffset;
+            bool firstOpen=popup!=null&&popup.IsOpen;
+            item.IsSubmenuOpen=false;Pump();
+            if(popup!=null)popup.VerticalOffset=firstOffset+50;
+            item.IsSubmenuOpen=true;Pump();
+            int secondRuns=state==null?0:(int)state.GetType().GetField("DropRuns",Members).GetValue(state);
+            double secondOffset=popup==null?Double.NaN:popup.VerticalOffset;
+            bool reopened=popup!=null&&popup.IsOpen;
+            check("r22-09 first opening and reopening run submenu placement",firstOpen&&firstRuns>0&&reopened&&secondRuns>firstRuns&&Math.Abs(secondOffset-firstOffset)<.5,
+                "first open="+firstOpen+", reopened="+reopened+", placement runs="+firstRuns+" -> "+secondRuns+", offsets="+firstOffset+" -> "+secondOffset);
+        }finally{item.IsSubmenuOpen=false;menu.IsOpen=false;menu.Items.Remove(item);Pump();}
+    }
+    static void CheckFencedCodeLimits(MainWindow window,Action<string,bool,string> check){
+        // A valid keyword at the visible start would be colored without the length guard.
+        const string keyword="return";
+        int limit=Math.Min(MarkdownLivePreview.ParseLimit,LongLineWindow.Threshold);
+        string atLimit=keyword+" "+new string('x',limit-keyword.Length-1);
+        string fixture="```js\n"+atLimit+"\n"+atLimit+"x\n```\n";
+        foreach(bool live in new[]{false,true}){
+            Invoke(window,"SetLiveMode",live);Pump();
+            Invoke(window,"SetText",fixture);Pump();
+            var source=ReadField<SourceEditor>(window,"source");
+            var session=ReadField<MarkdownLivePreview.Session>(window,"livePreview");
+            var view=source.TextArea.TextView;
+            source.Select(source.Document.GetLineByNumber(3).Offset+1,0);
+            Pump();
+            var expected=session==null?null:LiveCodeHighlight.TokenBrush(LiveCodeHighlight.TokenKind.Keyword,session.Options.Dark);
+            var normalInk=CodeLineStartInk(view.GetOrConstructVisualLine(source.Document.GetLineByNumber(2)),2);
+            var longInk=CodeLineStartInk(view.GetOrConstructVisualLine(source.Document.GetLineByNumber(3)),3);
+            check((live?"live":"basic")+" fenced code respects the line-coloring limit",
+                expected!=null&&Object.ReferenceEquals(normalInk,expected)&&longInk!=null&&!Object.ReferenceEquals(longInk,expected)&&source.Document.Text==fixture,
+                "boundary colored="+(expected!=null&&Object.ReferenceEquals(normalInk,expected))+", over-limit plain="+(longInk!=null&&!Object.ReferenceEquals(longInk,expected)));
+        }
+        var dense=new StringBuilder();
+        for(int i=0;i<512;i++)dense.Append("1,");
+        int count=LiveCodeHighlight.Tokens(dense.ToString(),"json").Count;
+        check("dense fenced code bounds visual splits",count==256,"colored tokens="+count);
+        // R41-02: editing opener language recolors visible body lines; single-edit setext swap updates heading level.
+        Invoke(window,"SetLiveMode",true);Pump();
+        Invoke(window,"SetText","```\nreturn 1;\n```\n");Pump();
+        {
+            var source=ReadField<SourceEditor>(window,"source");
+            var session=ReadField<MarkdownLivePreview.Session>(window,"livePreview");
+            var view=source.TextArea.TextView;
+            view.EnsureVisualLines();Pump();
+            var keywordBrush=session==null?null:LiveCodeHighlight.TokenBrush(LiveCodeHighlight.TokenKind.Keyword,session.Options.Dark);
+            var beforeBrush=CodeLineStartInk(view.GetVisualLine(2),2);
+            source.Document.Insert(3,"js");Pump();view.EnsureVisualLines();Pump();
+            var afterAdd=CodeLineStartInk(view.GetVisualLine(2),2);
+            source.Document.Remove(3,2);Pump();view.EnsureVisualLines();Pump();
+            var afterRemove=CodeLineStartInk(view.GetVisualLine(2),2);
+            check("R41-02 live fence language edit recolors body immediately",
+                keywordBrush!=null&&!Object.ReferenceEquals(beforeBrush,keywordBrush)
+                &&Object.ReferenceEquals(afterAdd,keywordBrush)&&!Object.ReferenceEquals(afterRemove,keywordBrush),
+                "before="+Object.ReferenceEquals(beforeBrush,keywordBrush)+", add="+Object.ReferenceEquals(afterAdd,keywordBrush)+", remove="+Object.ReferenceEquals(afterRemove,keywordBrush));
+            Invoke(window,"SetText","Heading\n===\n");Pump();view.EnsureVisualLines();Pump();
+            int hBefore=session.Info(source.Document.GetLineByNumber(1)).Heading;
+            var ul=source.Document.GetLineByNumber(2);
+            source.Document.Replace(ul.Offset,ul.Length,"---");Pump();view.EnsureVisualLines();Pump();
+            int hAfter=session.Info(source.Document.GetLineByNumber(1)).Heading;
+            check("R41-02 single-edit setext underline swap updates heading level",
+                hBefore==1&&hAfter==2,"before="+hBefore+", after="+hAfter);
+            // R42-01: structural edits to quote/HTML containers invalidate cached LineInfo on visible lines below.
+            Invoke(window,"SetText","First\nSecond\n");Pump();view.EnsureVisualLines();Pump();
+            bool lazyBefore=session.Info(source.Document.GetLineByNumber(2)).LazyQuote;
+            source.Document.Insert(0,"> ");Pump();view.EnsureVisualLines();Pump();
+            bool lazyAfter=session.Info(source.Document.GetLineByNumber(2)).LazyQuote;
+            check("R42-01 quote edit updates lazy quote below",!lazyBefore&&lazyAfter,"before="+lazyBefore+", after="+lazyAfter);
+            Invoke(window,"SetText","<div>\nBody\n</div>\n");Pump();view.EnsureVisualLines();Pump();
+            int alignBefore=session.Info(source.Document.GetLineByNumber(2)).HtmlAlign;
+            source.Document.Replace(0,5,"<div align=\"center\">");Pump();view.EnsureVisualLines();Pump();
+            int alignAfter=session.Info(source.Document.GetLineByNumber(2)).HtmlAlign;
+            check("R42-01 div align edit updates visible line below",alignBefore==0&&alignAfter==1,"before="+alignBefore+", after="+alignAfter);
+            Invoke(window,"SetText","<p>\nBody\n</p>\n");Pump();view.EnsureVisualLines();Pump();
+            bool preBefore=session.Info(source.Document.GetLineByNumber(2)).HtmlInPre;
+            source.Document.Replace(0,3,"<pre>");Pump();view.EnsureVisualLines();Pump();
+            bool preAfter=session.Info(source.Document.GetLineByNumber(2)).HtmlInPre;
+            check("R42-01 pre edit updates visible line below",!preBefore&&preAfter,"before="+preBefore+", after="+preAfter);
+            Invoke(window,"SetText","<p>\nBody\n</p>\n");Pump();view.EnsureVisualLines();Pump();
+            int bqBefore=session.Info(source.Document.GetLineByNumber(2)).HtmlQuote;
+            source.Document.Replace(0,3,"<blockquote>");Pump();view.EnsureVisualLines();Pump();
+            int bqAfter=session.Info(source.Document.GetLineByNumber(2)).HtmlQuote;
+            check("R42-01 blockquote edit updates visible line below",bqBefore==0&&bqAfter==1,"before="+bqBefore+", after="+bqAfter);
+            // R43-07: breaking an adjacent js block's closing fence redraws the former python body with js colors.
+            Invoke(window,"SetText","```js\nlet a=1;\n```\n```python\n# note\n```\n");Pump();view.EnsureVisualLines();Pump();
+            var commentBrush=session==null?null:LiveCodeHighlight.TokenBrush(LiveCodeHighlight.TokenKind.Comment,session.Options.Dark);
+            var pyBefore=CodeLineStartInk(view.GetVisualLine(5),5);
+            var closeFence=source.Document.GetLineByNumber(3);
+            source.Document.Insert(closeFence.EndOffset,"x");Pump();view.EnsureVisualLines();Pump();
+            var pyAfter=CodeLineStartInk(view.GetVisualLine(5),5);
+            check("R43-07 adjacent fence merge redraws former python body without stale comment color",
+                commentBrush!=null&&Object.ReferenceEquals(pyBefore,commentBrush)&&!Object.ReferenceEquals(pyAfter,commentBrush),
+                "before="+Object.ReferenceEquals(pyBefore,commentBrush)+", after="+Object.ReferenceEquals(pyAfter,commentBrush));
+            // R44-03: one-line <details><summary>...</summary> folds and omits raw <details> in plain text.
+            Invoke(window,"SetText","<details><summary>제목</summary>\n본문\n</details>\n");Pump();view.EnsureVisualLines();Pump();
+            var detLine1=source.Document.GetLineByNumber(1);
+            var detInfo=session.Info(detLine1);
+            string detPlain=MarkdownPlainText.Convert("<details><summary>제목</summary>\n본문\n</details>\n");
+            check("R44-03 one-line details summary folds and strips raw tag in plain text",
+                detInfo.SummaryStart==0&&detInfo.HtmlDetailDepth==1&&session.DetailsBelow(detLine1)!=null&&detPlain.IndexOf("<details>",StringComparison.Ordinal)<0,
+                "sum="+detInfo.SummaryStart+", depth="+detInfo.HtmlDetailDepth+", folded="+(session.DetailsBelow(detLine1)!=null)+", plain="+detPlain.Replace("\n","\\n"));
+            // R44-09: inserting >200 lines above an HTML container keeps HtmlStart position-independent.
+            Invoke(window,"SetText","<details open>\n<summary>t</summary>\nbody\n</details>\n");Pump();view.EnsureVisualLines();Pump();
+            var prefix210=new System.Text.StringBuilder();
+            for(int k=0;k<210;k++)prefix210.Append("pad ").Append(k).Append('\n');
+            source.Document.Insert(0,prefix210.ToString());Pump();view.EnsureVisualLines();Pump();
+            var shiftedBody=source.Document.GetLineByNumber(213);
+            source.Document.Insert(shiftedBody.EndOffset,"!");Pump();view.EnsureVisualLines();Pump();
+            int shiftedDepth=session.Info(source.Document.GetLineByNumber(213)).HtmlDetailDepth;
+            check("R44-09 HTML container survives >200 lines inserted above",shiftedDepth==1,"depth="+shiftedDepth);
+            // R44-10: rebuilding a row of an LRU-evicted small table inside LayoutRow does not throw.
+            var manyTables=new System.Text.StringBuilder();
+            for(int t=0;t<20;t++)manyTables.Append("| H").Append(t).Append(" | B |\n| --- | --- |\n| r").Append(t).Append(" | v |\n\n");
+            Invoke(window,"SetText",manyTables.ToString());Pump();view.EnsureVisualLines();Pump();
+            bool tableEvictOk=true;string tableEvictErr="";
+            try{
+                for(int t=0;t<20;t++)session.LayoutRow(session.Info(source.Document.GetLineByNumber(t*4+1)),false);
+                var firstTableRow3=source.Document.GetLineByNumber(3);
+                source.Document.Insert(firstTableRow3.Offset+2,"x");Pump();view.EnsureVisualLines();Pump();
+            }catch(Exception ex){tableEvictOk=false;tableEvictErr=ex.GetType().Name+": "+ex.Message;}
+            check("R44-10 evicted small table rebuild defers redraw safely",tableEvictOk,tableEvictErr);
+
+            // R45-01: MD->TXT caret inside inline formatting stays on exact plain character.
+            int boldCaret=MainWindow.LivePlainCaret("**bold** tail",4,null,"bold tail");
+            int linkCaret=MainWindow.LivePlainCaret("[click](https://example.com) tail",3,null,"click tail");
+            check("R45-01 LivePlainCaret keeps exact caret inside bold and link",boldCaret==2&&linkCaret==2,
+                "boldCaret="+boldCaret+", linkCaret="+linkCaret);
+
+            // R45-02: Link reference definition is recognized as outline-structural text.
+            check("R45-02 PossibleLinkDefinitionText matches link def and excludes footnote",
+                MarkdownLivePreview.PossibleLinkDefinitionText("[ref]: https://example.com")&&!MarkdownLivePreview.PossibleLinkDefinitionText("[^1]: note"),
+                "link="+MarkdownLivePreview.PossibleLinkDefinitionText("[ref]: https://example.com")+", note="+MarkdownLivePreview.PossibleLinkDefinitionText("[^1]: note"));
+
+            // R45-04: Basic view unclosed fence opener selection can be edited or replaced with DateTime.
+            Invoke(window,"SetLiveMode",false);
+            Invoke(window,"SetText","intro\n```python\ncode line");Pump();
+            var r45Session=ReadField<MarkdownLivePreview.Session>(window,"livePreview");
+            var openerLine=source.Document.GetLineByNumber(2);
+            int langStart=openerLine.Offset+3;
+            source.Select(langStart,6);Pump();
+            var dtOutcome=r45Session.TryGuardedReplace(langStart,6,"2026-12-07",MarkdownLivePreview.EditOrigin.DateTime);
+            var delOutcome=r45Session.TryGuardedReplace(openerLine.Offset,openerLine.Length,"",MarkdownLivePreview.EditOrigin.Backspace);
+            check("R45-04 unclosed fence opener allows selection edit and DateTime in basic view",
+                dtOutcome!=MarkdownLivePreview.GuardOutcome.Refused&&delOutcome!=MarkdownLivePreview.GuardOutcome.Refused,
+                "dt="+dtOutcome+", del="+delOutcome);
+
+            // R50-01: <ol reversed> middle item edit is not refused by StructureGate.
+            Invoke(window,"SetLiveMode",true);
+            Invoke(window,"SetText","<ol reversed>\n<li>a</li>\n<li>b</li>\n<li>c</li>\n</ol>");Pump();
+            var r50Session=ReadField<MarkdownLivePreview.Session>(window,"livePreview");
+            var r50Mid=source.Document.GetLineByNumber(3);
+            source.Select(r50Mid.Offset,r50Mid.TotalLength);Pump();
+            var r50Del=r50Session.TryGuardedReplace(r50Mid.Offset,r50Mid.TotalLength,"",MarkdownLivePreview.EditOrigin.Delete);
+            check("R50-01 reversed ol middle item delete is not refused by StructureGate",
+                r50Del!=MarkdownLivePreview.GuardOutcome.Refused,"outcome="+r50Del);
+
+            // R50-02: Nested <ol reversed> inside <details> updates countdown after adding an item.
+            Invoke(window,"SetText","<details>\n<ol reversed>\n<li>a</li>\n<li>b</li>\n</ol>\n</details>");Pump();
+            r50Session=ReadField<MarkdownLivePreview.Session>(window,"livePreview");
+            long nBefore1=r50Session.Info(source.Document.GetLineByNumber(3)).HtmlListNumber;
+            long nBefore2=r50Session.Info(source.Document.GetLineByNumber(4)).HtmlListNumber;
+            source.Document.Insert(source.Document.GetLineByNumber(4).EndOffset,"\n<li>c</li>");Pump();
+            long nAfter1=r50Session.Info(source.Document.GetLineByNumber(3)).HtmlListNumber;
+            long nAfter2=r50Session.Info(source.Document.GetLineByNumber(4)).HtmlListNumber;
+            long nAfter3=r50Session.Info(source.Document.GetLineByNumber(5)).HtmlListNumber;
+            check("R50-02 nested reversed ol inside details recalculates countdown on item insert",
+                nBefore1==2&&nBefore2==1&&nAfter1==3&&nAfter2==2&&nAfter3==1,
+                "before="+nBefore1+","+nBefore2+" after="+nAfter1+","+nAfter2+","+nAfter3);
+
+            // R53-S3: <ol reversed> shares MathOpenAt / HtmlTableOpenAt rules (blank line in $$ and multiline comment in <table>).
+            Invoke(window,"SetText","<ol reversed>\n<li>a</li>\n$$\nx\n\n<li>b</li>\n$$\n<li>c</li>\n</ol>");Pump();
+            var r53Session=ReadField<MarkdownLivePreview.Session>(window,"livePreview");
+            long r53Math1=r53Session.Info(source.Document.GetLineByNumber(2)).HtmlListNumber;
+            long r53Math2=r53Session.Info(source.Document.GetLineByNumber(6)).HtmlListNumber;
+            long r53Math3=r53Session.Info(source.Document.GetLineByNumber(8)).HtmlListNumber;
+            check("R53-S3 reversed ol math opener respects blank-line rule",
+                r53Math1==3&&r53Math2==2&&r53Math3==1,
+                "nums="+r53Math1+","+r53Math2+","+r53Math3);
+
+            Invoke(window,"SetText","<ol reversed>\n<li>a</li>\n<table>\n<!--\n</table>\n-->\n<tr><td>\n<li>fake</li>\n</td></tr>\n</table>\n<li>b</li>\n</ol>");Pump();
+            r53Session=ReadField<MarkdownLivePreview.Session>(window,"livePreview");
+            long r53Tbl1=r53Session.Info(source.Document.GetLineByNumber(2)).HtmlListNumber;
+            long r53Tbl2=r53Session.Info(source.Document.GetLineByNumber(11)).HtmlListNumber;
+            check("R53-S3 reversed ol html table respects multiline comment before closing tag",
+                r53Tbl1==2&&r53Tbl2==1,
+                "nums="+r53Tbl1+","+r53Tbl2);
+
+            // R54-A4/S4: <ol reversed> shares full StepBlockCore quote suppression and expired outer HTML origin reset.
+            Invoke(window,"SetText","<ol reversed>\n> note\n$$\n<li>a</li>\n$$\n<li>b</li>\n</ol>");Pump();
+            r53Session=ReadField<MarkdownLivePreview.Session>(window,"livePreview");
+            long r54Quote1=r53Session.Info(source.Document.GetLineByNumber(4)).HtmlListNumber;
+            long r54Quote2=r53Session.Info(source.Document.GetLineByNumber(6)).HtmlListNumber;
+            check("R54 reversed ol respects quote-suppressed math opener",
+                r54Quote1==2&&r54Quote2==1,
+                "nums="+r54Quote1+","+r54Quote2);
+
+            var r54Expired=new StringBuilder("<div align=\"center\">\n");
+            for(int ei=0;ei<205;ei++)r54Expired.Append("line ").Append(ei).Append('\n');
+            r54Expired.Append("<ol reversed>\n<li>first</li>\n<li>second</li>\n</ol>\n");
+            Invoke(window,"SetText",r54Expired.ToString());Pump();
+            r53Session=ReadField<MarkdownLivePreview.Session>(window,"livePreview");
+            long r54Exp1=r53Session.Info(source.Document.GetLineByNumber(208)).HtmlListNumber;
+            long r54Exp2=r53Session.Info(source.Document.GetLineByNumber(209)).HtmlListNumber;
+            check("R54 reversed ol resets expired outer HTML origin",
+                r54Exp1==2&&r54Exp2==1,
+                "nums="+r54Exp1+","+r54Exp2);
+
+            // R55-S4: <ol reversed start="2024"> and <li value="2024"> preserve full numbers without 11-bit truncation.
+            Invoke(window,"SetText","<ol reversed start=\"2024\">\n<li>a</li>\n<li>b</li>\n</ol>");Pump();
+            r53Session=ReadField<MarkdownLivePreview.Session>(window,"livePreview");
+            long r55Yr1=r53Session.Info(source.Document.GetLineByNumber(2)).HtmlListNumber;
+            long r55Yr2=r53Session.Info(source.Document.GetLineByNumber(3)).HtmlListNumber;
+            check("R55-S4 ol reversed start=2024 preserves year numbers",
+                r55Yr1==2024&&r55Yr2==2023,
+                "nums="+r55Yr1+","+r55Yr2);
+
+            Invoke(window,"SetText","<ol>\n<li value=\"2024\">a</li>\n<li>b</li>\n</ol>");Pump();
+            r53Session=ReadField<MarkdownLivePreview.Session>(window,"livePreview");
+            long r55ValNext=r53Session.Info(source.Document.GetLineByNumber(3)).HtmlListNumber;
+            check("R55-S4 li value=2024 advances next item to 2025",
+                r55ValNext==2025,
+                "next="+r55ValNext);
+
+            // R55-S5: Leading unclosed <li>First inside <ol reversed> renders marker and number in live preview.
+            Invoke(window,"SetText","<ol reversed>\n<li>First\n<li>Second\n</ol>");Pump();
+            r53Session=ReadField<MarkdownLivePreview.Session>(window,"livePreview");
+            var r55LeadInfo1=r53Session.Info(source.Document.GetLineByNumber(2));
+            var r55LeadInfo2=r53Session.Info(source.Document.GetLineByNumber(3));
+            bool r55Lead1Ok=r55LeadInfo1.HtmlListNumber==2&&r55LeadInfo1.Replacements.Count>0&&r55LeadInfo1.Replacements[0].Label=="2.";
+            bool r55Lead2Ok=r55LeadInfo2.HtmlListNumber==1&&r55LeadInfo2.Replacements.Count>0&&r55LeadInfo2.Replacements[0].Label=="1.";
+            check("R55-S5 leading unclosed li renders reversed numbers in live preview",
+                r55Lead1Ok&&r55Lead2Ok,
+                "n1="+r55LeadInfo1.HtmlListNumber+" n2="+r55LeadInfo2.HtmlListNumber);
+
+            // R53-S5: Typing on blank line between pipe table / single-line HTML table and --- still guards Setext rule.
+            Invoke(window,"SetText","| a | b |\n| --- | --- |\n| 1 | 2 |\n\n---");Pump();
+            r53Session=ReadField<MarkdownLivePreview.Session>(window,"livePreview");
+            var r53PipeBlank=source.Document.GetLineByNumber(4);
+            source.Select(r53PipeBlank.Offset,0);Pump();
+            source.TextArea.PerformTextInput("x");Pump();
+            var r53PipeTyped=source.Document.GetLineByNumber(source.Document.LineCount-1);
+            var r53PipeRuleLine=source.Document.GetLineByNumber(source.Document.LineCount);
+            string r53PipeRule=source.Document.GetText(r53PipeRuleLine);
+            bool r53PipeGuarded=source.Document.GetText(r53PipeTyped)=="x"&&r53Session.Info(r53PipeTyped).Heading==0&&r53PipeRule=="***";
+            check("R53-S5 typing on blank line after pipe table guards following --- rule",
+                r53PipeGuarded,"lines="+source.Document.LineCount+" typed=["+source.Document.GetText(r53PipeTyped)+"] rule=["+r53PipeRule+"] heading="+r53Session.Info(r53PipeTyped).Heading);
+
+            Invoke(window,"SetText","<table><tr><td>1</td></tr></table>\n\n---");Pump();
+            r53Session=ReadField<MarkdownLivePreview.Session>(window,"livePreview");
+            var r53HtmlBlank=source.Document.GetLineByNumber(2);
+            source.Select(r53HtmlBlank.Offset,0);Pump();
+            source.TextArea.PerformTextInput("x");Pump();
+            string r53HtmlRule=source.Document.GetText(source.Document.GetLineByNumber(3));
+            bool r53HtmlGuarded=r53Session.Info(source.Document.GetLineByNumber(2)).Heading==0&&r53HtmlRule=="***";
+            check("R53-S5 typing on blank line after single-line HTML table guards following --- rule",
+                r53HtmlGuarded,"rule=["+r53HtmlRule+"] heading="+r53Session.Info(source.Document.GetLineByNumber(2)).Heading);
+
+            // R45-05: >4KB document footnote/ref definition keeps registered styling while editing.
+            Invoke(window,"SetLiveMode",true);
+            var bigDef=new StringBuilder();
+            for(int pi=0;pi<120;pi++)bigDef.Append("Paragraph ").Append(pi).Append(" padding text to exceed 4KB limit with ref [^1] and [go][r1].\n");
+            bigDef.Append("[^1]: footnote body\n[r1]: https://example.com\n");
+            Invoke(window,"SetText",bigDef.ToString());Pump();
+            var defDoc=source.Document;
+            var fnLine=defDoc.GetLineByNumber(121);
+            var refLine=defDoc.GetLineByNumber(122);
+            r45Session=ReadField<MarkdownLivePreview.Session>(window,"livePreview");
+            r45Session.Info(fnLine);
+            var swDef=System.Diagnostics.Stopwatch.StartNew();
+            while(swDef.ElapsedMilliseconds<2000){
+                Pump();
+                if(r45Session.RegisteredDefinition(fnLine,"1",true)&&r45Session.RegisteredDefinition(refLine,"r1",false))break;
+                System.Threading.Thread.Sleep(25);
+            }
+            bool initialReg=r45Session.RegisteredDefinition(fnLine,"1",true)&&r45Session.RegisteredDefinition(refLine,"r1",false);
+            defDoc.Insert(fnLine.EndOffset,"!");
+            bool fnAfterEdit=r45Session.RegisteredDefinition(defDoc.GetLineByNumber(121),"1",true);
+            defDoc.Insert(refLine.EndOffset,"/x");
+            bool refAfterEdit=r45Session.RegisteredDefinition(defDoc.GetLineByNumber(122),"r1",false);
+            check("R45-05 >4KB definition lines keep registered styling across edits",
+                initialReg&&fnAfterEdit&&refAfterEdit,
+                "initial="+initialReg+", fnAfter="+fnAfterEdit+", refAfter="+refAfterEdit);
+
+            // R45-06: >16 small tables visible simultaneously do not trigger redraw loop or evict visible tables.
+            double oldHeight=window.Height;
+            double oldFontSize=ReadField<double>(window,"fontSize");
+            bool manyTablesOk=true;string manyTablesErr="ok";
+            try{
+                window.Height=1400;
+                WriteField(window,"fontSize",8.0);
+                var manySmall=new StringBuilder();
+                for(int ti=0;ti<20;ti++)manySmall.Append("| A").Append(ti).Append(" | B |\n| - | - |\n| 1 | 2 |\n\n");
+                Invoke(window,"SetText",manySmall.ToString());Pump();
+                source.TextArea.TextView.EnsureVisualLines();Pump();
+                var tablesField=typeof(MarkdownLivePreview.Session).GetField("tables",Members);
+                var tableList=tablesField.GetValue(ReadField<MarkdownLivePreview.Session>(window,"livePreview")) as System.Collections.ICollection;
+                if(tableList==null||tableList.Count<17){manyTablesOk=false;manyTablesErr="tables.Count="+(tableList==null?-1:tableList.Count);}
+            }catch(Exception ex){manyTablesOk=false;manyTablesErr=ex.GetType().Name+": "+ex.Message;}
+            finally{WriteField(window,"fontSize",oldFontSize);window.Height=oldHeight;Pump();}
+            check("R45-06 20 simultaneously visible small tables stay cached without redraw loop",manyTablesOk,manyTablesErr);
+
+            // R45-07: MathRun scales wide equations down to available viewport width.
+            Invoke(window,"SetText","hello");Pump();view.EnsureVisualLines();Pump();
+            var sampleLine=view.GetVisualLine(1);
+            var dummyProps=sampleLine!=null&&sampleLine.Elements.Count>0?sampleLine.Elements[0].TextRunProperties:null;
+            var wideVisual=new MathVisual {Source="x",Width=800,Ascent=20,Descent=10};
+            var displayMath=new MathRun(dummyProps,wideVisual,true,delegate{return 300;},1);
+            var displayMetrics=displayMath.Format(300);
+            var inlineMath=new MathRun(dummyProps,wideVisual,false,delegate{return 300;},1);
+            var inlineMetrics=inlineMath.Format(300);
+            check("R45-07 MathRun scales wide display and inline math to fit narrow viewport",
+                dummyProps!=null&&displayMath.Scale<1&&displayMetrics.Width<=300.1&&inlineMath.Scale<1&&inlineMetrics.Width<=300.1,
+                "displayScale="+displayMath.Scale.ToString("0.000")+", w="+displayMetrics.Width.ToString("0.0")+", inlineScale="+inlineMath.Scale.ToString("0.000")+", w="+inlineMetrics.Width.ToString("0.0"));
+
+            // R45-09: BuildSaveDialog uses FileSystemLabel for documentName so Localization skips translating it.
+            var saveDlgMethod=typeof(MainWindow).GetMethod("BuildSaveDialog",Members);
+            var saveDlg=(Window)saveDlgMethod.Invoke(window,new object[]{"Document.md",new Action<MainWindow.SaveChoice>(delegate{}),false});
+            var saveStack=saveDlg.Content as StackPanel;
+            var nameBorder=saveStack!=null&&saveStack.Children.Count>1?saveStack.Children[1] as Border:null;
+            var nameBlock=nameBorder!=null?nameBorder.Child as TextBlock:null;
+            bool isFsLabel=nameBlock!=null&&nameBlock.GetType().Name=="FileSystemLabel"&&nameBlock.Text=="Document.md";
+            check("R45-09 BuildSaveDialog wraps document filename in FileSystemLabel",isFsLabel,
+                "child="+(nameBorder==null||nameBorder.Child==null?"null":nameBorder.Child.GetType().Name));
+        }
+    }
+    static void CheckWholeLineTableCut(MainWindow window,Action<string,bool,string> check){
+        const string fixture="| A | B |\n| --- | --- |\n| one | two |";
+        foreach(bool live in new[]{false,true}){
+            Invoke(window,"SetLiveMode",live);Invoke(window,"SetText",fixture);Pump();
+            var source=ReadField<SourceEditor>(window,"source");
+            var session=ReadField<MarkdownLivePreview.Session>(window,"livePreview");
+            if(session==null){check("r4-09 table cut",false,"no session");continue;}
+            var writer=session.HostCutCopy;
+            bool wholeLine=source.Options.CutCopyWholeLine;
+            int copies=0;
+            try{
+                session.HostCutCopy=delegate{copies++;return true;};
+                source.Options.CutCopyWholeLine=true;
+                source.Select(2,0);Pump();
+                int offset=source.CaretOffset;
+                var version=source.Document.Version;
+                var result=session.TryGuardedReplace(offset,0,null,MarkdownLivePreview.EditOrigin.Cut);
+                check("r4-09 whole-line table header cut (live="+live+")",
+                    source.Document.GetLineByOffset(offset).LineNumber==1&&result==MarkdownLivePreview.GuardOutcome.Refused&&copies==0&&
+                    Object.ReferenceEquals(version,source.Document.Version)&&source.Document.Text==fixture,
+                    "result="+result+", clipboard attempts="+copies);
+            }finally{session.HostCutCopy=writer;source.Options.CutCopyWholeLine=wholeLine;}
+        }
+    }
+    static System.Windows.Media.Brush CodeLineStartInk(ICSharpCode.AvalonEdit.Rendering.VisualLine visual,int lineNumber){
+        if(visual.FirstDocumentLine.LineNumber!=lineNumber)return null;
+        foreach(var element in visual.Elements)
+            if(element.RelativeTextOffset==0&&element.DocumentLength>0&&!(element is LongLineWindow.FoldElement)&&!(element is LongLineWindow.HFoldElement))
+                return element.TextRunProperties.ForegroundBrush;
+        return null;
     }
     static MainWindow OpenWindow(string file){
         var window=new MainWindow {ShowInTaskbar=false,ShowActivated=false,Width=900,Height=700};

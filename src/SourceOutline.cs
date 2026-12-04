@@ -1,5 +1,7 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.IO;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -12,19 +14,42 @@ using System.Windows.Input;
 using System.Windows.Threading;
 using ICSharpCode.AvalonEdit.Document;
 
-namespace MDNote {public partial class MainWindow {
-    sealed class SourceOutlineNode {
+namespace MDNote {
+internal static class OutlineHighlight {
+    internal static readonly DependencyProperty IsCurrentProperty=DependencyProperty.RegisterAttached("IsCurrent",typeof(bool),typeof(OutlineHighlight),new PropertyMetadata(false));
+
+    internal static int FindCurrentHeadingIndex(TextAnchor[] anchors,int caretOffset){
+        int lo=0,hi=anchors.Length;
+        while(lo<hi){
+            int mid=lo+(hi-lo)/2;
+            if(anchors[mid].Offset<=caretOffset)lo=mid+1;else hi=mid;
+        }
+        return lo-1;
+    }
+}
+public partial class MainWindow {
+    sealed class SourceOutlineNode : INotifyPropertyChanged {
         public string Title {get;set;}
         public int Level {get;set;}
         public List<SourceOutlineNode> Children {get;set;}
-        /* Whether the tree draws this heading's children. The large outline's item style binds
-           IsExpanded to it two-way, so a fold the reader makes survives the rebuild an edit causes. */
         public bool Expanded {get;set;}
         public string Label {get{return "H"+Level+" "+Title;}}
-        /* The tree draws level 1 in SemiBold; every other level reads as body text (the level bars
-           already carry the level). Presentation only, like Label: the scanner never reads it. */
-        public FontWeight Weight {get{return Level==1?FontWeights.SemiBold:FontWeights.Normal;}}
+        public FontWeight Weight {get{return Level==1||isCurrent?FontWeights.SemiBold:FontWeights.Normal;}}
         internal int Offset;
+        internal string TocTitle;
+        internal string AnchorTitle;
+        internal string Key;
+        internal OutlineStateAnchor StateAnchor;
+        bool isCurrent;
+        public event PropertyChangedEventHandler PropertyChanged;
+        public bool IsCurrent {
+            get{return isCurrent;}
+            set{
+                if(isCurrent==value)return;
+                isCurrent=value;
+                var changed=PropertyChanged;if(changed!=null){changed(this,new PropertyChangedEventArgs("IsCurrent"));changed(this,new PropertyChangedEventArgs("Weight"));}
+            }
+        }
     }
     CancellationTokenSource sourceOutlineCancellation;
     TextDocument sourceOutlineDocument;
@@ -32,39 +57,68 @@ namespace MDNote {public partial class MainWindow {
     TextDocument displayedOutlineDocument;ITextSourceVersion displayedOutlineVersion;
     string sourceOutlineStyle;
     Task sourceOutlineTask;
+    List<SourceOutlineNode> pendingSourceOutlineNodes;
+#if PROBES
     internal Exception LastSourceOutlineError;
+#endif
     bool outlineRestoring;
-    /* The row the current left press is on, from its down to the input that ends it. A selection
-       change inside that window belongs to the same click and must not jump a second time. */
     TreeViewItem outlinePressedItem;
-    // The heading list the outline last published, shared with the in-document [TOC] box. The
-    // same scans the panel runs fill it; while the panel is closed a TOC document gets a
-    // debounced background scan of the same kind, never a walk from the live parser.
     MarkdownLivePreview.TocData tocData;
     CancellationTokenSource tocHeadingsCancellation;
     DispatcherTimer tocHeadingsIdle;
     DispatcherOperation tocHeadingsQueued;
     System.Threading.Tasks.Task tocHeadingsTask;
+    DispatcherTimer smallOutlineRefreshTimer;
+    TextDocument smallOutlineRefreshDocument;
+    static bool IsSmallOutlineDocument(TextDocument document){return document.TextLength<256*1024&&document.LineCount<2000;}
+    void RefreshOutlineAfterEdit(bool restart){
+        if(fileOpenClosed||source==null||source.Document==null)return;
+        var document=source.Document;
+        if(PlainText||outline.Visibility!=Visibility.Visible||outlineFilesTab||!IsSmallOutlineDocument(document)){
+            RefreshOutline();return;
+        }
+        if(!restart&&smallOutlineRefreshDocument==document)return;
+        if(sourceOutlineDocument!=null)CancelSourceOutlineBuild();
+        if(tocHeadingsIdle!=null)tocHeadingsIdle.Stop();
+        if(tocHeadingsCancellation!=null){tocHeadingsCancellation.Cancel();tocHeadingsCancellation=null;}
+        if(smallOutlineRefreshTimer==null){
+            smallOutlineRefreshTimer=new DispatcherTimer(DispatcherPriority.Background,Dispatcher){Interval=TimeSpan.FromMilliseconds(200)};
+            smallOutlineRefreshTimer.Tick+=SmallOutlineRefreshTick;
+        }
+        smallOutlineRefreshDocument=document;
+        smallOutlineRefreshTimer.Stop();smallOutlineRefreshTimer.Start();
+    }
+    void SmallOutlineRefreshTick(object sender,EventArgs args){
+        var document=smallOutlineRefreshDocument;
+        CancelSmallOutlineRefresh();
+        if(fileOpenClosed||source==null||source.Document!=document||!sourceOutlineDirty)return;
+        if(outline.Visibility!=Visibility.Visible||outlineFilesTab){ResumeDeferredToc();return;}
+        RefreshOutlineCore(true);
+    }
+    bool CancelSmallOutlineRefresh(){
+        if(smallOutlineRefreshDocument==null)return false;
+        smallOutlineRefreshTimer.Stop();smallOutlineRefreshDocument=null;
+        return true;
+    }
+    void ResumeDeferredToc(){
+        if(livePreview!=null&&LivePreviewAttached&&livePreview.TocSeen&&!TocHeadingsCurrent())EnsureTocHeadingsSoon();
+    }
+    void HandOffSmallOutlineRefresh(){if(CancelSmallOutlineRefresh())ResumeDeferredToc();}
     void CancelSourceOutline(){
-        if(sourceOutlineCancellation!=null){sourceOutlineCancellation.Cancel();sourceOutlineCancellation=null;}
-        // The TOC's heading scan follows the same lifecycle: a closed or hidden panel and a tab
-        // switch stop a pending walk instead of publishing for a document nobody shows.
+        CancelSmallOutlineRefresh();
+        CancelSourceOutlineBuild();
         if(tocHeadingsCancellation!=null){tocHeadingsCancellation.Cancel();tocHeadingsCancellation=null;}
         if(tocHeadingsIdle!=null)tocHeadingsIdle.Stop();
-        sourceOutlineDocument=null;sourceOutlineVersion=null;sourceOutlineStyle=null;
     }
-    // True while the published list was read from this document's current version, so a
-    // heading edit or a tab switch is the only thing that starts another scan.
+    void CancelSourceOutlineBuild(){
+        if(sourceOutlineCancellation!=null){sourceOutlineCancellation.Cancel();sourceOutlineCancellation=null;}
+        sourceOutlineDocument=null;sourceOutlineVersion=null;sourceOutlineStyle=null;pendingSourceOutlineNodes=null;
+    }
     bool TocHeadingsCurrent(){
         return source!=null&&source.Document!=null&&tocData!=null&&
             Object.ReferenceEquals(tocData.Document,source.Document)&&
             Object.ReferenceEquals(tocData.Version,source.Document.Version);
     }
-    // A "[TOC]" line was parsed (Settings.TocRequested) or a heading edit landed in a document
-    // that uses one: scan after the typing pauses. The list is the outline's own, so the box
-    // and the panel always agree; an up-to-date list costs one compare. The first call is
-    // posted: the [TOC] parse runs while the view builds a visual line, and Update (a redraw
-    // when the list is already current) must not run inside that build.
     void EnsureTocHeadingsSoon(){
         if(source==null||source.Document==null||PlainText)return;
         if(tocHeadingsQueued!=null){
@@ -77,10 +131,8 @@ namespace MDNote {public partial class MainWindow {
         }));
     }
     void EnsureTocHeadingsNow(){
-        if(source==null||source.Document==null||PlainText)return;
+        if(source==null||source.Document==null||PlainText||smallOutlineRefreshDocument==source.Document)return;
         if(TocHeadingsCurrent()){
-            // The panel's scan already answered for this version: hand the list to a session
-            // that has just parsed its first [TOC] line (its Toc may still be null or old).
             if(livePreview!=null&&LivePreviewAttached&&livePreview.TocSeen)livePreview.Update(LiveSettings());
             return;
         }
@@ -110,24 +162,29 @@ namespace MDNote {public partial class MainWindow {
             PublishOutlineHeadings(nodes,document,version);
         }catch(OperationCanceledException){
         }catch(Exception error){
-            // The panel's error field is the one the probes read; a TOC scan must not throw out
-            // of a dispatcher continuation.
+#if PROBES
             if(!pending.IsCancellationRequested&&tocHeadingsCancellation==pending)LastSourceOutlineError=error;
+#endif
         }finally{
             if(tocHeadingsCancellation==pending)tocHeadingsCancellation=null;
             pending.Dispose();
         }
     }
-    // Flattens the panel's heading tree into the TOC's rows (document order, cap 200: the box
-    // is not meant to swallow a whole book's outline).
+    static string TocLabel(string raw,ReferenceTable references){
+        var parsed=MarkdownLivePreview.ParseInlineText(raw,false);
+        var text=new System.Text.StringBuilder(raw);
+        for(int i=parsed.Replacements.Count-1;i>=0;i--){
+            var replacement=parsed.Replacements[i];
+            if(replacement.Emoji)text.Remove(replacement.Start,replacement.Length).Insert(replacement.Start,replacement.Label);
+        }
+        return MarkdownPlainText.ConvertInline(text.ToString(),null,references);
+    }
     static void CollectTocEntries(List<SourceOutlineNode> nodes,List<MarkdownLivePreview.TocEntry> entries){
         if(nodes==null)return;
         foreach(var node in nodes){
             if(entries.Count>=200)return;
             if(node.Title!=null&&node.Title.Length>0)
-                // The heading's visible text: a ":name:" shortcode shows its character here the
-                // way the heading itself draws it (the outline panel keeps the source form).
-                entries.Add(new MarkdownLivePreview.TocEntry {Title=MarkdownPlainText.EmojiText(node.Title),Level=node.Level,Offset=node.Offset});
+                entries.Add(new MarkdownLivePreview.TocEntry {Title=node.TocTitle,Level=node.Level,Offset=node.Offset});
             CollectTocEntries(node.Children,entries);
         }
     }
@@ -135,251 +192,170 @@ namespace MDNote {public partial class MainWindow {
         var entries=new List<MarkdownLivePreview.TocEntry>();
         CollectTocEntries(nodes,entries);
         tocData=new MarkdownLivePreview.TocData(entries.ToArray(),version,document);
-        // A session that has no [TOC] line pays nothing for a publish; the line's first parse
-        // (EnsureTocHeadingsSoon) hands the current list over when it appears.
         if(livePreview!=null&&LivePreviewAttached&&livePreview.TocSeen)livePreview.Update(LiveSettings());
     }
-    // The heading list for the print parser and the HTML export: the outline's own scan of a
-    // text, with no live session involved (the export runs on a worker thread).
     internal static List<MarkdownLivePreview.TocEntry> ScanTocEntries(string text){
         var entries=new List<MarkdownLivePreview.TocEntry>();
         if(text==null)return entries;
         CollectTocEntries(ScanSourceOutline(new ICSharpCode.AvalonEdit.Document.StringTextSource(text),CancellationToken.None),entries);
         return entries;
     }
-    void ClearOutlineItems(){outline.ItemsSource=null;outline.Items.Clear();outline.ItemTemplate=null;outline.ItemContainerStyle=null;displayedOutlineDocument=null;displayedOutlineVersion=null;}
-    // Ordinary text keeps at most OutlineHead characters: enough for every outer marker the
-    // grammar reads and for a heading's label, so a document with one very long line is never
-    // copied whole. The fence run is still tracked character by character, and the two buffers
-    // alternate so the paragraph a setext underline promotes is intact when the underline arrives
-    // (that heading is one line of lookahead, like the renderer's Before().Setext).
-    const int OutlineHead=4096;
-    // The line's outer markers, read in MarkdownLivePreview.ParseLine's order: indentation,
-    // blockquote markers, an ATX heading ("# title", "> # title"), then a list marker and the
-    // quote markers and ATX heading inside the item ("- ## item", "> - ## item"). level>0 means
-    // the live view draws the line as a heading; titleStart is where its visible text begins.
-    // Indentation and a marker's separator are ASCII space/tab only, the same rule the renderer
-    // and the structural keys read; a full-width space (U+3000) before "#" is paragraph text.
-    static void OutlineClassify(char[] text,int length,out int level,out int titleStart){
-        level=0;titleStart=0;
-        int p=0,lead=0;
-        while(p<length&&(text[p]==' '||text[p]=='\t')){p++;lead++;}
-        if(p>=length)return;
-        int q=p,quotes=0;
-        while(q<length&&text[q]=='>'&&quotes<6){q++;quotes++;if(q<length&&(text[q]==' '||text[q]=='\t'))q++;}
-        int afterQuote=q;
-        while(afterQuote<length&&(text[afterQuote]==' '||text[afterQuote]=='\t'))afterQuote++;
-        /* An ATX heading takes at most three leading whitespace characters. A quote's own markers
-           are not indentation: what counts after them is the run the marker's single spacer does
-           not consume (MarkdownLivePreview's headingIndent), so ">    # x" is a heading and
-           ">     # x" is paragraph text, the same as the view draws them. */
-        bool outer=quotes>0?afterQuote-q<=3:lead<=3;
-        /* A one-line block heading ("<h2>제목</h2>", the live view's ParseHtmlSingleLine): the
-           cheap shape only, so a line without "<hN>" pays three character compares. The raw
-           title's closing "</hN>" is trimmed by OutlineAtxRaw. */
-        if(outer&&OutlineHtmlAtx(text,length,afterQuote,out level,out titleStart))return;
-        if(outer&&OutlineAtx(text,length,afterQuote,out level,out titleStart))return;
-        int body;
-        if(OutlineList(text,length,quotes>0?q:0,out body)){
-            int itemQuote=body,inner=0;
-            while(itemQuote<length&&text[itemQuote]=='>'&&inner<6){itemQuote++;inner++;if(itemQuote<length&&(text[itemQuote]==' '||text[itemQuote]=='\t'))itemQuote++;}
-            if(OutlineAtx(text,length,itemQuote,out level,out titleStart))return;
+    TextAnchor[] outlineHeadingAnchors;
+    object[] outlineHeadingItems;
+    int outlineCurrentIndex=-1;
+    SourceEditor outlineCaretSource;
+    DispatcherTimer outlineCurrentTimer;
+
+    void ClearOutlineItems(){
+        UnhookOutlineCaret();outlineHeadingAnchors=null;outlineHeadingItems=null;
+        outline.ItemsSource=null;outline.Items.Clear();outline.ItemTemplate=null;outline.ItemContainerStyle=null;displayedOutlineDocument=null;displayedOutlineVersion=null;
+    }
+    static void CollectOutlineHeadingRows(IEnumerable rows,TextDocument document,List<TextAnchor> anchors,List<object> items){
+        foreach(object row in rows){
+            var node=row as SourceOutlineNode;
+            var item=row as TreeViewItem;
+            int offset=node!=null?node.Offset:((OutlineJump)item.Tag).Offset;
+            var anchor=document.CreateAnchor(offset);anchor.SurviveDeletion=true;
+            anchor.MovementType=AnchorMovementType.AfterInsertion;
+            var stateAnchor=CreateOutlineStateAnchor(document,offset);
+            if(node!=null)node.StateAnchor=stateAnchor;else ((OutlineJump)item.Tag).StateAnchor=stateAnchor;
+            anchors.Add(anchor);items.Add(row);
+            if(node!=null){
+                if(node.Children.Count>0)CollectOutlineHeadingRows(node.Children,document,anchors,items);
+            }else if(item.HasItems)CollectOutlineHeadingRows(item.Items,document,anchors,items);
         }
-        level=0;titleStart=0;
     }
-    // "<hN>" ... "</hN>" on one line. Attributes are left to the live view's full parser; the
-    // outline's cheap check accepts the plain form only (the common one), and the closing run
-    // must exist on the same line.
-    static bool OutlineHtmlAtx(char[] text,int length,int at,out int level,out int titleStart){
-        level=0;titleStart=at;
-        if(at<0||at+4>=length||text[at]!='<')return false;
-        if(text[at+1]!='h'&&text[at+1]!='H')return false;
-        int digit=at+2;
-        if(text[digit]<'1'||text[digit]>'6')return false;
-        level=text[digit]-'0';
-        int open=digit+1;
-        if(open>=length)return false;
-        if(text[open]!='>'){
-            if(text[open]!=' '&&text[open]!='\t')return false;
-            while(open<length&&text[open]!='>')open++;
-            if(open>=length)return false;
+    static OutlineStateAnchor CreateOutlineStateAnchor(TextDocument document,int offset){
+        var line=document.GetLineByOffset(offset);
+        var start=document.CreateAnchor(line.Offset);start.MovementType=AnchorMovementType.AfterInsertion;
+        var end=document.CreateAnchor(line.EndOffset);end.MovementType=AnchorMovementType.BeforeInsertion;
+        return new OutlineStateAnchor(start,end);
+    }
+    void PublishOutlineCurrentIndex(){
+        var anchors=new List<TextAnchor>();var items=new List<object>();
+        CollectOutlineHeadingRows(outline.Items,displayedOutlineDocument,anchors,items);
+        outlineHeadingAnchors=anchors.ToArray();outlineHeadingItems=items.ToArray();
+        HookOutlineCaret();
+    }
+    bool CanSyncOutlineCurrent(){
+        return !fileOpenClosed&&outline.IsVisible&&!outlineFilesTab&&!PlainText&&source!=null&&
+            outlineHeadingAnchors!=null&&outlineHeadingAnchors.Length>0&&displayedOutlineDocument==source.Document;
+    }
+    void HookOutlineCaret(){
+        var next=CanSyncOutlineCurrent()?source:null;
+        if(outlineCaretSource==next)return;
+        UnhookOutlineCaret();
+        if(next==null)return;
+        outlineCaretSource=next;
+        next.TextArea.Caret.PositionChanged+=OutlineCaretChanged;
+        next.TextChanged+=OutlineCaretChanged;
+        next.DocumentChanged+=OutlineCaretDocumentChanged;
+        ScheduleOutlineCurrentSync();
+    }
+    void UnhookOutlineCaret(){
+        if(outlineCaretSource!=null){
+            outlineCaretSource.TextArea.Caret.PositionChanged-=OutlineCaretChanged;
+            outlineCaretSource.TextChanged-=OutlineCaretChanged;
+            outlineCaretSource.DocumentChanged-=OutlineCaretDocumentChanged;
+            outlineCaretSource=null;
         }
-        titleStart=open+1;
-        char close=(char)('0'+level);
-        for(int q=titleStart;q+3<length;q++){
-            if(text[q]!='<'||text[q+1]!='/'||(text[q+2]!='h'&&text[q+2]!='H')||text[q+3]!=close)continue;
-            if(q+4<length&&text[q+4]=='>')return true;
+        if(outlineCurrentTimer!=null)outlineCurrentTimer.Stop();
+        SetOutlineCurrentIndex(-1);
+    }
+    void OutlineCaretDocumentChanged(object sender,EventArgs args){
+        if(outlineCaretSource!=null&&displayedOutlineDocument!=outlineCaretSource.Document)UnhookOutlineCaret();
+    }
+    void OutlineCaretChanged(object sender,EventArgs args){ScheduleOutlineCurrentSync();}
+    void ScheduleOutlineCurrentSync(){
+        if(outlineCaretSource!=source||!CanSyncOutlineCurrent())return;
+        if(outlineCurrentTimer==null){
+            outlineCurrentTimer=new DispatcherTimer(DispatcherPriority.Background,Dispatcher);
+            outlineCurrentTimer.Interval=TimeSpan.FromMilliseconds(60);
+            outlineCurrentTimer.Tick+=OutlineCurrentTick;
         }
-        level=0;titleStart=at;return false;
+        outlineCurrentTimer.Stop();outlineCurrentTimer.Start();
     }
-    static bool OutlineAtx(char[] text,int length,int at,out int level,out int titleStart){
-        level=0;titleStart=at;
-        int h=at;
-        while(h<length&&text[h]=='#'&&h-at<7)h++;
-        int count=h-at;
-        if(count<1||count>6)return false;
-        /* The line's end counts, the same as the view's AtxStart: "###" alone is an empty heading
-           there. No node is listed for it (its title is empty), but it must not fall through to
-           the paragraph test, or a "---" below would promote it to a setext heading the view never
-           draws. */
-        if(h<length&&text[h]!=' '&&text[h]!='\t')return false;
-        while(h<length&&(text[h]==' '||text[h]=='\t'))h++;
-        level=count;titleStart=h;return true;
+    void OutlineCurrentTick(object sender,EventArgs args){outlineCurrentTimer.Stop();UpdateOutlineCurrentNow();}
+    void UpdateOutlineCurrentNow(){
+        if(outlineCaretSource!=source||!CanSyncOutlineCurrent())return;
+        SetOutlineCurrentIndex(OutlineHighlight.FindCurrentHeadingIndex(outlineHeadingAnchors,source.TextArea.Caret.Offset));
     }
-    // MarkdownLivePreview.ReadList's marker test, plus the task box the item body can start with.
-    static bool OutlineList(char[] text,int length,int from,out int body){
-        body=from;int p=Math.Max(0,Math.Min(from,length));
-        while(p<length&&(text[p]==' '||text[p]=='\t'))p++;
-        if(p+1<length&&"-*+".IndexOf(text[p])>=0&&(text[p+1]==' '||text[p+1]=='\t'))p++;
-        else{
-            int start=p;
-            while(p<length&&p-start<9&&text[p]>='0'&&text[p]<='9')p++;
-            if(p==start||p+1>=length||(text[p]!='.'&&text[p]!=')')||(text[p+1]!=' '&&text[p+1]!='\t'))return false;
-            p++;
-        }
-        while(p<length&&(text[p]==' '||text[p]=='\t'))p++;
-        if(p+2<length&&text[p]=='['&&text[p+2]==']'&&" xX".IndexOf(text[p+1])>=0){p+=3;while(p<length&&(text[p]==' '||text[p]=='\t'))p++;}
-        body=p;return true;
+    void SetOutlineCurrentIndex(int index){
+        if(outlineCurrentIndex==index)return;
+        if(outlineCurrentIndex>=0)SetOutlineHeadingCurrent(outlineHeadingItems[outlineCurrentIndex],false);
+        outlineCurrentIndex=index;
+        if(index>=0)SetOutlineHeadingCurrent(outlineHeadingItems[index],true);
     }
-    // MarkdownLivePreview.SetextUnderlineLevel: up to three leading whitespace characters, one or
-    // more "=" (H1) or "-" (H2), then only whitespace. 0 when the line is not an underline.
-    static int OutlineUnderline(char[] text,int length){
-        int p=0;
-        while(p<length&&p<4&&(text[p]==' '||text[p]=='\t'))p++;
-        if(p>3||p>=length)return 0;
-        char marker=text[p];
-        if(marker!='='&&marker!='-')return 0;
-        int run=p;
-        while(p<length&&text[p]==marker)p++;
-        // 11-01: one "-" under a paragraph is a list being typed, not an H2 (same rule as the live view).
-        if(marker=='-'&&p-run<2)return 0;
-        for(;p<length;p++)if(text[p]!=' '&&text[p]!='\t')return 0;
-        return marker=='='?1:2;
+    static void SetOutlineHeadingCurrent(object heading,bool value){
+        var node=heading as SourceOutlineNode;
+        if(node!=null)node.IsCurrent=value;
+        else if(value)((TreeViewItem)heading).SetValue(OutlineHighlight.IsCurrentProperty,true);
+        else ((TreeViewItem)heading).ClearValue(OutlineHighlight.IsCurrentProperty);
     }
-    // MarkdownLivePreview.IsRule: at most three leading whitespace columns (a tab counts four),
-    // three or more "-", "*" or "_" and nothing else but spaces.
-    static bool OutlineRule(char[] text,int length,int start,int indent){
-        if(indent>3)return false;
-        char marker='\0';int count=0;
-        for(int i=start;i<length;i++){
-            char c=text[i];if(c==' '||c=='\t')continue;
-            if(marker=='\0')marker=c;
-            if((c!='-'&&c!='*'&&c!='_')||c!=marker)return false;
-            count++;
-        }
-        return count>=3;
-    }
-    // "[id]: url" or "[^id]: text" at the line start, MarkdownLivePreview.DefinitionLine's shape.
-    static bool OutlineDefinition(char[] text,int length,int start){
-        if(start>=length||text[start]!='[')return false;
-        int p=start+1;
-        if(p<length&&text[p]=='^')p++;
-        int first=p;
-        while(p<length&&p-first<128&&text[p]!=']'&&text[p]!='[')p++;
-        if(p>=length||text[p]!=']'||p==first)return false;
-        p++;
-        return p<length&&text[p]==':';
-    }
-    // A line a following underline turns into a heading (MarkdownLivePreview.SetextText): plain
-    // paragraph text, not a quote, rule, ATX heading, list item or definition. An indented line is
-    // paragraph text too - the live view has no indented code block and promotes it the same way -
-    // so only the rule and definition tests keep their own three-column limit.
-    static bool OutlineParagraph(char[] text,int length){
-        if(length==0)return false;
-        int p=0,columns=0;
-        while(p<length&&(text[p]==' '||text[p]=='\t')){columns+=text[p]=='\t'?4:1;p++;}
-        if(p>=length)return false;
-        if(text[p]=='>')return false;
-        int level,start;
-        if(OutlineHtmlAtx(text,length,p,out level,out start))return false;
-        if(OutlineAtx(text,length,p,out level,out start))return false;
-        if(OutlineRule(text,length,p,columns))return false;
-        int body;
-        if(OutlineList(text,length,0,out body))return false;
-        if(columns<=3&&OutlineDefinition(text,length,p))return false;
-        return true;
-    }
-    /* The heading's raw text, markers removed. An ATX title drops the line's trailing whitespace
-       and a trailing "#" run that is a closing marker (a "#" that is part of the text, "C#", stays);
-       the caller turns it into the visible text with MarkdownPlainText.Convert, so "**굵게** 제목"
-       reads "굵게 제목" in the outline and slugs the same way in the #anchor jump. */
-    static string OutlineAtxRaw(char[] text,int length,int start){
-        int end=length;
-        while(end>start&&Char.IsWhiteSpace(text[end-1]))end--;
-        int hash=end;
-        while(hash>start&&text[hash-1]=='#')hash--;
-        if(hash<end&&(hash==start||Char.IsWhiteSpace(text[hash-1]))){end=hash;while(end>start&&Char.IsWhiteSpace(text[end-1]))end--;}
-        /* An HTML heading's closer ("</h2>", with an optional space before its ">") is markup. */
-        if(end>start&&text[end-1]=='>'){
-            int lt=end-2;
-            while(lt>start&&lt>end-8&&text[lt]!='<')lt--;
-            if(lt>=start&&text[lt]=='<'){
-                int p=lt+1;
-                if(p<end&&text[p]=='/'&&p+1<end&&(text[p+1]=='h'||text[p+1]=='H')&&p+2<end&&text[p+2]>='1'&&text[p+2]<='6'){
-                    int after=p+3;
-                    while(after<end-1&&Char.IsWhiteSpace(text[after]))after++;
-                    if(after==end-1)end=lt;
-                }
-            }
-        }
-        while(end>start&&Char.IsWhiteSpace(text[end-1]))end--;
-        if(end<=start)return null;
-        return new string(text,start,end-start);
-    }
-    static string OutlineParagraphRaw(char[] text,int length){
-        int start=0;
-        while(start<length&&Char.IsWhiteSpace(text[start]))start++;
-        int end=length;
-        while(end>start&&Char.IsWhiteSpace(text[end-1]))end--;
-        if(end<=start)return null;
-        return new string(text,start,end-start);
-    }
-    /* The visible text of a heading. MarkdownPlainText reads block structure, so a title that happens
-       to start with a block marker ("1. 개요", "- 항목", "> 인용") would lose that marker; the "("
-       prefix keeps the title one paragraph and is cut from the answer. Inline markers (bold, code,
-       links) are removed as the reader sees them. */
-    static string OutlineLabel(string raw){
+    internal static string OutlineLabel(string raw){return OutlineLabel(raw,null);}
+    static string OutlineLabel(string raw,ReferenceTable references){
         if(raw==null)return null;
-        string plain=MarkdownPlainText.Convert("("+raw);
+        string plain=MarkdownPlainText.ConvertInlineWithoutEmoji("("+raw,references);
         return plain.Length>0&&plain[0]=='('?plain.Substring(1):plain;
     }
-    static void AddOutlineNode(List<SourceOutlineNode> roots,SourceOutlineNode[] parents,int offset,string title,int level){
-        var node=new SourceOutlineNode {Title=title,Level=level,Offset=offset,Children=new List<SourceOutlineNode>(),Expanded=true};SourceOutlineNode parent=null;
+    internal static string AnchorLabel(string raw){return OutlineLabel(raw,null);}
+    static void AddOutlineNode(List<SourceOutlineNode> roots,SourceOutlineNode[] parents,int offset,string title,string tocTitle,string anchorTitle,int level){
+        var node=new SourceOutlineNode {Title=title,TocTitle=tocTitle,AnchorTitle=anchorTitle,Level=level,Offset=offset,Children=new List<SourceOutlineNode>(),Expanded=true};SourceOutlineNode parent=null;
         for(int i=level-2;i>=0;i--)if(parents[i]!=null){parent=parents[i];break;}if(parent==null)roots.Add(node);else parent.Children.Add(node);parents[level-1]=node;for(int i=level;i<parents.Length;i++)parents[i]=null;
     }
     static List<SourceOutlineNode> ScanSourceOutline(ITextSource snapshot,CancellationToken cancellation){
         var roots=new List<SourceOutlineNode>();var parents=new SourceOutlineNode[6];
-        bool pending=false;int pendingOffset=0;char[] pendingText=null;int pendingLength=0;
-        char[] head=new char[OutlineHead],spare=new char[OutlineHead];
-        // Shared streaming WalkBlocks tracks front matter, fences, <pre>, <table>, $$ math and tables
-        // identically to the live renderer while keeping O(1) ring-buffer memory and thread safety.
-        MarkdownLivePreview.WalkBlocks(snapshot,cancellation,delegate(MarkdownLivePreview.StreamBlockLine entry){
-            MarkdownLivePreview.LineBlockInfo block=entry.Block;
-            if(block.InFrontMatter||block.InFence||block.InHtmlPre||block.InHtmlTable||block.InMath||block.InTable||entry.Length>MarkdownLivePreview.CodeLineLimit){pending=false;return;}
-            string lineText=entry.Text;
-            int headLength=lineText==null?0:Math.Min(lineText.Length,OutlineHead);
-            if(headLength>0)lineText.CopyTo(0,head,0,headLength);
-            int level,titleStart;
-            OutlineClassify(head,headLength,out level,out titleStart);
-            if(level>0){
-                string title=OutlineLabel(OutlineAtxRaw(head,headLength,titleStart));
-                if(title!=null&&title.Length>0)AddOutlineNode(roots,parents,entry.Offset,title,level);
-                pending=false;return;
-            }
-            int underline=OutlineUnderline(head,headLength);
-            if(underline>0){
-                if(pending&&pendingText!=null){
-                    string promoted=OutlineLabel(OutlineParagraphRaw(pendingText,pendingLength));
-                    if(promoted!=null&&promoted.Length>0)AddOutlineNode(roots,parents,pendingOffset,promoted,underline);
-                }
-                pending=false;return;
-            }
-            if(block.Kind==MarkdownLivePreview.LineBlockKind.None&&OutlineParagraph(head,headLength)){
-                pending=true;pendingOffset=entry.Offset;pendingText=head;pendingLength=headLength;
-                char[] swap=head;head=spare;spare=swap;
-            }else pending=false;
+        var headings=new List<SourceOutlineNode>();var references=new ReferenceTable();
+        MarkdownLivePreview.WalkHeadings(snapshot,cancellation,delegate(int offset,int level,string raw){
+            headings.Add(new SourceOutlineNode {Offset=offset,Level=level,Title=raw});
+        },delegate(MarkdownLivePreview.StreamBlockLine line){
+            references.CollectDefinition(line.Text,line.Block,line.LineNumber-1);
         });
+        int tocCount=0;
+        foreach(var heading in headings){
+            cancellation.ThrowIfCancellationRequested();
+            string title=OutlineLabel(heading.Title,references);
+            if(!String.IsNullOrWhiteSpace(title)){
+                string tocTitle=tocCount++<200?TocLabel(heading.Title,references):null;
+                AddOutlineNode(roots,parents,heading.Offset,title,tocTitle,AnchorLabel(heading.Title),heading.Level);
+            }
+        }
+        AssignOutlineKeys(roots,String.Empty,cancellation);
         return roots;
+    }
+    static void AssignOutlineKeys(List<SourceOutlineNode> nodes,string parentKey,CancellationToken cancellation){
+        var counts=new Dictionary<string,int>(StringComparer.Ordinal);
+        foreach(var node in nodes){
+            cancellation.ThrowIfCancellationRequested();
+            string siblingKey=node.Level+":"+node.Title;
+            int ordinal;counts.TryGetValue(siblingKey,out ordinal);counts[siblingKey]=ordinal+1;
+            node.Key=parentKey+node.Level+":"+node.Title.Length+":"+node.Title+":"+ordinal+";";
+            if(node.Children.Count>0)AssignOutlineKeys(node.Children,node.Key,cancellation);
+        }
+    }
+    void ClearClosedOutline(){
+        if(activeDocument!=null&&displayedOutlineDocument!=null&&source!=null&&displayedOutlineDocument==source.Document)activeDocument.OutlineState=CaptureOutlineState();
+        HandOffSmallOutlineRefresh();CancelSourceOutlineBuild();ClearOutlineItems();outlineSignature=null;
+    }
+    SourceEditor outlineDocChangedSource;
+    EventHandler outlineDocChangedHandler;
+    void UnhookOutlineSourceDocumentChanged(SourceEditor target){
+        if(outlineDocChangedSource==null||outlineDocChangedHandler==null)return;
+        if(target!=null&&!Object.ReferenceEquals(outlineDocChangedSource,target))return;
+        outlineDocChangedSource.DocumentChanged-=outlineDocChangedHandler;
+        outlineDocChangedSource=null;outlineDocChangedHandler=null;
+    }
+    void SyncOutlineDocumentHook(){
+        var next=fileOpenClosed||releasingSurface||activeDocument==null?null:source;
+        if(!Object.ReferenceEquals(outlineDocChangedSource,next)){
+            UnhookOutlineSourceDocumentChanged(null);
+            outlineDocChangedSource=next;
+            if(next!=null){outlineDocChangedHandler=OutlineSourceDocumentChanged;next.DocumentChanged+=outlineDocChangedHandler;}
+        }
+        HookOutlineDocument();
+    }
+    void OutlineSourceDocumentChanged(object sender,EventArgs args){
+        if(Object.ReferenceEquals(outlineDocChangedSource,source))HookOutlineDocument();
     }
     void SetupSourceOutline(){
         outline.Loaded+=delegate{HookOutlineSideways();};
@@ -387,75 +363,104 @@ namespace MDNote {public partial class MainWindow {
         outline.SelectedItemChanged+=delegate(object sender,RoutedPropertyChangedEventArgs<object> args){if(outlineRestoring||outlinePressedItem!=null)return;var node=args.NewValue as SourceOutlineNode;if(node==null||!CodeMode||displayedOutlineDocument!=source.Document||displayedOutlineVersion==null)return;
             SelectOutlineOffset(displayedOutlineVersion.MoveOffsetTo(source.Document.Version,node.Offset));
         };
-        /* A press is the jump, whether or not the row was already selected: a click on the selected
-           row raises no selection change, so re-clicking a heading did nothing (UI bug hunt item 8),
-           and the row under the pointer is the heading the reader asked for anyway.
-           ItemsControl.ContainerFromElement answers with the container the TreeView owns, which for
-           a nested row is the top-level heading it hangs under: a press on "2. 가져갈 것" jumped to
-           the document's first H1 whenever that root was the selected row (user video, 2026-11-01
-           16:48). OutlineRowUnder stops at the row the press really landed on.
-           While that press is current, a selection change it causes (the pressed row taking the
-           selection, or a focus-driven selection of another row) stays out of the jump, so the click
-           moves the caret exactly once, to the pressed heading. Keyboard selection in the tree still
-           jumps through the Selected handlers below. */
         outline.PreviewMouseLeftButtonDown+=delegate(object sender,System.Windows.Input.MouseButtonEventArgs args){
             if(source==null||args.ChangedButton!=System.Windows.Input.MouseButton.Left)return;
             var element=args.OriginalSource as System.Windows.DependencyObject;
             var item=OutlineRowUnder(element);
             if(item==null||OutlineOnExpander(element,item))return;
             outlinePressedItem=item;
-            /* The jump waits for the input that is being handled now, so the tree finishes taking
-               the selection and the caret then comes last: focusing the source inside the press
-               would hand the keyboard back to the pressed row (a click that leaves the caret in
-               place but the keyboard in the panel). The posted pass also owns the window's end. */
+            /* WPF's TreeViewItem takes keyboard focus after the preview press handler returns. */
             Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input,new Action(delegate{
                 TreeViewItem pressed=outlinePressedItem;outlinePressedItem=null;JumpOutlineItem(pressed);
             }));
         };
-        outline.IsVisibleChanged+=delegate{if(outline.Visibility!=Visibility.Visible){CancelSourceOutline();ClearOutlineItems();outlineSignature=null;}};
-        HookOutlineDocument();
-        source.DocumentChanged+=delegate{HookOutlineDocument();};
-        Closed+=delegate{UnhookOutlineDocument();CancelSourceOutline();ClearOutlineItems();};
+        outline.IsVisibleChanged+=delegate{
+            if(outline.Visibility!=Visibility.Visible)ClearClosedOutline();
+            else HookOutlineCaret();
+        };
+        SyncOutlineDocumentHook();
+        Closed+=delegate{UnhookOutlineSourceDocumentChanged(null);UnhookOutlineDocument();CancelSourceOutline();ClearOutlineItems();};
     }
     bool RefreshLargeSourceOutline(){
-        if(source.Document.TextLength<256*1024&&source.Document.LineCount<2000){CancelSourceOutline();return false;}
+        var document=source.Document;
+        if(IsSmallOutlineDocument(document)){CancelSourceOutlineBuild();return false;}
+        var version=document.Version;
         string style=ViewSignature+"|"+outline.Width;
-        if(sourceOutlineDocument==source.Document&&Object.ReferenceEquals(sourceOutlineVersion,source.Document.Version)&&sourceOutlineStyle==style)return true;
-        /* The rows on screen belong to the document the reader was in; a tab switch makes that a
-           different document, and the new scan takes 120 ms plus the whole document before it can
-           publish. The old tab's titles must not sit in the panel for that time (UI bug hunt P3-6),
-           so a document change clears them now. A rebuild of the same document keeps its rows until
-           the new ones replace them: the publish below reads that arrangement (fold, selection,
-           scroll) back before it clears. */
-        bool sameDocument=sourceOutlineDocument==source.Document;
-        CancelSourceOutline();sourceOutlineDocument=source.Document;sourceOutlineVersion=source.Document.Version;sourceOutlineStyle=style;if(!sameDocument)ClearOutlineItems();sourceOutlineCancellation=new CancellationTokenSource();sourceOutlineTask=BuildSourceOutlineAsync(sourceOutlineCancellation,source.Document.CreateSnapshot());return true;
+        if(sourceOutlineDocument==document&&Object.ReferenceEquals(sourceOutlineVersion,version)&&sourceOutlineStyle==style){
+            if(pendingSourceOutlineNodes!=null){PublishSourceOutline(pendingSourceOutlineNodes);pendingSourceOutlineNodes=null;return true;}
+            if(sourceOutlineCancellation!=null||displayedOutlineDocument==document&&Object.ReferenceEquals(displayedOutlineVersion,version))return true;
+        }
+        CancelSourceOutlineBuild();sourceOutlineDocument=document;sourceOutlineVersion=version;sourceOutlineStyle=style;
+        if(displayedOutlineDocument!=document)ClearOutlineItems();
+        var snapshot=document.CreateSnapshot();
+        sourceOutlineCancellation=new CancellationTokenSource();
+        var previous=SynchronizationContext.Current;
+        bool installContext=!(previous is DispatcherSynchronizationContext);
+        if(installContext)SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(Dispatcher));
+        try{sourceOutlineTask=BuildSourceOutlineAsync(sourceOutlineCancellation,snapshot);}
+        finally{if(installContext)SynchronizationContext.SetSynchronizationContext(previous);}
+        return true;
     }
     async Task BuildSourceOutlineAsync(CancellationTokenSource pending,ITextSource snapshot){
-        bool published=false;
+        bool retained=false,retry=false;
         try{
-            LastSourceOutlineError=null;await Task.Delay(120,pending.Token);var nodes=await Task.Run(delegate{return ScanSourceOutline(snapshot,pending.Token);},pending.Token);
-            if(pending.IsCancellationRequested||sourceOutlineCancellation!=pending||fileOpenClosed||!CodeMode||PlainText||outline.Visibility!=Visibility.Visible||sourceOutlineDocument!=source.Document||!Object.ReferenceEquals(sourceOutlineVersion,source.Document.Version))return;
-            /* The large path's row matches the small path's: level bars, then the full title (no
-               fixed width and no trimming - the tree scrolls sideways), level 1 SemiBold. */
+#if PROBES
+            LastSourceOutlineError=null;
+#endif
+            await Task.Delay(120,pending.Token);
+            var document=sourceOutlineDocument;
+            if(!CanFinishSourceOutline(pending,document))return;
+            retry=!Object.ReferenceEquals(sourceOutlineVersion,document.Version);
+            if(retry)return;
+            var nodes=await Task.Run(delegate{return ScanSourceOutline(snapshot,pending.Token);},pending.Token);
+            if(!CanFinishSourceOutline(pending,document))return;
+            retry=!Object.ReferenceEquals(sourceOutlineVersion,document.Version);
+            if(retry)return;
+            if(outlineFilesTab)pendingSourceOutlineNodes=nodes;
+            else if(outline.Visibility==Visibility.Visible)PublishSourceOutline(nodes);
+            else return;
+            retained=true;
+        }catch(OperationCanceledException){}catch(Exception error){
+#if PROBES
+            if(!pending.IsCancellationRequested&&sourceOutlineCancellation==pending)LastSourceOutlineError=error;
+#endif
+        }finally{
+            bool latest=sourceOutlineCancellation==pending;
+            if(latest){sourceOutlineCancellation=null;if(!retained)CancelSourceOutlineBuild();}
+            pending.Dispose();
+            if(latest&&retry&&!outlineFilesTab&&outline.Visibility==Visibility.Visible)RefreshOutline();
+        }
+    }
+    bool CanFinishSourceOutline(CancellationTokenSource pending,TextDocument document){
+        return !pending.IsCancellationRequested&&sourceOutlineCancellation==pending&&!fileOpenClosed&&CodeMode&&!PlainText&&
+            source!=null&&document!=null&&sourceOutlineDocument==document&&source.Document==document;
+    }
+    void PublishSourceOutline(List<SourceOutlineNode> nodes){
             var template=new HierarchicalDataTemplate(typeof(SourceOutlineNode)) {ItemsSource=new Binding("Children")};
             var row=new FrameworkElementFactory(typeof(StackPanel));row.SetValue(StackPanel.OrientationProperty,Orientation.Horizontal);
             var mark=new FrameworkElementFactory(typeof(OutlineLevelMark));mark.SetBinding(OutlineLevelMark.LevelProperty,new Binding("Level"));mark.SetValue(FrameworkElement.MarginProperty,new Thickness(0,0,7,0));mark.SetValue(FrameworkElement.VerticalAlignmentProperty,VerticalAlignment.Center);mark.SetResourceReference(OutlineLevelMark.InkProperty,"Muted");
-            var label=new FrameworkElementFactory(typeof(TextBlock));label.SetBinding(TextBlock.TextProperty,new Binding("Title"));label.SetBinding(ToolTipService.ToolTipProperty,new Binding("Title"));label.SetBinding(System.Windows.Automation.AutomationProperties.NameProperty,new Binding("Label"));label.SetBinding(TextBlock.FontWeightProperty,new Binding("Weight"));label.SetValue(TextBlock.FontSizeProperty,FolderTree.RowFontSize(fontSize));label.SetValue(FrameworkElement.VerticalAlignmentProperty,VerticalAlignment.Center);label.SetResourceReference(TextBlock.ForegroundProperty,"Ink");row.AppendChild(mark);row.AppendChild(label);template.VisualTree=row;
-            var style=new Style(typeof(TreeViewItem),OutlineRowStyle());/* a recycling container must take its fold from the node, not from a constant: the setters below run again for every heading a rebuild binds */style.Setters.Add(new Setter(TreeViewItem.IsExpandedProperty,new Binding("Expanded"){Mode=BindingMode.TwoWay}));style.Setters.Add(new Setter(VirtualizingStackPanel.IsVirtualizingProperty,true));style.Setters.Add(new Setter(VirtualizingStackPanel.VirtualizationModeProperty,VirtualizationMode.Recycling));style.Setters.Add(new EventSetter(FrameworkElement.RequestBringIntoViewEvent,new RequestBringIntoViewEventHandler(OutlineRowBringIntoView)));
-            var state=CaptureOutlineState();
+            var label=new FrameworkElementFactory(typeof(TextBlock));label.SetBinding(TextBlock.TextProperty,new Binding("Title"));label.SetBinding(ToolTipService.ToolTipProperty,new Binding("Title"));label.SetBinding(System.Windows.Automation.AutomationProperties.NameProperty,new Binding("Label"));label.SetBinding(TextBlock.FontWeightProperty,new Binding("Weight"));label.SetValue(TextBlock.FontSizeProperty,FolderTree.RowFontSize(fontSize));label.SetValue(FrameworkElement.VerticalAlignmentProperty,VerticalAlignment.Center);row.AppendChild(mark);row.AppendChild(label);template.VisualTree=row;
+            var style=new Style(typeof(TreeViewItem),OutlineHeadingRowStyle());style.Setters.Add(new Setter(TreeViewItem.IsExpandedProperty,new Binding("Expanded"){Mode=BindingMode.TwoWay}));style.Setters.Add(new Setter(VirtualizingStackPanel.IsVirtualizingProperty,true));style.Setters.Add(new Setter(VirtualizingStackPanel.VirtualizationModeProperty,VirtualizationMode.Recycling));style.Setters.Add(new EventSetter(FrameworkElement.RequestBringIntoViewEvent,new RequestBringIntoViewEventHandler(OutlineRowBringIntoView)));
+            style.Setters.Add(new Setter(OutlineHighlight.IsCurrentProperty,new Binding("IsCurrent"){Mode=BindingMode.OneWay}));
+            var state=displayedOutlineDocument==sourceOutlineDocument?CaptureOutlineState():(activeDocument!=null&&activeDocument.OutlineState!=null&&activeDocument.OutlineState.Document==sourceOutlineDocument?activeDocument.OutlineState:null);
+            if(activeDocument!=null&&Object.ReferenceEquals(activeDocument.OutlineState,state))activeDocument.OutlineState=null;
+            RemapOutlineState(state,nodes);
             ClearOutlineItems();outline.ItemTemplate=template;outline.ItemContainerStyle=style;displayedOutlineDocument=sourceOutlineDocument;displayedOutlineVersion=sourceOutlineVersion;outline.ItemsSource=nodes;ApplyOutlineState(state);
-            // The same scan answers the in-document [TOC]; its Element waits for this list.
+            PublishOutlineCurrentIndex();
             PublishOutlineHeadings(nodes,sourceOutlineDocument,sourceOutlineVersion);
-            published=true;
-        }catch(OperationCanceledException){}catch(Exception error){if(!pending.IsCancellationRequested&&sourceOutlineCancellation==pending)LastSourceOutlineError=error;}
-        finally{if(sourceOutlineCancellation==pending){sourceOutlineCancellation=null;if(!published){sourceOutlineDocument=null;sourceOutlineVersion=null;sourceOutlineStyle=null;}}pending.Dispose();}
     }
-    // Where a small outline item jumps: the offset it was made at, carried to the current document
-    // version the way the large path maps its nodes (typing above a heading used to send the caret
-    // to the heading's old position - UI bug hunt item 2).
-    sealed class OutlineJump {internal TextDocument Document;internal ITextSourceVersion Version;internal int Offset;internal string Key;}
-    // The row under the pointer: the first TreeViewItem on the way up from the element the event
-    // named, so a nested header answers its own row and never the heading it hangs under.
+    internal sealed class OutlineStateAnchor {
+        readonly TextAnchor start,end;
+        internal OutlineStateAnchor(TextAnchor start,TextAnchor end){this.start=start;this.end=end;}
+        internal bool TryLineOffset(TextDocument document,out int offset){
+            offset=-1;
+            if(start.IsDeleted||end.IsDeleted)return false;
+            var line=document.GetLineByOffset(start.Offset);
+            if(end.Offset<line.Offset||end.Offset>line.EndOffset)return false;
+            offset=line.Offset;return true;
+        }
+    }
+    sealed class OutlineJump {internal TextDocument Document;internal ITextSourceVersion Version;internal int Offset;internal string Key;internal OutlineStateAnchor StateAnchor;}
     static TreeViewItem OutlineRowUnder(System.Windows.DependencyObject element){
         while(element!=null){
             var item=element as TreeViewItem;
@@ -476,7 +481,6 @@ namespace MDNote {public partial class MainWindow {
     void SelectOutlineOffset(int offset){
         if(source==null||source.Document==null)return;
         offset=Math.Max(0,Math.Min(offset,source.Document.TextLength));source.Focus();source.Select(offset,0);source.ScrollToLine(source.GetLineIndexFromCharacterIndex(offset));
-        // Typewriter mode: the heading goes to the middle, as a "#heading" jump does (FocusMode.cs).
         var focusSurface=FocusSurfaceOf(source);if(focusSurface!=null)focusSurface.CentreAfterJump();
     }
     void JumpOutlineItem(TreeViewItem item){
@@ -490,9 +494,6 @@ namespace MDNote {public partial class MainWindow {
         if(jump==null||jump.Version==null||jump.Document!=source.Document)return;
         SelectOutlineOffset(jump.Version.MoveOffsetTo(source.Document.Version,jump.Offset));
     }
-    /* The panel's row size, shared with the 파일 tab's file names (FolderTree.RowFontSize). The small
-       path's label is built in ToolStates.OutlineItem with its own 12-16 scale, so the size is set
-       here; weight and indent stay as that row made them (user, 2026-11-09). */
     void SetOutlineRowTextSize(TreeViewItem item){
         if(item==null)return;
         var row=item.Header as Panel;
@@ -500,12 +501,6 @@ namespace MDNote {public partial class MainWindow {
         double size=FolderTree.RowFontSize(fontSize);
         foreach(UIElement child in row.Children){var label=child as TextBlock;if(label!=null){label.FontSize=size;return;}}
     }
-    /* Sideways position of the heading list (user, 2026-11-09, three passes). The list keeps one wanted
-       horizontal offset: the reader's own moves (the horizontal scroll bar under the mouse, Shift+wheel)
-       set it, a click on a heading sets it to 0 so the row's start is always in view, and every other
-       sideways move (bring-into-view of a long or deep row, the panel opening on the current heading,
-       a selection that follows the caret) is put back to it. ScrollChanged runs inside the layout pass,
-       so the put-back costs one more arrange and nothing shifted is drawn. Vertical scrolling is untouched. */
     bool outlineSidewaysHooked,outlineSidewaysByReader;
     double outlineSidewaysWanted;
     void OutlineRowBringIntoView(object sender,RequestBringIntoViewEventArgs args){HookOutlineSideways();}
@@ -532,7 +527,6 @@ namespace MDNote {public partial class MainWindow {
         scroller.ScrollChanged+=delegate(object sender,ScrollChangedEventArgs args){
             if(args.HorizontalChange==0)return;
             if(outlineSidewaysByReader||bar!=null&&(bar.IsMouseOver||bar.IsMouseCaptureWithin)){outlineSidewaysWanted=args.HorizontalOffset;return;}
-            /* an offset past a narrower list just clamps, so this cannot loop */
             if(Math.Abs(args.HorizontalOffset-outlineSidewaysWanted)>.01)scroller.ScrollToHorizontalOffset(outlineSidewaysWanted);
         };
     }
@@ -540,34 +534,63 @@ namespace MDNote {public partial class MainWindow {
         var item=OutlineItem(node.Title,node.Level);
         SetOutlineRowTextSize(item);
         item.RequestBringIntoView+=OutlineRowBringIntoView;
-        item.Tag=new OutlineJump {Document=document,Version=version,Offset=node.Offset,Key=OutlineKey(node.Level,node.Title)};
+        item.Tag=new OutlineJump {Document=document,Version=version,Offset=node.Offset,Key=node.Key};
         item.Selected+=delegate(object sender,RoutedEventArgs args){if(args.OriginalSource!=sender||outlineRestoring||outlinePressedItem!=null)return;JumpOutlineItem(item);args.Handled=true;};
         foreach(var child in node.Children)item.Items.Add(CreateSourceOutlineItem(child,document,version));return item;
     }
-    void RefreshSmallSourceOutline(){
-        var snapshot=source.Document.CreateSnapshot();var version=snapshot.Version;
+    void RefreshSmallSourceOutline(bool reuseRows,bool sameDocument){
+        var document=source.Document;var snapshot=document.CreateSnapshot();var version=snapshot.Version;
         var nodes=ScanSourceOutline(snapshot,CancellationToken.None);
-        foreach(var node in nodes)outline.Items.Add(CreateSourceOutlineItem(node,source.Document,version));
-        PublishOutlineHeadings(nodes,source.Document,version);
+        OutlineState state=null;int index=0;
+        if(reuseRows&&displayedOutlineDocument==document&&outline.ItemsSource==null&&outlineHeadingAnchors!=null&&
+           SmallOutlineRowsMatch(outline.Items,nodes,ref index)&&index==outlineHeadingAnchors.Length){
+            index=0;RebaseSmallOutlineJumps(nodes,version,ref index);
+            displayedOutlineVersion=version;
+            UpdateOutlineCurrentNow();
+        }else{
+            state=sameDocument&&displayedOutlineDocument==document?CaptureOutlineState():(activeDocument!=null&&activeDocument.OutlineState!=null&&activeDocument.OutlineState.Document==document?activeDocument.OutlineState:null);
+            if(activeDocument!=null&&Object.ReferenceEquals(activeDocument.OutlineState,state))activeDocument.OutlineState=null;
+            RemapOutlineState(state,nodes);
+            ClearOutlineItems();outlineSignature=null;
+            foreach(var node in nodes)outline.Items.Add(CreateSourceOutlineItem(node,document,version));
+            displayedOutlineDocument=document;displayedOutlineVersion=version;
+            PublishOutlineCurrentIndex();
+        }
+        PublishOutlineHeadings(nodes,document,version);
+        ApplyOutlineState(state);
     }
-    /* What the reader arranged in the tree, so the rebuild an edit causes does not unfold every
-       heading, drop the selection or put the list back at the top (UI bug hunt P2-4). A heading's
-       key is its level and visible text: an offset would move whenever an earlier line is typed
-       into, and two headings with the same text fold and select together, which is what a
-       duplicate pair looks like to the reader anyway. */
-    static string OutlineKey(int level,string title){return "H"+level+" "+title;}
-    sealed class OutlineState {
+    bool SmallOutlineRowsMatch(ItemCollection rows,List<SourceOutlineNode> nodes,ref int index){
+        if(rows.Count!=nodes.Count)return false;
+        for(int i=0;i<nodes.Count;i++){
+            var node=nodes[i];var item=rows[i] as TreeViewItem;var jump=item==null?null:item.Tag as OutlineJump;
+            if(jump==null||jump.Key!=node.Key||index>=outlineHeadingAnchors.Length||outlineHeadingAnchors[index].Offset!=node.Offset)return false;
+            index++;
+            if(!SmallOutlineRowsMatch(item.Items,node.Children,ref index))return false;
+        }
+        return true;
+    }
+    void RebaseSmallOutlineJumps(List<SourceOutlineNode> nodes,ITextSourceVersion version,ref int index){
+        foreach(var node in nodes){
+            var jump=(OutlineJump)((TreeViewItem)outlineHeadingItems[index++]).Tag;
+            jump.Offset=node.Offset;jump.Version=version;
+            RebaseSmallOutlineJumps(node.Children,version,ref index);
+        }
+    }
+    internal sealed class OutlineState {
         internal readonly HashSet<string> Folded=new HashSet<string>();
+        internal readonly Dictionary<int,string> Positions=new Dictionary<int,string>();
+        internal readonly HashSet<int> AmbiguousPositions=new HashSet<int>();
+        internal TextDocument Document;
         internal string Selected;
         internal double Scroll;
     }
     OutlineState CaptureOutlineState(){
-        var state=new OutlineState();
+        var state=new OutlineState {Document=displayedOutlineDocument};
         var scroller=ScrollViewerIn(outline);
         state.Scroll=scroller==null?0:scroller.VerticalOffset;
         object selected=outline.SelectedItem;
         var node=selected as SourceOutlineNode;
-        if(node!=null)state.Selected=OutlineKey(node.Level,node.Title);
+        if(node!=null)state.Selected=node.Key;
         else{var item=selected as TreeViewItem;var jump=item==null?null:item.Tag as OutlineJump;if(jump!=null)state.Selected=jump.Key;}
         if(outline.ItemsSource!=null){
             foreach(object entry in outline.Items){var root=entry as SourceOutlineNode;if(root!=null)CaptureOutlineNode(root,state);}
@@ -577,14 +600,103 @@ namespace MDNote {public partial class MainWindow {
         return state;
     }
     static void CaptureOutlineNode(SourceOutlineNode node,OutlineState state){
-        if(!node.Expanded&&node.Children.Count>0)state.Folded.Add(OutlineKey(node.Level,node.Title));
+        CaptureOutlinePosition(node.Key,node.StateAnchor,state);
+        if(!node.Expanded&&node.Children.Count>0)state.Folded.Add(node.Key);
         foreach(var child in node.Children)CaptureOutlineNode(child,state);
     }
     static void CaptureOutlineItem(TreeViewItem item,OutlineState state){
         var jump=item.Tag as OutlineJump;
-        if(jump!=null&&!item.IsExpanded&&item.Items.Count>0)state.Folded.Add(jump.Key);
+        if(jump!=null){
+            CaptureOutlinePosition(jump.Key,jump.StateAnchor,state);
+            if(!item.IsExpanded&&item.Items.Count>0)state.Folded.Add(jump.Key);
+        }
         foreach(object entry in item.Items){var child=entry as TreeViewItem;if(child!=null)CaptureOutlineItem(child,state);}
     }
+    static void CaptureOutlinePosition(string key,OutlineStateAnchor anchor,OutlineState state){
+        if(state.Document==null||anchor==null)return;
+        int offset;if(!anchor.TryLineOffset(state.Document,out offset))return;
+        if(state.AmbiguousPositions.Contains(offset))return;
+        if(state.Positions.ContainsKey(offset)){state.Positions.Remove(offset);state.AmbiguousPositions.Add(offset);}
+        else state.Positions.Add(offset,key);
+    }
+    static void RemapOutlineState(OutlineState state,List<SourceOutlineNode> nodes){
+        if(state==null)return;
+        var folded=new HashSet<string>();string selected=null;
+        RemapOutlineNodes(nodes,state,folded,ref selected);
+        state.Folded.Clear();state.Folded.UnionWith(folded);state.Selected=selected;
+    }
+    static void RemapOutlineNodes(List<SourceOutlineNode> nodes,OutlineState state,HashSet<string> folded,ref string selected){
+        foreach(var node in nodes){
+            string oldKey;
+            if(state.Positions.TryGetValue(node.Offset,out oldKey)){
+                if(state.Folded.Contains(oldKey))folded.Add(node.Key);
+                if(state.Selected==oldKey)selected=node.Key;
+            }
+            RemapOutlineNodes(node.Children,state,folded,ref selected);
+        }
+    }
+#if PROBES
+    static void AnchorOutlineProbeNodes(List<SourceOutlineNode> nodes,TextDocument document){
+        foreach(var node in nodes){
+            node.StateAnchor=CreateOutlineStateAnchor(document,node.Offset);
+            AnchorOutlineProbeNodes(node.Children,document);
+        }
+    }
+    internal static string OutlineProbeStage;
+    internal static bool OutlineHeadingLevelEditProbe(){
+        const string sample="## 계획\n#### 세부 항목\n\n# 다음\n#### 다른 항목";
+        foreach(int level in new[]{1,3}){
+            int heading=level;
+            if(!OutlineEditKeepsFold(sample,0,true,delegate(TextDocument document){
+                var result=MarkdownCommands.SetHeading(document,0,0,heading);
+                if(result!=null)foreach(SourceEdit edit in result.Edits)document.Replace(edit.Offset,edit.Length,edit.Text);
+            })){OutlineProbeStage="level "+level;return false;}
+        }
+        if(!OutlineEditKeepsFold(sample,0,true,delegate(TextDocument document){document.Replace(3,2,"다음 주 계획");})){OutlineProbeStage="body replaced";return false;}
+        if(!OutlineEditKeepsFold(sample,0,true,delegate(TextDocument document){document.Insert(5,"\n");})){OutlineProbeStage="enter at end";return false;}
+        if(!OutlineEditKeepsFold(sample,0,false,delegate(TextDocument document){var line=document.GetLineByNumber(1);document.Remove(line.Offset,line.TotalLength);})){OutlineProbeStage="line deleted";return false;}
+        if(!OutlineEditKeepsFold(sample,1,false,delegate(TextDocument document){var blank=document.GetLineByNumber(3);var line=document.GetLineByNumber(4);document.Remove(blank.EndOffset,line.EndOffset-blank.EndOffset);})){OutlineProbeStage="joined into previous line";return false;}
+        return true;
+    }
+    static bool OutlineEditKeepsFold(string sample,int folded,bool keep,Action<TextDocument> edit){
+        var document=new TextDocument(sample);
+        var nodes=ScanSourceOutline(document.CreateSnapshot(),CancellationToken.None);
+        if(nodes.Count!=2||nodes[folded].Children.Count!=1)return false;
+        AnchorOutlineProbeNodes(nodes,document);
+        nodes[folded].Expanded=false;
+        edit(document);
+        var state=new OutlineState {Document=document,Selected=nodes[folded].Key};
+        foreach(var node in nodes)CaptureOutlineNode(node,state);
+        var next=ScanSourceOutline(document.CreateSnapshot(),CancellationToken.None);
+        RemapOutlineState(state,next);
+        if(!keep)return state.Folded.Count==0&&state.Selected==null;
+        return next.Count>folded&&state.Folded.Count==1&&state.Folded.Contains(next[folded].Key)&&state.Selected==next[folded].Key;
+    }
+    internal static bool OutlineDuplicateEditProbe(){
+        const string original="## 회의록\n### 기획\n\n## 회의록\n### 개발";
+        const string inserted="## 회의록\n### 운영\n\n";
+        var document=new TextDocument(original);
+        var nodes=ScanSourceOutline(document.CreateSnapshot(),CancellationToken.None);
+        if(nodes.Count!=2)return false;
+        AnchorOutlineProbeNodes(nodes,document);
+        nodes[1].Expanded=false;
+        document.Insert(0,inserted);
+        var state=new OutlineState {Document=document,Selected=nodes[1].Key};
+        foreach(var node in nodes)CaptureOutlineNode(node,state);
+        var next=ScanSourceOutline(document.CreateSnapshot(),CancellationToken.None);
+        RemapOutlineState(state,next);
+        if(next.Count!=3||state.Folded.Count!=1||!state.Folded.Contains(next[2].Key)||state.Selected!=next[2].Key)return false;
+        foreach(var node in next)ApplyOutlineNode(node,state);
+        if(!next[0].Expanded||!next[1].Expanded||next[2].Expanded)return false;
+        AnchorOutlineProbeNodes(next,document);
+        document.Remove(0,inserted.Length);
+        state=new OutlineState {Document=document,Selected=next[2].Key};
+        foreach(var node in next)CaptureOutlineNode(node,state);
+        next=ScanSourceOutline(document.CreateSnapshot(),CancellationToken.None);
+        RemapOutlineState(state,next);
+        return next.Count==2&&state.Folded.Count==1&&state.Folded.Contains(next[1].Key)&&state.Selected==next[1].Key;
+    }
+#endif
     void ApplyOutlineState(OutlineState state){
         if(state==null)return;
         if(outline.ItemsSource!=null){
@@ -594,9 +706,6 @@ namespace MDNote {public partial class MainWindow {
         }
         string selected=state.Selected;double scroll=state.Scroll;
         if(selected==null&&scroll<=0)return;
-        /* The new rows, their containers and the scroll range exist only after this frame's layout,
-           so the selection and the scroll go in one posted pass - selection first, so the
-           BringIntoView it can cause is corrected by the offset put back after it. */
         Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Loaded,new Action(delegate{
             if(outline.Visibility!=Visibility.Visible)return;
             if(selected!=null)SelectOutlineKey(selected);
@@ -604,7 +713,7 @@ namespace MDNote {public partial class MainWindow {
         }));
     }
     static void ApplyOutlineNode(SourceOutlineNode node,OutlineState state){
-        node.Expanded=!state.Folded.Contains(OutlineKey(node.Level,node.Title));
+        node.Expanded=!state.Folded.Contains(node.Key);
         foreach(var child in node.Children)ApplyOutlineNode(child,state);
     }
     static void ApplyOutlineItem(TreeViewItem item,OutlineState state){
@@ -612,17 +721,12 @@ namespace MDNote {public partial class MainWindow {
         if(jump!=null)item.IsExpanded=!state.Folded.Contains(jump.Key);
         foreach(object entry in item.Items){var child=entry as TreeViewItem;if(child!=null)ApplyOutlineItem(child,state);}
     }
-    // Restoring the selection must not run the jump: the caret stays where the user left it while
-    // editing. outlineRestoring silences the small path's Selected handler and the large path's
-    // SelectedItemChanged one for that one assignment.
     void SelectOutlineKey(string key){
         TreeViewItem item=OutlineItemForKey(key);
         if(item==null)return;
         outlineRestoring=true;
         try{item.IsSelected=true;}finally{outlineRestoring=false;}
     }
-    // Best effort: a virtualized tree realizes only the rows on screen, and a heading that never
-    // realized has no item to select (its fold and the scroll still come back).
     TreeViewItem OutlineItemForKey(string key){
         foreach(object entry in outline.Items){
             var item=entry as TreeViewItem;
@@ -643,9 +747,7 @@ namespace MDNote {public partial class MainWindow {
     }
     static TreeViewItem OutlineNodeContainer(TreeViewItem container,SourceOutlineNode node,string key){
         if(container==null)return null;
-        if(OutlineKey(node.Level,node.Title)==key)return container;
-        /* A folded node's children are not in the container tree, and the fold was just restored
-           from the reader's state; expanding it here would fight what the user set. */
+        if(node.Key==key)return container;
         if(!container.IsExpanded)return null;
         foreach(var child in node.Children){
             var next=container.ItemContainerGenerator.ContainerFromItem(child) as TreeViewItem;

@@ -106,6 +106,7 @@ public partial class MainWindow {
         File.WriteAllText(legacy,"<?xml version=\"1.0\" encoding=\"utf-8\"?><MDNote font=\"Malgun Gothic\" size=\"16\" dark=\"false\" />",new UTF8Encoding(false));
         reread=ViewPreferences.Load(legacy,out unreadable);
         check("wrap: a file without the attribute keeps wrapping",!unreadable&&reread.WordWrap,"unreadable="+unreadable+", wrap="+reread.WordWrap);
+        VerifyPreferenceLanguage(folder,check);
         // 2.6.0 startup: the GPU flag is read by a forward reader; it must answer what the DOM read answered.
         string gpu=Path.Combine(folder,"settings-gpu.xml");
         Action<string,string> put=delegate(string name,string xml){File.WriteAllText(Path.Combine(folder,name),xml,new UTF8Encoding(false));};
@@ -122,6 +123,23 @@ public partial class MainWindow {
         var lazySource=new ViewPreferences {Language="ja",Dark=true,Size=18,Family="Yu Gothic UI",Recent=new List<string>{a,b},GpuAcceleration=true};
         check("lazy last-saved text: a Copy() serializes the same as its source",lazySource.Copy().Serialize()==lazySource.Serialize(),"copy="+(lazySource.Copy().Serialize()==lazySource.Serialize()));
     }
+    static void VerifyPreferenceLanguage(string folder,Action<string,bool,string> check){
+        var firstRun=new ViewPreferences();int reads=0;
+        Func<string> legacy=delegate{reads++;return "en";};
+        firstRun.ApplyFirstRunLanguage("zh-TW",legacy);
+        check("R2-23 installer wins over legacy language",reads==0&&firstRun.Language=="zh-TW"&&firstRun.Family=="Microsoft JhengHei UI","language="+firstRun.Language+", font="+firstRun.Family);
+        firstRun.ApplyFirstRunLanguage(null,legacy);
+        var baseline=firstRun.Copy();
+        check("R2-23 registry choice and font copied into baseline",reads==1&&baseline.Language=="en"&&baseline.Family=="Segoe UI","language="+baseline.Language+", font="+baseline.Family);
+        string path=Path.Combine(folder,"settings-language.xml");
+        File.WriteAllText(path,"<MDNote language=\"fr\"/>");
+        bool unreadable;
+        var loaded=ViewPreferences.Load(path,out unreadable);
+        check("R2-23 unknown language uses the Korean default font",!unreadable&&loaded.Language=="ko"&&loaded.Family=="Malgun Gothic","language="+loaded.Language+", font="+loaded.Family);
+        File.WriteAllText(path,"<MDNote language=\"fr\" font=\"Consolas\"/>");
+        loaded=ViewPreferences.Load(path,out unreadable);
+        check("R2-23 normalizing language leaves an explicit font alone",!unreadable&&loaded.Language=="ko"&&loaded.Family=="Consolas","language="+loaded.Language+", font="+loaded.Family);
+    }
     // F1..F12 must stay in a focused input field. The handler asks FunctionKeyFocus when a probe sets
     // it, so this runs without a real keyboard.
     static void VerifyFunctionKeyFocus(MainWindow window,Action<string,bool,string> check){
@@ -135,11 +153,132 @@ public partial class MainWindow {
             var fieldKey=new KeyEventArgs(Keyboard.PrimaryDevice,PresentationSource.FromVisual(window),0,Key.F3){RoutedEvent=Keyboard.PreviewKeyDownEvent};
             window.RaiseEvent(fieldKey);LongLineBench.Idle();
             check("keys: F3 with the find box focused stays in the field",!fieldKey.Handled&&window.text==before,"handled="+fieldKey.Handled+", textChanged="+(window.text!=before));
+            window.EnsureFolderTabContent();
+            var folderRow=window.FolderItem(new FolderTreeEntry {Name="Files",IsFolder=true});
+            window.folderTree.Items.Add(folderRow);
+            foreach(IInputElement treeFocus in new IInputElement[]{folderRow,window.outline}){
+                FunctionKeyFocus=delegate{return treeFocus;};
+                bool undo=DispatchSettingsKey(window,Key.Z,ModifierKeys.Control);
+                bool bold=DispatchSettingsKey(window,Key.B,ModifierKeys.Control);
+                bool heading=DispatchSettingsKey(window,Key.F3,ModifierKeys.None);
+                LongLineBench.Idle();
+                check("R2-19 editing keys stay out of the document from "+treeFocus.GetType().Name,
+                    !undo&&!bold&&!heading&&window.text==before,"undo="+undo+", bold="+bold+", heading="+heading+", textChanged="+(window.text!=before));
+            }
+            bool find=DispatchSettingsKey(window,Key.F,ModifierKeys.Control);
+            check("R2-19 window shortcuts still work from the outline",find,"handled="+find);
+            window.CloseSearch();
             FunctionKeyFocus=delegate{return window.source.TextArea;};
             var bodyKey=new KeyEventArgs(Keyboard.PrimaryDevice,PresentationSource.FromVisual(window),0,Key.F3){RoutedEvent=Keyboard.PreviewKeyDownEvent};
             window.RaiseEvent(bodyKey);LongLineBench.Idle();
             check("keys: F3 on the body still runs the shortcut",bodyKey.Handled&&window.text!=before,"handled="+bodyKey.Handled+", textChanged="+(window.text!=before));
         }finally{FunctionKeyFocus=null;}
+    }
+    static void VerifyToolbarAltOwners(MainWindow window,Action<string,bool,string> check){
+        var oldModifiers=ShortcutModifiersProbe;var oldFocus=KeyboardCommandFocus;
+        bool oldPending=window.toolbarAltPending,oldRelease=window.shortcutAltRelease;
+        int focusReads=0;bool body=false;
+        try{
+            KeyboardCommandFocus=delegate{focusReads++;return body;};
+            var presentation=PresentationSource.FromVisual(window);
+            var down=new KeyEventArgs(Keyboard.PrimaryDevice,presentation,0,Key.LeftAlt){RoutedEvent=Keyboard.PreviewKeyDownEvent};
+            var up=new KeyEventArgs(Keyboard.PrimaryDevice,presentation,0,Key.LeftAlt){RoutedEvent=Keyboard.PreviewKeyUpEvent};
+            ShortcutModifiersProbe=ModifierKeys.Alt;
+            window.TrackToolbarAlt(window,down);bool rejected=!window.toolbarAltPending;
+            body=true;window.TrackToolbarAlt(window,down);bool armed=window.toolbarAltPending;
+            body=false;focusReads=0;window.shortcutAltRelease=false;ShortcutModifiersProbe=ModifierKeys.None;
+            window.ShortcutKeyUp(window,up);
+            check("R5-26 Alt alone reads shared editor focus on press and release",rejected&&armed&&!up.Handled&&focusReads==1&&!window.toolbarAltPending,
+                "rejected="+rejected+", armed="+armed+", release focus reads="+focusReads);
+            window.shortcutAltRelease=true;ShortcutModifiersProbe=ModifierKeys.Alt;
+            window.ShortcutKeyUp(window,up);bool held=up.Handled&&window.shortcutAltRelease;
+            up.Handled=false;ShortcutModifiersProbe=ModifierKeys.None;
+            window.ShortcutKeyUp(window,up);
+            check("R5-26 Alt release follows shared held modifiers",held&&up.Handled&&!window.shortcutAltRelease,"held="+held+", consumed="+up.Handled);
+        }finally{
+            ShortcutModifiersProbe=oldModifiers;KeyboardCommandFocus=oldFocus;
+            window.toolbarAltPending=oldPending;window.shortcutAltRelease=oldRelease;
+        }
+    }
+    static bool DispatchSettingsKey(MainWindow window,Key key,ModifierKeys modifiers){
+        var args=new KeyEventArgs(Keyboard.PrimaryDevice,PresentationSource.FromVisual(window),0,key){RoutedEvent=Keyboard.PreviewKeyDownEvent};
+        return window.DispatchShortcut(args,modifiers);
+    }
+    static void VerifyViewButtonLabelWidths(MainWindow window,Action<string,bool,string> check){
+        string previous=window.language;bool? previousMode=window.textMode;
+        try{
+            window.language="en";window.ApplyLanguage();
+            window.textMode=true;window.UpdateOutlineMode();LongLineBench.Idle();
+            bool files=window.outlineButtonLabel.Text=="Files";
+            window.textMode=false;window.UpdateOutlineMode();
+            bool queued=window.viewWidthSyncQueued;
+            LongLineBench.Idle();
+            double width=window.outlineButton.MinWidth;
+            check("R6-19 changing Files to Outline remeasures all view buttons",files&&window.outlineButtonLabel.Text=="Outline"&&queued&&
+                width>Ui.CompactToggleBox&&window.preview.MinWidth==width&&window.quickText.MinWidth==width,
+                "Files="+files+", label="+window.outlineButtonLabel.Text+", queued="+queued+", width="+width);
+        }finally{window.textMode=previousMode;window.UpdateOutlineMode();window.language=previous;window.ApplyLanguage();LongLineBench.Idle();}
+    }
+    static void VerifyWorkAreaFallback(Action<string,bool,string> check){
+        var owner=new Window {WindowState=WindowState.Maximized};
+        try{
+            Rect primary=SystemParameters.WorkArea;
+            Rect bounds=new Rect(primary.Left,primary.Top,32,32);
+            Rect byBounds=WorkAreaFor(bounds),byOwner=WorkAreaFor(owner,bounds),fallback=WorkAreaFor(owner,Rect.Empty);
+            check("R6-19 owner without a handle uses bounds, then primary work area if bounds are absent",byBounds==byOwner&&fallback==primary,
+                "bounds="+byBounds+", owner="+byOwner+", fallback="+fallback);
+        }finally{owner.Close();}
+    }
+    static void VerifyFolderLanguage(MainWindow window,Action<string,bool,string> check){
+        string previous=window.language;
+        try{
+            window.language="en";window.ApplyLanguage();
+            window.EnsureFolderTabContent();
+            window.folderName.Text="보기";
+            window.folderTree.Items.Clear();
+            var directory=window.FolderItem(new FolderTreeEntry {Name="파일",IsFolder=true});
+            var file=window.FolderItem(new FolderTreeEntry {Name="문서.md"});
+            var more=window.FolderMoreItem();
+            window.folderTree.Items.Add(directory);window.folderTree.Items.Add(file);window.folderTree.Items.Add(more);
+            var english=window.languageItems.Find(item=>Object.Equals(item.Tag,"en"));
+            english.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            var directoryLabel=(TextBlock)((Grid)directory.Header).Children[1];
+            var fileLabel=(TextBlock)((Grid)file.Header).Children[1];
+            check("R2-20 reselecting English preserves filesystem names",window.folderName.Text=="보기"&&directoryLabel.Text=="파일"&&fileLabel.Text=="문서.md",
+                window.folderName.Text+" / "+directoryLabel.Text+" / "+fileLabel.Text);
+            window.language="ja";window.ApplyLanguage();
+            check("R2-20 changing language translates only folder panel chrome",window.folderName.Text=="보기"&&directoryLabel.Text=="파일"&&fileLabel.Text=="문서.md"&&
+                ((TextBlock)more.Header).Text==window.T("더 있음")&&(string)window.folderNewButton.ToolTip==window.T(FolderNewDocumentText)&&
+                System.Windows.Automation.AutomationProperties.GetName(window.folderNewButton)==window.T(FolderNewDocumentText),((TextBlock)more.Header).Text+" / "+window.folderNewButton.ToolTip);
+        }finally{window.language=previous;window.ApplyLanguage();}
+    }
+    static void VerifyRecentLanguage(MainWindow window,string folder,Action<string,bool,string> check){
+        string previous=window.language;bool wasOff=window.recentOff;
+        var previousFiles=new List<string>(window.recentFiles);
+        string[] names={"Document.md","문서.md","Document.txt","Edit","Save"};
+        try{
+            window.language="en";window.ApplyLanguage();
+            window.recentOff=false;window.recentFiles.Clear();
+            foreach(string name in names)window.recentFiles.Add(Path.Combine(folder,name));
+            window.RefreshRecent();
+            foreach(string code in new[]{"ko","ja","zh-CN","zh-TW","en"}){
+                window.language=code;window.ApplyLanguage();
+                var labels=new List<string>();bool kept=true;
+                for(int i=0;i<names.Length;i++){
+                    var entry=(MenuItem)window.recentMenu.Items[i];
+                    string label=((TextBlock)entry.Header).Text;
+                    labels.Add(label);
+                    kept&=label==names[i]&&Object.Equals(entry.ToolTip,window.recentFiles[i]);
+                }
+                bool chrome=Object.Equals(window.recentMenu.Header,window.T("최근 파일"))&&
+                    Object.Equals(window.recentClearItem.Header,window.T("최근 파일 기록 삭제"))&&
+                    Object.Equals(window.recentOffItem.Header,window.T("최근 파일 사용 안 함"));
+                check("R3-10 only recent menu chrome translates ("+code+")",kept&&chrome,String.Join(" / ",labels)+", chrome="+chrome);
+            }
+        }finally{
+            window.recentOff=wasOff;window.recentFiles.Clear();window.recentFiles.AddRange(previousFiles);window.RefreshRecent();
+            window.language=previous;window.ApplyLanguage();
+        }
     }
     // Word wrap is a saved view setting now (P3-24): the window field, the menu check and the saved
     // snapshot follow the same value.
@@ -160,6 +299,7 @@ public partial class MainWindow {
         MainWindow window=null;
         try{
             VerifyReviewSettings(delegate(string name,bool ok,string detail){line(ok,"review","-","-","-",name,detail);});
+            VerifyWorkAreaFallback(delegate(string name,bool ok,string detail){line(ok,"window","-","-","-",name,detail);});
             VerifyPreferenceMerge(folder,delegate(string name,bool ok,string detail){line(ok,"prefs","-","-","-",name,detail);});
             foreach(bool sourceMode in new[]{false,true}){
                 string view=sourceMode?"source":"live";
@@ -219,8 +359,14 @@ public partial class MainWindow {
                 int tables=SettingsMatrixProbeHelpers.TableLines(window.source.Document);
                 line(tables==2,view,"-","-","-","tables","table delimiter lines="+tables);
                 if(!sourceMode){
+                    VerifyToolbarAltOwners(window,delegate(string name,bool ok,string detail){line(ok,"keys","-","-","-",name,detail);});
+                    bool lightMenu=ShortcutDialog.ProbeSlotMenuTheme(window,false),darkMenu=ShortcutDialog.ProbeSlotMenuTheme(window,true);
+                    line(lightMenu&&darkMenu,"keys","-","-","-","R5-26 shortcut menu follows supplied theme with the same owner background","light="+lightMenu+", dark="+darkMenu);
                     VerifyFunctionKeyFocus(window,delegate(string name,bool ok,string detail){line(ok,"keys","-","-","-",name,detail);});
                     VerifyWrapPreference(window,delegate(string name,bool ok,string detail){line(ok,"wrap","-","-","-",name,detail);});
+                    VerifyViewButtonLabelWidths(window,delegate(string name,bool ok,string detail){line(ok,"view buttons","-","-","-",name,detail);});
+                    VerifyFolderLanguage(window,delegate(string name,bool ok,string detail){line(ok,"folders","-","-","-",name,detail);});
+                    VerifyRecentLanguage(window,folder,delegate(string name,bool ok,string detail){line(ok,"recent","-","-","-",name,detail);});
                 }
                 window.CaptureTab();foreach(var state in window.documents)state.Saved=state.Text;
                 window.saved=window.text;window.savedTextMode=window.PlainText;window.Close();window=null;LongLineBench.Idle();

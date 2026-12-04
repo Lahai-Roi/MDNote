@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
 using System.Text;
@@ -37,6 +38,9 @@ internal static class RecoveryProbe {
                file" state, so age must not take it either. */
             var clearedRecord=new RecoveryRecord {Name="generated-original.md",OriginalPath=Path.Combine(outDir,"generated-cleared.md"),PlainText=false,CodePage=65001,Newline="\n"};
             WriteDraft(clearedId,clearedRecord,"");
+            string recoveredEmptyId=Guid.NewGuid().ToString("N");
+            WriteDraft(recoveredEmptyId,new RecoveryRecord {Name=clearedRecord.Name,OriginalPath="",RecoveryOriginalPath=clearedRecord.OriginalPath,CodePage=65001,Newline="\n"},"");
+            string recoveredEmptyFile=DraftFile(recoveredEmptyId);
             RecoveryStore.ReleaseTestOwner();
             string oldFile=DraftFile(oldId),recentFile=DraftFile(recentId),emptyFile=DraftFile(emptyId),clearedFile=DraftFile(clearedId);
             check("generated drafts written",File.Exists(oldFile)&&File.Exists(recentFile)&&File.Exists(emptyFile)&&File.Exists(clearedFile),"old="+File.Exists(oldFile)+", recent="+File.Exists(recentFile)+", emptyNew="+File.Exists(emptyFile)+", emptyOriginal="+File.Exists(clearedFile));
@@ -44,7 +48,11 @@ internal static class RecoveryProbe {
             File.SetLastWriteTimeUtc(recentFile,DateTime.UtcNow.AddDays(-1));
             File.SetLastWriteTimeUtc(emptyFile,DateTime.UtcNow.AddDays(-8));
             File.SetLastWriteTimeUtc(clearedFile,DateTime.UtcNow.AddDays(-8));
+            File.SetLastWriteTimeUtc(recoveredEmptyFile,DateTime.UtcNow.AddDays(-8));
             int removed=RecoveryStore.PurgeOlderThan(TimeSpan.FromDays(7));
+            var recoveredEmpty=File.Exists(recoveredEmptyFile)?RecoveryStore.Read(recoveredEmptyFile):null;
+            check("keeps an aged empty crash draft with a recovery origin",recoveredEmpty!=null&&recoveredEmpty.OriginalPath==""&&recoveredEmpty.RecoveryOriginalPath==clearedRecord.OriginalPath,
+                "exists="+(recoveredEmpty!=null)+", origin="+(recoveredEmpty==null?"":recoveredEmpty.RecoveryOriginalPath));
             /* Unsaved text never expires: a draft deferred with "나중에" is offered at every start
                until the user restores it or deletes it in the recovery window. Only a provably empty
                new-document draft (no text, no original file) is removed by age. */
@@ -66,9 +74,19 @@ internal static class RecoveryProbe {
             RecoveryStore.ReleaseTestOwner();
             int aged=RecoveryStore.PurgeOlderThan(TimeSpan.FromDays(7));
             check("released draft is purged",aged==1&&!File.Exists(liveFile)&&File.Exists(oldFile)&&File.Exists(clearedFile),"removed="+aged+", live="+File.Exists(liveFile)+", oldText="+File.Exists(oldFile)+", emptyOriginal="+File.Exists(clearedFile));
+            VerifyOrphanOwnerLocks(oldFile,check);
+            VerifyLegacyV4(check);
             VerifyRecoveredSaveAsStart(outDir,check);
             VerifyRestoredDraftStaysUnsaved(outDir,check);
+            VerifyRestoredDraftSourceView(check);
+            VerifyEmptySessionDiscard(check);
             VerifySavedRestoredDraftIsGone(outDir,check);
+            VerifyOneLineDraftNewline(check);
+            VerifyCleanSessionNewline(check);
+            VerifySessionPlacement(check);
+            VerifyCleanSessionReadStamp(check);
+            VerifyRevertedTextRecovery(check);
+            VerifyDirtySessionDiskChanges(check);
             VerifyFailedOpenKeepsDocument(outDir,check);
         }catch(Exception ex){all=false;report.Append("EXCEPTION ").Append(ex).Append('\n');}
         finally{
@@ -79,15 +97,53 @@ internal static class RecoveryProbe {
         File.WriteAllText(all?passFile:failFile,report.ToString(),new UTF8Encoding(false));
         return all?0:1;
     }
+    static void VerifyOrphanOwnerLocks(string referencedDraft,Action<string,bool,string> check){
+        string root=RecoveryStore.Root;
+        string referencedOwner=Guid.NewGuid().ToString("N");
+        string referencedLock=Path.Combine(root,referencedOwner+".lock");
+        File.Copy(referencedDraft,Path.Combine(root,referencedOwner+"-"+Guid.NewGuid().ToString("N")+".draft"));
+        File.WriteAllBytes(referencedLock,new byte[0]);
+        string dead=Path.Combine(root,Guid.NewGuid().ToString("N")+".lock");
+        string live=Path.Combine(root,Guid.NewGuid().ToString("N")+".lock");
+        string unrelated=Path.Combine(root,"unrelated.lock");
+        File.WriteAllBytes(dead,new byte[0]);File.WriteAllBytes(unrelated,new byte[0]);
+        using(var held=new FileStream(live,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None)){
+            int removed=RecoveryStore.PurgeOlderThan(TimeSpan.FromDays(7));
+            check("purge removes only unreferenced dead owner locks",removed==0&&!File.Exists(dead)&&File.Exists(live)&&File.Exists(referencedLock)&&File.Exists(unrelated),
+                "dead="+File.Exists(dead)+", live="+File.Exists(live)+", referenced="+File.Exists(referencedLock)+", unrelated="+File.Exists(unrelated));
+        }
+        RecoveryStore.PurgeOlderThan(TimeSpan.FromDays(7));
+        check("a released orphan owner lock becomes eligible",!File.Exists(live),"lock remains="+File.Exists(live));
+    }
+    static void VerifyLegacyV4(Action<string,bool,string> check){
+        string name="legacy.md",original=Path.Combine(RecoveryStore.Root,name),body="v4 draft\nsecond line",fingerprint="legacy fingerprint";
+        DateTime updated=new DateTime(2026,11,1,0,0,0,DateTimeKind.Utc);
+        string file=Path.Combine(RecoveryStore.Root,Guid.NewGuid().ToString("N")+"-"+RecoveryStore.SessionId(null,0,0)+".draft");
+        // Write the old layout directly so the compatibility check does not depend on the v5 writer.
+        using(var stream=new FileStream(file,FileMode.CreateNew))using(var output=new BinaryWriter(stream,Encoding.UTF8)){
+            output.Write(0x39444D52);output.Write(4);PutV4String(output,name);PutV4String(output,original);
+            output.Write(false);output.Write(65001);output.Write(false);PutV4String(output,"\n");
+            output.Write(7);PutV4String(output,fingerprint);output.Write(2);output.Write(65001);
+            output.Write(updated.Ticks);output.Write(body.Length);output.Write(Encoding.Unicode.GetBytes(body));
+        }
+        var record=RecoveryStore.Read(file);
+        check("reads a legacy v4 draft with no recovery origin field",
+            record.Name==name&&record.OriginalPath==original&&record.RecoveryOriginalPath==""&&record.Text==body&&record.ExplicitCodePage==65001&&record.CodePage==65001&&record.Newline=="\n"&&record.Caret==7&&record.Fingerprint==fingerprint&&record.Active&&!record.Clean&&record.Updated==updated,
+            "origin=["+record.RecoveryOriginalPath+"], length="+record.Characters+", explicit encoding="+record.ExplicitCodePage);
+    }
+    static void PutV4String(BinaryWriter output,string value){byte[] bytes=Encoding.UTF8.GetBytes(value);output.Write(bytes.Length);output.Write(bytes);}
     // A restored draft keeps path="" (RC9Tests) and remembers its original file on the tab, so the
     // next Save As starts in that file's folder with its name instead of the last-used folder.
     static void VerifyRecoveredSaveAsStart(string outDir,Action<string,bool,string> check){
         if(Application.Current==null)new Application {ShutdownMode=ShutdownMode.OnExplicitShutdown};
-        string id=Guid.NewGuid().ToString("N"),original=Path.Combine(outDir,"generated-original.md");
+        string id=Guid.NewGuid().ToString("N"),original=Path.Combine(outDir,"generated-original-folder","generated-original.md");
+        string relativeImage="image.png",body="recovered body\n\n![recovered image]("+relativeImage+")\n\n[Direct](neighbour.md) [Reference][near]\n\n[near]: neighbour.md\n";
         var record=new RecoveryRecord {Name="generated-recovered.md",OriginalPath=original,PlainText=false,CodePage=65001,Newline="\n"};
         MainWindow window=null;
         try{
-            WriteDraft(id,record,"recovered body");
+            WriteDraft(id,record,body);
+            string crashed=Path.Combine(RecoveryStore.Root,Guid.NewGuid().ToString("N")+"-"+id+".draft");
+            File.Move(DraftFile(id),crashed);
             RecoveryStore.ReleaseTestOwner();
             RecoveryRecord listed=null;
             foreach(var item in RecoveryStore.List())if(RecoveryStore.RecordId(item.File)==id)listed=item;
@@ -95,6 +151,7 @@ internal static class RecoveryProbe {
             if(listed==null)return;
             window=new MainWindow {ShowInTaskbar=false,ShowActivated=false,Width=900,Height=700,Left=-20000,Top=-20000};
             window.Show();Pump();
+            Field<DispatcherTimer>(window,"recoveryTimer").Stop();
             /* The app restores a draft inside Application.Run (the startup prompt or the File >
                recover-documents menu item), which installs the dispatcher's SynchronizationContext,
                so RestoreRecovery's await resumes on the UI thread. The probe entry point runs before
@@ -104,9 +161,10 @@ internal static class RecoveryProbe {
             var previousContext=System.Threading.SynchronizationContext.Current;
             System.Threading.SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(Dispatcher.CurrentDispatcher));
             try{
-                var restore=(System.Threading.Tasks.Task)Call(window,"RestoreRecovery",listed);
+                var restore=(System.Threading.Tasks.Task)Call(window,"RestoreRecovery",listed,false);
                 var watch=System.Diagnostics.Stopwatch.StartNew();
                 while(!restore.IsCompleted&&watch.ElapsedMilliseconds<10000){Dispatcher.CurrentDispatcher.Invoke(DispatcherPriority.Background,new Action(delegate{}));System.Threading.Thread.Sleep(1);}
+                if(!restore.IsCompleted)throw new TimeoutException("probe: RestoreRecovery did not finish");
                 restore.GetAwaiter().GetResult();
                 object active=typeof(MainWindow).GetField("activeDocument",Members).GetValue(window);
                 string kept=active==null?"":(string)active.GetType().GetField("RecoveryOriginalPath",Members).GetValue(active);
@@ -116,12 +174,79 @@ internal static class RecoveryProbe {
                 check("restored tab keeps path empty and its original file",
                     recovered&&path==""&&String.Equals(kept,original,StringComparison.OrdinalIgnoreCase)&&String.Equals(start,original,StringComparison.OrdinalIgnoreCase),
                     "expected path=[] original="+original+"; got path=["+path+"] recovered="+recovered+" original=["+kept+"] saveAs=["+start+"]");
+                VerifyRecoveredSessionRoundTrip(window,original,relativeImage,body,check);
             }finally{System.Threading.SynchronizationContext.SetSynchronizationContext(previousContext);}
         }finally{
             RecoveryStore.Remove(id);
             /* A restored tab counts as dirty by definition (recoveredDocument), so both that flag and
                saved are cleared before Close or the self-test close prompt would open a modal box. */
             if(window!=null){try{typeof(MainWindow).GetField("saved",Members).SetValue(window,SourceText(window));typeof(MainWindow).GetField("recoveredDocument",Members).SetValue(window,false);typeof(MainWindow).GetField("sourceSnapshotDirty",Members).SetValue(window,false);window.Close();}catch(Exception){}}
+        }
+    }
+    static void VerifyRecoveredLinks(MainWindow window,string original,Action<string,bool,string> check){
+        var previous=Markdown.LinkOpener;
+        string target=null,basePath=null;
+        try{
+            // Capture the local link opener's inputs without launching or opening another file.
+            Markdown.LinkOpener=delegate(string url,string file){target=url;basePath=file;};
+            foreach(string link in new[]{"neighbour.md","ref:near"}){
+                target=null;basePath=null;
+                Call(window,"OpenLiveLink",link);
+                check("recovered live link uses the original folder ("+link+")",
+                    target=="neighbour.md"&&basePath==original&&Field<string>(window,"path")==""&&Field<bool>(window,"recoveredDocument"),
+                    "target=["+target+"], base=["+basePath+"], path=["+Field<string>(window,"path")+"]");
+            }
+        }finally{Markdown.LinkOpener=previous;}
+    }
+    static void VerifyRecoveredSessionRoundTrip(MainWindow originalWindow,string original,string relativeImage,string body,Action<string,bool,string> check){
+        string crashId=TabField<string>(Field<object>(originalWindow,"activeDocument"),"RecoveryId");
+        bool offeredBefore=Listed(crashId);
+        var ending=typeof(MainWindow).GetField("sessionEnding",Members);
+        object priorEnding=ending.GetValue(null);
+        try{
+            ending.SetValue(null,true);
+            typeof(MainWindow).GetField("continueSession",Members).SetValue(originalWindow,true);
+            Call(originalWindow,"FlushForSessionEnd");
+        }finally{ending.SetValue(null,priorEnding);}
+        string groupId=Field<string>(originalWindow,"sessionEndGroup");
+        check("session end captures the restored crash tab",groupId!=null,"captured="+(groupId!=null));
+        if(groupId==null)return;
+        RecoveryStore.ReleaseTestOwner();
+        check("session end retires the previous owner's crash draft",offeredBefore&&!Listed(crashId),"offered before="+offeredBefore+", offered after="+Listed(crashId));
+        List<RecoveryRecord> group=RecoveryStore.ReadSessions().FindAll(delegate(RecoveryRecord record){return record.SessionGroup==groupId;});
+        RecoveryRecord recovered=group.Find(delegate(RecoveryRecord record){return record.Active&&!record.Clean;});
+        check("v5 session keeps the recovery origin separate from the document path",
+            recovered!=null&&recovered.OriginalPath==""&&recovered.RecoveryOriginalPath==original,
+            recovered==null?"no active dirty record":"path=["+recovered.OriginalPath+"], origin=["+recovered.RecoveryOriginalPath+"]");
+        if(recovered==null)return;
+        foreach(var record in group)if(!record.Clean)record.LoadedText=RecoveryStore.Read(record.File).Text;
+        MainWindow window=null;
+        try{
+            window=new MainWindow {ShowInTaskbar=false,ShowActivated=false,Width=900,Height=700,Left=-20000,Top=-20000};
+            window.Show();Pump();
+            Field<DispatcherTimer>(window,"recoveryTimer").Stop();
+            Call(window,"RestoreSessionGroup",group);
+            var active=Field<object>(window,"activeDocument");
+            string kept=TabField<string>(active,"RecoveryOriginalPath"),path=Field<string>(window,"path");
+            bool unsaved=Unsaved(window),restored=Field<bool>(window,"recoveredDocument");
+            check("session restore keeps the recovered document untitled and unsaved",
+                restored&&unsaved&&path==""&&TabField<string>(active,"Path")==""&&kept==original&&SourceText(window)==body,
+                "path=["+path+"], origin=["+kept+"], recovered="+restored+", unsaved="+unsaved);
+            string basePath=(string)Call(window,"DocumentBasePath");
+            var session=Field<MarkdownLivePreview.Session>(window,"livePreview");
+            Uri resolved=null;
+            if(session!=null&&!session.IsDisposed){
+                using(var images=new MarkdownLivePreview.ImageCache(session)){
+                    resolved=(Uri)typeof(MarkdownLivePreview.ImageCache).GetMethod("Resolve",Members).Invoke(images,new object[]{relativeImage});
+                }
+            }
+            string expected=Path.Combine(Path.GetDirectoryName(original),relativeImage);
+            check("session restore resolves a relative image in the recovered document's original folder",
+                basePath==original&&resolved!=null&&resolved.IsFile&&String.Equals(resolved.LocalPath,expected,StringComparison.OrdinalIgnoreCase),
+                "base=["+basePath+"], resolved="+resolved+", expected="+expected);
+            VerifyRecoveredLinks(window,original,check);
+        }finally{
+            if(window!=null){typeof(MainWindow).GetField("closeApproved",Members).SetValue(window,true);window.Close();}
         }
     }
     /* A restored draft is unsaved until the user saves it or discards it at a prompt: the tab is
@@ -155,14 +280,14 @@ internal static class RecoveryProbe {
                 var previousContext=System.Threading.SynchronizationContext.Current;
                 System.Threading.SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(Dispatcher.CurrentDispatcher));
                 try{
-                    var restore=(System.Threading.Tasks.Task)Call(window,"RestoreRecovery",listed);
+                    var restore=(System.Threading.Tasks.Task)Call(window,"RestoreRecovery",listed,false);
                     var watch=System.Diagnostics.Stopwatch.StartNew();
                     while(!restore.IsCompleted&&watch.ElapsedMilliseconds<10000){Dispatcher.CurrentDispatcher.Invoke(DispatcherPriority.Background,new Action(delegate{}));System.Threading.Thread.Sleep(1);}
                     restore.GetAwaiter().GetResult();
                 }finally{System.Threading.SynchronizationContext.SetSynchronizationContext(previousContext);}
                 object restored=Field<object>(window,"activeDocument");
                 check("the restored "+tag+" tab is unsaved right after the restore",
-                    Unsaved(window)&&Field<bool>(window,"recoveredDocument")&&TabField<bool>(restored,"Recovered")&&TabField<string>(restored,"Text")==body&&TabField<string>(restored,"Saved")==""&&TabField<string>(restored,"RecoveryId")==id,
+                    Unsaved(window)&&Field<bool>(window,"recoveredDocument")&&TabField<bool>(restored,"Recovered")&&TabField<string>(restored,"Text")==body&&TabField<string>(restored,"Saved")==body&&TabField<string>(restored,"RecoveryId")==id,
                     "dirty="+Unsaved(window)+", recovered="+TabField<bool>(restored,"Recovered")+", length="+TabField<string>(restored,"Text").Length+", savedLength="+TabField<string>(restored,"Saved").Length+", id="+TabField<string>(restored,"RecoveryId"));
                 /* Reading a draft must not consume it: until the tab is saved (or the user
                    discards it) the file is the only second copy, so a crash before the next
@@ -178,9 +303,20 @@ internal static class RecoveryProbe {
                 check("switching tabs and back keeps the restored "+tag+" tab unsaved",
                     other!=null&&Unsaved(window)&&Field<bool>(window,"recoveredDocument")&&TabField<bool>(restored,"Recovered")&&TabField<string>(restored,"Text")==body&&SourceText(window)==body,
                     "other="+(other!=null)+", dirty="+Unsaved(window)+", recovered="+TabField<bool>(restored,"Recovered")+", length="+TabField<string>(restored,"Text").Length+", source="+SourceText(window).Length);
-                Call(window,"CaptureRecoveryDrafts");Pump();
+                Call(window,"CaptureRecoveryDrafts");
+                LongLineWindowProbe.WaitUntil(delegate{return (bool)Call(window,"AllDirtyDraftsDurable");},5000);
+                Pump();
                 check("a periodic capture keeps the restored "+tag+" draft on disk",File.Exists(draft),
                     "draft="+draft+" exists="+File.Exists(draft)+", dirty="+Unsaved(window));
+                if(body.Length>0){
+                    var editor=Field<SourceEditor>(window,"source");
+                    editor.Select(editor.Document.TextLength,0);editor.TextArea.PerformTextInput(" edit to discard");
+                    bool edited=SourceText(window)!=body;
+                    bool exited=window.ApplyEditExit(MainWindow.SaveChoice.Discard);
+                    bool kept=File.Exists(draft)&&RecoveryStore.Read(draft).Text==body;
+                    check("edit-exit Discard keeps the crash-restored baseline and draft",edited&&exited&&SourceText(window)==body&&HasDirtyMarks(window,restored)&&kept,
+                        "edited="+edited+", exited="+exited+", dirty="+Unsaved(window)+", draft kept="+kept);
+                }
                 /* Two answers are queued so an unexpected second prompt cannot open a modal box; the
                    count left proves exactly one tab was asked about. */
                 var choices=(System.Collections.Generic.Queue<MainWindow.SaveChoice>)typeof(MainWindow).GetField("queuedSaveChoices",Members).GetValue(window);
@@ -222,6 +358,59 @@ internal static class RecoveryProbe {
             }
         }
     }
+    static void VerifyRestoredDraftSourceView(Action<string,bool,string> check){
+        if(Application.Current==null)new Application {ShutdownMode=ShutdownMode.OnExplicitShutdown};
+        foreach(bool plain in new[]{false,true}){
+            MainWindow window=NewSessionProbeWindow();
+            try{
+                window.SetMode(true);
+                var preview=Field<System.Windows.Controls.CheckBox>(window,"preview");
+                preview.IsChecked=true;
+                bool sawUnchecked=false,guarded=false;
+                RoutedEventHandler uncheckedHandler=delegate{ sawUnchecked=true;guarded=Field<bool>(window,"loading"); };
+                preview.Unchecked+=uncheckedHandler;
+                string full=plain?Path.Combine(RecoveryStore.Root,"restored.txt"):null;
+                const string body="generated restored draft";
+                var record=new RecoveryRecord {Name="restored",PlainText=plain,CodePage=65001,Newline="\n"};
+                try{Call(window,"ApplyRestoredDraft",record,body,full,null,null);}
+                finally{preview.Unchecked-=uncheckedHandler;}
+                check("restoring "+(plain?"TXT":"Markdown")+" from source view suppresses the intermediate surface switch",
+                    sawUnchecked&&guarded&&preview.IsChecked==false&&!Field<bool>(window,"loading")&&Field<bool>(window,"recoveredDocument")&&Field<string>(window,"path")== (full??"")&&Field<bool?>(window,"textMode")==plain&&SourceText(window)==body&&Unsaved(window),
+                    "unchecked="+sawUnchecked+", guarded="+guarded+", loading="+Field<bool>(window,"loading")+", text="+SourceText(window));
+            }finally{CloseSessionProbeWindow(window);}
+        }
+    }
+    static bool HasDirtyMarks(MainWindow window,object tab){
+        string caption=TabField<string>(tab,"Caption");
+        return Unsaved(window)&&window.Title.StartsWith("* ",StringComparison.Ordinal)&&caption!=null&&caption.StartsWith("• ",StringComparison.Ordinal);
+    }
+    static void VerifyEmptySessionDiscard(Action<string,bool,string> check){
+        string file=Path.Combine(RecoveryStore.Root,"session-cleared.txt");const string original="saved text before clearing";
+        File.WriteAllText(file,original,new UTF8Encoding(false));
+        MainWindow window=NewSessionProbeWindow();List<RecoveryRecord> group;
+        try{
+            Call(window,"LoadFileCore",file);window.SetMode(true);
+            var editor=Field<SourceEditor>(window,"source");
+            editor.Document.Remove(0,editor.Document.TextLength);
+            group=ReadCapturedGroup(window);
+            check("a cleared file is captured as an empty dirty session record",group.Count==1&&!group[0].Clean&&group[0].Characters==0,"records="+group.Count);
+        }finally{CloseSessionProbeWindow(window);}
+        if(group.Count!=1||group[0].Clean)return;
+        var record=group[0];Call(null,"ReadSessionRecord",record);
+        window=NewSessionProbeWindow();
+        try{
+            Call(window,"RestoreSessionGroup",group);
+            object tab=Field<object>(window,"activeDocument");
+            var editor=Field<SourceEditor>(window,"source");
+            bool startedDirty=HasDirtyMarks(window,tab)&&SourceText(window)==""&&Field<string>(window,"path")==file;
+            editor.TextArea.PerformTextInput("X");
+            bool edited=SourceText(window)=="X";
+            bool exited=window.ApplyEditExit(MainWindow.SaveChoice.Discard);
+            bool kept=File.Exists(record.File)&&RecoveryStore.Read(record.File).Text=="";
+            check("edit-exit Discard keeps an empty dirty session baseline and draft",startedDirty&&edited&&exited&&SourceText(window)==""&&HasDirtyMarks(window,tab)&&kept&&File.ReadAllText(file)==original,
+                "started dirty="+startedDirty+", edited="+edited+", exited="+exited+", dirty="+Unsaved(window)+", draft kept="+kept);
+        }finally{CloseSessionProbeWindow(window);}
+    }
     /* The restart shape (G14): the draft on disk was written by the process that was killed, so its
        file name carries that process's owner id and the dead owner's .lock file is left beside it.
        Restoring it and saving the tab must end that draft for good: Remove only knows this process's
@@ -254,7 +443,7 @@ internal static class RecoveryProbe {
             var previousContext=System.Threading.SynchronizationContext.Current;
             System.Threading.SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(Dispatcher.CurrentDispatcher));
             try{
-                var restore=(System.Threading.Tasks.Task)Call(window,"RestoreRecovery",listed);
+                var restore=(System.Threading.Tasks.Task)Call(window,"RestoreRecovery",listed,false);
                 var watch=System.Diagnostics.Stopwatch.StartNew();
                 while(!restore.IsCompleted&&watch.ElapsedMilliseconds<10000){Dispatcher.CurrentDispatcher.Invoke(DispatcherPriority.Background,new Action(delegate{}));System.Threading.Thread.Sleep(1);}
                 restore.GetAwaiter().GetResult();
@@ -286,6 +475,199 @@ internal static class RecoveryProbe {
                 foreach(object tab in tabs){tab.GetType().GetField("Saved",Members).SetValue(tab,tab.GetType().GetField("Text",Members).GetValue(tab));tab.GetType().GetField("Recovered",Members).SetValue(tab,false);}
                 window.Close();
             }catch(Exception){}}
+        }
+    }
+    static void VerifyOneLineDraftNewline(Action<string,bool,string> check){
+        var window=new MainWindow {ShowInTaskbar=false,ShowActivated=false,Width=900,Height=700,Left=-20000,Top=-20000};
+        try{
+            window.Show();Pump();
+            Field<DispatcherTimer>(window,"recoveryTimer").Stop();
+            window.SetMode(true);Pump();
+            var editor=Field<SourceEditor>(window,"source");
+            const string body="generated one-line draft";
+            editor.TextArea.PerformTextInput(body);
+            Call(window,"FlushDocumentChanges");
+            object tab=Field<object>(window,"activeDocument");
+            string id=TabField<string>(tab,"RecoveryId");
+            bool written=(bool)Call(window,"CaptureRecoveryDraft",tab,true);
+            string draft=DraftFile(id);
+            var before=RecoveryStore.Read(draft);
+            var version=editor.Document.Version;
+            window.ToggleDocumentNewline();Pump();
+            string newline=Field<string>(window,"documentNewline");
+            check("one-line newline toggle does not change the text version",
+                written&&before!=null&&before.Text==body&&Unsaved(window)&&editor.Document.LineCount==1
+                    &&Object.ReferenceEquals(version,editor.Document.Version)&&before.Newline!=newline,
+                "old="+(before==null?"none":NewlineConverter.Caption(before.Newline))+", new="+NewlineConverter.Caption(newline));
+            check("old recovery draft is not durable for the new newline",!(bool)Call(window,"AllDirtyDraftsDurable"),"after toggling, before the next capture");
+            Call(window,"CaptureRecoveryDrafts");
+            bool committed=LongLineWindowProbe.WaitUntil(delegate{return (bool)Call(window,"AllDirtyDraftsDurable");},5000);
+            var after=RecoveryStore.Read(draft);
+            check("periodic capture rewrites the one-line draft with the selected newline",
+                committed&&after!=null&&after.Newline==newline&&after.Text==body,"committed="+committed);
+        }finally{
+            typeof(MainWindow).GetField("closeApproved",Members).SetValue(window,true);
+            window.Close();
+        }
+    }
+    static MainWindow NewSessionProbeWindow(){
+        var window=new MainWindow {ShowInTaskbar=false,ShowActivated=false,Width=900,Height=700,Left=-20000,Top=-20000};
+        window.Show();Pump();Field<DispatcherTimer>(window,"recoveryTimer").Stop();return window;
+    }
+    static void CloseSessionProbeWindow(MainWindow window){
+        if(window==null)return;
+        typeof(MainWindow).GetField("closeApproved",Members).SetValue(window,true);window.Close();
+    }
+    static List<RecoveryRecord> ReadCapturedGroup(MainWindow window){
+        if(!(bool)Call(window,"CaptureSessionForClose"))throw new InvalidOperationException("Session capture failed",RecoveryStore.LastError);
+        string id=Field<string>(window,"sessionGroup");RecoveryStore.ReleaseTestOwner();
+        return RecoveryStore.ReadSessions().FindAll(delegate(RecoveryRecord record){return record.SessionGroup==id;});
+    }
+    static void VerifyCleanSessionNewline(Action<string,bool,string> check){
+        string file=Path.Combine(RecoveryStore.Root,"session-newline.txt");const string original="one line";
+        File.WriteAllText(file,original,new UTF8Encoding(false));
+        MainWindow window=NewSessionProbeWindow();List<RecoveryRecord> group;
+        try{
+            Call(window,"LoadFileCore",file);window.SetMode(true);
+            window.ToggleDocumentNewline();Pump();
+            bool saved=(bool)Call(window,"SaveToPath",file,new UTF8Encoding(false),false);
+            group=ReadCapturedGroup(window);
+            check("captures the saved one-line CRLF setting",saved&&File.ReadAllText(file)==original&&group.Count==1&&group[0].Clean&&group[0].Newline=="\r\n","saved="+saved);
+        }finally{CloseSessionProbeWindow(window);}
+        if(group.Count!=1)return;
+        RecoveryRecord record=group[0];
+        const string mixed="first\r\nsecond\nthird\rfourth";
+        foreach(string value in new[]{original,"an external edit", "contains\nLF",mixed}){
+            File.WriteAllText(file,value,new UTF8Encoding(false));
+            var args=new object[]{file,null,null,null,null,null,null};
+            record.LoadedText=(string)Call(null,"ReadTextFileForOpen",args);
+            record.LoadEncoding=(Encoding)args[2];record.LoadFingerprint=(string)args[3];record.LoadBytes=(byte[])args[4];
+            record.LoadNewline=(string)args[5];record.LoadAlreadyNormalized=(bool)args[6];
+            check("clean session reader detects mixed delimiters",record.LoadAlreadyNormalized==(value!=mixed),"normalized="+record.LoadAlreadyNormalized);
+            window=NewSessionProbeWindow();
+            try{
+                Call(window,"RestoreSessionGroup",group);
+                string expected=value==original||value==mixed?"CRLF":"LF";
+                string expectedBuffer=value==mixed?"first\r\nsecond\r\nthird\r\nfourth":value;
+                check("clean session uses "+expected+" for ["+FlatText(value)+"]",window.DocumentNewlineCaption==expected&&!Unsaved(window)&&SourceText(window)==expectedBuffer,"newline="+window.DocumentNewlineCaption);
+            }finally{CloseSessionProbeWindow(window);}
+        }
+    }
+    static void VerifySessionPlacement(Action<string,bool,string> check){
+        string root=RecoveryStore.Root;
+        string missing=Path.Combine(root,"session-removed.txt"),locked=Path.Combine(root,"session-locked.txt"),available=Path.Combine(root,"session-available.txt");
+        File.WriteAllText(locked,"retry later",new UTF8Encoding(false));
+        File.WriteAllText(available,"restore now",new UTF8Encoding(false));
+        var ids=new List<string>();
+        foreach(string file in new[]{missing,available,locked}){
+            string id=Guid.NewGuid().ToString("N").Substring(0,12);ids.Add(id);
+            if(!RecoveryStore.WriteSession(id,ids.Count,0,new RecoveryRecord {Clean=true,OriginalPath=file,Name=Path.GetFileName(file)},null,""))
+                throw new InvalidOperationException("Generated session write failed",RecoveryStore.LastError);
+        }
+        RecoveryStore.ReleaseTestOwner();
+        var records=RecoveryStore.ReadSessions().FindAll(delegate(RecoveryRecord record){return ids.Contains(record.SessionGroup);});
+        var gone=records.Find(delegate(RecoveryRecord record){return record.OriginalPath==missing;});
+        var retry=records.Find(delegate(RecoveryRecord record){return record.OriginalPath==locked;});
+        var ready=records.Find(delegate(RecoveryRecord record){return record.OriginalPath==available;});
+        if(gone==null||retry==null||ready==null)throw new InvalidOperationException("Generated session records were not found");
+        MainWindow window=NewSessionProbeWindow();
+        try{
+            int before=CountMainWindows();
+            using(var hold=new FileStream(locked,FileMode.Open,FileAccess.ReadWrite,FileShare.None)){
+                foreach(var record in records)Call(null,"ReadSessionRecord",record);
+                var groups=(List<List<RecoveryRecord>>)Call(null,"GroupSessions",records);
+                window.RestoreSessionGroupsAndLaunch(groups);Pump();
+                check("only the readable group uses the existing launch window",Field<string>(window,"path")==available&&SourceText(window)=="restore now"&&CountMainWindows()==before,
+                    "windows="+CountMainWindows()+"/"+before);
+                check("missing clean record is retired and locked clean record is retained",gone.LoadFailed&&!File.Exists(gone.File)&&retry.LoadFailed&&File.Exists(retry.File),
+                    "missing record="+File.Exists(gone.File)+", locked record="+File.Exists(retry.File));
+            }
+            Call(null,"ReadSessionRecord",retry);
+            check("a temporarily locked session file is readable on retry",!retry.LoadFailed&&retry.LoadedText=="retry later","load failed="+retry.LoadFailed);
+        }finally{CloseSessionProbeWindow(window);}
+    }
+    static void VerifyCleanSessionReadStamp(Action<string,bool,string> check){
+        string file=Path.Combine(RecoveryStore.Root,"session-read-stamp.txt");
+        var encoding=new UTF8Encoding(false);
+        File.WriteAllText(file,"loaded",encoding);
+        var record=new RecoveryRecord {Clean=true,OriginalPath=file,Name=Path.GetFileName(file)};
+        Call(null,"ReadSessionRecord",record);
+        File.WriteAllText(file,"different after load",encoding);
+        MainWindow window=NewSessionProbeWindow();
+        try{
+            string kind=null;
+            MainWindow.ExternalChangeDialog=delegate(string notice,string full){kind=notice;return false;};
+            Call(window,"RestoreSessionGroup",new List<RecoveryRecord>{record});
+            window.RunExternalCheck();
+            check("clean session notices a disk change after its read and before apply",kind=="changed"&&!Unsaved(window)&&SourceText(window)=="loaded",
+                "notice="+kind+", text="+SourceText(window));
+        }finally{MainWindow.ExternalChangeDialog=null;CloseSessionProbeWindow(window);}
+    }
+    static void VerifyRevertedTextRecovery(Action<string,bool,string> check){
+        string file=Path.Combine(RecoveryStore.Root,"session-reverted.txt");const string body="saved text";
+        File.WriteAllText(file,body,new UTF8Encoding(false));
+        MainWindow window=NewSessionProbeWindow();
+        try{
+            Call(window,"LoadFileCore",file);window.SetMode(true);
+            var editor=Field<SourceEditor>(window,"source");
+            object tab=Field<object>(window,"activeDocument");string id=TabField<string>(tab,"RecoveryId");
+            Action type=delegate{editor.Select(editor.Document.TextLength,0);editor.TextArea.PerformTextInput("X");};
+            Action backspace=delegate{System.Windows.Documents.EditingCommands.Backspace.Execute(null,editor.TextArea);};
+            type();bool wrote=(bool)Call(window,"CaptureRecoveryDraft",tab,true);
+            string draft=wrote?DraftFile(id):null;
+            backspace();
+            bool hadMarks=window.Title.StartsWith("* ",StringComparison.Ordinal)&&TabField<string>(tab,"Caption").StartsWith("• ",StringComparison.Ordinal);
+            Call(window,"CaptureRecoveryDrafts");
+            check("timer retires a draft after typing and Backspace revert",wrote&&!File.Exists(draft)&&SourceText(window)==body,"draft existed="+wrote+", draft remains="+File.Exists(draft));
+            string caption=TabField<string>(tab,"Caption");
+            check("the same clean transition refreshes the title and tab caption",hadMarks&&!Unsaved(window)&&!window.Title.StartsWith("* ",StringComparison.Ordinal)&&!caption.StartsWith("• ",StringComparison.Ordinal),
+                "started marked="+hadMarks+", title="+window.Title+", caption="+caption);
+            type();backspace();
+            var group=ReadCapturedGroup(window);
+            check("session closes a reverted file as clean",group.Count==1&&group[0].Clean&&group[0].Characters==0&&group[0].OriginalPath==file,"records="+group.Count);
+            foreach(var record in group)RecoveryStore.DiscardSession(record.File);
+        }finally{CloseSessionProbeWindow(window);}
+    }
+    static void VerifyDirtySessionDiskChanges(Action<string,bool,string> check){
+        foreach(string expected in new[]{"changed-dirty","removed",""}){
+            string file=Path.Combine(RecoveryStore.Root,"session-disk-"+Guid.NewGuid().ToString("N")+".txt");
+            const string original="original file",local="original file and unsaved text";
+            File.WriteAllText(file,original,new UTF8Encoding(false));
+            MainWindow window=NewSessionProbeWindow();List<RecoveryRecord> group;
+            try{
+                Call(window,"LoadFileCore",file);window.SetMode(true);
+                var editor=Field<SourceEditor>(window,"source");
+                editor.Select(editor.Document.TextLength,0);editor.TextArea.PerformTextInput(" and unsaved text");
+                group=ReadCapturedGroup(window);
+            }finally{CloseSessionProbeWindow(window);}
+            if(expected=="removed")File.Delete(file);
+            if(expected=="changed-dirty")File.WriteAllText(file,"a changed disk version",new UTF8Encoding(false));
+            foreach(var record in group)Call(null,"ReadSessionRecord",record);
+            window=NewSessionProbeWindow();
+            try{
+                var asked=new List<string>();
+                MainWindow.ExternalChangeDialog=delegate(string kind,string name){asked.Add(kind);return false;};
+                Call(window,"RestoreSessionGroup",group);
+                if(expected=="changed-dirty"){
+                    string alias=file+".alias.txt";
+                    if(!FileAbuseProbe.CreateHardLinkW(alias,file,IntPtr.Zero))
+                        throw new System.ComponentModel.Win32Exception(System.Runtime.InteropServices.Marshal.GetLastWin32Error());
+                    var target=DiskStamp.Read(alias,null).Target;
+                    object tab=Field<object>(window,"activeDocument");
+                    var stamp=TabField<DiskStamp>(tab,"Stamp");
+                    check("dirty session matches a hardlink before the first external check",
+                        target!=null&&Object.ReferenceEquals(Call(window,"FindFileTab",alias,target,true),tab)
+                            &&stamp!=null&&stamp.Fingerprint==group[0].Fingerprint&&stamp.Fingerprint!=FileVersion.Read(file),
+                        "alias lookup and the pre-restore saved fingerprint");
+                    bool proceeds=window.ConfirmOverwriteExternalChange(file);
+                    check("save before the restored tab's activation asks before overwrite",!proceeds&&asked.Count==1&&asked[0]=="overwrite","asked="+String.Join(",",asked.ToArray()));
+                    typeof(MainWindow).GetField("externalAskedStamp",Members).SetValue(window,null);
+                    asked.Clear();
+                }
+                Pump();window.RunExternalCheck();
+                string notices=String.Join(",",asked.ToArray());
+                check("dirty session disk check ["+expected+"]",notices==expected&&Unsaved(window)&&SourceText(window)==local,"asked=["+notices+"]");
+            }finally{MainWindow.ExternalChangeDialog=null;CloseSessionProbeWindow(window);}
         }
     }
     static bool Listed(string id){

@@ -173,6 +173,7 @@ internal static class FormatAbuseProbe {
         bool runOk = true;
         try {
             window = CreateWindow();
+            if (seed == firstSeed) runOk = CheckRectangleFormatting(window, liveMode);
             AttachChanges(window);
             window.SetText(Fixture(seed));
             window.SetMode(true);
@@ -193,7 +194,7 @@ internal static class FormatAbuseProbe {
             } else if (!CheckFixture(window)) {
                 runOk = false;
             } else {
-                runOk = RunActions(window, seed, liveMode, ref actions);
+                runOk = runOk && RunActions(window, seed, liveMode, ref actions);
             }
             Invoke(window, "FlushDocumentChanges");
         } catch (Exception ex) {
@@ -211,6 +212,39 @@ internal static class FormatAbuseProbe {
         int count = CountFailures(seed, currentMode);
         reportBuilder.Append("- failures: ").Append(count).Append('\n');
         return runOk && count == 0 && !dispatcherFailed;
+    }
+
+    static bool CheckRectangleFormatting(MainWindow window, bool liveMode) {
+        window.SetText("alpha beta gamma\ndelta epsilon zeta");
+        window.SetMode(true);
+        Pump();
+        Invoke(window, "SetLiveMode", liveMode);
+        Pump();
+        window.UpdateLayout();
+        var editor = Source(window);
+        var area = editor.TextArea;
+        var box = new ICSharpCode.AvalonEdit.Editing.RectangleSelection(area,
+            new ICSharpCode.AvalonEdit.TextViewPosition(1, 6), new ICSharpCode.AvalonEdit.TextViewPosition(2, 10));
+        area.Selection = box;
+        if (!window.MultiRowRectangle()) {
+            FailOpen("R2-02", "the formatting fixture did not create a multi-row rectangle");
+            return false;
+        }
+        var version = editor.Document.Version;
+        if (!(bool)Invoke(window, "LiveInline", "bold") || !(bool)Invoke(window, "LiveScript", true) ||
+            !(bool)Invoke(window, "LiveHeading", 2)) {
+            FailOpen("R2-02", "a formatting command did not claim the rectangular selection");
+            return false;
+        }
+        window.SetFontSizeForProbe(28.0);
+        Invoke(window, "SetTextColor", Colors.Red);
+        if (!Object.ReferenceEquals(version, editor.Document.Version) || !Object.ReferenceEquals(box, area.Selection) ||
+            Invoke(window, "CaptureLivePromptTarget") != null) {
+            FailOpen("R2-02", "a formatting command changed the selection/document or captured a linear prompt target");
+            return false;
+        }
+        editor.Select(6, 4);
+        return true;
     }
 
     static bool RunActions(MainWindow window, int seed, bool liveMode, ref int actions) {
@@ -1177,25 +1211,26 @@ internal static class FormatAbuseProbe {
                 quote = 0;
                 quoteParagraph = false;
             }
+            bool nextSetext = quote == 0 && !itemQuote && SetextText(text, beforeSetext);
             int underline = beforeSetext && quoteLevels == 0 ? SetextUnderlineLevel(text) : 0;
             if (underline > 0) {
                 previous = list;
-                beforeSetext = SetextText(text, beforeSetext);
+                beforeSetext = nextSetext;
                 continue;
             }
-            if (model.Heading == 0 && quoteLevels == 0 && SetextText(text, beforeSetext)) {
+            if (model.Heading == 0 && nextSetext) {
                 int level = NextSetextLevel(doc, i);
                 if (level > 0) { model.Setext = true; model.Heading = level; }
             }
             if (IsRule(text, content, ruleIndent)) {
                 model.Rule = true;
                 previous = list;
-                beforeSetext = SetextText(text, beforeSetext);
+                beforeSetext = nextSetext;
                 continue;
             }
             if (columns <= 3 && quoteLevels == 0 && DefinitionLine(text, content)) {
                 previous = list;
-                beforeSetext = SetextText(text, beforeSetext);
+                beforeSetext = nextSetext;
                 continue;
             }
             ListPrefix prefix;
@@ -1225,7 +1260,7 @@ internal static class FormatAbuseProbe {
                 }
             }
             previous = list;
-            beforeSetext = SetextText(text, beforeSetext);
+            beforeSetext = nextSetext;
         }
         return models;
     }
@@ -1242,6 +1277,19 @@ internal static class FormatAbuseProbe {
     static bool ReadList(string text, out ListPrefix prefix) {
         return ReadList(text, 0, out prefix);
     }
+    static int RuleIndentAt(string text, int from, int scannedIndent) {
+        if (from <= 0) return scannedIndent;
+        int origin = ListScanStart(text);
+        if (origin < 0 || origin >= from) return scannedIndent;
+        int extra = 0;
+        for (int i = origin; i < from; i++) {
+            char c = text[i];
+            if (c == ' ') extra++;
+            else if (c == '\t') extra += 4;
+            else return scannedIndent;
+        }
+        return extra + scannedIndent;
+    }
     static bool ReadList(string text, int from, out ListPrefix prefix) {
         prefix = new ListPrefix();
         int p = Math.Max(0, Math.Min(from, text.Length));
@@ -1256,6 +1304,7 @@ internal static class FormatAbuseProbe {
         // The marker separator is an ASCII space or tab only, like MarkdownLivePreview.ReadList:
         // a full-width space (U+3000) is content, so "-　item" is not a list item.
         if (p + 1 < text.Length && "-*+".IndexOf(text[p]) >= 0 && (text[p + 1] == ' ' || text[p + 1] == '\t')) {
+            if ((text[p] == '-' || text[p] == '*') && text.Length <= MarkdownLivePreview.ParseLimit && IsRule(text, p, RuleIndentAt(text, from, prefix.Indent))) return false;
             prefix.BulletChar = text[p];
             p++;
             column++;
@@ -1313,15 +1362,14 @@ internal static class FormatAbuseProbe {
     }
     // The open item a marker-less line continues (MarkdownLivePreview.ContinuationList): the deepest
     // item whose content column the line's indentation reaches; null for a quote, thematic break,
-    // definition or ATX heading (at most three columns of indentation) or when no column is reached.
+    // definition (at most three columns of indentation) or when no column is reached.
     // underline: the "===" / "---" line under a paragraph line keeps the list open even when it reads as a thematic break.
     static ScanList ContinuationList(string text, int start, ScanList previous, bool underline) {
         int p = Math.Max(0, Math.Min(start, text.Length)), columns = 0;
         while (p < text.Length && (text[p] == ' ' || text[p] == '\t')) { columns += text[p] == '\t' ? 4 : 1; p++; }
         if (p >= text.Length || text[p] == '>') return null;
         if (!underline && IsRule(text, p, columns)) return null;
-        int after;
-        if (columns <= 3 && (AtxAt(text, p, out after) != '\0' || DefinitionLine(text, p))) return null;
+        if (columns <= 3 && DefinitionLine(text, p)) return null;
         for (ScanList state = previous; state != null; state = state.Parent) if (columns >= state.Content) return state;
         return null;
     }
@@ -1352,7 +1400,14 @@ internal static class FormatAbuseProbe {
         char marker = text[p];
         int count = 0;
         while (p < text.Length && text[p] == marker) { count++; p++; }
-        return count >= 3;
+        if (count < 3) return false;
+        if (marker == '`') {
+            while (p < text.Length) {
+                if (text[p] == '`') return false;
+                p++;
+            }
+        }
+        return true;
     }
     // The content after a quote's markers is paragraph text a following lazy line may continue
     // (MarkdownLivePreview.QuoteBodyParagraph).
@@ -1365,7 +1420,7 @@ internal static class FormatAbuseProbe {
         if (IsRule(text, p, indent)) return false;
         if (FenceStart(text, p)) return false;
         ListPrefix prefix;
-        if (ReadList(text, p, out prefix)) return false;
+        if (ReadList(text, bodyStart, out prefix)) return false;
         return true;
     }
     // The line begins a block of its own, so it cannot continue the open quote lazily
@@ -1400,7 +1455,7 @@ internal static class FormatAbuseProbe {
     static int SetextUnderlineLevel(string text) {
         int p = 0;
         while (p < text.Length && p < 4 && (text[p] == ' ' || text[p] == '\t')) p++;
-        if (p >= text.Length) return 0;
+        if (p > 3 || p >= text.Length) return 0;
         char marker = text[p];
         if (marker != '=' && marker != '-') return 0;
         int count = 0;
@@ -1776,13 +1831,6 @@ internal static class FormatAbuseProbe {
         while (at < line.Length) {
             char c = line[at];
             if (c == '\\') { at += 2; continue; }
-            if (c == '`') {
-                int run = 1;
-                while (at + run < line.Length && line[at + run] == '`') run++;
-                int close = FindBackticks(line, at + run, run);
-                at = close >= 0 ? close + run : at + run;
-                continue;
-            }
             if (c == '*' || c == '_' || c == '~') {
                 int run = 1;
                 while (at + run < line.Length && line[at + run] == c) run++;
@@ -1805,112 +1853,30 @@ internal static class FormatAbuseProbe {
     }
     static void ScanEmphasisLine(string line, int lineStart, List<BadMarker> bad) {
         var runs = RunsOf(line);
-        var open = new Dictionary<string,List<int>>();
-        int[] partner = new int[runs.Count];
-        for (int i = 0; i < runs.Count; i++) partner[i] = -1;
-        var inert = new List<int>();
+        var parsed = MarkdownLivePreview.InlineTokens(line, conservativeReferences: true);
+        runs.RemoveAll(delegate(EmphasisRun run) {
+            foreach (var token in parsed) {
+                if (token.Kind == MarkdownLivePreview.InlineTokenKind.Code && run.Start >= token.Start && run.End <= token.End) return true;
+                if (IsEmphasisToken(token) && (run.Start < token.BodyStart && token.Start < run.End ||
+                    run.Start < token.End && token.BodyEnd < run.End)) return true;
+            }
+            return false;
+        });
         for (int i = 0; i < runs.Count; i++) {
             EmphasisRun run = runs[i];
-            bool canClose = !run.SpaceBefore;
-            bool canOpen = run.End < line.Length && !run.SpaceAfter;
-            List<int> stack;
-            if (canClose && open.TryGetValue(run.Text, out stack) && stack.Count > 0) {
-                int openerIndex = stack[stack.Count - 1];
-                // A shorter/longer run of the same character between them means the two runs are
-                // not one pair (the app's inline parser resolves the inner run first); pairing
-                // them would invent a closer that the document never had.
-                bool crossed = false;
-                for (int k = openerIndex + 1; k < i; k++) if (runs[k].Char == run.Char && runs[k].Text != run.Text) { crossed = true; break; }
-                if (!crossed) {
-                    stack.RemoveAt(stack.Count - 1);
-                    partner[i] = openerIndex;
-                    partner[openerIndex] = i;
-                    EmphasisRun opener = runs[openerIndex];
-                    string between = line.Substring(opener.End, run.Start - opener.End);
-                    if (between.Trim().Length == 0) AddBad(bad, "empty", run.Text, lineStart + opener.Start, line);
-                    continue;
-                }
-            }
-            if (canOpen) {
-                if (!open.TryGetValue(run.Text, out stack)) { stack = new List<int>(); open[run.Text] = stack; }
-                stack.Add(i);
-            } else if (run.SpaceBefore) {
-                inert.Add(i);
-            }
-        }
-        // A run preceded by whitespace cannot close the pair; when it cannot open one either and
-        // an opener of the same run is still unmatched, the line has a closer the renderer cannot
-        // use (the "**a **" shape). A run that can open is a valid opener for the next pair, so
-        // " _... _중첩_ " is not reported.
-        foreach (int index in inert) {
-            EmphasisRun closer = runs[index];
-            // A later run of the same text may be the pair of that opener, so the inert run is
-            // not the closer the line needed; only a run with nothing of its text after it can
-            // name a pair that is genuinely left open.
-            bool laterSame = false;
-            for (int k = index + 1; k < runs.Count; k++) if (runs[k].Text == closer.Text) { laterSame = true; break; }
-            if (laterSame) continue;
-            int openerIndex = -1;
-            for (int k = index - 1; k >= 0; k--) {
-                EmphasisRun candidate = runs[k];
-                if (candidate.Text != closer.Text || partner[k] >= 0) continue;
-                if (candidate.End >= line.Length || candidate.SpaceAfter) continue;
-                openerIndex = k;
-                break;
-            }
-            if (openerIndex < 0) continue;
-            EmphasisRun opener = runs[openerIndex];
-            string between = line.Substring(opener.End, closer.Start - opener.End);
-            if (between.Trim().Length == 0) AddBad(bad, "empty", closer.Text, lineStart + opener.Start, line);
-            else AddBad(bad, "close-space", closer.Text, lineStart + closer.Start, line);
-        }
-        // A run followed by whitespace cannot open emphasis. Only the unambiguous shape is
-        // reported: exactly two runs of that text and the second one ends the line or a word.
-        int[] sameText = new int[runs.Count];
-        for (int i = 0; i < runs.Count; i++) {
-            int count = 0;
-            for (int j = 0; j < runs.Count; j++) if (runs[j].Text == runs[i].Text) count++;
-            sameText[i] = count;
-        }
-        for (int i = 0; i < runs.Count; i++) {
-            EmphasisRun run = runs[i];
-            if (!run.SpaceAfter || sameText[i] != 2 || partner[i] >= 0) continue;
-            for (int j = i + 1; j < runs.Count; j++) {
-                EmphasisRun close = runs[j];
-                if (close.Text != run.Text || close.SpaceBefore || partner[j] >= 0) continue;
-                bool terminated = close.End >= line.Length || close.SpaceAfter;
-                string between = line.Substring(run.End, close.Start - run.End);
-                if (terminated && between.Trim().Length > 0) AddBad(bad, "open-space", run.Text, lineStart + run.Start, line);
-                break;
-            }
-        }
-        // Adjacent equal runs with only whitespace between ("** **") are an empty pair. A run of
-        // four or more with no partner is only reported when the step emptied a real pair on that
-        // line (CheckEmphasis decides from the line's previous state and the change list).
-        for (int i = 0; i < runs.Count; i++) {
-            EmphasisRun run = runs[i];
-            if (run.Text.Length >= 4 && run.Text.Length % 2 == 0 && partner[i] < 0) {
-                AddBad(bad, "emptied", run.Text, lineStart + run.Start, line);
-            }
-            if (i + 1 < runs.Count && runs[i + 1].Text == run.Text && partner[i] < 0 && partner[i + 1] < 0) {
-                int gap = runs[i + 1].Start - run.End;
-                if (gap > 0) {
-                    string between = line.Substring(run.End, gap);
-                    if (between.Trim().Length == 0) AddBad(bad, "empty", run.Text, lineStart + run.Start, line);
-                }
-            }
+            if (run.Text.Length >= 4 && run.Text.Length % 2 == 0) AddBad(bad, "emptied", run.Text, lineStart + run.Start, line);
+            if (i + 1 >= runs.Count || runs[i + 1].Text != run.Text) continue;
+            EmphasisRun close = runs[i + 1];
+            string between = line.Substring(run.End, close.Start - run.End);
+            if (between.Length == 0) continue;
+            if (between.Trim().Length == 0) AddBad(bad, "empty", run.Text, lineStart + run.Start, line);
+            else if (run.SpaceAfter && !close.SpaceBefore) AddBad(bad, "open-space", run.Text, lineStart + run.Start, line);
+            else if (!run.SpaceAfter && close.SpaceBefore) AddBad(bad, "close-space", close.Text, lineStart + close.Start, line);
         }
     }
-    static int FindBackticks(string text, int from, int length) {
-        int at = from;
-        while (at < text.Length) {
-            if (text[at] != '`') { at++; continue; }
-            int run = 1;
-            while (at + run < text.Length && text[at + run] == '`') run++;
-            if (run == length) return at;
-            at += run;
-        }
-        return -1;
+    static bool IsEmphasisToken(MarkdownLivePreview.InlineToken token) {
+        return token.Kind == MarkdownLivePreview.InlineTokenKind.Emphasis || token.Kind == MarkdownLivePreview.InlineTokenKind.Strong ||
+            token.Kind == MarkdownLivePreview.InlineTokenKind.Strike || token.Kind == MarkdownLivePreview.InlineTokenKind.Highlight;
     }
     // The rule shape the emphasis scan has always skipped, independent of indentation: three or
     // more of one "-", "*" or "_" marker and nothing else but spaces (MarkdownLivePreview.IsRule
@@ -1950,21 +1916,17 @@ internal static class FormatAbuseProbe {
             int previous = 0;
             if (!before.TryGetValue(pair.Key, out previous)) previous = 0;
             if (pair.Value <= previous) continue;
-            BadMarker hit = null, emptiedHit = null;
+            BadMarker hit = null;
             foreach (BadMarker bad in afterList) {
-                if (!String.Equals(bad.Key, pair.Key, StringComparison.Ordinal)) continue;
-                if (hit == null) hit = bad;
-                if (bad.Kind == "emptied" && emptiedHit == null) emptiedHit = bad;
+                if (String.Equals(bad.Key, pair.Key, StringComparison.Ordinal) && WasParsedEmphasis(ctx, bad)) {
+                    hit = bad;
+                    break;
+                }
             }
-            // The same key covers an emptied long run and an adjacent "** **" pair. When the
-            // document also holds a long run, its own emptied-pair evidence decides the increase.
-            if (emptiedHit != null) {
-                if (!LongRunWasPair(ctx, emptiedHit, emptiedHit.Run)) continue;
-                hit = emptiedHit;
-            }
-            string kind = hit == null ? pair.Key.Substring(0, pair.Key.IndexOf('|')) : hit.Kind;
-            string run = hit == null ? pair.Key.Substring(pair.Key.IndexOf('|') + 1) : hit.Run;
-            int lineNumber = hit == null ? 0 : LineOf(ctx.PostDoc, hit.Offset) + 1;
+            if (hit == null) continue;
+            string kind = hit.Kind;
+            string run = hit.Run;
+            int lineNumber = LineOf(ctx.PostDoc, hit.Offset) + 1;
             if (ctx.Action == "type" || ctx.Action == "paste") {
                 string unit = (kind == "empty" || kind == "emptied") && run.Length >= 4 ? run.Substring(0, 2) : run;
                 if (ctx.InsertedText.IndexOf(unit, StringComparison.Ordinal) >= 0) continue;
@@ -2003,40 +1965,26 @@ internal static class FormatAbuseProbe {
         }
         return false;
     }
-    // A run of four or more equal markers is an emptied pair only when the same line held a real
-    // pair of half its length AND this step deleted text from between those two markers. A command
-    // that merely adds a marker next to an existing pair, or literal tildes merged by a Backspace,
-    // does not qualify.
-    static bool LongRunWasPair(StepContext ctx, BadMarker hit, string run) {
-        if (hit == null || run.Length < 4) return false;
-        int postLine = LineOf(ctx.PostDoc, hit.Offset);
-        int postStart = ctx.PostDoc.Starts[postLine];
-        int preLine = -1;
+    static bool WasParsedEmphasis(StepContext ctx, BadMarker hit) {
+        int width = hit.Kind == "emptied" ? hit.Run.Length / 2 : hit.Run.Length;
         for (int i = 0; i < ctx.PreDoc.Count; i++) {
-            if (Mapped(ctx, ctx.PreDoc.Starts[i]) == postStart) { preLine = i; break; }
-        }
-        if (preLine < 0) return false;
-        string unit = run.Substring(0, 2);
-        string preText = ctx.PreDoc.Lines[preLine];
-        List<EmphasisRun> runs = RunsOf(preText);
-        int pairStart = -1, pairEnd = -1;
-        for (int i = 0; i < runs.Count && pairStart < 0; i++) {
-            if (runs[i].Text != unit) continue;
-            for (int j = i + 1; j < runs.Count; j++) {
-                if (runs[j].Text != unit) continue;
-                string between = preText.Substring(runs[i].End, runs[j].Start - runs[i].End);
-                if (between.Trim().Length > 0) {
-                    pairStart = ctx.PreDoc.Starts[preLine] + runs[i].End;
-                    pairEnd = ctx.PreDoc.Starts[preLine] + runs[j].Start;
-                }
-                break;
+            int start = ctx.PreDoc.Starts[i];
+            if (Mapped(ctx, start) > hit.Offset) break;
+            if (Mapped(ctx, ctx.PreDoc.Ends[i]) < hit.Offset || ctx.PreDoc.Fence[i] || ctx.PreModel[i].Skip || ctx.PreModel[i].Rule) continue;
+            string text = ctx.PreDoc.Lines[i];
+            int body = ctx.PreModel[i].HasList ? ctx.PreModel[i].ListBody : 0;
+            foreach (var token in MarkdownLivePreview.InlineTokens(text, body, conservativeReferences: true)) {
+                if (!IsEmphasisToken(token)) continue;
+                if (token.BodyStart - token.Start != width || token.End - token.BodyEnd != width || text[token.Start] != hit.Run[0]) continue;
+                int open = Mapped(ctx, start + token.Start), close = Mapped(ctx, start + token.BodyEnd);
+                if (hit.Kind == "close-space") { if (close == hit.Offset) return true; continue; }
+                if (open != hit.Offset) continue;
+                if (hit.Kind == "open-space") return true;
+                if (hit.Kind == "emptied") { if (close == open + width) return true; continue; }
+                int at = open + width;
+                while (at < ctx.PostText.Length && (ctx.PostText[at] == ' ' || ctx.PostText[at] == '\t')) at++;
+                if (close == at) return true;
             }
-        }
-        if (pairStart < 0) return false;
-        for (int c = 0; c < changes.Count; c++) {
-            ChangeInfo change = changes[c];
-            if (change.Removed <= 0) continue;
-            if (change.Offset >= pairStart && change.Offset <= pairEnd) return true;
         }
         return false;
     }

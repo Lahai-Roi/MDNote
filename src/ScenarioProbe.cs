@@ -236,9 +236,13 @@ public partial class MainWindow {
             if(window==null||window.documents==null)return;
             try{
                 window.CaptureTab();
-                foreach(DocumentTab state in window.documents){state.Saved=state.Text;state.Recovered=false;}
+                foreach(DocumentTab state in window.documents){
+                    state.Saved=state.Text;state.SavedTextMode=state.PlainText;state.Recovered=false;
+                    if(state.History!=null)state.History.SavedNewline=state.Newline;
+                }
                 window.saved=window.text;
                 window.savedTextMode=window.PlainText;
+                if(window.History!=null)window.History.SavedNewline=window.documentNewline;
                 window.recoveredDocument=false;
             }catch(Exception){}
         }
@@ -505,6 +509,7 @@ public partial class MainWindow {
                     saved&&first!=null&&!bom&&decoded==allText&&LoneSurrogateIndex(decoded)<0,
                     "saved="+saved+" bytes="+(first==null?-1:first.Length)+" bom="+bom+" equal="+(decoded==allText)+" lone="+LoneSurrogateIndex(decoded));
 
+                CloseQuiet(window);window=null;
                 MainWindow reopened=null;
                 try{
                     reopened=NewWindow();
@@ -910,9 +915,10 @@ public partial class MainWindow {
 
                 Step("E5 restore");
                 if(found!=null){
+                    writer.activeDocument.RecoveryId=Guid.NewGuid().ToString("N");
                     restored=NewWindow();
                     restored.recoveryTimer.Stop();
-                    System.Threading.Tasks.Task task=restored.RestoreRecovery(found);
+                    System.Threading.Tasks.Task task=restored.RestoreRecovery(found,true);
                     for(int i=0;i<240&&!task.IsCompleted;i++)Pump(50);
                     Verify("E5 [recovery] the restart path restores the text into a tab",
                         task.IsCompleted&&!task.IsFaulted&&Doc(restored)==expected,

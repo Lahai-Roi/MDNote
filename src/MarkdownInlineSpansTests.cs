@@ -31,6 +31,8 @@ internal static class MarkdownInlineSpansTests {
             RunBuildCases(failures, ref cases);
             RunCrCase(failures, ref cases);
             RunReviewFixCases(failures, ref cases);
+            RunSpanColorCases(failures, ref cases);
+            RunLargeFootnoteIndexCase(failures, ref cases);
         } catch (Exception ex) {
             exit = 2;
             failures.Add("EXCEPTION " + ex.GetType().Name + ": " + ex.Message);
@@ -55,6 +57,32 @@ internal static class MarkdownInlineSpansTests {
         }
         if (exit == 0 && failures.Count > 0) exit = 1;
         return exit;
+    }
+
+    static void RunSpanColorCases(List<string> failures, ref int cases) {
+        string[][] samples = {
+            new[] { "<span style=\"background-color:#FFF3CD\">Note</span>", "" },
+            new[] { "<span style='background-color:#FFFFFF;  COLOR : #222222'>Badge</span>", "color:#222222;" },
+            new[] { "<span style=' color:red; border-color:blue; text-decoration-color:green'>Note</span>", "color:red;" },
+            new[] { "<span style=\"background-image:url('x;color:red;y'); font-size:18px\">Note</span>", "font-size:18px;" },
+            new[] { "<span style='font-size:18px background-color:red; COLOR:blue'>Note</span>", "color:blue;font-size:18px background-color;" },
+            new[] { "<font color='#D1242F'>Alert</font>", "color:#D1242F;" }
+        };
+        foreach (string[] sample in samples) {
+            InlineHtml.Tag tag = InlineHtml.Read(sample[0], 0);
+            string actual = tag == null ? null : InlineHtml.StyleSource(sample[0], tag);
+            Check(failures, ref cases, "R14-03 foreground declaration " + sample[0], actual == sample[1], actual);
+        }
+    }
+
+    static void RunLargeFootnoteIndexCase(List<string> failures, ref int cases) {
+        string text = new string('x', 1048577) + "\n```\n[^n]\n```\ntext [^n]\n[^n]: body\n[id]: https://example.test";
+        var snapshot = new ICSharpCode.AvalonEdit.Document.TextDocument(text).CreateSnapshot();
+        var map = MarkdownLivePreview.Session.ScanFootnotes(snapshot);
+        MarkdownLivePreview.Session.FootnoteEntry note, link;
+        bool ok = map.TryGetValue("n", out note) && note.FirstReference == text.IndexOf("[^n]", text.IndexOf("text ", StringComparison.Ordinal), StringComparison.Ordinal) &&
+            note.LineNumber == 6 && map.TryGetValue("id", out link) && link.LinkLineNumber == 7;
+        Check(failures, ref cases, "large footnote index skips fenced reference", ok, null);
     }
 
     static void RunEnterCases(List<string> failures, ref int cases) {
@@ -168,6 +196,17 @@ internal static class MarkdownInlineSpansTests {
         RepairCase(failures, ref cases, "star pair is never rewritten", "m **ab** n", 1, 2, "", new int[0]);
         Check(failures, ref cases, "rewrite replaces and rewrites",
             MarkdownInlineSpans.ReplaceWithRepairs("m _ab_ n", 1, 2, "", new List<int>(new int[] { 2, 5 })) == "m*ab* n", null);
+        double spanPx, spanEm;
+        bool spacedPt = InlineHtml.TryFontSize("font-size:12 pt;", out spanPx, out spanEm) && Math.Abs(spanPx - 16) < 0.01 && spanEm == 0;
+        bool leadingDot = InlineHtml.TryFontSize("font-size:.5em;", out spanPx, out spanEm) && spanPx == 0 && Math.Abs(spanEm - 0.5) < 0.0001;
+        bool zero = !InlineHtml.TryFontSize("font-size:0em;", out spanPx, out spanEm);
+        bool huge = InlineHtml.TryFontSize("font-size:123456789px;", out spanPx, out spanEm) && spanPx == 120;
+        bool percent = InlineHtml.TryFontSize("font-size:150%;", out spanPx, out spanEm) && Math.Abs(spanEm - 1.5) < 0.0001;
+        bool rem = InlineHtml.TryFontSize("font-size: 1.5rem", out spanPx, out spanEm) && spanPx == 0 && Math.Abs(spanEm - 1.5) < 0.0001;
+        bool unknown = !InlineHtml.TryFontSize("font-size:2vw", out spanPx, out spanEm);
+        Check(failures, ref cases, "r11-05 rem and unknown font-size units", rem && unknown, "rem=" + rem + " unknown=" + unknown);
+        Check(failures, ref cases, "r10-17 shared span font-size parser", spacedPt && leadingDot && zero && huge && percent,
+            "pt=" + spacedPt + " dot=" + leadingDot + " zero=" + zero + " huge=" + huge + " percent=" + percent);
         Check(failures, ref cases, "intraword opener", MarkdownInlineSpans.UnderscoreIntraword("m_ab_ n", 1, 1, true), null);
         Check(failures, ref cases, "spaced opener is fine", !MarkdownInlineSpans.UnderscoreIntraword("m _ab_ n", 2, 1, true), null);
         Check(failures, ref cases, "intraword closer", MarkdownInlineSpans.UnderscoreIntraword("m _ab_n", 5, 1, false), null);
@@ -192,10 +231,14 @@ internal static class MarkdownInlineSpansTests {
     }
 
     static void RunBuildCases(List<string> failures, ref int cases) {
-        SpanCase(failures, ref cases, "build crossed triple outer", "***ab***", 0,
+        SpanCase(failures, ref cases, "build nested triple outer", "***ab***", 0,
+            MarkdownInlineSpans.SpanKind.Emphasis, 0, 1, 7, 1);
+        SpanCase(failures, ref cases, "build nested triple inner", "***ab***", 1,
+            MarkdownInlineSpans.SpanKind.Emphasis, 1, 2, 5, 2);
+        SpanCase(failures, ref cases, "build cjk bold after bracket", "**[팁]**에서", 0,
             MarkdownInlineSpans.SpanKind.Emphasis, 0, 2, 5, 2);
-        SpanCase(failures, ref cases, "build crossed triple inner", "***ab***", 1,
-            MarkdownInlineSpans.SpanKind.Emphasis, 2, 1, 7, 1);
+        SpanCase(failures, ref cases, "build cjk bold after corner quote", "は**「注意」**です", 0,
+            MarkdownInlineSpans.SpanKind.Emphasis, 1, 2, 7, 2);
         SpanCase(failures, ref cases, "build bold strike", "**a**~~b~~", 1,
             MarkdownInlineSpans.SpanKind.Emphasis, 5, 2, 8, 2);
         SpanCase(failures, ref cases, "build code inside bold", "**`ab`**", 1,
@@ -260,6 +303,13 @@ internal static class MarkdownInlineSpansTests {
         string visible = "**ab cd**";
         SplitCase(failures, ref cases, "split visible both sides closes and reopens", visible, 5,
             new MarkdownInlineSpans.Span[] { Pair(0, 2, 7, 2, "**", visible) }, true, "**", "**");
+        SelectCase(failures, ref cases, "r54 adjacent single star cancels", "*a* *b*", 2, 5, "", "*ab*", 2);
+        SelectCase(failures, ref cases, "r54 adjacent single underscore cancels", "_a_ _b_", 2, 5, "", "_ab_", 2);
+        SelectCase(failures, ref cases, "r54 adjacent triple star cascades", "***a*** ***b***", 4, 11, "", "***ab***", 4);
+        SelectCase(failures, ref cases, "r54 valid four-star junction preserved", "**a *b*** *c*", 6, 11, "", "**a *b****c*", 6);
+        SelectCase(failures, ref cases, "r54 rule-of-three five-star junction drops conflicting opener", "*a **b*** **c**", 6, 12, "", "*a **b***c", 6);
+        SelectCase(failures, ref cases, "r54 mismatched backtick lengths drop conflicting opener", "`a` ``b``", 2, 6, "", "`a`b", 2);
+        SelectCase(failures, ref cases, "r54 reverse mismatched backtick lengths drop conflicting opener", "``a`` `b`", 3, 7, "", "``a``b", 3);
     }
 
     static MarkdownInlineSpans.Span Pair(int openStart, int openLen, int closeStart, int closeLen, string marker, string text) {
@@ -318,7 +368,7 @@ internal static class MarkdownInlineSpansTests {
 
     static bool RunEnter(string text, int caret, bool table, string expectedLeft, string expectedRight, out string detail) {
         detail = null;
-        MarkdownLivePreview.LineInfo info = MarkdownLivePreview.ParseInlineText(text, table);
+        MarkdownLivePreview.LineInfo info = MarkdownLivePreview.ParseInlineText(text, table, conservativeReferences: true);
         List<MarkdownInlineSpans.Span> spans = MarkdownInlineSpans.Build(info, text);
         int settled = MarkdownInlineSpans.StepOut(spans, caret);
         int editStart, editEnd;
@@ -428,7 +478,7 @@ internal static class MarkdownInlineSpansTests {
     }
 
     static List<MarkdownInlineSpans.Span> Build(string text) {
-        MarkdownLivePreview.LineInfo info = MarkdownLivePreview.ParseInlineText(text, false);
+        MarkdownLivePreview.LineInfo info = MarkdownLivePreview.ParseInlineText(text, false, conservativeReferences: true);
         return MarkdownInlineSpans.Build(info, text);
     }
 

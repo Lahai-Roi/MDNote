@@ -12,9 +12,7 @@ using System.Windows.Threading;
 
 namespace MDNote {
 public partial class MainWindow {
-    // --toolbar-shot <dir>: renders the command rows without ever showing a window (no HWND, no focus change).
     internal static int RunToolbarShot(string outDir){return ToolbarShotRunner.Run(outDir);}
-    // b39 contact sheets (windowless): closed heading captions + open list items, and every toolbar icon at 2x with its name.
     internal FrameworkElement HeadingCapsStrip(){
         var root=new StackPanel {Margin=new Thickness(12)};var row=new StackPanel {Orientation=Orientation.Horizontal};
         for(int level=0;level<=6;level++){var cell=new StackPanel {Orientation=Orientation.Horizontal,Margin=new Thickness(0,0,18,0)};var caption=HeadingCaptionBlock(level);cell.Children.Add(caption);cell.Children.Add(Ui.Chevron());row.Children.Add(cell);}
@@ -56,8 +54,6 @@ public partial class MainWindow {
         }
         var holder=new ContentControl {Content=wrap,FontFamily=FontFamily};holder.SetResourceReference(Control.ForegroundProperty,"Ink");return holder;
     }
-    /* b52: the two candidate "원문" page+braces marks beside the icons they sit next to, at 1x (the toolbar's real size) and 4x.
-       Same recipe as IconSheet: a 28 px cell, real Buttons (the icon strokes bind colour to the nearest ButtonBase), 2x capture. */
     internal FrameworkElement SourceBraceSheet(bool darkMode){
         if(darkMode)SetDark(true);
         var root=new StackPanel {Margin=new Thickness(10)};
@@ -96,26 +92,13 @@ public partial class MainWindow {
     internal Button ToolbarTopOverflow(){return topOverflow;}
     internal void ToolbarLoadSample(string path){LoadFileCore(path);}
     internal bool ToolbarEditing(){return editing;}
-    /* b55: the list dropdown's slot is caption-independent; it was tuned on 목록. A probe switch lets the
-       shot carry the caption in every language and report what the label got against what its glyphs need. */
     internal void ToolbarLanguage(string code){language=code;ApplyLanguage();}
-    /* --toolbar-shot panel shots: the runner is outside this partial class, so these keep the same
-       narrow internal surface as ToolbarLoadSample above. SetOutlinePanel and ShowOutlineTab are the
-       exact paths the toolbar toggle, the View menu, F10 and the header's two tabs use; the field
-       readers let the runner check the tree it just drove (the folder rows arrive from the pool). */
     internal void PanelShotOpen(string path){LoadFileCore(path);SetMode(false);}
     internal void PanelShotTheme(bool dark){SetDark(dark);}
     internal void PanelShotOutline(bool show){SetOutlinePanel(show);}
     internal void PanelShotFilesTab(){ShowOutlineTab(true);}
-    /* --toolbar-shot format sample: the runner sits outside this partial class, so edit mode, the
-       Live/Basic switch, the caret and the quiet close get the same narrow internal surface as the
-       panel shots above. The caret clamps to the document so a caller offset can never throw. */
     internal void FormatShotEdit(){SetMode(true);}
     internal int FormatShotLength(){return source==null||source.Document==null?0:source.Document.TextLength;}
-    // Assigning CaretIndex does not scroll, so a caret placed after an earlier shot's scroll kept
-    // that shot's viewport (the line-1 picture showed the document end and its YAML rows read as
-    // missing). Each shot now scrolls to its own caret: line 1 goes to the top of the document,
-    // any other caret is brought just inside the viewport (SafeBringCaretToView).
     internal void FormatShotCaret(int offset){
         if(source==null||source.Document==null)return;
         int length=source.Document.TextLength;
@@ -195,8 +178,6 @@ static class ToolbarShotRunner {
                 Save(host,width,Path.Combine(outDir,name+".png"));
                 Describe(host,report,name,dark?null:Render(host,width,ShotHeight));
                 report.Append("theme");foreach(string key in new[]{"Paper","Canvas","Ribbon","Line","Hover","ActiveFill","ActiveHover","Pressed","SearchInk","SearchMuted"})report.Append(" ").Append(key).Append("=").Append(window.Resources[key]);report.AppendLine();
-                /* before any template is swapped: a ContentControl re-templated windowlessly does not re-create its
-                   content child, and the list split's row would leave the visual tree */
                 if(width==1050&&!dark){MeasureListCaptions(window,host,report,dark,outDir,name);ShootEditRead(window,host,report,outDir);}
                 MeasureSourceToggle(window,host,report,dark);MeasureSearch(window,host,width,report,dark,outDir,name);
                 MeasureStartupSize(window,host,report,dark,outDir,name);
@@ -206,25 +187,21 @@ static class ToolbarShotRunner {
                 ValidateTheme(window.Resources,dark);
                 if(width==1050&&!dark){var captionFaces=new List<string>();for(int level=0;level<=6;level++){string face=MeasureCaption(window,level,report);if(face.Length>0){if(captionFaces.IndexOf(face)>=0)throw new InvalidOperationException("Heading captions share a face: "+face);captionFaces.Add(face);}}report.AppendLine("caption faces: "+captionFaces.Count+" distinct level faces = "+String.Join(" / ",captionFaces.ToArray()));window.ToolbarSearchPrefillCheck();report.AppendLine("search: no selection pre-fill, existing query kept PASS");}
                 if(width==1050)MeasureDialogButtons(window,report,dark,outDir);
-                /* the narrow check needs the row in the host: it used to run after host.Child=null, so every
-                   control was "detached" and the overlap test never looked at a single rectangle (b56) */
                 if(width==1050&&!dark)MeasureNarrowRibbon(window,host,report,outDir);
                 host.Child=null;
             }
         }
-        // Capture the actual product only. The old segmented mock-up reparented live dividers
-        // and left their LayoutUpdated handlers referring to nodes outside the original ancestor.
-        {/* heading-caps.png: closed captions (本文, 제목 1..6) and the open list items, rendered offscreen */
+        {
             var window=new MainWindow();var strip=window.HeadingCapsStrip();var host=new Border {Child=strip,Width=620,Height=300};host.Resources.MergedDictionaries.Add(window.Resources);host.SetResourceReference(Border.BackgroundProperty,"Paper");
             host.LayoutTransform=new ScaleTransform(2,2);Settle(host,1240,600);Save(host,1240,600,Path.Combine(outDir,"heading-caps.png"));host.Child=null;
         }
-        {/* icons-sheet.png: every toolbar icon on the 28 px cell / 20 px live area, 2x, light on top and dark below */
+        {
             var parts=new List<BitmapSource>();
             foreach(bool dark in new bool[]{false,true}){var window=new MainWindow();var sheet=window.IconSheet(dark);var host=new Border {Child=sheet,Width=640,Height=300};host.Resources.MergedDictionaries.Add(window.Resources);host.SetResourceReference(Border.BackgroundProperty,"Paper");host.LayoutTransform=new ScaleTransform(2,2);Settle(host,1280,600);var bitmap=new RenderTargetBitmap(1280,600,96,96,PixelFormats.Pbgra32);bitmap.Render(host);parts.Add(bitmap);host.Child=null;}
             var visual=new DrawingVisual();using(var dc=visual.RenderOpen()){dc.DrawImage(parts[0],new Rect(0,0,1280,600));dc.DrawImage(parts[1],new Rect(0,600,1280,600));}
             var all=new RenderTargetBitmap(1280,1200,96,96,PixelFormats.Pbgra32);all.Render(visual);var encoder=new PngBitmapEncoder();encoder.Frames.Add(BitmapFrame.Create(all));using(var stream=File.Create(Path.Combine(outDir,"icons-sheet.png")))encoder.Save(stream);
         }
-        {/* source-braces.png: the two candidate 원문 marks at 1x and 4x next to the icons they sit beside, light above dark (b52) */}
+        {}
         {
             var parts=new List<BitmapSource>();
             foreach(bool dark in new bool[]{false,true}){var window=new MainWindow();var sheet=window.SourceBraceSheet(dark);var host=new Border {Child=sheet,Width=640,Height=300};host.Resources.MergedDictionaries.Add(window.Resources);host.SetResourceReference(Border.BackgroundProperty,"Paper");host.LayoutTransform=new ScaleTransform(2,2);Settle(host,1280,600);var bitmap=new RenderTargetBitmap(1280,600,96,96,PixelFormats.Pbgra32);bitmap.Render(host);parts.Add(bitmap);host.Child=null;}
@@ -240,7 +217,6 @@ static class ToolbarShotRunner {
         }catch(Exception error){report.AppendLine(error.ToString());throw;}finally{File.WriteAllText(Path.Combine(outDir,"toolbar-shot.txt"),report.ToString(),new UTF8Encoding(false));var alignment=new StringBuilder();foreach(string line in report.ToString().Split(new[]{'\r','\n'},StringSplitOptions.RemoveEmptyEntries))if(line.StartsWith("alignment ",StringComparison.Ordinal))alignment.AppendLine(line);File.WriteAllText(Path.Combine(outDir,"caption-alignment.txt"),alignment.ToString(),new UTF8Encoding(false));}
     }
 
-    // Design mock-ups only (not product code): "segment" wraps each divider-separated run in a soft rounded group; "tonal" gives every bar button a soft fill.
     static void Variant(FrameworkElement root,string variant){
         var dividers=new List<Border>();FindDividers(root,dividers);
         var panels=new List<Panel>();foreach(var d in dividers){var panel=VisualTreeHelper.GetParent(d) as Panel;if(panel!=null&&!panels.Contains(panel))panels.Add(panel);}
@@ -273,7 +249,6 @@ static class ToolbarShotRunner {
 
     static void Save(FrameworkElement host,int width,string path){Save(host,width,ShotHeight,path);}
     static BitmapSource Render(FrameworkElement host,int width,int height){var bitmap=new RenderTargetBitmap(width,height,96,96,PixelFormats.Pbgra32);bitmap.Render(host);return bitmap;}
-    /* vertical ink extent (top,bottom row of pixels darker than the light paper) inside a region of a light-mode shot */
     static string InkRows(BitmapSource bitmap,Rect region){int x0=(int)Math.Floor(region.Left),x1=(int)Math.Ceiling(region.Right),y0=(int)Math.Floor(region.Top),y1=(int)Math.Ceiling(region.Bottom);int w=x1-x0,h=y1-y0;if(w<=0||h<=0)return "n/a";var px=new byte[w*h*4];bitmap.CopyPixels(new Int32Rect(x0,y0,w,h),px,w*4,0);int top=-1,bottom=-1;for(int y=0;y<h;y++)for(int x=0;x<w;x++){int i=(y*w+x)*4;if(px[i+2]<170&&px[i+1]<170&&px[i]<170){if(top<0)top=y;bottom=y;}}if(top<0)return "none";return "ink y="+F(y0+top)+".."+F(y0+bottom+1)+" centre="+F(y0+(top+bottom+1)/2.0);}
     static void Save(FrameworkElement host,int width,int height,string path){
         var bitmap=new RenderTargetBitmap(width,height,96,96,PixelFormats.Pbgra32);bitmap.Render(host);
@@ -284,7 +259,7 @@ static class ToolbarShotRunner {
     static Color ThemeColor(ResourceDictionary resources,string key){return ((SolidColorBrush)resources[key]).Color;}
     static void ValidateTheme(ResourceDictionary resources,bool dark){
         Color ribbon=ThemeColor(resources,"Ribbon"),hover=ThemeColor(resources,"Hover"),pressed=ThemeColor(resources,"Pressed"),active=ThemeColor(resources,"ActiveFill");
-        int s=dark?-1:1;/* light: hover/pressed darken the ribbon; dark: they lift above it */
+        int s=dark?-1:1;
         if(s*(ribbon.R-hover.R)<14||s*(ribbon.G-hover.G)<14||s*(ribbon.B-hover.B)<14||s*(hover.R-pressed.R)<8||s*(hover.G-pressed.G)<8||s*(hover.B-pressed.B)<8||s*(hover.R-active.R)<8||s*(hover.G-active.G)<8||s*(hover.B-active.B)<8)throw new InvalidOperationException("Toolbar hover/pressed contrast failed");
         if(!dark)return;Color body=ThemeColor(resources,"Paper"),canvas=ThemeColor(resources,"Canvas"),line=ThemeColor(resources,"Line");
         if(body.R!=body.G||body.G!=body.B||canvas!=body||ribbon.R!=ribbon.G||ribbon.G!=ribbon.B||line.R!=line.G||line.G!=line.B||ribbon.R-body.R<12||Math.Abs(line.R-body.R)<10||Math.Abs(line.R-ribbon.R)<10)throw new InvalidOperationException("Dark toolbar/body contrast failed");
@@ -303,12 +278,6 @@ static class ToolbarShotRunner {
         for(int y=0;y<h;y++)for(int x=0;x<w;x++){int at=(y*w+x)*4;bool ink=dark?pixels[at]>100&&pixels[at+1]>100&&pixels[at+2]>100:pixels[at]<200&&pixels[at+1]<200&&pixels[at+2]<200;if(foreground.HasValue){Color color=foreground.Value;double paper=dark?39:255,contrast=paper-(color.R+color.G+color.B)/3.0;ink=(paper-(pixels[at]+pixels[at+1]+pixels[at+2])/3.0)/contrast>=.5;}if(ink){left=Math.Min(left,x);right=Math.Max(right,x);top=Math.Min(top,y);bottom=Math.Max(bottom,y);}}
         return right<left?Rect.Empty:new Rect(x0+left,y0+top,right-left+1,bottom-top+1);
     }
-    /* 11-01 approved design (InsertControls.cs: HeadingWordWeight / HeadingDigitFaces / HeadingDigitWeights): the
-       word has only three Malgun faces - Bold for 1-2, Regular for 3-4, and the Malgun Gothic Semilight family at
-       Normal for 5-6 - and the trailing digit carries the step inside each pair with a named Segoe UI face
-       (Black, Bold, Semibold, then Semilight/Light families at Normal). The old expectation here (Light 300 words,
-       350/300 digit weights, one hardcoded "Malgun Gothic"/"Segoe UI" lookup for every level) predates that design,
-       which is why it threw on both 2.0 and the current build while the caption itself looked right. */
     static readonly int[] CaptionWordWeights={400,700,700,400,400,400,400};
     static readonly int[] CaptionDigitWeights={400,900,700,600,400,400,400};
     static readonly string[] CaptionDigitFaces={"","Segoe UI Black","Segoe UI","Segoe UI Semibold","Segoe UI","Segoe UI Semilight","Segoe UI Light"};
@@ -365,7 +334,6 @@ static class ToolbarShotRunner {
             Settle(host,width);Save(host,width,Path.Combine(outDir,name+"-split-hover.png"));report.AppendLine("split hover: all four real templates, caption + arrow ancestry, Active tag without active fill PASS (input DP substitution; no HWND)");
         }finally{for(int i=0;i<splits.Length;i++)if(originals[i]!=null){var pair=(ContentControl)splits[i][0];pair.ClearValue(ProbeHoverProperty);pair.Template=originals[i];((Button)splits[i][1]).Tag=tags[i][0];((Button)splits[i][2]).Tag=tags[i][1];}Settle(host,width);}
     }
-    // Segment-level split states: real part/pair templates with input DPs substituted; the divider's real MouseEnter/MouseLeave handlers are fired by RaiseEvent on the pair.
     static void SplitMouse(ContentControl pair,bool inside){pair.RaiseEvent(new System.Windows.Input.MouseEventArgs(System.Windows.Input.Mouse.PrimaryDevice,Environment.TickCount){RoutedEvent=inside?System.Windows.Input.Mouse.MouseEnterEvent:System.Windows.Input.Mouse.MouseLeaveEvent});}
     static void MeasureSplitSegments(MainWindow window,FrameworkElement host,StringBuilder report,bool dark,string outDir,string name){
         var splits=window.ToolbarSplitParts();string[] names={"heading","list"};int[] index={0,3};int width=(int)host.ActualWidth;Color hoverColor=ThemeColor(window.Resources,"Hover"),pressedColor=ThemeColor(window.Resources,"Pressed");
@@ -402,9 +370,6 @@ static class ToolbarShotRunner {
             double gap=chevron.Left-word.Right,sizeGap=sizeChevron.Left-sizeWord.Right,left=word.Left-hover.Left,right=hover.Right-chevron.Right,centre=hover.Left+hover.Width/2-slotBox.Left-slotBox.Width/2;
             var captionSurface=(Border)captionButton.Template.FindName("Surface",captionButton);var arrowSurface=(Border)arrow.Template.FindName("Surface",arrow);var pairSurface=(Border)pair.Template.FindName("Surface",pair);
             report.AppendLine("heading "+name+" level="+level+" tag="+captionButton.Tag+" captionInk="+R(word)+" chevronInk="+R(chevron)+" size16Ink="+R(sizeWord)+" sizeChevronInk="+R(sizeChevron)+" gap="+F(gap)+" sizeGap="+F(sizeGap)+" hoverBox="+R(hover)+" innerPadding="+F(left)+","+F(right)+" slotWidth="+F(slotBox.Width)+" pairCentreOffset="+F(centre)+" fills="+BrushColor(captionSurface.Background)+","+BrushColor(arrowSurface.Background)+","+BrushColor(pairSurface.Background));
-            // b50: the heading arrow is its own SplitArrowWidth segment, so its gap no longer matches the size combo's.
-            // b51: the segment is now chevron ink + an equal pad on both sides, so the right margin is just that pad.
-            // b52: the shared hover surface carries SplitSurfacePadding on the left, and the arrow segment narrowed to SplitArrowWidth.
             if(word.IsEmpty||chevron.IsEmpty||sizeWord.IsEmpty||sizeChevron.IsEmpty||gap<2||Math.Abs(left-Ui.SplitSurfacePadding)>1||Math.Abs(right-(Ui.SplitArrowWidth-chevron.Width)/2)>1.5||Math.Abs(centre)>.5||BrushColor(captionSurface.Background).A!=0||BrushColor(arrowSurface.Background).A!=0||BrushColor(pairSurface.Background).A!=0||BrushColor(captionButton.Foreground)!=ThemeColor(window.Resources,"Ink"))throw new InvalidOperationException("Heading split spacing/active fill mismatch: level "+level);
             if(!hover.Contains(BoundsIn(captionButton,host))||!hover.Contains(BoundsIn(arrow,host)))throw new InvalidOperationException("Heading hover box does not cover both targets");
             Describe(host,new StringBuilder(),name,null);
@@ -418,11 +383,6 @@ static class ToolbarShotRunner {
         }
         Save(host,width,Path.Combine(outDir,name+"-heading-hover.png"));pair.ClearValue(ProbeHoverProperty);pair.Template=original;Settle(host,width);
     }
-    /* b55: the five-language check for the list dropdown, the status bar's mode word and the caret pattern, run on
-       the shot host (no window, like the rest of this probe). The caption updates in place, so the language switch
-       needs no render pass. The report carries the old outer width the button must keep, the slot it got, the
-       advance its glyphs need, the pixels painted, the status head and the caret text; a caption wider than its
-       slot, clipped ink or a moved button fails the shot. */
     static void MeasureListCaptions(MainWindow window,FrameworkElement host,StringBuilder report,bool dark,string outDir,string name){
         int width=(int)host.ActualWidth;var failures=new List<string>();string bodyFonts=window.ToolbarBodyFonts();
         foreach(string code in new[]{"ko","en","ja","zh-CN","zh-TW"}){
@@ -438,7 +398,7 @@ static class ToolbarShotRunner {
                 var formatted=new FormattedText(label.Text,System.Globalization.CultureInfo.InvariantCulture,FlowDirection.LeftToRight,face,label.FontSize,Brushes.Black,null,TextFormattingMode.Display,1.0);
                 var ideal=new FormattedText(label.Text,System.Globalization.CultureInfo.InvariantCulture,FlowDirection.LeftToRight,face,Ui.LabelSize,Brushes.Black,1.0);
                 double advance=formatted.WidthIncludingTrailingWhitespace;Rect need=formatted.BuildGeometry(new Point()).Bounds;
-                double icon=20*Ui.IconScale+Ui.RibbonIconLabelGap;double slot=Math.Ceiling(ideal.WidthIncludingTrailingWhitespace)-3;double oldOuter=icon+slot+Math.Max(0,Math.Ceiling(icon+advance)-(icon+slot))+4;/* 2.2.0: the button grows by the text's extra width, the 4 px arrow gap stays */
+                double icon=20*Ui.IconScale+Ui.RibbonIconLabelGap;double slot=Math.Ceiling(ideal.WidthIncludingTrailingWhitespace)-3;double oldOuter=icon+slot+Math.Max(0,Math.Ceiling(icon+advance)-(icon+slot))+4;
                 Rect box=label.IsDescendantOf(host)?BoundsIn(label,host):Rect.Empty;
                 Rect ink=box.IsEmpty?Rect.Empty:PixelInk(Render(host,width,ShotHeight),new Rect(box.Left,box.Top,box.Width+4,box.Height),dark);
                 report.AppendLine("list caption "+code+" inTree="+label.IsDescendantOf(host)+"/"+window.ToolbarListButtonInTree(host)+" text=["+label.Text+"] caret=["+window.ToolbarCaretFormat(8,4)+"] status=["+window.ToolbarStatusHead()+"] slot="+window.ToolbarListCaptionWidth().ToString("0.##")+" need="+(icon+advance).ToString("0.##")+" advance="+advance.ToString("0.##")+" ink="+need.Left.ToString("0.##")+".."+need.Right.ToString("0.##")+" labelBox="+R(box)+" paintedInk="+R(ink)+" outer="+window.ToolbarListOuterWidth().ToString("0.##")+"/"+oldOuter.ToString("0.##")+" "+window.ToolbarListCaptionState());
@@ -452,7 +412,6 @@ static class ToolbarShotRunner {
         window.ToolbarLanguage("ko");Settle(host,width);
         if(failures.Count>0)throw new InvalidOperationException("List caption check: "+String.Join(" | ",failures.ToArray()));
     }
-    /* guide images: the read-state (not editing) top bar in every language, light theme; the 수정 button box is reported so the guide crop can be cut from it */
     static void ShootEditRead(MainWindow window,FrameworkElement host,StringBuilder report,string outDir){
         int width=(int)host.ActualWidth;
         try{
@@ -499,7 +458,6 @@ static class ToolbarShotRunner {
     static readonly DependencyProperty ProbeDefaultedProperty=DependencyProperty.RegisterAttached("ProbeDefaulted",typeof(bool),typeof(ToolbarShotRunner),new PropertyMetadata(false));
     static DependencyProperty ProbeProperty(DependencyProperty property){if(property==UIElement.IsMouseOverProperty)return ProbeHoverProperty;if(property==ButtonBase.IsPressedProperty)return ProbePressedProperty;if(property==UIElement.IsKeyboardFocusedProperty)return ProbeFocusProperty;if(property==Button.IsDefaultedProperty)return ProbeDefaultedProperty;return property;}
     static Color BrushColor(Brush brush){var solid=brush as SolidColorBrush;return solid==null?Colors.Transparent:solid.Color;}
-    // Clone only the input DPs in the real template, so hover/press/focus can be tested without a mouse or HWND.
     static void MeasureDialogButtons(MainWindow window,StringBuilder report,bool dark,string outDir){
         var style=(Style)window.Resources[typeof(Button)];var seed=new Button {Style=style};seed.ApplyTemplate();var template=(ControlTemplate)System.Windows.Markup.XamlReader.Parse(System.Windows.Markup.XamlWriter.Save(seed.Template));
         foreach(TriggerBase entry in template.Triggers){var trigger=entry as Trigger;if(trigger!=null)trigger.Property=ProbeProperty(trigger.Property);var multi=entry as MultiTrigger;if(multi!=null)foreach(Condition condition in multi.Conditions)condition.Property=ProbeProperty(condition.Property);}
@@ -511,16 +469,11 @@ static class ToolbarShotRunner {
             if(state=="other-hover"||state=="other-pressed")other.SetValue(ProbeHoverProperty,true);if(state=="other-pressed")other.SetValue(ProbePressedProperty,true);if(state=="default-hover"||state=="default-pressed")primary.SetValue(ProbeHoverProperty,true);if(state=="default-pressed")primary.SetValue(ProbePressedProperty,true);if(state=="other-focus")other.SetValue(ProbeFocusProperty,true);if(state=="default-focus")primary.SetValue(ProbeFocusProperty,true);if(state=="defaulted-only")primary.SetValue(ProbeDefaultedProperty,true);
             Settle(host,520,320);var a=(Border)other.Template.FindName("Surface",other);var b=(Border)primary.Template.FindName("Surface",primary);Color primaryColor=BrushColor(b.Background),otherColor=BrushColor(a.Background);string expected=state=="default-hover"?"PrimaryHover":state=="default-pressed"?"PrimaryPressed":"Accent";
             report.AppendLine("dialog "+(dark?"dark":"light")+" "+state+" primary="+primaryColor+" other="+otherColor+" text="+BrushColor(primary.Foreground)+" border="+BrushColor(b.BorderBrush));
-            if(primaryColor!=ThemeColor(window.Resources,expected)||otherColor!=(state=="other-hover"?ThemeColor(window.Resources,"Hover"):state=="other-pressed"?ThemeColor(window.Resources,"Pressed"):Colors.Transparent)||BrushColor(primary.Foreground)!=Colors.White||BrushColor(b.BorderBrush)!=ThemeColor(window.Resources,"Accent"))throw new InvalidOperationException("Default button trigger mismatch: "+state);
+            if(primaryColor!=ThemeColor(window.Resources,expected)||otherColor!=(state=="other-hover"?ThemeColor(window.Resources,"Hover"):state=="other-pressed"?ThemeColor(window.Resources,"Pressed"):Colors.Transparent)||BrushColor(primary.Foreground)!=ThemeColor(window.Resources,"PrimaryInk")||BrushColor(b.BorderBrush)!=ThemeColor(window.Resources,"Accent"))throw new InvalidOperationException("Default button trigger mismatch: "+state);
             if(state=="other-focus"&&BrushColor(a.BorderBrush)!=ThemeColor(window.Resources,"Accent"))throw new InvalidOperationException("Keyboard focus border missing");
         }
         Save(host,520,320,Path.Combine(outDir,"dialog-buttons-"+(dark?"dark":"light")+".png"));host.Child=null;
     }
-    /* b56: a 450 px window is the narrow case the user hit. Both toolbar rows must keep every command:
-       either painted fully inside the window or listed in that row's "»" overflow menu (top-row menus move
-       as whole items, so their submenus stay live). Five languages, because a longer caption can be the one
-       that no longer fits. At 1050 px neither overflow button may appear and every command stays painted
-       inside the row, so the confirmed layout there does not move. */
     static void MeasureNarrowRibbon(MainWindow window,FrameworkElement host,StringBuilder report,string outDir){
         var failures=new List<string>();
         host.Width=450;
@@ -537,7 +490,6 @@ static class ToolbarShotRunner {
                 }catch(Exception error){failures.Add(code+": "+error.GetType().Name+" "+error.Message+" @@ "+error.StackTrace);}
             }
             window.ToolbarLanguage("ko");
-            /* the app's minimum window (MinWidth 360) leaves ~344 px of client area: the same rule must hold there */
             foreach(int narrow in new int[]{360,380}){
                 host.Width=narrow;
                 try{
@@ -579,8 +531,6 @@ static class ToolbarShotRunner {
         Rect overflowBox=BoundsIn(button,host);
         report.AppendLine("overflow "+code+" "+row+" » box="+R(overflowBox)+" menu=["+String.Join(" | ",window.ToolbarOverflowCaptions(ribbon))+"]");
         if(overflowBox.IsEmpty||overflowBox.Left<-.5||overflowBox.Right>host.ActualWidth+.5||overflowBox.Top<0)failures.Add(code+": "+row+" » outside the window "+R(overflowBox));
-        /* b56: » follows the last painted command of its row (normal button spacing) instead of the
-           row's right end, and its menu hangs from the button's right edge inside the window. */
         var lastUnit=window.ToolbarOverflowLastVisible(ribbon);
         if(lastUnit!=null){
             Rect lastBox=BoundsIn(lastUnit,host);double gap=overflowBox.Left-lastBox.Right;
@@ -592,7 +542,6 @@ static class ToolbarShotRunner {
             double popupLeft=overflowBox.Left+placements[0].Point.X,popupRight=popupLeft+240;
             report.AppendLine("overflow "+code+" "+row+" » popup x="+F(popupLeft)+".."+F(popupRight)+" buttonRight="+F(overflowBox.Right)+" window=0.."+F(host.ActualWidth));
             if(popupRight>host.ActualWidth+.5||popupLeft<-.5)failures.Add(code+": "+row+" » popup leaves the window "+R(new Rect(popupLeft,0,240,1)));
-            /* right edge on the button, or clamped to a window edge when 240 px does not fit there */
             bool aligned=Math.Abs(popupRight-overflowBox.Right)<=.5;
             bool clamped=popupRight>=host.ActualWidth-.5||popupLeft<=.5;
             if(!aligned&&!clamped)failures.Add(code+": "+row+" » popup is not right-aligned to its button and not clamped ("+F(popupRight)+" vs "+F(overflowBox.Right)+")");
@@ -630,15 +579,11 @@ static class ToolbarShotRunner {
         }
         report.AppendLine("overflow 1050 "+code+" "+row+" all commands painted inside the row");
     }
-    /* b56: the windowless shots prove the geometry; this one runs the real window path (Show, then resize) so
-       the SizeChanged-driven overflow is exercised the way the app hits it, and the visible row is snapshotted. */
     static void MeasureLiveOverflowWindow(StringBuilder report,string outDir){
         string sample=Path.Combine(outDir,"live-overflow.md");File.WriteAllText(sample,"# 제목\n\n본문 한 줄\n",new UTF8Encoding(false));
         LiveOverflowScenario(report,outDir,"live-a",380,true,sample);
         LiveOverflowScenario(report,outDir,"live-b",380,false,sample);
     }
-    /* A: the size is set before Show; B: Show, then resize, then load a document - the order the ui-shot
-       snapshots use and the order a real user hits by dragging the window edge. */
     static void LiveOverflowScenario(StringBuilder report,string outDir,string name,int width,bool sizeBeforeShow,string sample){
         var window=new MainWindow {ShowInTaskbar=false,ShowActivated=false,WindowStartupLocation=WindowStartupLocation.Manual,Left=-20000,Top=-20000};
         try{
@@ -665,10 +610,6 @@ static class ToolbarShotRunner {
             report.AppendLine(name+" live window 380/1050 px overflow PASS");
         }finally{window.Close();}
     }
-    /* --toolbar-shot: the outline panel and the 파일 tab on a real (offscreen) 1050x700 window.
-       The fixture folder is the panel's own data on disk: 목차 reads the headings of 회의 기록.md below,
-       and the 파일 tab's root is that file's folder, so the two PNGs exercise the product paths the
-       F10 toggle and the header's two tabs use. */
     static void MeasureOutlinePanelShots(StringBuilder report,string outDir){
         string fixture=Path.Combine(outDir,"panel-fixture","노트");
         Directory.CreateDirectory(Path.Combine(fixture,"자료"));
@@ -706,9 +647,6 @@ static class ToolbarShotRunner {
             }finally{window.Close();}
         }
     }
-    /* One offscreen 1050x700 window in the requested theme and Korean captions, laid out before the
-       first shot (Show is what realises the panel and the tree the shots capture). Closing it needs
-       no prompt: the probe only opens a file and reads the panel, so nothing is unsaved. */
     static MainWindow PanelShotWindow(bool dark){
         return PanelShotWindow(dark,700);
     }
@@ -726,8 +664,6 @@ static class ToolbarShotRunner {
         window.Dispatcher.Invoke(DispatcherPriority.ContextIdle,new Action(delegate{}));
         window.UpdateLayout();
     }
-    /* The folder read lands on the dispatcher from the worker pool, so the wait pumps the dispatcher
-       and lets those posted passes run between steps; the caller's 3 s cap bounds the wait. */
     static bool WaitFor(MainWindow window,Func<bool> condition,int timeoutMs){
         DateTime deadline=DateTime.UtcNow.AddMilliseconds(timeoutMs);
         while(true){
@@ -738,13 +674,6 @@ static class ToolbarShotRunner {
             System.Threading.Thread.Sleep(25);
         }
     }
-    /* --toolbar-shot format sample: every 2.4 inline/form addition in one document (highlight, sup/sub,
-       kbd, u, mark, emoji, table, details, fence, front matter). A real 1050x800 light window in Korean
-       opens it the way the panel shots do; edit mode puts the caret at the document end (the last row,
-       which live draws as source) and the same caret is shot in Live (SetLiveMode(true)) and Basic
-       (SetLiveMode(false)). The caret then goes to line 1 and back to the end so the last two PNGs
-       catch a stale first-line cache. Offscreen, no hover (the probe has no mouse), and closing is
-       quiet because only the caret moved. */
     static void MeasureFormatSampleShots(StringBuilder report,string outDir){
         string folder=Path.Combine(outDir,"format-fixture");
         Directory.CreateDirectory(folder);
@@ -776,7 +705,6 @@ function hello() { return 1; }
 
 끝 줄
 ";
-        /* the source file is LF, but keep the fixture LF even if this file is ever saved on a CRLF editor */
         File.WriteAllText(samplePath,sample.Replace("\r\n","\n"),new UTF8Encoding(false));
         var window=PanelShotWindow(false,800);
         try{
@@ -794,7 +722,6 @@ function hello() { return 1; }
             Program.Snapshot(window,Path.Combine(outDir,"format-live-caret1.png"));
             window.FormatShotCaret(window.FormatShotLength());PumpWindow(window);
             Program.Snapshot(window,Path.Combine(outDir,"format-live-back.png"));
-            /* caret away from the front matter with line 1 still on screen: both --- rows must be hidden */
             window.FormatShotCaret(0);PumpWindow(window);window.FormatShotCaret(sample.IndexOf("# 새 서식",StringComparison.Ordinal));PumpWindow(window);
             Program.Snapshot(window,Path.Combine(outDir,"format-live-mid.png"));
             report.AppendLine("format shots: sample.md "+sample.Length+" chars, carets end/end/1/end/mid, view scrolled to each caret, 1050x800 light ko, live/basic live/basic live/back PASS (no hover)");
@@ -848,7 +775,7 @@ function hello() { return 1; }
     }
 
     static Rect InkIn(Visual element,Visual host){
-        var caption=element as TextBlock;if(caption==null)caption=Descendant<TextBlock>(element);if(caption!=null&&Object.Equals(caption.Tag,"HeadingText")){/* TextBlock descendant bounds include advance whitespace; the cropped caption is bounded by its real glyphs. */var formatted=new FormattedText(System.Windows.Automation.AutomationProperties.GetName(caption),CultureInfo.InvariantCulture,FlowDirection.LeftToRight,new Typeface(caption.FontFamily,caption.FontStyle,caption.FontWeight,caption.FontStretch),caption.FontSize,Brushes.Black,null,TextFormattingMode.Display,1.0);int at=0;foreach(var inline in caption.Inlines){var run=inline as System.Windows.Documents.Run;if(run==null)continue;formatted.SetFontWeight(run.FontWeight,at,run.Text.Length);at+=run.Text.Length;}return caption.TransformToAncestor(host).TransformBounds(formatted.BuildGeometry(new Point()).Bounds);}
+        var caption=element as TextBlock;if(caption==null)caption=Descendant<TextBlock>(element);if(caption!=null&&Object.Equals(caption.Tag,"HeadingText")){var formatted=new FormattedText(System.Windows.Automation.AutomationProperties.GetName(caption),CultureInfo.InvariantCulture,FlowDirection.LeftToRight,new Typeface(caption.FontFamily,caption.FontStyle,caption.FontWeight,caption.FontStretch),caption.FontSize,Brushes.Black,null,TextFormattingMode.Display,1.0);int at=0;foreach(var inline in caption.Inlines){var run=inline as System.Windows.Documents.Run;if(run==null)continue;formatted.SetFontWeight(run.FontWeight,at,run.Text.Length);at+=run.Text.Length;}return caption.TransformToAncestor(host).TransformBounds(formatted.BuildGeometry(new Point()).Bounds);}
         Rect local=VisualTreeHelper.GetDescendantBounds(element);
         var own=VisualTreeHelper.GetContentBounds(element);if(!own.IsEmpty)local.Union(own);
         if(local.IsEmpty)return Rect.Empty;

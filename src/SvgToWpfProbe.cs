@@ -45,6 +45,7 @@ static class SvgToWpfProbe {
             Directory.CreateDirectory(Folder);
             Directory.CreateDirectory(Path.Combine(Folder, "png"));
             SampleChecks();
+            LineAndOpacityChecks();
             TooManyCheck();
             MalformedCheck();
             HostileCheck();
@@ -235,6 +236,59 @@ static class SvgToWpfProbe {
             return true;
         } catch (Exception) {
             return false;
+        }
+    }
+
+    static void LineAndOpacityChecks() {
+        double width, height;
+        string error;
+        string svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"100\">" +
+            "<line x1=\"10\" y1=\"20\" x2=\"30\" y2=\"20\" stroke=\"black\" stroke-width=\"2\" transform=\"translate(5,3)\"/>" +
+            "</svg>";
+        string clean = MermaidOutput.SanitizeSvg(svg);
+        Drawing drawing = SvgToWpf.Convert(clean, new SvgTheme(), out width, out height, out error);
+        Rect bounds = drawing == null ? Rect.Empty : drawing.Bounds;
+        Check("sanitized line bounds and transform", drawing != null && !bounds.IsEmpty &&
+            Math.Abs(bounds.X - 15) < 0.01 && Math.Abs(bounds.Y - 22) < 0.01 &&
+            Math.Abs(bounds.Width - 20) < 0.01 && Math.Abs(bounds.Height - 2) < 0.01 && SvgToWpf.DiagLastSkipped == 0,
+            drawing == null ? error : Bounds(drawing));
+        DrawingGroup lineRoot = drawing as DrawingGroup;
+        GeometryDrawing line = lineRoot != null && lineRoot.Children.Count == 1 ? lineRoot.Children[0] as GeometryDrawing : null;
+        Check("line uses stroke only", line != null && line.Brush == null && line.Pen != null, null);
+
+        svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"20\" opacity=\"0.8\">" +
+            "<g opacity=\"0.25\" style=\"opacity:50%\"><rect width=\"10\" height=\"10\" opacity=\"0.5\"/>" +
+            "<rect x=\"5\" width=\"10\" height=\"10\"/></g></svg>";
+        drawing = SvgToWpf.Convert(MermaidOutput.SanitizeSvg(svg), new SvgTheme(), out width, out height, out error);
+        DrawingGroup root = drawing as DrawingGroup;
+        DrawingGroup group = root != null && root.Children.Count == 1 ? root.Children[0] as DrawingGroup : null;
+        DrawingGroup shape = group != null && group.Children.Count == 2 ? group.Children[0] as DrawingGroup : null;
+        Check("root group and element opacity", root != null && Math.Abs(root.Opacity - 0.8) < 0.001 &&
+            group != null && Math.Abs(group.Opacity - 0.5) < 0.001 && shape != null && Math.Abs(shape.Opacity - 0.5) < 0.001 &&
+            group.Children[1] is GeometryDrawing, error);
+
+        svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"30\">" +
+            "<text x=\"1\" y=\"20\" opacity=\"0.5\"><tspan style=\"opacity:0.5\">Hi</tspan></text></svg>";
+        drawing = SvgToWpf.Convert(MermaidOutput.SanitizeSvg(svg), new SvgTheme(), out width, out height, out error);
+        root = drawing as DrawingGroup;
+        group = root != null && root.Children.Count == 1 ? root.Children[0] as DrawingGroup : null;
+        shape = group != null && group.Children.Count == 1 ? group.Children[0] as DrawingGroup : null;
+        Check("text and tspan opacity", group != null && Math.Abs(group.Opacity - 0.5) < 0.001 &&
+            shape != null && Math.Abs(shape.Opacity - 0.5) < 0.001, error);
+
+        svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"20\">" +
+            "<g opacity=\"0.5\"><rect x=\"1\" y=\"1\" width=\"10\" height=\"10\"/>" +
+            "<rect x=\"5\" y=\"1\" width=\"10\" height=\"10\"/></g></svg>";
+        drawing = SvgToWpf.Convert(MermaidOutput.SanitizeSvg(svg), new SvgTheme(), out width, out height, out error);
+        if (drawing == null) Check("group opacity composites overlaps once", false, error);
+        else {
+            DrawingVisual visual = new DrawingVisual();
+            using (DrawingContext context = visual.RenderOpen()) context.DrawDrawing(drawing);
+            RenderTargetBitmap bitmap = new RenderTargetBitmap(20, 20, 96, 96, PixelFormats.Pbgra32);
+            bitmap.Render(visual);
+            byte[] pixel = new byte[4];
+            bitmap.CopyPixels(new Int32Rect(7, 5, 1, 1), pixel, 4, 0);
+            Check("group opacity composites overlaps once", pixel[3] >= 126 && pixel[3] <= 129, "alpha=" + pixel[3]);
         }
     }
 

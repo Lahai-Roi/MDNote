@@ -115,8 +115,8 @@ internal static class ImeProbeRunner {
             VerifyCompositionWindowTarget(editor,check);
             VerifyCommittedHistory(window,editor,check);
             VerifyInternationalComposition(window,editor,check);
-            // Last: it replaces the generated fixture with its own paragraph text.
             VerifyImeKeyOrdering(window,editor,check);
+            VerifyCommitNewlineFallback(window,editor,check);
         }catch(Exception ex){check("exception",-1,ex.ToString().Replace('\r',' ').Replace('\n',' '));}
         finally{
             if(window!=null){
@@ -179,7 +179,66 @@ internal static class ImeProbeRunner {
         VerifyResultWithoutEndUndo(window,editor,check,message,composition,hwnd);
         VerifyClickCommitCaret(window,editor,check,message,composition,hwnd);
         VerifyClauseCommitUndo(window,editor,check,message,composition,hwnd);
+        VerifyFormattedSelectionComposition(window,editor,check,message,composition,hwnd);
         editor.ResetCompositionSimulation();
+    }
+    static void VerifyFormattedSelectionComposition(MainWindow window,SourceEditor editor,Action<string,int,string> check,MethodInfo message,MethodInfo composition,IntPtr hwnd){
+        bool oldHide=ReadStatic<bool>("hideMarkers");
+        try{
+            foreach(bool live in new[]{false,true}){
+                Invoke(window,"SetLiveMode",live);Pump();
+                string[] fixtures={"**hello**","*hello*","~~hello~~","==hello==","`hello`","<ins>hello</ins>","<span style=\"color:#ff0000;font-size:24px\">hello</span>","**hello world**"};
+                foreach(string fixture in fixtures){
+                    editor.ResetCompositionSimulation();
+                    window.SetText(fixture);window.SetMode(true);Pump();
+                    int at=fixture.IndexOf("hello",StringComparison.Ordinal);
+                    editor.Select(at,5);
+                    editor.ClearSelectionForImeComposition();
+                    editor.SimulateImeComposition();
+                    composition.Invoke(editor,new object[]{(long)GCS_COMPSTR,null,1});
+                    string name="R16-01 "+(live?"live ":"basic ")+fixture;
+                    check(name+" start preserves the marked text until commit",
+                        editor.Document.Text==fixture&&editor.SelectionStart==at&&editor.SelectionLength==5?1:-1,
+                        "text=["+editor.Document.Text+"], selection="+editor.SelectionStart+"+"+editor.SelectionLength);
+                    const string result="한";
+                    composition.Invoke(editor,new object[]{(long)GCS_RESULTSTR,result,0});
+                    editor.TextArea.PerformTextInput(result);
+                    message.Invoke(editor,new object[]{hwnd,WM_IME_ENDCOMPOSITION,IntPtr.Zero,IntPtr.Zero,false});
+                    Pump();
+                    string expected=fixture.Remove(at,5).Insert(at,result);
+                    check(name+" result replaces only the selected characters",
+                        editor.Document.Text==expected&&editor.SelectionLength==0&&SourceIdle(window,editor)?1:-1,
+                        "expected=["+expected+"], actual=["+editor.Document.Text+"], "+editor.CompositionState());
+                }
+                const string redirectFixture="start **hello** end";
+                window.SetText(redirectFixture);window.SetMode(true);Pump();
+                editor.Select(8,5);
+                editor.ClearSelectionForImeComposition();
+                editor.SimulateImeComposition();
+                editor.BeginCompositionCommit();
+                editor.Select(0,0);
+                composition.Invoke(editor,new object[]{(long)GCS_RESULTSTR,"漢字",0});
+                editor.TextArea.PerformTextInput("漢字");
+                message.Invoke(editor,new object[]{hwnd,WM_IME_ENDCOMPOSITION,IntPtr.Zero,IntPtr.Zero,false});
+                Pump();
+                check("R16-01 "+(live?"live":"basic")+" redirected result replaces the original selection",
+                    editor.Document.Text=="start **漢字** end"&&editor.CaretOffset==0&&SourceIdle(window,editor)?1:-1,
+                    "text=["+editor.Document.Text+"], caret="+editor.CaretOffset+", "+editor.CompositionState());
+
+                const string cancelFixture="**hello**";
+                window.SetText(cancelFixture);window.SetMode(true);Pump();
+                editor.Select(2,5);
+                editor.ClearSelectionForImeComposition();
+                editor.SimulateImeComposition();
+                message.Invoke(editor,new object[]{hwnd,WM_IME_ENDCOMPOSITION,IntPtr.Zero,IntPtr.Zero,false});
+                check("R16-01 "+(live?"live":"basic")+" cancel leaves selection and markers intact",
+                    editor.Document.Text==cancelFixture&&editor.SelectionStart==2&&editor.SelectionLength==5&&SourceIdle(window,editor)?1:-1,
+                    "text=["+editor.Document.Text+"], selection="+editor.SelectionStart+"+"+editor.SelectionLength);
+            }
+        }finally{
+            editor.ResetCompositionSimulation();
+            SetHideMarkers(window,oldHide);
+        }
     }
     // Real Japanese MS-IME (2026-10-30): with a pending style armed (Ctrl+B on a collapsed caret)
     // the first committed character is written by the pending-style command, which sets Handled in
@@ -260,14 +319,14 @@ internal static class ImeProbeRunner {
                 spaceBox&&spaceText.Replace("\r\n","\n")=="문단 ==가==  끝\n"?1:-1,
                 "text=["+spaceText.Replace('\r',' ').Replace('\n','|')+"], drawn="+DescribeBrush(composed==null?null:composed.DrawnBackground)+
                 ", expected="+DescribeBrush(live.Colors.Highlight));
-            // The box must be one piece: the moved space before the composing string carries the same span brush, so
-            // TextView.OnRender merges it with the span and the string (otherwise [box 가] [plain space] [box 나]).
-            VisualLineElement spaceElement=FindVisualElementAt(editor,editor.CaretOffset-1);
-            bool spaceElementBoxed=spaceElement!=null&&Object.ReferenceEquals(spaceElement.BackgroundBrush,live.Colors.Highlight);
+            // The box must be one piece: the moved space before the composing string carries the same span shade, so
+            // BlockRenderer.DrawInlineShades merges it with the span and the string (otherwise [box 가] [plain space] [box 나]).
+            System.Windows.Media.Brush spaceShade=live.InlineShadeAt(editor.CaretOffset-1);
+            bool spaceElementBoxed=Object.ReferenceEquals(spaceShade,live.Colors.Highlight);
             check("the pending space after the == pair takes the highlight box while composing",
                 spaceElementBoxed?1:-1,
-                "space="+DescribeBrush(spaceElement==null?null:spaceElement.BackgroundBrush)+", expected="+DescribeBrush(live.Colors.Highlight)+
-                ", element="+(spaceElement==null?"none":spaceElement.GetType().Name)+", caret="+editor.CaretOffset+CloseSpaceWhy(live,editor));
+                "space="+DescribeBrush(spaceShade)+", expected="+DescribeBrush(live.Colors.Highlight)+
+                ", caret="+editor.CaretOffset+CloseSpaceWhy(live,editor));
             set.Invoke(editor,new object[]{null});
             composed=ComposeAfterCloseSpace(window,editor,set,"문단 *가*","*",out spaceText);
             bool spaceItalic=composed!=null&&composed.DrawnFace!=null&&composed.DrawnFace.Style==FontStyles.Italic;
@@ -282,12 +341,12 @@ internal static class ImeProbeRunner {
                 spaceCodeBox&&spaceCodeFace&&spaceText.Replace("\r\n","\n")=="문단 `가`  끝\n"?1:-1,
                 "text=["+spaceText.Replace('\r',' ').Replace('\n','|')+"], drawn="+DescribeBrush(composed==null?null:composed.DrawnBackground)+
                 ", face="+(composed==null||composed.DrawnFace==null?"none":composed.DrawnFace.FontFamily.Source));
-            spaceElement=FindVisualElementAt(editor,editor.CaretOffset-1);
-            bool spaceCodeElementBoxed=spaceElement!=null&&Object.ReferenceEquals(spaceElement.BackgroundBrush,live.Colors.InlineCode);
+            spaceShade=live.InlineShadeAt(editor.CaretOffset-1);
+            bool spaceCodeElementBoxed=Object.ReferenceEquals(spaceShade,live.Colors.InlineCode);
             check("the pending space after the ` pair takes the code box while composing",
                 spaceCodeElementBoxed?1:-1,
-                "space="+DescribeBrush(spaceElement==null?null:spaceElement.BackgroundBrush)+", expected="+DescribeBrush(live.Colors.InlineCode)+
-                ", element="+(spaceElement==null?"none":spaceElement.GetType().Name)+", caret="+editor.CaretOffset+CloseSpaceWhy(live,editor));
+                "space="+DescribeBrush(spaceShade)+", expected="+DescribeBrush(live.Colors.InlineCode)+
+                ", caret="+editor.CaretOffset+CloseSpaceWhy(live,editor));
         }catch(Exception ex){check("span composition background",-1,ex.GetType().Name+": "+ex.Message);}
         finally{
             try{set.Invoke(editor,new object[]{null});}catch(Exception){}
@@ -428,6 +487,22 @@ internal static class ImeProbeRunner {
     // Enter was saved as hにおん, and ほ became お because h never joined the reading). The key must
     // stay the IME's, every composition update must leave the source alone, and the commit must
     // append the whole word after the existing text.
+    static void VerifyCommitNewlineFallback(MainWindow window,SourceEditor editor,Action<string,int,string> check){
+        const string result="first\r\nsecond\nthird\rfourth";
+        string old=ReadField<string>(window,"documentNewline");
+        try{
+            window.SetText("one line");
+            foreach(string newline in new[]{"\n","\r","\r\n"}){
+                WriteField(window,"documentNewline",newline);
+                string normalized=editor.NormalizeCommittedNewlines(result);
+                bool matches=editor.Document.LineCount==1&&normalized==String.Join(newline,new[]{"first","second","third","fourth"});
+                check("R3-09 IME commit normalization for a one-line "+NewlineConverter.Caption(newline)+" tab",matches?1:-1,SourceEditor.TraceText(normalized).Replace("\r","\\r").Replace("\n","\\n"));
+            }
+            editor.Document.Insert(editor.Document.TextLength,"\nline two");
+            check("R3-09 existing buffer delimiter still wins",editor.DocumentNewline()=="\n"?1:-1,"LF buffer, CRLF tab setting");
+        }finally{WriteField(window,"documentNewline",old);}
+    }
+
     static void VerifyImeKeyOrdering(MainWindow window,SourceEditor editor,Action<string,int,string> check){
         MethodInfo message=typeof(SourceEditor).GetMethod("ImeProc",Members);
         MethodInfo composition=typeof(SourceEditor).GetMethod("NoteImeComposition",Members);

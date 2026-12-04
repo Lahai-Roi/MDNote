@@ -45,6 +45,7 @@ internal static class HistoryCapProbe {
             RunWindowByteCap();
             RunWindowProvisional();
             RunWindowMultiChange();
+            RunNewlineToggle();
         }catch(Exception ex){all=false;report.Append("EXCEPTION ").Append(OneLine(ex.ToString())).Append('\n');}
         finally{
             System.Windows.Threading.Dispatcher.CurrentDispatcher.UnhandledException-=dispatcherFault;AppDomain.CurrentDomain.UnhandledException-=domainFault;
@@ -115,6 +116,22 @@ internal static class HistoryCapProbe {
             Case("history.bytes.redo-final",String.Equals(text,final,StringComparison.Ordinal),"chars="+text.Length);
             Case("history.bytes.redo-flags",history.CanUndo&&!history.CanRedo,Flags(history));
         }catch(Exception ex){Case("history.bytes.exception",false,OneLine(ex.GetType().Name+": "+ex.Message));}
+    }
+    static void RunNewlineToggle(){
+        MainWindow window=null;
+        try{
+            window=CreateWindow(false);window.textMode=true;window.documentNewline="\n";
+            string before=BigText(10);
+            window.SetText(before);window.SetMode(true);LongLineBench.Idle();
+            window.StoreSavedBaseline(before,true);window.History.Clear();
+            window.ToggleDocumentNewline();LongLineBench.Idle();
+            bool converted=window.DocumentNewlineCaption=="CRLF"&&window.source.Document.Text==before.Replace("\n","\r\n");
+            bool recorded=window.History.CanUndo&&!window.History.CanRedo;
+            if(recorded)window.Undo();
+            LongLineBench.Idle();
+            Case("txt.newline.undo-one",converted&&recorded&&!window.History.CanUndo&&window.History.CanRedo&&window.DocumentNewlineCaption=="LF"&&window.source.Document.Text==before,"chars="+before.Length+", converted="+converted+", recorded="+recorded+", "+Flags(window.History));
+        }catch(Exception ex){Case("txt.newline.exception",false,OneLine(ex.GetType().Name+": "+ex.Message));}
+        finally{CloseWindow(window);}
     }
     static void RunWindowByteCap(){
         MainWindow window=null;
@@ -275,6 +292,8 @@ internal static class HistoryCapProbe {
             // (a) replace-all through the editor command: the source surface replaces the whole
             // selection once, so this is the shape a user actually runs.
             window.EnsureSearchBuilt();/* 2.6.0: the find bar is built on first use */window.query.Text=MultiChangeToken;window.replacement.Text=MultiChangeReplacement;window.ShowReplace();
+            long searchWait=System.Diagnostics.Stopwatch.GetTimestamp();
+            while(!window.replaceAllButton.IsEnabled&&ElapsedMilliseconds(searchWait)<10000){LongLineBench.Idle();System.Threading.Thread.Sleep(5);}
             long started=System.Diagnostics.Stopwatch.GetTimestamp();
             window.ReplaceAll();
             long replaceAll=ElapsedMilliseconds(started);

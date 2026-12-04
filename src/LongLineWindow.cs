@@ -14,32 +14,12 @@ using ICSharpCode.AvalonEdit.Editing;
 using ICSharpCode.AvalonEdit.Rendering;
 
 namespace MDNote {
-// A long logical line keeps only a bounded real-text window. WordWrap on: the text
-// outside [Start,End] becomes a tall spacer (one row per estimated wrapped row), so
-// the height tree stays small and rows of 4K real characters stay bounded. WordWrap
-// off: the outside text becomes an inline object whose WIDTH is the estimated pixel
-// width of the folded characters, so the caret X and the horizontal scroll extent
-// stay approximately right. The document is never projected or replaced: selection,
-// copy, search and undo read the real TextDocument, and folded ranges are elements,
-// not text. A window covers the caret and the horizontally visible range; it moves
-// with hysteresis and re-anchors the scroll offset so the text does not jump.
-// An identical CaretOffset assignment raises no PositionChanged event in AvalonEdit,
-// so a caret MOVE into a fold is what the caret path reveals. A search press that does
-// not move the caret (the same match pressed again after the user scrolled away) and a
-// match the panel's ScrollToLine dragged out of view are handled by RevealRange, which
-// Search calls after SelectMatch; the highlight draws only real text (RealSpans).
 internal static class LongLineWindow {
     internal const int Threshold = 16384;
     internal const int WindowChars = 4096;
+    internal const int MaxHorizontalWindowChars = WindowChars * 2;
     internal const int Margin = 512;
-    // Largest width one inline fold object may ask for. WPF's text engine counts a line in
-    // twips and fails once the accumulated line width passes int.MaxValue/600 = 3579139.4 px:
-    // TextEmbeddedObject.Format's Width is then rejected with "out of range" and the whole
-    // layout throws (measured on a 3M-character line, Malgun Gothic 16). Both folds sit on
-    // one row, so the budget is shared: two folds plus the real text must stay under it.
-    // An uncapped 4M-character line asks for ~50M px on the prefix alone.
-    // Folded characters past the cap still take the object's one column; they just stop
-    // adding scroll width, and the caret path still centres the real text it scrolls to.
+    // WPF text layout rejects cumulative row widths above int.MaxValue / 600 DIPs, including both folds and the visible text.
     internal const double MaxFoldWidth = 1000000;
 
     internal static IDisposable Attach(SourceEditor editor) {
@@ -47,10 +27,6 @@ internal static class LongLineWindow {
         return new Session(editor);
     }
 
-    // The search highlight needs to know which characters are laid out as real text, and a
-    // search press needs the window that belongs to its editor. Weak per editor: a closed
-    // window's editor and document must stay collectable even if a session was never
-    // disposed.
     static readonly System.Runtime.CompilerServices.ConditionalWeakTable<SourceEditor, Session> liveSessions =
         new System.Runtime.CompilerServices.ConditionalWeakTable<SourceEditor, Session>();
 
@@ -60,17 +36,11 @@ internal static class LongLineWindow {
         return liveSessions.TryGetValue(editor, out session) && !session.IsDisposed ? session : null;
     }
 
-    // True when the character is real text; no session (and every short line) is real.
     internal static bool IsRealOffset(SourceEditor editor, int offset) {
         Session session = Find(editor);
         return session == null || session.InRealWindow(offset);
     }
 
-    // The parts of [start, end) laid out as real text, as from/to pairs in `spans`. A folded
-    // character maps to the fold element's own visual column, so a rectangle drawn for it
-    // lands at the fold edge (the top of the tall spacer, or the inline fold's face) instead
-    // of its place. The search highlight draws only these parts; a fold shows no highlight
-    // rather than a wrong one.
     internal static void RealSpans(SourceEditor editor, int start, int end, List<int> spans) {
         spans.Clear();
         if (end <= start) return;
@@ -79,12 +49,9 @@ internal static class LongLineWindow {
         session.AppendRealSpans(start, end, spans);
     }
 
-    // Search press hook: put the match inside the real window and on screen. It is the only
-    // place that has to run for a hit that never becomes a caret move (the same match pressed
-    // again), and Search calls it right after SelectMatch for every press.
-    internal static void Reveal(SourceEditor editor, int start, int length) {
+    internal static bool Reveal(SourceEditor editor, int start, int length) {
         Session session = Find(editor);
-        if (session != null) session.RevealRange(start, length);
+        return session != null && session.RevealRange(start, length);
     }
 
     internal sealed class LineWindow {
@@ -97,15 +64,11 @@ internal static class LongLineWindow {
         internal double Width;
         internal double FontSize;
         internal Typeface Typeface;
-        // WordWrap=false state: estimated average advance for this line's folded text.
         internal bool Horizontal;
         internal double CharWidth;
         internal bool HorizontalMeasured;
     }
 
-    // Two visual columns: an object and a synthetic line break (opposite order
-    // for the suffix). The break isolates the tall object from real glyphs.
-    // Neither synthetic column adds a character to the TextDocument.
     internal sealed class FoldElement : VisualLineElement {
         internal readonly bool Prefix;
         internal readonly double EstimatedHeight;
@@ -151,8 +114,6 @@ internal static class LongLineWindow {
         public override void Draw(DrawingContext drawingContext, Point origin, bool rightToLeft, bool sideways) { }
     }
 
-    // WordWrap=false: one inline object of the estimated folded width. It takes one
-    // visual column but no line break, so the real text after it stays on the same row.
     internal sealed class HFoldElement : VisualLineElement {
         internal readonly bool Prefix;
         internal readonly double EstimatedWidth;
@@ -188,7 +149,6 @@ internal static class LongLineWindow {
         public override int Length { get { return 1; } }
         public override TextRunProperties Properties { get { return properties; } }
         public override CharacterBufferReference CharacterBufferReference { get { return new CharacterBufferReference(); } }
-        // InlineObjectRun uses BreakDesired; NoWrap never breaks the line here anyway.
         public override LineBreakCondition BreakBefore { get { return LineBreakCondition.BreakDesired; } }
         public override LineBreakCondition BreakAfter { get { return LineBreakCondition.BreakDesired; } }
         public override bool HasFixedSize { get { return true; } }
@@ -199,10 +159,6 @@ internal static class LongLineWindow {
         public override void Draw(DrawingContext drawingContext, Point origin, bool rightToLeft, bool sideways) { }
     }
 
-    // WordWrap=true keeps the app's fixed line height out of the TextView because it
-    // would clip the tall spacers (TextView.LineHeight is a paragraph height). The
-    // strut restores the same minimum row height without a fixed paragraph height, the
-    // same way the live preview keeps its spacing while View.LineHeight is NaN.
     internal sealed class StrutElement : VisualLineElement {
         readonly double height;
         readonly bool lineEmpty;
@@ -250,10 +206,6 @@ internal static class LongLineWindow {
         public override void Draw(DrawingContext drawingContext, Point origin, bool rightToLeft, bool sideways) { }
     }
 
-    // Must stay after WindowGenerator in the list: at a long line start the prefix
-    // fold has to win, or the whole folded prefix would be laid out as real text.
-    // An element created in a line transformer would never receive TextRunProperties
-    // (that pipeline sets them before transformers run), so this is a generator.
     sealed class StrutGenerator : VisualLineElementGenerator {
         readonly Session session;
 
@@ -302,13 +254,6 @@ internal static class LongLineWindow {
             int length = prefix ? current.Start : current.Line.Length - current.End;
             if (length <= 0) return null;
             if (current.Horizontal) {
-                // Uniform estimate; corrected per line once real text is measured.
-                // WPF's text layout cannot lay out a paragraph wider than about 35.8M px
-                // (it throws once the accumulated width overflows), and 4M characters at
-                // ~7 px already exceeds that. Cap the object: past this point the extent
-                // stops growing and the last visible columns sit at the cap, which keeps
-                // layout alive, the scroll extent finite, and the caret mapping inside the
-                // real window (the caret path still centres the real text it scrolls to).
                 double width = length * current.CharWidth;
                 if (double.IsNaN(width) || double.IsInfinity(width) || width > MaxFoldWidth) width = MaxFoldWidth;
                 if (width < 1) width = 1;
@@ -333,24 +278,20 @@ internal static class LongLineWindow {
         LineWindow changingWindow;
         int changingStart;
         int changingEnd;
-        // How many horizontal window rebuilds this session ran. A layout that cannot settle
-        // rebuilds on every queued pass, so the probe bounds the count instead of timing it.
+        bool changingAppendAtEnd;
+#if PROBES
+        internal int VerticalRebuilds;
         internal int HorizontalRebuilds;
+#endif
         bool disposed;
         bool busy;
         bool lastWrap;
         double lastCaretY = double.NaN;
-        // A scroll that lands before the first layout pass after a caret reveal is
-        // the search panel's ScrollToLine; it must not win over the reveal.
         bool revealImmediate;
         bool forceReveal;
-        // The line height the app would use, and whether this layer replaced it with
-        // NaN so the tall wrap-mode spacers are not clipped to one paragraph row.
         double restoreLineHeight;
         bool flatHeight;
         bool flatPending;
-        // A live preview that took over this session owns line height and struts;
-        // this layer must not add its own struts to preview rows.
         bool previewOwnsHeight;
         bool settingLineHeight;
         bool sampleValid;
@@ -395,8 +336,6 @@ internal static class LongLineWindow {
             QueueLayout();
         }
 
-        // The live preview owns TextView.LineHeight and supplies its own struts, so a
-        // session that outlives a TXT -> Markdown switch stops managing both.
         internal void PreviewActivated() {
             flatHeight = false;
             flatPending = false;
@@ -405,9 +344,16 @@ internal static class LongLineWindow {
             cacheOrder.Clear();
         }
 
-        // A live preview inserted its generators at 0/1 after this session attached.
-        // The prefix fold must be constructed before a zero-length strut at the same
-        // offset, or the whole folded prefix would be laid out as real text.
+        internal void PreviewDeactivated() {
+            if (disposed || !previewOwnsHeight) return;
+            previewOwnsHeight = false;
+            if (double.IsNaN(View.LineHeight) && !double.IsNaN(restoreLineHeight)) SetLineHeight(restoreLineHeight);
+            windows.Clear();
+            cacheOrder.Clear();
+            View.Redraw();
+            QueueLayout();
+        }
+
         internal void BringToFront() {
             if (disposed) return;
             View.ElementGenerators.Remove(generator);
@@ -421,11 +367,8 @@ internal static class LongLineWindow {
             double value = View.LineHeight;
             if (double.IsNaN(value)) return;
             restoreLineHeight = value;
-            // Row heights the window measured under the old height are stale now.
             windows.Clear();
             cacheOrder.Clear();
-            // Flat mode owns the value: re-assert NaN so spacers stay unclipped and
-            // the struts rebuild with the new height.
             if (flatHeight) SetLineHeight(double.NaN);
         }
 
@@ -441,8 +384,6 @@ internal static class LongLineWindow {
             return windows.TryGetValue(document.GetLineByNumber(lineNumber), out state) ? state.Start : -1;
         }
 
-        // Exclusive end of the real window, for the probes that check a widened horizontal
-        // range survives an edit and that both visible long lines keep real text.
         internal int WindowEnd(int lineNumber) {
             if (document == null || lineNumber < 1 || lineNumber > document.LineCount) return -1;
             LineWindow state;
@@ -465,17 +406,10 @@ internal static class LongLineWindow {
             }
         }
 
-        // TextArea.OnDocumentChanged resets the caret before TextEditor raises DocumentChanged,
-        // and Workspace.ReleaseTabSurfaces replaces the document while that caret can sit on a
-        // long line. Until DocumentReplaced runs, `document` and every cached line belong to the
-        // replaced document: handing one to the new TextView throws "Line belongs to wrong
-        // document". One reference comparison, no document scan.
         bool DocumentCurrent() {
             return !disposed && document != null && Object.ReferenceEquals(document, editor.Document);
         }
 
-        // A cached window may only reach the TextView while its line is alive in the live
-        // document. IsDeleted is O(1) and covers a line joined away inside the same document.
         bool CanRebuild(LineWindow state) {
             return DocumentCurrent() && state != null && state.Line != null && !state.Line.IsDeleted;
         }
@@ -489,27 +423,29 @@ internal static class LongLineWindow {
             if (windows.TryGetValue(line, out state)) {
                 changingWindow = state;
                 changingStart = e.GetNewOffset(line.Offset + state.Start, AnchorMovementType.BeforeInsertion);
-                changingEnd = e.GetNewOffset(line.Offset + state.End, AnchorMovementType.BeforeInsertion);
+                changingAppendAtEnd = state.End == line.Length && e.Offset == line.EndOffset
+                    && e.RemovalLength == 0 && e.InsertionLength > 0;
+                changingEnd = e.GetNewOffset(line.Offset + state.End, changingAppendAtEnd
+                    ? AnchorMovementType.AfterInsertion : AnchorMovementType.BeforeInsertion);
             }
         }
 
         void DocumentChanged(object sender, DocumentChangeEventArgs e) {
             if (changingWindow != null && !changingWindow.Line.IsDeleted) {
+                int start = changingStart - changingWindow.Line.Offset;
+                int end = changingEnd - changingWindow.Line.Offset;
+                if (changingAppendAtEnd) {
+                    int width = changingWindow.Horizontal ? Math.Max(WindowChars, changingWindow.End - changingWindow.Start) : WindowChars;
+                    end = Math.Min(end, changingWindow.Line.Length);
+                    start = Math.Max(start, end - width);
+                }
                 if (changingWindow.Horizontal) {
-                    // The horizontal window is as wide as the caret plus the visible range
-                    // (RevealHorizontalRange/RebuildHorizontalRange widen it past WindowChars).
-                    // The wrap-mode setter would snap it back to WindowChars and drop the
-                    // highlight and the visible text on every edit, so both edges move by the
-                    // change's delta here.
-                    SetBounds(changingWindow, changingStart - changingWindow.Line.Offset,
-                        changingEnd - changingWindow.Line.Offset);
+                    SetBounds(changingWindow, start, end);
                 } else {
-                    SetBounds(changingWindow, changingStart - changingWindow.Line.Offset);
+                    SetBounds(changingWindow, start);
                 }
             }
             changingWindow = null;
-            // AvalonEdit already invalidated the changed line. Do not force an
-            // additional layout per input or enumerate the document/cache here.
         }
 
         internal LineWindow ForGeneration(DocumentLine line) {
@@ -517,8 +453,6 @@ internal static class LongLineWindow {
             return CurrentWindow(line);
         }
 
-        // A wrap toggle invalidates every cached window: the two modes use different
-        // state fields, so a state from the other mode must never be reused.
         LineWindow CurrentWindow(DocumentLine line) {
             if (lastWrap != editor.WordWrap) {
                 lastWrap = editor.WordWrap;
@@ -534,8 +468,6 @@ internal static class LongLineWindow {
                 SetBounds(state, state.Start);
                 return state;
             }
-            // Bounded cache, keyed by line identity, not line number. Edits before
-            // a line therefore require no suffix renumbering or offset sweep.
             while (windows.Count >= 64 && cacheOrder.Count > 0) windows.Remove(cacheOrder.Dequeue());
             state = new LineWindow();
             state.Line = line;
@@ -546,8 +478,6 @@ internal static class LongLineWindow {
             SetBounds(state, target - WindowChars / 2);
             windows.Add(line, state);
             cacheOrder.Enqueue(line);
-            // A real wrapped line is being laid out: the tall spacer needs NaN now.
-            // A queued layout applies it (never during measure).
             if (!flatHeight && !flatPending && !previewOwnsHeight && !double.IsNaN(restoreLineHeight)) flatPending = true;
             return state;
         }
@@ -556,9 +486,6 @@ internal static class LongLineWindow {
             LineWindow state;
             if (windows.TryGetValue(line, out state)) {
                 EnsureHorizontalMetrics(state);
-                // Keep both bounds: RebuildHorizontalRange can cover more than
-                // WindowChars (caret plus visible range), and the wrap-mode setter
-                // would snap End back to Start + WindowChars on every generation.
                 SetBounds(state, state.Start, state.End);
                 return state;
             }
@@ -589,9 +516,6 @@ internal static class LongLineWindow {
             state.Width = View.ActualWidth;
         }
 
-        // Average advance once per font/size. The per-line measurement corrects it,
-        // but the first frame needs a close estimate or the scroll extent is off by
-        // the folded character count times the error.
         double SampleCharWidth(Typeface face) {
             if (sampleValid && sampleFontSize == editor.FontSize && face.Equals(sampleTypeface)) return sampleWidth;
             const string sample = "가나다라마바사아자차카타파하 ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz 0123456789 .,-";
@@ -625,19 +549,15 @@ internal static class LongLineWindow {
                 && char.IsLowSurrogate(document.GetCharAt(state.Line.Offset + state.End))) state.End++;
         }
 
-        // Horizontal mode covers the caret and the visible range, so the size is not
-        // fixed; only surrogate pairs are kept intact at both edges.
         void SetBounds(LineWindow state, int start, int end) {
             int length = state.Line.Length;
-            if (start < 0) start = 0;
-            if (start > length) start = length;
-            if (end < start) end = start;
-            if (end > length) end = length;
+            start = Math.Max(0, Math.Min(start, length));
             if (start > 0 && start < length && char.IsLowSurrogate(document.GetCharAt(state.Line.Offset + start))
                 && char.IsHighSurrogate(document.GetCharAt(state.Line.Offset + start - 1))) start--;
-            if (end > 0 && end < length && char.IsHighSurrogate(document.GetCharAt(state.Line.Offset + end - 1))
-                && char.IsLowSurrogate(document.GetCharAt(state.Line.Offset + end))) end = Math.Min(length, end + 1);
-            if (end < start) end = start;
+            int limit = start + Math.Min(length - start, MaxHorizontalWindowChars);
+            end = Math.Max(start, Math.Min(end, limit));
+            if (end > start && end < length && char.IsHighSurrogate(document.GetCharAt(state.Line.Offset + end - 1))
+                && char.IsLowSurrogate(document.GetCharAt(state.Line.Offset + end))) end += end < limit ? 1 : -1;
             state.Start = start;
             state.End = end;
         }
@@ -674,8 +594,6 @@ internal static class LongLineWindow {
             RememberCaret();
         }
 
-        // WordWrap=false: the caret and the visible range share one inline window.
-        // Keep the caret on screen and rebuild around it when it approaches an edge.
         void HorizontalCaretChanged(DocumentLine line, int relative) {
             LineWindow state = CurrentWindow(line);
             bool edge = !RealOffset(state, relative)
@@ -691,65 +609,56 @@ internal static class LongLineWindow {
             RememberCaret();
         }
 
-        // A search press is not always a caret move this layer can see. The panel selects
-        // the match and then scrolls to the logical line start, i.e. the top of the tall
-        // prefix fold, which can drag the viewport away from the revealed caret; and a
-        // match that is already the caret (the same hit pressed again after scrolling away)
-        // raises no event at all. Search calls this after that scroll: cover the whole
-        // match with real text, put it where the caret was on screen, and let the reveal
-        // confirmation keep the scroll that follows from undoing it. Only a search press
-        // reaches here, never a keystroke or a caret callback.
-        internal void RevealRange(int start, int length) {
-            if (busy || !DocumentCurrent() || length <= 0) return;
-            if (start < 0 || start >= document.TextLength) return;
+        internal bool RevealRange(int start, int length) {
+            if (busy || !DocumentCurrent() || length < 0) return false;
+            if (start < 0 || start > document.TextLength || (length > 0 && start == document.TextLength)) return false;
             DocumentLine line = document.GetLineByOffset(start);
-            if (line.Length <= Threshold) return;
-            int beginning = start - line.Offset;
-            int finish = Math.Min(line.Length, start + length - line.Offset);
-            if (finish <= beginning) return;
-            if (!editor.WordWrap) { RevealHorizontalRange(line, beginning, finish); return; }
+            if (line.Length <= Threshold) return false;
+            int beginning = Math.Min(start - line.Offset, line.Length);
+            int finish = beginning + Math.Min(Math.Max(1, length), line.Length - beginning);
+            if (!editor.WordWrap) {
+                int anchor = finish - beginning == length && editor.CaretOffset - start == length ? finish : beginning;
+                RevealHorizontalRange(line, beginning, finish, anchor);
+                return true;
+            }
             LineWindow state = CurrentWindow(line);
             VisualLine visual = View.GetVisualLine(line.LineNumber);
             if (visual != null && !visual.IsDisposed && Covered(state, beginning, finish)) {
                 int column = visual.GetVisualColumn(beginning);
                 double shown = visual.GetVisualPosition(column, VisualYPosition.LineMiddle).Y - View.VerticalOffset;
-                if (shown >= 0 && shown <= ViewportHeight()) return;
+                if (shown >= 0 && shown <= ViewportHeight()) return true;
             }
             double screenY = ClampScreenY(state, Finite(lastCaretY) ? lastCaretY : ViewportHeight() / 2);
-            // StartForAnchor centres the visible part; widen it towards the match end when the
-            // two would not share one fixed-size window (a long match, or one near a window edge).
             int target = StartForAnchor(state, beginning, screenY);
             if (finish + Margin - target > WindowChars) target = Math.Max(beginning - Margin, finish + Margin - WindowChars);
             Rebuild(state, target, beginning, screenY);
             revealImmediate = true;
             QueueRevealConfirm();
+            return true;
         }
 
-        // The viewport is a horizontal range here, so the match has to be inside the real
-        // window AND inside the visible columns; the search panel's ScrollToLine resets the
-        // horizontal offset to 0 for a line start, which is what this restores.
-        void RevealHorizontalRange(DocumentLine line, int beginning, int finish) {
+        void RevealHorizontalRange(DocumentLine line, int beginning, int finish, int anchor) {
             LineWindow state = CurrentWindow(line);
-            double first = HorizontalCaretX(state, beginning), last = HorizontalCaretX(state, finish);
-            if (Finite(first) && Finite(last) && Covered(state, beginning, finish)
-                && first >= HorizontalInset() && last <= ViewportWidth() - HorizontalInset()) return;
-            double target = Finite(first) ? first : ViewportWidth() / 2;
-            if (target < HorizontalInset() || target > ViewportWidth() - HorizontalInset()) target = ViewportWidth() / 2;
-            int from = beginning - Margin, to = finish + Margin;
-            if (to - from > WindowChars * 8) { from = beginning - WindowChars / 2; to = finish + WindowChars / 2; }
-            RebuildHorizontalRange(state, from, to, beginning, target);
+            double width = ViewportWidth(), inset = HorizontalInset();
+            double target = HorizontalCaretX(state, anchor);
+            if (!Finite(target) || target < inset || target > width - inset) target = width / 2;
+            int from = Math.Max(0, beginning - Margin), to = finish + Math.Min(Margin, line.Length - finish);
+            if (to - from > MaxHorizontalWindowChars) {
+                RebuildHorizontal(state, anchor - WindowChars / 2, anchor, target);
+            } else {
+                if (Covered(state, beginning, finish)) {
+                    double first = HorizontalCaretX(state, beginning), last = HorizontalCaretX(state, finish);
+                    if (Math.Min(first, last) >= inset && Math.Max(first, last) <= width - inset) return;
+                }
+                RebuildHorizontalRange(state, from, to, anchor, target, anchor == beginning ? finish : beginning);
+            }
             revealImmediate = true;
         }
 
-        // End is exclusive for real text: the suffix fold starts at End.
         static bool Covered(LineWindow state, int beginning, int finish) {
             return beginning >= state.Start && finish <= state.End;
         }
 
-        // True when the character is laid out as real text: a line without a window is drawn
-        // natively, and a windowed line shows [Start, End) as real characters. A folded
-        // character maps to the fold element's own visual column, so a highlight drawn for it
-        // would sit at the fold edge instead of its place; the highlight skips those.
         internal bool InRealWindow(int offset) {
             if (!DocumentCurrent() || offset < 0 || offset >= document.TextLength) return true;
             DocumentLine line = document.GetLineByOffset(offset);
@@ -760,9 +669,6 @@ internal static class LongLineWindow {
             return relative >= state.Start && relative < state.End;
         }
 
-        // Splits [start, end) into the runs that are real text. Walks only the lines the range
-        // covers (one for every search match) and each step is a dictionary hit plus two
-        // comparisons, never a document scan.
         internal void AppendRealSpans(int start, int end, List<int> spans) {
             if (!DocumentCurrent()) { AppendSpan(spans, start, end); return; }
             end = Math.Min(end, document.TextLength);
@@ -772,15 +678,16 @@ internal static class LongLineWindow {
                 int contentEnd = line.EndOffset;
                 int stop = Math.Min(end, contentEnd + line.DelimiterLength);
                 int realFrom = at, realTo = Math.Min(end, contentEnd);
+                bool realBreak = true;
                 LineWindow state;
                 if (line.Length > Threshold && windows.TryGetValue(line, out state)) {
                     realFrom = Math.Max(at, line.Offset + state.Start);
                     realTo = Math.Min(realTo, line.Offset + state.End);
-                    // The line's own break is folded when the window stops short of its end.
-                    if (stop > contentEnd && state.End >= line.Length) AppendSpan(spans, Math.Max(at, contentEnd), stop);
-                } else if (stop > contentEnd) AppendSpan(spans, Math.Max(at, contentEnd), stop);
+                    realBreak = state.End >= line.Length;
+                }
                 AppendSpan(spans, realFrom, realTo);
-                if (stop <= at) break; // no progress possible: stop instead of spinning
+                if (realBreak && stop > contentEnd) AppendSpan(spans, Math.Max(at, contentEnd), stop);
+                if (stop <= at) break;
                 at = stop;
             }
         }
@@ -793,17 +700,12 @@ internal static class LongLineWindow {
             spans.Add(to);
         }
 
-        // Near a viewport border there may not be enough characters for both the
-        // visible rows and a 512-character safety margin. Give up pixel stability
-        // there, not the safety margin.
         double ClampScreenY(LineWindow state, double screenY) {
             double inset = Margin * state.RowHeight / state.CharsPerRow + state.RowHeight;
             if (inset * 2 < ViewportHeight()) screenY = Math.Max(inset, Math.Min(ViewportHeight() - inset, screenY));
             return screenY;
         }
 
-        // True while the caret sits inside real text AND on screen. A programmatic
-        // scroll (search) can leave it real in the window but outside the viewport.
         bool CaretOnScreen(LineWindow state, VisualLine visual) {
             int relative = editor.TextArea.Caret.Column - 1;
             if (!RealOffset(state, relative)) return false;
@@ -828,34 +730,44 @@ internal static class LongLineWindow {
             bool previousBusy = busy;
             busy = true;
             try {
+#if PROBES
                 HorizontalRebuilds++;
+#endif
                 SetBounds(state, start);
                 RebuildHorizontalCore(state, anchor, screenX);
             } finally { busy = previousBusy; }
         }
 
-        void RebuildHorizontalRange(LineWindow state, int start, int end, int anchor, double screenX) {
+        void RebuildHorizontalRange(LineWindow state, int start, int end, int anchor, double screenX, int oppositeEdge = -1) {
             if (!CanRebuild(state)) return;
             bool previousBusy = busy;
             busy = true;
             try {
+#if PROBES
                 HorizontalRebuilds++;
+#endif
                 SetBounds(state, start, end);
-                RebuildHorizontalCore(state, anchor, screenX);
+                RebuildHorizontalCore(state, anchor, screenX, oppositeEdge);
             } finally { busy = previousBusy; }
         }
 
-        void RebuildHorizontalCore(LineWindow state, int anchor, double screenX) {
+        void RebuildHorizontalCore(LineWindow state, int anchor, double screenX, int oppositeEdge = -1) {
             if (!CanRebuild(state)) return;
             View.Redraw(state.Line.Offset, state.Line.Length);
             VisualLine visual = View.GetOrConstructVisualLine(state.Line);
             int column = visual.GetVisualColumn(Math.Max(state.Start, Math.Min(state.End, anchor)));
             double newX = visual.GetVisualPosition(column, VisualYPosition.LineMiddle).X;
-            ((IScrollInfo)View).SetHorizontalOffset(Math.Max(0, newX - screenX));
+            double offset = newX - screenX;
+            if (oppositeEdge >= 0 && RealOffset(state, oppositeEdge)) {
+                double otherX = visual.GetVisualPosition(visual.GetVisualColumn(oppositeEdge), VisualYPosition.LineMiddle).X;
+                double min = Math.Max(newX, otherX) - ViewportWidth() + HorizontalInset();
+                double max = Math.Min(newX, otherX) - HorizontalInset();
+                if (min <= max) offset = Math.Max(min, Math.Min(max, offset));
+            }
+            ((IScrollInfo)View).SetHorizontalOffset(Math.Max(0, offset));
             View.EnsureVisualLines();
         }
 
-        // The text line's character index is the visual column the element sits on.
         static int ColumnAtX(VisualLine visual, double x) {
             if (visual.TextLines.Count == 0) return 0;
             TextLine row = visual.TextLines[0];
@@ -878,11 +790,6 @@ internal static class LongLineWindow {
             return null;
         }
 
-        // The character under a document X as drawn, relative to the line start.
-        // Inside an inline fold the pixel fraction of the fold is used (the width the
-        // fold was laid out with); real text maps to its real column. An average
-        // advance over the whole line is neither, and it is wrong for mixed
-        // Korean/Latin text.
         static int WindowCharAtX(VisualLine visual, double x) {
             int column = ColumnAtX(visual, x);
             HFoldElement fold = FoldAtColumn(visual, column);
@@ -890,8 +797,6 @@ internal static class LongLineWindow {
             return Math.Max(0, visual.GetRelativeOffset(column));
         }
 
-        // Maps a point inside an inline fold to its document offset by the width
-        // fraction, so a click can land near the character it points at.
         static int OffsetAtX(VisualLine visual, HFoldElement fold, double x) {
             TextLine row = visual.TextLines[0];
             int startColumn = Math.Min(fold.VisualColumn, row.Length);
@@ -904,9 +809,6 @@ internal static class LongLineWindow {
             return fold.RelativeTextOffset + (int)Math.Round(fraction * fold.DocumentLength);
         }
 
-        // A per-line correction from real glyph widths. The estimate only affects the
-        // folded width, so a small drift does not need a rebuild; larger drift does,
-        // because the whole real text would slide against the scroll extent.
         bool MeasureHorizontalWindow(LineWindow state, VisualLine visual) {
             int chars = state.End - state.Start;
             if (chars <= 0 || visual.TextLines.Count == 0) return false;
@@ -937,8 +839,6 @@ internal static class LongLineWindow {
         }
 
         int StartForAnchor(LineWindow state, int relative, double screenY) {
-            // Center the *visible* part, not just the caret's character offset.
-            // A caret near the top needs more of the window below it.
             double bias = (ViewportHeight() / 2 - screenY) * state.CharsPerRow / state.RowHeight;
             int start = relative - WindowChars / 2 + (int)Math.Round(bias);
             return Math.Max(relative - WindowChars + Margin, Math.Min(relative - Margin, start));
@@ -949,6 +849,9 @@ internal static class LongLineWindow {
             bool previousBusy = busy;
             busy = true;
             try {
+#if PROBES
+                VerticalRebuilds++;
+#endif
                 SetBounds(state, start);
                 View.Redraw(state.Line.Offset, state.Line.Length);
                 VisualLine visual = View.GetOrConstructVisualLine(state.Line);
@@ -959,10 +862,6 @@ internal static class LongLineWindow {
             } finally { busy = previousBusy; }
         }
 
-        // A search select is followed by ScrollToLine, which scrolls to the logical
-        // line start - for a folded line that is the middle of the tall prefix spacer,
-        // so it can move the freshly revealed caret off screen. Re-check once at Render
-        // priority, before the frame and the highlight draw, and put it back.
         void QueueRevealConfirm() {
             if (disposed || revealConfirm != null) return;
             revealConfirm = View.Dispatcher.BeginInvoke(DispatcherPriority.Render, new Action(delegate {
@@ -985,8 +884,6 @@ internal static class LongLineWindow {
 
         void LayoutChanged(object sender, EventArgs e) { QueueLayout(); }
 
-        // The first scroll after a caret reveal (before the next layout pass) is the
-        // search panel's ScrollToLine. Remember it so the reveal can be put back.
         void ScrollChanged(object sender, EventArgs e) {
             if (!busy && !disposed && revealImmediate) forceReveal = true;
             QueueLayout();
@@ -994,8 +891,7 @@ internal static class LongLineWindow {
 
         void QueueLayout() {
             if (disposed || pending != null) return;
-            // VisualLinesChanged runs inside MeasureOverride. Never redraw or
-            // construct a visual line from that event (AvalonEdit forbids it).
+            // AvalonEdit raises VisualLinesChanged during MeasureOverride, where redraw and visual-line construction are unsafe.
             pending = View.Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(delegate {
                 pending = null;
                 if (!disposed) ProcessLayout();
@@ -1043,8 +939,6 @@ internal static class LongLineWindow {
             double height = 0;
             foreach (TextLine row in visual.TextLines) {
                 int next = column + row.Length;
-                // Only complete real rows: neither tall objects nor the last,
-                // partly filled row may bias characters-per-row downwards.
                 if (column >= first && next <= end && row.NewlineLength == 0 && FoldOnRow(visual, row) == null) {
                     int count = visual.GetRelativeOffset(next) - visual.GetRelativeOffset(column);
                     if (count > 0) { chars += count; rows++; height += row.Height; }
@@ -1066,15 +960,10 @@ internal static class LongLineWindow {
         void ProcessLayout() {
             if (disposed || busy) return;
             if (!DocumentCurrent()) {
-                // The replacement did not reach this session (a caret callback aborted the
-                // property change): resync here and rebuild on a fresh queued pass.
                 TrackDocument();
                 QueueLayout();
                 return;
             }
-            // The wrap change clears the window cache during the next measure; do not
-            // mix vertical and horizontal states before that rebuild. Dropping them
-            // here is safe: the pending measure constructs the new mode's windows.
             if (lastWrap != editor.WordWrap) {
                 lastWrap = editor.WordWrap;
                 windows.Clear();
@@ -1082,8 +971,6 @@ internal static class LongLineWindow {
                 UpdateHeightMode();
                 return;
             }
-            // A wrap change, or the first real long line, switches the paragraph height
-            // policy; that needs a fresh measure before anything is anchored.
             if (UpdateHeightMode()) return;
             busy = true;
             try {
@@ -1095,8 +982,6 @@ internal static class LongLineWindow {
             }
         }
 
-        // Wordwrap folding needs NaN paragraph height so a tall spacer is not clipped
-        // to one row. Wrap off keeps the app's height: an inline fold is one row tall.
         bool UpdateHeightMode() {
             if (disposed) return false;
             if (previewOwnsHeight) { flatPending = false; return false; }
@@ -1113,7 +998,6 @@ internal static class LongLineWindow {
             flatPending = false;
             flatHeight = true;
             SetLineHeight(double.NaN);
-            // Rows measured before the switch used the clipped height; drop them.
             windows.Clear();
             cacheOrder.Clear();
             return true;
@@ -1131,9 +1015,6 @@ internal static class LongLineWindow {
                 double lastY = Math.Min(bottom, visual.VisualTop + visual.Height);
                 if (lastY <= firstY) continue;
                 bool foldedEdge = FoldAtY(visual, firstY + 0.01) != null || FoldAtY(visual, lastY - 0.01) != null;
-                // A search select is followed by ScrollToLine, which can park the
-                // viewport inside the tall prefix spacer right after the caret was
-                // revealed. Put the caret back instead of unfolding the spacer.
                 if (foldedEdge && forceReveal && editor.TextArea.Caret.Line == line.LineNumber) {
                     forceReveal = false;
                     if (!CaretOnScreen(state, visual)) {
@@ -1158,33 +1039,18 @@ internal static class LongLineWindow {
                 int start = state.Start;
                 if (foldedEdge) {
                     int centered = Math.Max(0, Math.Min(line.Length - WindowChars, anchor - WindowChars / 2));
-                    // If a viewport is taller than the real window, centering
-                    // it repeatedly cannot expose both edges. Do not oscillate.
                     bool fitsViewport = (state.End - state.Start) * state.RowHeight / state.CharsPerRow >= lastY - firstY;
                     double hysteresis = fitsViewport ? Math.Min(Margin, state.CharsPerRow * 2) : Margin;
                     if (!RealOffset(state, anchor) || Math.Abs(centered - start) >= hysteresis) start = centered;
                 }
                 if (changedMetrics || start != state.Start) {
                     Rebuild(state, start, anchor, screenY);
-                    break; // Our snapshot was invalidated; continue on the next queued pass.
+                    break;
                 }
             }
             RememberCaret();
         }
 
-        // WordWrap=false: move the inline window when the visible span escapes it.
-        // Both edges are mapped through the line's own layout: a pixel inside an
-        // inline fold maps by that fold's laid-out width fraction, real text maps to
-        // its real column. The old HorizontalOffset/CharWidth division ignored the
-        // fold boundaries, which for mixed Korean/Latin text parked the window away
-        // from the text under the viewport. Coverage is the only rebuild test: the
-        // rebuild's Redraw invalidates the line again, and rebuilding on measured
-        // drift could never settle, because the measurement depends on the range the
-        // rebuild changes. Re-measuring alone keeps the next fold widths current.
-        // After one rebuild the left edge is real text anchored at screen 0 and the
-        // right edge sits Margin characters inside the window, so the next pass with
-        // the same scroll offset is a no-op. The anchor keeps its screen X, so
-        // re-anchoring does not scroll the text sideways.
         void ProcessHorizontalLayout() {
             View.EnsureVisualLines();
             var visible = new List<VisualLine>(View.VisualLines);
@@ -1208,7 +1074,7 @@ internal static class LongLineWindow {
                 if (end > line.Length) end = line.Length;
                 if (end < start) end = start;
                 RebuildHorizontalRange(state, start, end, visStart, 0);
-                break; // Our snapshot was invalidated; continue on the next queued pass.
+                break;
             }
             RememberCaret();
         }
@@ -1235,8 +1101,6 @@ internal static class LongLineWindow {
             int relative = OffsetAtY(visual, y, out screenY);
             LineWindow state = CurrentWindow(visual.FirstDocumentLine);
             Rebuild(state, relative - WindowChars / 2, relative, screenY);
-            // Leave the event unhandled: AvalonEdit now hits real text at this
-            // same pixel, retaining its normal Shift-click/drag/word selection.
         }
 
         void UnfoldMouseHorizontal(Point point) {
@@ -1249,7 +1113,6 @@ internal static class LongLineWindow {
             int relative = OffsetAtX(visual, fold, x);
             LineWindow state = CurrentWindow(visual.FirstDocumentLine);
             RebuildHorizontal(state, relative - WindowChars / 2, relative, point.X);
-            // Leave the event unhandled: AvalonEdit hits real text at this pixel.
         }
 
         static bool VerticalCommand(ICommand command, out int direction, out bool page, out bool select) {
@@ -1265,11 +1128,7 @@ internal static class LongLineWindow {
 
         void PreviewExecuted(object sender, ExecutedRoutedEventArgs e) {
             if (busy || !DocumentCurrent() || e.Handled) return;
-            // This also protects Delete/Backspace/paste after scrolling away from
-            // the caret. Copy still uses the original selection/document offsets.
             CaretChanged(sender, EventArgs.Empty);
-            // Inline folds map every visual column to a real document offset, so the
-            // native left/right/line/word commands stay exact without interception.
             if (!editor.WordWrap) return;
             int direction;
             bool page, select;
@@ -1324,12 +1183,10 @@ internal static class LongLineWindow {
                 y = targetVisual.GetTextLineVisualYPosition(targetRow, VisualYPosition.LineMiddle);
             }
             FoldElement fold = FoldOnRow(targetVisual, targetRow);
-            if (fold == null) return; // Native movement on real rows remains exact.
+            if (fold == null) return;
             LineWindow state = CurrentWindow(targetVisual.FirstDocumentLine);
             if (!page) {
                 double rowTop = targetVisual.GetTextLineVisualYPosition(targetRow, VisualYPosition.LineTop);
-                // Adjacent-row movement must not jump to the giant object's
-                // midpoint. Enter just one estimated row into its near edge.
                 y = direction < 0 ? rowTop + targetRow.Height - state.RowHeight / 2 : rowTop + state.RowHeight / 2;
             }
             double screenY;

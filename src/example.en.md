@@ -1,17 +1,21 @@
-﻿[Markdown Reference Guide](https://commonmark.org/help/)
+﻿<span style="font-size:24px">**<ins>[Markdown Syntax Reference](https://commonmark.org/help/)</ins>**</span>
 
-This document is an example to help you learn Markdown syntax. It organizes a 4-day, 3-night trip to Osaka and Kyoto with a friend using Markdown.
+This document is an example to help you learn Markdown syntax.
+Let's plan a 4-day, 3-night trip to Osaka & Kyoto with a friend in Markdown!
 
-Right below each section of the plan, a **[Writing tip]** quote box explains the syntax used in that section and how to create it in MDNote.
 
 # 4-Day, 3-Night Osaka & Kyoto Trip Plan
 
 ---
 
-> **[Writing tip]** ![H2](guide-heading.png) Put `#` at the start of a line to make a heading. One `#` is the largest heading (H1), and you can use up to six (H6). On screen, `/` bars matching the number of `#` symbols appear to the left of the heading to show its level.
+> **[Writing tip]**
 >
-> - You can also place the cursor in a paragraph and pick H1–H6 from the **arrow next to Heading**.
-> - Clicking the button itself applies the last heading level you used, and clicking the same level again returns the line to a normal paragraph.
+> Put `#` at the start of a line to make a heading.
+> One `#` is the largest heading (H1), and you can use up to six (H6).
+> On screen, `/` bars matching the number of `#` symbols appear to the left of the heading to show its level.
+>
+> - Place the cursor in a paragraph and pick a heading level (H1–H6) from the **![H2](guide-heading.png) arrow next to Heading (Body)**.
+> - Clicking the button applies the last heading level you used, and clicking the same button again clears the formatting.
 
 ---
 
@@ -19,135 +23,153 @@ Right below each section of the plan, a **[Writing tip]** quote box explains the
 
 ---
 
-> **[Writing tip]** Type `[TOC]` on a line by itself to generate a table of contents like the one above. It updates automatically when you edit headings, and clicking an item jumps to that heading.
+> **[Writing tip]**
+>
+> Type `[TOC]` on a line by itself to generate a table of contents like the one above. It updates automatically when you edit headings, and clicking an item jumps to that heading.
 
 ---
 
-## 1. When, Who, and Where
+## 1. Picking the Trip Dates
 
-**Sat, Nov 7 – Tue, Nov 10**, *Osaka & Kyoto* trip with a friend. Day 1: ~~go shopping right after landing~~ drop bags at the hotel first. Save Kyoto for **Monday** to skip the weekend crowds.
+**Sat, Nov 7 – Tue, Nov 10**, *Osaka & Kyoto* trip with Mark
+Day 1: ~~go shopping right after landing~~ <ins>drop bags at the hotel first</ins>
+Kyoto is packed on weekends, so let's go on **Monday**!
+Kyoto autumn leaves peak[^1] from mid-November, so they should just be starting to turn
 
-Kyoto's autumn leaves peak[^1] around mid-November, so colors should just be starting. Have to ==head to the airport on the last morning==, leaving only **two and a half days** on the ground—don't overpack the schedule!
+Last day is an ==early morning flight==, so we have to head to the airport early—only **two and a half days** to actually explore
+<span style="color:#B91C1C">Don't get greedy and overpack the schedule!!!</span>
 
-[^1]: Shifts a bit each year; check the foliage forecast before leaving.
+> Don't try to cram everything in—take a café break at least once a day
+> Rain knocks all the autumn leaves off, so definitely check the weather forecast
 
----
-
-> **[Writing tip]** ![B](guide-bold.png) ![A](guide-italic.png) ![S](guide-strike.png) Wrap text in symbols like `**bold**`, `*italic*`, and `~~strikethrough~~` to style it like the sentences above.
->
-> - You can also select text and click the **Bold**, **Italic**, or **Toggle strikethrough** buttons.
-> - If no text is selected, the style applies to whatever you type next.
->
-> ![Highlight](guide-mark.png) Wrap text with `==` like `==highlight==` to give it a yellow background, like "head to the airport on the last morning" above. You can also use the **Highlight** button or **Ctrl+Shift+H**.
->
-> Put `[^1]` in the text and `[^1]: note` on its own line below to create a **footnote**. Hover over the number next to "peak" above to preview the note, and click ↩ at the end of the note to jump back to the text.
->
-> Pressing Enter inside bold, italic, strikethrough, or inline code keeps the formatting on both lines after the line break.
+[^1]: Look up this year's autumn foliage forecast before leaving
 
 ---
 
-## 2. What to Pack
+> **[Writing tip]**
+>
+> Wrap text like ![B](guide-bold.png) `**bold**`, ![A](guide-italic.png) `*italic*`, ![U](guide-underline.png) `<ins>underline</ins>`, and ![S](guide-strike.png) `~~strikethrough~~` to apply each style.
+>
+> Wrap text with ![Highlight](guide-mark.png) `==highlight==` or ![inline](guide-inline.png) `` `inline` `` to add a yellow or gray background.
+>
+> ![A▾](guide-color.png) Write text color as `<span style="color:#B91C1C">text</span>`. Replace `#B91C1C` with any color value you want.
+>
+> Put `> ` at the start of a line to make a ![>](guide-quote.png) quote. To split paragraphs inside a quote, insert a line with just `>`.
+>
+> Put `[^1]` in the text and `[^1]: note` separately below to create a **footnote**.
+> Hover over the number next to "peak" above to preview the note, and click ↩ at the end of the note to jump back to the text.
 
-Start with the **must-haves**—passport and phone first.
+---
 
-- Passport (valid through the return date)
+## 2. Packing List
+
+- Passport (make sure plenty of validity is left!!!)
 - Phone
-  - eSIM (activate before flying)
-  - Power bank (carry-on only, no checked bags)
-  - Plug adapter (Japan: Type A flat two-pin, 100V)
-- Money & cards
-  - 2 cards enabled for overseas use
+  - eSIM (register before departure)
+  - Power bank (no checked bags, carry-on only)
+  - Plug adapter (Japan uses 110V flat two-pin outlets)
+- Wallet
+  - 2 overseas-ready cards
   - 20,000–30,000 yen cash
-  - Coin pouch (100- and 500-yen coins pile up fast)
-- Broken-in walking shoes
-- Folding umbrella, light jacket (chilly mornings & evenings in Nov Kyoto)
+  - Coin pouch (Japan uses tons of coins)
+- Comfy walking shoes
+- Folding umbrella, light jacket (mornings and evenings are still chilly)
+
+> [!WARNING] Passport Heads-Up
+> Make sure there are at least 6 months left before expiration!
 
 ---
 
-> **[Writing tip]** ![•](guide-bullet.png) Type `-` followed by a half-width space (or Tab) at the start of a line to make a bulleted list (a full-width space does not start a list). Add two spaces in front to indent an item one level deeper.
+> **[Writing tip]**
 >
-> - Use the **arrow next to List** to choose between a bulleted list and a numbered list. Clicking the button itself applies the last list style used, and its icon shows which list style is active.
-> - Press **Tab** to indent one level, or **Shift+Tab** to outdent one level.
+> Type `-` followed by a half-width space (or Tab) at the start of a line to make a ![•](guide-bullet.png) bulleted list (full-width spaces don't work).
+> In raw text, add two extra spaces at the start to indent.
+>
+> - Choose between a bulleted list and a numbered list from the **arrow next to List**. Clicking the button itself inserts the last list style you used.
+> - **Tab** indents one level, and **Shift+Tab** outdents one level.
 > - Pressing **Enter** on an empty item adds another empty item at the same level. Pressing **Backspace** once removes the list marker, and pressing it twice removes the indent too.
+>
+> Put `[!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, or `[!CAUTION]` on the first line of a quote to turn it into a callout box with a colored bar and icon like "Passport Heads-Up" above.
+> Text after the marker becomes the title; leave it blank to use the type name like "Warning".
 
 ---
 
-## 3. To-Do Before Departure
+## 3. Pre-Trip To-Do
 
 - [x] Book flights (Incheon ↔ Kansai)
-- [x] Book Namba hotel
-- [ ] Register on Visit Japan Web and screenshot the immigration/customs QR code
+- [x] Book hotel (Namba)
+- [ ] Register on Visit Japan Web & screenshot immigration/customs QR codes
 - [ ] Buy travel insurance
-- [ ] Buy and activate eSIM
+- [ ] Buy & activate eSIM
 - [ ] Add ICOCA (transit card) to phone wallet
-- [ ] Exchange yen cash
+- [ ] Prepare yen cash
 
 ---
 
-> **[Writing tip]** ![☑](guide-check.png) `- [ ] ` creates an unchecked box, and `- [x] ` creates a checked box.
+> **[Writing tip]**
 >
-> - You can also click the **To-do** button to create one.
-> - Click a checkbox in either the Read screen or the editing screen to toggle completion. Press **Ctrl+S** to save the change to the file.
+> Create a ![☑](guide-check.png) checkbox list with `- [ ] ` and `- [x] `.
+>
+> - Click a box in either Read mode or Edit mode to toggle completion. Save with **Ctrl+S** to keep changes in the file.
 
 ---
 
-## 4. Departure Day
+## 4. Day 1
 
-1. Arrive at Incheon Airport at least 2.5 hours before departure
-2. Check bags and go through security and departure control
-3. Clear immigration at Kansai Airport (pass immigration and customs with a single Visit Japan Web QR code)
-4. Take the Nankai Rapi:t to Namba (about 35 min) and drop bags at the hotel
+1. Get to Incheon Airport 2.5 hours before departure
+2. Check luggage and clear departure control
+3. Clear immigration at Kansai Airport (keep Visit Japan Web QR screenshot ready)
+4. Take Nankai Rapi:t to Namba (about 35 min) and drop bags at the hotel
 5. Stroll around Dotonbori and grab dinner
 
 ---
 
-> **[Writing tip]** ![1](guide-number.png) Type a number and a period like `1.` followed by a space at the start of a line to make a numbered list.
+> **[Writing tip]**
 >
-> - You can also choose **Numbered list** from the **arrow next to List**.
+> Type a number and period like `1.` followed by a space at the start of a line to make a ![1](guide-number.png) numbered list.
 
 ---
 
-## 5. Schedule at a Glance
+## 5. Itinerary
 
 | Date | Morning | Afternoon | Notes |
 | :---: | --- | --- | --- |
-| Day 1 (11/7 Sat) | Arrive at Kansai | Check in, Dotonbori | Airport → Namba |
+| Day 1 (11/7 Sat) | Arrive at Kansai | Check-in, Dotonbori | Airport → Namba |
 | Day 2 (11/8 Sun) | Osaka Castle | Kuromon Market, Shinsaibashi | Osaka city |
 | Day 3 (11/9 Mon) | Fushimi Inari | Nishiki Market, Gion | Kyoto day trip |
-| Day 4 (11/10 Tue) | Check out | Depart from Kansai | Tax-free refund check |
-
-Big picture only in the table—put flexible details separately below.
+| Day 4 (11/10 Tue) | Check-out | Depart Kansai | Remember tax-free refund |
 
 ---
 
-> **[Writing tip]** ![table](guide-table.png) Separate cells with `|` (the outer `|` at both ends can be omitted), and put a `---` line under the first row to make it a header row. Adding `:` on both sides like `:---:` centers that column.
+> **[Writing tip]**
 >
-> - You can also click **Table** and pick the number of columns and rows. The table above has 4 columns and 5 rows.
-> - Place the cursor inside a table to show the table toolbar: left, center, and right alignment, ![row-add](guide-row-add.png) **Add row**, ![row-remove](guide-row-remove.png) **Remove row**, ![column-add](guide-column-add.png) **Add column**, ![column-remove](guide-column-remove.png) **Remove column**, ![table-delete](guide-table-delete.png) **Delete table**, Add paragraph below, and indent/outdent.
+> Separate table cells with `|` (outer `|` at both ends can be omitted), and put a `---` line under the first row to make it a header row.
 >
-> Because the second row (`---`) of a table cannot be edited directly in the editing screen, use the alignment buttons on the table toolbar (or the Source view) to change column alignment. Typing `|` inside a cell automatically inserts `\|`, even inside `code`.
+> - Click the **![table](guide-table.png) Table** button to pick the number of columns and rows and insert a table.
+> - Place the cursor in a table to show the table toolbar, where you can set left/center/right alignment or use ![row-add](guide-row-add.png) **Add row**, ![row-remove](guide-row-remove.png) **Remove row**, ![column-add](guide-column-add.png) **Add column**, ![column-remove](guide-column-remove.png) **Remove column**, and ![table-delete](guide-table-delete.png) **Delete table**.
 >
-> Inside a table, press Tab/Shift+Tab to move to the next/previous cell and select its text; pressing Tab in the last cell adds a new row. If cells or text are selected, pressing Tab moves without deleting the text.
+> Press Tab / Shift+Tab inside a table to move to the next/previous cell, and press Tab in the last cell to add a new row.
 >
-> Selecting and deleting some cells clears only their contents while keeping the table, whereas selecting and deleting the entire table (or using Ctrl+A) deletes the table itself.
+> Selecting and deleting some cells clears only their contents while keeping the table, whereas selecting and deleting the whole table removes the table itself.
 
 ---
 
 ## 6. Hotel & Getting Around
 
-Booked a business hotel near Namba Station—direct train from the airport and easy ride to Kyoto.
+Staying at a business hotel near Namba Station
+Should be super easy to get around
 
 ### 6-1. Hotel
 
-- 5 min walk from Namba Station
-- 3 nights, room only (no breakfast)
-- Twin room (2 guests)
+- 5-minute walk from Namba Station
+- 3 nights, no breakfast
+- Twin room (2 people)
 
 #### Check-In Notes
 
-- Check-in 15:00 / check-out 10:00 (some hotels do 10:00–11:00—recheck voucher)
-- Drop bags at the front desk if arriving early
-- Osaka accommodation tax: 200 yen/person/night, paid on site
+- Check-in 15:00 / check-out 11:00
+- If we arrive early, drop bags at the front desk first
+- Osaka accommodation tax: 600 yen per person, paid on site
 
 ### 6-2. Airport to Hotel
 
@@ -164,119 +186,112 @@ Booked a business hotel near Namba Station—direct train from the airport and e
   </tr>
   <tr>
     <td>Nankai Airport Express</td>
-    <td>~45 min, 970 yen (fine if light on bags)</td>
+    <td>~45 min, 970 yen (take this if bags are light)</td>
   </tr>
 </table>
 
-Fares are Oct 2026 <span style="color:#B91C1C">estimates</span>—double-check at the station on the day.
+<details>
+<summary>Show airport ticket note</summary>
+
+Booking the Rapi:t express ticket online ahead of time can get you a discount.
+
+</details>
 
 ---
 
-> **[Writing tip]** When you need merged cells, write an HTML table (`<table>`, `<tr>`, header cell `<th>`, data cell `<td>`) like the one above. `rowspan="2"` merges two rows vertically, and `colspan="2"` merges two columns horizontally. It is drawn as a table in basic, Live, and Read views, but it is view-only with no table editing toolbar—click the table or move the cursor into it to see and edit the raw HTML.
+> **[Writing tip]**
 >
-> ![A▾](guide-color.png) Text color is written like `<span style="color:#B91C1C">text</span>`. Replace `#B91C1C` with any color value you want.
+> When you need to merge table cells, you can use an HTML table like the one above.
+> HTML tables do not currently have a table toolbar, so they must be edited in raw text.
 >
-> - Select text and pick a color from **Text color** to insert this tag automatically.
-> - Set the default text color for the entire document separately from the View menu.
+> To fold away long extra notes, write `<details><summary>Title</summary>…</details>`.
+> Click the title row to fold and unfold it, and write `<details open>` to have it expanded from the start.
 
 ---
 
-### 6-3. Kyoto Day Trip (11/9 Mon)
+### 6-3. Kyoto Day (Day 3)
 
-Walking all day—wear comfy shoes. Fushimi Inari gets packed after 10:00, so leave early.
+Walking all day, so wear comfy shoes
+Fushimi Inari gets packed after 10 AM, so we're heading out early
 
-#### Route for the Day
-
-1. 7:00 leave hotel, Midosuji Line to Umeda → JR Special Rapid to Kyoto Station (~1 hr)
-2. Transfer to JR Nara Line for Inari Station, reach Fushimi Inari before 8:00
-   - Full summit loop takes 2–3 hrs; turn back at Yotsutsuji viewpoint
+#### Day Trip Route
+1. Leave hotel at 7:00, Midosuji Line to Umeda → JR Special Rapid to Kyoto Station (~1 hr)
+2. Transfer to JR Nara Line, get off at Inari Station, arrive at Fushimi Inari before 8:00
+   - Full summit round trip takes 2–3 hrs, so just go up to Yotsutsuji viewpoint and head back down
    - Grab lunch at Nishiki Market
-3. Stroll around Gion in the afternoon
-4. Dinner, then back to Osaka (Hankyu Kyoto-Kawaramachi → Umeda)
+3. Explore Gion streets in the afternoon
+4. Grab dinner and head back to Osaka (Hankyu Kyoto-Kawaramachi → Umeda)
 
 ##### Stop 1: Fushimi Inari
+- Gotta go early while it's empty for good photos
+- About 1 to 1.5 hrs round trip to Yotsutsuji. Lots of stairs, might be rough?
 
-- Quiet before 8:00, great for photos
-- ~1 to 1.5 hrs round trip up to Yotsutsuji
-
-###### Market & Alley Reminders
-
-- No walking while eating in Nishiki Market—finish right by the stall first
-- No photos on private alleys in south Gion (main Hanamikoji street is fine)
+###### Market & Alley Rules
+- No eating while walking in Nishiki Market—finish in front of the stall you bought from
+- No photos in south Gion private alleys (main Hanamikoji street is OK)
 
 ---
 
-> **[Writing tip]** ![H2](guide-heading.png) Step down through heading levels from `###` (H3) to `######` (H6) to break a big schedule into smaller sections. When nesting a bulleted list inside a numbered list, indent with three spaces.
+> **[Writing tip]**
+>
+> Step down ![H2](guide-heading.png) heading levels from `###` (H3) to `######` (H6) to add subheadings.
+> Indent with three spaces when placing a bulleted list under a numbered list.
 
 ---
 
 ## 7. Estimated Budget
 
-Generous **per-person estimate**. Update with actual amounts each time we pay, since costs depend on the exchange rate and booking time.
+Generous **per-person estimate**. Changes with exchange rates and booking timing, so update with actual amounts as we pay.
 
-| Item | Per Person | Total for 2 | Notes |
+| Item | Per Person | Total (2) | Notes |
 | --- | ---: | ---: | :--- |
-| Flights (round trip) | ~300,000 KRW | ~600,000 KRW | LCC, departure tax included |
-| Hotel (3 nights) | ~225,000 KRW | ~450,000 KRW | ~150,000 KRW/night for a 2-person room |
-| Food (4 days) | ~200,000 KRW | ~400,000 KRW | About 6,000 yen/day |
-| Transit | ~50,000 KRW | ~100,000 KRW | Includes airport & Kyoto round trips |
-| Admissions & activities | ~30,000 KRW | ~60,000 KRW | Osaka Castle 1,200 yen, river cruise 2,000 yen |
-| Souvenirs & buffer | ~100,000 KRW | ~200,000 KRW | With extra cushion |
-| **Total** | **~905,000 KRW** | **~1,810,000 KRW** | |
+| Flights (round trip) | ~300,000 KRW | ~600,000 KRW | Budget airline—pray for no delays!!! |
+| Hotel (3 nights) | ~225,000 KRW | ~450,000 KRW | 2 people, 1 room |
+| Food (4 days) | ~450,000 KRW | ~850,000 KRW | Draft beer with every meal is a must |
+| Transit | ~70,000 KRW | ~140,000 KRW | Includes airport & Kyoto round trips |
+| Admissions & activities | ~50,000 KRW | ~100,000 KRW |  |
+| Souvenirs & extras | ~100,000 KRW | ~200,000 KRW | Raid the drugstores |
+| **Total** | **~1,195,000 KRW** | **~2,390,000 KRW** | |
 
 ---
 
-> **[Writing tip]** In the raw source, column alignment is indicated by adding `:` to the second row (`---:` aligns right, `:---` aligns left, and `:---:` centers). Because the second row cannot be edited directly in the editing screen, use the left, center, and right alignment buttons on the table toolbar (or the Source view) to change alignment. You can also use styling like `**bold**` inside table cells.
+> **[Writing tip]**
+>
+> In raw text, set table alignment with `:` on the second row (`---:` right, `:---` left, `:---:` center).
 
 ---
 
-## 8. Places to Visit
+## 8. Places to Check Out
 
-Backup spots if we end up with spare time.
+Spots worth dropping by if we have extra time
 
 - Osaka
   | Place | Est. Time | Time of Day |
   | --- | ---: | --- |
-  | Osaka Castle Main Keep | ~1 hr 30 min | Morning (opens at 9:00) |
-  | Kuromon Market | ~1 hr | Before lunch |
+  | Osaka Castle Main Keep | ~1 hr 30 min | Morning (opens 9:00) |
+  | Kuromon Market? | ~1 hr | Before lunch |
   | Dotonbori River Cruise | ~20 min | Evening |
 - Kyoto
   - Fushimi Inari (early morning)
-  - Nishiki Market snacks
-  - Matcha dessert spot in Gion
-- Souvenirs to Buy
-  - Boxed snacks for friends & family
-  - Drugstore basics
+  - Nishiki Market street snacks
+  - Gion matcha dessert shop (need to buy gifts)
+- Souvenirs to Bring Back
+  - Snacks for friends
+  - Drugstore essentials
 
-Kuromon Market has tourist markups—check price tags before buying. Check Google Maps for hours and closing days before heading to any restaurant!
+Heard Kuromon Market is pricey and all tourists—probably skippable?
 
 ---
 
-> **[Writing tip]** Add two spaces before every line of a table to nest it inside the list item right above it.
+> **[Writing tip]**
 >
-> - You can also click the **Indent** button on the table toolbar to move the table into the list item above.
-
----
-
-## 9. Ground Rules with My Friend
-
-> Instead of cramming the schedule, take a café break at least once a day.
+> Put two spaces in front of every line of a table to nest it under the list item right above.
 >
-> If it rains, switch to indoor spots and don't overdo it.
-
-> [!WARNING] Passport
-> Make sure it's valid for at least 6 months before departure!
+> - Click the **Indent** button on the table toolbar to move a table into the list item above it.
 
 ---
 
-> **[Writing tip]** ![>](guide-quote.png) Put `> ` at the start of a line to make a quote. To split paragraphs inside a quote, insert a line with just `>`.
->
-> - You can also select paragraphs and click **Quote**. If you select normal paragraphs and quotes together, clicking applies quoting to all of them, and clicking again removes it.
-> - Put `[!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, or `[!CAUTION]` on the first line of a quote to turn it into a callout box with a colored bar and icon, like "Passport" above. Any text after the marker becomes the title; if left blank, the type name (such as "Warning") is used as the title. This syntax is also used in GitHub and Obsidian.
-
----
-
-## 10. Booking Reference & Useful Links
+## 9. Booking Number & Useful Links
 
 [Visit Japan Web](https://www.vjw.digital.go.jp/)
 
@@ -284,22 +299,24 @@ Kuromon Market has tourist markups—check price tags before buying. Check Googl
 
 [Kyoto City Official Travel Guide](https://kyoto.travel/en/)
 
-Hotel booking number: `OSAKA-EXAMPLE-2026`. Tag confirmed items with `Booked` and things to check later with `Needs check`.
+Hotel booking number: `OSAKA-EXAMPLE-2026`. Mark confirmed items `Booked` and stuff to double-check `Needs check`.
 
 ---
 
-> **[Writing tip]** ![link](guide-link.png) Write links as `[display text](URL)`. You can also select text and click **Link** to enter an address.
+> **[Writing tip]**
 >
-> - With text selected, pasting a single-line web address starting with `http://` or `https://` (Ctrl+V) turns it right into a `[text](URL)` link. To replace the text with the plain address instead, press **Ctrl+Shift+V** (Paste without formatting).
-> - While editing, hold **Ctrl** and click a link to open it. In Read mode, just click it directly.
+> ![link](guide-link.png) Write links as `[display text](URL)`. You can also select text and click **Link** to enter a URL.
 >
-> ![inline](guide-inline.png) Wrap text in backticks (`` ` ``) to style it as **inline code** like `Needs check`, which stands out while keeping the body font.
+> - With text selected, pasting a single-line URL starting with `http://` or `https://` (Ctrl+V) turns it right into a `[text](URL)` link. Press **Ctrl+Shift+V** (Paste without formatting) to replace it with the plain URL text instead.
+> - Hold **Ctrl** and click a link while editing to open it. In Read mode, just click it.
+>
+> ![inline](guide-inline.png) Wrap text in `` ` `` to create **inline code** like `Needs check`, keeping the body font while making it stand out.
 
 ---
 
-## 11. Exchange Rate & Tax-Free Notes
+## 10. Exchange Rate & Tax-Free
 
-Quick mental math while shopping. Using **100 JPY ≈ 850 KRW** (early Oct 2026).
+Rate is **100 JPY ≈ 850 KRW**, so just multiply by 8.5
 
 ```text
 KRW = JPY × 8.5
@@ -307,69 +324,55 @@ e.g.) 1,000 JPY × 8.5 = ~8,500 KRW
 e.g.) 5,000 JPY × 8.5 = ~42,500 KRW
 ```
 
-From Nov 2026, tax-free means paying tax-in at the store and claiming the refund after airport customs check. Keep receipts and tax-free items sealed until departure.
+Starting Nov 2026, tax-free refunds happen all at once at the airport, so hang on to all receipts and items until departure!!
 
 ---
 
-> **[Writing tip]** ![code](guide-code.png) Put a ```` ``` ```` line above and below your text to make a code block. You can add a language name after the opening fence, like `text` above.
+> **[Writing tip]**
 >
-> - You can also select paragraphs and click **Code**. Clicking it again inside a code block turns it back into a normal paragraph without losing the text.
-> - Text formatting like bold does not apply inside code blocks.
+> Put a ```` ``` ```` line above and below your text to make a ![code](guide-code.png) code block.
+> You can write a language name after the opening line, like `text` above.
+>
+> - Formatting like bold does not apply inside code blocks.
 
 ---
 
-## 12. Route Map
-
-Quick route sketch to look over together.
+## 11. Route Map
 
 ![Route map](example-image.png)
 
 ---
 
-> **[Writing tip]** ![image](guide-image.png) Insert an image with `![description](filename)`—just like a link, with `!` in front.
+> **[Writing tip]**
 >
-> - You can also click the **Image** button, press **Ctrl+Shift+I**, or drag an image file into the editing window.
-> - Keep image files in the same folder as your MD file (or a subfolder) and write a relative path from the MD file, such as the filename or `images/map.png`.
-> - That way, if you move the document to another PC, the images will still show up as long as you move the MD file and image folder together. Full drive paths like `C:\Users\...` won't find the image on another PC.
+> Insert an image with `![description](filename)`—just like a link with `!` in front.
+>
+> - Use the **![image](guide-image.png) Insert image** button or drag an image file into the editor window.
+> - Keep image files in the same folder as the MD file (or a subfolder) and write a relative path from the MD file, such as the filename or `images/map.png`.
+> - That way, images still show up on another PC as long as you move the MD file and image folder together. Full paths starting with a drive letter like `C:\Users\...` won't work on another PC.
 
 ---
 
-## 13. Kyoto Day Plan
+## 12. Kyoto Day Flow
 
-Pick stops based on the weather that morning.
+Decide the route based on the weather that morning.
 
 ```mermaid
 flowchart TD
   A[Hotel check-out] --> B[Osaka Station]
   B --> C[Kyoto Station]
   C --> D{Raining?}
-  D -->|Yes| E[Nishiki Market]
-  D -->|No| F[Fushimi Inari]
-  E --> G[Check in at the inn]
+  D -->|Yes| E[Tearful Nishiki Market]
+  D -->|No| F[Happy Fushimi Inari]
+  E --> G[Hotel check-in]
   F --> G
 ```
 
 ---
 
-> **[Writing tip]** Write steps or branches in a ```` ```mermaid ```` code block to show them as a diagram.
+> **[Writing tip]**
 >
-> - `A[text] --> B[text]` draws boxes and an arrow, `{text}` draws a diamond for a branch, and `-->|Yes|` puts text on the arrow.
-> - The diagram is drawn shortly after you stop typing, and when you place the cursor on it or click the diagram, the original text appears so you can edit it.
-> - If the syntax is wrong, it stays as a code block. Sequence diagrams (`sequenceDiagram`), pie charts (`pie`), Gantt charts (`gantt`), and mindmaps (`mindmap`) are added the same way.
-
----
-
-## 14. Post-Trip To-Do
-
-After getting back, settle up using card statements and receipts, and jot down favorite spots right in this file.
-
-- [ ] Settle expenses and compare with the budget table
-- [ ] Mark places worth visiting again
-- [ ] Pick dates for the next trip
-
----
-
-> **[Writing tip]** In basic mode of the editing screen, symbols like `**` and `#` stay hidden across the whole screen so you see only the formatted result. Turn on View → Live mode to show the raw source with symbols only on the cursor line (and selected lines) for easy editing (it starts off by default, and your choice is remembered next time). Click the ![Source](guide-source.png) **Source** button at the far right of the formatting toolbar to view all symbols across the entire document.
+> Write steps or branches in a ```` ```mermaid ```` code block to display them as a diagram.
 >
-> - **Ctrl+S** saves, **Ctrl+Z** undoes, and **Ctrl+Y** redoes. Consecutive typing is undone in one step, while moving the cursor or pressing Delete, pasting, or running a command starts a new step.
-> - For full instructions on using the app, see **Help → Using MDNote**.
+> - `A[text] --> B[text]` draws boxes and an arrow, `{text}` draws a decision diamond, and `-->|Yes|` puts text on the arrow.
+> - If the syntax is wrong, it stays as a code block. Other Mermaid formats like sequence diagrams (`sequenceDiagram`), pie charts (`pie`), Gantt charts (`gantt`), and mindmaps (`mindmap`) work the same way.

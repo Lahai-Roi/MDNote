@@ -224,6 +224,8 @@ internal static class ModeSwitchAbuseProbe {
             Set(window, "saved", smallText);
             Set(window, "savedTextMode", false);
             TabControl tabs = Field<TabControl>(window, "documentTabs");
+            IList tabDocs = (IList)Field<object>(window, "documents");
+            object tabA = tabDocs[0], tabB = tabDocs[1];
 
             // Queue a large (>= 256 KB) TXT toggle on Tab A, switch to Tab B before Background drains:
             // the stale queued request must drop cleanly before changing any view on B or A.
@@ -232,7 +234,7 @@ internal static class ModeSwitchAbuseProbe {
             Bump(opCounts, "queued-txt-switch-drop");
             Bump(checkCounts, "queued-toggle:drop-on-tab-switch");
             Invoke(window, "ToggleTextMode");
-            tabs.SelectedIndex = 1;
+            Invoke(window, "SelectTabForSwitch", tabB, null);
             DrainBackgroundOperations(window, 5000);
 
             bool plainBAfter = Prop<bool>(window, "PlainText");
@@ -266,7 +268,7 @@ internal static class ModeSwitchAbuseProbe {
             Set(window, "fileOpenLayoutReady", false);
             System.Threading.Tasks.Task abortTask = (System.Threading.Tasks.Task)Invoke(
                 window, "ConvertTextModeAsync", System.Threading.CancellationToken.None, (bool?)false, (bool?)true);
-            tabs.SelectedIndex = 1;
+            Invoke(window, "SelectTabForSwitch", tabB, null);
             var abortWait = Stopwatch.StartNew();
             while (!abortTask.IsCompleted && abortWait.ElapsedMilliseconds < 8000) {
                 System.Threading.Thread.Sleep(20);
@@ -369,8 +371,8 @@ internal static class ModeSwitchAbuseProbe {
             Set(window, "fileOpenLayoutReady", false);
             System.Threading.Tasks.Task bounceTask = (System.Threading.Tasks.Task)Invoke(
                 window, "ConvertTextModeAsync", System.Threading.CancellationToken.None, (bool?)true, (bool?)false);
-            tabs.SelectedIndex = 1;
-            tabs.SelectedIndex = 0;
+            Invoke(window, "SelectTabForSwitch", tabB, null);
+            Invoke(window, "SelectTabForSwitch", tabA, null);
             var bounceWait = Stopwatch.StartNew();
             while (!bounceTask.IsCompleted && bounceWait.ElapsedMilliseconds < 8000) {
                 System.Threading.Thread.Sleep(20);
@@ -381,8 +383,8 @@ internal static class ModeSwitchAbuseProbe {
             Invoke(window, "CompleteFileOpenUnlock", new object[] { null });
             Pump();
             Invoke(window, "ToggleTextMode");
-            tabs.SelectedIndex = 1;
-            tabs.SelectedIndex = 0;
+            Invoke(window, "SelectTabForSwitch", tabB, null);
+            Invoke(window, "SelectTabForSwitch", tabA, null);
             DrainBackgroundOperations(window, 8000);
             bool stayedMdAfterBounce = !Prop<bool>(window, "PlainText") && String.Equals(DocText(window), largeText, StringComparison.Ordinal);
             bool editAfterBounce = Field<bool>(window, "editing") && previewBox.IsChecked != true;
@@ -506,6 +508,7 @@ internal static class ModeSwitchAbuseProbe {
                 ctx.Kind = "txt";
                 ctx.Label = currentAction;
                 SnapshotPre(window, ctx);
+                string documentNewline = Field<string>(window, "documentNewline");
                 Invoke(window, "ToggleTextMode");
                 Pump();
                 Invoke(window, "FlushDocumentChanges");
@@ -515,7 +518,8 @@ internal static class ModeSwitchAbuseProbe {
                 SnapshotPost(window, ctx);
                 int expected = ExpectedTxtCaret(ctx);
                 string tail = ctx.PostCaret >= 0 && ctx.PostCaret <= ctx.PostText.Length ? ctx.PostText.Substring(ctx.PostCaret) : "<oob>";
-                bool textMatch = String.Equals(ctx.PostText, Literal(ctx.PreText), StringComparison.Ordinal);
+                string expectedText = Canonical(Literal(ctx.PreText)).Replace("\n", documentNewline);
+                bool textMatch = String.Equals(ctx.PostText, expectedText, StringComparison.Ordinal);
                 bool caretMatch = ctx.PostCaret == expected && tail.StartsWith(expectedAfterCaret[i], StringComparison.Ordinal);
                 if (!textMatch || !caretMatch) {
                     Fail(ctx, "caret:txt:edge",
@@ -1281,7 +1285,7 @@ internal static class ModeSwitchAbuseProbe {
         SourceEditor source = Source(window);
         if (source == null || source.Document == null) return -1;
         if (!ctx.PrePlain) {
-            int plain = ExpectedPlainCaret(ctx.PreText, ctx.PreCaret);
+            int plain = ExpectedPlainCaret(ctx.PreText, ctx.PreCaret, ctx.PostText);
             int canonicalLength = Canonical(ctx.PostText).Length;
             if (plain > canonicalLength) plain = canonicalLength;
             return ActualSourceOffset(ctx.PostText, plain);
@@ -1347,10 +1351,23 @@ internal static class ModeSwitchAbuseProbe {
             " [" + OneLine(before) + "|" + OneLine(after) + "]";
     }
 
-    static int ExpectedPlainCaret(string markdown, int rawCaret) {
+    static int ExpectedPlainCaret(string markdown, int rawCaret, string postText = null) {
         if (markdown == null) markdown = "";
         rawCaret = Math.Max(0, Math.Min(rawCaret, markdown.Length));
+        if (rawCaret == 0) return 0;
+        if (rawCaret > 0 && rawCaret < markdown.Length && markdown[rawCaret - 1] == '\r' && markdown[rawCaret] == '\n') rawCaret++;
+        else if (rawCaret > 0 && rawCaret < markdown.Length && Char.IsHighSurrogate(markdown[rawCaret - 1]) && Char.IsLowSurrogate(markdown[rawCaret])) rawCaret--;
         int lineStart = rawCaret == 0 ? 0 : markdown.LastIndexOf('\n', rawCaret - 1) + 1;
+        if (rawCaret > lineStart) {
+            char sentinel = '\0';
+            for (int code = 0xE100; code <= 0xF8FF; code++) { char c = (char)code; if (markdown.IndexOf(c) < 0) { sentinel = c; break; } }
+            if (sentinel != '\0') {
+                string full = postText != null ? Canonical(postText) : Canonical(MarkdownPlainText.Convert(markdown));
+                string marked = Canonical(MarkdownPlainText.Convert(markdown.Insert(rawCaret, sentinel.ToString())));
+                int at = marked.IndexOf(sentinel);
+                if (at >= 0 && marked.Length == full.Length + 1 && marked.Remove(at, 1) == full) return at;
+            }
+        }
         int plainLineStart = lineStart == 0 ? 0 : Canonical(MarkdownPlainText.Convert(markdown.Substring(0, lineStart))).Length + 1;
         if (rawCaret == lineStart) return plainLineStart;
         return Math.Max(plainLineStart, Canonical(MarkdownPlainText.Convert(markdown.Substring(0, rawCaret))).Length);

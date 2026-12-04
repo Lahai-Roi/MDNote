@@ -68,6 +68,7 @@ internal static class DropProbe {
     static object Call(MainWindow window,string name,params object[] args){
         MethodInfo method=typeof(MainWindow).GetMethod(name,Members);
         if(method==null)throw new MissingMemberException("MainWindow method "+name);
+        if(method.GetParameters().Length!=(args==null?0:args.Length))throw new MissingMemberException("MainWindow method "+name+" takes "+method.GetParameters().Length+" parameters");
         return method.Invoke(window,args);
     }
     static SourceEditor Source(MainWindow window){return Field<SourceEditor>(window,"source");}
@@ -946,7 +947,7 @@ internal static class DropProbe {
             bool buttonInserted=(bool)Call(window,"InsertLiveImageFile",new object[]{buttonSource});
             Pump();
             string afterButton=editor.Document.Text;
-            Check(label+" the image button copies an outside file too",buttonInserted&&afterButton==beforeButton.Insert(caretButton,Markup("button",StagedRef("button.png")))&&File.Exists(buttonCopy)&&SameBytes(buttonSource,buttonCopy),"inserted="+buttonInserted+", inserted='"+Excerpt(InsertedText(beforeButton,afterButton))+"', copy="+File.Exists(buttonCopy));
+            Check(label+" the image button copies an outside file too",buttonInserted&&afterButton==beforeButton.Insert(caretButton+2,Markup("button",StagedRef("button.png")))&&File.Exists(buttonCopy)&&SameBytes(buttonSource,buttonCopy),"inserted="+buttonInserted+" at="+InsertStart(beforeButton,afterButton)+" want="+(caretButton+2)+" line6='"+Excerpt(LineText(editor,6))+"', inserted='"+Excerpt(InsertedText(beforeButton,afterButton))+"', copy="+File.Exists(buttonCopy));
             Call(window,"Undo");Pump();
             if(editor.Document.Text!=beforeButton)ResetEditor(window,BaseText);
             /* A different picture with the same name takes -2. */
@@ -1384,7 +1385,7 @@ internal static class DropProbe {
         var previousContext=System.Threading.SynchronizationContext.Current;
         System.Threading.SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(Dispatcher.CurrentDispatcher));
         try{
-            var restore=(System.Threading.Tasks.Task)Call(window,"RestoreRecovery",listed);
+            var restore=(System.Threading.Tasks.Task)Call(window,"RestoreRecovery",listed,false);
             var watch=Stopwatch.StartNew();
             while(!restore.IsCompleted&&watch.ElapsedMilliseconds<10000){Dispatcher.CurrentDispatcher.Invoke(DispatcherPriority.Background,new Action(delegate{}));System.Threading.Thread.Sleep(1);}
             restore.GetAwaiter().GetResult();

@@ -54,6 +54,8 @@ internal static class ImeGeometryProbe {
             RunReattach("R1 reattach lazy quote","> 인용 첫 줄\n이어진 줄\n",Offset("> 인용 첫 줄\n이어진 줄\n","이어진"),"가");
             RunReattach("R2 reattach setext","제목 줄\n===\n",0,"가");
             RunHeadingMarkBody();
+            RunTableCharacterPositions();
+            RunInlineStartCompositionFont();
         }catch(Exception ex){Check("exception",false,ex.ToString().Replace('\r',' ').Replace('\n',' '));}
         finally{Program.IsSelfTest=oldSelfTest;ProbeDefaults.Live=oldLive;SourceEditor.KoreanLayoutOverride=null;}
         File.WriteAllText(Path.Combine(outFolder,"ime-geometry-probe.txt"),report.ToString(),new UTF8Encoding(false));
@@ -217,6 +219,114 @@ internal static class ImeGeometryProbe {
             if(session!=null)session.Dispose();
             window.Close();
         }
+    }
+
+    static void RunTableCharacterPositions(){
+        const string name="R2-12 table composition character position";
+        const string sample="| Left | Right |\n| --- | --- |\n| prefix | text |\n";
+        string composition=new string('あ',96);
+        var editor=new SourceEditor {FontFamily=new FontFamily("Malgun Gothic"),FontSize=16,WordWrap=true};
+        var window=new Window {Content=editor,Width=440,Height=480,ShowInTaskbar=false,ShowActivated=false,Left=-20000,Top=-20000};
+        MarkdownLivePreview.Session session=null;
+        try{
+            window.Show();Pump();
+            session=MarkdownLivePreview.Attach(editor,Settings(true));
+            editor.Text=sample;editor.Select(Offset(sample,"prefix")+2,0);PumpAll();
+            var inline=typeof(SourceEditor).GetMethod("SetImeInline",Members,null,new Type[]{typeof(string)},null);
+            inline.Invoke(editor,new object[]{composition});PumpAll();
+            session.View.EnsureVisualLines();
+            var line=editor.Document.GetLineByNumber(3);var info=session.Info(line);var row=info.Row;
+            if(row==null||row.Texts==null||row.Texts.Length==0||row.Texts[0]==null||row.Texts[0].ImeLength!=composition.Length
+                ||row.Slices==null||row.Slices.Length==0||row.Slices[0]==null||row.Slices[0].Count<2){
+                Check(name+" setup",false,"the cell must draw a wrapped composition");return;
+            }
+            var drawn=row.Texts[0];int boundary=-1;
+            foreach(var slice in row.Slices[0]){
+                int pos=slice.Start-drawn.ImeStart;
+                if(pos>1&&pos<drawn.ImeLength){boundary=pos;break;}
+            }
+            if(boundary<0){Check(name+" setup",false,"no wrap boundary inside the composition");return;}
+            Rect start=Rect.Empty,next=Rect.Empty,previous=Rect.Empty,wrapped=Rect.Empty;
+            bool measured=session.CompositionCharacterRect(0,out start)&&session.CompositionCharacterRect(1,out next)
+                &&session.CompositionCharacterRect(boundary-1,out previous)&&session.CompositionCharacterRect(boundary,out wrapped);
+            Check(name+" advances on the same row",measured&&next.X>start.X&&Math.Abs(next.Y-start.Y)<0.1,"start="+start+", next="+next);
+            double x,rowTop,rowBottom;
+            bool expected=session.CellGeometry(line,0,drawn.ImeStart+boundary,false,out x,out rowTop,out rowBottom);
+            Check(name+" moves to the next row at a wrap boundary",measured&&expected&&wrapped.Y>previous.Y&&Math.Abs(wrapped.X-x)<=1&&wrapped.Y>=rowTop-1&&wrapped.Bottom<=rowBottom+1,
+                "before="+previous+", boundary="+wrapped+", expected x="+N(x)+" row="+N(rowTop)+".."+N(rowBottom));
+            Rect below=Rect.Empty,end=Rect.Empty,above=Rect.Empty;
+            bool clamps=session.CompositionCharacterRect(-1,out below)&&session.CompositionCharacterRect(drawn.ImeLength,out end)&&session.CompositionCharacterRect(Int32.MaxValue,out above);
+            Check(name+" clamps to the composition limits",measured&&clamps&&below==start&&above==end,"below="+below+", end="+end+", above="+above);
+            // The native query can arrive before layout publishes the redrawn row.
+            session.View.Redraw(line);
+            bool pendingLayout=!session.View.VisualLinesValid;
+            Rect deferred,immediate;
+            bool passive=session.CompositionCharacterRect(boundary,out deferred);
+            bool synchronous=session.CompositionCharacterRect(boundary,out immediate,true);
+            Check("R3-06 character position before table layout is published",measured&&pendingLayout&&!passive&&synchronous&&
+                Math.Abs(immediate.X-wrapped.X)<=1&&Math.Abs(immediate.Y-wrapped.Y)<=1,
+                "layout pending="+pendingLayout+", passive="+passive+", immediate="+immediate+", laid out="+wrapped);
+            // The cell geometry above runs with any keyboard layout. Test the ja/zh routing too when that layout is active.
+            bool japaneseOrChinese=!SourceEditor.KoreanLayout()&&(bool)typeof(SourceEditor).GetMethod("CjkLayout",Members).Invoke(null,null);
+            if(japaneseOrChinese&&measured){
+                var source=PresentationSource.FromVisual(editor) as HwndSource;
+                ImeScreenPoint at,docTop,docBottom;int height;bool saved;
+                session.View.Redraw(line);
+                bool unpublished=!session.View.VisualLinesValid;
+                bool answered=editor.ImeCharPositionClient(source,boundary,out at,out height,out docTop,out docBottom,out saved);
+                Point want=source==null?new Point(Double.NaN,Double.NaN):Dev(editor,source,wrapped.X,wrapped.Y);
+                Check(name+" client answer forwards the requested character before layout",unpublished&&answered&&!saved&&height>0&&Math.Abs(at.X-want.X)<=1&&Math.Abs(at.Y-want.Y)<=1,
+                    "client="+at.X+","+at.Y+", expected="+want);
+            }else if(!japaneseOrChinese)Info("  R2-12 client routing requires an active Japanese or Chinese layout in the VM.");
+        }finally{
+            if(session!=null)session.Dispose();
+            window.Close();
+        }
+    }
+
+    static void RunInlineStartCompositionFont(){
+        const string sample="before <span style=\"font-size:32px\">text</span> after";
+        var editor=new SourceEditor {FontFamily=new FontFamily("Malgun Gothic"),FontSize=16,WordWrap=true};
+        var window=new Window {Content=editor,Width=600,Height=350,ShowInTaskbar=false,ShowActivated=false,Left=-20000,Top=-20000};
+        MarkdownLivePreview.Session session=null;
+        try{
+            window.Show();Pump();session=MarkdownLivePreview.Attach(editor,Settings(true));
+            int start=Offset(sample,"text");
+            editor.Text=sample;editor.Select(start,0);PumpAll();
+            var view=editor.TextArea.TextView;view.EnsureVisualLines();
+            var line=view.GetVisualLine(1);double visibleSize=0;Typeface visibleFace=null;
+            if(line!=null)foreach(var element in line.Elements)
+                if(element is VisualLineText&&element.RelativeTextOffset==start){visibleSize=element.TextRunProperties.FontRenderingEmSize;visibleFace=element.TextRunProperties.Typeface;break;}
+            CheckInlineGeometry(editor,line,visibleSize,visibleFace,"before composition");
+            var result=typeof(SourceEditor).GetMethod("CompositionFont",Members).Invoke(editor,null);
+            int height=(int)result.GetType().GetField("lfHeight",Members).GetValue(result);
+            int expected=-(int)Math.Round(visibleSize*VisualTreeHelper.GetDpi(editor).DpiScaleY);
+            var inline=typeof(SourceEditor).GetMethod("SetImeInline",Members,null,new Type[]{typeof(string)},null);
+            inline.Invoke(editor,new object[]{"あ"});PumpAll();
+            var composed=view.GetVisualLine(1);double drawnSize=0;Typeface drawnFace=null;
+            if(composed!=null)foreach(var element in composed.Elements){
+                var ime=element as ImeInlineElement;
+                if(ime!=null&&ime.BuiltOffset==start){drawnSize=ime.DrawnEm;drawnFace=ime.DrawnFace;break;}
+            }
+            CheckInlineGeometry(editor,composed,drawnSize,drawnFace,"during composition");
+            Check("R2-12 composition font at the start of a hidden inline span",visibleSize>editor.FontSize&&height==expected&&drawnSize==visibleSize,
+                "visible size="+N(visibleSize)+", drawn size="+N(drawnSize)+", native height="+height+", expected="+expected);
+        }finally{
+            if(session!=null)session.Dispose();
+            window.Close();
+        }
+    }
+
+    static void CheckInlineGeometry(SourceEditor editor,VisualLine line,double expectedSize,Typeface expectedFace,string stage){
+        double size;Typeface face;Point point=LiveCompositionGeometry.Position(editor,out size,out face);
+        double top=Double.NaN;
+        if(line!=null&&expectedFace!=null&&expectedSize>0){
+            double baseline=line.GetTextLineVisualYPosition(line.TextLines[0],VisualYPosition.Baseline);
+            top=baseline-LiveCompositionGeometry.Metric(expectedFace,expectedSize).Baseline-editor.TextArea.TextView.VerticalOffset;
+        }
+        Check("R3-07 form font and baseline at a hidden inline opening "+stage,expectedSize>editor.FontSize&&
+            size==expectedSize&&Object.Equals(face,expectedFace)&&Math.Abs(point.Y-top)<=0.5,
+            "size="+N(size)+" / "+N(expectedSize)+", y="+N(point.Y)+" / "+N(top));
     }
 
     // A composition is drawn, then the live preview is attached again (what a view / mode switch does: its lead generators are inserted at the list start, ahead of ours)

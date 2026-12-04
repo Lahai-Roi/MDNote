@@ -78,6 +78,50 @@ static class SearchRegexProbe {
         }catch(Exception ex){Fail("exception-"+mode,ex.GetType().Name+": "+ex.Message.Replace("\r","").Replace("\n","\\n")+" @ "+Flat(ex.StackTrace));}
         finally{CloseWindow(window);}
     }
+    static void RunVisibleReplaceEdgeCases(MainWindow window){
+        bool basic=mode=="basic";
+        string[] markers={"**","*","~~"};
+        for(int i=0;i<markers.Length;i++){
+            string m=markers[i];
+            string seed="P "+m+"edge mid edge"+m+" Q";
+            Open(window,seed,true);
+            Query(window,"edge(?="+(basic?" Q":Rx.Regex.Escape(m)+" Q")+")",true,true);
+            Replacement(window," new ");
+            Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+            string one=basic?"P "+m+"edge mid  new"+m+"  Q":"P "+m+"edge mid  new "+m+" Q";
+            Check("r5-16-edge-one-"+i,DocText(window)==one,"got=["+DocText(window)+"]");
+
+            Open(window,seed,true);
+            Query(window,"edge",false,true);Replacement(window," new ");
+            Invoke(window,"ReplaceAll");Pump();Invoke(window,"FlushDocumentChanges");
+            string allEdges=basic?"P  "+m+"new  mid  new"+m+"  Q":"P "+m+" new  mid  new "+m+" Q";
+            Check("r5-16-edge-all-"+i,DocText(window)==allEdges,"got=["+DocText(window)+"]");
+            Invoke(window,"Undo");Pump();Invoke(window,"FlushDocumentChanges");
+            Check("r5-16-edge-undo-"+i,DocText(window)==seed,"got=["+DocText(window)+"]");
+        }
+        Open(window,"**hello world**",true);
+        Query(window,"world",false,true);Replacement(window,"");
+        Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+        Check("r5-16-delete-edge",DocText(window)==(basic?"**hello** ":"**hello **"),"got=["+DocText(window)+"]");
+
+        if(basic){
+            Open(window,"**a b**",true);
+            Query(window," |b",true,true);Replacement(window,"");
+            Invoke(window,"ReplaceAll");Pump();Invoke(window,"FlushDocumentChanges");
+            Check("r5-16-moved-pending-match",DocText(window)=="**a**","got=["+DocText(window)+"]");
+
+            Open(window,"**foo** bar",true);
+            Query(window,"oo ba",false,true);Replacement(window,"Z ");
+            Invoke(window,"ReplaceAll");Pump();Invoke(window,"FlushDocumentChanges");
+            Check("r5-16-cross-closer",DocText(window)=="**fZ** r","got=["+DocText(window)+"]");
+
+            Open(window,"P **only** Q",true);
+            Query(window,"only",false,true);Replacement(window," ");
+            Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+            Check("r5-16-blanks-only",DocText(window)=="P   Q","got=["+DocText(window)+"]");
+        }
+    }
+
     static void RunCases(MainWindow window){
         // 1 simple regex find; the count and the selection are the regex match.
         Open(window,"Alpha beta\nbeta Gamma\nalpha alpha\nLine four",false);
@@ -151,6 +195,38 @@ static class SearchRegexProbe {
         Invoke(window,"ReplaceAll");Pump();Invoke(window,"FlushDocumentChanges");
         string after=DocText(window);
         Check("replace-table-cell-escapes-pipe",after.IndexOf("a\\|b",StringComparison.Ordinal)>=0&&after.IndexOf("| a\\|b | cd |",StringComparison.Ordinal)>=0,"doc=["+after.Replace("\n","\\n")+"]");
+        foreach(bool allMatches in new bool[]{false,true}){
+            foreach(string lineBreak in new string[]{"\n","\r\n","\r"}){
+                const string cellTable="| A | B | C |\n| --- | --- | --- |\n| 1 | 2 | 3 |";
+                Open(window,cellTable,true);
+                Query(window,"2",true,true);Replacement(window,"a"+lineBreak+"b");
+                Invoke(window,allMatches?"ReplaceAll":"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+                Check("r31-cell-newline-"+(allMatches?"all":"one")+"-"+lineBreak.Length+"-"+(int)lineBreak[0],
+                    DocText(window)==cellTable.Replace("2","a<br>b"),"got=["+DocText(window)+"]");
+            }
+        }
+        if(mode=="basic"){
+            const string r25Visible="| h | i |\n| --- | --- |\n| a a | b |";
+            foreach(bool allMatches in new bool[]{false,true}){
+                Open(window,r25Visible,true);
+                Query(window,"a",false,true);Replacement(window,"x|y");
+                Invoke(window,allMatches?"ReplaceAll":"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+                string expected=allMatches?"| h | i |\n| --- | --- |\n| x\\|y x\\|y | b |":"| h | i |\n| --- | --- |\n| x\\|y a | b |";
+                Check("r25-05-visible-cell-"+(allMatches?"all":"one"),DocText(window)==expected,"got=["+DocText(window)+"]");
+            }
+            Open(window,"| h | i |\n| --- | --- |\n| a\\|b | c |\n",true);
+            Query(window,@"(?=\|)",true,true);Replacement(window,"X");
+            Invoke(window,"ReplaceAll");Pump();Invoke(window,"FlushDocumentChanges");
+            Check("s5-03-zero-width-before-escaped-pipe",DocText(window).Contains(@"aX\|b"),DocText(window));
+            Open(window,"\\-dash\n\\#hash",true);
+            Query(window,"^",true,true);Replacement(window,"X");
+            Invoke(window,"ReplaceAll");Pump();Invoke(window,"FlushDocumentChanges");
+            Check("s5-03-zero-width-line-start-before-escape",DocText(window)=="X\\-dash\nX\\#hash",DocText(window));
+            Open(window,@"a\-b a\#b",true);
+            Query(window,@"\b(?=[-#])",true,true);Replacement(window,"X");
+            Invoke(window,"ReplaceAll");Pump();Invoke(window,"FlushDocumentChanges");
+            Check("s5-03-zero-width-word-boundary-before-escape",DocText(window)==@"aX\-b aX\#b",DocText(window));
+        }
         // 10 an invalid pattern: nothing found, nothing selected, nothing thrown, and a valid one clears it.
         Open(window,"Alpha beta\nbeta Gamma",true);
         Source(window).Select(3,0);
@@ -164,13 +240,20 @@ static class SearchRegexProbe {
         Query(window,"b.ta",true,true);
         Check("valid-clears-invalid",Count(window)==2&&QueryBox(window).ToolTip==null,"count="+Count(window)+" tooltip="+(QueryBox(window).ToolTip==null?"<none>":QueryBox(window).ToolTip.ToString()));
         // 11 a catastrophic pattern comes back inside the 2 s timeout and finds nothing.
-        Open(window,"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!",false);
+        const string slow="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!";
+        Open(window,slow,true);
         var watch=Stopwatch.StartNew();
         Query(window,"(a+)+$",true,true);
+        var timedOutMap=Field<MainWindow.SearchMap>(window,"searchCacheMap");
+        Replacement(window,"X");Invoke(window,"ReplaceOne");Invoke(window,"ReplaceAll");
+        bool refused=DocText(window)==slow&&!Field<Button>(window,"replaceOneButton").IsEnabled&&!Field<Button>(window,"replaceAllButton").IsEnabled;
         Find(window);
         watch.Stop();
-        bool timedOut=(bool)RequireField("searchRegexTimedOut").GetValue(window);
-        Check("catastrophic-returns",watch.ElapsedMilliseconds<9000&&Count(window)==0&&Source(window).SelectionLength==0&&timedOut,"elapsed="+watch.ElapsedMilliseconds+" ms, count="+Count(window)+", timedOut="+timedOut);
+        var retriedMap=Field<MainWindow.SearchMap>(window,"searchCacheMap");
+        bool timedOut=timedOutMap!=null&&timedOutMap.TimedOut&&retriedMap!=null&&retriedMap.TimedOut;
+        Check("r4-11-catastrophic-returns",watch.ElapsedMilliseconds<9000&&Count(window)<0&&CountText(window)!="0 / 0"&&Source(window).SelectionLength==0&&timedOut&&refused&&!Object.ReferenceEquals(timedOutMap,retriedMap),"elapsed="+watch.ElapsedMilliseconds+" ms, display="+CountText(window)+", timedOut="+timedOut+", refused="+refused);
+        Query(window,"!",true,true);
+        Check("r4-11-new-query-clears-timeout",Count(window)==1&&Field<Button>(window,"replaceOneButton").IsEnabled,"display="+CountText(window));
         // 12 the option off: "." is only a dot; on, it is any character.
         Open(window,"abc a.c",false);
         Query(window,"a.c",false,true);
@@ -239,6 +322,11 @@ static class SearchRegexProbe {
         Query(window,"^",true,true);Replacement(window,"X");
         Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
         Check("zero-width-replace-one",DocText(window)=="Xab","doc=["+DocText(window).Replace("\n","\\n")+"]");
+        Open(window,"TODO one\nTODO two",true);
+        Query(window,"(?=TODO)",true,true);Replacement(window,"X");
+        Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+        Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+        Check("R43-05 zero-width lookahead replace-one advances to next match",DocText(window)=="XTODO one\nXTODO two","doc=["+DocText(window).Replace("\n","\\n")+"]");
         /* Protected structure stays out of reach on the basic surface (it draws no delimiter row or setext
            underline, and the pipes of a row are its cell edges): the folded rows and the places outside a row's
            pipes are skipped, the rest is written. The live surface searches the raw source, which has no such
@@ -310,13 +398,193 @@ static class SearchRegexProbe {
         Find(window);settled=WaitForCount(window);
         Check("large-find",Selected(window)=="foo"&&Source(window).SelectionStart==bigText.IndexOf("foo",StringComparison.Ordinal),"selected=["+Selected(window)+"] at "+Source(window).SelectionStart+" "+CountText(window));
         Replacement(window,"bar-$0");
-        Invoke(window,"ReplaceAll");Pump();Invoke(window,"FlushDocumentChanges");
+        Invoke(window,"ReplaceAll");
+        bool expanding=Field<object>(window,"replaceExpansion")!=null&&DocText(window)==bigText&&!Field<Button>(window,"replaceAllButton").IsEnabled;
+        bool expansionFinished=WaitForExpansion(window);
+        Invoke(window,"FlushDocumentChanges");
         string replaced=DocText(window);
+        Check("r4-10-large-replace-all-async",expanding&&expansionFinished,"pending="+expanding+" finished="+expansionFinished);
         Check("large-replace-all",replaced.StartsWith("line 0 bar-foo\nline 1 bar-foo\n",StringComparison.Ordinal)&&replaced.Length==bigText.Length+4000*4,"len="+replaced.Length+" expected="+(bigText.Length+4000*4)+" start=["+Short(replaced).Replace("\n","\\n")+"]");
         Invoke(window,"Undo");Pump();Invoke(window,"FlushDocumentChanges");
         Check("large-replace-all-one-undo",DocText(window)==bigText,"after one undo len="+DocText(window).Length+" expected="+bigText.Length);
         Query(window,"",false,true);
         RunG2aCases(window);
+        LongMatchHighlight(window);
+        RoundThreeSearch(window);
+        RoundFourSearch(window);
+    }
+
+    static void RoundFourSearch(MainWindow window){
+        const string table="| A | B |\n| --- | --- |\n| one | two |";
+        if(mode=="live"){
+            Open(window,table,true);
+            // Test only the protected match so ReplaceOne cannot pick a different match near the caret.
+            Query(window,"^(?=\\| A)",true,true);Replacement(window,"X");
+            Invoke(window,"ReplaceOne");
+            bool oneRefused=DocText(window)==table;
+            Query(window,"^(?=\\| A)|(?<=B)(?= )",true,true);Replacement(window,"X");
+            Invoke(window,"ReplaceAll");Pump();Invoke(window,"FlushDocumentChanges");
+            Check("s4-04-zero-width-table-boundary",oneRefused&&DocText(window)==table.Replace("B |","BX |"),"one refused="+oneRefused+", doc="+DocText(window));
+            Open(window,table,true);
+            var preview=Field<CheckBox>(window,"preview");
+            try{
+                preview.IsChecked=true;Pump();
+                Query(window,"^(?=\\| A)",true,true);Replacement(window,"X");
+                Invoke(window,"ReplaceAll");Pump();Invoke(window,"FlushDocumentChanges");
+                Check("s4-04-source-view-unrestricted",DocText(window)=="X"+table,"doc="+DocText(window));
+            }finally{preview.IsChecked=false;Pump();}
+        }
+        var body=new StringBuilder();
+        for(int i=0;i<2500;i++)body.Append("row **alpha** beta\n");
+        string original=body.ToString();
+        Open(window,original,true);
+        if(mode=="basic"){
+            QueryBox(window).Text="row alpha";
+            bool literalPending=Count(window)<0;
+            Find(window);
+            bool literal=WaitForCount(window)&&Count(window)==2500&&Source(window).SelectionStart==0;
+            var literalMap=Field<MainWindow.SearchMap>(window,"parallelSearchMap");
+            window.SetMode(false);Pump();
+            Query(window,"row\\s+alpha",true,true);
+            bool reading=WaitForCount(window)&&Count(window)==2500;
+            var readingMap=Field<MainWindow.SearchMap>(window,"parallelSearchMap");
+            Check("s4-02-large-basic-and-reading-projection",literalPending&&literal&&reading&&literalMap!=null&&literalMap.SourceOffsets!=null&&readingMap!=null&&readingMap.SourceOffsets!=null,"literal pending="+literalPending+", count="+CountText(window));
+            window.SetMode(true);Pump();
+        }
+        Query(window,"(alpha)",true,true);
+        bool ready=WaitForCount(window)&&Count(window)==2500;
+        int last=original.LastIndexOf("alpha",StringComparison.Ordinal);
+        Source(window).Select(last,5);
+        Replacement(window,"[$1]");Invoke(window,"ReplaceOne");
+        bool pending=Field<object>(window,"replaceExpansion")!=null&&DocText(window)==original;
+        bool done=WaitForExpansion(window);
+        Check("s4-05-large-replace-one-late-match",ready&&pending&&done&&DocText(window)==original.Insert(last+5,"]").Insert(last,"["),"ready="+ready+", pending="+pending+", done="+done);
+        Open(window,original,true);Query(window,"(alpha)",true,true);WaitForCount(window);
+        Replacement(window,"[$1]");Invoke(window,"ReplaceAll");
+        bool stalePending=Field<object>(window,"replaceExpansion")!=null;
+        Source(window).Document.Insert(0,"edit ");Pump(400);WaitForCount(window);
+        Check("s4-05-discards-stale-replacement",stalePending&&DocText(window)=="edit "+original,"pending="+stalePending);
+    }
+
+    static void RoundThreeSearch(MainWindow window){
+        foreach(string newline in new string[]{"\n","\r\n","\r"}){
+            Open(window,"abc"+newline+"abc",true);
+            Query(window,"(a)bc",true,true);Replacement(window,"$10/$1");
+            Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+            bool one=DocText(window)=="$10/a"+newline+"abc";
+            Invoke(window,"ReplaceAll");Pump();Invoke(window,"FlushDocumentChanges");
+            Check("r3-14-numbered-group-parity",one&&DocText(window)=="$10/a"+newline+"$10/a","one="+one+" doc="+DocText(window));
+            Open(window,"abc"+newline+"end",true);
+            Query(window,"(?<10>a)bc",true,true);Replacement(window,"$10");
+            Invoke(window,"ReplaceAll");Pump();Invoke(window,"FlushDocumentChanges");
+            Check("r3-14-existing-sparse-group",DocText(window)=="a"+newline+"end","doc="+DocText(window));
+        }
+
+        var body=new StringBuilder();
+        for(int i=0;i<5200;i++)body.Append("row alpha beta\n");
+        string original=body.ToString();
+        Open(window,original,true);
+        RegexBox(window).IsChecked=true;
+        Replacement(window,"Z");
+        Button oneButton=Field<Button>(window,"replaceOneButton"),allButton=Field<Button>(window,"replaceAllButton");
+        QueryBox(window).Text="alpha"; // No dispatcher pump: the new snapshot result cannot be ready.
+        bool pending=Count(window)<0&&!oneButton.IsEnabled&&!allButton.IsEnabled;
+        bool enter=RaiseReplaceKey(window,System.Windows.Input.Key.Enter,System.Windows.Input.ModifierKeys.None);
+        bool altA=RaiseReplaceKey(window,System.Windows.Input.Key.A,System.Windows.Input.ModifierKeys.Alt);
+        Check("s3-04-keys-share-pending-gate",pending&&enter&&altA&&DocText(window)==original,"pending="+pending+" handled="+enter+"/"+altA);
+        bool settled=WaitForCount(window);
+        Invoke(window,"RefreshSearchForView");
+        bool ready=oneButton.IsEnabled&&allButton.IsEnabled;
+        RequireField("documentOperationBusy").SetValue(window,true);
+        Invoke(window,"RefreshReplaceButtonState");
+        bool disabled=!oneButton.IsEnabled&&!allButton.IsEnabled;
+        RequireField("documentOperationBusy").SetValue(window,false);
+        Invoke(window,"RefreshReplaceButtonState");
+        Check("r3-04-refresh-keeps-large-result",settled&&Count(window)==5200&&ready&&disabled&&oneButton.IsEnabled&&allButton.IsEnabled,"count="+Count(window)+" ready="+ready+" busy disabled="+disabled);
+        var editor=Source(window);
+        var highlight=Field<SearchHighlight>(window,"sourceHighlight");
+        editor.ScrollToLine(5050);window.UpdateLayout();Pump();
+        var view=editor.TextArea.TextView;
+        view.EnsureVisualLines();
+        int first=view.VisualLines.Count==0?0:view.VisualLines[0].FirstDocumentLine.LineNumber;
+        int rectangles=highlight==null?0:highlight.GeometryCount;
+        Check("r3-20-s3-08-scroll-past-4000",first>4000&&rectangles>0&&Count(window)==5200&&highlight.SourceStart<0,"first="+first+" rectangles="+rectangles);
+        editor.Document.Insert(editor.Document.TextLength,"row alpha\n");
+        bool staleDisabled=!oneButton.IsEnabled&&!allButton.IsEnabled;
+        bool staleKey=RaiseReplaceKey(window,System.Windows.Input.Key.A,System.Windows.Input.ModifierKeys.Alt);
+        Check("s3-04-keys-refuse-stale-version",staleDisabled&&staleKey&&DocText(window)==original+"row alpha\n","disabled="+staleDisabled+" handled="+staleKey);
+
+        // The small path retains immediate results but has a much shorter per-engine-call limit.
+        Open(window,"small",false);
+        var regex=window.SearchRegex(".",Rx.RegexOptions.None);
+        Check("r3-21-short-ui-regex-timeout",regex!=null&&regex.MatchTimeout<TimeSpan.FromSeconds(1),"timeout="+(regex==null?"missing":regex.MatchTimeout.ToString()));
+        var starts=new List<int>();var lengths=new List<int>();
+        bool deadline=false;
+        try{Invoke(window,"ScanRegex",regex,"small",starts,lengths,System.Threading.CancellationToken.None,0);}
+        catch(TargetInvocationException ex){deadline=ex.InnerException is Rx.RegexMatchTimeoutException;}
+        Check("r3-21-scan-deadline",deadline&&starts.Count==0&&lengths.Count==0,"deadline="+deadline+" starts="+starts.Count);
+        // This is a new regex request on both surfaces, including the hidden-marker projection.
+        Open(window,original,false);
+        RegexBox(window).IsChecked=true;
+        QueryBox(window).Text="(?<=row )alpha";
+        bool background=Count(window)<0;
+        bool resolved=WaitForCount(window);
+        Check("r3-21-large-regex-off-ui",background&&resolved&&Count(window)==5200,"background="+background+" count="+Count(window));
+
+        if(mode=="live"){
+            foreach(bool wrap in new bool[]{true,false}){
+                const int interior=12000;
+                Open(window,new String('a',interior)+"needle"+new String('b',9000),false);
+                Invoke(window,"SetWrap",wrap);Pump();
+                editor=Source(window);
+                Query(window,"(?=needle)",true,true);Find(window);
+                bool inside=editor.SelectionLength==0&&editor.CaretOffset==interior&&LongLineWindow.IsRealOffset(editor,interior)&&LongLineWindow.Reveal(editor,interior,0);
+                Query(window,"\\z",true,true);Find(window);
+                int end=editor.Document.TextLength;
+                bool eof=editor.SelectionLength==0&&editor.CaretOffset==end&&LongLineWindow.Reveal(editor,end,0)&&LongLineWindow.IsRealOffset(editor,end-1);
+                Check("r3-11-zero-width-long-line",inside&&eof,"wrap="+wrap+" inside="+inside+" EOF="+eof);
+            }
+        }
+    }
+
+    static bool RaiseReplaceKey(MainWindow window,System.Windows.Input.Key key,System.Windows.Input.ModifierKeys modifiers){
+        TextBox box=Field<TextBox>(window,"replacement");
+        var presentation=PresentationSource.FromVisual(box);if(presentation==null)return false;
+        var args=new System.Windows.Input.KeyEventArgs(System.Windows.Input.Keyboard.PrimaryDevice,presentation,0,key){RoutedEvent=System.Windows.Input.Keyboard.KeyDownEvent};
+        var previous=MainWindow.ShortcutModifiersProbe;MainWindow.ShortcutModifiersProbe=modifiers;
+        try{box.RaiseEvent(args);return args.Handled;}finally{MainWindow.ShortcutModifiersProbe=previous;}
+    }
+
+    static void LongMatchHighlight(MainWindow window){
+        var body=new StringBuilder();
+        string row="viewport sample "+new String('x',48);
+        for(int i=0;i<5000;i++){if(i>0)body.Append('\n');body.Append(row);}
+        Open(window,body.ToString(),false);
+        Query(window,"(?s).+",true,true);
+        bool settled=WaitForCount(window);
+        var editor=Source(window);
+        var highlight=Field<SearchHighlight>(window,"sourceHighlight");
+        if(highlight==null){Check("r2-07-highlight-present",false,"no adorner");return;}
+        CheckLongMatchHighlight(window,editor,highlight,false,settled);
+        Find(window);settled=WaitForCount(window);
+        CheckLongMatchHighlight(window,editor,highlight,true,settled);
+        Query(window,"",false,true);
+    }
+    static void CheckLongMatchHighlight(MainWindow window,SourceEditor editor,SearchHighlight highlight,bool current,bool settled){
+        editor.ScrollToLine(2500);window.UpdateLayout();Pump();
+        var view=editor.TextArea.TextView;
+        view.EnsureVisualLines();
+        int first=0,visible=0;
+        foreach(var visual in view.VisualLines){
+            var line=visual.FirstDocumentLine;
+            if(first==0)first=line.LineNumber;
+            visible+=line.TotalLength;
+        }
+        highlight.Reposition();
+        bool expectedMatch=current?highlight.SourceStart==0&&highlight.SourceLength>300000:highlight.SourceStart<0&&highlight.ExtraCount==1;
+        Check("r2-07-viewport-"+(current?"current":"extra"),settled&&Count(window)==1&&expectedMatch&&first>1000&&
+            highlight.GeometryCount>0&&highlight.MeasuredCharacters>0&&highlight.MeasuredCharacters<=visible&&visible<10000,
+            "first="+first+" visible chars="+visible+" measured="+highlight.MeasuredCharacters+" geometry="+highlight.GeometryCount+" expected match="+expectedMatch);
     }
 
     // ---------------------------------------------------------------- raw LF view and line-table mapping
@@ -458,6 +726,11 @@ static class SearchRegexProbe {
         }
         return false;
     }
+    static bool WaitForExpansion(MainWindow window){
+        var watch=Stopwatch.StartNew();
+        while(Field<object>(window,"replaceExpansion")!=null&&watch.ElapsedMilliseconds<15000)Pump(50);
+        return Field<object>(window,"replaceExpansion")==null;
+    }
     static string Selected(MainWindow window){return Source(window).SelectedText;}
     static string DocText(MainWindow window){SourceEditor source=Source(window);return source==null||source.Document==null?"":source.Document.Text;}
     static SourceEditor Source(MainWindow window){return Field<SourceEditor>(window,"source");}
@@ -500,9 +773,9 @@ static class SearchRegexProbe {
             for(int i=0;i<140;i++)repl.Append(token);
             string s7Doc=new String('a',250000);
             Open(window,s7Doc,true);
-            Query(window,"a(?<"+groupName+">b)?",true,true);
+            Query(window,"a(?<"+groupName+">b)?",true,true);WaitForCount(window);
             Replacement(window,repl.ToString());
-            Invoke(window,"ReplaceAll");Pump();Invoke(window,"FlushDocumentChanges");
+            Invoke(window,"ReplaceAll");WaitForExpansion(window);Invoke(window,"FlushDocumentChanges");
             Check("s7-shrinking-regex-overflow",DocText(window).Length==0,"len="+DocText(window).Length);
             Invoke(window,"Undo");Pump();Invoke(window,"FlushDocumentChanges");
             Check("s7-shrinking-regex-undo",DocText(window).Length==250000,"len="+DocText(window).Length);
@@ -610,6 +883,22 @@ static class SearchRegexProbe {
         FieldInfo lastFenceField=typeof(MarkdownLivePreview.Session).GetField("lastFenceCheckedEvent",Members);
         object leftoverFence=session==null||lastFenceField==null?null:lastFenceField.GetValue(session);
         Check("k15-fence-delete-state",DocText(window)=="```\nb\n```\n"&&leftoverFence==null,"text=["+DocText(window).Replace("\n","|")+"] leftover="+(leftoverFence!=null));
+        if(mode=="basic"){
+            Open(window,"Title\n```\nX=\n```\nEnd",false);
+            ed.Select(5,6);Pump();
+            System.Windows.Documents.EditingCommands.Delete.Execute(null,ed.TextArea);Pump();Invoke(window,"FlushDocumentChanges");
+            Check("fb18r16-fence-delete-merge",DocText(window)=="Title=\nEnd","text=["+DocText(window).Replace("\n","|")+"]");
+            Open(window,"Title\n```\nX===\n```",false);
+            ed.Select(6,5);Pump();
+            System.Windows.Documents.EditingCommands.Delete.Execute(null,ed.TextArea);Pump();Invoke(window,"FlushDocumentChanges");
+            Check("fb18r16-fence-delete-guard-equals",DocText(window)=="Title\n\n===","text=["+DocText(window).Replace("\n","|")+"]");
+        }
+        var fb16OutlineStyle=(System.Windows.Style)Invoke(window,"OutlineHeadingRowStyle");
+        var fb16Parent=new System.Windows.Controls.TreeViewItem { Style=fb16OutlineStyle };
+        var fb16Child=new System.Windows.Controls.TreeViewItem { Style=fb16OutlineStyle };
+        fb16Parent.Items.Add(fb16Child);
+        fb16Parent.SetValue(OutlineHighlight.IsCurrentProperty,true);
+        Check("fb18r16-outline-child-weight",fb16Parent.FontWeight==System.Windows.FontWeights.SemiBold&&fb16Child.FontWeight==System.Windows.FontWeights.Normal,"parent="+fb16Parent.FontWeight+" child="+fb16Child.FontWeight);
         // K18: PreviewKeyDown triggers LinkModifierChanged
         Open(window,"[link](https://example.com)",false);
         bool k18Checked=false;
@@ -662,8 +951,9 @@ static class SearchRegexProbe {
             Invoke(window,"ReplaceAll");Pump();Invoke(window,"FlushDocumentChanges");
             Check("r6-4-u-cross-closer-text",DocText(window)=="<u>fZ</u>r","got=["+DocText(window)+"]");
         }
+        RunVisibleReplaceEdgeCases(window);
         // R6-#5: zero-width ^ / $ protects alert head, [TOC], standalone image, while image + visible text still allows ^/$
-        string r6s5Doc="> [!NOTE]\n> alert body\n[TOC]\n![alt](img.png)\n![icon](a.png) text";
+        string r6s5Doc="[TOC]\n> [!NOTE]\n> alert body\n![alt](img.png)\n![icon](a.png) text";
         Open(window,r6s5Doc,true);
         ed.Select(r6s5Doc.IndexOf("text",StringComparison.Ordinal),0);Pump();
         Query(window,"^",true,true);Replacement(window,"X");
@@ -964,7 +1254,7 @@ static class SearchRegexProbe {
         Find(window);crlfSettled=WaitForCount(window);
         Check("r9-large-crlf-find",Selected(window)=="foo"&&Source(window).SelectionStart==bigCrlfText.IndexOf("foo",StringComparison.Ordinal),"selected=["+Selected(window)+"] at "+Source(window).SelectionStart);
         Replacement(window,"bar-$0");
-        Invoke(window,"ReplaceAll");Pump();Invoke(window,"FlushDocumentChanges");
+        Invoke(window,"ReplaceAll");WaitForExpansion(window);Invoke(window,"FlushDocumentChanges");
         string crlfReplaced=DocText(window);
         Check("r9-large-crlf-replace-all",crlfReplaced.StartsWith("line 0 bar-foo\r\nline 1 bar-foo\r\n",StringComparison.Ordinal)&&crlfReplaced.Length==bigCrlfText.Length+4000*4,"len="+crlfReplaced.Length+" expected="+(bigCrlfText.Length+4000*4));
         Invoke(window,"Undo");Pump();Invoke(window,"FlushDocumentChanges");
@@ -993,6 +1283,16 @@ static class SearchRegexProbe {
             Query(window,"(?<brk>\\n)",true,true);Replacement(window,"${brk}X");
             Invoke(window,"ReplaceAll");Pump();Invoke(window,"FlushDocumentChanges");
             Check("r10-crlf-replace-all-named-brk",DocText(window)=="a\r\nXb\r\nXc","got=["+DocText(window).Replace("\r","\\r").Replace("\n","\\n")+"]");
+
+            Open(window,"a\r\nb",true);
+            Query(window,"a\\n",true,true);Replacement(window,"[$+]");
+            Invoke(window,"ReplaceAll");Pump();Invoke(window,"FlushDocumentChanges");
+            Check("fb18r15-crlf-dollar-plus-nogroup",DocText(window)=="[a\r\n]b","got=["+DocText(window).Replace("\r","\\r").Replace("\n","\\n")+"]");
+
+            Open(window,"a\r\nb",true);
+            Query(window,"(a)|(b)",true,true);Replacement(window,"[$+]");
+            Invoke(window,"ReplaceAll");Pump();Invoke(window,"FlushDocumentChanges");
+            Check("fb18r15-crlf-dollar-plus-failed-last",DocText(window)=="[]\r\n[b]","got=["+DocText(window).Replace("\r","\\r").Replace("\n","\\n")+"]");
 
             // R10 Finding 8: toggling Live vs Basic while ReadOnly invalidates HideMarkers projection & search cache.
             Open(window,"[id]: https://example.com\n\nidref",false);
@@ -1065,6 +1365,74 @@ static class SearchRegexProbe {
                 afterBothReplaces.IndexOf("| r\\|s | 2 |",StringComparison.Ordinal)>=0,
                 "detached="+rawDetached+" reattached="+reattachedAfter+" got=["+afterBothReplaces.Replace("\n","\\n")+"]");
 
+            const string rawDelimiterDoc="| State | Other |\n| --- | --- |\n|Open|Now|\n|Open|Later|\n";
+            Open(window,rawDelimiterDoc,true);
+            RequireField("loading").SetValue(window,true);previewToggle.IsChecked=true;RequireField("loading").SetValue(window,false);
+            Invoke(window,"SwitchSurface");Pump();
+            Query(window,"|Open|",false,true);Replacement(window,"|Closed|");
+            Invoke(window,"ReplaceAll");Pump();Invoke(window,"FlushDocumentChanges");
+            string afterRawDelimiterReplace=DocText(window);
+            Check("s15-01-raw-structural-pipes-stay-literal",afterRawDelimiterReplace==rawDelimiterDoc.Replace("|Open|","|Closed|"),
+                "got=["+afterRawDelimiterReplace.Replace("\n","\\n")+"]");
+            RequireField("loading").SetValue(window,true);previewToggle.IsChecked=false;RequireField("loading").SetValue(window,false);
+            Invoke(window,"SwitchSurface");Pump();
+
+            const string r31Table="| A | B | C |\n| --- | --- | --- |\n| 1 | 2 | 3 |";
+            foreach(bool allMatches in new bool[]{false,true}){
+                Open(window,r31Table,true);
+                RequireField("loading").SetValue(window,true);previewToggle.IsChecked=true;RequireField("loading").SetValue(window,false);
+                Invoke(window,"SwitchSurface");Pump();
+                Query(window,"2",true,true);Replacement(window,"a\nb");
+                Invoke(window,allMatches?"ReplaceAll":"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+                Check("r31-cell-newline-source-"+(allMatches?"all":"one"),DocText(window)==r31Table.Replace("2","a<br>b"),"got=["+DocText(window)+"]");
+                RequireField("loading").SetValue(window,true);previewToggle.IsChecked=false;RequireField("loading").SetValue(window,false);
+                Invoke(window,"SwitchSurface");Pump();
+            }
+            const string r25Table="| h | i |\n| --- | --- |\n| a | b |\n| a | b |";
+            foreach(bool detached in new bool[]{false,true}){
+                foreach(bool allMatches in new bool[]{false,true}){
+                    Open(window,r25Table,true);
+                    if(detached){RequireField("loading").SetValue(window,true);previewToggle.IsChecked=true;RequireField("loading").SetValue(window,false);Invoke(window,"SwitchSurface");Pump();}
+                    bool attached=(bool)typeof(MainWindow).GetProperty("LivePreviewAttached",Members).GetValue(window,null);
+                    Query(window,"a | b",false,true);Replacement(window,"c | d");
+                    var r25Map=Field<MainWindow.SearchMap>(window,"searchCacheMap");
+                    Invoke(window,allMatches?"ReplaceAll":"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+                    string expected=allMatches?r25Table.Replace("a | b","c | d"):r25Table.Replace("| a | b |\n","| c | d |\n");
+                    Check("r25-05-cross-cell-"+(detached?"raw":"live")+"-"+(allMatches?"all":"one"),attached!=detached&&r25Map!=null&&r25Map.SourceOffsets==null&&DocText(window)==expected,"attached="+attached+" got=["+DocText(window)+"]");
+
+                    Open(window,r25Table,true);
+                    Query(window,"|",false,true);Replacement(window,"|");
+                    Invoke(window,allMatches?"ReplaceAll":"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+                    Check("r25-05-structural-pipe-"+(detached?"raw":"live")+"-"+(allMatches?"all":"one"),DocText(window)==r25Table,"got=["+DocText(window)+"]");
+
+                    Open(window,r25Table,true);
+                    Query(window,"---",false,true);Replacement(window,"x|y");
+                    Invoke(window,allMatches?"ReplaceAll":"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+                    expected=r25Table;
+                    Check("r25-05-delimiter-row-"+(detached?"raw":"live")+"-"+(allMatches?"all":"one"),DocText(window)==expected,"got=["+DocText(window)+"]");
+
+                    Open(window,r25Table,true);
+                    Query(window,"a",false,true);Replacement(window,"c|d");
+                    Invoke(window,allMatches?"ReplaceAll":"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+                    expected=allMatches?r25Table.Replace("a | b","c\\|d | b"):r25Table.Replace("| a | b |\n","| c\\|d | b |\n");
+                    Check("r25-05-single-cell-"+(detached?"raw":"live")+"-"+(allMatches?"all":"one"),DocText(window)==expected,"got=["+DocText(window)+"]");
+
+                    const string r25Body="| h | i |\n| --- | --- |\n| --- | --- |\nend";
+                    Open(window,r25Body,true);
+                    Query(window,@"(?<=\n\| )---(?= \| --- \|\nend)",true,true);Replacement(window,"x|y");
+                    Invoke(window,allMatches?"ReplaceAll":"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+                    Check("r25-05-delimiter-shaped-body-"+(detached?"raw":"live")+"-"+(allMatches?"all":"one"),DocText(window)=="| h | i |\n| --- | --- |\n| x\\|y | --- |\nend","got=["+DocText(window)+"]");
+
+                    string r25Crlf=r25Table.Replace("\n","\r\n");
+                    Open(window,r25Crlf,true);
+                    Query(window,@"a \| b",true,true);Replacement(window,"c | d");
+                    Invoke(window,allMatches?"ReplaceAll":"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+                    expected=allMatches?r25Crlf.Replace("a | b","c | d"):r25Crlf.Replace("| a | b |\r\n","| c | d |\r\n");
+                    Check("r25-05-crlf-regex-cross-cell-"+(detached?"raw":"live")+"-"+(allMatches?"all":"one"),DocText(window)==expected,"got=["+DocText(window)+"]");
+                    if(detached){RequireField("loading").SetValue(window,true);previewToggle.IsChecked=false;RequireField("loading").SetValue(window,false);Invoke(window,"SwitchSurface");Pump();}
+                }
+            }
+
             // Sol r5 #10: 원문 (Raw, !LivePreviewAttached) Replace All with '|' over many hits inside
             // a fenced pipe table vs outside in a real pipe table and plain prose uses a single
             // pre-edit block walk (no repeated from-line-1 walk per hit).
@@ -1096,6 +1464,436 @@ static class SearchRegexProbe {
                 rawBatchDetached&&fencedRawCount==400&&escapedTableCount==400&&totalEscapedCount==400&&proseUnescaped&&zeroLeftoverHits,
                 "detached="+rawBatchDetached+" fencedRaw="+fencedRawCount+" escaped="+escapedTableCount+
                 " totalEsc="+totalEscapedCount+" prose="+proseUnescaped+" zeroHits="+zeroLeftoverHits);
+        }
+
+        Open(window,"x x x x END",true);
+        Source(window).Select("x x x x ".Length,0);
+        Query(window,"x",false,false);Replacement(window,"xxxx");
+        Invoke(window,"ReplaceAll");Pump();Invoke(window,"FlushDocumentChanges");
+        string r44Text=DocText(window);
+        int r44Caret=Source(window).CaretOffset;
+        int r44Expected=r44Text.IndexOf("END",StringComparison.Ordinal);
+        Check("r44-05-replace-all-keeps-anchored-caret",r44Text=="xxxx xxxx xxxx xxxx END"&&r44Caret==r44Expected,
+            "caret="+r44Caret+" expected="+r44Expected+" text=["+r44Text+"]");
+
+        Open(window,"| A | B |\n| --- | --- |\n| 1 | 2 | EXTRA |\n| 3 | 4 | EXTRA |\n",false);
+        Source(window).Select(0,0);
+        Query(window,"EXTRA",false,false);
+        bool fb2Basic=mode=="basic";
+        if(fb2Basic){
+            int fb2Count=Count(window);
+            Check("fb2-ragged-table-excess-hidden-basic",fb2Count==0,"count="+fb2Count);
+            Open(window,"| A | B |\n| --- | --- |\n| 1 | 2 | EXTRA |\n",true);
+            Source(window).Select(0,0);
+            Query(window,"$",true,false);Replacement(window,"!");
+            Invoke(window,"FindNext",false);Pump();
+            Invoke(window,"FindNext",false);Pump();
+            Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+            string sol1Doc=DocText(window);
+            bool sol1Ok=sol1Doc.Contains("| 1 | 2! | EXTRA |")&&!sol1Doc.Contains("EXTRA!");
+            Check("fb18-sol1-ragged-table-regex-end-replace",sol1Ok,"doc=["+sol1Doc.Replace("\n","\\n")+"]");
+            Open(window,"| A | B |\n| --- | --- |\n| 1 | 2 | EXTRA |",true);
+            Source(window).Select(0,0);
+            Query(window,"$",true,false);Replacement(window,"!");
+            Invoke(window,"FindNext",false);Pump();
+            Invoke(window,"FindNext",false);Pump();
+            Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+            string sol1EofDoc=DocText(window);
+            bool sol1EofOk=sol1EofDoc.Contains("| 1 | 2! | EXTRA |")&&!sol1EofDoc.Contains("EXTRA!");
+            Check("fb18-sol1-ragged-table-regex-eof-replace",sol1EofOk,"doc=["+sol1EofDoc.Replace("\n","\\n")+"]");
+            Open(window,"| A | B |\n| --- | --- |\n| 1 | 2 |",true);
+            Source(window).Select(0,0);
+            Query(window,"$",true,false);Replacement(window,"!");
+            Invoke(window,"ReplaceAll");Pump();Invoke(window,"FlushDocumentChanges");
+            string neon1Doc=DocText(window);
+            Check("fb18r2-neon1-standard-table-dollar-replace-all",neon1Doc=="| A | B! |\n| --- | --- |\n| 1 | 2! |",
+                "doc=["+neon1Doc.Replace("\n","\\n")+"]");
+            Open(window,"| A | B |\n| --- | --- |\n| 1 |   | EXTRA |",true);
+            Source(window).Select(0,0);
+            Query(window,"\\z",true,false);Replacement(window,"!");
+            Invoke(window,"FindNext",false);Pump();
+            Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+            string sol1EmptyZ=DocText(window);
+            Check("fb18r2-sol1-ragged-empty-cell-z-replace",sol1EmptyZ.Contains("| 1 |   !| EXTRA |")&&!sol1EmptyZ.Contains("EXTRA!"),
+                "doc=["+sol1EmptyZ.Replace("\n","\\n")+"]");
+            Open(window,"| A | B |\n| --- | --- |\n| 1 |   |",true);
+            Source(window).Select(0,0);
+            Query(window,"$",true,false);Replacement(window,"!");
+            Invoke(window,"FindNext",false);Pump();
+            Invoke(window,"FindNext",false);Pump();
+            Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+            Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+            string advADoc=DocText(window);
+            Check("fb18r2-sol1-advA-empty-cell-no-double-replace",advADoc=="| A | B! |\n| --- | --- |\n| 1 |   !|",
+                "doc=["+advADoc.Replace("\n","\\n")+"]");
+            Open(window,"| A | B |\n| --- | --- |\n| a\\|b | c |",true);
+            Source(window).Select(0,0);
+            Query(window,"(?<=a)(?=\\|)",true,false);Replacement(window,"!");
+            Invoke(window,"FindNext",false);Pump();
+            Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+            string escPipeDoc=DocText(window);
+            Check("fb18r2-sol1-escaped-pipe-lookahead-replace",escPipeDoc=="| A | B |\n| --- | --- |\n| a!\\|b | c |",
+                "doc=["+escPipeDoc.Replace("\n","\\n")+"]");
+            Open(window,"ab b",true);
+            Source(window).Select(0,0);
+            Query(window,"(?=b)",true,false);
+            Invoke(window,"FindNext",false);Pump();
+            Query(window,"b",false,false);
+            Invoke(window,"FindNext",false);Pump();
+            Check("fb18r2-sol1-advB-query-change-clears-active",Source(window).SelectionStart==1&&Source(window).SelectionLength==1,
+                "start="+Source(window).SelectionStart+" len="+Source(window).SelectionLength);
+            Open(window,"| H1 | H2 |\n| --- | --- |\n| a\\|b | c |",true);
+            Source(window).Select(0,0);
+            Query(window,"(?=\\||b)",true,true);Replacement(window,"X");
+            Invoke(window,"FindNext",false);Pump();
+            Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+            Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+            string r3ZeroDoc=DocText(window);
+            Check("fb18r3-sol1-escaped-pipe-zero-width-advance",r3ZeroDoc=="| H1 | H2 |\n| --- | --- |\n| aX\\|Xb | c |",
+                "doc=["+r3ZeroDoc.Replace("\n","\\n")+"]");
+            Open(window,"| H1 | H2 |\n| --- | --- |\n| a\\|b | a |",true);
+            Source(window).Select(0,0);
+            Query(window,"a",false,true);Replacement(window,"aa");
+            Invoke(window,"FindNext",false);Pump();
+            Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+            Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+            string r3GrowDoc=DocText(window);
+            Check("fb18r3-sol1-nonzero-replace-anchor-advance",r3GrowDoc=="| H1 | H2 |\n| --- | --- |\n| aa\\|b | aa |",
+                "doc=["+r3GrowDoc.Replace("\n","\\n")+"]");
+            Open(window,"| H1 | H2 |\n| --- | --- |\n| a\\|b | c |",true);
+            Source(window).Select(0,0);
+            Query(window,"a|(?=\\|)",true,false);Replacement(window,"");
+            Invoke(window,"FindNext",false);Pump();
+            Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+            Replacement(window,"!");
+            Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+            string r3DelDoc=DocText(window);
+            Check("fb18r3-sol1-nonzero-delete-next-escaped-pipe",r3DelDoc=="| H1 | H2 |\n| --- | --- |\n| !\\|b | c |",
+                "doc=["+r3DelDoc.Replace("\n","\\n")+"]");
+            Open(window,"<table>\n<tr><td>foo</td></tr>\n<caption>bar</caption>\n</table>\nfoo",true);
+            Source(window).Select(0,0);
+            Query(window,"foo",false,true);Replacement(window,"foo1");
+            Invoke(window,"FindNext",false);Pump();
+            Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+            Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+            string r4LoopDoc=DocText(window);
+            Check("fb18r4-html-table-trailing-caption-replace-advance",r4LoopDoc=="<table>\n<tr><td>foo1</td></tr>\n<caption>bar</caption>\n</table>\nfoo1",
+                "doc=["+r4LoopDoc.Replace("\n","\\n")+"]");
+            Open(window,"<table>\n<tr><td>hit</td></tr>\n<caption>hit</caption>\n</table>\nhit",true);
+            Source(window).Select(0,0);
+            Query(window,"hit",false,true);Replacement(window,"done");
+            Invoke(window,"FindNext",false);Pump();
+            Invoke(window,"FindNext",false);Pump();
+            Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+            Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+            string r4BackDoc=DocText(window);
+            Check("fb18r4-html-table-trailing-caption-no-backward-jump",r4BackDoc=="<table>\n<tr><td>done</td></tr>\n<caption>hit</caption>\n</table>\ndone",
+                "doc=["+r4BackDoc.Replace("\n","\\n")+"]");
+            Open(window,"<table>\n<tr><td>A</td></tr>\n<caption>X X</caption>\n</table>\nX",true);
+            Source(window).Select(0,0);
+            Query(window,"X",false,true);Replacement(window,"");
+            Invoke(window,"FindNext",false);Pump();
+            Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+            Replacement(window,"Y");
+            Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+            string r5CapWsDoc=DocText(window);
+            Check("fb18r5-neon1-trailing-caption-delete-leading-ws",r5CapWsDoc=="<table>\n<tr><td>A</td></tr>\n<caption> Y</caption>\n</table>\nX",
+                "doc=["+r5CapWsDoc.Replace("\n","\\n")+"]");
+            Open(window,"<table>\n<tr><td>X</td></tr>\n<caption>X</caption>\n</table>\nX",true);
+            Source(window).Select(0,0);
+            Query(window,"X",false,true);Replacement(window,"");
+            Invoke(window,"FindNext",false);Pump();
+            Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+            Replacement(window,"Y");
+            Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+            string r5CapEmptyDoc=DocText(window);
+            Check("fb18r5-neon1-trailing-caption-emptied-reaches-td",r5CapEmptyDoc=="<table>\n<tr><td>Y</td></tr>\n<caption></caption>\n</table>\nX",
+                "doc=["+r5CapEmptyDoc.Replace("\n","\\n")+"]");
+            string r6NavDoc="<table>\n<tr><td>Cell</td></tr>\n<caption>Cap</caption>\n</table>\nCell";
+            Open(window,r6NavDoc,true);
+            int r6CloseOff=r6NavDoc.IndexOf("</table>",StringComparison.Ordinal);
+            int r6SecondCell=r6NavDoc.LastIndexOf("Cell",StringComparison.Ordinal);
+            int r6FirstCell=r6NavDoc.IndexOf("Cell",StringComparison.Ordinal);
+            Query(window,"Cell",false,true);
+            Source(window).Select(r6CloseOff+2,0);
+            Invoke(window,"FindNext",false);Pump();
+            int r6FwdStart=Source(window).SelectionStart;
+            Source(window).Select(r6CloseOff+2,0);
+            Invoke(window,"FindNext",true);Pump();
+            int r6BwdStart=Source(window).SelectionStart;
+            Check("fb18r6-neon1-after-trailing-caption-f3-and-shift-f3",r6FwdStart==r6SecondCell&&r6BwdStart==r6FirstCell,
+                "fwd="+r6FwdStart+"(exp "+r6SecondCell+") bwd="+r6BwdStart+"(exp "+r6FirstCell+")");
+            Source(window).Select(r6FirstCell,r6NavDoc.IndexOf("</table>",StringComparison.Ordinal)+8-r6FirstCell);
+            Replacement(window,"DONE");
+            Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+            string r6CrossDoc=DocText(window);
+            Check("fb18r6-neon1-cross-caption-selection-current-rejected",r6CrossDoc=="<table>\n<tr><td>Cell</td></tr>\n<caption>Cap</caption>\n</table>\nDONE",
+                "doc=["+r6CrossDoc.Replace("\n","\\n")+"]");
+            Open(window,"<table>\n<tr><td>Cell</td></tr>\n<caption>hello\n</table>",true);
+            Source(window).Select(0,0);
+            Query(window,"hello",false,true);Replacement(window,"world");
+            Invoke(window,"FindNext",false);Pump();
+            Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+            string r6UnclosedCap=DocText(window);
+            Check("fb18r6-neon2-sol3-unclosed-caption-trailing-space-replace",r6UnclosedCap=="<table>\n<tr><td>Cell</td></tr>\n<caption>world\n</table>",
+                "doc=["+r6UnclosedCap.Replace("\n","\\n")+"]");
+            string r7EmptyCap="<table><tr><td>foo</td></tr><caption></caption><tr><td>foo</td></tr></table>";
+            Open(window,r7EmptyCap,true);
+            int r7EmptyPos=r7EmptyCap.IndexOf("</caption>",StringComparison.Ordinal);
+            int r7SecondFoo=r7EmptyCap.LastIndexOf("foo",StringComparison.Ordinal);
+            Query(window,"foo",false,true);
+            Source(window).Select(r7EmptyPos,0);
+            Invoke(window,"FindNext",false);Pump();
+            Check("fb18r7-neon1-empty-caption-caret-advances-to-row1",Source(window).SelectionStart==r7SecondFoo,
+                "sel="+Source(window).SelectionStart+"(exp "+r7SecondFoo+")");
+            string r7EmptySel="a\n<table><tr><td>abc</td><caption></caption><td>def</td></tr></table>";
+            Open(window,r7EmptySel,true);
+            int r7CloseCap=r7EmptySel.IndexOf("</caption>",StringComparison.Ordinal);
+            int r7DefEnd=r7EmptySel.IndexOf("def",StringComparison.Ordinal)+3;
+            int r7AbcStart=r7EmptySel.IndexOf("abc",StringComparison.Ordinal);
+            Query(window,"abc\\ndef",true,true);
+            Source(window).Select(r7CloseCap,r7DefEnd-r7CloseCap);
+            Invoke(window,"RefreshSearchNow");Pump();
+            string r7EmptyCount=CountText(window);
+            Query(window,"a",false,true);
+            Source(window).Select(r7CloseCap,r7DefEnd-r7CloseCap);
+            Invoke(window,"FindNext",true);Pump();
+            Check("fb18r7-neon1-empty-caption-selection-not-false-current",r7EmptyCount=="0 / 1"&&Source(window).SelectionStart==r7AbcStart,
+                "count=["+r7EmptyCount+"] sel="+Source(window).SelectionStart+"(exp "+r7AbcStart+")");
+            string r7Trail="foo\n<table><tr><td>foo</td></tr><caption>bar</caption><tr><td>baz</td></tr></table>";
+            Open(window,r7Trail,true);
+            int r7TrailClose=r7Trail.IndexOf("</caption>",StringComparison.Ordinal);
+            int r7Row0Foo=r7Trail.IndexOf("<td>foo",StringComparison.Ordinal)+4;
+            int r7BazStart=r7Trail.IndexOf("baz",StringComparison.Ordinal);
+            Query(window,"foo",false,true);
+            Source(window).Select(r7TrailClose,r7BazStart+3-r7TrailClose);
+            Invoke(window,"FindNext",true);Pump();
+            int r7TrailBwd1=Source(window).SelectionStart;
+            Source(window).Select(r7TrailClose,r7BazStart-r7TrailClose);
+            Invoke(window,"FindNext",true);Pump();
+            int r7TrailBwd2=Source(window).SelectionStart;
+            Check("fb18r7-neon2-trailing-caption-markup-selection-shift-f3-hits-row0",r7TrailBwd1==r7Row0Foo&&r7TrailBwd2==r7Row0Foo,
+                "bwd1="+r7TrailBwd1+" bwd2="+r7TrailBwd2+" exp="+r7Row0Foo);
+            string r7Pre="hello\n<table><tr><td>foo</td></tr><caption>bar</caption></table>\nbar";
+            Open(window,r7Pre,true);
+            int r7PreEnd=r7Pre.IndexOf("</td>",StringComparison.Ordinal);
+            Query(window,"hello[\\s\\S]*foo",true,true);
+            Source(window).Select(0,r7PreEnd);
+            Invoke(window,"RefreshSearchNow");Pump();
+            Check("fb18r7-neon2-pretable-discontinuous-selection-not-current",CountText(window)=="0 / 1",
+                "count=["+CountText(window)+"]");
+            string r7Impl="<table><tr><td>cat</td></tr><caption>cat<tr><td>cat</td></tr></table>";
+            Open(window,r7Impl,true);
+            int r7Row0Cat=r7Impl.IndexOf("cat",StringComparison.Ordinal);
+            Source(window).Select(0,0);
+            Query(window,"cat",false,true);Replacement(window,"dog");
+            Invoke(window,"FindNext",false);Pump();
+            Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+            Check("fb18r7-sol1-neon3-implicit-tr-caption-replace-reaches-row0",
+                DocText(window)=="<table><tr><td>cat</td></tr><caption>dog<tr><td>cat</td></tr></table>"&&Source(window).SelectionStart==r7Row0Cat,
+                "sel="+Source(window).SelectionStart+"(exp "+r7Row0Cat+") doc=["+DocText(window)+"]");
+            string r7ImplEmpty="<table><tr><td>cat</td></tr><caption>cat</table>\ncat";
+            Open(window,r7ImplEmpty,true);
+            Source(window).Select(0,0);
+            Query(window,"cat",false,true);Replacement(window,"");
+            Invoke(window,"FindNext",false);Pump();
+            Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+            Check("fb18r7-sol1-neon3-implicit-table-caption-empty-reaches-row0",
+                DocText(window)=="<table><tr><td>cat</td></tr><caption></table>\ncat"&&Source(window).SelectionStart==r7Row0Cat,
+                "sel="+Source(window).SelectionStart+"(exp "+r7Row0Cat+") doc=["+DocText(window).Replace("\n","\\n")+"]");
+            string r7Surr="<table><tr><td>Z</td></tr><caption>&#x1F600;Z</caption></table>";
+            Open(window,r7Surr,true);
+            int r7CapZ=r7Surr.IndexOf(";Z",StringComparison.Ordinal)+1;
+            Source(window).Select(0,0);
+            Query(window,"(?=\\uDE00)|(?=Z)",true,true);Replacement(window,"");
+            Invoke(window,"FindNext",false);Pump();
+            Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+            Check("fb18r7-advisor2-surrogate-zw-noop-advances-to-Z",Source(window).SelectionStart==r7CapZ,
+                "sel="+Source(window).SelectionStart+"(exp "+r7CapZ+")");
+
+            string r8Cap="<table><tr><td>foo</td><caption>bar</caption><tr><td>baz</td></tr></table>";
+            Open(window,r8Cap,true);
+            int r8CapStart=r8Cap.IndexOf("<caption>",StringComparison.Ordinal);
+            int r8CapOpenEnd=r8CapStart+"<caption>".Length;
+            int r8CapEnd=r8Cap.IndexOf("</caption>",StringComparison.Ordinal)+"</caption>".Length;
+            int r8Row0Foo=r8Cap.IndexOf("foo",StringComparison.Ordinal);
+            int r8BarStart=r8Cap.IndexOf("bar",StringComparison.Ordinal);
+            Query(window,"bar",false,true);
+            Source(window).Select(r8CapStart,r8CapEnd-r8CapStart);
+            Invoke(window,"RefreshSearchNow");Pump();
+            string r8BarCount=CountText(window);
+            Source(window).Select(r8CapStart,r8CapOpenEnd-r8CapStart);
+            Invoke(window,"FindNext",false);Pump();
+            int r8TagOnlyBar=Source(window).SelectionStart;
+            Query(window,"foo",false,true);
+            Source(window).Select(r8CapStart,r8CapEnd-r8CapStart);
+            Invoke(window,"FindNext",false);Pump();
+            int r8CapToRow0=Source(window).SelectionStart;
+            Source(window).Select(r8CapStart,r8CapOpenEnd-r8CapStart);
+            Invoke(window,"FindNext",false);Pump();
+            int r8TagOnlyFoo=Source(window).SelectionStart;
+            Check("fb18r8-group1-caption-selection-current-and-f3",
+                r8BarCount=="1 / 1"&&r8TagOnlyBar==r8BarStart&&r8CapToRow0==r8Row0Foo&&r8TagOnlyFoo==r8Row0Foo,
+                "barCount=["+r8BarCount+"] tagBar="+r8TagOnlyBar+"(exp "+r8BarStart+") capFoo="+r8CapToRow0+" tagFoo="+r8TagOnlyFoo+"(exp "+r8Row0Foo+")");
+
+            string r8Unclosed="<table><tr><td>foo<caption>foo</caption><tr><td>foo</td></tr></table>";
+            Open(window,r8Unclosed,true);
+            int r8UcRow0=r8Unclosed.IndexOf("foo",StringComparison.Ordinal);
+            int r8UcRow1Exp="<table><tr><td>X<caption>foo</caption><tr><td>".Length;
+            Query(window,"foo",false,true);Replacement(window,"X");
+            Source(window).Select(r8UcRow0,3);
+            Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+            Check("fb18r8-group1-unclosed-td-replace-advances-to-row1",
+                DocText(window)=="<table><tr><td>X<caption>foo</caption><tr><td>foo</td></tr></table>"&&Source(window).SelectionStart==r8UcRow1Exp,
+                "sel="+Source(window).SelectionStart+"(exp "+r8UcRow1Exp+") doc=["+DocText(window)+"]");
+
+            Open(window,r8Unclosed,true);
+            int r8UcCapStartAfterX="<table><tr><td>X".Length;
+            Query(window,"foo|\\n",true,true);Replacement(window,"X");
+            Source(window).Select(r8UcRow0,3);
+            Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+            Check("fb18r8-group1-unclosed-td-replace-hits-row-sep",
+                DocText(window)=="<table><tr><td>X<caption>foo</caption><tr><td>foo</td></tr></table>"&&Source(window).SelectionStart==r8UcCapStartAfterX&&Source(window).SelectionLength==0,
+                "sel="+Source(window).SelectionStart+" len="+Source(window).SelectionLength+"(exp "+r8UcCapStartAfterX+",0)");
+
+            Open(window,r8Unclosed,true);
+            int r8UcRow1Empty="<table><tr><td><caption>foo</caption><tr><td>".Length;
+            Query(window,"foo",false,true);Replacement(window,"");
+            Source(window).Select(r8UcRow0,3);
+            Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+            Check("fb18r8-group1-unclosed-td-empty-replace-advances-to-row1",
+                DocText(window)=="<table><tr><td><caption>foo</caption><tr><td>foo</td></tr></table>"&&Source(window).SelectionStart==r8UcRow1Empty,
+                "sel="+Source(window).SelectionStart+"(exp "+r8UcRow1Empty+")");
+
+            string r8OnlyTd="bar\n<table><tr><td>foo<caption>foo</caption></table>\nfoo";
+            Open(window,r8OnlyTd,true);
+            int r8OnlyRow0=r8OnlyTd.IndexOf("foo",StringComparison.Ordinal);
+            int r8OnlyAfter="bar\n<table><tr><td><caption>foo</caption></table>\n".Length;
+            Query(window,"foo",false,true);Replacement(window,"");
+            Source(window).Select(r8OnlyRow0,3);
+            Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+            Check("fb18r8-group1-empty-only-td-advances-past-table",
+                DocText(window)=="bar\n<table><tr><td><caption>foo</caption></table>\nfoo"&&Source(window).SelectionStart==r8OnlyAfter,
+                "sel="+Source(window).SelectionStart+"(exp "+r8OnlyAfter+")");
+
+            string r8BeforeTable="foo<table><caption>foo</caption><tr><td>bar</td></tr></table>";
+            Open(window,r8BeforeTable,true);
+            int r8BeforeCapFoo="X<table><caption>".Length;
+            Query(window,"foo",false,true);Replacement(window,"X");
+            Source(window).Select(0,3);
+            Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+            Check("fb18r8-group1-replace-before-table-enters-caption",
+                DocText(window)=="X<table><caption>foo</caption><tr><td>bar</td></tr></table>"&&Source(window).SelectionStart==r8BeforeCapFoo,
+                "sel="+Source(window).SelectionStart+"(exp "+r8BeforeCapFoo+")");
+
+            string r8Large=new string('a',33000)+"\n[x]: https://example.com\nZ";
+            Open(window,r8Large,true);
+            Query(window,"Z",false,true);
+            Invoke(window,"RefreshParallelSearch",false);
+            var r8Key=(MainWindow.SearchProjectionKey)RequireField("parallelSearchKey").GetValue(window);
+            r8Key.LiveKey.ReferenceIdsGeneration--;
+            RequireField("parallelSearchKey").SetValue(window,r8Key);
+            RequireField("pendingSearchDirection").SetValue(window,1);
+            RequireField("pendingSearchStrictAfter").SetValue(window,true);
+            RequireField("pendingSearchAfterCaption").SetValue(window,true);
+            RequireField("pendingSearchAfterVis").SetValue(window,42);
+            Invoke(window,"RefreshParallelSearch",false);
+            int r8AfterVis=Field<int>(window,"pendingSearchAfterVis");
+            int r8Dir=Field<int>(window,"pendingSearchDirection");
+            bool r8Strict=Field<bool>(window,"pendingSearchStrictAfter");
+            bool r8AfterCap=Field<bool>(window,"pendingSearchAfterCaption");
+            Invoke(window,"CancelParallelSearch");
+            Check("fb18r8-group2-same-ref-only-drops-aftervis-keeps-anchor-state",
+                r8AfterVis==-1&&r8Dir==1&&r8Strict&&r8AfterCap,
+                "afterVis="+r8AfterVis+" dir="+r8Dir+" strict="+r8Strict+" cap="+r8AfterCap);
+
+            string r9CloseCap="<table><tr><td>foo</td></tr><caption>Title</caption></table>\nfoo";
+            Open(window,r9CloseCap,true);
+            int r9Row0Foo=r9CloseCap.IndexOf("foo",StringComparison.Ordinal);
+            int r9CloseCapStart=r9CloseCap.IndexOf("</caption>",StringComparison.Ordinal);
+            Query(window,"foo",false,true);
+            Source(window).Select(r9CloseCapStart,"</caption>".Length);
+            Invoke(window,"FindNext",false);Pump();
+            Check("fb18r9-sol1-close-caption-only-finds-row0",Source(window).SelectionStart==r9Row0Foo,
+                "sel="+Source(window).SelectionStart+"(exp "+r9Row0Foo+")");
+
+            int r9OpenerStart=r9CloseCap.IndexOf("<tr><td>",StringComparison.Ordinal);
+            int r9TitleStart=r9CloseCap.IndexOf("Title",StringComparison.Ordinal);
+            Query(window,"Title",false,true);
+            Source(window).Select(r9OpenerStart,"<tr><td>".Length);
+            Invoke(window,"FindNext",false);Pump();
+            Check("fb18r9-sol1-opener-selection-finds-caption",Source(window).SelectionStart==r9TitleStart,
+                "sel="+Source(window).SelectionStart+"(exp "+r9TitleStart+")");
+
+            string r9TwoRows="<table><tr><td>foo</td></tr><caption>Title</caption><tr><td>foo</td></tr></table>";
+            Open(window,r9TwoRows,true);
+            int r9Row1Foo=r9TwoRows.LastIndexOf("foo",StringComparison.Ordinal);
+            int r9BetweenStart=r9TwoRows.IndexOf("</td></tr>",StringComparison.Ordinal);
+            Query(window,"foo",false,true);
+            Source(window).Select(r9BetweenStart,"</td></tr>".Length);
+            Invoke(window,"FindNext",false);Pump();
+            Check("fb18r9-sol1-between-row0-and-caption-finds-row1",Source(window).SelectionStart==r9Row1Foo,
+                "sel="+Source(window).SelectionStart+"(exp "+r9Row1Foo+")");
+
+            string r9ImplicitCap="<table><tr><td>foo</td></tr><caption>Title   <tr><td>baz</td></tr></table>\nfoo";
+            Open(window,r9ImplicitCap,true);
+            int r9ImpRow0=r9ImplicitCap.IndexOf("foo",StringComparison.Ordinal);
+            int r9TrailSpace=r9ImplicitCap.IndexOf("   ",StringComparison.Ordinal);
+            Query(window,"foo",false,true);
+            Source(window).Select(r9TrailSpace,3);
+            Invoke(window,"FindNext",false);Pump();
+            Check("fb18r9-sol1-implicit-caption-trailing-spaces-finds-row0",Source(window).SelectionStart==r9ImpRow0,
+                "sel="+Source(window).SelectionStart+"(exp "+r9ImpRow0+")");
+
+            Open(window,"**foo**bar",true);
+            Query(window,"(foo)(?<x>bar)",true,true);Replacement(window,"${01}-${02}-${00}-${99}-${99$1}");
+            Invoke(window,"FindNext",false);Pump();
+            Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+            Check("fb18r18-sol16c1-braced-numeric-groups",
+                DocText(window)=="**foo-bar-foobar-${99}-${99foo}**",
+                "text="+DocText(window));
+
+            Open(window,"**foo**bar",true);
+            Query(window,"(foo)(?<x>bar)",true,true);Replacement(window,"${99999999999999999999}");
+            Invoke(window,"FindNext",false);Pump();
+            Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+            Check("fb18r18-sol16c1-braced-overflow-no-corrupt",
+                DocText(window)=="**foo**bar",
+                "text="+DocText(window));
+
+            string r18Table="| A | B |\n| - | - |\n| a | b | secret |\nafter";
+            Open(window,r18Table,true);
+            Query(window,"(?<=b)\\n",true,true);
+            Invoke(window,"FindNext",false);Pump();
+            var r18Ed=Source(window);
+            System.Windows.Documents.EditingCommands.Delete.Execute(null,r18Ed.TextArea);Pump();Invoke(window,"FlushDocumentChanges");
+            Check("fb18r18-sol17a1-regex-newline-delete-preserves-hidden-col",
+                DocText(window)==r18Table,
+                "text="+DocText(window).Replace("\n","\\n"));
+
+            Open(window,r18Table,true);
+            int r18Sec=r18Table.IndexOf("secret",StringComparison.Ordinal);
+            Source(window).Select(r18Sec,"secret".Length);Pump();
+            System.Windows.Documents.EditingCommands.Delete.Execute(null,Source(window).TextArea);Pump();Invoke(window,"FlushDocumentChanges");
+            Check("fb18r18-sol17a1-hidden-cell-delete-preserves-hidden-col",
+                DocText(window).Contains("| secret |"),
+                "text="+DocText(window).Replace("\n","\\n"));
+
+            string r18Multi="| A | B |\n| - | - |\n| a | b | secret1 |\n| c | d | secret2 |";
+            Open(window,r18Multi,true);
+            int r18A=r18Multi.IndexOf("a",StringComparison.Ordinal);
+            int r18D=r18Multi.IndexOf("d",StringComparison.Ordinal)+1;
+            Source(window).Select(r18A,r18D-r18A);Pump();
+            System.Windows.Documents.EditingCommands.Delete.Execute(null,Source(window).TextArea);Pump();Invoke(window,"FlushDocumentChanges");
+            Check("fb18r18-sol17a1-multirow-delete-preserves-hidden-cols",
+                DocText(window).Contains("| secret1 |")&&DocText(window).Contains("| secret2 |"),
+                "text="+DocText(window).Replace("\n","\\n"));
+        }else{
+            Invoke(window,"FindNext",false);Pump();int firstStart=Source(window).SelectionStart;
+            Invoke(window,"FindNext",false);Pump();int secondStart=Source(window).SelectionStart;
+            Invoke(window,"FindNext",false);Pump();int wrapStart=Source(window).SelectionStart;
+            Check("fb2-ragged-table-excess-live-advances",firstStart>0&&secondStart>firstStart&&wrapStart==firstStart,
+                "first="+firstStart+" second="+secondStart+" wrap="+wrapStart+" count="+Count(window));
         }
 
         Query(window,"",false,true);

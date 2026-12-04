@@ -1,25 +1,31 @@
 using System;using System.IO;using System.Text;using System.Collections.Generic;using System.Threading;using System.Threading.Tasks;using System.Windows;using System.Windows.Controls;using System.Windows.Documents;using System.Windows.Media;using System.Windows.Threading;
 namespace MDNote {public partial class MainWindow {
-sealed class FileOperation {internal string Name;internal int? CodePage;internal bool ConvertMode;internal DocumentTab Document;internal ModeConversionToken ConversionToken;
-/* A file already read by the window that hands it to a new one ("새 탭으로 보기" off). The new
-   window applies this instead of reading again, and a failed read never creates a window at all. */
+sealed class FileOperation {internal string Name;internal int? CodePage;internal bool ConvertMode,ForceTab,ForceEditing,Reopen,Requeued;internal DocumentTab Document;internal MainWindow HandoffWindow;internal ModeConversionToken ConversionToken;
 internal OpenedFile Prepared;
-/* A format-changing Save As reuses the conversion operation but keeps the overlay and the busy
-   guard until the file is written. Completion reports the conversion result to the awaiting save. */
-internal bool SaveMode,TargetPlain,Started;internal string SaveTarget,SaveApprovedPath,SaveApprovedVersion,SaveExpectedPath,SaveExpectedVersion;internal bool HasBeforeView,BeforeEditing,BeforePreview;internal Encoding SaveEncoding;internal Action<bool> AfterWrite;internal System.Threading.Tasks.TaskCompletionSource<bool> Completion;}
-// Bench-only observer: timestamps are taken at the actual phase boundary, including worker read.
+internal bool SaveMode,TargetPlain,Started;internal string SaveTarget,SaveApprovedPath,SaveApprovedVersion,SaveExpectedPath,SaveExpectedVersion;internal DiskFile.Target SaveResolvedTarget;internal bool HasBeforeView,BeforeEditing,BeforePreview;internal Encoding SaveEncoding;internal Action<bool> AfterWrite;internal System.Threading.Tasks.TaskCompletionSource<bool> Completion;}
+#if PROBES
 internal Action<string> FileOpenMeasurement;
-// Bench-only progress observer: called only when the bar takes a new value, with the indeterminate
-// state the bar had on entry. Null in normal runs, so the open cost is one field read.
 internal Action<double,bool> BenchFileOpenProgressObserver;
-void MeasureFileOpen(string phase){var observer=FileOpenMeasurement;if(observer!=null)observer(phase);if(Dispatcher.CheckAccess())AdvanceFileOpenProgress(phase);}
+#endif
+void MeasureFileOpen(string phase){
+#if PROBES
+    var observer=FileOpenMeasurement;if(observer!=null)observer(phase);
+#endif
+    if(Dispatcher.CheckAccess())AdvanceFileOpenProgress(phase);
+}
 bool applyingLoadedFile;
+CancellationToken? confirmedReopenSaveCancellation;
 void PreparingFileOpenScreen(){fileOpenLabel.Text=T("화면 준비 중…");}
-// One monotonic determinate bar up to the first layout: parse 0-70%, then fixed shares for the
-// render phases. Worker-thread read/normalize measurements reach SetFileOpenProgress through the
-// dispatcher check. The layout drain then switches to the indeterminate look (StartFileOpenScreenProgress).
 bool fileOpenUnlocked;
-void SetFileOpenProgress(double percent){if(!Dispatcher.CheckAccess())return;if(fileOpenProgress==null)return;if(percent<0)percent=0;if(percent>100)percent=100;Action<double,bool> benchProgress=BenchFileOpenProgressObserver;bool benchIndeterminate=benchProgress!=null&&fileOpenProgress.IsIndeterminate;if(fileOpenProgress.IsIndeterminate)SetFileOpenIndeterminate(false);if(fileOpenProgress.Minimum!=0)fileOpenProgress.Minimum=0;if(fileOpenProgress.Maximum!=100)fileOpenProgress.Maximum=100;if(percent<fileOpenProgress.Value)return;if(Math.Abs(fileOpenProgress.Value-percent)<0.01)return;fileOpenProgress.Value=percent;if(benchProgress!=null)benchProgress(percent,benchIndeterminate);}
+void SetFileOpenProgress(double percent){if(!Dispatcher.CheckAccess())return;if(fileOpenProgress==null)return;if(percent<0)percent=0;if(percent>100)percent=100;
+#if PROBES
+Action<double,bool> benchProgress=BenchFileOpenProgressObserver;bool benchIndeterminate=benchProgress!=null&&fileOpenProgress.IsIndeterminate;
+#endif
+if(fileOpenProgress.IsIndeterminate)SetFileOpenIndeterminate(false);if(fileOpenProgress.Minimum!=0)fileOpenProgress.Minimum=0;if(fileOpenProgress.Maximum!=100)fileOpenProgress.Maximum=100;if(percent<fileOpenProgress.Value)return;if(Math.Abs(fileOpenProgress.Value-percent)<0.01)return;fileOpenProgress.Value=percent;
+#if PROBES
+if(benchProgress!=null)benchProgress(percent,benchIndeterminate);
+#endif
+}
 void ResetFileOpenProgress(){if(!Dispatcher.CheckAccess())return;if(fileOpenProgress==null)return;SetFileOpenIndeterminate(false);fileOpenProgress.Minimum=0;fileOpenProgress.Maximum=100;fileOpenProgress.Value=0;}
 void AdvanceFileOpenProgress(string phase){
     double percent;
@@ -30,9 +36,6 @@ void AdvanceFileOpenProgress(string phase){
     else if(String.Equals(phase,"apply-loaded-done",StringComparison.Ordinal))percent=73;
     else if(String.Equals(phase,"render-source-done",StringComparison.Ordinal))percent=78;
     else if(String.Equals(phase,"render-block-layout-done",StringComparison.Ordinal))percent=84;
-    /* Everything up to the first layout stays at or below 90%. The drain that absorbs the remaining
-       background formatting has no reliable percentage, so StartFileOpenScreenProgress turns the bar
-       indeterminate (see its comment); unlock sets 100. */
     else if(String.Equals(phase,"render-baseline-done",StringComparison.Ordinal))percent=87;
     else if(String.Equals(phase,"render-attach-done",StringComparison.Ordinal))percent=89;
     else if(String.Equals(phase,"render-done",StringComparison.Ordinal))percent=89;
@@ -43,39 +46,10 @@ void AdvanceFileOpenProgress(string phase){
     SetFileOpenProgress(percent);
 }
 bool fileOpenLayoutReady;
-// The interactive state is applied and laid out while the progress bar still covers the window.
-// Doing it after unlock (as the old unlock did) changed read-only/toolbar/visibility state and ran
-// document-wide layout queries once the document was already visible, which re-laid out or blocked
-// the 4M-character body for seconds after it appeared.
 void PrepareFileOpenLayout(){if(fileOpenLayoutReady)return;fileOpenLayoutReady=true;long probe=BenchProbeStart();documentOperationBusy=false;LayoutMode();BenchProbeEnd("unlock-layout-mode",probe);probe=BenchProbeStart();UpdateTools();BenchProbeEnd("unlock-tools",probe);probe=BenchProbeStart();UpdateLayout();BenchProbeEnd("unlock-first-layout",probe);}
-// Unlock once, at the first layout when possible; the drain finally repeats it after cancel or failure.
-// The final layout runs before the overlay disappears, so whatever invalidating work Prepare left
-// behind is absorbed while the progress bar still covers the document.
-void CompleteFileOpenUnlock(FileOperation operation){if(fileOpenUnlocked)return;fileOpenUnlocked=true;StopFileOpenScreenProgress();SetFileOpenProgress(100);/* 11-01: a .txt opened in the read view left no keyboard focus, so the first Ctrl+E (and every shortcut) went nowhere until a click; give the surface the focus when nothing holds it. */Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input,new Action(delegate{if(IsActive&&System.Windows.Input.Keyboard.FocusedElement==null)source.Focus();}));bool owns=OwnsOpenView(operation);long probe=BenchProbeStart();if(!fileOpenLayoutReady){documentOperationBusy=false;/* the visible tab clears its busy read-only state even when the open's tab was switched away */LayoutMode();if(owns)UpdateTools();}if(owns)UpdateLayout();BenchProbeEnd("unlock-final-layout",probe);probe=BenchProbeStart();HideFileOpenOverlay();BenchProbeEnd("unlock-overlay",probe);MeasureFileOpen("editing-unlocked");}
-// The open may only touch the viewer while its own tab is the active one: a tab switch (or Ctrl+N)
-// during the open leaves another tab's RichTextBox in `viewer`, and its surface must not be released
-// in place of the held one. A file open that returned before binding a tab (already-open file, new
-// window, cancel during parse) owns nothing; only the mode conversion, which works on activeDocument
-// and never binds a tab, keeps the current viewer. Probe calls pass no operation.
+void CompleteFileOpenUnlock(FileOperation operation){if(fileOpenUnlocked)return;fileOpenUnlocked=true;StopFileOpenScreenProgress();SetFileOpenProgress(100);/* 11-01: a .txt opened in the read view left no keyboard focus, so the first Ctrl+E (and every shortcut) went nowhere until a click; give the surface the focus when nothing holds it. */Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input,new Action(delegate{if(IsActive&&System.Windows.Input.Keyboard.FocusedElement==null)source.Focus();}));bool owns=OwnsOpenView(operation);long probe=BenchProbeStart();if(!fileOpenLayoutReady){documentOperationBusy=saveRewriteLocked;LayoutMode();if(owns)UpdateTools();}if(owns)UpdateLayout();BenchProbeEnd("unlock-final-layout",probe);probe=BenchProbeStart();HideFileOpenOverlay();BenchProbeEnd("unlock-overlay",probe);if(operation!=null&&operation.SaveMode&&saveRewriteLocked)saveUnlockMeasurementPending=true;else MeasureFileOpen("editing-unlocked");}
 bool OwnsOpenView(FileOperation operation){return operation==null||(operation.ConvertMode?(operation.Document==null||Object.ReferenceEquals(activeDocument,operation.Document)):(operation.Document!=null&&Object.ReferenceEquals(activeDocument,operation.Document)));}
-// WPF finishes FlowDocument text layout in Background-priority turns after the first measure:
-// background pagination computes up to 30 ms of break records per turn, but one page that holds a
-// giant paragraph is uninterruptible and can hold the thread for ~0.7 s. The table pass and our own
-// deferred posts ride the same priority. For a large body that queue used to drain after unlock and
-// freeze the window for seconds; here it is drained while the progress bar still covers the document
-// and input is still guarded (documentOperationBusy). A fixed time cap released the document while
-// that stream was still running, so the drain ends on quiet turns instead: the body is unlocked only
-// after a continuous 1 s window in which no Background turn cost 50 ms or more (a gap between two
-// giant pages must not end it). The 15 s cap is a safety net, not the normal exit. Column widths stay
-// deferred (Surface.DeferFits) until every table is measured and then apply in one batch, because
-// fitting tables per background slice invalidated the whole document on every turn.
 Task DrainFileOpenBackgroundWorkAsync(FileOperation operation){return Task.FromResult(0);}
-// The drain has no reliable percentage (WPF formats in uneven Background turns), so the bar turns
-// indeterminate. It keeps the determinate bar's own look: same 5 px height, track brush and corner
-// radius, with a 30% segment in the same fill brush sliding left->right. The default Aero
-// indeterminate template has a different colour/track, so the template below replaces both states.
-// The motion is driven by the render clock and Render outranks the Background continuation posted by
-// the drain's yield, so it keeps animating between formatting turns.
 const double FileOpenBarFallbackWidth=340.0;
 static ControlTemplate FileOpenProgressTemplate(){
     var root=new FrameworkElementFactory(typeof(Grid));root.SetValue(UIElement.ClipToBoundsProperty,true);
@@ -86,23 +60,12 @@ static ControlTemplate FileOpenProgressTemplate(){
     return new ControlTemplate(typeof(ProgressBar)){VisualTree=root};
 }
 bool fileOpenIndeterminateUpdating;
-// The transform the indeterminate animation was actually started on. Stopping used to look the
-// template part up again, and a lookup that answers with a different Border (or with null) leaves
-// the animation running on the old one: a Forever DoubleAnimation keeps MediaContext's render loop
-// armed, and on a 4M-character body one render costs ~500 ms, so the window then spends most of
-// every 550 ms repainting a viewport the user never touched. Measured on the generated 4M body
-// (--file-bench, basic view, wrap on): animation left running -> longest 562 ms and 26 gaps over
-// 100 ms after unlock; animation stopped -> longest 47 ms, 0 gaps, which is b52's number.
 TranslateTransform fileOpenBarShift;
 void SetFileOpenIndeterminate(bool value){
     if(fileOpenProgress==null||fileOpenIndeterminateUpdating)return;
     fileOpenIndeterminateUpdating=true;
     try{
         fileOpenProgress.IsIndeterminate=value;
-        /* ApplyTemplate returns false once the template is already applied, so the lookup must not
-           be skipped on that result: a "false" has to reach the stop below, or the animation and the
-           stand-in window keep running while the in-window bar is determinate again (and the next
-           open cannot start its own stand-in). */
         ControlTemplate template=fileOpenProgress.Template;
         if(template!=null)fileOpenProgress.ApplyTemplate();
         var indicator=template==null?null:template.FindName("PART_Indicator",fileOpenProgress) as UIElement;
@@ -115,30 +78,16 @@ void SetFileOpenIndeterminate(bool value){
     double width=fileOpenProgress.ActualWidth;if(!(width>0))width=FileOpenBarFallbackWidth;
     double length=Math.Max(24.0,width*0.3);
     segment.Width=length;segment.Visibility=Visibility.Visible;
-    // A Transform is not a FrameworkElement, so the template cannot build it; each segment gets its own here.
     var shift=segment.RenderTransform as TranslateTransform;if(shift==null){shift=new TranslateTransform();segment.RenderTransform=shift;}
-    // A second start on a different Border must not leave the first one animating forever.
     if(fileOpenBarShift!=null&&!Object.ReferenceEquals(fileOpenBarShift,shift))fileOpenBarShift.BeginAnimation(TranslateTransform.XProperty,null);
     fileOpenBarShift=shift;
-    /* No animation in this window (b53 regression): a Forever clock keeps MediaContext rendering every
-       frame, each render of a 4M-character viewport costs ~0.5 s, and the drain then never sees a quiet
-       turn and runs to its 15 s cap (b52 47 ms -> 562 ms longest stall). Even a Collapsed segment's clock
-       ticks. Motion comes only from the stand-in window; in self-test the segment stays still. */
     shift.BeginAnimation(TranslateTransform.XProperty,null);shift.X=0;
-    /* A render-clock animation here would be driven by this thread's render pass. During
-       the layout drain a single WPF formatting turn can hold the thread for seconds, so the bar is
-       frozen on screen exactly when the user is most likely to think the app died. The stand-in
-       window below draws the same segment from its own dispatcher thread, so motion does not depend
-       on this thread reaching a frame. It is skipped in self-test mode, where benches and probes
-       measure this window's own frame timing. */
-    if(!Program.IsSelfTest||FileOpenBarStandInSelfTest){StartFileOpenBarStand(segment);/* the stand-in draws the whole bar (track + segment), so this one must not draw a second copy on top of it */segment.Visibility=Visibility.Collapsed;}
+#if PROBES
+    if(!Program.IsSelfTest||FileOpenBarStandInSelfTest)
+#endif
+    {StartFileOpenBarStand(segment);segment.Visibility=Visibility.Collapsed;}
 }
 void StopFileOpenBarAnimation(Border segment){
-    /* The stand-in is a separate window; it is stopped even when the template part was not found,
-       so "leave the indeterminate state" always takes the stand-in down with it. The animation is
-       stopped on the transform it was started on, not on whatever this lookup returned: a Forever
-       animation that keeps running holds MediaContext's render loop open, and every render of a
-       4M-character viewport costs ~0.5 s (see fileOpenBarShift). */
     var shift=segment==null?null:segment.RenderTransform as TranslateTransform;
     if(shift!=null)shift.BeginAnimation(TranslateTransform.XProperty,null);
     if(fileOpenBarShift!=null&&!Object.ReferenceEquals(fileOpenBarShift,shift))fileOpenBarShift.BeginAnimation(TranslateTransform.XProperty,null);
@@ -148,12 +97,31 @@ void StopFileOpenBarAnimation(Border segment){
 }
 void StartFileOpenScreenProgress(){if(fileOpenLabel!=null)fileOpenLabel.Text=T("화면 구성 중…");SetFileOpenIndeterminate(true);}
 void StopFileOpenScreenProgress(){SetFileOpenIndeterminate(false);}
+bool fileOpenSaveCommitting;
+FileOperation activeSaveConversionOperation;
+Button fileOpenCancel;
+void BeginFileOpenSaveCommit(CancellationToken cancellation){
+    cancellation.ThrowIfCancellationRequested();
+    fileOpenSaveCommitting=true;
+    if(fileOpenCancel!=null)fileOpenCancel.IsEnabled=false;
+    if(fileOpenLabel!=null)fileOpenLabel.Text=T("저장을 마무리하는 중…");
+}
 readonly Queue<FileOperation> fileOpenQueue=new Queue<FileOperation>();bool documentOperationBusy;CancellationTokenSource fileOpenCancellation;bool fileOpenRunning,fileOpenClosed;internal Exception LastFileOpenError;Border fileOpenOverlay;TextBlock fileOpenLabel;ProgressBar fileOpenProgress;DispatcherTimer fileOpenOverlayDelay;
-void EnsureFileOpenOverlay(){if(fileOpenOverlay==null){var panel=new StackPanel {Width=340,VerticalAlignment=VerticalAlignment.Center,HorizontalAlignment=HorizontalAlignment.Center};fileOpenLabel=new TextBlock {TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,0,0,12)};panel.Children.Add(fileOpenLabel);fileOpenProgress=new ProgressBar {Height=5,IsIndeterminate=false,Minimum=0,Maximum=100,Value=0,Margin=new Thickness(0,0,0,16),Template=FileOpenProgressTemplate()};fileOpenProgress.SizeChanged+=delegate{if(fileOpenProgress!=null&&fileOpenProgress.IsIndeterminate)SetFileOpenIndeterminate(true);};panel.Children.Add(fileOpenProgress);var cancel=new Button {Content=T("취소"),HorizontalAlignment=HorizontalAlignment.Right,MinWidth=70};cancel.Click+=delegate{CancelFileOpen();};panel.Children.Add(cancel);fileOpenOverlay=new Border {Child=panel};Panel.SetZIndex(fileOpenOverlay,200);}fileOpenOverlay.SetResourceReference(Border.BackgroundProperty,"Paper");fileOpenLabel.SetResourceReference(TextBlock.ForegroundProperty,"Ink");if(!area.Children.Contains(fileOpenOverlay))area.Children.Add(fileOpenOverlay);ResetFileOpenProgress();/* short opens finish before the overlay appears; only slow ones show progress and Cancel */fileOpenOverlay.Visibility=Visibility.Collapsed;if(fileOpenOverlayDelay==null){fileOpenOverlayDelay=new DispatcherTimer {Interval=TimeSpan.FromMilliseconds(400)};fileOpenOverlayDelay.Tick+=delegate{fileOpenOverlayDelay.Stop();if(documentOperationBusy&&fileOpenOverlay!=null)fileOpenOverlay.Visibility=Visibility.Visible;};}fileOpenOverlayDelay.Stop();fileOpenOverlayDelay.Start();documentOperationBusy=true;LayoutMode();}
-void HideFileOpenOverlay(){StopFileOpenScreenProgress();/* the stand-in is a separate window on its own thread: stop it here too, so a value that never reached StopFileOpenBarAnimation (no template part, guard flag) cannot leave it drawing */StopFileOpenBarStand();if(fileOpenOverlayDelay!=null)fileOpenOverlayDelay.Stop();if(fileOpenOverlay!=null)fileOpenOverlay.Visibility=Visibility.Collapsed;MeasureFileOpen("overlay-hidden");}
-/* Complete queued conversions that a save is waiting on as cancelled: Clear alone left the save's
-   task pending forever when its operation had not started yet. */
-void CancelFileOpen(){while(fileOpenQueue.Count>0){var pending=fileOpenQueue.Dequeue();if(pending.AfterWrite!=null){var afterWrite=pending.AfterWrite;pending.AfterWrite=null;try{afterWrite(false);}catch(Exception){}}if(pending.Completion!=null)pending.Completion.TrySetResult(false);}if(fileOpenCancellation!=null)fileOpenCancellation.Cancel();fileOpenLayoutReady=false;HideFileOpenOverlay();documentOperationBusy=false;LayoutMode();}
+void EnsureFileOpenOverlay(){if(fileOpenOverlay==null){var panel=new StackPanel {Width=340,VerticalAlignment=VerticalAlignment.Center,HorizontalAlignment=HorizontalAlignment.Center};fileOpenLabel=new TextBlock {TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,0,0,12)};panel.Children.Add(fileOpenLabel);fileOpenProgress=new ProgressBar {Height=5,IsIndeterminate=false,Minimum=0,Maximum=100,Value=0,Margin=new Thickness(0,0,0,16),Template=FileOpenProgressTemplate()};fileOpenProgress.SizeChanged+=delegate{if(fileOpenProgress!=null&&fileOpenProgress.IsIndeterminate)SetFileOpenIndeterminate(true);};panel.Children.Add(fileOpenProgress);fileOpenCancel=new Button {Content=T("취소"),HorizontalAlignment=HorizontalAlignment.Right,MinWidth=70};fileOpenCancel.Click+=delegate{CancelFileOpen();};panel.Children.Add(fileOpenCancel);fileOpenOverlay=new Border {Child=panel};Panel.SetZIndex(fileOpenOverlay,200);}fileOpenOverlay.SetResourceReference(Border.BackgroundProperty,"Paper");fileOpenLabel.SetResourceReference(TextBlock.ForegroundProperty,"Ink");if(!area.Children.Contains(fileOpenOverlay))area.Children.Add(fileOpenOverlay);ResetFileOpenProgress();fileOpenCancel.IsEnabled=!fileOpenSaveCommitting;fileOpenOverlay.Visibility=Visibility.Collapsed;if(fileOpenOverlayDelay==null){fileOpenOverlayDelay=new DispatcherTimer {Interval=TimeSpan.FromMilliseconds(400)};fileOpenOverlayDelay.Tick+=delegate{fileOpenOverlayDelay.Stop();if(documentOperationBusy&&fileOpenOverlay!=null)fileOpenOverlay.Visibility=Visibility.Visible;};}fileOpenOverlayDelay.Stop();fileOpenOverlayDelay.Start();documentOperationBusy=true;LayoutMode();}
+void HideFileOpenOverlay(){StopFileOpenScreenProgress();StopFileOpenBarStand();if(fileOpenOverlayDelay!=null)fileOpenOverlayDelay.Stop();if(fileOpenOverlay!=null)fileOpenOverlay.Visibility=Visibility.Collapsed;MeasureFileOpen("overlay-hidden");}
+void CancelFileOpen(){
+    if(fileOpenSaveCommitting)return;
+    while(fileOpenQueue.Count>0){var pending=fileOpenQueue.Dequeue();if(pending.AfterWrite!=null){var afterWrite=pending.AfterWrite;pending.AfterWrite=null;try{afterWrite(false);}catch(Exception){}}if(pending.Completion!=null)pending.Completion.TrySetResult(false);}
+    if(fileOpenCancellation!=null)fileOpenCancellation.Cancel();
+    fileOpenLayoutReady=false;
+    var conversion=activeSaveConversionOperation;
+    if(conversion!=null){
+        try{RollbackSaveConversion(conversion.Document);}
+        finally{try{SetSaveRewriteLock(false);}finally{CompleteFileOpenUnlock(conversion);}}
+        return;
+    }
+    HideFileOpenOverlay();documentOperationBusy=saveRewriteLocked;LayoutMode();
+}
 void QueueFileOpen(string name){EnqueueFileOperation(new FileOperation {Name=name});}
 void QueueModeConversion(){EnqueueFileOperation(NewModeConversionOperation(false,false,false));}
 void QueueModeConversion(bool beforeEditing,bool beforePreview){EnqueueFileOperation(NewModeConversionOperation(true,beforeEditing,beforePreview));}
@@ -174,134 +142,235 @@ bool IsModeConversionOwned(FileOperation operation){
     if(!operation.ConvertMode)return true;
     return ModeConversionTokenCurrent(operation.ConversionToken);
 }
-// A format-changing Save As uses the conversion queue: the conversion, the background drain, the
-// file write and the unlock all run inside one queued operation, so the overlay covers the whole
-// save and a later open cannot start before this one has written and released the document.
-FileOperation QueueModeConversionForSaveAsync(bool targetPlain,string target,Encoding encoding,string approvedPath=null,string approvedVersion=null,string expectedPath=null,string expectedVersion=null,Action<bool> afterWrite=null){
-    /* RunContinuationsAsynchronously: the awaiting save (SaveToPathAsync -> SaveAsync) resumes on
-       this dispatcher, and its conflict retry reads documentOperationBusy. Inline continuations
-       would run that retry before the drain's finally released the document (the completion is
-       set after CompleteFileOpenUnlock, so both halves of the fix agree). */
+async Task<bool> RunModeConversionForSaveAsync(bool targetPlain,string target,DiskFile.Target resolvedTarget,Encoding encoding,string approvedPath,string approvedVersion,string expectedPath,string expectedVersion,Action<bool> afterWrite){
     var token=CaptureModeConversionToken();
-    var operation=new FileOperation {ConvertMode=true,SaveMode=true,TargetPlain=targetPlain,SaveTarget=target,SaveApprovedPath=approvedPath,SaveApprovedVersion=approvedVersion,SaveExpectedPath=expectedPath,SaveExpectedVersion=expectedVersion,SaveEncoding=encoding,AfterWrite=afterWrite,Document=token.Tab,ConversionToken=token,Completion=new System.Threading.Tasks.TaskCompletionSource<bool>(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously)};
-    if(fileOpenClosed)operation.Completion.TrySetResult(false);else EnqueueFileOperation(operation);
-    return operation;
+    var operation=new FileOperation {ConvertMode=true,SaveMode=true,TargetPlain=targetPlain,SaveTarget=target,SaveResolvedTarget=resolvedTarget,SaveApprovedPath=approvedPath,SaveApprovedVersion=approvedVersion,SaveExpectedPath=expectedPath,SaveExpectedVersion=expectedVersion,SaveEncoding=encoding,AfterWrite=afterWrite,Document=token.Tab,ConversionToken=token,Completion=new System.Threading.Tasks.TaskCompletionSource<bool>(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously)};
+    if(confirmedReopenSaveCancellation.HasValue)
+        await RunFileOperationAsync(operation,confirmedReopenSaveCancellation.Value);
+    else EnqueueFileOperation(operation);
+    return await operation.Completion.Task;
 }
+#if PROBES
 internal static Action<string> FileOpenErrorNotice=null;
-void ReportFileOpenError(Exception error){string message=T("파일을 열 수 없습니다.\n")+error.Message;Action<string> notice=FileOpenErrorNotice;if(notice!=null){try{notice(message);}catch(Exception){}return;}if(!Program.IsSelfTest&&!fileOpenClosed){EnsureVisibleForeground();MessageBox.Show(this,message,"MDNote");}}
-void EnqueueFileOperation(FileOperation operation){if(fileOpenClosed)return;if(!operation.ConvertMode)MeasureFileOpen("request");fileOpenQueue.Enqueue(operation);if(fileOpenRunning)return;fileOpenRunning=true;Dispatcher.BeginInvoke(DispatcherPriority.Background,new Action(async delegate{await DrainFileOpens();}));}
+#endif
+void ReportFileOpenError(Exception error){string message=T("파일을 열 수 없습니다.\n")+error.Message;
+#if PROBES
+Action<string> notice=FileOpenErrorNotice;if(notice!=null){try{notice(message);}catch(Exception){}return;}
+#endif
+if(!Program.IsSelfTest&&!fileOpenClosed){EnsureVisibleForeground();ShowDocumentNotice(message,"MDNote");}}
+void EnqueueFileOperation(FileOperation operation){if(fileOpenClosed){if(operation.AfterWrite!=null){var afterWrite=operation.AfterWrite;operation.AfterWrite=null;try{afterWrite(false);}catch(Exception){}}if(operation.Completion!=null)operation.Completion.TrySetResult(false);return;}if(!operation.ConvertMode)MeasureFileOpen("request");int ahead=operation.SaveMode?fileOpenQueue.Count:0;fileOpenQueue.Enqueue(operation);for(int i=0;i<ahead;i++)fileOpenQueue.Enqueue(fileOpenQueue.Dequeue());StartFileOpenDrain();}
+bool CanDrainFileOpens(){return !fileOpenClosed&&fileOpenCancellation==null&&fileOpenQueue.Count>0&&(!DeferTabActivation||fileOpenQueue.Peek().SaveMode);}
+void RequeueFileOperation(FileOperation operation){
+    if(operation==null||fileOpenClosed)return;
+    operation.Requeued=true;
+    var items=new List<FileOperation>(fileOpenQueue.Count+1);
+    bool inserted=false;
+    while(fileOpenQueue.Count>0){
+        var existing=fileOpenQueue.Dequeue();
+        if(!inserted&&!existing.SaveMode){items.Add(operation);inserted=true;}
+        items.Add(existing);
+    }
+    if(!inserted)items.Add(operation);
+    for(int i=0;i<items.Count;i++)fileOpenQueue.Enqueue(items[i]);
+}
+void FailQueuedFileOpens(){while(fileOpenQueue.Count>0){var pending=fileOpenQueue.Dequeue();if(pending.AfterWrite!=null){var afterWrite=pending.AfterWrite;pending.AfterWrite=null;try{afterWrite(false);}catch(Exception){}}if(pending.Completion!=null)pending.Completion.TrySetResult(false);}}
+void StartFileOpenDrain(){SchedulePendingTabActivation();if(fileOpenRunning||!CanDrainFileOpens())return;fileOpenRunning=true;Dispatcher.BeginInvoke(DispatcherPriority.Background,new Action(async delegate{await DrainFileOpens();}));}
 async Task DrainFileOpens(){
     try{
-        while(fileOpenQueue.Count>0&&!fileOpenClosed){
-            var operation=fileOpenQueue.Dequeue();fileOpenUnlocked=false;fileOpenLayoutReady=false;ResetFileOpenProgress();
+        while(CanDrainFileOpens()){
+            var operation=fileOpenQueue.Dequeue();
             using(var cancellation=new CancellationTokenSource()){
                 fileOpenCancellation=cancellation;
-                /* A save's waiter resumes on this dispatcher (SaveToPathAsync awaits Completion) and
-                   its SaveAsync conflict retry checks documentOperationBusy. Completing a save inside
-                   the try posts that continuation before the finally unlocks the document, so the
-                   retry can run while the operation is still busy and return false with no message.
-                   The result is therefore held and posted after CompleteFileOpenUnlock below; the
-                   source is also created with RunContinuationsAsynchronously, so a waiter never runs
-                   inline on the turn that completes it. */
-                bool complete=false,completeResult=false;Exception completeError=null;
-                try{
-                    LastFileOpenError=null;
-                    /* A save conversion that finds the tab already in its target mode (a queued mode
-                       toggle ran first) has nothing to convert. A tab switch after the request owns
-                       no conversion: without this the conversion or write below could target another tab. */
-                    bool owned=IsModeConversionOwned(operation);
-                    if((operation.SaveMode||operation.ConvertMode)&&!owned){complete=true;completeResult=false;}
-                    else if(operation.SaveMode&&operation.TargetPlain==PlainText){/* only the write below */}
-                    else if(operation.ConvertMode){
-                        operation.Started=true;
-                        /* A save conversion holds its mode entry until the file write succeeds; a
-                           user toggle records it at once. */
-                        saveConversionDeferred=operation.SaveMode;
-                        try{await ConvertTextModeCoreAsync(cancellation.Token,operation.HasBeforeView?(bool?)operation.BeforeEditing:null,operation.HasBeforeView?(bool?)operation.BeforePreview:null,operation.ConversionToken);}
-                        finally{saveConversionDeferred=false;}
-                    }
-                    else await OpenPreparedFileAsync(operation.Name,operation.CodePage,cancellation.Token,operation);
-                    if(operation.SaveMode&&owned){
-                        /* Write before the unlock so the overlay and the busy guard cover the file
-                           write too, and so a queued operation cannot start in between. The tab must
-                           still be the one the save started on (a switch during the conversion must
-                           not write another document to this path). */
-                        bool ready=operation.TargetPlain==PlainText&&ModeConversionIdentityCurrent(operation.ConversionToken);
-                        if(ready){
-                            /* A writer that reports false without throwing must roll back like a
-                               thrown failure: a held mode entry is never recorded as saved. */
-                            bool wrote=WriteConvertedToPath(operation.SaveTarget,operation.SaveEncoding,true,operation.SaveApprovedPath,operation.SaveApprovedVersion,operation.SaveExpectedPath,operation.SaveExpectedVersion);
-                            if(wrote)FinishSaveConversion(operation.Document);else RollbackSaveConversion(operation.Document);
-                            ready=wrote;
-                        }else{
-                            /* A view or document change interrupted the conversion (the commit and
-                               this check run in one turn, so a committed conversion is always
-                               ready) and TextMode.ReportAbortedTextConversion already showed its
-                               own box; the save's follow-up notice would be a second modal for one
-                               Ctrl+S. */
-                            RollbackSaveConversion(operation.Document);
-                            if(operation.Started)LastSaveReported=true;
-                        }
-                        complete=true;completeResult=ready;
-                    }else if(operation.Completion!=null&&!operation.SaveMode&&!complete){complete=true;completeResult=!operation.ConvertMode||operation.TargetPlain==PlainText;}
-                }catch(OperationCanceledException){
-                    /* A cancel after the conversion committed still has to put the tab back; before
-                       the commit there is nothing to roll back. */
-                    if(operation.SaveMode){try{RollbackSaveConversion(operation.Document);}catch(Exception){/* the cancellation is the result; never hang the waiting save */}}
-                    if(operation.Completion!=null){complete=true;completeResult=false;}
-                }
-                catch(Exception error){
-                    /* The write failed (encoder refusal, conflict, lock, cancellation of the lease):
-                       the tab must not stay converted while path/saved still name the old file. */
-                    if(operation.SaveMode){try{RollbackSaveConversion(operation.Document);}catch(Exception){/* keep the original save error */}}
-                    LastFileOpenError=error;
-                    if(!operation.SaveMode)ReportFileOpenError(error);
-                    if(operation.Completion!=null){complete=true;completeError=error;}
-                }finally{
-                    fileOpenCancellation=null;
-                    if(complete&&completeError==null&&operation.AfterWrite!=null){
-                        var afterWrite=operation.AfterWrite;operation.AfterWrite=null;
-                        try{afterWrite(completeResult);}catch(Exception afterError){if(operation.Completion!=null)completeError=afterError;}
-                    }
-                    /* A save or stale mode conversion that never started has no overlay to
-                       release; every other operation unlocks here. */
-                    if((!operation.SaveMode&&!operation.ConvertMode)||operation.Started)CompleteFileOpenUnlock(operation);
-                    if(complete&&operation.Completion!=null){if(completeError!=null)operation.Completion.TrySetException(completeError);else operation.Completion.TrySetResult(completeResult);}
-                }
+                try{await RunFileOperationAsync(operation,cancellation.Token);}
+                finally{fileOpenCancellation=null;}
             }
         }
-    }finally{fileOpenRunning=false;}
+    }finally{if(fileOpenClosed)FailQueuedFileOpens();fileOpenRunning=false;SchedulePendingTabActivation();}
 }
-bool ActivateOpenFile(string full){foreach(var state in documents)if(String.Equals(state==activeDocument?path:state.Path,full,StringComparison.OrdinalIgnoreCase)){switchingTabs=true;documentTabs.SelectedItem=state.Item;switchingTabs=false;SwitchTab(state);return true;}return false;}
-sealed class OpenedFile {internal string Text,Buffer,Newline,Fingerprint;internal Encoding Encoding;internal byte[] Bytes;/* The file's time and length read just before its bytes (FileChangeWatch.cs). */internal DiskStamp Stamp;}
-/* `operation` is optional so probe/test callers that invoke the open directly keep their signature; without it the table-fit hold falls back to the current viewer. */
-async Task OpenPreparedFileAsync(string name,int? codePage,CancellationToken cancellation,FileOperation operation=null){/* Direct callers (probes) skip the drain's per-operation reset; without it a second open keeps the first open's unlock/busy state. */fileOpenUnlocked=false;fileOpenLayoutReady=false;/* Every return below (an already-open file found during the read, a handover to a new window, a cancel) must release the overlay and the busy guard even when the caller is not DrainFileOpens; the unlock is idempotent. */try{await OpenPreparedFileCoreAsync(name,codePage,cancellation,operation);}finally{CompleteFileOpenUnlock(operation);}}
-async Task OpenPreparedFileCoreAsync(string name,int? codePage,CancellationToken cancellation,FileOperation operation){string full=Path.GetFullPath(name);/* A folder dropped on the window used to reach the text reader and answer with its access-denied exception. Say it is a folder before the read and before the overlay. */if(Directory.Exists(full))throw new IOException(T("폴더는 열 수 없습니다. MDNote는 파일만 열 수 있습니다."));/* One file is one tab/window, the explicit-encoding route included: an already-open file switches to the tab or window that holds it instead of being read a second time (user rule A26, UI bug hunt 4 item 2). */if(ActivateOpenFile(full))return;if(ActivateFileInOtherWindow(full))return;/* The new-window decision waits for a successful read: a blank window created before it would stay as an empty "새 문서" when the read fails (a CP949 file opened as UTF-8). */EnsureFileOpenOverlay();fileOpenLabel.Text=T("파일을 읽는 중…")+"\n"+Path.GetFileName(full);LastFileOpenError=null;
-OpenedFile loaded=operation==null?null:operation.Prepared;if(loaded==null)loaded=await Task.Run(delegate{cancellation.ThrowIfCancellationRequested();var result=new OpenedFile();result.Stamp=DiskStamp.Read(full,null);bool alreadyNormalized;result.Text=ReadTextFileForOpen(full,codePage,out result.Encoding,out result.Fingerprint,out result.Bytes,out result.Newline,out alreadyNormalized);MeasureFileOpen("read-done");cancellation.ThrowIfCancellationRequested();if(alreadyNormalized){result.Buffer=result.Text;}else{result.Buffer=NormalizeLineEndings(result.Text,result.Newline);result.Text=null;}MeasureFileOpen("normalize-done");cancellation.ThrowIfCancellationRequested();return result;},cancellation);cancellation.ThrowIfCancellationRequested();if(fileOpenClosed)return;MeasureFileOpen("parse-done");PreparingFileOpenScreen();SetFileOpenProgress(72);/* Paint the preparation label and the parse share before the remaining synchronous UI work. */await Dispatcher.InvokeAsync(new Action(delegate{}),DispatcherPriority.Background);cancellation.ThrowIfCancellationRequested();if(fileOpenClosed||ActivateOpenFile(full)||ActivateFileInOtherWindow(full))return;bool blank=path==""&&IsActiveTextEmpty&&!HasSavedBaseline&&!recoveredDocument;if(!blank){/* The document state can change while the read awaited: a toggle of the new-window option during the open, or a first character typed into this blank tab, can make this window the wrong home now, and a tab created here would sit under a strip the option hides. The window and the already-read text are handed over only here, after the read succeeded. */if(!openInTabs){OpenFileInNewWindow(full,codePage,loaded);return;}CreateTab();}/* SwitchTab replaces area.Children; keep the busy overlay above the new surfaces. */if(fileOpenOverlay!=null&&!area.Children.Contains(fileOpenOverlay))area.Children.Add(fileOpenOverlay);MeasureFileOpen("create-tab-done");/* Bind the operation to the tab that receives the document, so a later tab switch is detectable. */if(operation!=null)operation.Document=activeDocument;pendingLoadStamp=loaded.Stamp;try{ApplyLoadedFile(full,loaded.Text,loaded.Encoding,loaded.Fingerprint,loaded.Bytes,loaded.Buffer,loaded.Newline,codePage);}finally{pendingLoadStamp=null;}if(operation!=null)operation.Prepared=null;/* the new window owns the text now */MeasureFileOpen("apply-loaded-done");RememberRecent(full);CaptureTab();RefreshTabCaption();MeasureFileOpen("open-refresh-done");/* Render already refreshed the outline for this document. */await Dispatcher.InvokeAsync(new Action(delegate{}),DispatcherPriority.Background);/* Keep the overlay/input guard through the first render, not just through parsing. */await Dispatcher.InvokeAsync(new Action(delegate{if(fileOpenClosed)return;UpdateLayout();MeasureFileOpen("first-layout-done");}),DispatcherPriority.Loaded);await DrainFileOpenBackgroundWorkAsync(operation);await Dispatcher.InvokeAsync(new Action(delegate{if(fileOpenClosed)return;if(OwnsOpenView(operation))PrepareFileOpenLayout();CompleteFileOpenUnlock(operation);}),DispatcherPriority.Loaded);}
-/* One place moves a file open to a new window: the entry check and the re-check after the awaited read have to agree, or a tab lands in a window whose strip the option hides. The new window carries the same operation shape the entry path always used. */
-void OpenFileInNewWindow(string full,int? codePage,OpenedFile prepared=null){var other=new MainWindow();other.SetOpenInTabs(false);other.Show();other.EnsureVisibleForeground();other.EnqueueFileOperation(new FileOperation {Name=full,CodePage=codePage,Prepared=prepared});}
-void ApplyLoadedFile(string name,string value,Encoding encoding,string fingerprint,byte[] originalBytes,string normalizedBuffer=null,string newline=null,int? explicitCodePage=null){recoveredDocument=false;documentEncoding=encoding;this.explicitCodePage=explicitCodePage;documentFingerprint=fingerprint;documentFingerprintPath=Path.GetFullPath(name);TakeLoadedFileStamp(documentFingerprintPath);documentNewline=newline??DetectNewline(value);string buffer=normalizedBuffer??NormalizeLineEndings(value,documentNewline);documentOriginalBytes=normalizedBuffer!=null?originalBytes:buffer==value?null:originalBytes;textMode=String.Equals(Path.GetExtension(name),".txt",StringComparison.OrdinalIgnoreCase);path=Path.GetFullPath(name);ClearSavedState();loading=true;preview.IsChecked=false;loading=false;bool previous=applyingLoadedFile;applyingLoadedFile=true;/* 11-01: a .txt opened with editing=true while the screen showed the read view, so the first Ctrl+E only turned editing off (a no-op on screen); it now opens like .md (VM trace 16:06). */bool targetEditing=alwaysEditing;try{loading=true;editing=targetEditing;loading=false;SetText(buffer);SetMode(targetEditing);source.ScrollToHome();}finally{applyingLoadedFile=previous;}StoreSavedBaseline(buffer,true);UpdateTitle();RefreshSearch();}
-/* ---- Stand-in window for the indeterminate progress bar --------------------------------
-   The bar lives in this window and is animated by a render-clock DoubleAnimation, which only
-   paints when this window's UI thread reaches a render pass. The drain that follows the first
-   layout runs WPF's own pagination at Background priority; a single table or one giant paragraph
-   can hold the thread for 0.5-8 s, and the bar then looks frozen (user report on the 4M body:
-   "화면 구성 중" with a bar that does not move). A dispatcher timer cannot help, it is the same
-   thread. So the same 5 px track and 30% accent segment are drawn by a borderless, click-through
-   window on its own STA thread, positioned over the in-window bar. It stops as soon as the
-   in-window bar leaves the indeterminate state, so nothing extra is on screen at any other time.
-   Look is unchanged: same height, colours, corner radius, easing and 1.4 s pass. */
+async Task RunFileOperationAsync(FileOperation operation,CancellationToken cancellation){
+    fileOpenUnlocked=false;fileOpenLayoutReady=false;ResetFileOpenProgress();
+    operation.Requeued=false;
+    bool complete=false,completeResult=false;Exception completeError=null;
+    try{
+        cancellation.ThrowIfCancellationRequested();
+        if(fileOpenClosed)throw new OperationCanceledException();
+        LastFileOpenError=null;
+        bool owned=IsModeConversionOwned(operation);
+        if((operation.SaveMode||operation.ConvertMode)&&!owned){complete=true;completeResult=false;}
+        else if(operation.SaveMode&&operation.TargetPlain==PlainText){}
+        else if(operation.ConvertMode){
+            operation.Started=true;
+            if(operation.SaveMode)activeSaveConversionOperation=operation;
+            await ConvertTextModeCoreAsync(cancellation,operation.HasBeforeView?(bool?)operation.BeforeEditing:null,operation.HasBeforeView?(bool?)operation.BeforePreview:null,operation.ConversionToken,operation.SaveMode);
+            cancellation.ThrowIfCancellationRequested();
+        }
+        else await OpenPreparedFileAsync(operation.Name,operation.CodePage,cancellation,operation);
+        if(operation.SaveMode&&owned){
+            bool ready=operation.TargetPlain==PlainText&&ModeConversionIdentityCurrent(operation.ConversionToken);
+            if(ready){
+                cancellation.ThrowIfCancellationRequested();
+                await WriteConvertedToPathAsync(operation.SaveTarget,operation.SaveEncoding,true,operation.SaveApprovedPath,operation.SaveApprovedVersion,operation.SaveExpectedPath,operation.SaveExpectedVersion,operation.SaveResolvedTarget,
+                    beforeCommit:delegate{Dispatcher.Invoke(new Action(delegate{BeginFileOpenSaveCommit(cancellation);}),DispatcherPriority.Background);});
+            }else{
+                RollbackSaveConversion(operation.Document);
+                if(operation.Started)LastSaveReported=true;
+            }
+            complete=true;completeResult=ready;
+        }else if(operation.Completion!=null&&!operation.SaveMode&&!complete&&!operation.Requeued){complete=true;completeResult=!operation.ConvertMode||operation.TargetPlain==PlainText;}
+    }catch(OperationCanceledException){
+        if(operation.SaveMode){try{RollbackSaveConversion(operation.Document);}catch(Exception){}}
+        if(operation.Completion!=null){complete=true;completeResult=false;}
+    }
+    catch(Exception error){
+        if(operation.SaveMode){try{RollbackSaveConversion(operation.Document);}catch(Exception){}}
+        else{LastFileOpenError=error;ReportFileOpenError(error);}
+        if(operation.Completion!=null){complete=true;if(!operation.SaveMode||!cancellation.IsCancellationRequested||fileOpenSaveCommitting)completeError=error;}
+    }finally{
+        if(activeSaveConversionOperation==operation)activeSaveConversionOperation=null;
+        if(complete&&completeError==null&&operation.AfterWrite!=null){
+            var afterWrite=operation.AfterWrite;operation.AfterWrite=null;
+            try{afterWrite(completeResult);}catch(Exception afterError){if(operation.Completion!=null)completeError=afterError;}
+        }
+        try{if((!operation.SaveMode&&!operation.ConvertMode)||operation.Started)CompleteFileOpenUnlock(operation);}
+        finally{if(operation.SaveMode)fileOpenSaveCommitting=false;}
+        if(complete&&operation.Completion!=null){if(completeError!=null)operation.Completion.TrySetException(completeError);else operation.Completion.TrySetResult(completeResult);}
+    }
+}
+DocumentTab pendingActivateTab;
+string pendingActivateAnchorFile,pendingActivateAnchorFragment;
+DiskFile.Target pendingActivateAnchorTarget;
+bool pendingTabActivationQueued;
+bool DeferTabActivation {get{return SaveAlreadyPending||IsDocumentDialogOpen;}}
+void SchedulePendingTabActivation(){
+    if(pendingTabActivationQueued||fileOpenClosed||placementClosed||closeApproved)return;
+    if(pendingActivateTab==null&&pendingActivateAnchorFragment==null)return;
+    pendingTabActivationQueued=true;
+    Dispatcher.BeginInvoke(DispatcherPriority.Background,new Action(delegate{
+        pendingTabActivationQueued=false;
+        FlushPendingTabActivation();
+    }));
+}
+void FlushPendingTabActivation(){
+    if(fileOpenClosed||placementClosed||closeApproved||DeferTabActivation||fileOpenRunning)return;
+    if(pendingActivateTab!=null){
+        var tab=pendingActivateTab;pendingActivateTab=null;
+        if(documents.Contains(tab)&&!Object.ReferenceEquals(tab,activeDocument))SelectTabForSwitch(tab);
+    }
+    if(pendingActivateAnchorFragment!=null){
+        string file=pendingActivateAnchorFile,fragment=pendingActivateAnchorFragment;
+        var target=pendingActivateAnchorTarget;
+        pendingActivateAnchorFile=pendingActivateAnchorFragment=null;pendingActivateAnchorTarget=null;
+        GoToLinkAnchor(file,fragment,target);
+    }
+}
+bool ActivateOpenFile(string full,DiskFile.Target target=null){
+    var tab=FindFileTab(full,target);if(tab==null)return false;
+    if(pendingActivateAnchorFragment!=null&&!TabMatchesFile(tab,pendingActivateAnchorFile,pendingActivateAnchorTarget)){pendingActivateAnchorFile=pendingActivateAnchorFragment=null;pendingActivateAnchorTarget=null;}
+    if(DeferTabActivation){pendingActivateTab=tab;return true;}
+    pendingActivateTab=null;SelectTabForSwitch(tab);return true;
+}
+sealed class OpenedFile {internal string Text,Buffer,Newline,Fingerprint;internal Encoding Encoding;internal byte[] Bytes;internal DiskStamp Stamp;internal Exception Error;internal DiskFile.Target Target {get{return Stamp==null?null:Stamp.Target;}}}
+static string ReadStampedFileForOpen(string full,int? codePage,out DiskStamp stamp,out Encoding encoding,out string fingerprint,out byte[] bytes,out string newline,out bool alreadyNormalized){
+    var result=new OpenedFile();
+    string value=ReadTextStreamVersion(full,codePage,true,out encoding,out fingerprint,out bytes,out newline,out alreadyNormalized,delegate(DiskStamp captured){result.Stamp=captured;});
+    stamp=result.Stamp;
+    return value;
+}
+static OpenedFile ReadOpenCandidate(string full,int? codePage,string folderError,CancellationToken cancellation,Action<string> measure=null){
+    cancellation.ThrowIfCancellationRequested();
+    var result=new OpenedFile();
+    try{
+        if(Directory.Exists(full))throw new IOException(folderError);
+        bool normalized;
+        result.Text=ReadTextStreamVersion(full,codePage,true,out result.Encoding,out result.Fingerprint,out result.Bytes,out result.Newline,out normalized,delegate(DiskStamp stamp){result.Stamp=stamp;});
+        if(measure!=null)measure("read-done");
+        cancellation.ThrowIfCancellationRequested();
+        result.Buffer=normalized?result.Text:NormalizeLineEndings(result.Text,result.Newline);
+        if(!normalized)result.Text=null;
+        if(measure!=null)measure("normalize-done");
+    }catch(OperationCanceledException){throw;}
+    catch(Exception error){result.Error=error;}
+    cancellation.ThrowIfCancellationRequested();
+    return result;
+}
+async Task OpenPreparedFileAsync(string name,int? codePage,CancellationToken cancellation,FileOperation operation=null){fileOpenUnlocked=false;fileOpenLayoutReady=false;try{await OpenPreparedFileCoreAsync(name,codePage,cancellation,operation);}finally{CompleteFileOpenUnlock(operation);}}
+async Task<bool> SaveConfirmedReopenAsync(CancellationToken cancellation){
+    if(cancellation.IsCancellationRequested)return false;
+    confirmedReopenSaveCancellation=cancellation;
+    try{return await SaveTaskOnDispatcher(false);}
+    finally{confirmedReopenSaveCancellation=null;}
+}
+async Task<bool> ReopenFileWithEncoding(string full,DiskFile.Target target,int? codePage,CancellationToken cancellation,FileOperation operation){
+    cancellation.ThrowIfCancellationRequested();
+    if(fileOpenClosed)return true;
+    if(operation!=null&&!operation.SaveMode&&DeferTabActivation){RequeueFileOperation(operation);return true;}
+    var tab=FindFileTab(full,target);
+    if(tab==null){
+        var owner=FindFileWindow(Application.Current,full,target);
+        if(owner==null||owner==this)return false;
+        owner.EnsureVisibleForeground();
+        owner.EnqueueFileOperation(new FileOperation {Name=full,CodePage=codePage,Reopen=true});
+        return true;
+    }
+    if(SaveAlreadyPending)return true;
+    SelectTabForSwitch(tab);
+    if(activeDocument!=tab)return true;
+    if(operation!=null)operation.Document=tab;
+    int generation=tabSwitchGeneration;
+    string reopenPath=path;
+    SyncCleanFromSource();
+    if(HasUnsavedEdits){
+        if(documentOperationBusy){documentOperationBusy=false;HideFileOpenOverlay();LayoutMode();}
+        if(!await ConfirmDocumentAsync(delegate{return SaveConfirmedReopenAsync(cancellation);}))return true;
+    }
+    if(cancellation.IsCancellationRequested||activeDocument!=tab||generation!=tabSwitchGeneration||fileOpenClosed||placementClosed||closeApproved||SaveAlreadyPending)return true;
+    if(!SameFullPath(reopenPath,path)){if(operation!=null)operation.Document=null;return false;}
+    var stamp=documentStamp;
+    fileOpenUnlocked=false;fileOpenLayoutReady=false;
+    EnsureFileOpenOverlay();fileOpenLabel.Text=T("파일을 읽는 중…")+"\n"+Path.GetFileName(reopenPath);
+    await ReloadDiskCore(reopenPath,codePage,delegate{return !fileOpenClosed&&!placementClosed&&!closeApproved&&!SaveAlreadyPending&&generation==tabSwitchGeneration&&activeDocument==tab&&Object.ReferenceEquals(stamp,documentStamp);},cancellation:cancellation);
+    return true;
+}
+async Task OpenPreparedFileCoreAsync(string name,int? codePage,CancellationToken cancellation,FileOperation operation){
+    string full=Path.GetFullPath(name);
+    bool reopen=operation!=null?operation.Reopen:codePage.HasValue;
+    EnsureOpenTargetNotReserved(full,null);
+    if(reopen?await ReopenFileWithEncoding(full,null,codePage,cancellation,operation):ActivateOpenFile(full)||ActivateOtherFile(full,null))return;
+    EnsureFileOpenOverlay();fileOpenLabel.Text=T("파일을 읽는 중…")+"\n"+Path.GetFileName(full);LastFileOpenError=null;
+    OpenedFile loaded=operation==null?null:operation.Prepared;
+    if(loaded==null){string folderError=T("폴더는 열 수 없습니다. MDNote는 파일만 열 수 있습니다.");loaded=await Task.Run(delegate{return ReadOpenCandidate(full,codePage,folderError,cancellation,MeasureFileOpen);},cancellation);}
+    cancellation.ThrowIfCancellationRequested();if(fileOpenClosed)return;
+    EnsureOpenTargetNotReserved(full,loaded.Target);
+    if(operation!=null&&!operation.SaveMode&&DeferTabActivation){operation.Prepared=loaded;RequeueFileOperation(operation);return;}
+    if(reopen?await ReopenFileWithEncoding(full,loaded.Target,codePage,cancellation,operation):ActivateOpenFile(full,loaded.Target)||ActivateOtherFile(full,loaded.Target))return;
+    if(loaded.Error!=null)throw loaded.Error;
+    MeasureFileOpen("parse-done");PreparingFileOpenScreen();SetFileOpenProgress(72);
+    await Dispatcher.InvokeAsync(new Action(delegate{}),DispatcherPriority.Background);
+    cancellation.ThrowIfCancellationRequested();
+    if(fileOpenClosed)return;
+    EnsureOpenTargetNotReserved(full,loaded.Target);
+    if(operation!=null&&!operation.SaveMode&&DeferTabActivation){operation.Prepared=loaded;RequeueFileOperation(operation);return;}
+    if(reopen?await ReopenFileWithEncoding(full,loaded.Target,codePage,cancellation,operation):ActivateOpenFile(full,loaded.Target)||ActivateOtherFile(full,loaded.Target))return;
+    bool blank=CanReuseUntouchedBlankTab();
+    if(!blank){if(!openInTabs&&(operation==null||!operation.ForceTab)){OpenFileInNewWindow(full,codePage,loaded,reopen,operation!=null&&operation.ForceEditing,operation);return;}CreateTab();}
+    if(fileOpenOverlay!=null&&!area.Children.Contains(fileOpenOverlay))area.Children.Add(fileOpenOverlay);
+    MeasureFileOpen("create-tab-done");
+    if(operation!=null)operation.Document=activeDocument;
+    ApplyLoadedFile(full,loaded.Text,loaded.Encoding,loaded.Fingerprint,loaded.Bytes,loaded.Buffer,loaded.Newline,codePage,loaded.Stamp,operation!=null&&operation.ForceEditing?(bool?)true:null);
+    if(operation!=null)operation.Prepared=null;
+    MeasureFileOpen("apply-loaded-done");RememberRecent(full);CaptureTab();RefreshTabCaption();MeasureFileOpen("open-refresh-done");
+    await Dispatcher.InvokeAsync(new Action(delegate{}),DispatcherPriority.Background);
+    await Dispatcher.InvokeAsync(new Action(delegate{if(fileOpenClosed)return;UpdateLayout();MeasureFileOpen("first-layout-done");}),DispatcherPriority.Loaded);
+    await DrainFileOpenBackgroundWorkAsync(operation);
+    await Dispatcher.InvokeAsync(new Action(delegate{if(fileOpenClosed)return;if(OwnsOpenView(operation))PrepareFileOpenLayout();CompleteFileOpenUnlock(operation);}),DispatcherPriority.Loaded);
+}
+void OpenFileInNewWindow(string full,int? codePage,OpenedFile prepared,bool reopen,bool forceEditing,FileOperation handoff=null){var other=new MainWindow();other.SetOpenInTabs(false);other.Show();other.EnsureVisibleForeground();var next=new FileOperation {Name=full,CodePage=codePage,Prepared=prepared,Reopen=reopen,ForceEditing=forceEditing};if(handoff!=null&&handoff.Completion!=null){handoff.HandoffWindow=other;next.Completion=handoff.Completion;handoff.Completion=null;}other.EnqueueFileOperation(next);}
+void ApplyLoadedFile(string name,string value,Encoding encoding,string fingerprint,byte[] originalBytes,string normalizedBuffer=null,string newline=null,int? explicitCodePage=null,DiskStamp stamp=null,bool? openEditing=null,bool restoreSourceView=false){recoveredDocument=false;documentEncoding=encoding;this.explicitCodePage=explicitCodePage;documentFingerprint=fingerprint;documentFingerprintPath=Path.GetFullPath(name);TakeLoadedFileStamp(documentFingerprintPath,stamp);documentNewline=newline??DetectNewline(value);string buffer=normalizedBuffer??NormalizeLineEndings(value,documentNewline);documentOriginalBytes=normalizedBuffer!=null?originalBytes:buffer==value?null:originalBytes;textMode=String.Equals(Path.GetExtension(name),".txt",StringComparison.OrdinalIgnoreCase);path=Path.GetFullPath(name);ClearSavedState();SetPreviewSilently(false);bool previous=applyingLoadedFile;applyingLoadedFile=true;bool targetEditing=openEditing??alwaysEditing;try{loading=true;editing=targetEditing;loading=false;SetText(buffer);SetModeRestoring(targetEditing,restoreSourceView);source.ScrollToHome();}finally{applyingLoadedFile=previous;}StoreSavedBaseline(buffer,true);UpdateTitle();RefreshSearch();}
 Window fileOpenBarStand;
 System.Threading.Thread fileOpenBarStandThread;
 System.Windows.Threading.Dispatcher fileOpenBarStandDispatcher;
 volatile bool fileOpenBarStandWanted;
-/* Whether the stand-in may be on screen: the main window is foreground and not minimized. Read by
-   the stand-in thread only (plain bool), written by the UI thread from the window's own events. */
 volatile bool fileOpenBarStandShow=true;
-/* Start/Stop/thread cleanup all take this lock: the old code read the thread field twice (a null
-   write from the thread's finally could turn the second read into an NRE) and a Stop followed by
-   a quick Start could leave an exiting thread owning the "alive" field, so the window closed and
-   the next open had no bar at all. */
 readonly object fileOpenBarStandSync=new object();
 bool fileOpenBarStandEventsHooked;
 System.Windows.Media.Color fileOpenBarAccent=System.Windows.Media.Color.FromRgb(37,99,235);
@@ -311,14 +380,11 @@ void StartFileOpenBarStand(Border segment){
     if(fileOpenProgress==null)return;
     HookFileOpenBarStandEvents();
     fileOpenBarStandWanted=true;fileOpenBarStandShow=IsActive&&WindowState!=WindowState.Minimized;
-    // The colours come from the same resources the template uses, so a theme switch is followed.
     var accent=(SolidColorBrush)TryFindResource("Accent");if(accent!=null)fileOpenBarAccent=accent.Color;
     var track=(SolidColorBrush)TryFindResource("Line");if(track!=null)fileOpenBarTrack=track.Color;
     double width=fileOpenProgress.ActualWidth>0?fileOpenProgress.ActualWidth:FileOpenBarFallbackWidth;
     fileOpenBarStandWidth=width;
     UpdateFileOpenBarStandBounds();
-    // A previous stand-in may still be winding down. It only closes its window after it has
-    // decided to exit under the lock, so a thread found here keeps serving the new request.
     lock(fileOpenBarStandSync){
         if(fileOpenBarStandThread!=null&&fileOpenBarStandThread.IsAlive)return;
         var thread=new System.Threading.Thread(FileOpenBarStandMain);
@@ -329,9 +395,6 @@ void StartFileOpenBarStand(Border segment){
         thread.Start();
     }
 }
-// The stand-in must not stay over another application after Alt+Tab, and it must never take a
-// click: the window is created non-activating and click-through (see FileOpenBarStandMain) and it
-// hides itself when this window is no longer the foreground window.
 void HookFileOpenBarStandEvents(){
     if(fileOpenBarStandEventsHooked)return;
     fileOpenBarStandEventsHooked=true;
@@ -343,12 +406,7 @@ void HookFileOpenBarStandEvents(){
 void UpdateFileOpenBarStandForeground(bool foreground){
     fileOpenBarStandShow=foreground&&WindowState!=WindowState.Minimized;
 }
-// Screen rect of the in-window bar, in device-independent pixels. Recomputed by the UI thread
-// while the drain runs (the overlay is centred, so a resize moves it) and read by the stand-in
-// thread only as plain ints.
 volatile int fileOpenBarStandX,fileOpenBarStandY,fileOpenBarStandWidthDip;
-// True once a real rect has been read. Until then the stand-in stays hidden instead of appearing at
-// (0,0): the first indeterminate turn can arrive before the in-window bar has been laid out.
 volatile bool fileOpenBarStandHasBounds;
 void UpdateFileOpenBarStandBounds(){
     if(!fileOpenBarStandWanted||fileOpenProgress==null||!fileOpenProgress.IsVisible)return;
@@ -365,21 +423,12 @@ void UpdateFileOpenBarStandBounds(){
     }catch(InvalidOperationException){}
 }
 void StopFileOpenBarStand(){
-    /* Only flags are set here. A posted Close used to run on the stand-in thread after a quick Start had
-       already asked for the bar again: the thread stayed alive, its window had been closed, and the next
-       open had no bar at all (and the loop never re-showed it). The loop below notices the flag within one
-       40 ms turn, exits, and closes the window in its finally. */
     fileOpenBarStandWanted=false;fileOpenBarStandShow=false;
 }
 void CloseFileOpenBarStand(){
     var window=fileOpenBarStand;fileOpenBarStand=null;
     if(window!=null){try{window.Hide();window.Close();}catch(InvalidOperationException){}}
 }
-/* Screen-space helpers. The stand-in keeps Topmost so it can sit over the in-window bar, but it is
-   hidden the moment this window stops being the foreground window (UpdateFileOpenBarStandForeground),
-   so Alt+Tab does not leave a bar floating over another application, and its extended style keeps it
-   out of the taskbar, out of activation (WS_EX_NOACTIVATE) and out of the hit test
-   (WS_EX_TRANSPARENT): the old Topmost window could take the click meant for the application under it. */
 [System.Runtime.InteropServices.DllImport("user32.dll")]static extern int GetWindowLong(IntPtr hwnd,int index);
 [System.Runtime.InteropServices.DllImport("user32.dll")]static extern int SetWindowLong(IntPtr hwnd,int index,int value);
 const int GwlExStyle=-20;
@@ -389,11 +438,11 @@ void MakeFileOpenStandPassive(IntPtr handle){
     int style=GetWindowLong(handle,GwlExStyle);
     int wanted=style|WsExTransparent|WsExToolWindow|WsExNoActivate;
     if(wanted!=style)SetWindowLong(handle,GwlExStyle,wanted);
+#if PROBES
     FileOpenBarStandLastStyle=GetWindowLong(handle,GwlExStyle);
+#endif
 }
-/* Probe seams: the stand-in is normally skipped in self-test, so --userfix-probe turns
-   FileOpenBarStandInSelfTest on and reads these to check the start/stop handshake and the window's
-   style bits (what makes it click-through and non-activating). */
+#if PROBES
 internal static bool FileOpenBarStandInSelfTest;
 internal static int FileOpenBarStandLastStyle;
 internal static bool FileOpenBarStandPlacedBeforeShow;
@@ -404,6 +453,7 @@ internal bool HasFileOpenBarStandWindow(){
 internal bool HasFileOpenBarStandThread(){
     lock(fileOpenBarStandSync)return fileOpenBarStandThread!=null&&fileOpenBarStandThread.IsAlive;
 }
+#endif
 void FileOpenBarStandMain(){
     var dispatcher=System.Windows.Threading.Dispatcher.CurrentDispatcher;
     lock(fileOpenBarStandSync)fileOpenBarStandDispatcher=dispatcher;
@@ -422,18 +472,11 @@ void FileOpenBarStandMain(){
         animation.EasingFunction=new System.Windows.Media.Animation.CubicEase {EasingMode=System.Windows.Media.Animation.EasingMode.EaseInOut};
         shift.BeginAnimation(TranslateTransform.XProperty,animation);
         lock(fileOpenBarStandSync)fileOpenBarStand=window;
-        // Placed before the first Show so the window never appears at (0,0) for a frame.
         double placedWidth=width,placedLeft=fileOpenBarStandX,placedTop=fileOpenBarStandY;
         window.Width=placedWidth;window.Left=placedLeft;window.Top=placedTop;
-        // The HWND exists only after Show or EnsureHandle; creating it here lets the passive styles
-        // be in place for the very first Show (no activatable frame, no hit test, no taskbar entry).
         var interop=new System.Windows.Interop.WindowInteropHelper(window);
         MakeFileOpenStandPassive(interop.EnsureHandle());
         bool shown=false;
-        // Keep the stand-in over the real bar: the overlay is centred, so a resize, a tab strip
-        // appearing or a window move all change where it belongs. The window's own properties are
-        // read back only through locals: Window.Width/Left are dispatcher-affine and this loop runs
-        // on the stand-in thread.
         while(true){
             while(fileOpenBarStandWanted){
                 int targetWidth=fileOpenBarStandWidthDip,targetX=fileOpenBarStandX,targetY=fileOpenBarStandY;
@@ -442,36 +485,30 @@ void FileOpenBarStandMain(){
                 if(Math.Abs(placedTop-targetY)>0.5){window.Top=targetY;placedTop=targetY;}
                 bool wantShow=fileOpenBarStandShow&&fileOpenBarStandHasBounds;
                 if(wantShow&&!shown){
-                    /* Show must see the placement already applied: the window is created at WPF's default
-                       position (0,0) and painting it there first is the top-left flash the review named. */
+#if PROBES
                     FileOpenBarStandPlacedBeforeShow=!Double.IsNaN(window.Left)&&window.Left==placedLeft&&!Double.IsNaN(window.Top)&&window.Top==placedTop;
-                    FileOpenBarStandShowCount++;window.Show();shown=true;
+                    FileOpenBarStandShowCount++;
+#endif
+                    window.Show();shown=true;
                 }
-                else if(!wantShow&&shown){window.Hide();shown=false;} /* the in-window bar keeps drawing; only the copy over another app is removed */
+                else if(!wantShow&&shown){window.Hide();shown=false;}
                 dispatcher.Invoke(System.Windows.Threading.DispatcherPriority.SystemIdle,new Action(delegate{}));
                 System.Threading.Thread.Sleep(40);
             }
-            /* Deciding to exit and clearing the field happen under the same lock Start takes, so a
-               Stop followed by a quick Start either keeps this window serving or sees no thread and
-               starts a fresh one; it can no longer own a thread whose window is already closed. */
             lock(fileOpenBarStandSync){
                 if(fileOpenBarStandWanted)continue;
                 if(Object.ReferenceEquals(fileOpenBarStandThread,System.Threading.Thread.CurrentThread))fileOpenBarStandThread=null;
                 break;
             }
         }
-        // Let the last layout and paint land before the window goes away, so the hand-over back to
-        // the in-window bar (which is made visible again by StopFileOpenBarAnimation) is not a flicker.
         dispatcher.Invoke(System.Windows.Threading.DispatcherPriority.SystemIdle,new Action(delegate{}));
-    }catch(Exception){/* a stand-in that cannot be created must never break an open */}
+    }catch(Exception){}
     finally{
         try{CloseFileOpenBarStand();}catch(InvalidOperationException){}
         lock(fileOpenBarStandSync){
             if(Object.ReferenceEquals(fileOpenBarStandDispatcher,dispatcher))fileOpenBarStandDispatcher=null;
             if(Object.ReferenceEquals(fileOpenBarStandThread,System.Threading.Thread.CurrentThread))fileOpenBarStandThread=null;
         }
-        /* This thread owns a dispatcher; without the shutdown the thread and its window's WPF
-           resources stay alive after the last open. */
         try{dispatcher.InvokeShutdown();}catch(InvalidOperationException){}
     }
 }

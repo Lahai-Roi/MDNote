@@ -58,6 +58,7 @@ static class MermaidOutputProbe {
     static void RunOnSta() {
         try {
             InfoChecks();
+            CodeHighlightChecks();
             // Warm-up: the first render pays for the resource inflate, chakra.dll, the bundle and the JIT
             // of the engine's P/Invokes, well past the 3 s a fence render may wait. Bring that up here with
             // a longer wait so the feature's own 3 s limit is measured against a live engine.
@@ -92,6 +93,124 @@ static class MermaidOutputProbe {
         Check("a. null is not mermaid", !MermaidOutput.IsMermaidInfo(null), null);
         Check("a. \"js\" is not mermaid", !MermaidOutput.IsMermaidInfo("js"), null);
         Check("a. \"mermaidx\" is not mermaid", !MermaidOutput.IsMermaidInfo("mermaidx"), null);
+    }
+
+    static Paragraph HighlightParagraph(string language, string code, bool rich) {
+        string fence = "```" + language + "\n" + code + "\n```";
+        var doc = rich ? Markdown.ParseSelectionForRichCopy(new ICSharpCode.AvalonEdit.Document.TextDocument(fence),
+            3 + language.Length + 1, code.Length, false, 16, Family, Brushes.Black, false, "") : Markdown.Parse(fence, 16, Family, Brushes.Black, false, "");
+        return doc.Blocks.FirstBlock as Paragraph;
+    }
+    static bool OneCodeRun(Paragraph paragraph, string text) {
+        var run = paragraph == null ? null : paragraph.Inlines.FirstInline as Run;
+        return run != null && run.NextInline == null && run.Text == text;
+    }
+    static bool ColoredKeyword(Paragraph paragraph) {
+        if (paragraph == null) return false;
+        foreach (Inline inline in paragraph.Inlines) {
+            var run = inline as Run;
+            if (run != null && run.Text == "return" && object.Equals(run.Foreground, LiveCodeHighlight.TokenBrush(LiveCodeHighlight.TokenKind.Keyword, false))) return true;
+        }
+        return false;
+    }
+    static void CodeHighlightChecks() {
+        const string code = "return 1;";
+        const string info = "cs\texample";
+        var live = LiveCodeHighlight.Tokens(code, info);
+        Check("R4-22 tabs: shared language word in live, print, rich copy and Mermaid output",
+            live.Count == 2 && live[0].Kind == LiveCodeHighlight.TokenKind.Keyword &&
+            ColoredKeyword(HighlightParagraph(info, code, false)) && ColoredKeyword(HighlightParagraph(info, code, true)) &&
+            MermaidOutput.IsMermaidInfo("\tMermaid\tcaption"), null);
+        string longCode = code + new string('x', LongLineWindow.Threshold);
+        var dense = new StringBuilder();
+        for (int i = 0; i < 257; i++) dense.Append("1;");
+        string denseCode = dense.ToString();
+        foreach (bool rich in new[] { false, true }) {
+            Check("R4-12 plain fallback: " + (rich ? "rich copy" : "print"),
+                OneCodeRun(HighlightParagraph("cs", longCode, rich), longCode) &&
+                OneCodeRun(HighlightParagraph("cs", denseCode, rich), denseCode), null);
+        }
+        const string body = "\n";
+        int beforeColor = 0, checkpoints = 0;
+        Markdown.ParseForPrint("```unknown" + body + denseCode + "\n```", 16, Family, Brushes.Black, "", null, delegate { beforeColor++; });
+        var cancel = new OperationCanceledException();
+        bool canceled = false;
+        try {
+            Markdown.ParseForPrint("```cs" + body + denseCode + "\n```", 16, Family, Brushes.Black, "", null,
+                delegate { if (++checkpoints == beforeColor + 2) throw cancel; });
+        } catch (OperationCanceledException ex) { canceled = object.ReferenceEquals(ex, cancel); }
+        Check("R4-12 print cancellation reaches a later coloring checkpoint", canceled, "checkpoints=" + checkpoints);
+        var pyDiv = LiveCodeHighlight.Tokens("pages = total // page_size + 1", "python");
+        var pyCom = LiveCodeHighlight.Tokens("x = 1 # note", "python");
+        var cssHex = LiveCodeHighlight.Tokens("a { color: #2563d2; }", "css");
+        var cssCom = LiveCodeHighlight.Tokens("a { /* ok */ color: #fff; }", "css");
+        var cPre = LiveCodeHighlight.Tokens("#include <stdio.h>", "c");
+        var csCom = LiveCodeHighlight.Tokens("int x = 1; // note", "cs");
+        var shUrl = LiveCodeHighlight.Tokens("curl https://example.com # ok", "bash");
+        var sqlCom = LiveCodeHighlight.Tokens("SELECT a // b -- note", "sql");
+        var htmlCom = LiveCodeHighlight.Tokens("<a href=https://x.com>#1</a> <!-- ok -->", "html");
+        var jsonUrl = LiveCodeHighlight.Tokens("{\"u\": \"http://x\"}", "json");
+        bool pyDivClean = !pyDiv.Exists(delegate(LiveCodeHighlight.Token t) { return t.Kind == LiveCodeHighlight.TokenKind.Comment; });
+        bool pyComOk = pyCom.Exists(delegate(LiveCodeHighlight.Token t) { return t.Kind == LiveCodeHighlight.TokenKind.Comment && t.Start == 6; });
+        bool cssHexClean = !cssHex.Exists(delegate(LiveCodeHighlight.Token t) { return t.Kind == LiveCodeHighlight.TokenKind.Comment; });
+        bool cssComOk = cssCom.Exists(delegate(LiveCodeHighlight.Token t) { return t.Kind == LiveCodeHighlight.TokenKind.Comment && t.Start == 4 && t.Length == 8; });
+        bool cPreClean = !cPre.Exists(delegate(LiveCodeHighlight.Token t) { return t.Kind == LiveCodeHighlight.TokenKind.Comment; });
+        bool csComOk = csCom.Exists(delegate(LiveCodeHighlight.Token t) { return t.Kind == LiveCodeHighlight.TokenKind.Comment && t.Start == 11; });
+        bool shUrlOk = shUrl.Exists(delegate(LiveCodeHighlight.Token t) { return t.Kind == LiveCodeHighlight.TokenKind.Comment && t.Start == 25; }) &&
+            !shUrl.Exists(delegate(LiveCodeHighlight.Token t) { return t.Kind == LiveCodeHighlight.TokenKind.Comment && t.Start < 25; });
+        bool sqlComOk = sqlCom.Exists(delegate(LiveCodeHighlight.Token t) { return t.Kind == LiveCodeHighlight.TokenKind.Comment && t.Start == 14; });
+        bool htmlComOk = htmlCom.Exists(delegate(LiveCodeHighlight.Token t) { return t.Kind == LiveCodeHighlight.TokenKind.Comment && t.Start == 29; });
+        bool jsonClean = !jsonUrl.Exists(delegate(LiveCodeHighlight.Token t) { return t.Kind == LiveCodeHighlight.TokenKind.Comment; });
+        Paragraph pyPrint = HighlightParagraph("python", "pages = total // page_size + 1", false);
+        bool pyPrintNoComment = true;
+        if (pyPrint != null) foreach (Inline inline in pyPrint.Inlines) {
+            var run = inline as Run;
+            if (run != null && object.Equals(run.Foreground, LiveCodeHighlight.TokenBrush(LiveCodeHighlight.TokenKind.Comment, false))) pyPrintNoComment = false;
+        }
+        Check("R38-02 per-language comment grammar in live and print",
+            pyDivClean && pyComOk && cssHexClean && cssComOk && cPreClean && csComOk && shUrlOk && sqlComOk && htmlComOk && jsonClean && pyPrintNoComment,
+            "py=" + pyDivClean + "/" + pyComOk + " css=" + cssHexClean + "/" + cssComOk + " c=" + cPreClean + "/" + csComOk +
+            " sh=" + shUrlOk + " sql=" + sqlComOk + " html=" + htmlComOk + " json=" + jsonClean + " print=" + pyPrintNoComment);
+        var shParam = LiveCodeHighlight.Tokens("if [ $# -lt 1 ]; then", "bash");
+        var shLen = LiveCodeHighlight.Tokens("echo ${#arr[@]} items", "bash");
+        var shFrag = LiveCodeHighlight.Tokens("curl https://example.com/docs#install -o out", "sh");
+        var shLead = LiveCodeHighlight.Tokens("# header comment", "bash");
+        var psFrag = LiveCodeHighlight.Tokens("Write-Host https://x.com#a # ok", "ps1");
+        bool shParamOk = !shParam.Exists(delegate(LiveCodeHighlight.Token t) { return t.Kind == LiveCodeHighlight.TokenKind.Comment; });
+        bool shLenOk = !shLen.Exists(delegate(LiveCodeHighlight.Token t) { return t.Kind == LiveCodeHighlight.TokenKind.Comment; });
+        bool shFragOk = !shFrag.Exists(delegate(LiveCodeHighlight.Token t) { return t.Kind == LiveCodeHighlight.TokenKind.Comment; });
+        bool shLeadOk = shLead.Exists(delegate(LiveCodeHighlight.Token t) { return t.Kind == LiveCodeHighlight.TokenKind.Comment && t.Start == 0; });
+        bool psFragOk = psFrag.Exists(delegate(LiveCodeHighlight.Token t) { return t.Kind == LiveCodeHighlight.TokenKind.Comment && t.Start == 27; }) &&
+            !psFrag.Exists(delegate(LiveCodeHighlight.Token t) { return t.Kind == LiveCodeHighlight.TokenKind.Comment && t.Start < 27; });
+        Check("R39-03 shell and PowerShell # comments require word start",
+            shParamOk && shLenOk && shFragOk && shLeadOk && psFragOk,
+            "param=" + shParamOk + " len=" + shLenOk + " frag=" + shFragOk + " lead=" + shLeadOk + " ps=" + psFragOk);
+        string mlCode = "/* note\nreturn 123;\n*/\nreturn 1;";
+        var commentBrush = LiveCodeHighlight.TokenBrush(LiveCodeHighlight.TokenKind.Comment, false);
+        var keywordBrush = LiveCodeHighlight.TokenBrush(LiveCodeHighlight.TokenKind.Keyword, false);
+        foreach (bool rich in new[] { false, true }) {
+            Paragraph mlPara = HighlightParagraph("csharp", mlCode, rich);
+            bool innerComment = false, afterKeyword = false, innerNonComment = false;
+            if (mlPara != null) foreach (Inline inline in mlPara.Inlines) {
+                var run = inline as Run;
+                if (run == null) continue;
+                if (run.Text == "return 123;" && object.Equals(run.Foreground, commentBrush)) innerComment = true;
+                if (run.Text == "123" && !object.Equals(run.Foreground, commentBrush)) innerNonComment = true;
+                if (run.Text == "return" && object.Equals(run.Foreground, keywordBrush)) afterKeyword = true;
+            }
+            Check("S47A-A1 multiline block comment in " + (rich ? "rich copy" : "print"),
+                innerComment && afterKeyword && !innerNonComment,
+                "innerComment=" + innerComment + " afterKeyword=" + afterKeyword + " innerNonComment=" + innerNonComment);
+        }
+        Paragraph strPara = HighlightParagraph("csharp", "string s = \"/* not comment\";\nreturn 1;", false);
+        Check("S47A-A1 string literal containing /* does not open multiline comment", ColoredKeyword(strPara), null);
+        Paragraph htmlMl = HighlightParagraph("html", "<!-- note\n<b>if</b>\n-->", false);
+        bool htmlInnerComment = false;
+        if (htmlMl != null) foreach (Inline inline in htmlMl.Inlines) {
+            var run = inline as Run;
+            if (run != null && run.Text == "<b>if</b>" && object.Equals(run.Foreground, commentBrush)) htmlInnerComment = true;
+        }
+        Check("S47A-A1 multiline HTML comment in print", htmlInnerComment, null);
     }
 
     // ---- b, c: the print picture ------------------------------------------------------------

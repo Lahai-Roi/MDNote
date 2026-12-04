@@ -907,11 +907,9 @@ internal static class TableAbuseProbe {
         }
     }
     // ---------------------------------------------------------------- document model
-    // The text is read as plain lines and cells independently of the preview parser, so a parser
-    // fault cannot hide a broken document; a separate check compares the preview's view with this
-    // model line by line.
     internal sealed class DocView {
         internal string Text;
+        internal List<TableInfo> Tables;
         internal readonly List<int> Starts = new List<int>();
         internal readonly List<int> Ends = new List<int>();
         internal readonly List<int> Delims = new List<int>();
@@ -1062,67 +1060,30 @@ internal static class TableAbuseProbe {
         }
         return spans.ToString();
     }
-    // A line the renderer keeps as a table line: a pipe the renderer reads as a separator (an
-    // escaped pipe is text). Outer pipes are not required any more: the product
-    // makes a header + delimiter pair with the same cell count a table, and every following
-    // piped line stays a row (MarkdownLivePreview.ParseLine's "before.Table" state).
-    static bool IsRowLine(string text) {
-        return text != null && HasPipe(text);
-    }
-    // A delimiter row: optional spaces, one or more dashes, optional colons on either side, at
-    // least one pipe and at least one cell (one dash is enough, per GFM).
-    static bool IsDelimiterText(string text) {
-        bool seenPipe = false, colonAfter = false;
-        int dashes = 0, cells = 0;
-        for (int i = 0; i <= text.Length; i++) {
-            char c = i == text.Length ? '|' : text[i];
-            if (c == ' ' || c == '\t') continue;
-            if (c == '|') {
-                if (i < text.Length) seenPipe = true;
-                if (dashes > 0) cells++;
-                else if (colonAfter) return false;
-                dashes = 0;
-                colonAfter = false;
-            } else if (c == '-' && !colonAfter) {
-                dashes++;
-            } else if (c == ':') {
-                if (colonAfter) return false;
-                if (dashes > 0) colonAfter = true;
-            } else return false;
-        }
-        return seenPipe && cells > 0;
-    }
     static List<TableInfo> FindTables(DocView doc) {
-        int count = doc.Count;
-        var hasPipe = new bool[count];
-        var delimiter = new bool[count];
-        for (int i = 0; i < count; i++) {
-            if (doc.Fence[i]) continue;
-            hasPipe[i] = HasPipe(doc.Lines[i]);
-            delimiter[i] = IsDelimiterText(doc.Lines[i]);
-        }
+        if (doc.Tables != null) return doc.Tables;
         var tables = new List<TableInfo>();
-        int at = 0;
-        while (at < count - 1) {
-            // The renderer's two-line rule, outer pipes not required: a piped header and a
-            // delimiter row with the same cell count open a table; every following piped line is
-            // a row. A before-first-pipe cell is a cell like any other (SplitCells keeps it).
-            if (hasPipe[at] && delimiter[at + 1] && CellCount(doc.Lines[at]) == CellCount(doc.Lines[at + 1])) {
-                int last = at + 1;
-                while (last + 1 < count && hasPipe[last + 1] && !doc.Fence[last + 1]) last++;
-                var table = new TableInfo();
-                table.Header = at;
-                table.Delimiter = at + 1;
-                table.Last = last;
-                table.HeaderStart = doc.Starts[at];
-                table.HeaderEnd = LineEnd(doc, at);
-                table.BlockEnd = LineEnd(doc, last);
-                for (int i = at; i <= last; i++) table.LineTexts.Add(doc.Lines[i]);
+        var lines = doc.Lines.ToArray();
+        TableInfo table = null;
+        MarkdownLivePreview.WalkBlocks(lines, MarkdownLivePreview.FrontMatterEnd(lines), delegate(MarkdownLivePreview.ArrayBlockLine row) {
+            int at = row.Index;
+            if (row.Block.InTable && row.After.TableHeader) {
+                table = new TableInfo { Header = at, Delimiter = at + 1, HeaderStart = doc.Starts[at], HeaderEnd = LineEnd(doc, at) };
                 tables.Add(table);
-                at = last + 1;
-            } else at++;
-        }
+            } else if (!row.Block.InTable) table = null;
+            if (table != null) {
+                table.Last = at;
+                table.BlockEnd = LineEnd(doc, at);
+                table.LineTexts.Add(lines[at]);
+            }
+            return true;
+        });
+        doc.Tables = tables;
         return tables;
+    }
+    static TableInfo FindTableAtHeader(DocView doc, int line) {
+        foreach (TableInfo table in FindTables(doc)) if (table.Header == line) return table;
+        return null;
     }
     // Pre-text position to post-text position across the step's change list. The changes arrive in
     // the order the document applied them (a table command applies its row edits bottom-up), so the
@@ -1191,11 +1152,8 @@ internal static class TableAbuseProbe {
             focusPre = table.Header;
             focusPost = line;
             if (post.Starts[line] != mapped) return Fail(ctx, "e", "a block command merged the table into the previous line: [" + post.Lines[line] + "]");
-            int last = line;
-            // Every following piped line is a row, outer pipes or not (the same rule FindTables
-            // and the renderer's block state use).
-            while (last + 1 < post.Count && IsRowLine(post.Lines[last + 1]) && !post.Fence[last + 1]) last++;
-            int count = last - line + 1;
+            TableInfo kept = FindTableAtHeader(post, line);
+            int count = kept == null ? 0 : kept.LineTexts.Count;
             if (count != table.LineTexts.Count) return Fail(ctx, "e", "a block command changed the table's line count (" + table.LineTexts.Count + " -> " + count + ")");
             for (int i = 0; i < count; i++) {
                 if (!String.Equals(post.Lines[line + i], table.LineTexts[i], StringComparison.Ordinal)) {
@@ -1277,7 +1235,7 @@ internal static class TableAbuseProbe {
             if (MayDeleteTable(ctx) || post.Fence[line]) return true;
             return Fail(ctx, "b", "the header row is no longer a table row: [" + post.Lines[line] + "]");
         }
-        bool delimiterOk = line + 1 < post.Count && IsDelimiterText(post.Lines[line + 1]) && !post.Fence[line + 1];
+        bool delimiterOk = line + 1 < post.Count && MarkdownLivePreview.IsTableDelimiter(post.Lines[line + 1]) && !post.Fence[line + 1];
         if (!delimiterOk) {
             if (MayDeleteTable(ctx)) return true;
             return Fail(ctx, "b", "the header is no longer followed by a delimiter row: next=[" + NextLine(post, line) + "]");
@@ -1297,9 +1255,12 @@ internal static class TableAbuseProbe {
         // ragged row as a row, and so does the renderer's block state, so a row's own count is not
         // held to the header's. The parse check below compares each row with its own text.
         int expectedRowCells = delimiterCells;
-        int last = line + 1;
-        // Every following piped line is this table's row (the renderer's block state).
-        while (last + 1 < post.Count && IsRowLine(post.Lines[last + 1]) && !post.Fence[last + 1]) last++;
+        TableInfo kept = FindTableAtHeader(post, line);
+        if (kept == null) {
+            if (MayDeleteTable(ctx)) return true;
+            return Fail(ctx, "b:parse", "the shared block classifier no longer recognizes the table header");
+        }
+        int last = kept.Last;
         Bump(checkCounts, "d");
         int expected = table.Last - table.Header + 1;
         int actual = last - line + 1;
@@ -1314,7 +1275,13 @@ internal static class TableAbuseProbe {
             tabAppend = oldLastRow >= 0 && post.Starts[last - 1] == oldLastRow &&
                 LineOf(post, oldLastRow) == last - 1 && CellCount(post.Lines[last]) == headerCells;
         }
-        if (actual != expected && !(allowed != 0 && actual - expected == allowed) && !tabAppend) {
+        // GFM: a piped line right under the last row is a row, so typing "|" there grows the table by that line.
+        bool pipeJoin = false;
+        if (ctx.Action == "type" && actual - expected == 1 && ctx.InsertedText != null && ctx.InsertedText.IndexOf('|') >= 0) {
+            int oldLastRow = Mapped(ctx, ctx.PreDoc.Starts[table.Last]);
+            pipeJoin = oldLastRow >= 0 && LineOf(post, oldLastRow) == last - 1 && LineOf(ctx.PreDoc, ctx.PreCaret) == table.Last + 1;
+        }
+        if (actual != expected && !(allowed != 0 && actual - expected == allowed) && !tabAppend && !pipeJoin) {
             return Fail(ctx, "d", "the table block has " + actual + " lines, expected " + expected + " after " + ctx.Label);
         }
         for (int i = table.Header + 1; i <= table.Last; i++) {
@@ -1380,7 +1347,7 @@ internal static class TableAbuseProbe {
             // Delimiter flag belongs to the header's next line only (MarkdownLivePreview.ParseLine),
             // so it names no delimiter cells to compare. A header whose count no longer matches its
             // delimiter row never reaches this loop: that pair is not a table (NextIsDelimiter).
-            if (IsDelimiterText(ctx.PostDoc.Lines[i])) continue;
+            if (MarkdownLivePreview.IsTableDelimiter(ctx.PostDoc.Lines[i])) continue;
             // GFM ragged rows: the header fixes the table's columns, and a body row may name fewer
             // cells (padded) or more (ignored). The preview must still split the line the way the
             // text model does; comparing it with the header's column count would fail a row the
@@ -1547,8 +1514,14 @@ internal static class TableAbuseProbe {
     // Actions that only insert or remove the user's own characters. Commands and structural keys
     // (cmd:, table:, enter, tab) write markup themselves and stay under the f check.
     static bool LiteralEdit(StepContext ctx) {
-        return ctx.Action == "type" || ctx.Action == "backspace" || ctx.Action == "delete" ||
+        return ctx.Action == "type" || CaretWhitespaceTab(ctx) || ctx.Action == "backspace" || ctx.Action == "delete" ||
             ctx.Action == "cut" || ctx.Action == "paste";
+    }
+    static bool CaretWhitespaceTab(StepContext ctx) {
+        string typed = ctx.InsertedText;
+        return ctx.Action == "tab" && ctx.SelectionLength == 0 && !String.IsNullOrEmpty(typed) && typed.Trim().Length == 0 &&
+            typed.IndexOf('\n') < 0 && ctx.PreCaret >= 0 && ctx.PreCaret <= ctx.PreText.Length &&
+            String.Equals(ctx.PostText, ctx.PreText.Insert(ctx.PreCaret, typed), StringComparison.Ordinal);
     }
     static int CountOccurrences(string text, string piece) {
         if (String.IsNullOrEmpty(text) || String.IsNullOrEmpty(piece)) return 0;

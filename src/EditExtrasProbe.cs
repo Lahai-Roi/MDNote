@@ -8,6 +8,7 @@ using System.Reflection;
 using System.Text;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Threading;
 using MDNote;
 
@@ -51,12 +52,17 @@ internal static class EditExtrasProbe {
             string longLine=Path.Combine(dir,"editextras-long.md");
             File.WriteAllText(longLine,"short\n"+Repeat("abc def ghi ",2000)+"\nthree\nfour",new UTF8Encoding(false));
             VerifyIds(ref all,report,dir);
+            VerifyAltGrCapture(ref all,report);
             FieldInfo hideMarkersField=typeof(MainWindow).GetField("hideMarkers",Members);
             bool savedHideMarkers=(bool)hideMarkersField.GetValue(null);
             MainWindow mdWindow=OpenDoc(markdown,true);
             bool defaultLive=!(bool)FieldOf(mdWindow,"hideMarkers");
             MainWindow txtWindow=OpenDoc(plain,true);
             try{
+                Check(ref all,report,"R4-18 OK retains the invalid shortcut banner",ShortcutDialog.ProbeInvalidOk(mdWindow),"");
+                VerifyToolbarOverflowTarget(ref all,report,mdWindow);
+                VerifyFontSizeEdit(ref all,report,mdWindow,defaultLive);
+                VerifyNewlineReading(ref all,report,mdWindow,defaultLive);
                 VerifyGoToLine(ref all,report,mdWindow,txtWindow,wrapped,longLine,defaultLive);
                 VerifySelectionStatus(ref all,report,mdWindow,txtWindow,defaultLive);
                 VerifyFrontMatterStatus(ref all,report,mdWindow,defaultLive);
@@ -67,6 +73,7 @@ internal static class EditExtrasProbe {
                 VerifyR6H2Cases(ref all,report,mdWindow);
                 VerifyR11CCases(ref all,report,mdWindow,defaultLive);
                 VerifyGuardedEditOwner(ref all,report,mdWindow);
+                VerifyStructuralRows(ref all,report,mdWindow);
                 VerifyR12CCases(ref all,report,mdWindow);
                 VerifyOpusR6Cases(ref all,report,mdWindow);
             }finally{
@@ -97,32 +104,120 @@ internal static class EditExtrasProbe {
         File.WriteAllText(failPath,"edit-extras-probe FAIL\n",new UTF8Encoding(false));
         return 1;
     }
+    static void VerifyToolbarOverflowTarget(ref bool all,StringBuilder report,MainWindow window){
+        double width=window.Width;
+        try{
+            window.Width=400;window.UpdateLayout();
+            var frame=new DispatcherFrame();window.Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle,new Action(delegate{frame.Continue=false;}));Dispatcher.PushFrame(frame);
+            var target=(Button)typeof(MainWindow).GetMethod("ToolbarOverflowFocusTarget",Members).Invoke(window,null);
+            Check(ref all,report,"R4-06 narrow window exposes a keyboard overflow target",target!=null&&target.IsVisible&&target.Focusable&&target.IsTabStop,"");
+        }finally{window.Width=width;window.UpdateLayout();}
+    }
+    static void VerifyFontSizeEdit(ref bool all,StringBuilder report,MainWindow window,bool live){
+        ResetWindow(window,MarkdownText,true,live,false);
+        var editor=SourceOf(window);
+        editor.Select(0,4);
+        Call(window,"RefreshSizeBox");
+        var sizes=(ComboBox)FieldOf(window,"sizes");
+        string before=(string)FieldOf(window,"sizeText");
+        var version=editor.Document.Version;
+        sizes.Text="999";
+        Call(window,"CommitFontSize",false);
+        Check(ref all,report,"R6-08 invalid size restores the committed caption without editing the document",
+            sizes.Text==before&&(string)FieldOf(window,"sizeText")==before&&Object.ReferenceEquals(version,editor.Document.Version),"caption="+sizes.Text);
+        sizes.Text="28";
+        var escape=new KeyEventArgs(Keyboard.PrimaryDevice,PresentationSource.FromVisual(window),0,Key.Escape){RoutedEvent=Keyboard.KeyDownEvent};
+        Call(window,"FontSizeKeyDown",sizes,escape);
+        Check(ref all,report,"R6-08 Escape still restores the original caption after invalid input",
+            escape.Handled&&sizes.Text==before&&Object.ReferenceEquals(version,editor.Document.Version),"caption="+sizes.Text);
+        sizes.IsDropDownOpen=true;
+        sizes.SelectedItem=before=="48 px"?"40 px":"48 px";
+        bool browsed=sizes.IsDropDownOpen&&!Object.Equals(sizes.SelectedItem,before);
+        sizes.IsDropDownOpen=false;
+        Pump();
+        Check(ref all,report,"R6-08 dismissing the dropdown does not commit a browsed item",
+            browsed&&sizes.Text==before&&Object.ReferenceEquals(version,editor.Document.Version),"caption="+sizes.Text);
+    }
+    const string DateTimeShortcutId="edit.dateTime";
+    static ShortcutProfile DateTimeProfile(ShortcutProfile profile,Key key){
+        ShortcutGesture gesture;ShortcutProfile updated;string conflict;
+        if(!ShortcutGesture.TryCreate(ModifierKeys.None,key,out gesture)||
+           !profile.TrySetBinding(DateTimeShortcutId,0,gesture,true,out updated,out conflict))
+            throw new InvalidOperationException("Cannot assign the date/time shortcut to "+key);
+        return updated;
+    }
     // a) the shortcut id.
     static void VerifyIds(ref bool all,StringBuilder report,string dir){
-        string[] ids=(string[])typeof(MainWindow).GetField("ShortcutIds",Members).GetValue(null);
-        string[] labels=(string[])typeof(MainWindow).GetField("ShortcutLabels",Members).GetValue(null);
-        int at=Array.IndexOf(ids,"dateTime");
-        Check(ref all,report,"a1 dateTime is a valid shortcut id",at>=0&&MainWindow.ValidShortcut("dateTime"),"index="+at);
-        Check(ref all,report,"a2 labels stay parallel to ids and name it",ids.Length==labels.Length&&at>=0&&at<labels.Length&&labels[at]=="날짜·시간 넣기","ids="+ids.Length+" labels="+labels.Length+" label="+(at>=0&&at<labels.Length?labels[at]:"-"));
-        Check(ref all,report,"a3 no default F-key carries it",Array.IndexOf(MainWindow.DefaultFunctionKeys(),"dateTime")<0,"defaults="+String.Join(",",MainWindow.DefaultFunctionKeys()));
-        /* The settings file: written and read back through the product's own serializer and loader, in the probe's folder. */
-        var preferences=new ViewPreferences();
-        preferences.FunctionKeys[4]="dateTime";
+        var command=ShortcutCatalog.Find(DateTimeShortcutId);
+        Check(ref all,report,"a1 date/time is a valid shortcut id",command!=null&&!command.Fixed,"id="+DateTimeShortcutId);
+        Check(ref all,report,"a2 the catalog names the command",command!=null&&command.LabelKey=="날짜·시간 넣기","label="+(command==null?"-":command.LabelKey));
+        var defaults=ShortcutStore.Defaults.GetBinding(DateTimeShortcutId);
+        Check(ref all,report,"a3 there is no default shortcut",defaults.Primary.IsEmpty&&defaults.Secondary.IsEmpty,"keys="+ShortcutStore.Defaults.DisplayText(DateTimeShortcutId,true));
+        var preferences=new ViewPreferences {Shortcuts=DateTimeProfile(ShortcutStore.Defaults,Key.F5)};
         string file=Path.Combine(dir,"editextras-settings.xml");
         File.WriteAllText(file,preferences.Serialize(),new UTF8Encoding(false));
         bool unreadable;
         var loaded=ViewPreferences.Load(file,out unreadable);
-        Check(ref all,report,"a4 dateTime round-trips through the settings file",!unreadable&&loaded!=null&&loaded.FunctionKeys[4]=="dateTime"&&loaded.FunctionKeys[0]=="edit","unreadable="+unreadable+" keys="+(loaded==null?"-":String.Join(",",loaded.FunctionKeys)));
-        /* An assigned key prints as its F-key; the static table is swapped for the check and put back. */
-        FieldInfo table=typeof(MainWindow).GetField("functionKeys",Members);
-        string[] old=(string[])table.GetValue(null);
-        string[] swapped=new string[12];
-        for(int i=0;i<12;i++)swapped[i]="none";
-        swapped[6]="dateTime";
+        string assigned=null,unchanged=null;
+        bool persisted=loaded!=null&&loaded.Shortcuts.TryGetCommand(ModifierKeys.None,Key.F5,out assigned)&&assigned==DateTimeShortcutId&&
+            loaded.Shortcuts.TryGetCommand(ModifierKeys.None,Key.F1,out unchanged)&&unchanged=="edit.toggleEdit";
+        Check(ref all,report,"a4 date/time round-trips through the settings file",!unreadable&&persisted,"unreadable="+unreadable+" F5="+assigned+" F1="+unchanged);
+        var previous=ShortcutStore.Current;
         string printed;
-        table.SetValue(null,swapped);
-        try{printed=MainWindow.FunctionKeyText("dateTime");}finally{table.SetValue(null,old);}
+        try{
+            ShortcutStore.Apply(DateTimeProfile(previous,Key.F7));
+            printed=ShortcutStore.DisplayText(DateTimeShortcutId,true);
+        }finally{ShortcutStore.Apply(previous);}
         Check(ref all,report,"a5 an assigned key prints as F7",printed=="F7","printed="+printed);
+    }
+    static void VerifyAltGrCapture(ref bool all,StringBuilder report){
+        const ModifierKeys ctrl=ModifierKeys.Control,altGr=ModifierKeys.Control|ModifierKeys.Alt;
+        Func<Key,ModifierKeys,bool> germanQ=delegate(Key key,ModifierKeys modifiers){return key==Key.Q&&modifiers==altGr;};
+        var capture=new ShortcutDialog.ChordCapture();ShortcutGesture gesture;
+        capture.KeyDown(Key.Q,altGr,germanQ);
+        bool blockedWhileHeld=!capture.TryGetAssignable(out gesture);
+        capture.ModifierUp(ModifierKeys.None);
+        bool blockedOnCommit=!capture.TryGetAssignable(out gesture)&&!capture.Confirms(Key.Return,ModifierKeys.None);
+        Check(ref all,report,"R2-17 text-producing AltGr chord cannot be committed",blockedWhileHeld&&blockedOnCommit,"held="+blockedWhileHeld+" released="+blockedOnCommit);
+
+        capture=new ShortcutDialog.ChordCapture();
+        capture.KeyDown(Key.Q,ctrl,germanQ);
+        bool plainCtrlAccepted=capture.TryGetAssignable(out gesture);
+        capture.KeyDown(Key.RightAlt,altGr,germanQ);
+        bool extensionBlocked=!capture.TryGetAssignable(out gesture);
+        capture.KeyDown(Key.F13,altGr,germanQ);
+        capture.ModifierUp(ModifierKeys.None);
+        bool replacementAccepted=capture.TryGetAssignable(out gesture)&&gesture.ToStorageText()=="Ctrl+Alt+F13";
+        Check(ref all,report,"R2-17 modifier extension rechecks text; replacement clears rejection",
+            plainCtrlAccepted&&extensionBlocked&&replacementAccepted,"ctrl="+plainCtrlAccepted+" blocked="+extensionBlocked+" replacement="+replacementAccepted);
+    }
+    static void RunDateTimeShortcut(MainWindow window){
+        var previous=ShortcutStore.Current;
+        var previousFocus=MainWindow.FunctionKeyFocus;
+        var previousModifiers=MainWindow.ShortcutModifiersProbe;
+        var editor=SourceOf(window);
+        try{
+            ShortcutStore.Apply(DateTimeProfile(previous,Key.F13));
+            MainWindow.FunctionKeyFocus=delegate{return editor.TextArea;};
+            MainWindow.ShortcutModifiersProbe=ModifierKeys.None;
+            var args=new KeyEventArgs(Keyboard.PrimaryDevice,PresentationSource.FromVisual(window),0,Key.F13){RoutedEvent=Keyboard.PreviewKeyDownEvent};
+            window.RaiseEvent(args);
+            if(!args.Handled)throw new InvalidOperationException("Window did not route the date/time shortcut");
+        }finally{
+            MainWindow.ShortcutModifiersProbe=previousModifiers;
+            MainWindow.FunctionKeyFocus=previousFocus;
+            ShortcutStore.Apply(previous);
+        }
+    }
+    static void VerifyNewlineReading(ref bool all,StringBuilder report,MainWindow window,bool defaultLive){
+        ResetWindow(window,MarkdownText,true,defaultLive,false);
+        var button=(Button)FieldOf(window,"newlineToggle");
+        bool enabled=button.IsEnabled&&window.CanToggleDocumentNewline;
+        window.SetMode(false);Pump();
+        string caption=window.DocumentNewlineCaption;
+        window.ToggleDocumentNewline();Pump();
+        Check(ref all,report,"newline button is disabled in reading mode",enabled&&!button.IsEnabled&&!window.CanToggleDocumentNewline&&window.DocumentNewlineCaption==caption&&SourceOf(window).Document.Text==MarkdownText,"editEnabled="+enabled+" readEnabled="+button.IsEnabled+" caption="+caption);
+        window.SetMode(true);Pump();
     }
     // b) go to line.
     static void VerifyGoToLine(ref bool all,StringBuilder report,MainWindow mdWindow,MainWindow txtWindow,string wrapped,string longLine,bool defaultLive){
@@ -226,7 +321,7 @@ internal static class EditExtrasProbe {
         ResetWindow(mdWindow,MarkdownText,true,defaultLive,false);
         MainWindow window=mdWindow;
         DateTimeCase(ref all,report,"d1 markdown caret (command)",window,6,0,delegate(MainWindow w){Call(w,"InsertDateTime");});
-        DateTimeCase(ref all,report,"d2 markdown selection (F-key function)",window,0,4,delegate(MainWindow w){Call(w,"ExecuteFunction","dateTime");});
+        DateTimeCase(ref all,report,"d2 markdown selection (F-key function)",window,0,4,RunDateTimeShortcut);
         /* A3: a short date that starts like a list marker ("2026. 11. 28. ..." on older Korean Windows, "28.11.2026 ..." on German) is written as the user sees it: no backslash, at the line start and mid-line. */
         var cultureSaved=System.Threading.Thread.CurrentThread.CurrentCulture;
         try{
@@ -234,7 +329,7 @@ internal static class EditExtrasProbe {
             Check(ref all,report,"d10a the test culture prints a list-like stamp",MainWindow.DateTimeStamp().StartsWith("20",StringComparison.Ordinal)&&MainWindow.DateTimeStamp().IndexOf(". ",StringComparison.Ordinal)==4,"stamp="+MainWindow.DateTimeStamp());
             DateTimeCase(ref all,report,"d10 list-like date at the line start",window,0,0,delegate(MainWindow w){Call(w,"InsertDateTime");});
             DateTimeCase(ref all,report,"d11 list-like date mid-line (caret)",window,5,0,delegate(MainWindow w){Call(w,"InsertDateTime");});
-            DateTimeCase(ref all,report,"d12 list-like date over a mid-line selection",window,5,3,delegate(MainWindow w){Call(w,"ExecuteFunction","dateTime");});
+            DateTimeCase(ref all,report,"d12 list-like date over a mid-line selection",window,5,3,RunDateTimeShortcut);
             System.Threading.Thread.CurrentThread.CurrentCulture=StampCulture("dd.MM.yyyy","HH:mm");
             DateTimeCase(ref all,report,"d13 dotted day-first date at the line start",window,0,0,delegate(MainWindow w){Call(w,"InsertDateTime");});
             DateTimeCase(ref all,report,"d14 dotted day-first date mid-line",window,5,0,delegate(MainWindow w){Call(w,"InsertDateTime");});
@@ -250,7 +345,7 @@ internal static class EditExtrasProbe {
         ResetWindow(txtWindow,MarkdownText,true,false,false);
         window=txtWindow;
         DateTimeCase(ref all,report,"d7 TXT caret (command)",window,6,0,delegate(MainWindow w){Call(w,"InsertDateTime");});
-        DateTimeCase(ref all,report,"d8 TXT selection (F-key function)",window,0,4,delegate(MainWindow w){Call(w,"ExecuteFunction","dateTime");});
+        DateTimeCase(ref all,report,"d8 TXT selection (F-key function)",window,0,4,RunDateTimeShortcut);
         window.SetMode(false);Pump();
         NothingCase(ref all,report,"d9 TXT reading mode",window);
     }
@@ -276,7 +371,7 @@ internal static class EditExtrasProbe {
         string before=editor.Document.Text;
         editor.Select(2,0);Pump();
         Call(window,"InsertDateTime");Pump();
-        Call(window,"ExecuteFunction","dateTime");Pump();
+        RunDateTimeShortcut(window);Pump();
         Check(ref all,report,label+": nothing is inserted",editor.IsReadOnly&&editor.Document.Text==before,"readOnly="+editor.IsReadOnly+" text=["+editor.Document.Text.Replace('\n','|')+"]");
     }
     static MenuItem EditMenuItem(MainWindow window,string header){
@@ -398,10 +493,10 @@ internal static class EditExtrasProbe {
             if(fences>1&&i==15000)text.Append("```\n");
             text.Append("row ").Append(i.ToString(CultureInfo.InvariantCulture)).Append('\n');
         }
-        text.Append("tail");
+        text.Append(fences==1?"```\ntail":"tail");
         ResetWindow(window,text.ToString(),true,defaultLive,false);
         var editor=SourceOf(window);
-        editor.Select(2,editor.Document.TextLength-6);Pump();
+        editor.Select(2,editor.Document.TextLength-(fences==1?10:6));Pump();
         var watch=System.Diagnostics.Stopwatch.StartNew();
         bool unsafeSelection=(bool)Call(window,"DateTimeSelectionUnsafe");
         watch.Stop();
@@ -564,30 +659,28 @@ internal static class EditExtrasProbe {
         }
 
         // f4: LiveCodeHighlight.FenceLanguages caches opener across body lines, bare ``` blocks, and line==lastBody
-        var pyDoc=new ICSharpCode.AvalonEdit.Document.TextDocument("```python\n"+Repeat("x = 1\n",80)+"```\n");
-        int pyCalls=0;
-        Func<ICSharpCode.AvalonEdit.Document.DocumentLine,bool> pyBody=delegate(ICSharpCode.AvalonEdit.Document.DocumentLine line){
-            pyCalls++;
-            return line.LineNumber>=2&&line.LineNumber<=81;
-        };
-        Func<ICSharpCode.AvalonEdit.Document.DocumentLine,string> pyLang=LiveCodeHighlight.LanguageResolver(pyDoc,pyBody);
+        ResetWindow(window,"```python\n"+Repeat("x = 1\n",80)+"```\n",true,true,false);
+        var pyDoc=SourceOf(window).Document;
+        var pySession=(MarkdownLivePreview.Session)FieldOf(window,"livePreview");
+        pySession.FenceLanguageBodyChecks=0;
+        Func<ICSharpCode.AvalonEdit.Document.DocumentLine,string> pyLang=pySession.ResolveFenceLanguage;
         bool pyOk=true;
         for(int n=2;n<=81;n++) if(pyLang(pyDoc.GetLineByNumber(n))!="python"){pyOk=false;break;}
         var pyLast=pyDoc.GetLineByNumber(81);
         for(int k=0;k<40;k++) if(pyLang(pyLast)!="python"){pyOk=false;break;}
+        int pyCalls=pySession.FenceLanguageBodyChecks;
         Check(ref all,report,"f4a FenceLanguages O(1) cached language & same-line lookup",pyOk&&pyCalls<=260,"ok="+pyOk+" calls="+pyCalls);
 
-        var bareDoc=new ICSharpCode.AvalonEdit.Document.TextDocument("```\n"+Repeat("x = 1\n",80)+"```\n");
-        int bareCalls=0;
-        Func<ICSharpCode.AvalonEdit.Document.DocumentLine,bool> bareBody=delegate(ICSharpCode.AvalonEdit.Document.DocumentLine line){
-            bareCalls++;
-            return line.LineNumber>=2&&line.LineNumber<=81;
-        };
-        Func<ICSharpCode.AvalonEdit.Document.DocumentLine,string> bareLang=LiveCodeHighlight.LanguageResolver(bareDoc,bareBody);
+        ResetWindow(window,"```\n"+Repeat("x = 1\n",80)+"```\n",true,true,false);
+        var bareDoc=SourceOf(window).Document;
+        var bareSession=(MarkdownLivePreview.Session)FieldOf(window,"livePreview");
+        bareSession.FenceLanguageBodyChecks=0;
+        Func<ICSharpCode.AvalonEdit.Document.DocumentLine,string> bareLang=bareSession.ResolveFenceLanguage;
         bool bareOk=true;
         for(int n=2;n<=81;n++) if(bareLang(bareDoc.GetLineByNumber(n))!=null){bareOk=false;break;}
         var bareLast=bareDoc.GetLineByNumber(81);
         for(int k=0;k<40;k++) if(bareLang(bareLast)!=null){bareOk=false;break;}
+        int bareCalls=bareSession.FenceLanguageBodyChecks;
         Check(ref all,report,"f4b FenceLanguages O(1) cached bare ``` fence lookup",bareOk&&bareCalls<=260,"ok="+bareOk+" calls="+bareCalls);
 
         // R7-#12: typing or moving caret in unrelated text must not iterate every tracked Mermaid diagram.
@@ -909,6 +1002,17 @@ internal static class EditExtrasProbe {
                 rebKept&&rebCut,
                 "failOut="+rebFail+" kept="+rebKept+" okOut="+rebOk+" text=["+ed.Document.Text+"]");
 
+            // R53-Neon: Nested formatting-pair rebalance cancels cascading banned boundaries (e.g. ~~ + ** + ** + ~~).
+            ed.Text="**~~hello~~** **~~world~~**";Pump();
+            int casStart=ed.Document.Text.IndexOf("lo",StringComparison.Ordinal);
+            int casLen="lo~~** **~~wo".Length;
+            ed.Select(casStart,casLen);Pump();
+            allowWrite=true;captured=null;
+            MarkdownLivePreview.GuardOutcome casOk=sess.TryGuardedReplace(casStart,casLen,string.Empty,MarkdownLivePreview.EditOrigin.Cut);Pump();
+            Check(ref all,report,"r53 nested delimiter rebalance cascades banned-boundary cancellation",
+                casOk==MarkdownLivePreview.GuardOutcome.Applied&&ed.Document.Text=="**~~helrld~~**",
+                "out="+casOk+" text=["+ed.Document.Text+"]");
+
             // #3b: Fence-pair Cut (FenceSelectionDelete).
             ed.Text=fenced;Pump();
             int fStart=ed.Document.GetLineByNumber(2).Offset;
@@ -1023,7 +1127,8 @@ internal static class EditExtrasProbe {
                 basicRefused,
                 "direct="+directBasic+" wrote="+wrote+" text=["+ed.Document.Text.Replace('\n','|')+"]");
 
-            // #3b: Live view whole-line Cut on table header stays raw.
+            // #3b: Live view whole-line Cut on a table header is refused like Basic (R4-09: the
+            // delimiter row would be stranded); RangeSplitsTableHeader is the one rule for both.
             ResetWindow(win,tbl,true,true,false);
             ed=SourceOf(win);
             sess=FieldOf(win,"livePreview") as MarkdownLivePreview.Session;
@@ -1032,14 +1137,94 @@ internal static class EditExtrasProbe {
             if(ed.Options!=null&&ed.Options.CutCopyWholeLine){
                 ed.Select(2,0);Pump();
                 System.Windows.Input.ApplicationCommands.Cut.Execute(null,ed.TextArea);Pump();
-                liveWholeLineOk=sess!=null&&!sess.Options.HideMarkers&&wrote&&ed.Document.Text=="| --- | --- |\n| 1 | 2 |";
+                liveWholeLineOk=sess!=null&&!sess.Options.HideMarkers&&!wrote&&ed.Document.Text==tbl;
             }
-            Check(ref all,report,"opusr6-4 live whole-line Cut on table header stays raw",
+            Check(ref all,report,"opusr6-4 live whole-line Cut on table header is refused without clipboard write",
                 liveWholeLineOk,
                 "wrote="+wrote+" text=["+ed.Document.Text.Replace('\n','|')+"]");
         }finally{
             MainWindow.CutClipboardWriterHook=prevHook;
         }
+    }
+    static void VerifyStructuralRows(ref bool all,StringBuilder report,MainWindow win){
+        const string yaml="---\ntitle: test\n---\nbody";
+        const string fence="lead\n```text\ncode\n```\ntail";
+        const string math="lead\n$$\nx^2\n$$\ntail";
+        const string html="lead\n<table>\n<tr><td>A</td></tr>\n</table>\ntail";
+        var writer=MainWindow.CutClipboardWriterHook;
+        int writes=0;
+        MainWindow.CutClipboardWriterHook=delegate(DataObject data){writes++;return true;};
+        try{
+            foreach(bool live in new[]{false,true}){
+                string[] documents={yaml,math,html,"lead\n\nTitle\n===\ntail","lead\n\n***\ntail",fence};
+                int[] firstRows={2,1,1,3,2,1};
+                for(int i=0;i<documents.Length;i++){
+                    ResetWindow(win,documents[i],true,live,false);
+                    var ed=SourceOf(win);
+                    ed.Select(ed.Document.GetLineByNumber(firstRows[i]).Offset,0);
+                    var version=ed.Document.Version;
+                    bool pasted=(bool)typeof(MainWindow).GetMethod("TryPasteRowsAtCaret",Members).Invoke(win,new object[]{new[]{"X","Y"}});
+                    Check(ref all,report,"R5-03/S5-01 rectangle paste refuses entire edit, live="+live+" fixture="+i,
+                        !pasted&&Object.ReferenceEquals(version,ed.Document.Version),"pasted="+pasted);
+                }
+                ResetWindow(win,"aa\nbb",true,live,false);
+                var plainRows=SourceOf(win);
+                plainRows.Select(1,0);
+                bool ordinaryPaste=(bool)typeof(MainWindow).GetMethod("TryPasteRowsAtCaret",Members).Invoke(win,new object[]{new[]{"X","Y"}});
+                Check(ref all,report,"R5-03 rectangle paste still edits unprotected rows, live="+live,
+                    ordinaryPaste&&plainRows.Document.Text=="aXa\nbYb","pasted="+ordinaryPaste);
+                string[] cutDocuments={yaml,math,html,fence};
+                for(int i=0;i<cutDocuments.Length;i++){
+                    ResetWindow(win,cutDocuments[i],true,live,false);
+                    var ed=SourceOf(win);var session=ed.RectangleEditSession;
+                    ed.Options.CutCopyWholeLine=true;
+                    foreach(int row in i==0?new[]{1,3}:new[]{2,4}){
+                        ed.Select(0,0);
+                        int at=ed.Document.GetLineByNumber(row).Offset;
+                        writes=0;var version=ed.Document.Version;
+                        var result=session.TryGuardedReplace(at,0,null,MarkdownLivePreview.EditOrigin.Cut);
+                        Check(ref all,report,"R5-04 whole-line block delimiter cut, live="+live+" fixture="+i+" row="+row,
+                            result==MarkdownLivePreview.GuardOutcome.Refused&&writes==0&&Object.ReferenceEquals(version,ed.Document.Version)&&ed.Document.Text==cutDocuments[i],
+                            "result="+result+" writes="+writes);
+                    }
+                }
+            }
+            ResetWindow(win,fence,true,true,false);
+            var editor=SourceOf(win);var area=editor.TextArea;
+            editor.Options.CutCopyWholeLine=true;
+            var box=new ICSharpCode.AvalonEdit.Editing.RectangleSelection(area,new ICSharpCode.AvalonEdit.TextViewPosition(1,1),new ICSharpCode.AvalonEdit.TextViewPosition(3,2));
+            area.Selection=box;
+            var unchanged=editor.Document.Version;writes=0;
+            var sessionLive=editor.RectangleEditSession;
+            bool refused=true;
+            foreach(var origin in new[]{MarkdownLivePreview.EditOrigin.Delete,MarkdownLivePreview.EditOrigin.Backspace,MarkdownLivePreview.EditOrigin.Cut,MarkdownLivePreview.EditOrigin.Typing,MarkdownLivePreview.EditOrigin.Paste})
+                refused &= sessionLive.TryGuardedReplace(editor.SelectionStart,editor.SelectionLength,"X",origin)==MarkdownLivePreview.GuardOutcome.Refused;
+            editor.ClearSelectionForImeComposition();
+            bool tab=(bool)typeof(MainWindow).GetMethod("TabRectangle",Members).Invoke(win,new object[]{false});
+            bool shiftTab=(bool)typeof(MainWindow).GetMethod("TabRectangle",Members).Invoke(win,new object[]{true});
+            bool moved=(bool)typeof(MainWindow).GetMethod("MoveRectangleTo",Members).Invoke(win,new object[]{box,editor.Document.GetLineByNumber(5).Offset});
+            Check(ref all,report,"R5-03 protected box refusals for edits, IME, Tab and drag source",
+                refused&&tab&&shiftTab&&!moved&&writes==0&&Object.ReferenceEquals(unchanged,editor.Document.Version)&&Object.ReferenceEquals(box,area.Selection),
+                "guards="+refused+" tab="+tab+" shiftTab="+shiftTab+" moved="+moved+" writes="+writes);
+
+            // An ordinary source rectangle cannot move onto a later protected destination row.
+            const string drag="aa\nbb\ncc\n```text\ncode\n```\ntail";
+            ResetWindow(win,drag,true,true,false);editor=SourceOf(win);area=editor.TextArea;
+            box=new ICSharpCode.AvalonEdit.Editing.RectangleSelection(area,new ICSharpCode.AvalonEdit.TextViewPosition(1,1),new ICSharpCode.AvalonEdit.TextViewPosition(2,2));
+            area.Selection=box;unchanged=editor.Document.Version;
+            moved=(bool)typeof(MainWindow).GetMethod("MoveRectangleTo",Members).Invoke(win,new object[]{box,editor.Document.GetLineByNumber(3).Offset});
+            Check(ref all,report,"R5-03 drag destination refuses entire edit",!moved&&Object.ReferenceEquals(unchanged,editor.Document.Version),"moved="+moved);
+
+            foreach(int fenceRow in new[]{2,4}){
+                ResetWindow(win,fence,true,true,false);editor=SourceOf(win);
+                editor.Options.CutCopyWholeLine=true;
+                editor.Select(editor.Document.GetLineByNumber(fenceRow).Offset,0);
+                writes=0;unchanged=editor.Document.Version;
+                ApplicationCommands.Cut.Execute(null,editor.TextArea);
+                Check(ref all,report,"R5-04 Live Cut command refuses a closed fence line without copying, row="+fenceRow,
+                    writes==0&&Object.ReferenceEquals(unchanged,editor.Document.Version)&&editor.Document.Text==fence,"writes="+writes);
+            }
+        }finally{MainWindow.CutClipboardWriterHook=writer;}
     }
     // Helpers (the same shapes UiFixProbe uses).
     static string Repeat(string piece,int count){var text=new StringBuilder();for(int i=0;i<count;i++)text.Append(piece);return text.ToString();}

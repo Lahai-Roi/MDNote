@@ -28,6 +28,10 @@ internal static class LivePreviewProbe {
         var report = new StringBuilder();
         report.Append("# LivePreviewProbe\n\n- Timestamp: ").Append(DateTime.Now.ToString("o", CultureInfo.InvariantCulture)).Append('\n');
         bool all = true;
+        var rules = new TextDocument(new string('-', MarkdownLivePreview.ParseLimit) + "\n" + new string('-', MarkdownLivePreview.ParseLimit + 1));
+        Check(ref all, report, "detached rule grammar honors the parse limit",
+            MarkdownLivePreview.IsRuleLine(rules, rules.GetLineByNumber(1)) && !MarkdownLivePreview.IsRuleLine(rules, rules.GetLineByNumber(2)),
+            "the limit is inclusive; an oversized line stays literal");
         int exit = 0;
         Application app = null;
         bool ownApp = false;
@@ -473,6 +477,7 @@ internal static class LivePreviewProbe {
                 "urls=" + session.LinkAt(nParen.Offset + 1) + " / " + session.LinkAt(nQuote.Offset + 1) +
                 " image=" + (nImageSource == null ? "null" : nImageSource) +
                 " angle=" + session.LinkAt(nAngle.Offset + 1) + " glyphs=" + nAngleGlyphs);
+            ReferenceImageCases(ref all, report, editor, session);
 
             // o. Small inline rules: a code span's one-space padding is stripped (UnpadCode), a
             // backslash at the line's end is a hard break and draws nothing, and an HTML comment
@@ -633,6 +638,57 @@ internal static class LivePreviewProbe {
             settings.HideMarkers = true; session.Update(settings); Pump(editor);
             NoRevealProbe.FenceEnterCases(ref all, report, editor, session, "basic");
             settings.HideMarkers = fenceHide; session.Update(settings); Pump(editor);
+
+            DetailsCases(ref all, report, editor, session, settings);
+            DetailsRightArrowCases(ref all, report, editor, session, settings);
+            FrontMatterDetailsCase(ref all, report, editor, session);
+            HiddenFenceWholeLineCutCase(ref all, report, editor, session, settings);
+            ReferenceAfterFoldCases(ref all, report, editor, session, settings);
+            RenderedBlockReplacesInnerFold(ref all, report, editor, session);
+            LooseListTableOwnerCase(ref all, report, editor, session);
+            SingleRowTableRectangleCase(ref all, report, editor, session, settings);
+            SingleRowInlineRectangleCase(ref all, report, editor, session, settings);
+            UnicodeInlineWhitespaceCases(ref all, report, editor, session, settings);
+            UnderlineEdgeCases(ref all, report, editor, session, settings);
+            FootnoteRevealCases(ref all, report, editor, session, settings);
+            NoRevealProbe.DetailsHostCases(ref all, report);
+            editor.Text = "[valid]: /target\n[invalid]: <unterminated\n> [TOC]";
+            Pump(editor);
+            Check(ref all, report, "definitions require a valid shared destination",
+                session.Info(editor.Document.GetLineByNumber(1)).RefDefinition && !session.Info(editor.Document.GetLineByNumber(2)).RefDefinition,
+                "only the valid reference becomes a definition");
+            foreach (bool basic in new[] { true, false }) {
+                settings.HideMarkers = basic; session.Update(settings);
+                editor.Text = "- Plan\n  [TOC]\n\n> quoted\nlazy line\n---\n\n- >  # Heading\nend";
+                editor.Select(editor.Document.TextLength, 0); Pump(editor);
+                var itemToc = session.Info(editor.Document.GetLineByNumber(2));
+                var lazyHeading = session.Info(editor.Document.GetLineByNumber(5));
+                var lazyRule = session.Info(editor.Document.GetLineByNumber(6));
+                var nestedHeading = session.Info(editor.Document.GetLineByNumber(8));
+                Check(ref all, report, "r8 parser owners basic=" + basic,
+                    !itemToc.Toc && lazyHeading.LazyQuote && !lazyHeading.Setext && lazyHeading.Heading == 0 &&
+                    lazyRule.Rule && lazyRule.SetextUnderline == 0 && nestedHeading.Heading == 1, null);
+                foreach (string prior in new[] { "[TOC]", "<div>hello</div>", "<hr>", "$$x+1$$" }) {
+                    editor.Text = prior + "\n---\nend"; editor.Select(editor.Document.TextLength, 0); Pump(editor);
+                    var ruleAfterBlock = session.Info(editor.Document.GetLineByNumber(2));
+                    Check(ref all, report, "r8-05 rule after " + prior + " basic=" + basic,
+                        ruleAfterBlock.Rule && ruleAfterBlock.SetextUnderline == 0, null);
+                }
+            }
+            MethodInfo footnoteTip = typeof(MarkdownLivePreview.Session).GetMethod("LinkTipDefinition", BindingFlags.Instance | BindingFlags.NonPublic);
+            if (footnoteTip == null) throw new MissingMemberException("probe: Session has no LinkTipDefinition");
+            editor.Text = "text [^n]\n\n[^n]: note";
+            bool smallFound = footnoteTip.Invoke(session, new object[] { "n", true }) != null;
+            editor.Text = "text [^n]\n\n[^n]: note\n" + new string('x', 1048576);
+            bool largeSkipped = footnoteTip.Invoke(session, new object[] { "n", true }) == null;
+            editor.Text = "text [^n]\n\n[^n]: changed";
+            object restored = footnoteTip.Invoke(session, new object[] { "n", true });
+            Check(ref all, report, "r8-09 footnote scan limit and version invalidation",
+                smallFound && largeSkipped && restored != null && restored.ToString().Contains("changed"), null);
+            var previousContext = System.Threading.SynchronizationContext.Current;
+            System.Threading.SynchronizationContext.SetSynchronizationContext(new System.Windows.Threading.DispatcherSynchronizationContext(editor.Dispatcher));
+            try { FootnoteIndexCases(ref all, report, editor, session); }
+            finally { System.Threading.SynchronizationContext.SetSynchronizationContext(previousContext); }
         } catch (Exception ex) {
             exit = 2;
             all = false;
@@ -660,6 +716,200 @@ internal static class LivePreviewProbe {
         return exit;
     }
 
+    static void FootnoteIndexCases(ref bool all, StringBuilder report, SourceEditor editor, MarkdownLivePreview.Session session) {
+        Type type = typeof(MarkdownLivePreview.Session);
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        MethodInfo select = type.GetMethod("SelectFootnoteReference", flags);
+        MethodInfo tip = type.GetMethod("LinkTipTarget", flags);
+        FieldInfo index = type.GetField("footnotes", flags);
+        FieldInfo version = type.GetField("footnotesVersion", flags);
+        FieldInfo scanning = type.GetField("footnotesScanning", flags);
+        if (select == null || tip == null || index == null || version == null || scanning == null)
+            throw new MissingMemberException("probe: footnote index members missing");
+        bool idle = WaitForFootnote(delegate { return !(bool)scanning.GetValue(session); });
+        editor.Text = "text [^n]\n\n[^n]: note";
+        editor.Select(0, 0);
+        select.Invoke(session, new object[] { "n" });
+        bool small = index.GetValue(session) != null && Object.ReferenceEquals(version.GetValue(session), editor.Document.Version) &&
+            editor.SelectionStart == 5 && editor.SelectionLength == 4;
+
+        string large = "text [^n]\n\n[^n]: note\n" + new string('x', 1048576);
+        editor.Text = large;
+        editor.Select(0, 0);
+        select.Invoke(session, new object[] { "n" });
+        bool deferred = index.GetValue(session) == null && editor.SelectionLength == 0;
+        bool completed = WaitForFootnote(delegate {
+            return index.GetValue(session) != null && Object.ReferenceEquals(version.GetValue(session), editor.Document.Version);
+        });
+        bool jumped = editor.SelectionStart == 5 && editor.SelectionLength == 4;
+        Check(ref all, report, "s9-10 return link uses versioned footnote index",
+            idle && small && deferred && completed && jumped,
+            "idle=" + idle + " small=" + small + " deferred=" + deferred + " completed=" + completed + " jumped=" + jumped);
+
+        editor.Text = "reset";
+        editor.Text = large;
+        editor.Select(0, 0);
+        select.Invoke(session, new object[] { "n" });
+        bool navigationDeferred = (bool)scanning.GetValue(session);
+        editor.Select(12, 3);
+        int movedCaret = editor.TextArea.Caret.Offset;
+        bool navigationCompleted = WaitForFootnote(delegate {
+            return index.GetValue(session) != null && Object.ReferenceEquals(version.GetValue(session), editor.Document.Version);
+        });
+        Check(ref all, report, "s10-08 newer navigation survives deferred return link",
+            navigationDeferred && navigationCompleted && editor.SelectionStart == 12 && editor.SelectionLength == 3 &&
+            editor.TextArea.Caret.Offset == movedCaret, null);
+
+        editor.Text = "reset";
+        editor.Text = large;
+        editor.Select(0, 0);
+        select.Invoke(session, new object[] { "n" });
+        editor.Select(12, 0);
+        editor.Select(0, 0);
+        bool returnedCompleted = WaitForFootnote(delegate {
+            return index.GetValue(session) != null && Object.ReferenceEquals(version.GetValue(session), editor.Document.Version);
+        });
+        Check(ref all, report, "s10-08 navigation away and back cancels deferred return link",
+            returnedCompleted && editor.SelectionStart == 0 && editor.SelectionLength == 0 && editor.TextArea.Caret.Offset == 0, null);
+
+        editor.Text = "reset";
+        editor.Text = large;
+        editor.Select(0, 0);
+        select.Invoke(session, new object[] { "n" });
+        editor.Text = "new text [^n]\n\n[^n]: newer";
+        editor.Select(0, 0);
+        bool stopped = WaitForFootnote(delegate { return !(bool)scanning.GetValue(session); });
+        bool staleDropped = editor.SelectionStart == 0 && editor.SelectionLength == 0;
+        Check(ref all, report, "s9-10 pending return link drops after edit", stopped && staleDropped, null);
+
+        editor.Text = large;
+        select.Invoke(session, new object[] { "n" });
+        editor.Document.Insert(0, "z");
+        editor.Select(0, 0);
+        select.Invoke(session, new object[] { "n" });
+        bool retried = WaitForFootnote(delegate {
+            return index.GetValue(session) != null && Object.ReferenceEquals(version.GetValue(session), editor.Document.Version);
+        });
+        Check(ref all, report, "s9-10 newer return link retries older scan", retried &&
+            editor.SelectionStart == 6 && editor.SelectionLength == 4, null);
+
+        editor.Text = large;
+        tip.Invoke(session, new object[] { "#ref:n" });
+        bool hoverQueued = (bool)scanning.GetValue(session) || index.GetValue(session) != null;
+        bool hoverCompleted = WaitForFootnote(delegate {
+            return index.GetValue(session) != null && Object.ReferenceEquals(version.GetValue(session), editor.Document.Version);
+        });
+        Check(ref all, report, "s9-10 return link hover queues footnote index", hoverQueued && hoverCompleted, null);
+
+        editor.Text = "text [^n]\n\n[^n]:\n    The note text.\nnot part of note";
+        string nextLineTip = (string)tip.Invoke(session, new object[] { "#^n" });
+        Check(ref all, report, "s10-11 footnote hover starts on next line",
+            nextLineTip != null && nextLineTip.Contains("The note text.") && !nextLineTip.Contains("not part of note"), null);
+
+        editor.Text = "text [^n]\r\n\r\n[^n]: First line.\r\n    Second line.\r\nnot part of note";
+        string multiLineTip = (string)tip.Invoke(session, new object[] { "#^n" });
+        Check(ref all, report, "s10-11 footnote hover includes continuation",
+            multiLineTip != null && multiLineTip.Contains("First line.") && multiLineTip.Contains("Second line.") &&
+            !multiLineTip.Contains("not part of note"), null);
+
+        editor.Text = "text [^n]\n\n[^n]:\n\tThe note text.\n    Another line.\n" + new string('x', 1048576);
+        tip.Invoke(session, new object[] { "#^n" });
+        bool bodyCompleted = WaitForFootnote(delegate {
+            return index.GetValue(session) != null && Object.ReferenceEquals(version.GetValue(session), editor.Document.Version);
+        });
+        string largeTip = (string)tip.Invoke(session, new object[] { "#^n" });
+        Check(ref all, report, "s10-11 background index keeps complete footnote body",
+            bodyCompleted && largeTip != null && largeTip.Contains("The note text.") && largeTip.Contains("Another line."), null);
+
+        WaitForFootnote(delegate { return !(bool)scanning.GetValue(session); });
+        string forward = "text [^n] and [Docs]\n\n[^n]: note\n[docs]: https://example.com\n" + new string('x', 1048576);
+        editor.Text = forward; editor.Select(0, 0);
+        int resolved = -1;
+        Action<string> forwardClick = delegate(string url) {
+            if (url.StartsWith("#^", StringComparison.Ordinal))
+                session.ResolveDefinition(url.Substring(2), true, delegate(int offset) { resolved = offset; MainWindow.JumpLiveAnchor(editor, offset); });
+        };
+        session.LinkActivated += forwardClick;
+        try {
+            bool clicked = session.ActivateLinkAt(6, true);
+            bool forwardDeferred = resolved < 0 && (bool)scanning.GetValue(session);
+            bool forwardCompleted = WaitForFootnote(delegate { return resolved >= 0; });
+            Check(ref all, report, "R10-03 large forward footnote click waits for index and jumps",
+                clicked && forwardDeferred && forwardCompleted && resolved == forward.IndexOf("[^n]:", StringComparison.Ordinal) &&
+                editor.CaretOffset == resolved, "deferred=" + forwardDeferred + " completed=" + forwardCompleted);
+        } finally { session.LinkActivated -= forwardClick; }
+        bool shortcutReady = WaitForFootnote(delegate {
+            return session.LinkAt(forward.IndexOf("[Docs]", StringComparison.Ordinal) + 1) == "ref:Docs";
+        });
+        Check(ref all, report, "R10-08 large shortcut reference appears after the shared index", shortcutReady, null);
+        int referenceOffset = -1;
+        session.ResolveDefinition("docs", false, delegate(int offset) { referenceOffset = offset; });
+        Check(ref all, report, "R10-03 reference definition uses the shared index",
+            referenceOffset == forward.IndexOf("[docs]:", StringComparison.Ordinal), null);
+        editor.Text = "reset"; editor.Text = forward; editor.Select(0, 0);
+        int cancelled = -1;
+        session.ResolveDefinition("n", true, delegate(int offset) { cancelled = offset; });
+        editor.Select(2, 1); editor.Select(0, 0);
+        bool cancelCompleted = WaitForFootnote(delegate {
+            return index.GetValue(session) != null && Object.ReferenceEquals(version.GetValue(session), editor.Document.Version);
+        });
+        Check(ref all, report, "R10-03 forward navigation cancels after moving away and back",
+            cancelCompleted && cancelled < 0 && editor.CaretOffset == 0 && editor.SelectionLength == 0, null);
+        editor.Text = "reset"; editor.Text = forward; editor.Select(0, 0);
+        cancelled = -1;
+        session.ResolveDefinition("n", true, delegate(int offset) { cancelled = offset; });
+        editor.Document.Insert(0, "z");
+        bool oldScanStopped = WaitForFootnote(delegate { return !(bool)scanning.GetValue(session); });
+        Check(ref all, report, "R10-03 forward navigation cancels after document edit",
+            oldScanStopped && cancelled < 0, null);
+
+        editor.Text = "text [^n]\n\n[^n]: short note\nend";
+        session.Options.HideMarkers = false; session.Options.ReadOnly = false; session.Update(session.Options);
+        editor.Select(0, 0); editor.ScrollToHome(); Pump(editor);
+        var noteLine = editor.Document.GetLineByNumber(3);
+        var view = editor.TextArea.TextView;
+        VisualLine noteVisual = view.GetVisualLine(3);
+        Point arrowPoint = new Point(-100, -100);
+        if (noteVisual != null) foreach (VisualLineElement element in noteVisual.Elements) {
+            if (!(element is MarkdownLivePreview.BackrefElement)) continue;
+            TextLine row = noteVisual.GetTextLine(element.VisualColumn);
+            double left = noteVisual.GetTextLineVisualXPosition(row, element.VisualColumn);
+            double right = noteVisual.GetTextLineVisualXPosition(row, element.VisualColumn + element.VisualLength);
+            double y = noteVisual.GetTextLineVisualYPosition(row, VisualYPosition.LineMiddle);
+            arrowPoint = new Point((left + right) / 2, y) - view.ScrollOffset;
+        }
+        Action<string> handler = delegate { };
+        session.LinkActivated += handler;
+        try {
+            int arrowHit = session.LinkHitOffset(arrowPoint);
+            bool labelLink = session.LinkAt(noteLine.Offset + 2) != null;
+            int farHit = session.LinkHitOffset(new Point(arrowPoint.X + 400, arrowPoint.Y));
+            int before = editor.CaretOffset;
+            bool farActivated = farHit >= 0 && session.ActivateLinkAt(farHit, true);
+            bool arrowActivated = arrowHit >= 0 && session.ActivateLinkAt(arrowHit, true);
+            bool arrowJumped = arrowActivated && editor.SelectionStart == 5 && editor.SelectionLength == 4;
+            editor.Select(noteLine.Offset, 0); Pump(editor);
+            int rawHit = session.LinkHitOffset(arrowPoint);
+            bool rawActivated = rawHit >= 0 && session.ActivateLinkAt(rawHit, true);
+            Check(ref all, report, "R10-09 return arrow hit excludes blank space and raw caret line",
+                arrowHit == noteLine.EndOffset && labelLink && farHit < 0 && !farActivated && before == 0 && arrowJumped &&
+                session.Raw(noteLine) && !rawActivated && editor.CaretOffset == noteLine.Offset,
+                "arrow=" + arrowHit + " far=" + farHit + " raw=" + rawHit + " arrowJumped=" + arrowJumped);
+        } finally { session.LinkActivated -= handler; }
+    }
+
+    static bool WaitForFootnote(Func<bool> ready) {
+        if (ready()) return true;
+        var frame = new DispatcherFrame();
+        var timer = new DispatcherTimer(DispatcherPriority.Normal) { Interval = TimeSpan.FromMilliseconds(20) };
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        timer.Tick += delegate { if (ready() || clock.ElapsedMilliseconds >= 10000) frame.Continue = false; };
+        timer.Start();
+        try { Dispatcher.PushFrame(frame); }
+        finally { timer.Stop(); }
+        return ready();
+    }
+
     static void Trace(string text) {
         try { System.Diagnostics.Trace.WriteLine(text); }
         catch (Exception) { }
@@ -673,6 +923,720 @@ internal static class LivePreviewProbe {
         Dispatcher.PushFrame(frame);
         editor.UpdateLayout();
         editor.TextArea.TextView.EnsureVisualLines();
+    }
+
+    internal static bool ClickDetails(SourceEditor editor, MarkdownLivePreview.Session session, int lineNumber, bool triangle) {
+        return ClickDetails(editor, session, lineNumber, triangle, false, false, 5);
+    }
+    internal static bool ClickDetails(SourceEditor editor, MarkdownLivePreview.Session session, int lineNumber, bool triangle, bool ctrl, bool shift, double titleOffset) {
+        TextView view = editor.TextArea.TextView;
+        VisualLine visual = view.GetVisualLine(lineNumber);
+        if (visual == null || visual.FirstDocumentLine.LineNumber != lineNumber) return false;
+        foreach (VisualLineElement candidate in visual.Elements) {
+            var toggle = candidate as DetailsToggleElement;
+            if (toggle == null) continue;
+            var row = visual.GetTextLine(toggle.VisualColumn);
+            double a = visual.GetTextLineVisualXPosition(row, toggle.VisualColumn);
+            double b = visual.GetTextLineVisualXPosition(row, toggle.VisualColumn + toggle.VisualLength);
+            double x = triangle ? (a + b) / 2 : Math.Max(a, b) + titleOffset;
+            double y = visual.GetTextLineVisualYPosition(row, VisualYPosition.LineMiddle);
+            return session.ToggleDetailsAt(new Point(x - view.HorizontalOffset, y - view.VerticalOffset), ctrl, shift);
+        }
+        return false;
+    }
+
+    static void DetailsCases(ref bool all, StringBuilder report, SourceEditor editor, MarkdownLivePreview.Session session,
+        MarkdownLivePreview.Settings settings) {
+        const string text = "above\n<details data-open='no' title='open'>\n<summary>Outer title</summary>\nouter body\n" +
+            "<details>\n<summary>Inner title</summary>\ninner body\n</details>\n</details>\n" +
+            "<details OPEN=\"false\">\n<summary>Initially open</summary>\nopen body\n</details>\nafter\n";
+        TextView view = editor.TextArea.TextView;
+        long guards = MarkdownLivePreview.DiagFoldGuards, recoveries = MarkdownLivePreview.DiagFoldRecoveries;
+        foreach (bool basic in new[] { true, false }) {
+            settings.ReadOnly = false; settings.HideMarkers = basic;
+            session.Update(settings);
+            editor.Text = "reset";
+            editor.Text = text;
+            editor.Select(0, 0);
+            editor.ScrollToVerticalOffset(0);
+            Pump(editor);
+            var doc = editor.Document;
+            var undo = doc.UndoStack;
+            int undoLimit = undo.SizeLimit;
+            undo.SizeLimit = 20; undo.ClearAll(); undo.MarkAsOriginalFile();
+            var version = doc.Version;
+            bool initial = session.IsDetailsCollapsedLine(doc.GetLineByNumber(4)) &&
+                !OwnVisualLine(view, 4) && OwnVisualLine(view, 12);
+            bool title = !ClickDetails(editor, session, 3, false);
+            bool ctrlShiftNo = !ClickDetails(editor, session, 3, false, true, true, 5);
+            bool ctrlEmptyNo = !ClickDetails(editor, session, 3, false, true, false, 400);
+            bool ctrlOpen = ClickDetails(editor, session, 3, false, true, false, 5); Pump(editor);
+            bool ctrlOpened = OwnVisualLine(view, 4);
+            bool ctrlClose = ClickDetails(editor, session, 3, false, true, false, 5); Pump(editor);
+            bool ctrlClosed = !OwnVisualLine(view, 4);
+            Check(ref all, report, "fb1 edit-mode Ctrl+click title toggles only on title text (basic=" + basic + ")",
+                title && ctrlShiftNo && ctrlEmptyNo && ctrlOpen && ctrlOpened && ctrlClose && ctrlClosed,
+                "plain=" + title + " ctrlShift=" + ctrlShiftNo + " empty=" + ctrlEmptyNo + " open=" + ctrlOpen + "/" + ctrlOpened + " close=" + ctrlClose + "/" + ctrlClosed);
+            bool click = ClickDetails(editor, session, 3, true); Pump(editor);
+            bool childShut = OwnVisualLine(view, 4) && !OwnVisualLine(view, 7);
+            bool child = ClickDetails(editor, session, 6, true); Pump(editor);
+            bool close = ClickDetails(editor, session, 3, true); Pump(editor);
+            bool bothShut = !OwnVisualLine(view, 6) && !OwnVisualLine(view, 7);
+            bool reopen = ClickDetails(editor, session, 3, true); Pump(editor);
+            bool childRemembered = OwnVisualLine(view, 7);
+            bool closeChild = ClickDetails(editor, session, 6, true); Pump(editor);
+            bool closeParent = ClickDetails(editor, session, 3, true); Pump(editor);
+            DocumentLine inner = doc.GetLineByNumber(7);
+            editor.Select(inner.Offset, 5); Pump(editor);
+            bool nestedEntry = editor.SelectionStart == inner.Offset && OwnVisualLine(view, 4) && OwnVisualLine(view, 7);
+            bool stable = Object.ReferenceEquals(version, doc.Version) && doc.Text == text && undo.IsOriginalFile && !undo.CanUndo && !undo.CanRedo;
+            Check(ref all, report, "details defaults, clicking only triangle, nested state and no edit (basic=" + basic + ")",
+                initial && title && click && childShut && child && close && bothShut && reopen && childRemembered &&
+                closeChild && closeParent && nestedEntry && stable,
+                "initial=" + initial + " title=" + title + " nested=" + childShut + "/" + bothShut + "/" + childRemembered +
+                " nested entry=" + nestedEntry + " unchanged=" + stable);
+
+            // The focused Live summary is raw, but still hosts the folded range and has a triangle.
+            editor.Select(doc.GetLineByNumber(3).Offset + "<summary>".Length + 2, 0); Pump(editor);
+            bool rawShape = session.Raw(doc.GetLineByNumber(3)) == !basic;
+            bool rawToggle = ClickDetails(editor, session, 3, true); Pump(editor);
+            var summary = doc.GetLineByNumber(3);
+            VisualLine host = view.GetVisualLine(3);
+            bool rawFold = host != null && host.FirstDocumentLine == summary && host.LastDocumentLine.LineNumber == 9;
+            EditingCommands.MoveDownByLine.Execute(null, editor.TextArea); Pump(editor);
+            bool arrow = editor.TextArea.Caret.Line == 4 && OwnVisualLine(view, 4);
+            Check(ref all, report, "details raw host and down arrow (basic=" + basic + ")", rawShape && rawToggle && rawFold && arrow,
+                "raw=" + rawShape + " click=" + rawToggle + " span=" + rawFold + " arrow line=" + editor.TextArea.Caret.Line);
+
+            editor.Select(0, 0); Pump(editor);
+            bool foldedForEdit = ClickDetails(editor, session, 3, true); Pump(editor);
+            doc.Insert(doc.GetLineByNumber(1).EndOffset, "!"); Pump(editor);
+            bool afterOutside = session.IsDetailsCollapsedLine(doc.GetLineByNumber(4));
+            bool outsideUndo = undo.CanUndo;
+            if (outsideUndo) undo.Undo();
+            Pump(editor);
+            doc.Insert(doc.GetLineByNumber(9).EndOffset, "not-a-closer"); Pump(editor);
+            bool afterBoundary = OwnVisualLine(view, 4) && !session.IsDetailsCollapsedLine(doc.GetLineByNumber(4));
+            bool boundaryUndo = undo.CanUndo;
+            if (boundaryUndo) undo.Undo();
+            Pump(editor);
+            boundaryUndo &= session.IsDetailsCollapsedLine(doc.GetLineByNumber(4)) && doc.Text == text;
+            undo.SizeLimit = undoLimit;
+            Check(ref all, report, "details outside edit, closer edit and undo (basic=" + basic + ")",
+                foldedForEdit && afterOutside && outsideUndo && afterBoundary && boundaryUndo,
+                "outside=" + afterOutside + " edited closer=" + afterBoundary + " undo=" + boundaryUndo);
+        }
+        settings.ReadOnly = true;
+        session.Update(settings);
+        editor.Select(0, 0); Pump(editor);
+        bool readTitle = ClickDetails(editor, session, 3, false); Pump(editor);
+        Check(ref all, report, "details read-only title toggles", readTitle && OwnVisualLine(view, 4) && editor.Document.Text == text, null);
+        editor.Text = "above\n<details>\n<summary>See [Docs](" + LinkUrl + ") and more</summary>\nbody\n</details>\nafter";
+        editor.Select(0, 0); Pump(editor);
+        var linkHost = view.GetVisualLine(3);
+        int label = editor.Text.IndexOf("Docs", StringComparison.Ordinal) + 1;
+        bool linkWins = false;
+        if (linkHost != null) {
+            int column = linkHost.GetVisualColumn(label - linkHost.FirstDocumentLine.Offset);
+            var row = linkHost.GetTextLine(column);
+            double a = linkHost.GetTextLineVisualXPosition(row, column);
+            double b = linkHost.GetTextLineVisualXPosition(row, column + 1);
+            double y = linkHost.GetTextLineVisualYPosition(row, VisualYPosition.LineMiddle);
+            Point point = new Point((a + b) / 2, y) - view.ScrollOffset;
+            var hit = view.GetPositionFloor(point + view.ScrollOffset);
+            int offset = hit.HasValue ? editor.Document.GetOffset(hit.Value.Location) : -1;
+            string activated = null;
+            Action<string> capture = delegate(string url) { activated = url; };
+            session.LinkActivated += capture;
+            try {
+                linkWins = session.LinkAt(offset) == LinkUrl && !session.ToggleDetailsAt(point) &&
+                    session.IsDetailsCollapsedLine(editor.Document.GetLineByNumber(4)) &&
+                    session.ActivateLinkAt(offset, false) && activated == LinkUrl &&
+                    (session.LinkTipAt(offset) ?? "").StartsWith(LinkUrl, StringComparison.Ordinal);
+            } finally { session.LinkActivated -= capture; }
+        }
+        bool triangleStillToggles = ClickDetails(editor, session, 3, true); Pump(editor);
+        Check(ref all, report, "R2-11 read-only summary link wins; triangle still toggles",
+            linkWins && triangleStillToggles && OwnVisualLine(view, 4), null);
+        settings.ReadOnly = false;
+        session.Update(settings);
+        editor.Text = "above\n<details>\n<summary>Real</summary>\n```\n</details>\n```\nbody\n</details>\n" +
+            "<details>\n<summary>Missing closer</summary>\nlast";
+        editor.Select(0, 0); Pump(editor);
+        bool fencedMarker = session.IsDetailsCollapsedLine(editor.Document.GetLineByNumber(7));
+        bool unclosed = !ClickDetails(editor, session, 10, true) && OwnVisualLine(view, 11);
+        Check(ref all, report, "details respects fenced markers and missing closers", fencedMarker && unclosed, null);
+        Check(ref all, report, "details did not need emergency fold guards", guards == MarkdownLivePreview.DiagFoldGuards &&
+            recoveries == MarkdownLivePreview.DiagFoldRecoveries, "guards=" + (MarkdownLivePreview.DiagFoldGuards - guards) +
+            " recoveries=" + (MarkdownLivePreview.DiagFoldRecoveries - recoveries));
+    }
+
+    static void DetailsRightArrowCases(ref bool all, StringBuilder report, SourceEditor editor,
+        MarkdownLivePreview.Session session, MarkdownLivePreview.Settings settings) {
+        bool oldHide = settings.HideMarkers, oldReadOnly = settings.ReadOnly;
+        const string fixture = "<details>\n<summary>Title</summary>\nbody\n</details>\nafter";
+        try {
+            foreach (bool basic in new[] { true, false }) foreach (bool extend in new[] { false, true }) {
+                settings.ReadOnly = false; settings.HideMarkers = basic; session.Update(settings);
+                editor.Text = "reset"; editor.Text = fixture;
+                editor.Select(0, 0); editor.ScrollToHome(); Pump(editor);
+                var doc = editor.Document;
+                var summary = doc.GetLineByNumber(2);
+                int edge = basic ? summary.Offset + doc.GetText(summary).IndexOf("</summary>", StringComparison.Ordinal) : summary.EndOffset;
+                editor.Select(edge, 0); Pump(editor);
+                int start = editor.CaretOffset;
+                bool folded = session.IsDetailsCollapsedLine(doc.GetLineByNumber(3));
+                (extend ? EditingCommands.SelectRightByCharacter : EditingCommands.MoveRightByCharacter).Execute(null, editor.TextArea);
+                Pump(editor);
+                int target = doc.GetLineByNumber(3).Offset;
+                bool ok = folded && editor.CaretOffset == target && !session.IsDetailsCollapsedLine(doc.GetLineByNumber(3)) &&
+                    (extend ? editor.SelectionStart == start && editor.SelectionLength == target - start : editor.SelectionLength == 0);
+                Check(ref all, report, "r16-05 right enters folded body basic=" + basic + " extend=" + extend,
+                    ok, "folded=" + folded + " start=" + start + " caret=" + editor.CaretOffset + " target=" + target);
+            }
+            // R42-05: 1 char before visible </summary> end moves to line end first, then second Right expands.
+            settings.ReadOnly = false; settings.HideMarkers = false; session.Update(settings);
+            editor.Text = "reset"; editor.Text = fixture;
+            editor.Select(0, 0); editor.ScrollToHome(); Pump(editor);
+            {
+                var doc = editor.Document;
+                var summary = doc.GetLineByNumber(2);
+                editor.Select(summary.EndOffset - 1, 0); Pump(editor);
+                EditingCommands.MoveRightByCharacter.Execute(null, editor.TextArea); Pump(editor);
+                bool stayedFoldedAtEnd = editor.CaretOffset == summary.EndOffset && session.IsDetailsCollapsedLine(doc.GetLineByNumber(3));
+                EditingCommands.MoveRightByCharacter.Execute(null, editor.TextArea); Pump(editor);
+                bool expandedSecond = editor.CaretOffset == doc.GetLineByNumber(3).Offset && !session.IsDetailsCollapsedLine(doc.GetLineByNumber(3));
+                Check(ref all, report, "R42-05 live right 1 char before summary end does not expand early",
+                    stayedFoldedAtEnd && expandedSecond, "first=" + stayedFoldedAtEnd + " second=" + expandedSecond + " caret=" + editor.CaretOffset);
+            }
+            // R43-01: End, Shift+End, Ctrl+Right on collapsed summary stay at summary line end without unfolding.
+            foreach (bool basic in new[] { true, false }) {
+                settings.ReadOnly = false; settings.HideMarkers = basic; session.Update(settings);
+                editor.Text = "reset"; editor.Text = fixture;
+                editor.Select(0, 0); editor.ScrollToHome(); Pump(editor);
+                var doc = editor.Document;
+                var summary = doc.GetLineByNumber(2);
+                int startPos = basic ? summary.Offset + "<summary>".Length : summary.Offset;
+                editor.Select(startPos, 0); Pump(editor);
+                EditingCommands.MoveToLineEnd.Execute(null, editor.TextArea); Pump(editor);
+                bool endOk = editor.CaretOffset == summary.EndOffset && editor.SelectionLength == 0 && session.IsDetailsCollapsedLine(doc.GetLineByNumber(3));
+                editor.Select(startPos, 0); Pump(editor);
+                EditingCommands.SelectToLineEnd.Execute(null, editor.TextArea); Pump(editor);
+                bool shiftEndOk = editor.SelectionStart == startPos && editor.SelectionStart + editor.SelectionLength == summary.EndOffset && session.IsDetailsCollapsedLine(doc.GetLineByNumber(3));
+                editor.Select(startPos, 0); Pump(editor);
+                int safety = 0;
+                while (editor.CaretOffset < summary.EndOffset && safety++ < 8) {
+                    EditingCommands.MoveRightByWord.Execute(null, editor.TextArea); Pump(editor);
+                }
+                bool wordEndOk = editor.CaretOffset == summary.EndOffset && session.IsDetailsCollapsedLine(doc.GetLineByNumber(3));
+                EditingCommands.MoveRightByWord.Execute(null, editor.TextArea); Pump(editor);
+                bool wordExpandOk = editor.CaretOffset == doc.GetLineByNumber(3).Offset && !session.IsDetailsCollapsedLine(doc.GetLineByNumber(3));
+                Check(ref all, report, "R43-01 End/Shift+End/Ctrl+Right on folded summary basic=" + basic,
+                    endOk && shiftEndOk && wordEndOk && wordExpandOk,
+                    "end=" + endOk + " shiftEnd=" + shiftEndOk + " wordEnd=" + wordEndOk + " wordExpand=" + wordExpandOk + " caret=" + editor.CaretOffset);
+            }
+        } finally { settings.HideMarkers = oldHide; settings.ReadOnly = oldReadOnly; session.Update(settings); }
+    }
+
+    static void FrontMatterDetailsCase(ref bool all, StringBuilder report, SourceEditor editor, MarkdownLivePreview.Session session) {
+        var text = new StringBuilder("---\n<details>\n<summary>Folded</summary>\n");
+        for (int i = 0; i < 60; i++) text.Append("body\n");
+        text.Append("</details>\n");
+        for (int i = 0; i < 100; i++) text.Append("padding\n");
+        text.Append("--");
+        editor.Text = text.ToString();
+        editor.Select(0, 0); editor.ScrollToVerticalOffset(0); Pump(editor);
+        var doc = editor.Document;
+        var body = doc.GetLineByNumber(4);
+        bool folded = session.FrontMatterEnd < 1 && session.IsDetailsCollapsedLine(body);
+        editor.Select(doc.TextLength, 0); editor.ScrollToEnd(); Pump(editor);
+        bool offscreen = session.View.GetVisualLine(3) == null && session.IsDetailsCollapsedLine(body);
+        doc.Insert(doc.TextLength, "-");
+        Check(ref all, report, "R3-15 adding the front-matter closer releases an offscreen details fold immediately",
+            folded && offscreen && session.FrontMatterEnd == doc.LineCount && !session.IsDetailsCollapsedLine(body),
+            "initially folded=" + folded + ", still folded offscreen=" + offscreen + ", closer=" + session.FrontMatterEnd);
+    }
+
+    static void HiddenFenceWholeLineCutCase(ref bool all, StringBuilder report, SourceEditor editor,
+        MarkdownLivePreview.Session session, MarkdownLivePreview.Settings settings) {
+        bool oldHide = settings.HideMarkers, oldWholeLine = editor.Options.CutCopyWholeLine;
+        var oldWriter = session.HostCutCopy;
+        try {
+            settings.HideMarkers = true; session.Update(settings);
+            editor.Options.CutCopyWholeLine = true;
+            int writes = 0;
+            session.HostCutCopy = delegate { writes++; return true; };
+            const string text = "before\n```text\n\n```\nafter";
+            foreach (int number in new[] { 2, 3, 4 }) {
+                editor.Text = text; Pump(editor);
+                var doc = editor.Document;
+                var line = doc.GetLineByNumber(number);
+                editor.Select(line.Offset, 0); Pump(editor);
+                // A caret cannot rest on a hidden fence row: SnapHiddenCaret moves it off (into the body
+                // or the next visible line). This check drives the guard at the fence offset directly, so
+                // the guard re-places the caret there and the snap moves it off again; what matters is
+                // that the Cut is refused, nothing is copied and the caret never stays on a fence row.
+                int caretBefore = editor.CaretOffset;
+                var version = doc.Version;
+                var outcome = session.TryGuardedReplace(line.Offset, 0, null, MarkdownLivePreview.EditOrigin.Cut); Pump(editor);
+                Check(ref all, report, "S3-03 whole-line Cut at hidden fence/body line " + number + " refuses without copy or edit",
+                    outcome == MarkdownLivePreview.GuardOutcome.Refused && writes == 0 && Object.ReferenceEquals(version, doc.Version) &&
+                    doc.Text == text && doc.GetLineByOffset(editor.CaretOffset).LineNumber != 2 &&
+                    doc.GetLineByOffset(editor.CaretOffset).LineNumber != 4 && editor.SelectionLength == 0,
+                    "outcome=" + outcome + ", writes=" + writes + ", caret=" + caretBefore + "->" + editor.CaretOffset);
+            }
+        } finally {
+            session.HostCutCopy = oldWriter;
+            editor.Options.CutCopyWholeLine = oldWholeLine;
+            settings.HideMarkers = oldHide; session.Update(settings);
+        }
+    }
+
+    static void LooseListTableOwnerCase(ref bool all, StringBuilder report, SourceEditor editor,
+        MarkdownLivePreview.Session session) {
+        editor.Text = "before\n1. outer\n   - inner\n\n   | A | B |\n   | --- | --- |\n   | a | b |\n1. next\nafter";
+        editor.Select(0, 0); Pump(editor);
+        var doc = editor.Document;
+        var outerLine = doc.GetLineByNumber(2);
+        var header = session.Info(doc.GetLineByNumber(5));
+        var row = session.Info(doc.GetLineByNumber(7));
+        var next = session.Info(doc.GetLineByNumber(8));
+        var inner = header.Before.List;
+        var outer = inner == null ? null : inner.Parent;
+        double width = MarkdownLivePreview.ListContentWidth(outer, session.Options.FontScale);
+        bool looseNested = header.Before.ListGap && outer != null && outer.Start == outerLine;
+        bool aligned = header.Table && row.Table && width > 0 && header.TableIndent == width && row.TableIndent == width;
+        bool continues = next.Before.List != null && next.Before.List.Start == outerLine &&
+            next.List != null && next.List.Start == outerLine && next.List.Number == 2;
+        Check(ref all, report, "R7-07 a loose outdented table aligns to and continues the outer list",
+            looseNested && aligned && continues, "loose=" + looseNested + " aligned=" + aligned + " continues=" + continues);
+    }
+
+    static void RenderedBlockReplacesInnerFold(ref bool all, StringBuilder report, SourceEditor editor,
+        MarkdownLivePreview.Session session) {
+        editor.Text = "before\n$$\na+b\nc+d\n$$\nafter";
+        editor.Select(0, 0); Pump(editor);
+        var doc = editor.Document;
+        var opener = doc.GetLineByNumber(2);
+        var inner = doc.GetLineByNumber(3);
+        session.PrepareMath(opener, false);
+        session.PrepareDelimiter(inner, true);
+        var field = typeof(MarkdownLivePreview.Session).GetField("delimiterSections", BindingFlags.Instance | BindingFlags.NonPublic);
+        var sections = (Dictionary<DocumentLine, CollapsedLineSection>)field.GetValue(session);
+        CollapsedLineSection old;
+        bool seeded = sections.TryGetValue(inner, out old) && old.IsCollapsed;
+        session.PrepareMath(opener, true);
+        var installed = session.MathBelow(opener);
+        bool correctRange = installed != null && installed.Start == inner && installed.End == doc.GetLineByNumber(5);
+        bool replaced = seeded && !old.IsCollapsed && !sections.ContainsKey(inner);
+        session.PrepareMath(opener, false);
+        Check(ref all, report, "R7-09 installing a rendered fold removes the fold hosted inside its body",
+            replaced && correctRange, "seeded=" + seeded + " replaced=" + replaced + " range=" + correctRange);
+    }
+
+    static void ReferenceImageCases(ref bool all, StringBuilder report, SourceEditor editor, MarkdownLivePreview.Session session) {
+        const string full = "![Logo][ LOGO ]", collapsed = "![logo][]", shortcut = "![logo]";
+        const string undefined = "![*alt*][unknown]", source = "logo wide.png", target = "<logo wide.png>";
+        const string definition = "[logo]: <logo wide.png> \"title\"";
+        string linked = "[" + full + "](" + LinkUrl + ")";
+        var references = new ReferenceTable();
+        references.Scan(new[] { definition }, 0);
+        foreach (string image in new[] { full, collapsed, shortcut }) {
+            var tokens = MarkdownLivePreview.InlineTokens(image, references: references);
+            Check(ref all, report, "S19-06 defined image token " + image, tokens.Count == 1 &&
+                tokens[0].Kind == MarkdownLivePreview.InlineTokenKind.Image &&
+                tokens[0].Start == 0 && tokens[0].End == image.Length && tokens[0].BodyStart == 2 &&
+                tokens[0].BodyEnd == image.IndexOf(']') && tokens[0].Destination == target &&
+                tokens[0].TargetStart == -1 && tokens[0].TargetEnd == -1, null);
+        }
+        bool literal = true;
+        foreach (string image in new[] { undefined, "![unknown][]", "![unknown]" })
+            literal &= !MarkdownLivePreview.InlineTokens(image, references: references).Exists(t => t.Kind == MarkdownLivePreview.InlineTokenKind.Image || t.Kind == MarkdownLivePreview.InlineTokenKind.Link || t.Kind == MarkdownLivePreview.InlineTokenKind.Reference);
+        var guarded = MarkdownLivePreview.InlineTokens(undefined, conservativeReferences: true);
+        Check(ref all, report, "S19-06 undefined image is literal but guarded as a unit", literal && guarded.Count == 1 &&
+            guarded[0].Kind == MarkdownLivePreview.InlineTokenKind.Image && guarded[0].Start == 0 && guarded[0].End == undefined.Length &&
+            LinkPasteRules.TouchesLinkOrReference(undefined, 2, 3) &&
+            LinkPasteRules.TouchesLinkOrReference(undefined, undefined.Length - 2, undefined.Length - 1), null);
+        var linkedTokens = MarkdownLivePreview.InlineTokens(linked, references: references);
+        Check(ref all, report, "S19-06 linked image keeps the outer link token", linkedTokens.Count == 2 &&
+            linkedTokens[0].Kind == MarkdownLivePreview.InlineTokenKind.Link && linkedTokens[0].End == linked.Length &&
+            linked.Substring(linkedTokens[0].TargetStart, linkedTokens[0].TargetEnd - linkedTokens[0].TargetStart) == LinkUrl &&
+            linkedTokens[1].Kind == MarkdownLivePreview.InlineTokenKind.Image && linkedTokens[1].Start == 1 &&
+            linkedTokens[1].End == full.Length + 1 && linkedTokens[1].Destination == target, null);
+        var titledReferences = new ReferenceTable();
+        titledReferences.Scan(new[] { definition }, 0, includeLinkTitles: true);
+        var titledTokens = MarkdownLivePreview.InlineTokens(full, references: titledReferences);
+        Check(ref all, report, "reference image token preserves the serialized target title",
+            titledTokens.Count == 1 && titledTokens[0].Kind == MarkdownLivePreview.InlineTokenKind.Image &&
+            titledTokens[0].Destination == target + " \"title\"", null);
+
+        editor.Text = string.Join("\n", new[] { full, collapsed, shortcut, undefined, linked, "", definition, "end" });
+        editor.Select(editor.Document.TextLength, 0);
+        Pump(editor);
+        bool ready = WaitForFootnote(delegate { return session.ReferenceLabelDefined("logo"); });
+        bool previews = ready;
+        string previewDetail = ready ? "" : "not ready";
+        string[] alts = { "Logo", "logo", "logo", null, "Logo" };
+        for (int i = 0; i < alts.Length; i++) {
+            var line = editor.Document.GetLineByNumber(i + 1);
+            var info = session.Info(line);
+            string alt = alts[i];
+            bool lineOk = alt == null ? !info.Replacements.Exists(r => r.Kind == MarkdownLivePreview.ReplacementKind.Image) && info.Links == null :
+                info.Replacements.Exists(r => r.Kind == MarkdownLivePreview.ReplacementKind.Image && r.Source == source && r.Label == alt);
+            if (!lineOk) previewDetail += " line" + (i + 1) + ":repl=" + info.Replacements.Count + ",links=" + (info.Links == null ? 0 : info.Links.Count);
+            previews &= lineOk;
+        }
+        var linkedLine = editor.Document.GetLineByNumber(5);
+        int offset = linkedLine.Offset + 2;
+        string activated = null;
+        Action<string> handler = delegate(string url) { activated = url; };
+        session.LinkActivated += handler;
+        bool clickable;
+        try {
+            string tip = session.LinkTipAt(offset);
+            clickable = tip != null && tip.StartsWith(LinkUrl, StringComparison.Ordinal) &&
+                session.ActivateLinkAt(offset, true) && activated == LinkUrl;
+        } finally { session.LinkActivated -= handler; }
+        Check(ref all, report, "S19-06 live reference images preview", previews, previews ? null : previewDetail);
+        Check(ref all, report, "S19-06 linked reference image link click", clickable, null);
+        var imageSpans = MarkdownLivePreview.ImageSpans(editor.Document);
+        Check(ref all, report, "S19-06 image save spans point at the used definition, not reference labels",
+            imageSpans.Count == 1 && imageSpans[0].Angle && imageSpans[0].Source == source &&
+            imageSpans[0].Offset == editor.Document.GetLineByNumber(7).Offset + definition.IndexOf('<') &&
+            imageSpans[0].Length == target.Length && editor.Document.GetText(imageSpans[0].Offset, imageSpans[0].Length) == target, null);
+        editor.Select(0, 0);
+        Pump(editor);
+        var first = editor.Document.GetLineByNumber(1);
+        VisualLine visual = editor.TextArea.TextView.GetVisualLine(1);
+        bool rawImage = false;
+        if (visual != null) foreach (VisualLineElement element in visual.Elements)
+            if (element is MarkdownLivePreview.RawImageElement && element.DocumentLength == 0) rawImage = true;
+        Check(ref all, report, "S19-06 caret line shows source and a zero-length image", session.Raw(first) && rawImage, null);
+
+        var definitionLine = editor.Document.GetLineByNumber(7);
+        editor.Document.Replace(definitionLine.Offset, definitionLine.Length, "[logo]: changed.png");
+        bool refreshed = WaitForFootnote(delegate {
+            var info = session.Info(editor.Document.GetLineByNumber(1));
+            return info.Replacements.Exists(r => r.Kind == MarkdownLivePreview.ReplacementKind.Image && r.Source == "changed.png");
+        });
+        Check(ref all, report, "S19-06 editing only the definition refreshes the image", refreshed, null);
+    }
+
+    static void ReferenceAfterFoldCases(ref bool all, StringBuilder report, SourceEditor editor, MarkdownLivePreview.Session session,
+        MarkdownLivePreview.Settings settings) {
+        string[] blocks = { "<details>\n<summary>More</summary>\nbody\n</details>", "$$\nx^2\n$$", "```mermaid\nflowchart LR\nA --> B\n```" };
+        bool oldReadOnly = settings.ReadOnly;
+        settings.ReadOnly = true; session.Update(settings);
+        try {
+            foreach (string block in blocks) {
+                editor.Text = "above\n\n" + block + "\n[ref]: " + LinkUrl + "\n\nafter";
+                editor.Select(0, 0); editor.ScrollToVerticalOffset(0);
+                int host = block.StartsWith("<", StringComparison.Ordinal) ? 4 : 3;
+                int close = editor.Document.LineCount - 3;
+                DocumentLine closer = editor.Document.GetLineByNumber(close);
+                long guards = MarkdownLivePreview.DiagFoldGuards, recoveries = MarkdownLivePreview.DiagFoldRecoveries;
+                var frame = new DispatcherFrame();
+                var timer = new DispatcherTimer(DispatcherPriority.Normal) { Interval = TimeSpan.FromMilliseconds(35) };
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                int stable = 0;
+                timer.Tick += delegate {
+                    var view = session.View;
+                    VisualLine visual = view.VisualLinesValid ? view.GetVisualLine(host) : null;
+                    if (visual != null && visual.LastDocumentLine == closer && OwnVisualLine(view, close + 1) &&
+                        session.ReferenceBelow(closer) == null) stable++;
+                    else stable = 0;
+                    if (stable >= 2 || clock.ElapsedMilliseconds >= 5000 || guards != MarkdownLivePreview.DiagFoldGuards)
+                        frame.Continue = false;
+                };
+                timer.Start();
+                try { Dispatcher.PushFrame(frame); }
+                finally { timer.Stop(); }
+                Check(ref all, report, "R2-01 reference after " + block.Split('\n')[0], stable >= 2 &&
+                    guards == MarkdownLivePreview.DiagFoldGuards && recoveries == MarkdownLivePreview.DiagFoldRecoveries,
+                    "stable passes=" + stable + " guard trips=" + (MarkdownLivePreview.DiagFoldGuards - guards));
+                editor.Text = "reset";
+            }
+        } finally { settings.ReadOnly = oldReadOnly; session.Update(settings); }
+    }
+
+    static void SingleRowTableRectangleCase(ref bool all, StringBuilder report, SourceEditor editor, MarkdownLivePreview.Session session,
+        MarkdownLivePreview.Settings settings) {
+        const string text = "| h | i |\n| --- | --- |\n| a | c |";
+        bool oldHide = settings.HideMarkers;
+        settings.HideMarkers = false; session.Update(settings);
+        try {
+            editor.Text = text;
+            var data = editor.Document.GetLineByNumber(3);
+            editor.Select(data.Offset + 2, 0); Pump(editor);
+            var area = editor.TextArea;
+            area.Selection = new ICSharpCode.AvalonEdit.Editing.RectangleSelection(area,
+                new ICSharpCode.AvalonEdit.TextViewPosition(3, 3), new ICSharpCode.AvalonEdit.TextViewPosition(3, 4));
+            ISegment span = area.Selection.SurroundingSegment;
+            bool setup = span != null && span.Offset == data.Offset + 2 && span.Length == 1;
+            if (setup) area.PerformTextInput("|");
+            Check(ref all, report, "R2-03 a one-row table rectangle takes the normal escaping rule",
+                setup && editor.Text == text.Replace("| a | c |", "| \\| | c |"), "setup=" + setup + " text=" + editor.Text);
+
+            editor.Text = text;
+            data = editor.Document.GetLineByNumber(3);
+            editor.Select(data.Offset + 2, 0); Pump(editor);
+            area.Selection = new ICSharpCode.AvalonEdit.Editing.RectangleSelection(area,
+                new ICSharpCode.AvalonEdit.TextViewPosition(3, 3), new ICSharpCode.AvalonEdit.TextViewPosition(3, 4));
+            bool clearedThroughGuard = false;
+            var clear = editor.GuardedSelectionClear;
+            editor.GuardedSelectionClear = delegate(int offset, int length) {
+                clearedThroughGuard = offset == data.Offset + 2 && length == 1;
+                return clear != null ? clear(offset, length) : MarkdownLivePreview.GuardOutcome.PassThrough;
+            };
+            try { editor.ClearSelectionForImeComposition(); }
+            finally { editor.GuardedSelectionClear = clear; }
+            Check(ref all, report, "R2-03 IME pre-clear takes the normal selection guard",
+                clearedThroughGuard && area.Selection.IsEmpty && editor.Text == text.Replace("| a | c |", "|  | c |"),
+                "guarded=" + clearedThroughGuard + " text=" + editor.Text);
+        } finally { settings.HideMarkers = oldHide; session.Update(settings); }
+    }
+
+    static void UnicodeInlineWhitespaceCases(ref bool all, StringBuilder report, SourceEditor editor,
+        MarkdownLivePreview.Session session, MarkdownLivePreview.Settings settings) {
+        bool oldHide = settings.HideMarkers;
+        settings.HideMarkers = true; session.Update(settings);
+        try {
+            foreach (string space in new[] { "　", " " }) foreach (int start in new[] { 2, 3 }) {
+                string expected = start == 2 ? space + "**b**" : "**a**" + space;
+                editor.Text = "**ab**";
+                editor.Select(start, 1);
+                bool search = session.ReplaceVisible(start, start + 1, space) && editor.Text == expected;
+                editor.Text = "**ab**";
+                editor.Select(start, 1);
+                bool typing = session.TryGuardedReplace(start, 1, space, MarkdownLivePreview.EditOrigin.Typing) ==
+                    MarkdownLivePreview.GuardOutcome.Applied && editor.Text == expected;
+                editor.Text = "**ab**";
+                editor.Select(start, 1);
+                int at, length, caret;
+                string inserted;
+                bool paste = session.PlanGuardedReplace(start, 1, space, out at, out length, out inserted, out caret) &&
+                    editor.Text.Remove(at, length).Insert(at, inserted) == expected;
+                Check(ref all, report, "S6-06 U+" + ((int)space[0]).ToString("X4") + " edge " + start,
+                    search && typing && paste, "search=" + search + ", typing=" + typing + ", paste plan=" + paste);
+            }
+            var markers = new List<MarkdownInlineSpans.Restored> {
+                new MarkdownInlineSpans.Restored { Pos = 0, Len = 2, Opener = true },
+                new MarkdownInlineSpans.Restored { Pos = 4, Len = 2, Opener = false }
+            };
+            foreach (char separator in new[] { '\r', '\n', '\v', '\f', '\u0085', '\u2028', '\u2029' }) {
+                string source = "**a" + separator + "**";
+                bool moved = false;
+                string result = MarkdownInlineSpans.RepairEdgeWhitespace(source, markers, delegate { moved = true; });
+                Check(ref all, report, "S6-06 leaves line separator U+" + ((int)separator).ToString("X4"),
+                    !moved && result == source, "moved=" + moved);
+            }
+        } finally { settings.HideMarkers = oldHide; session.Update(settings); }
+    }
+
+    static void SingleRowInlineRectangleCase(ref bool all, StringBuilder report, SourceEditor editor,
+        MarkdownLivePreview.Session session, MarkdownLivePreview.Settings settings) {
+        bool oldHide = settings.HideMarkers;
+        settings.HideMarkers = true; session.Update(settings);
+        const string text = "a **bold** z";
+        var area = editor.TextArea;
+        try {
+            foreach (bool paste in new[] { false, true }) {
+                editor.Text = text;
+                editor.Select(0, 0); Pump(editor);
+                var box = new ICSharpCode.AvalonEdit.Editing.RectangleSelection(area,
+                    new ICSharpCode.AvalonEdit.TextViewPosition(1, 1), new ICSharpCode.AvalonEdit.TextViewPosition(1, 7));
+                area.Selection = box;
+                ISegment span = box.SurroundingSegment;
+                bool setup = Object.ReferenceEquals(area.Selection, box) && span != null && span.Offset == 0 &&
+                    span.EndOffset > 4 && span.EndOffset < 8;
+                if (!setup) {
+                    Check(ref all, report, "R6-04 partial inline rectangle setup", false,
+                        "span=" + (span == null ? "null" : span.Offset + ".." + span.EndOffset));
+                    continue;
+                }
+                int start = span.Offset, length = span.Length;
+                var actual = paste ? session.PrepareGuardedPaste(start, length) :
+                    session.TryGuardedReplace(start, length, "X", MarkdownLivePreview.EditOrigin.Typing);
+                bool linear = !(area.Selection is ICSharpCode.AvalonEdit.Editing.RectangleSelection);
+                string actualText = editor.Text;
+                int actualStart = editor.SelectionStart, actualLength = editor.SelectionLength;
+                editor.Text = text;
+                editor.Select(start, length);
+                var expected = paste ? session.PrepareGuardedPaste(start, length) :
+                    session.TryGuardedReplace(start, length, "X", MarkdownLivePreview.EditOrigin.Typing);
+                Check(ref all, report, "R6-04 one-row inline rectangle matches linear " + (paste ? "paste preflight" : "typing"),
+                    linear && actual == expected && actualText == editor.Text && actualStart == editor.SelectionStart && actualLength == editor.SelectionLength,
+                    "linear=" + linear + ", outcome=" + actual + "/" + expected);
+            }
+        } finally { settings.HideMarkers = oldHide; session.Update(settings); }
+    }
+
+    static void UnderlineEdgeCases(ref bool all, StringBuilder report, SourceEditor editor, MarkdownLivePreview.Session session,
+        MarkdownLivePreview.Settings settings) {
+        foreach (bool basic in new[] { true, false }) foreach (string tag in new[] { "ins", "U" }) {
+            settings.HideMarkers = basic; session.Update(settings);
+            string open = "<" + tag + ">", close = "</" + tag + ">";
+            editor.Text = open + "abc" + close + " tail";
+            int edge = open.Length + 3;
+            editor.Select(edge, 0); Pump(editor);
+            bool b, i, s, c, h, u; int heading;
+            session.FormatAt(editor.CaretOffset, out b, out i, out s, out c, out h, out u, out heading);
+            bool on = u;
+            editor.Select(edge + close.Length, 0); Pump(editor);
+            session.NoteStyleEnded(editor.CaretOffset, "</ins>");
+            session.FormatAt(editor.CaretOffset, out b, out i, out s, out c, out h, out u, out heading);
+            var ime = new ImePendingStyle();
+            session.ApplyEndedToImeStyle(editor.CaretOffset, ime);
+            bool off = !u && ime.NoUnderline && session.IsStyleEndedAt(editor.CaretOffset, "</u>");
+            bool resume = session.ResumeEndedStyle("</u>");
+            session.FormatAt(editor.CaretOffset, out b, out i, out s, out c, out h, out u, out heading);
+            editor.TextArea.PerformTextInput("x"); Pump(editor);
+            bool inside = editor.Text == open + "abcx" + close + " tail";
+            editor.Text = open + "abc" + close + " tail";
+            editor.Select(edge + close.Length, 0); Pump(editor);
+            session.NoteStyleEnded(editor.CaretOffset, "</ins>");
+            editor.TextArea.PerformTextInput("x"); Pump(editor);
+            bool outside = editor.Text == open + "abc" + close + "x tail";
+            Check(ref all, report, "underline edge + IME, tag=" + tag + " basic=" + basic, on && off && resume && u && inside && outside,
+                "on=" + on + " ended=" + off + " resumed=" + (resume && u) + " inside=" + inside + " outside=" + outside);
+        }
+    }
+
+    static void FootnoteRevealCases(ref bool all, StringBuilder report, SourceEditor editor,
+        MarkdownLivePreview.Session session, MarkdownLivePreview.Settings settings) {
+        bool oldHide = settings.HideMarkers, oldReadOnly = settings.ReadOnly;
+        try {
+            settings.HideMarkers = false; settings.ReadOnly = false; session.Update(settings);
+            const string text = "above line\n\n" +
+                "Kyoto's autumn leaves peak[^1] around mid-November, so colors should just be starting. Have to ==head to the airport on the last morning==, leaving only **two and a half days** on the ground—don't overpack the schedule!\n\n" +
+                "[^1]: Shifts a bit each year; check the foliage forecast before leaving.\n\n" +
+                "x<sup>2</sup> and H<sub>2</sub>O\n\n| item | note |\n| --- | --- |\n| text[^1] | value |\n\nend";
+            editor.Text = text;
+            editor.Select(editor.Document.TextLength, 0); editor.ScrollToHome(); Pump(editor);
+            var aboveLine = editor.Document.GetLineByNumber(1);
+            var reference = editor.Document.GetLineByNumber(3);
+            var definition = editor.Document.GetLineByNumber(5);
+            var scripts = editor.Document.GetLineByNumber(7);
+            var table = editor.Document.GetLineByNumber(11);
+            int refStart = editor.Document.GetText(reference).IndexOf("[^1]", StringComparison.Ordinal);
+            var offRefVisual = editor.TextArea.TextView.GetVisualLine(3);
+            var offRefStrut = MarkdownLivePreview.StrutOf(offRefVisual);
+            bool formatted = !session.Raw(reference) && offRefStrut != null && !offRefStrut.Raw &&
+                HasHidden(session.Info(reference), refStart, 2) && HasHidden(session.Info(reference), refStart + 3, 1);
+            bool rawReference = true;
+            for (int round = 0; round < 2; round++) {
+                editor.Select(reference.Offset, 0); Pump(editor);
+                var visual = editor.TextArea.TextView.GetVisualLine(3);
+                var strut = MarkdownLivePreview.StrutOf(visual);
+                rawReference &= session.Raw(reference) && strut != null && strut.Raw &&
+                    GlyphText(visual).Contains("[^1]") && GlyphText(visual).Contains("==head") &&
+                    GlyphText(visual).Contains("**two") && VisibleInk(visual, refStart, 4);
+                editor.Select(editor.Document.TextLength, 0); Pump(editor);
+                var afterOff = editor.TextArea.TextView.GetVisualLine(3);
+                var afterStrut = MarkdownLivePreview.StrutOf(afterOff);
+                formatted &= !session.Raw(reference) && afterStrut != null && !afterStrut.Raw;
+            }
+            editor.Select(reference.Offset, 0); Pump(editor);
+            editor.Select(aboveLine.Offset, 0);
+            editor.Select(reference.Offset, 0);
+            Pump(editor);
+            var upDownVisual = editor.TextArea.TextView.GetVisualLine(3);
+            var upDownStrut = MarkdownLivePreview.StrutOf(upDownVisual);
+            bool staleUpDown = session.Raw(reference) && upDownStrut != null && upDownStrut.Raw &&
+                GlyphText(upDownVisual).Contains("[^1]") && VisibleInk(upDownVisual, refStart, 4);
+            editor.Select(definition.Offset, 0); Pump(editor);
+            editor.Select(aboveLine.Offset, 0);
+            editor.Select(definition.Offset, 0);
+            Pump(editor);
+            var defUpDownVisual = editor.TextArea.TextView.GetVisualLine(5);
+            var defUpDownStrut = MarkdownLivePreview.StrutOf(defUpDownVisual);
+            bool staleDefUpDown = session.Raw(definition) && defUpDownStrut != null && defUpDownStrut.Raw &&
+                GlyphText(defUpDownVisual).Contains("[^1]:") && VisibleInk(defUpDownVisual, 0, 5);
+            editor.Select(aboveLine.Offset, 0); Pump(editor);
+            editor.TextArea.TextView.Redraw();
+            session.BeginPress();
+            editor.Select(reference.Offset, 0);
+            editor.TextArea.TextView.GetOrConstructVisualLine(reference);
+            session.EndPress();
+            Pump(editor);
+            var frozenVisual = editor.TextArea.TextView.GetVisualLine(3);
+            var frozenStrut = MarkdownLivePreview.StrutOf(frozenVisual);
+            bool staleFrozen = session.Raw(reference) && frozenStrut != null && frozenStrut.Raw &&
+                GlyphText(frozenVisual).Contains("[^1]") && VisibleInk(frozenVisual, refStart, 4);
+            editor.Select(aboveLine.Offset, 0); Pump(editor);
+            editor.Document.BeginUpdate();
+            try {
+                editor.Document.Insert(aboveLine.Offset, "x");
+                editor.TextArea.Caret.Offset = reference.Offset;
+            } finally {
+                editor.Document.EndUpdate();
+            }
+            Pump(editor);
+            var docChangeVisual = editor.TextArea.TextView.GetVisualLine(3);
+            var docChangeStrut = MarkdownLivePreview.StrutOf(docChangeVisual);
+            bool staleDocChange = session.Raw(reference) && docChangeStrut != null && docChangeStrut.Raw &&
+                GlyphText(docChangeVisual).Contains("[^1]") && VisibleInk(docChangeVisual, refStart, 4);
+            editor.Document.Remove(aboveLine.Offset, 1); Pump(editor);
+            editor.Select(definition.Offset, 0); Pump(editor);
+            var definitionVisual = editor.TextArea.TextView.GetVisualLine(5);
+            var defStrut = MarkdownLivePreview.StrutOf(definitionVisual);
+            bool rawDefinition = session.Raw(definition) && defStrut != null && defStrut.Raw &&
+                GlyphText(definitionVisual).Contains("[^1]:") && VisibleInk(definitionVisual, 0, 5);
+            editor.Select(aboveLine.Offset, 0); Pump(editor);
+            var offDefVisual = editor.TextArea.TextView.GetVisualLine(5);
+            var offDefStrut = MarkdownLivePreview.StrutOf(offDefVisual);
+            bool formattedDefinition = !session.Raw(definition) && offDefStrut != null && !offDefStrut.Raw &&
+                HasHidden(session.Info(definition), 0, 2);
+            editor.Select(scripts.Offset, 0); Pump(editor);
+            var scriptsVisual = editor.TextArea.TextView.GetVisualLine(7);
+            bool rawScripts = session.Raw(scripts) && GlyphText(scriptsVisual).Contains("<sup>2</sup>") &&
+                GlyphText(scriptsVisual).Contains("<sub>2</sub>") && VisibleInk(scriptsVisual, 6, 1) && VisibleInk(scriptsVisual, 24, 1);
+            editor.Select(table.Offset + 3, 0); Pump(editor);
+            var tableInfo = session.Info(table);
+            bool rawTable = session.Raw(table) && tableInfo.Row != null && tableInfo.Row.Raw &&
+                tableInfo.Row.Texts[0] != null && tableInfo.Row.Texts[0].Text.Contains("[^1]");
+            if (rawTable) {
+                int oneAt = tableInfo.Row.Texts[0].Text.IndexOf('1');
+                TextRunProperties oneProps = oneAt >= 0 && oneAt < tableInfo.Row.Texts[0].Properties.Length ? tableInfo.Row.Texts[0].Properties[oneAt] : null;
+                rawTable = oneProps != null && Math.Abs(oneProps.FontRenderingEmSize - settings.FontSize) < 0.1 &&
+                    oneProps.BaselineAlignment == BaselineAlignment.Baseline;
+            }
+            settings.HideMarkers = true; session.Update(settings);
+            editor.Select(reference.Offset, 0); Pump(editor);
+            var basicRefVisual = editor.TextArea.TextView.GetVisualLine(3);
+            var basicRefStrut = MarkdownLivePreview.StrutOf(basicRefVisual);
+            bool basic = !session.Raw(reference) && basicRefStrut != null && !basicRefStrut.Raw &&
+                HasHidden(session.Info(reference), refStart, 2);
+            editor.Select(definition.Offset, 0); Pump(editor);
+            var basicDefVisual = editor.TextArea.TextView.GetVisualLine(5);
+            var basicDefStrut = MarkdownLivePreview.StrutOf(basicDefVisual);
+            basic &= !session.Raw(definition) && basicDefStrut != null && !basicDefStrut.Raw &&
+                HasHidden(session.Info(definition), 0, 2);
+            Check(ref all, report, "footnote and script source stays visible on the live caret line",
+                formatted && rawReference && staleUpDown && staleDefUpDown && staleFrozen && staleDocChange &&
+                rawDefinition && formattedDefinition && rawScripts && rawTable && basic,
+                "formatted=" + formatted + ", reference=" + rawReference + ", upDown=" + staleUpDown +
+                ", defUpDown=" + staleDefUpDown + ", frozen=" + staleFrozen + ", docChange=" + staleDocChange +
+                ", definition=" + rawDefinition + ", formattedDef=" + formattedDefinition +
+                ", scripts=" + rawScripts + ", table=" + rawTable + ", basic=" + basic);
+        } finally {
+            settings.HideMarkers = oldHide; settings.ReadOnly = oldReadOnly; session.Update(settings);
+        }
+    }
+
+    static bool VisibleInk(VisualLine visual, int start, int length) {
+        if (visual == null) return false;
+        int end = start + length, covered = start;
+        foreach (VisualLineElement element in visual.Elements) {
+            int a = Math.Max(start, element.RelativeTextOffset), b = Math.Min(end, element.RelativeTextOffset + element.DocumentLength);
+            if (b <= a) continue;
+            if (a > covered || element.VisualLength != element.DocumentLength || element.TextRunProperties == null) return false;
+            Brush brush = element.TextRunProperties.ForegroundBrush;
+            var solid = brush as SolidColorBrush;
+            if (brush == null || brush.Opacity <= 0 || solid != null && solid.Color.A == 0) return false;
+            covered = b;
+        }
+        return covered >= end;
     }
 
     static double CellX(VisualLine line, int relativeOffset) {
@@ -1689,7 +2653,7 @@ internal static class NoRevealProbe {
             ProbeStaticSet("hideMarkers", oldHide);
             ProbeDefaults.Live = oldDefault;
             if (window != null) {
-                try { ProbeSet(window, "documentOperationBusy", false); ProbeSet(window, "saved", ProbeProp<string>(window, "text")); ProbeSet(window, "savedTextMode", ProbeProp<bool>(window, "PlainText")); ProbeCall(window, "CaptureTab"); window.Close(); }
+                try { ProbeSet(window, "documentOperationBusy", false); ProbeSet(window, "saved", ProbeProp<string>(window, "text")); ProbeSet(window, "savedTextMode", ProbeProp<bool>(window, "PlainText")); var history = ProbeProp<DocumentHistory>(window, "History"); if (history != null) history.SavedNewline = ProbeField<string>(window, "documentNewline"); ProbeSet(window, "recoveredDocument", false); ProbeCall(window, "CaptureTab"); window.Close(); }
                 catch (Exception) { }
             }
         }
@@ -1921,7 +2885,7 @@ internal static class NoRevealProbe {
             ProbeStaticSet("hideMarkers", oldHide);
             ProbeDefaults.Live = oldDefault;
             if (window != null) {
-                try { ProbeSet(window, "documentOperationBusy", false); ProbeSet(window, "saved", ProbeProp<string>(window, "text")); ProbeSet(window, "savedTextMode", ProbeProp<bool>(window, "PlainText")); ProbeCall(window, "CaptureTab"); window.Close(); }
+                try { ProbeSet(window, "documentOperationBusy", false); ProbeSet(window, "saved", ProbeProp<string>(window, "text")); ProbeSet(window, "savedTextMode", ProbeProp<bool>(window, "PlainText")); var history = ProbeProp<DocumentHistory>(window, "History"); if (history != null) history.SavedNewline = ProbeField<string>(window, "documentNewline"); ProbeSet(window, "recoveredDocument", false); ProbeCall(window, "CaptureTab"); window.Close(); }
                 catch (Exception) { }
             }
         }
@@ -1990,6 +2954,138 @@ internal static class NoRevealProbe {
     // visible range, and its source range (the markers between the first and last character
     // included) is what the selection, the highlight and Replace use. These checks drive a real
     // window's own search bar; no keyboard or mouse input is sent.
+    internal static void DetailsHostCases(ref bool all, StringBuilder report) {
+        const string text = "above\n<details>\n<summary>Host test</summary>\nneedle in folded body\n</details>\nafter\n";
+        bool oldHide = ProbeStatic<bool>("hideMarkers"), oldDefault = ProbeDefaults.Live;
+        MainWindow window = null;
+        try {
+            ProbeStaticSet("hideMarkers", true); ProbeDefaults.Live = true;
+            window = new MainWindow { Left=-20000, ShowInTaskbar=false, ShowActivated=false, Width=900, Height=700 };
+            window.Show(); window.Left = -20000;
+            window.SetText(text); window.SetMode(true); ProbePump();
+            ProbeCall(window, "StoreSavedBaseline", text, false);
+            SourceEditor source = ProbeField<SourceEditor>(window, "source");
+            var session = ProbeField<MarkdownLivePreview.Session>(window, "livePreview");
+            var history = ProbeProp<DocumentHistory>(window, "History");
+            var body = source.Document.GetLineByNumber(4);
+            source.Select(0, 0); ProbePump();
+            bool initial = session.IsDetailsCollapsedLine(body);
+            bool clean = !ProbeProp<bool>(window, "HasUnsavedChanges");
+            bool beforeUndo = history.CanUndo, beforeRedo = history.CanRedo;
+            bool clicked = LivePreviewProbe.ClickDetails(source, session, 3, true); ProbePump();
+            bool unchanged = clean && !ProbeProp<bool>(window, "HasUnsavedChanges") &&
+                beforeUndo == history.CanUndo && beforeRedo == history.CanRedo && source.Text == text;
+            bool refold = LivePreviewProbe.ClickDetails(source, session, 3, true); ProbePump();
+            bool hiddenAtJump = session.IsDetailsCollapsedLine(body);
+            bool jumped = window.GoToLineNumber(4); ProbePump();
+            bool jumpLanded = jumped && source.TextArea.Caret.Line == 4 && !session.IsDetailsCollapsedLine(body);
+            source.Select(0, 0); ProbePump();
+            bool refoldForFind = LivePreviewProbe.ClickDetails(source, session, 3, true); ProbePump();
+            bool hiddenAtFind = session.IsDetailsCollapsedLine(body);
+            ProbeCall(window, "ShowSearch");
+            TextBox query = ProbeField<TextBox>(window, "query");
+            query.Text = "needle"; ProbePump();
+            ProbeCall(window, "Find"); ProbePump();
+            bool found = source.SelectionStart == body.Offset && source.SelectedText == "needle" && !session.IsDetailsCollapsedLine(body);
+            Check(ref all, report, "details host no dirty/undo; Find and Go to Line reveal collapsed content",
+                initial && clicked && unchanged && refold && hiddenAtJump && jumpLanded && refoldForFind && hiddenAtFind && found,
+                "initial=" + initial + " clean=" + unchanged + " jump=" + jumpLanded + " find=" + found);
+            DetailsPersistenceCases(window, ref all, report);
+            DetailsRenderedBlockJumpCase(window, ref all, report);
+        } finally {
+            ProbeStaticSet("hideMarkers", oldHide); ProbeDefaults.Live = oldDefault;
+            if (window != null) { ProbeSet(window, "closeApproved", true); window.Close(); }
+        }
+    }
+
+    static void DetailsRenderedBlockJumpCase(MainWindow window, ref bool all, StringBuilder report) {
+        const string text = "above\n<details>\n<summary>Rendered blocks</summary>\n```mermaid\nflowchart LR\nA --> B\n```\n\n" +
+            "$$\na+b\n$$\n\n<table>\n<tr><td>cell</td></tr>\n</table>\n</details>\nafter";
+        window.SetText(text); ProbePump();
+        var source = ProbeField<SourceEditor>(window, "source");
+        var session = ProbeField<MarkdownLivePreview.Session>(window, "livePreview");
+        source.Select(0, 0); ProbePump();
+        var doc = source.Document;
+        var mermaid = doc.GetLineByNumber(4);
+        var target = doc.GetLineByNumber(5);
+        var closer = doc.GetLineByNumber(7);
+        var math = doc.GetLineByNumber(9);
+        var table = doc.GetLineByNumber(13);
+        bool folded = session.IsDetailsCollapsedLine(target) && session.IsDetailsCollapsedLine(math) && session.IsDetailsCollapsedLine(table);
+        var mermaidInfo = session.Info(mermaid);
+        var tableInfo = session.Info(table);
+        session.PrepareMermaid(mermaid, mermaidInfo);
+        session.PrepareMath(math, true);
+        session.PrepareHtmlTable(table, tableInfo);
+        bool skipped = mermaidInfo.Mermaid && session.Info(math).MathCount > 0 && tableInfo.HtmlTable &&
+            session.MermaidBlockCount == 0 && session.MathBelow(math) == null && session.HtmlTableBlockCount == 0;
+        session.PrepareMath(math, false);
+
+        var field = typeof(MarkdownLivePreview.Session).GetField("mathSections", ProbeMembers);
+        var sections = (Dictionary<DocumentLine, CollapsedLineSection>)field.GetValue(session);
+        var stale = session.MathBelow(mermaid);
+        if (stale == null) {
+            stale = session.View.CollapseLines(target, closer);
+            sections[mermaid] = stale;
+        }
+        bool allowed = !window.GoToLineHidden(5);
+        bool jumped = window.GoToLineNumber(5); ProbePump();
+        bool exposed = jumped && source.TextArea.Caret.Line == 5 && !session.IsDetailsCollapsedLine(target) && !stale.IsCollapsed;
+        Check(ref all, report, "R7-04 collapsed details skip rendered blocks and Go to Line releases an overlapping fold",
+            folded && skipped && allowed && exposed, "folded=" + folded + " skipped=" + skipped + " allowed=" + allowed + " exposed=" + exposed);
+    }
+
+    static void DetailsPersistenceCases(MainWindow window, ref bool all, StringBuilder report) {
+        const string text = "above\n<details>\n<summary>Closed by default</summary>\nfirst body\n</details>\n\n" +
+            "<details open>\n<summary>Open by default</summary>\nsecond body\n</details>\nafter\n";
+        ProbeCall(window, "CloseSearch");
+        window.SetText(text);
+        ProbeCall(window, "StoreSavedBaseline", text, false);
+        var tab = ProbeField<object>(window, "activeDocument");
+        var source = ProbeField<SourceEditor>(window, "source");
+        var document = source.Document;
+        source.Select(0, 0); source.ScrollToHome(); ProbePump();
+        var session = ProbeField<MarkdownLivePreview.Session>(window, "livePreview");
+        bool open = LivePreviewProbe.ClickDetails(source, session, 3, true); ProbePump();
+        bool close = LivePreviewProbe.ClickDetails(source, session, 8, true); ProbePump();
+        bool toggled = open && close && DetailsMatch(session, document, false, true);
+        Check(ref all, report, "details manual overrides set in both directions", toggled, null);
+
+        ProbeCall(window, "CreateTab"); ProbePump();
+        bool switched = !Object.ReferenceEquals(tab, ProbeField<object>(window, "activeDocument")) && session.IsDisposed;
+        ProbeCall(window, "SelectTabForSwitch", tab, null); ProbePump();
+        session = ProbeField<MarkdownLivePreview.Session>(window, "livePreview");
+        Check(ref all, report, "R1-09 details overrides survive a tab round trip",
+            toggled && switched && DetailsMatch(session, document, false, true), null);
+
+        var preview = ProbeField<CheckBox>(window, "preview");
+        preview.IsChecked = true; ProbePump();
+        bool detached = session != null && session.IsDisposed && ProbeField<MarkdownLivePreview.Session>(window, "livePreview") == null;
+        preview.IsChecked = false; ProbePump();
+        Check(ref all, report, "R1-09 details overrides survive a Source View round trip",
+            toggled && detached && DetailsMatch(ProbeField<MarkdownLivePreview.Session>(window, "livePreview"), document, false, true), null);
+
+        preview.IsChecked = true; ProbePump();
+        var opener = document.GetLineByNumber(2);
+        int from = opener.PreviousLine.EndOffset;
+        document.Remove(from, opener.EndOffset - from);
+        bool pruned = opener.IsDeleted && !DetailsFold.IsExpanded(document, new DetailsFold.Block { Opener=opener });
+        var oldOpen = new DetailsFold.Block { Opener=document.GetLineByNumber(6), HasOpenAttribute=true };
+        bool overrideBeforeReplace = !DetailsFold.IsExpanded(document, oldOpen);
+        window.SetText(text); ProbePump();
+        bool reset = DetailsFold.IsExpanded(document, oldOpen);
+        preview.IsChecked = false; ProbePump();
+        Check(ref all, report, "R1-09 details overrides are pruned on deletion and reset by whole-text replacement in Source View",
+            pruned && overrideBeforeReplace && reset && DetailsMatch(ProbeField<MarkdownLivePreview.Session>(window, "livePreview"), document, true, false),
+            "pruned=" + pruned + " override before replace=" + overrideBeforeReplace + " reset=" + reset);
+    }
+
+    static bool DetailsMatch(MarkdownLivePreview.Session session, TextDocument document, bool firstClosed, bool secondClosed) {
+        return session != null && !session.IsDisposed && Object.ReferenceEquals(session.Document, document) &&
+            session.IsDetailsCollapsedLine(document.GetLineByNumber(4)) == firstClosed &&
+            session.IsDetailsCollapsedLine(document.GetLineByNumber(9)) == secondClosed;
+    }
+
     static void VisibleSearchChecks(ref bool all, StringBuilder report, string dir) {
         report.Append("\n## visible text Find/Replace\n");
         object oldHide = ProbeStatic<bool>("hideMarkers");
@@ -2145,7 +3241,7 @@ internal static class NoRevealProbe {
             ProbeStaticSet("hideMarkers", oldHide);
             ProbeDefaults.Live = oldDefault;
             if (window != null) {
-                try { ProbeProp<string>(window, "text"); ProbeSet(window, "documentOperationBusy", false); ProbeSet(window, "saved", ProbeProp<string>(window, "text")); ProbeSet(window, "savedTextMode", ProbeProp<bool>(window, "PlainText")); ProbeCall(window, "CaptureTab"); window.Close(); }
+                try { ProbeProp<string>(window, "text"); ProbeSet(window, "documentOperationBusy", false); ProbeSet(window, "saved", ProbeProp<string>(window, "text")); ProbeSet(window, "savedTextMode", ProbeProp<bool>(window, "PlainText")); var history = ProbeProp<DocumentHistory>(window, "History"); if (history != null) history.SavedNewline = ProbeField<string>(window, "documentNewline"); ProbeSet(window, "recoveredDocument", false); ProbeCall(window, "CaptureTab"); window.Close(); }
                 catch (Exception) { }
             }
         }
@@ -2186,6 +3282,16 @@ internal static class NoRevealProbe {
                 reading && afterTick == ticked && afterUndo == body && afterRedo == ticked && !ProbeField<bool>(window, "editing"),
                 "readOnly=" + reading + ", tick='" + Flat(afterTick) + "', undo='" + Flat(afterUndo) + "', redo='" + Flat(afterRedo) + "', editing=" + ProbeField<bool>(window, "editing"));
 
+            bool undoKey = ReaderHistoryKey(window, source, Key.Z, ModifierKeys.Control);
+            string afterUndoKey = source.Text;
+            bool redoKey = ReaderHistoryKey(window, source, Key.Y, ModifierKeys.Control);
+            string afterRedoKey = source.Text;
+            bool undoAgain = ReaderHistoryKey(window, source, Key.Z, ModifierKeys.Control);
+            bool alternateRedo = ReaderHistoryKey(window, source, Key.Z, ModifierKeys.Control | ModifierKeys.Shift);
+            Check(ref all, report, "reading task history: Ctrl+Z, Ctrl+Y and Ctrl+Shift+Z match menu commands",
+                undoKey && redoKey && undoAgain && alternateRedo && afterUndoKey == body && afterRedoKey == ticked && source.Text == ticked && !ProbeField<bool>(window, "editing"),
+                "undo='" + Flat(afterUndoKey) + "', redo='" + Flat(afterRedoKey) + "', alternate redo='" + Flat(source.Text) + "'");
+
             // Undo on the read surface is not a general edit path: a typed entry stays refused there,
             // so the body does not move and the redo stack (cleared by that typing) stays empty.
             window.SetMode(true);
@@ -2197,13 +3303,46 @@ internal static class NoRevealProbe {
             ProbePump();
             ProbeCall(window, "Undo");
             ProbePump();
+            bool refusedByMenu = source.Text == edited;
+            bool ordinaryUndoKey = ReaderHistoryKey(window, source, Key.Z, ModifierKeys.Control);
             // History is private on the window, so the refused press is read back through it.
             var history = (DocumentHistory)typeof(MainWindow).GetProperty("History", ProbeMembers).GetValue(window, null);
             // CanUndo stays true, so the press was refused rather than reset as a mismatch.
             bool refused = history != null && history.CanUndo && !history.CanRedo;
             Check(ref all, report, "reading-mode undo refuses an ordinary edit",
-                !ProbeField<bool>(window, "editing") && edited != afterRedo && source.Text == edited && refused,
+                refusedByMenu && ordinaryUndoKey && !ProbeField<bool>(window, "editing") && edited != afterRedo && source.Text == edited && refused,
                 "editing=" + ProbeField<bool>(window, "editing") + ", text='" + Flat(source.Text) + "', canRedo=" + (history != null && history.CanRedo));
+
+            window.SetModeRestoring(true, true);
+            window.SetText("Status: [x]\n");
+            ProbePump();
+            source.Document.Replace(source.Text.IndexOf('x'), 1, " ");
+            ProbePump();
+            ProbeCall(window, "StoreSavedBaseline", source.Text, false);
+            window.SetMode(false);
+            ProbePump();
+            int undoDepth = history.UndoDepth;
+            ProbeCall(window, "Undo");
+            ProbePump();
+            Check(ref all, report, "R2-05 reading Undo cannot change saved bracketed prose",
+                undoDepth > 0 && history.UndoDepth == undoDepth && !history.CanRedo && source.Text == "Status: [ ]\n", Flat(source.Text));
+
+            window.SetMode(true);
+            window.SetText(body);
+            ProbePump();
+            session = ProbeField<MarkdownLivePreview.Session>(window, "livePreview");
+            if (session != null) session.ToggleTask(source.Document.GetLineByNumber(3), 2);
+            ProbePump();
+            bool editTicked = source.Text == ticked;
+            ProbeCall(window, "Undo");
+            ProbePump();
+            window.SetMode(false);
+            ProbePump();
+            int redoDepth = history.RedoDepth;
+            ProbeCall(window, "Redo");
+            ProbePump();
+            Check(ref all, report, "R2-05 reading Redo cannot replay a checkbox clicked while editing",
+                editTicked && redoDepth > 0 && history.RedoDepth == redoDepth && source.Text == body, Flat(source.Text));
         } catch (Exception ex) {
             report.Append("FAIL reading-mode task undo exception ").Append(ex.GetType().Name).Append(": ").Append(ex.Message).Append('\n');
             all = false;
@@ -2211,9 +3350,26 @@ internal static class NoRevealProbe {
             ProbeStaticSet("hideMarkers", oldHide);
             ProbeDefaults.Live = oldDefault;
             if (window != null) {
-                try { ProbeSet(window, "documentOperationBusy", false); ProbeSet(window, "saved", ProbeProp<string>(window, "text")); ProbeSet(window, "savedTextMode", ProbeProp<bool>(window, "PlainText")); ProbeCall(window, "CaptureTab"); window.Close(); }
+                try { ProbeSet(window, "documentOperationBusy", false); ProbeSet(window, "saved", ProbeProp<string>(window, "text")); ProbeSet(window, "savedTextMode", ProbeProp<bool>(window, "PlainText")); var history = ProbeProp<DocumentHistory>(window, "History"); if (history != null) history.SavedNewline = ProbeField<string>(window, "documentNewline"); ProbeSet(window, "recoveredDocument", false); ProbeCall(window, "CaptureTab"); window.Close(); }
                 catch (Exception) { }
             }
+        }
+    }
+
+    static bool ReaderHistoryKey(MainWindow window, SourceEditor source, Key key, ModifierKeys modifiers) {
+        var oldFocus = MainWindow.FunctionKeyFocus;
+        var oldModifiers = MainWindow.ShortcutModifiersProbe;
+        try {
+            MainWindow.FunctionKeyFocus = delegate { return source.TextArea; };
+            MainWindow.ShortcutModifiersProbe = modifiers;
+            var args = new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(window), 0, key);
+            args.RoutedEvent = Keyboard.PreviewKeyDownEvent;
+            source.TextArea.RaiseEvent(args);
+            ProbePump();
+            return args.Handled;
+        } finally {
+            MainWindow.FunctionKeyFocus = oldFocus;
+            MainWindow.ShortcutModifiersProbe = oldModifiers;
         }
     }
 
@@ -2271,7 +3427,7 @@ internal static class NoRevealProbe {
             report.Append("- visible map measurement failed: ").Append(ex.GetType().Name).Append(": ").Append(ex.Message).Append('\n');
         } finally {
             if (window != null) {
-                try { ProbeSet(window, "documentOperationBusy", false); ProbeSet(window, "saved", ProbeProp<string>(window, "text")); ProbeSet(window, "savedTextMode", ProbeProp<bool>(window, "PlainText")); ProbeSet(window, "recoveredDocument", false); window.Close(); }
+                try { ProbeSet(window, "documentOperationBusy", false); ProbeSet(window, "saved", ProbeProp<string>(window, "text")); ProbeSet(window, "savedTextMode", ProbeProp<bool>(window, "PlainText")); var history = ProbeProp<DocumentHistory>(window, "History"); if (history != null) history.SavedNewline = ProbeField<string>(window, "documentNewline"); ProbeSet(window, "recoveredDocument", false); window.Close(); }
                 catch (Exception) { }
             }
         }

@@ -5,6 +5,7 @@ using System.IO;
 using System.Text;
 using System.Windows;
 using System.Windows.Input;
+using System.Windows.Threading;
 using ICSharpCode.AvalonEdit.Document;
 
 namespace MDNote {
@@ -158,6 +159,24 @@ internal static class MarkdownStructuralInputProbe {
                 if (sequenceDetail != null) report.Append(": ").Append(sequenceDetail);
                 report.Append('\n');
             }
+            cases++;
+            if (RunQuotedListDepthCheck(out sequenceDetail)) {
+                passed++;
+                report.Append("PASS R5-06 quoted list Tab/Shift+Tab changes rendered depth\n");
+            } else {
+                failed++;
+                all = false;
+                report.Append("FAIL R5-06 quoted list Tab/Shift+Tab changes rendered depth: ").Append(sequenceDetail).Append('\n');
+            }
+            cases++;
+            if (RunTableLevelRoundTrip(out sequenceDetail)) {
+                passed++;
+                report.Append("PASS table numbering carries independently of table indent and outdent\n");
+            } else {
+                failed++;
+                all = false;
+                report.Append("FAIL table numbering carries independently of table indent and outdent: ").Append(sequenceDetail).Append('\n');
+            }
             if (extra != null) {
                 report.Append("\n## Live view list autoformat\n");
                 Action<string, bool, string> extraCheck = delegate(string name, bool ok, string detail) {
@@ -274,13 +293,10 @@ internal static class MarkdownStructuralInputProbe {
         };
     }
 
-    // The host's Delete arm (LiveMarkdownCommands.SourceDelete) for a fence boundary: the gate
-    // asks whether the key touches a fence (Basic view only), then the pair of fence lines goes
-    // and the block's text stays. Null leaves the key to the editor's ordinary character delete.
+    // The host's Delete planner, with Basic-view fence handling enabled on a detached document.
     static Func<TextDocument, int, int, CommandResult> FenceDeleteKey() {
         return delegate(TextDocument document, int start, int length) {
-            if (!MarkdownStructuralInput.DeleteAtFenceBoundary(document, start, true)) return null;
-            return MarkdownCommands.DeleteFenceBlock(document, start, false);
+            return MarkdownStructuralInput.DeleteFenceForward(document, start, true);
         };
     }
 
@@ -302,13 +318,13 @@ internal static class MarkdownStructuralInputProbe {
 
     static Func<TextDocument, int, int, CommandResult> OutdentTableKey() {
         return delegate(TextDocument document, int start, int length) {
-            return MarkdownStructuralInput.OutdentTable(document, start, length);
+            return MarkdownTableCommands.OutdentTable(document, start, length);
         };
     }
 
     static Func<TextDocument, int, int, CommandResult> IndentTableKey() {
         return delegate(TextDocument document, int start, int length) {
-            return MarkdownStructuralInput.IndentTable(document, start, length);
+            return MarkdownTableCommands.IndentTable(document, start, length);
         };
     }
 
@@ -433,6 +449,37 @@ internal static class MarkdownStructuralInputProbe {
         return text.Replace("\r", "\\r").Replace("\n", "\\n").Replace("\t", "\\t");
     }
 
+    static bool RunTableLevelRoundTrip(out string detail) {
+        const string original = "9. prior\n10. item\n| a |\n|---|\n1. next";
+        const string nested = "9. prior\n10. item\n    | a |\n    |---|\n1. next";
+        var document = new TextDocument(original);
+        var header = document.GetLineByNumber(3);
+        var carried = MarkdownLivePreview.BlockAt(document, header).After.List;
+        var next = MarkdownLivePreview.BlockAt(document, document.GetLineByNumber(5)).After.List;
+        if (carried == null || carried.Number != 10 || next == null || next.Number != 11) {
+            detail = "the adjacent column-zero table did not carry the ordered list";
+            return false;
+        }
+        int caret = header.Offset + 2;
+        var indent = MarkdownTableCommands.IndentTable(document, caret, 0);
+        if (indent == null) { detail = "the indent command declined the column-zero table"; return false; }
+        ApplyEdits(document, indent);
+        if (document.Text != nested || indent.SelectionStart != caret + 4 ||
+            MarkdownTableCommands.IndentTable(document, indent.SelectionStart, 0) != null) {
+            detail = "indent did not move the table and caret to the content column exactly once";
+            return false;
+        }
+        var outdent = MarkdownTableCommands.OutdentTable(document, indent.SelectionStart, 0);
+        if (outdent == null) { detail = "the outdent command declined the nested table"; return false; }
+        ApplyEdits(document, outdent);
+        if (document.Text != original || outdent.SelectionStart != caret) {
+            detail = "outdent did not restore the original table and caret";
+            return false;
+        }
+        detail = null;
+        return true;
+    }
+
     static bool RunEnterSequence(out string detail) {
         TextDocument document = new TextDocument("1. ");
         int caret = document.TextLength;
@@ -460,6 +507,26 @@ internal static class MarkdownStructuralInputProbe {
         if (caret != expected.Length) {
             detail = "caret expected=" + expected.Length.ToString(CultureInfo.InvariantCulture)
                 + " actual=" + caret.ToString(CultureInfo.InvariantCulture);
+            return false;
+        }
+        detail = null;
+        return true;
+    }
+
+    static bool RunQuotedListDepthCheck(out string detail) {
+        var document = new TextDocument("> 10. parent\n> 11. child");
+        var child = document.GetLineByNumber(2);
+        var tab = MarkdownStructuralInput.Tab(document, child.EndOffset, 0, false);
+        if (tab == null) { detail = "Tab was not handled"; return false; }
+        ApplyEdits(document, tab);
+        var nested = MarkdownLivePreview.BlockAt(document, document.GetLineByNumber(2)).After.List;
+        if (nested == null || nested.Depth != 1) { detail = "after Tab the renderer did not nest the child"; return false; }
+        var lift = MarkdownStructuralInput.Tab(document, tab.SelectionStart, 0, true);
+        if (lift == null) { detail = "Shift+Tab was not handled"; return false; }
+        ApplyEdits(document, lift);
+        var raised = MarkdownLivePreview.BlockAt(document, document.GetLineByNumber(2)).After.List;
+        if (raised == null || raised.Depth != 0 || raised.Number != 11) {
+            detail = "after Shift+Tab the renderer did not restore the sibling";
             return false;
         }
         detail = null;
@@ -782,6 +849,38 @@ internal static class MarkdownStructuralInputProbe {
             detail = "after breaking </table>: line 2 remained InHtmlTable";
             return false;
         }
+        return RunDetachedWarmupChecks(out detail);
+    }
+
+    static bool RunDetachedWarmupChecks(out string detail) {
+        Dispatcher.CurrentDispatcher.VerifyAccess();
+        var document = new TextDocument(Rows(MarkdownLivePreview.CommandBlockScanLimit) + "```\n- literal\n```\n- item");
+        DocumentLine item = document.GetLineByNumber(document.LineCount);
+        long start = MarkdownLivePreview.DiagDetachedBlockScans;
+        var cold = MarkdownLivePreview.StructuralBlockAt(document, item);
+        long foreground = MarkdownLivePreview.DiagDetachedBlockScans - start;
+        if (cold.StateKnown || !cold.BlocksStructuralEditing || foreground == 0 || foreground > MarkdownLivePreview.KeystrokeBlockScanLimit) {
+            detail = "cold structural lookup: known=" + cold.StateKnown + " foreground scans=" + foreground;
+            return false;
+        }
+        LongLineBench.Idle();
+        long total = MarkdownLivePreview.DiagDetachedBlockScans - start;
+        if (total != document.LineCount) {
+            detail = "detached warmup did not reach the target once without more input: scans=" + total;
+            return false;
+        }
+        var fenced = item.PreviousLine.PreviousLine;
+        var enter = MarkdownStructuralInput.Enter(document, item.EndOffset, 0);
+        var tab = MarkdownStructuralInput.Tab(document, item.EndOffset, 0, false);
+        var backspace = MarkdownStructuralInput.Backspace(document, item.Offset + 2);
+        if (enter == null || enter.Edits.Count != 1 || !enter.Edits[0].Text.EndsWith("- ", StringComparison.Ordinal) ||
+            tab == null || tab.Edits.Count != 1 || tab.Edits[0].Text != "  " ||
+            backspace == null || backspace.Edits.Count != 1 || backspace.Edits[0].Length != 2 ||
+            !MarkdownLivePreview.IsVerbatimLine(document, fenced) ||
+            MarkdownLivePreview.DiagDetachedBlockScans - start != total) {
+            detail = "warm structural keys lost their list/fence behavior or rescanned the prefix";
+            return false;
+        }
         detail = null;
         return true;
     }
@@ -938,6 +1037,73 @@ internal static class MarkdownStructuralInputProbe {
         return true;
     }
 
+    internal static string TabNumberedRows(int count, string prefix, int first, bool repeat) {
+        StringBuilder text = new StringBuilder();
+        for (int i = 0; i < count; i++) {
+            if (i > 0) text.Append('\n');
+            text.Append(prefix).Append((first + (repeat ? 0 : i)).ToString(CultureInfo.InvariantCulture)).Append(". row");
+        }
+        return text.ToString();
+    }
+
+    static void AddOrderedRunCases(List<InputCase> cases) {
+        Add(cases, "S6-01 Enter does not renumber an adjacent table header",
+            "1. Intro‸\n2. A | B\n--- | ---\nx | y",
+            "1. Intro\n2. ‸\n2. A | B\n--- | ---\nx | y", EnterKey());
+        Add(cases, "S6-01 Enter still renumbers an item with a pipe but no table delimiter",
+            "1. Intro‸\n2. A | B\n3. Next",
+            "1. Intro\n2. ‸\n3. A | B\n4. Next", EnterKey());
+        Add(cases, "S6-01 Tab renumbers the old list only up to the table",
+            "1. Intro\n2. Move‸\n3. A | B\n--- | ---\nx | y",
+            "1. Intro\n   1. Move‸\n3. A | B\n--- | ---\nx | y", TabKey(false));
+        Add(cases, "S6-01 Tab nests under a numbered item that ends the table above",
+            "A | B\n--- | ---\n10. X | Y\n7. Move‸",
+            "A | B\n--- | ---\n10. X | Y\n    1. Move‸", TabKey(false));
+        Add(cases, "S6-01 joining ordered items stops renumbering at a table",
+            "1. Intro‸\n2. Join\n3. Next\n4. A | B\n--- | ---\nx | y",
+            "1. Intro‸2. Join\n2. Next\n4. A | B\n--- | ---\nx | y", JoinOrderedKey(false));
+        Add(cases, "S4-03 Shift+Tab grows a later marker without detaching its child",
+            "8. Alpha\n   1. Promote me‸\n9. Beta\n   - Beta child\n10. Gamma",
+            "8. Alpha\n9. Promote me‸\n10. Beta\n    - Beta child\n11. Gamma", TabKey(true));
+        Add(cases, "S4-03 Tab shrinks a later marker and moves its child with it",
+            "8. a\n9. b‸\n10. c\n    - child",
+            "8. a\n   1. b‸\n9. c\n   - child", TabKey(false));
+        Add(cases, "S4-03 Tab composes selected child indentation with marker growth",
+            "1. top\n   9. prior\n«1. moved\n    - child»",
+            "1. top\n   9. prior\n   «10. moved\n       - child»", TabKey(false));
+        Add(cases, "S4-03 Enter shifts children and continuations of renumbered items",
+            "8. a‸\r\n9. b\r\n   continuation\r\n   - child\r\n     - grandchild",
+            "8. a\r\n9. ‸\r\n10. b\r\n    continuation\r\n    - child\r\n      - grandchild", EnterKey());
+        Add(cases, "S4-03 Enter shifts the children below a widened inserted marker",
+            "9. a‸\n   - child\n10. b", "9. a\n10. ‸\n    - child\n11. b", EnterKey());
+        Add(cases, "S4-03 join shrinks a marker and moves its child with it",
+            "8. a‸\n9. b\n10. c\n    - child\n11. d",
+            "8. a‸9. b\n9. c\n   - child\n10. d", JoinOrderedKey(false));
+        Add(cases, "S4-03 wider marker does not capture a previously too-shallow list",
+            "8. a‸\n9. b\n  - unrelated\n10. c", "8. a\n9. ‸\n10. b\n  - unrelated\n11. c", EnterKey());
+
+        Add(cases, "R4-08 Enter does not renumber across an unindented quote",
+            "1. first‸\n> - quote\n1. second", "1. first\n2. ‸\n> - quote\n1. second", EnterKey());
+        Add(cases, "R4-08 Enter does not cross a deeper quote in a quoted list",
+            "> 1. first‸\n> > - quote\n> 1. second", "> 1. first\n> 2. ‸\n> > - quote\n> 1. second", EnterKey());
+        Add(cases, "R4-08 Tab does not renumber the list past a quote",
+            "1. first‸\n> - quote\n7. second", "  1. first‸\n> - quote\n7. second", TabKey(false));
+        Add(cases, "R4-08 Shift+Tab does not renumber the list past a quote",
+            "1. first\n   1. move‸\n> - quote\n1. second", "1. first\n2. move‸\n> - quote\n1. second", TabKey(true));
+        Add(cases, "R4-08 join does not renumber across an indented quote",
+            "1. first‸\n2. second\n  > - quote\n1. third", null, JoinOrderedKey(false));
+
+        string atLimit = TabNumberedRows(200, "", 2, false);
+        string overLimit = TabNumberedRows(201, "", 2, false);
+        Add(cases, "R4-23 Enter renumbers the entire suffix at the scan limit",
+            "1. head‸\n" + atLimit + "\n\nafter",
+            "1. head\n2. ‸\n" + TabNumberedRows(200, "", 3, false) + "\n\nafter", EnterKey());
+        Add(cases, "R4-23 Enter leaves all markers untouched if the suffix exceeds the scan limit",
+            "1. head‸\n" + overLimit, "1. head\n2. ‸\n" + overLimit, EnterKey());
+        Add(cases, "R4-23 join declines partial renumbering on an over-limit suffix",
+            "1. head\n‸2. joined\n" + TabNumberedRows(201, "", 3, false), null, JoinOrderedKey(true));
+    }
+
     static List<InputCase> BuildCases() {
         List<InputCase> cases = new List<InputCase>();
 
@@ -962,9 +1128,17 @@ internal static class MarkdownStructuralInputProbe {
         Add(cases, "enter task checked", "- [x] a‸", "- [x] a\n- [ ] ‸", EnterKey());
         Add(cases, "enter task uppercase X", "- [X] a‸", "- [X] a\n- [ ] ‸", EnterKey());
         Add(cases, "enter task empty", "- [ ] ‸", "‸", EnterKey());
+        Add(cases, "R5-13 Enter continues a task with mixed marker separators",
+            "- \t[X]  task‸", "- \t[X]  task\n- [ ] ‸", EnterKey());
+        Add(cases, "R5-13 Enter exits an empty task with multiple separators", "-  [ ]  ‸", "‸", EnterKey());
+        Add(cases, "R5-13 Backspace strips a task and all its separators", "-  [ ] \t‸task", "‸task", BackspaceKey());
+        Add(cases, "R5-13 Backspace on an ordered prefix preserves bracket text", "1)  ‸[x] item", "‸[x] item", BackspaceKey());
         Add(cases, "enter task without trailing space", "- [x]‸", "‸", EnterKey());
         Add(cases, "enter nested empty bullet outdents", "- a\n  - ‸", "- a\n- ‸", EnterKey());
         Add(cases, "enter nested empty task outdents", "- a\n  - [ ] ‸", "- a\n- [ ] ‸", EnterKey());
+        Add(cases, "BH-17 enter empty child lifts to the numbered parent's level", "1. a\n   1. ‸", "1. a\n2. ‸", EnterKey());
+        Add(cases, "BH-17 enter empty child maps the caret through a wider number", "9. a\r\n   1. ‸\r\n10. b",
+            "9. a\r\n10. ‸\r\n11. b", EnterKey());
         // The box ends at "]": the screen draws "- [ ]x" as a task, so Enter, Tab and Backspace
         // read the same marker (bughunt2 insert 11) instead of treating the line as a bullet.
         Add(cases, "enter task without a space before its text", "- [ ]x‸", "- [ ]x\n- [ ] ‸", EnterKey());
@@ -975,13 +1149,19 @@ internal static class MarkdownStructuralInputProbe {
         Add(cases, "enter ordered middle", "2. a‸b", "2. a\n3. ‸b", EnterKey());
         Add(cases, "enter ordered multi digit", "9. a‸", "9. a\n10. ‸", EnterKey());
         Add(cases, "enter ordered renumbers following", "1. a‸\n1. b\n1. c", "1. a\n2. ‸\n3. b\n4. c", EnterKey());
-        Add(cases, "enter ordered stops at blank line", "1. a‸\n1. b\n\n1. c", "1. a\n2. ‸\n3. b\n\n1. c", EnterKey());
+        Add(cases, "enter ordered continues across one blank line", "1. a‸\n1. b\n\n1. c", "1. a\n2. ‸\n3. b\n\n4. c", EnterKey());
         Add(cases, "enter ordered stops at other indent", "1. a‸\n  1. b", "1. a\n2. ‸\n  1. b", EnterKey());
         Add(cases, "enter ordered fixes following numbers", "1. a‸\n2. b\n3. c", "1. a\n2. ‸\n3. b\n4. c", EnterKey());
         Add(cases, "enter ordered keeps paren separator", "1) a‸", "1) a\n2) ‸", EnterKey());
         Add(cases, "enter ordered after larger number", "3. a‸\n4. b", "3. a\n4. ‸\n5. b", EnterKey());
-        Add(cases, "enter ordered renumber skips bullets", "1. a‸\n- b", "1. a\n2. ‸\n- b", EnterKey());
-        Add(cases, "enter ordered renumber continues past bullet", "1. a‸\n1. b\n- c\n1. d", "1. a\n2. ‸\n3. b\n- c\n4. d", EnterKey());
+        Add(cases, "R5-07 Enter stops renumbering at a same-level bullet",
+            "1. a‸\n- note\n1. b", "1. a\n2. ‸\n- note\n1. b", EnterKey());
+        Add(cases, "R5-07 Enter crosses a nested bullet but stops at a same-level task",
+            "> 1. a‸\n>    - child\n> 1. b\n> - [ ] note\n> 1. c",
+            "> 1. a\n> 2. ‸\n>    - child\n> 3. b\n> - [ ] note\n> 1. c", EnterKey());
+        Add(cases, "R5-07 Shift+Tab starts a separate ordered run after a bullet",
+            "1. a\n- note\n  1. b‸", "1. a\n- note\n1. b‸", TabKey(true));
+        Add(cases, "enter ordered renumbers siblings only up to a same-indent bullet", "1. a‸\n1. b\n- c\n1. d", "1. a\n2. ‸\n3. b\n- c\n1. d", EnterKey());
         // A nested item between the new item and the later siblings does not end the run: the
         // siblings after it are renumbered too, so the level never shows the same number twice
         // (bughunt2 insert 4).
@@ -1084,9 +1264,17 @@ internal static class MarkdownStructuralInputProbe {
         Add(cases, "tab keeps two space unit", "  - a‸", "    - a‸", TabKey(false));
         Add(cases, "tab uses existing tab", "\t- a‸", "\t\t- a‸", TabKey(false));
         Add(cases, "tab ordered first in list becomes one", "5. a‸", "  1. a‸", TabKey(false));
-        Add(cases, "tab ordered beside same indent sibling", "    - x\n  3. a‸", "    - x\n    3. a‸", TabKey(false));
+        Add(cases, "tab ordered starts at one after a same-indent bullet", "    - x\n  3. a‸", "    - x\n    1. a‸", TabKey(false));
         Add(cases, "tab ordered after shallower bullet becomes one", "- x\n5. a‸", "- x\n  1. a‸", TabKey(false));
         Add(cases, "tab task", "  - [ ] a‸", "    - [ ] a‸", TabKey(false));
+        Add(cases, "BH-09 tab under task uses only the bullet width", "- [ ] a\n- [ ] b‸", "- [ ] a\n  - [ ] b‸", TabKey(false));
+        Add(cases, "BH-09 tab under checked task without checkbox separator", "* [X]a\n- b‸", "* [X]a\n  - b‸", TabKey(false));
+        Add(cases, "BH-18 tab keeps the caret before LF when the marker shrinks", "9. x\n10. y‸\n11. z",
+            "9. x\n   1. y‸\n10. z", TabKey(false));
+        Add(cases, "BH-18 tab keeps the caret before CRLF when the marker shrinks", "9. x\r\n10. y‸\r\n11. z",
+            "9. x\r\n   1. y‸\r\n10. z", TabKey(false));
+        Add(cases, "BH-18 tab keeps the marker and body selected, not the new indentation", "9. x\n«10. y»\n11. z",
+            "9. x\n   «1. y»\n10. z", TabKey(false));
         Add(cases, "tab empty task", "  - ‸", "    - ‸", TabKey(false));
         Add(cases, "tab multi line selection", "«- a\n- b»", "  «- a\n  - b»", TabKey(false));
         Add(cases, "tab selection ending at line start excludes next", "«- a\n»- b", "  «- a\n»- b", TabKey(false));
@@ -1100,15 +1288,48 @@ internal static class MarkdownStructuralInputProbe {
             "  1. x\n  «2. a\n  3. b»", TabKey(false));
         Add(cases, "tab ordered multi line skips a nested item", "«1. a\n   - child\n2. b»",
             "  «1. a\n     - child\n  2. b»", TabKey(false));
+        // R2-04: the former per-anchor windows emitted duplicate edits on these 202 rows.
+        string repeated = TabNumberedRows(202, "", 1, true);
+        string nested = TabNumberedRows(202, "  ", 1, true);
+        Add(cases, "R2-04 Tab renumbers the 202-item destination once", "«" + repeated + "»",
+            "  «" + TabNumberedRows(202, "  ", 1, false).Substring(2) + "»", TabKey(false));
+        Add(cases, "R2-04 Shift+Tab joins 202 items to the parent run once", "1. parent\n«" + nested + "»",
+            "1. parent\n«" + TabNumberedRows(202, "", 2, false) + "»", TabKey(true));
+        Add(cases, "R2-04 Tab renumbers the old run once when two of 203 items move",
+            "1. row\n«2. row\n3. row»\n" + TabNumberedRows(200, "", 4, false),
+            "1. row\n   «1. row\n   2. row»\n" + TabNumberedRows(200, "", 2, false), TabKey(false));
+        Add(cases, "R2-04 renumbers a level that both loses and gains items only once",
+            "1. parent\n   7. «child\n2. moved»\n   4. stays\n   9. tail",
+            "1. parent\n     1. «child\n   1. moved»\n   2. stays\n   3. tail", TabKey(false));
+        Add(cases, "R3-05 Tab does not merge child runs across a moved parent",
+            "  1. «A\n1. Mid\n  1. B»", "    1. «A\n  1. Mid\n    1. B»", TabKey(false));
+        Add(cases, "R3-05 Shift+Tab does not merge child runs across a moved parent",
+            "1. Parent\n  1. Stays\n    1. «A\n  1. Mid\n    1. B»",
+            "1. Parent\n  1. Stays\n  2. «A\n2. Mid\n  1. B»", TabKey(true));
+        Add(cases, "R3-05 the departing anchor itself separates the old child runs",
+            "1. Parent\n  1. A\n  2. Mid‸\n  1. B", "1. Parent\n  1. A\n2. Mid‸\n  1. B", TabKey(true));
+        string longRows = TabNumberedRows(450, "", 7, false);
+        string longNested = TabNumberedRows(450, "  ", 7, false);
+        Add(cases, "R2-04 over-budget Tab indents without changing any markers", "«" + longRows + "»",
+            "  «" + longNested.Substring(2) + "»", TabKey(false));
+        Add(cases, "R2-04 over-budget Shift+Tab outdents without changing any markers", "«" + longNested + "»",
+            "«" + longRows + "»", TabKey(true));
         Add(cases, "tab keeps selection inside line", "- «a»", "  - «a»", TabKey(false));
         Add(cases, "tab quoted bullet", "> - a‸", ">   - a‸", TabKey(false));
         // A quoted ordered item restarts at 1 at its new level, exactly like an unquoted one
         // (the reported "> 1. a" / "> 2. b" Enter then Tab showed "3.").
         Add(cases, "tab quoted ordered first in list becomes one", "> 5. a‸", ">   1. a‸", TabKey(false));
-        Add(cases, "tab quoted ordered empty item becomes one", "> 1. a\n> 2. ‸", "> 1. a\n>   1. ‸", TabKey(false));
-        Add(cases, "tab quoted ordered under a shallower parent becomes one", "> 1. a\n> 3. b‸", "> 1. a\n>   1. b‸", TabKey(false));
-        // J5: a moved ordered item's runs stay consecutive; a run led by a bullet keeps the
-        // moved item's number, and a new level's first item restarts at 1.
+        Add(cases, "tab quoted ordered empty item becomes one", "> 1. a\n> 2. ‸", "> 1. a\n>    1. ‸", TabKey(false));
+        Add(cases, "R5-06 Tab reaches the quoted parent's content column", "> 1. a\n> 3. b‸", "> 1. a\n>    1. b‸", TabKey(false));
+        Add(cases, "R5-06 Tab reaches a wider marker inside a nested quote",
+            "  > > 10. a\r\n  > > 11. b‸", "  > > 10. a\r\n  > >     1. b‸", TabKey(false));
+        Add(cases, "R5-06 Shift+Tab lifts to the quoted owner's marker column",
+            "  > > 10. a\r\n  > >     1. b‸", "  > > 10. a\r\n  > > 11. b‸", TabKey(true));
+        Add(cases, "R5-06 Tab counts all separator columns but not the checkbox",
+            "> -  [ ] a\n> - b‸", "> -  [ ] a\n>    - b‸", TabKey(false));
+        Add(cases, "R5-06 Tab does not use the width of a marker in another quote level",
+            "> > 10. a\n> 1. b‸", "> > 10. a\n>   1. b‸", TabKey(false));
+        // A moved ordered item's new level starts at 1 unless it joins an existing run.
         Add(cases, "tab quoted ordered beside same level sibling continues the run", ">   7. x\n> 3. a‸", ">   7. x\n>   8. a‸", TabKey(false));
         // An item moved into a deeper level of the quote is the first there.
         Add(cases, "tab quoted nested ordered restarts at one", ">   3. a‸", ">     1. a‸", TabKey(false));
@@ -1155,11 +1376,13 @@ internal static class MarkdownStructuralInputProbe {
             "1. x\n«2. a\n3. b»", TabKey(true));
         Add(cases, "shift tab outdent into a bullet run keeps its number", "- a\n  1. 하‸위", "- a\n1. 하‸위", TabKey(true));
         Add(cases, "shift tab outdent joins the top level run", "1. a\n  1. b\n  2. c‸", "1. a\n  1. b\n2. c‸", TabKey(true));
-        Add(cases, "tab indent continues the new level run", "1. a\n  1. x\n2. b‸", "1. a\n  1. x\n  2. b‸", TabKey(false));
+        Add(cases, "tab indent continues the new level run", "1. a\n   1. x\n2. b‸", "1. a\n   1. x\n   2. b‸", TabKey(false));
         Add(cases, "shift tab bullet CRLF", "  - a‸\r\nb", "- a‸\r\nb", TabKey(true));
         Add(cases, "shift tab removes indent on one line only", "«- a\n  - b»", "«- a\n- b»", TabKey(true));
         Add(cases, "shift tab in fence not handled", "```\n  - a‸\n```", null, TabKey(true));
         Add(cases, "shift tab plain line not handled", "  text‸", null, TabKey(true));
+
+        AddOrderedRunCases(cases);
 
         // Backspace B1: caret at body start removes marker and task box.
         Add(cases, "backspace bullet marker", "- ‸item", "‸item", BackspaceKey());
@@ -1178,6 +1401,17 @@ internal static class MarkdownStructuralInputProbe {
         Add(cases, "delete joins a plain line and the run below keeps counting", "1. a‸\n문단\n1. b", "1. a‸문단\n2. b", JoinOrderedKey(false));
         Add(cases, "delete renumbers the item's own level only", "1. a\n   1. x‸\n   2. y\n   3. z\n2. b", "1. a\n   1. x‸   2. y\n   2. z\n2. b", JoinOrderedKey(false));
         Add(cases, "delete renumbers quoted ordered items", "> 1. a‸\n> 2. b\n> 3. c", "> 1. a‸> 2. b\n> 2. c", JoinOrderedKey(false));
+        string[] verbatimBlocks = new string[] { "<table><tr><td>a</td></tr></table>", "<pre>code</pre>", "$$x^2$$" };
+        for (int i = 0; i < verbatimBlocks.Length; i++) {
+            string block = verbatimBlocks[i];
+            string back = "1. item\n‸" + block + "\n3. next";
+            string forward = "1. item‸\n" + block + "\n3. next";
+            AddNoEdits(cases, "R5-05 Backspace preserves " + block, back, back, JoinOrderedKey(true));
+            AddNoEdits(cases, "R5-05 Delete preserves " + block, forward, forward, JoinOrderedKey(false));
+        }
+        AddNoEdits(cases, "R5-05 Delete keeps a multiline math opener even without renumbering",
+            "1. item‸\r\n$$\r\nx\r\n$$", "1. item‸\r\n$$\r\nx\r\n$$", JoinOrderedKey(false));
+        Add(cases, "ordered join leaves fence keys to the fence policy", "1. item‸\n```\ncode\n```\n3. next", null, JoinOrderedKey(false));
         Add(cases, "delete with nothing to renumber is left to the editor", "1. a‸\n2. b", null, JoinOrderedKey(false));
         Add(cases, "delete mid line is left to the editor", "1. ‸a\n2. b\n3. c", null, JoinOrderedKey(false));
         Add(cases, "delete after a bullet is left to the editor", "- a‸\n1. b\n2. c", null, JoinOrderedKey(false));
@@ -1213,7 +1447,14 @@ internal static class MarkdownStructuralInputProbe {
         Add(cases, "backspace inside list body", "- i‸tem", null, BackspaceKey());
         Add(cases, "backspace before list marker", "‸- item", null, BackspaceKey());
         Add(cases, "backspace at list body end", "- a‸", null, BackspaceKey());
+        Add(cases, "table Enter splits padded double-backtick code at the shared raw ranges",
+            "| h |\n| --- |\n| `` ab‸cd `` |", "| h |\n| --- |\n| `` ab``<br>``‸cd `` |",
+            delegate(TextDocument document, int start, int length) {
+                DocumentLine row = document.GetLineByOffset(start);
+                return MarkdownTableCommands.EnterInCell(document, start, length, MarkdownLivePreview.SplitCells(document.GetText(row)));
+            });
         Add(cases, "backspace inside quote body", "> a‸", null, BackspaceKey());
+        Add(cases, "backspace removes exactly the second explicit quote marker and its tab", "  >>\t‸> text", "  >‸> text", BackspaceKey());
         Add(cases, "backspace after quote space", ">‸ abc", null, BackspaceKey());
         Add(cases, "backspace after indented list marker", "  ‸- item", null, BackspaceKey());
         Add(cases, "backspace inside plain line", "abc‸", null, BackspaceKey());
@@ -1270,6 +1511,13 @@ internal static class MarkdownStructuralInputProbe {
             "‸code", FenceDeleteKey());
         Add(cases, "delete before the opening fence takes the pair", "‸```\ncode\n```",
             "‸code", FenceDeleteKey());
+        Add(cases, "delete in an indented fence run uses the original marker column", "  ‸~~~ lang\ncode\n   ~~~~",
+            "‸code", FenceDeleteKey());
+        const string adjacentFences = "```\na\n```\n‸```\nb\n```";
+        Add(cases, "R2-18 Delete selects the following fence pair", adjacentFences,
+            "```\na\n```\n‸b", FenceDeleteKey());
+        Add(cases, "R2-18 Backspace selects the preceding fence pair", adjacentFences,
+            "a\n‸```\nb\n```", BasicFenceBackspaceKey());
         Add(cases, "delete inside the closing fence run takes the pair", "```\ncode\n`‸``",
             "code‸", FenceDeleteKey());
         Add(cases, "delete at the end of an opening fence takes the pair", "```‸\ncode\n```",
@@ -1320,7 +1568,7 @@ internal static class MarkdownStructuralInputProbe {
         Add(cases, "table outdent two spaces", "- a\n  ‸| x | y |\n  | --- | --- |\n  | 1 | 2 |\n",
             "- a\n‸| x | y |\n| --- | --- |\n| 1 | 2 |\n", OutdentTableKey());
         Add(cases, "table outdent four spaces", "- a\n    ‸| x |\n    | --- |\n",
-            "- a\n  ‸| x |\n  | --- |\n", OutdentTableKey());
+            "- a\n‸| x |\n| --- |\n", OutdentTableKey());
         Add(cases, "table outdent one tab", "- a\n\t‸| x |\n\t| --- |\n",
             "- a\n‸| x |\n| --- |\n", OutdentTableKey());
         Add(cases, "table outdent keeps caret inside the table", "- a\n  ‸| x | y |\n  | --- | --- |\n",
@@ -1341,6 +1589,15 @@ internal static class MarkdownStructuralInputProbe {
             null, OutdentTableKey());
         Add(cases, "table outdent in fence is not handled", "```\n  ‸| x |\n  | --- |\n```\n",
             null, OutdentTableKey());
+
+        Add(cases, "R6-20 product outdent removes a three-space ordered item's table indentation",
+            "1. item\n   ‸| x |\n   | --- |\n", "1. item\n‸| x |\n| --- |\n", OutdentTableKey());
+        Add(cases, "R6-20 product indent declines a quoted list owner",
+            "> - item\n‸| x |\n| --- |\n", null, IndentTableKey());
+        Add(cases, "table between parent and child content columns outdents from the parent",
+            "10. parent\n    - child\n     ‸| x |\n     |---|", "10. parent\n    - child\n‸| x |\n|---|", OutdentTableKey());
+        Add(cases, "table at the parent content column can indent under the child",
+            "10. parent\n    - child\n    ‸| x |\n    |---|", "10. parent\n    - child\n      ‸| x |\n      |---|", IndentTableKey());
 
         // Table indent: one unit before every line so the table joins the item above it. The
         // blank line directly under the table joins too, so indent undoes outdent exactly.
@@ -1613,7 +1870,59 @@ internal static class MarkdownStructuralInputProbe {
     }
 }
 public partial class MainWindow {
-    internal static int VerifyStructuralInput(string outDir) { return MarkdownStructuralInputProbe.Run(outDir, delegate(Action<string,bool,string> check) { LiveAutoFormatProbe.Run(outDir, check); LiveTableSpaceProbe.Run(outDir, check); LiveTabStayProbe.Run(check); }); }
+    internal static int VerifyStructuralInput(string outDir) { return MarkdownStructuralInputProbe.Run(outDir, delegate(Action<string,bool,string> check) { LiveAutoFormatProbe.Run(outDir, check); LiveTableSpaceProbe.Run(outDir, check); LiveTabStayProbe.Run(check); SourceBlockWarmupProbe.Run(check); }); }
+}
+internal static class SourceBlockWarmupProbe {
+    const System.Reflection.BindingFlags Instance = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+    internal static void Run(Action<string,bool,string> check) {
+        if (Application.Current == null) new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+        var window = new MainWindow { ShowInTaskbar = false, ShowActivated = false, Width = 900, Height = 700 };
+        var type = typeof(MainWindow);
+        try {
+            window.Show(); window.Left = -20000;
+            window.SetMode(true);
+            var toggle = (System.Windows.Controls.CheckBox)type.GetField("preview", Instance).GetValue(window);
+            toggle.IsChecked = true;
+            const int farLine = 100257;
+            var text = new StringBuilder(farLine * 4);
+            for (int i = 1; i <= farLine; i++) text.Append("- x\n");
+            window.SetText(text.ToString());
+            LongLineBench.Idle();
+            toggle.IsChecked = true;
+            LongLineBench.Idle();
+            var editor = (SourceEditor)type.GetField("source", Instance).GetValue(window);
+            var doc = editor.Document;
+            var caches = (System.Runtime.CompilerServices.ConditionalWeakTable<TextDocument, MarkdownLivePreview.DetachedBlockCache>)
+                typeof(MarkdownLivePreview).GetField("detachedCaches", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic).GetValue(null);
+            MarkdownLivePreview.DetachedBlockCache cache;
+            bool before = caches.TryGetValue(doc, out cache) && cache.IsKnown(farLine);
+            editor.CaretOffset = doc.GetLineByNumber(farLine).EndOffset;
+            LongLineBench.Idle();
+            bool after = caches.TryGetValue(doc, out cache) && cache.IsKnown(farLine);
+            bool attached = (bool)type.GetProperty("LivePreviewAttached", Instance).GetValue(window, null);
+            check("R6-18 detached Source View warms the far line before a structural key",
+                toggle.IsChecked == true && !attached && editor.TextArea.Caret.Line == farLine && !before && after,
+                "line=" + editor.TextArea.Caret.Line + ", before=" + before + ", after=" + after);
+            int sigBroken = HtmlTableModel.TableCloseScanner.LineSignature("-- >");
+            int sigClosed = HtmlTableModel.TableCloseScanner.LineSignature("-->");
+            check("fb18r13-rest1 LineSignature distinguishes broken and closed html comment end",
+                sigBroken != sigClosed, "broken=" + sigBroken + ", closed=" + sigClosed);
+            var commentDoc = new TextDocument("<table>\n<!--\n-- >\n</table>\nafter");
+            var beforeClose = MarkdownLivePreview.BlockAt(commentDoc, commentDoc.GetLineByNumber(2), false, MarkdownLivePreview.CommandBlockScanLimit);
+            commentDoc.Remove(commentDoc.GetLineByNumber(3).Offset + 2, 1);
+            var afterClose = MarkdownLivePreview.BlockAt(commentDoc, commentDoc.GetLineByNumber(2), false, MarkdownLivePreview.CommandBlockScanLimit);
+            commentDoc.Insert(commentDoc.GetLineByNumber(3).Offset + 2, " ");
+            var afterReopen = MarkdownLivePreview.BlockAt(commentDoc, commentDoc.GetLineByNumber(2), false, MarkdownLivePreview.CommandBlockScanLimit);
+            check("fb18r13-rest1 deleting space to form html comment closer invalidates cached table state",
+                beforeClose.After.HtmlTable == 0 && afterClose.After.HtmlTable > 0 && afterReopen.After.HtmlTable == 0,
+                "before=" + beforeClose.After.HtmlTable + ", after=" + afterClose.After.HtmlTable + ", reopen=" + afterReopen.After.HtmlTable);
+        } finally {
+            type.GetField("saved", Instance).SetValue(window, type.GetProperty("text", Instance).GetValue(window, null));
+            window.Close();
+        }
+    }
+}
+public partial class MainWindow {
     // Sol r2 #4, end to end on the live surface: Tab / Shift+Tab over a selection that crosses a
     // table from outside goes through SourceTab (the key handler's path) and must leave the
     // document TEXT and the selection exactly as they were - the host's cell normalisation used to
@@ -1643,6 +1952,11 @@ public partial class MainWindow {
                     check("live tab stay " + view + "needs the live surface", false, "attached=" + window.LivePreviewAttached + ", live=" + window.LiveFormat);
                     return;
                 }
+                string repeated = MarkdownStructuralInputProbe.TabNumberedRows(202, "", 1, true);
+                string numbered = MarkdownStructuralInputProbe.TabNumberedRows(202, "  ", 1, false);
+                ChangesList(check, repeated, numbered, false);
+                ChangesList(check, "1. parent\n" + MarkdownStructuralInputProbe.TabNumberedRows(202, "  ", 1, true),
+                    "1. parent\n" + MarkdownStructuralInputProbe.TabNumberedRows(202, "", 2, false), true);
                 const string eof = "para\n\n$$\nx\n$$\n\n| a | b |\n| --- | --- |\n| 1 | 2 |";
                 Stay(check, "select all over a table ending the document, Tab", eof, 0, eof.Length, false);
                 Stay(check, "select all over a table ending the document, Shift+Tab", eof, 0, eof.Length, true);
@@ -1673,6 +1987,17 @@ public partial class MainWindow {
                 if (window != null) { try { window.saved = window.text; window.Close(); } catch (Exception) { } window = null; }
                 ProbeDefaults.Live = old; hideMarkers = oldHide;
             }
+        }
+
+        static void ChangesList(Action<string,bool,string> check, string markdown, string expected, bool shift) {
+            window.SetText(markdown); LongLineBench.Idle();
+            var document = window.source.Document;
+            int start = shift ? document.GetLineByNumber(2).Offset : 0;
+            window.source.Select(start, document.TextLength - start); LongLineBench.Idle();
+            bool handled = window.SourceTabPathProbe(shift); LongLineBench.Idle();
+            bool changed = window.source.Text.Replace("\r\n", "\n") == expected;
+            check("R2-04 " + view + (shift ? "Shift+Tab" : "Tab") + " applies a 202-item list plan", handled && changed,
+                "handled=" + handled + ", expected text=" + changed);
         }
 
         static void Stay(Action<string,bool,string> check, string name, string markdown, int start, int length, bool shift) {

@@ -21,8 +21,8 @@ internal sealed class ImmersionChromeSnapshot {
 // caret; Space while editing is left to text input; e) Esc: the find bar first, then immersion; f) the
 // chrome stays hidden through Ctrl+E and the outline toggle. Basic and live views (MD) and TXT.
 // Review r1: g) the size / colour F-key functions open nothing on the collapsed ribbon and Esc still ends
-// the mode; h) 타자기 모드 keeps a scrolled reading view across enter and exit; i) AltGr (Ctrl+Alt) A / R
-// in the replace field types, Alt+R still replaces; j) a non-Korean composition in the find box keeps
+// the mode; h) 타자기 모드 keeps a scrolled reading view across enter and exit; i) synthetic Ctrl+Alt+A/R
+// does not trigger a replace, but Alt+R and Ctrl+Alt+Enter do; j) a non-Korean composition in the find box keeps
 // Esc, a Korean one closes the bar (a synthesized key cannot be Key.ImeProcessed: the composition is the
 // field's recorded syllable, the IME-claimed key is asked of FindFieldOwnsEscape directly).
 // Review r2: k) the bar left open and a Japanese/Chinese reading composing in the body keeps Esc, a Korean
@@ -84,6 +84,8 @@ static class ReadingImmersionProbe {
             Escape(window);
             HiddenRibbonKeys(window);
             EditReturn(window);
+            SourceViewReturn(window,false);
+            SourceViewReturnWithEdits(window);
             Pinned(window);
             WidthSlider(window);
             // the strip's 수정 / 압정 toggles are the top bar's own button (user "너 같은 박스 쓴 거 맞아?"); PNGs for a look
@@ -103,9 +105,12 @@ static class ReadingImmersionProbe {
             ReplaceAltGr(window);
             CompositionEscape(window);
             BodyCompositionEscape(window);
+            SearchPopupEscapeAndDpiMask(window);
+            PinnedTitle(window,file,dir);
             string plain=Path.Combine(dir,"reading-immersion.txt");File.WriteAllText(plain,body.ToString(),new UTF8Encoding(false));
             plainWindow=OpenWindow(plain);plainWindow.SetMode(false);Pump();
             Cycle(plainWindow,"text",true,true);
+            SourceViewReturn(plainWindow,true);
         }catch(Exception ex){Check("exception",false,ex.ToString());}
         finally{
             foreach(MainWindow open in new[]{window,plainWindow})if(open!=null){try{if(open.ReadingImmersed)open.SetReadingImmersion(false);Discard(open);open.Close();}catch(Exception ex){Check("close",false,ex.Message);}}
@@ -263,7 +268,80 @@ static class ReadingImmersionProbe {
         bool readingIn=window.ReadingImmersed&&!window.ImmersionProbeEditing;
         window.SetReadingImmersion(false);Pump();Pump();
         Check("l from reading: in and out stay reading",readingIn&&!window.ReadingImmersed&&!window.ImmersionProbeEditing,"in="+readingIn+" editing="+window.ImmersionProbeEditing);
+        window.SetMode(true);Pump();
+        int revertAt=editor.Document.GetLineByNumber(3).EndOffset;
+        editor.Document.Insert(revertAt," ");Pump();
+        editor.Document.Remove(revertAt,1);Pump();
+        window.ProbeSaveQueue.Clear();window.ProbeSaveQueue.Enqueue(MainWindow.SaveChoice.Cancel);
+        window.SetReadingImmersion(true);Pump();Pump();
+        bool cleanRevertedIn=window.ReadingImmersed&&!window.ImmersionProbeEditing&&window.ProbeSaveQueue.Count==1;
+        window.SetReadingImmersion(false);Pump();Pump();
+        Check("l edit reverted without undo enters immersion with no save prompt",cleanRevertedIn&&!window.ReadingImmersed&&window.ImmersionProbeEditing,"in="+cleanRevertedIn+" queue="+window.ProbeSaveQueue.Count+" editing="+window.ImmersionProbeEditing);
+        window.SetMode(false);Pump();
         window.ProbeSaveQueue.Clear();
+    }
+    static void SourceViewReturn(MainWindow window,bool plain){
+        Progress(plain?"source-return-txt":"source-return-md");
+        foreach(bool basic in plain?new[]{false}:new[]{true,false}){
+            if(!plain)SetHideMarkers(window,basic);
+            string mode=plain?"TXT":basic?"Basic":"Live";
+            foreach(bool requestSource in plain?new[]{true}:new[]{false,true}){
+                bool raw=requestSource&&!plain;
+                window.SetMode(true);
+                if(requestSource){
+                    if(plain)window.SetModeRestoring(true,true);
+                    else ((System.Windows.Controls.CheckBox)typeof(MainWindow).GetField("preview",Members).GetValue(window)).IsChecked=true;
+                }
+                Pump();
+                bool start=window.ImmersionProbeEditing&&window.ImmersionProbeSourceView==raw&&window.ImmersionProbePreviewAttached==(!plain&&!raw);
+                window.SetReadingImmersion(true);Pump();
+                bool entered=window.ReadingImmersed&&!window.ImmersionProbeEditing&&window.ImmersionProbePreviewAttached==!plain;
+                if(raw&&!basic){
+                    window.ImmersionProbeToggleEdit();Pump();
+                    entered&=window.ReadingImmersed&&window.ImmersionProbeEditing&&!window.ImmersionProbeSourceView&&window.ImmersionProbePreviewAttached;
+                    window.ImmersionProbeToggleEdit();Pump();
+                    entered&=window.ReadingImmersed&&!window.ImmersionProbeEditing;
+                }
+                bool handled=true;
+                if(basic)handled=Raise(window,Key.Escape,ModifierKeys.None);else window.SetReadingImmersion(false);
+                Pump();
+                Check("A-4 "+mode+" restores editing after immersion (source requested="+requestSource+")",
+                    start&&entered&&handled&&!window.ReadingImmersed&&window.ImmersionProbeEditing&&window.ImmersionProbeSourceView==raw&&window.ImmersionProbePreviewAttached==(!plain&&!raw),
+                    "start="+start+" entered="+entered+" handled="+handled+" editing="+window.ImmersionProbeEditing+" source="+window.ImmersionProbeSourceView+" attached="+window.ImmersionProbePreviewAttached);
+                if(window.ReadingImmersed)window.SetReadingImmersion(false);
+                window.SetMode(false);Pump();
+            }
+        }
+    }
+    static void SourceViewReturnWithEdits(MainWindow window){
+        Progress("source-return-with-edits");
+        foreach(bool explicitChoice in new[]{false,true}){
+            window.SetModeRestoring(true,true);Pump();
+            window.SetReadingImmersion(true);Pump();
+            window.ImmersionProbeToggleEdit();Pump();
+            bool resumed=window.ReadingImmersed&&window.ImmersionProbeEditing&&!window.ImmersionProbeSourceView&&window.ImmersionProbePreviewAttached;
+            var editor=window.ImmersionProbeEditor;
+            string before=editor.Document.Text;
+            int end=editor.Document.GetLineByNumber(3).EndOffset;
+            editor.Select(end,0);editor.TextArea.PerformTextInput("Z");Pump();
+            bool choseView=true;
+            if(explicitChoice){
+                window.ImmersionProbeFunction("source");Pump();
+                choseView=window.ImmersionProbeSourceView;
+                window.ImmersionProbeFunction("source");Pump();
+                choseView&=!window.ImmersionProbeSourceView;
+            }
+            bool handled=Raise(window,Key.Escape,ModifierKeys.None);Pump();
+            bool expectedSource=!explicitChoice;
+            bool kept=editor.Document.Text==before.Insert(end,"Z");
+            Check("R1-07 Esc restores the right Source View and keeps edits (explicit="+explicitChoice+")",
+                resumed&&choseView&&handled&&!window.ReadingImmersed&&window.ImmersionProbeEditing&&
+                window.ImmersionProbeSourceView==expectedSource&&window.ImmersionProbePreviewAttached!=expectedSource&&kept,
+                "resumed="+resumed+" handled="+handled+" source="+window.ImmersionProbeSourceView+" kept="+kept);
+            Call(window,"Undo");Pump();
+            Check("R1-07 the immersion edit is still undoable (explicit="+explicitChoice+")",editor.Document.Text==before,"original text restored="+(editor.Document.Text==before));
+            window.SetMode(false);Pump();
+        }
     }
     // "top edit WxH / strip edit WxH" in ImmersionProbeRenderBar's report: the two sizes must be equal
     static bool SameEditSize(string info){
@@ -299,6 +377,62 @@ static class ReadingImmersionProbe {
         Check("p double click resets 본문 폭 to the default",window.ImmersionProbeReadingWidth==ViewPreferences.ReadingWidthDefault&&reset>wide,"width="+window.ImmersionProbeReadingWidth+" padding "+N(wide)+"->"+N(reset));
         window.SetReadingImmersion(false);Pump();
         Check("p pin: text starts below the strip only while pinned and immersed",offTop&&Math.Abs(pinnedTop-32)<.01&&exitTop==0&&Math.Abs(againTop-32)<.01&&unpinnedTop==0,"off="+offTop+" pinned="+N(pinnedTop)+" exit="+N(exitTop)+" again="+N(againTop)+" unpinned="+N(unpinnedTop));
+    }
+    static void PinnedTitle(MainWindow window,string firstFile,string dir){
+        Progress("pinned-title");
+        string secondFile=Path.Combine(dir,"reading-immersion-second.md");
+        File.WriteAllText(secondFile,"# Second tab\n",new UTF8Encoding(false));
+        Call(window,"LoadFileCore",firstFile);window.SetMode(false);
+        Call(window,"CreateTab");Call(window,"LoadFileCore",secondFile);window.SetMode(false);Pump();
+        bool toFirst=Raise(window,Key.Tab,ModifierKeys.Control);Pump();
+        window.SetModeRestoring(true,true);Pump();
+        window.SetReadingImmersion(true);Pump();
+        window.ImmersionProbePinned=true;
+        var popup=window.ImmersionProbeOpenBar();Pump();
+        int closed=0;popup.Closed+=delegate{closed++;};
+        string firstTitle=Path.GetFileName(firstFile)+" — MDNote";
+        string secondTitle=Path.GetFileName(secondFile)+" — MDNote";
+        try{
+            Check("A-5 pinned strip starts on the clean first tab",toFirst&&window.ReadingImmersed&&popup.IsOpen&&window.ImmersionProbeBarTitle==firstTitle&&!window.ImmersionProbeBarEditing,window.ImmersionProbeBarTitle);
+            PinnedAppearance(window,(System.Windows.Controls.Border)popup.Child);
+            Check("BH-13 changing theme and language does not reopen the strip",popup.IsOpen&&closed==0,"closed="+closed);
+            window.ImmersionProbeToggleEdit();Pump();
+            var editor=window.ImmersionProbeEditor;
+            int end=editor.Document.GetLineByNumber(3).EndOffset;editor.Select(end,0);editor.TextArea.PerformTextInput("Z");Pump();
+            Check("A-5 typing adds the dirty mark to the open pinned strip",popup.IsOpen&&closed==0&&window.ImmersionProbeBarTitle=="* "+firstTitle&&window.ImmersionProbeBarEditing,window.ImmersionProbeBarTitle);
+            bool saved=(bool)Call(window,"SaveToPath",firstFile,(Encoding)typeof(MainWindow).GetField("documentEncoding",Members).GetValue(window),false);Pump();
+            Check("A-5 saving clears the dirty mark without reopening the strip",saved&&popup.IsOpen&&closed==0&&window.ImmersionProbeBarTitle==firstTitle,window.ImmersionProbeBarTitle);
+            bool toSecond=Raise(window,Key.Tab,ModifierKeys.Control);Pump();
+            Check("A-5 Ctrl+Tab updates the pinned strip to the second tab's title and read state",toSecond&&popup.IsOpen&&closed==0&&window.ImmersionProbeBarTitle==secondTitle&&!window.ImmersionProbeEditing&&!window.ImmersionProbeBarEditing,window.ImmersionProbeBarTitle+" editing="+window.ImmersionProbeEditing+" button="+window.ImmersionProbeBarEditing);
+            toFirst=Raise(window,Key.Tab,ModifierKeys.Control|ModifierKeys.Shift);Pump();
+            Check("A-5 Ctrl+Shift+Tab updates the pinned strip back to the first tab's edit state",toFirst&&popup.IsOpen&&closed==0&&window.ImmersionProbeBarTitle==firstTitle&&window.ImmersionProbeEditing&&window.ImmersionProbeBarEditing,window.ImmersionProbeBarTitle+" editing="+window.ImmersionProbeEditing+" button="+window.ImmersionProbeBarEditing);
+            window.ImmersionProbeToggleEdit();Pump();
+            bool entryRead=!window.ImmersionProbeEditing;
+            toSecond=Raise(window,Key.Tab,ModifierKeys.Control);Pump();
+            var secondEditor=window.ImmersionProbeEditor;
+            bool escaped=Raise(window,Key.Escape,ModifierKeys.None);Pump();
+            Check("R2-06 exiting on another tab leaves its editor and reading view alone",entryRead&&toSecond&&escaped&&!window.ReadingImmersed&&window.Title==secondTitle&&Object.ReferenceEquals(secondEditor,window.ImmersionProbeEditor)&&!window.ImmersionProbeEditing&&!window.ImmersionProbeSourceView,window.Title+" editing="+window.ImmersionProbeEditing+" source="+window.ImmersionProbeSourceView);
+            toFirst=Raise(window,Key.Tab,ModifierKeys.Control|ModifierKeys.Shift);Pump();
+            Check("R2-06 the entry tab reopens in editable Source View",toFirst&&window.Title==firstTitle&&Object.ReferenceEquals(editor,window.ImmersionProbeEditor)&&!editor.IsReadOnly&&window.ImmersionProbeEditing&&window.ImmersionProbeSourceView&&!window.ImmersionProbePreviewAttached,window.Title+" editing="+window.ImmersionProbeEditing+" source="+window.ImmersionProbeSourceView);
+        }finally{
+            if(window.ReadingImmersed)window.SetReadingImmersion(false);
+            window.ImmersionProbePinned=false;Pump();
+        }
+    }
+    static void PinnedAppearance(MainWindow window,System.Windows.Controls.Border strip){
+        var label=(System.Windows.Controls.TextBlock)typeof(MainWindow).GetField("immersionBarWidthLabel",Members).GetValue(window);
+        var pin=(System.Windows.Controls.Button)typeof(MainWindow).GetField("immersionBarPin",Members).GetValue(window);
+        var previousLanguage=(string)typeof(MainWindow).GetField("language",Members).GetValue(window);
+        bool previousDark=(bool)typeof(MainWindow).GetField("dark",Members).GetValue(window);
+        var previousBackground=strip.Background;
+        try{
+            Call(window,"SetDark",!previousDark);Pump();strip.UpdateLayout();
+            string thumb=(string)Call(window,"ProbeThumb");
+            Check("BH-13 open strip and thumb follow the theme",!Object.ReferenceEquals(previousBackground,strip.Background)&&Object.ReferenceEquals(strip.Background,window.Resources["Ribbon"])&&Object.ReferenceEquals(label.Foreground,window.Resources["Ink"])&&thumb.Contains("sameLine=True fill=True"),"background="+strip.Background+" thumb="+thumb);
+            string next=previousLanguage=="ja"?"en":"ja";
+            window.ToolbarLanguage(next);Pump();
+            Check("BH-13 open strip follows language and chrome font",label.Text==window.TranslateLabel("본문 폭")&&Object.Equals(pin.ToolTip,window.TranslateLabel("제목 띠 고정"))&&label.FontFamily.Source==window.FontFamily.Source,"label="+label.Text+" tip="+pin.ToolTip+" font="+label.FontFamily.Source);
+        }finally{window.ToolbarLanguage(previousLanguage);Call(window,"SetDark",previousDark);Pump();}
     }
     static void WidthSlider(MainWindow window){
         Progress("width-slider");
@@ -386,13 +520,19 @@ static class ReadingImmersionProbe {
         try{
             query.Text="문단 1 ";field.Text="문단 1 X";Pump();
             int length=editor.Document.TextLength;
-            bool altGrA=RaiseOn(field,Key.A,ModifierKeys.Control|ModifierKeys.Alt);Pump();
-            bool altGrR=RaiseOn(field,Key.R,ModifierKeys.Control|ModifierKeys.Alt);Pump();
-            Check("i AltGr+A / AltGr+R in the replace field replace nothing",!altGrA&&!altGrR&&editor.Document.TextLength==length,"handled="+altGrA+"/"+altGrR+" length="+editor.Document.TextLength+"/"+length);
-            /* the same text back, so the positive control changes nothing */
+            const ModifierKeys ctrlAlt=ModifierKeys.Control|ModifierKeys.Alt;
+            bool ctrlAltA=RaiseOn(field,Key.A,ctrlAlt);Pump();
+            bool ctrlAltR=RaiseOn(field,Key.R,ctrlAlt);Pump();
+            Check("i synthetic Ctrl+Alt+A/R do not run a replace",!ctrlAltA&&!ctrlAltR&&editor.Document.TextLength==length,"handled="+ctrlAltA+"/"+ctrlAltR+" length="+editor.Document.TextLength+"/"+length);
+            /* The same text back, so the positive controls leave the document unchanged. */
             field.Text="문단 1 ";Pump();
             bool altR=RaiseOn(field,Key.R,ModifierKeys.Alt);Pump();
             Check("i Alt+R still runs Replace One",altR&&editor.Document.TextLength==length,"handled="+altR+" length="+editor.Document.TextLength+"/"+length);
+            Call(window,"ClearStatusNotice");
+            bool ctrlAltEnter=RaiseOn(field,Key.Enter,ctrlAlt);
+            string notice=(string)typeof(MainWindow).GetField("statusNotice",Members).GetValue(window);
+            Pump();
+            Check("i Ctrl+Alt+Enter still runs Replace All",ctrlAltEnter&&!String.IsNullOrEmpty(notice)&&editor.Document.TextLength==length,"handled="+ctrlAltEnter+" notice="+notice+" length="+editor.Document.TextLength+"/"+length);
         }finally{field.Text="";query.Text="";Call(window,"CloseSearch");window.SetMode(false);Pump();}
     }
     static void CompositionEscape(MainWindow window){
@@ -479,6 +619,40 @@ static class ReadingImmersionProbe {
             MainWindow.FindEscapeFocusProbe=null;MainWindow.FindEscapeKoreanProbe=null;
             if(window.ImmersionProbeSearchOpen)Call(window,"CloseSearch");
             if(window.ReadingImmersed)window.SetReadingImmersion(false);
+            Pump();
+        }
+    }
+    static void SearchPopupEscapeAndDpiMask(MainWindow window){
+        Progress("r48-search-popup-escape");
+        window.SetMode(true);Pump();
+        var colorPopup=typeof(MainWindow).GetField("colorPopup",Members).GetValue(window) as System.Windows.Controls.Primitives.Popup;
+        try{
+            window.ImmersionProbeOpenSearch();Pump();
+            if(colorPopup!=null)colorPopup.IsOpen=true;
+            Pump();
+            bool firstHandled=Raise(window,Key.Escape,ModifierKeys.None);Pump();
+            bool popupClosed=colorPopup==null||!colorPopup.IsOpen;
+            bool searchStayed=window.ImmersionProbeSearchOpen;
+            bool secondHandled=Raise(window,Key.Escape,ModifierKeys.None);Pump();
+            bool searchClosed=!window.ImmersionProbeSearchOpen;
+            Check("r48 Esc closes open popup before closing find bar",firstHandled&&popupClosed&&searchStayed&&secondHandled&&searchClosed,
+                "first="+firstHandled+" popupClosed="+popupClosed+" stayed="+searchStayed+" second="+secondHandled+" closed="+searchClosed);
+            Call(window,"BeginViewTransition");Pump();
+            var area=typeof(MainWindow).GetField("area",Members).GetValue(window) as System.Windows.Media.Visual;
+            var mask=typeof(MainWindow).GetField("transitionMask",Members).GetValue(window) as System.Windows.Controls.Canvas;
+            var img=mask!=null&&mask.Children.Count>0?mask.Children[0] as System.Windows.Controls.Image:null;
+            var bmp=img==null?null:img.Source as System.Windows.Media.Imaging.BitmapSource;
+            bool dpiOk=false;string dpiDetail="no mask";
+            if(area!=null&&bmp!=null){
+                System.Windows.DpiScale dpi=System.Windows.Media.VisualTreeHelper.GetDpi(area);
+                dpiOk=Math.Abs(bmp.DpiX-dpi.PixelsPerInchX)<0.5&&Math.Abs(bmp.DpiY-dpi.PixelsPerInchY)<0.5;
+                dpiDetail="bmp="+N(bmp.DpiX)+"x"+N(bmp.DpiY)+" win="+N(dpi.PixelsPerInchX)+"x"+N(dpi.PixelsPerInchY);
+            }
+            Call(window,"ClearTransitionMask");
+            Check("r48 BeginViewTransition captures mask at visual DPI",dpiOk,dpiDetail);
+        }finally{
+            if(colorPopup!=null)colorPopup.IsOpen=false;
+            if(window.ImmersionProbeSearchOpen)Call(window,"CloseSearch");
             Pump();
         }
     }

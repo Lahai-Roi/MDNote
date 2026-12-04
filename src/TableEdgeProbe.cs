@@ -507,15 +507,6 @@ internal static class TableEdgeProbeRunner {
         return null;
     }
 
-    static MethodInfo FindInsertCommittedTextMethod() {
-        foreach (MethodInfo m in typeof(SourceEditor).GetMethods(BindingFlags.Instance | BindingFlags.NonPublic)) {
-            if (m.Name != "InsertCommittedText") continue;
-            ParameterInfo[] ps = m.GetParameters();
-            if (ps.Length == 2 && ps[0].ParameterType == typeof(int) && ps[1].ParameterType == typeof(string)) return m;
-        }
-        return null;
-    }
-
     static void SafeCleanupIme(MethodInfo setIme, SourceEditor editor, Func<bool> oldLayout) {
         if (editor == null) return;
         try {
@@ -562,8 +553,8 @@ internal static class TableEdgeProbeRunner {
         Check(mode + " Task1 typing Q at **bold** cell end -> | **boldQ** |",
             afterQ == "| **boldQ** |", "row=[" + afterQ + "]");
 
-        // 1b. IME commit "가" via InsertCommittedText and PerformTextInput at `| **bold**| |` -> `| **bold가** |`
-        MethodInfo insertCommit = FindInsertCommittedTextMethod();
+        // 1b. IME commit "가" via TryInsertCommittedText and PerformTextInput at `| **bold**| |` -> `| **bold가** |`
+        MethodInfo insertCommit = typeof(SourceEditor).GetMethod("TryInsertCommittedText", BindingFlags.Instance | BindingFlags.NonPublic);
         window.SetText("| h |\n| --- |\n| **bold** |\n");
         LongLineBench.Idle();
         row = window.source.Document.GetLineByNumber(3);
@@ -571,13 +562,11 @@ internal static class TableEdgeProbeRunner {
         int commitAt = row.Offset + info.Cells[0].End;
         window.source.Select(commitAt, 0);
         LongLineBench.Idle();
-        if (insertCommit != null) {
-            insertCommit.Invoke(window.source, new object[] { commitAt, "가" });
-            LongLineBench.Idle();
-        }
+        bool inserted = insertCommit != null && (bool)insertCommit.Invoke(window.source, new object[] { commitAt, "가", 0, null, null });
+        LongLineBench.Idle();
         string afterImeCommit = window.source.Document.GetText(window.source.Document.GetLineByNumber(3));
-        Check(mode + " Task1 InsertCommittedText 가 at **bold** cell end -> | **bold가** |",
-            insertCommit != null && afterImeCommit == "| **bold가** |", "row=[" + afterImeCommit + "]");
+        Check(mode + " Task1 TryInsertCommittedText 가 at **bold** cell end -> | **bold가** |",
+            inserted && afterImeCommit == "| **bold가** |", "seam=" + (insertCommit != null) + ", row=[" + afterImeCommit + "]");
 
         window.SetText("| h |\n| --- |\n| **bold** |\n");
         LongLineBench.Idle();
@@ -1190,6 +1179,31 @@ internal static class TableEdgeProbeRunner {
             Check("live Task6a **a|** + Ctrl+Delete stays balanced",
                 CountSubstrings(rowInnerCtrlDel, "**") % 2 == 0 && rowInnerCtrlDel != "| **a |",
                 "row=[" + rowInnerCtrlDel + "]");
+
+            // 5. R45-03: Live mode link URL and HTML tag attribute inside table cell remain editable with Backspace/Delete.
+            window.SetText("| h |\n| --- |\n| [click](https://example.com) |\n");
+            LongLineBench.Idle();
+            row = window.source.Document.GetLineByNumber(3);
+            raw = window.source.Document.GetText(row);
+            int urlEnd = row.Offset + raw.IndexOf(".com)", StringComparison.Ordinal) + 4;
+            window.source.Select(urlEnd, 0);
+            LongLineBench.Idle();
+            PressLiveKey(window, Key.Back);
+            string rowLinkBack = window.source.Document.GetText(window.source.Document.GetLineByNumber(3));
+            Check("live R45-03 link URL inside table cell accepts Backspace",
+                rowLinkBack == "| [click](https://example.co) |", "row=[" + rowLinkBack + "]");
+
+            window.SetText("| h |\n| --- |\n| <span style=\"color:red\">hi</span> |\n");
+            LongLineBench.Idle();
+            row = window.source.Document.GetLineByNumber(3);
+            raw = window.source.Document.GetText(row);
+            int attrPos = row.Offset + raw.IndexOf("red", StringComparison.Ordinal) + 3;
+            window.source.Select(attrPos, 0);
+            LongLineBench.Idle();
+            PressLiveKey(window, Key.Back);
+            string rowTagBack = window.source.Document.GetText(window.source.Document.GetLineByNumber(3));
+            Check("live R45-03 HTML tag attribute inside table cell accepts Backspace",
+                rowTagBack == "| <span style=\"color:re\">hi</span> |", "row=[" + rowTagBack + "]");
         } finally {
             CloseWindow(window);
         }
@@ -2158,7 +2172,7 @@ internal static class TableEdgeProbeRunner {
             window.SetText("| a| b |\n| - | - |\n");
             LongLineBench.Idle();
             PutCaret(window, 0);
-            window.EnsureSearchBuilt(); /* the find bar is built on first use (2.6.0 ⑩) */ window.matchCase.IsChecked = false;
+            window.ShowReplace(); window.matchCase.IsChecked = false;
             window.matchRegex.IsChecked = false;
             try {
                 window.query.Text = "a";
@@ -2172,6 +2186,7 @@ internal static class TableEdgeProbeRunner {
             } finally {
                 window.query.Text = "";
                 window.replacement.Text = "";
+                window.CloseSearch();
             }
         });
 
@@ -2180,7 +2195,7 @@ internal static class TableEdgeProbeRunner {
             window.SetText("| a\\| b | c |\n| - | - |\n");
             LongLineBench.Idle();
             PutCaret(window, 0);
-            window.EnsureSearchBuilt(); /* the find bar is built on first use (2.6.0 ⑩) */ window.matchCase.IsChecked = false;
+            window.ShowReplace(); window.matchCase.IsChecked = false;
             window.matchRegex.IsChecked = false;
             try {
                 window.query.Text = "a";
@@ -2193,6 +2208,7 @@ internal static class TableEdgeProbeRunner {
             } finally {
                 window.query.Text = "";
                 window.replacement.Text = "";
+                window.CloseSearch();
             }
         });
 
@@ -2611,7 +2627,7 @@ internal static class TableEdgeProbeRunner {
                 window.SetText("| a \\| b | c |\n| - | - |\n");
                 LongLineBench.Idle();
                 PutCaret(window, 2);
-                window.EnsureSearchBuilt(); /* the find bar is built on first use (2.6.0 ⑩) */ window.matchCase.IsChecked = false;
+                window.ShowReplace(); window.matchCase.IsChecked = false;
                 window.matchRegex.IsChecked = false;
                 try {
                     window.query.Text = "|";
@@ -2625,6 +2641,7 @@ internal static class TableEdgeProbeRunner {
                 } finally {
                     window.query.Text = "";
                     window.replacement.Text = "";
+                    window.CloseSearch();
                 }
             });
         }
@@ -2670,31 +2687,27 @@ internal static class TableEdgeProbeRunner {
             });
         }
 
-        // Hunt 23a (Both views): Non-ASCII leading space is cell text in all splitters
-        c = mode + " Hunt 23a Non-ASCII leading space is cell text in all splitters";
+        c = mode + " Hunt 23a Non-ASCII leading space is cell text";
         HuntCase(c, delegate {
             string row = "\u3000| a |";
-            int liveCount = MarkdownLivePreview.SplitCells(row).Count;
-            int tableCmdCount = SplitRowCount(row);
-            int cmdCount = TableCellsCount(row);
-            int plainCount = MarkdownPlainText.Cells(row).Length;
-            Check(c, liveCount == 2 && tableCmdCount == 2 && cmdCount == 2 && plainCount == 2,
-                "live=" + liveCount + ", tableCmd=" + tableCmdCount + ", cmd=" + cmdCount + ", plain=" + plainCount);
+            var cells = MarkdownLivePreview.SplitCells(row);
+            int tableCmdCount = MarkdownTableCommands.CellCount(row);
+            var plain = MarkdownPlainText.Cells(row);
+            Check(c, cells.Count == 2 && cells[0].Start == 0 && cells[0].End == 1 &&
+                tableCmdCount == 2 && plain.Length == 2 && plain[0] == "\u3000",
+                "shared=" + cells.Count + ", tableCmd=" + tableCmdCount + ", plain=" + plain.Length);
         });
 
-        // Hunt 23b (Both views): Single-pipe body row returns 0 cells in all splitters
-        c = mode + " Hunt 23b Single-pipe body row returns 0 cells in all splitters";
+        c = mode + " Hunt 23b Single-pipe body row returns 0 cells";
         HuntCase(c, delegate {
-            int plainPipe = MarkdownPlainText.Cells("|").Length;
-            int plainPadded = MarkdownPlainText.Cells("  |  ").Length;
-            int livePipe = MarkdownLivePreview.SplitCells("|").Count;
-            int tableCmdPipe = SplitRowCount("|");
-            int cmdPipe = TableCellsCount("|");
-            int plainDouble = MarkdownPlainText.Cells("||").Length;
-            Check(c, plainPipe == 0 && plainPadded == 0 && livePipe == 0 &&
-                tableCmdPipe == 0 && cmdPipe == 0 && plainDouble == 1,
-                "plainPipe=" + plainPipe + ", plainPadded=" + plainPadded + ", livePipe=" + livePipe +
-                ", tableCmdPipe=" + tableCmdPipe + ", cmdPipe=" + cmdPipe + ", plainDouble=" + plainDouble);
+            foreach (string row in new[] { "|", "  |  ", "||" }) {
+                int expected = row == "||" ? 1 : 0;
+                int shared = MarkdownLivePreview.SplitCells(row).Count;
+                int tableCmd = MarkdownTableCommands.CellCount(row);
+                int plain = MarkdownPlainText.Cells(row).Length;
+                Check(c + " [" + row + "]", shared == expected && tableCmd == expected && plain == expected,
+                    "shared=" + shared + ", tableCmd=" + tableCmd + ", plain=" + plain);
+            }
         });
 
         // Hunt 23c (Both views): Table cell link URL and img alt unescape escaped pipe in preview and export
@@ -2748,19 +2761,6 @@ internal static class TableEdgeProbeRunner {
             Check(c, row1.StartsWith("|", StringComparison.Ordinal) && pipes == 3 && cells == 2,
                 "row1=[" + FlatText(row1) + "], pipes=" + pipes + ", cells=" + cells);
         });
-    }
-
-    static int SplitRowCount(string text) {
-        MethodInfo method = typeof(MarkdownTableCommands).GetMethod("SplitRow", BindingFlags.NonPublic | BindingFlags.Static);
-        object rowCells = method.Invoke(null, new object[] { text });
-        PropertyInfo countProp = rowCells.GetType().GetProperty("Count", BindingFlags.Instance | BindingFlags.NonPublic);
-        return (int)countProp.GetValue(rowCells, null);
-    }
-
-    static int TableCellsCount(string text) {
-        MethodInfo method = typeof(MarkdownCommands).GetMethod("TableCells", BindingFlags.NonPublic | BindingFlags.Static);
-        System.Collections.ICollection cells = (System.Collections.ICollection)method.Invoke(null, new object[] { text });
-        return cells.Count;
     }
 }
 }

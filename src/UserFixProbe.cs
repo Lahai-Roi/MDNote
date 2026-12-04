@@ -272,7 +272,8 @@ public partial class MainWindow {
     }
     static System.Windows.Controls.Button RetestHistoryButton(System.Windows.DependencyObject node,bool redo) {
         var button=node as System.Windows.Controls.Button;
-        if(button!=null&&Object.Equals(button.ToolTip,redo?"다시 실행 (Ctrl+Y)":"실행 취소 (Ctrl+Z)"))return button;
+        var tip=button==null?null:button.ToolTip as string;
+        if(tip!=null&&tip.StartsWith(redo?"다시 실행 (Ctrl+Y":"실행 취소 (Ctrl+Z",StringComparison.Ordinal))return button;
         foreach(object child in System.Windows.LogicalTreeHelper.GetChildren(node)){var element=child as System.Windows.DependencyObject;if(element==null)continue;var found=RetestHistoryButton(element,redo);if(found!=null)return found;}
         return null;
     }
@@ -413,6 +414,17 @@ public partial class MainWindow {
         check(mode + " undo: dragging the selection backward is one step",
             dragBack && movedBack == "deabcf" && backMoveStart == 0 && backMoveLength == 2 && backMoveUndo == "abcdef" && backStart == 3 && backLength == 2 && window.source.Document.Text == movedBack,
             "moved=" + dragBack + " '" + movedBack + "' sel=" + backMoveStart + "/" + backMoveLength + ", undo='" + backMoveUndo + "' sel=" + backStart + "/" + backLength + ", redo='" + window.source.Document.Text + "'");
+        var big = new System.Text.StringBuilder();
+        for (int row = 0; row < 100000; row++) { if ((row % 50) == 0) big.Append("## h").Append(row).Append('\n'); else if ((row % 50) == 10) big.Append("| a | b |\n| --- | --- |\n| 1 | 2 |\n\n"); else big.Append("- item ").Append(row).Append('\n'); }
+        window.SetText(big.ToString()); LongLineBench.Idle();
+        var bigMid = window.source.Document.GetLineByNumber(window.source.Document.LineCount / 2);
+        window.source.Select(bigMid.Offset + 2, 4); LongLineBench.Idle();
+        window.source.NoteDragSource();
+        var dragWatch = System.Diagnostics.Stopwatch.StartNew();
+        bool bigMoved = window.MoveSelectionTo(window.source.Document.GetLineByNumber(bigMid.LineNumber + 20).Offset + 2);
+        dragWatch.Stop(); LongLineBench.Idle();
+        check(mode + " drag: moving a word in a 100k-line document stays under 400 ms",
+            bigMoved && dragWatch.ElapsedMilliseconds < 400, "moved=" + bigMoved + " ms=" + dragWatch.ElapsedMilliseconds);
         // A drop inside the selection moves nothing and records nothing.
         window.SetText("abcdef"); LongLineBench.Idle();
         window.source.Select(1, 3); LongLineBench.Idle();

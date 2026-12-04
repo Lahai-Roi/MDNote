@@ -172,8 +172,12 @@ internal static class LongLineWindowProbe {
                     windowP95, baselineP95, Samples, Warmup, realChars));
             CheckHorizontal(report, ref failures);
             CheckHorizontalEditKeepsRange(report, ref failures);
+            CheckAppendAtLongLineEnd(true, report, ref failures);
+            CheckAppendAtLongLineEnd(false, report, ref failures);
             CheckHorizontalTwoLines(report, ref failures);
             CheckHorizontalHugeLine(report, ref failures);
+            CheckDelimiterReveal(report, ref failures);
+            CheckSearchHighlightGeometry(directory, report, ref failures);
             CheckLivePreviewInteraction(directory, report, ref failures);
             MainWindow.VerifyTxtLongLineHost(directory, report, ref failures);
             MainWindow.VerifyFoldSearch(directory, report, ref failures);
@@ -475,10 +479,10 @@ internal static class LongLineWindowProbe {
             editor.Text = Prefix + body + "\nshort last";
             Pump(editor);
             DocumentLine line = editor.Document.GetLineByNumber(4);
-            // A long search match makes the reveal widen the window past WindowChars:
-            // RevealHorizontalRange keeps WindowChars/2 on each side of the match.
+            // A match that fits the horizontal budget can still widen the window
+            // past WindowChars, and that wider range must survive an edit.
             int matchAt = line.Offset + 100000;
-            int matchLength = 40000;
+            int matchLength = LongLineWindow.WindowChars + LongLineWindow.Margin;
             SetCaret(editor, matchAt + 1000);
             LongLineWindow.Reveal(editor, matchAt, matchLength);
             Pump(editor);
@@ -509,6 +513,45 @@ internal static class LongLineWindowProbe {
         } finally {
             try { if (session != null) session.Dispose(); } catch (Exception) { }
             try { if (window != null) { window.Close(); LongLineBench.Idle(); } } catch (Exception) { }
+        }
+    }
+
+    static void CheckAppendAtLongLineEnd(bool wrap, StringBuilder report, ref int failures) {
+        var editor = new SourceEditor { FontFamily=new FontFamily("Malgun Gothic"), FontSize=16, WordWrap=wrap };
+        Window window = null;
+        LongLineWindow.Session session = null;
+        try {
+            const int count = 12;
+            string body = new string('x', 20000);
+            editor.Text = body;
+            session = (LongLineWindow.Session)LongLineWindow.Attach(editor);
+            window = new Window { Left=-20000, Top=0, Width=1000, Height=600, ShowInTaskbar=false,
+                ShowActivated=false, WindowStartupLocation=WindowStartupLocation.Manual, Content=editor };
+            window.Show();
+            Pump(editor);
+            SetCaret(editor, editor.Document.TextLength);
+            DocumentLine line = editor.Document.GetLineByNumber(1);
+            bool pinned = session.WindowEnd(1) == line.Length;
+            int initialWidth = session.WindowEnd(1) - session.WindowStart(1);
+            int duringInput = 0;
+            for (int i = 0; i < count; i++) {
+                int before = wrap ? session.VerticalRebuilds : session.HorizontalRebuilds;
+                editor.TextArea.PerformTextInput("x");
+                duringInput += (wrap ? session.VerticalRebuilds : session.HorizontalRebuilds) - before;
+                pinned &= session.WindowEnd(1) == line.Length && editor.CaretOffset == line.EndOffset;
+                Pump(editor);
+            }
+            int finalWidth = session.WindowEnd(1) - session.WindowStart(1);
+            Check(report, ref failures, "append to long-line tail, wrap=" + wrap,
+                pinned && duringInput == 0 && line.Length == body.Length + count
+                    && finalWidth <= Math.Max(initialWidth, LongLineWindow.WindowChars),
+                "pinned=" + pinned + ", input rebuilds=" + duringInput + ", real span=" + initialWidth + " -> " + finalWidth);
+        } catch (Exception ex) {
+            failures++;
+            report.AppendLine("FAIL exception appending at long-line tail, wrap=" + wrap + " " + ex);
+        } finally {
+            if (session != null) session.Dispose();
+            if (window != null) { window.Close(); LongLineBench.Idle(); }
         }
     }
 
@@ -658,6 +701,111 @@ internal static class LongLineWindowProbe {
         if (x > width) x = width;
         CharacterHit hit = row.GetCharacterHitFromDistance(x);
         return Math.Max(0, Math.Min(visual.VisualLength, hit.FirstCharacterIndex));
+    }
+
+    static void CheckDelimiterReveal(StringBuilder report, ref int failures) {
+        var editor = new SourceEditor { FontFamily=new FontFamily("Malgun Gothic"), FontSize=16 };
+        var view = editor.TextArea.TextView;
+        var window = new Window { Left=-20000, Top=0, Width=800, Height=500, ShowInTaskbar=false,
+            ShowActivated=false, WindowStartupLocation=WindowStartupLocation.Manual, Content=editor };
+        try {
+            using (var session = (LongLineWindow.Session)LongLineWindow.Attach(editor)) {
+                window.Show();
+                foreach (bool wrap in new[] { true, false }) {
+                    editor.WordWrap = wrap;
+                    foreach (string delimiter in new[] { "\n", "\r\n" }) {
+                        editor.Document = new TextDocument(new string('x', 20000) + delimiter + "following line");
+                        var line = editor.Document.GetLineByNumber(1);
+                        int start = line.EndOffset;
+                        // Put the caret on the following line first so selecting the break
+                        // cannot reveal the long line's tail via a caret move.
+                        editor.CaretOffset = start + delimiter.Length;
+                        editor.Select(start, delimiter.Length);
+                        editor.ScrollToVerticalOffset(0);
+                        editor.ScrollToHorizontalOffset(0);
+                        Pump(editor);
+                        bool foldedBefore = session.WindowEnd(1) < line.Length;
+                        bool handled = LongLineWindow.Reveal(editor, start, delimiter.Length);
+                        Pump(editor);
+                        var visual = view.GetVisualLine(1);
+                        bool shown = false;
+                        if (visual != null) {
+                            Point tail = visual.GetVisualPosition(visual.GetVisualColumn(line.Length), VisualYPosition.LineMiddle);
+                            double axis = wrap ? tail.Y - view.VerticalOffset : tail.X - view.HorizontalOffset;
+                            shown = axis >= -1 && axis <= (wrap ? view.ActualHeight : view.ActualWidth) + 1;
+                        }
+                        bool unchanged = editor.SelectionStart == start && editor.SelectionLength == delimiter.Length;
+                        Check(report, ref failures, "R4-25 delimiter reveal, wrap=" + wrap + ", length=" + delimiter.Length,
+                            foldedBefore && handled && shown && unchanged && session.WindowEnd(1) == line.Length,
+                            "folded_before=" + foldedBefore + ", handled=" + handled + ", on_screen=" + shown + ", selection_unchanged=" + unchanged);
+                    }
+                }
+            }
+        } finally { window.Close(); LongLineBench.Idle(); }
+    }
+
+    static void CheckSearchHighlightGeometry(string directory, StringBuilder report, ref int failures) {
+        var editor = new SourceEditor { FontFamily=new FontFamily("Malgun Gothic"), FontSize=16, WordWrap=true };
+        var view = editor.TextArea.TextView;
+        var window = new Window { Left=-20000, Top=0, Width=540, Height=230, ShowInTaskbar=false,
+            ShowActivated=false, WindowStartupLocation=WindowStartupLocation.Manual, Content=editor };
+        try {
+            const string rtl = "תא בגד את";
+            editor.Text = rtl;
+            window.Show();
+            Pump(editor);
+            var highlight = new SearchHighlight(editor);
+            int first = rtl.IndexOf('א'), last = rtl.LastIndexOf('א');
+            highlight.SetMatches(new MainWindow.SearchMap { Text=rtl }, new List<int> { first, last }, 1);
+            Rect a = highlight.GeometryAt(0), b = highlight.GeometryAt(1);
+            Check(report, ref failures, "S4-08 disjoint RTL matches",
+                highlight.GeometryCount == 2 && !a.IsEmpty && !b.IsEmpty && a.Left > b.Right + 2,
+                "rects=" + highlight.GeometryCount + ", first=" + a + ", second=" + b);
+            highlight.Clear();
+
+            const string token = "FINDME";
+            var table = new StringBuilder("| Left | Right |\n| --- | --- |\n| ");
+            for (int i = 0; i < 300; i++) table.Append("words ");
+            table.Append("| ").Append(token).Append(" |\n");
+            string source = table.ToString();
+            editor.Text = source;
+            int at = source.IndexOf(token, StringComparison.Ordinal);
+            foreach (bool basic in new[] { true, false }) {
+                var settings = new MarkdownLivePreview.Settings { FontSize=16, Family="Malgun Gothic", LinePercent=150,
+                    WordWrap=true, HideMarkers=basic, BaseDirectory=directory };
+                using (MarkdownLivePreview.Attach(editor, settings)) {
+                    Pump(editor);
+                    var visual = view.GetVisualLine(3);
+                    double bottom = view.VerticalOffset + view.ActualHeight;
+                    bool wouldClip = false;
+                    if (visual != null && HasTableRow(visual) && visual.TextLines.Count > 1 && bottom < visual.VisualTop + visual.Height) {
+                        var row = visual.GetTextLineByVisualYPosition(bottom);
+                        int endColumn = Math.Min(visual.VisualLength, visual.GetTextLineVisualStartColumn(row) + row.Length);
+                        wouldClip = visual.FirstDocumentLine.Offset + visual.GetRelativeOffset(endColumn) <= at;
+                    }
+                    Rect expected = editor.GetRectFromCharacterIndex(at);
+                    bool shown = !expected.IsEmpty && expected.Top >= 0 && expected.Bottom <= editor.ActualHeight
+                        && expected.Left >= 0 && expected.Left < editor.ActualWidth;
+                    highlight.SetMatches(new MainWindow.SearchMap { Text=source }, new List<int> { at }, token.Length);
+                    bool extras = HighlightStartsAt(highlight, expected);
+                    highlight.Clear();
+                    highlight.SourceStart = at;
+                    highlight.SourceLength = token.Length;
+                    highlight.Reposition();
+                    bool current = HighlightStartsAt(highlight, expected);
+                    Check(report, ref failures, "R4-05 clipped table right cell, basic=" + basic,
+                        wouldClip && shown && extras && current,
+                        "old_range_omits_match=" + wouldClip + ", cell_on_screen=" + shown + ", all_matches=" + extras + ", current_match=" + current);
+                    highlight.Clear();
+                }
+            }
+        } finally { window.Close(); LongLineBench.Idle(); }
+    }
+
+    static bool HighlightStartsAt(SearchHighlight highlight, Rect expected) {
+        Rect drawn = highlight.GeometryAt(0);
+        return !expected.IsEmpty && !drawn.IsEmpty && Math.Abs(drawn.Top - expected.Top) < 1
+            && Math.Abs(drawn.Left - expected.Left) < 1;
     }
 
     // Live preview on the same editor: the host attaches the preview first on a
@@ -1097,6 +1245,7 @@ public partial class MainWindow {
                 +", short_struts="+offStruts.ToString(CultureInfo.InvariantCulture)+", long_row="+offLong.ToString(CultureInfo.InvariantCulture));
 
             expected=FindLongLineNext(window,expected,"g txt find wrap off",report,ref failures);
+            VerifyHugeRegexReveal(window, expected, report, ref failures);
 
             // The real TXT -> live preview switch: the long-line session survives,
             // PreviewActivated hands the height to the preview, and the long-line strut
@@ -1145,6 +1294,7 @@ public partial class MainWindow {
                 "kept="+keptBasic+", attached="+window.LivePreviewAttached
                 +", line_height="+window.source.TextArea.TextView.LineHeight.ToString(CultureInfo.InvariantCulture)
                 +", short_row="+againShort.ToString(CultureInfo.InvariantCulture)+", short_struts="+againStruts.ToString(CultureInfo.InvariantCulture));
+            VerifyMarkdownSourceProtection(window, report, ref failures);
             window.SetText(window.source.Document.Text);
             PumpLongLineWindow(window);
         } catch (Exception ex) {
@@ -1159,6 +1309,83 @@ public partial class MainWindow {
             }
             try { if (File.Exists(file)) File.Delete(file); } catch (IOException) { }
         }
+    }
+
+    static void VerifyHugeRegexReveal(MainWindow window, string original, StringBuilder report, ref int failures) {
+        const int start = 25000, length = 100002, end = start + length;
+        window.SetText(new string('z', start) + "X" + new string('a', length - 2) + "Y" + new string('z', start));
+        PumpLongLineWindow(window);
+        if (window.searchHost.Visibility != Visibility.Visible) window.ToggleSearch(false);
+        window.matchRegex.IsChecked = true;
+        SetFoldQuery(window, "Xa+Y");
+        var editor = window.source;
+        var view = editor.TextArea.TextView;
+        var document = editor.Document;
+        var version = document.Version;
+        var line = document.GetLineByNumber(1);
+        var session = LongLineWindow.Find(editor);
+        for (int pass = 0; pass < 2; pass++) {
+            editor.ScrollToHorizontalOffset(0);
+            PumpLongLineWindow(window);
+            window.FindNext(pass != 0);
+            int immediateWidth = session == null ? -1 : session.WindowEnd(1) - session.WindowStart(1);
+            PumpLongLineWindow(window);
+            int anchor = editor.CaretOffset;
+            bool selected = editor.SelectionStart == start && editor.SelectionLength == length
+                && (anchor == start || anchor == end) && Object.ReferenceEquals(document.Version, version);
+            var visual = view.GetOrConstructVisualLine(line);
+            int folded = 0;
+            foreach (VisualLineElement element in visual.Elements)
+                if (element is LongLineWindow.HFoldElement) folded += element.DocumentLength;
+            int real = line.Length - folded;
+            bool edges = selected && LongLineWindow.IsRealOffset(editor, anchor == end ? end - 1 : start)
+                && !LongLineWindow.IsRealOffset(editor, anchor == end ? start : end - 1);
+            double x = selected ? visual.GetVisualPosition(visual.GetVisualColumn(anchor), VisualYPosition.LineMiddle).X - view.HorizontalOffset : double.NaN;
+            LongLineWindowProbe.Check(report, ref failures, "R2-02 huge regex " + (pass == 0 ? "next" : "previous"),
+                !editor.WordWrap && selected && edges && immediateWidth > 0 && immediateWidth <= LongLineWindow.MaxHorizontalWindowChars
+                    && real <= LongLineWindow.MaxHorizontalWindowChars && x >= -1 && x <= editor.ViewportWidth + 1,
+                "exact_selection=" + selected + ", bounded_edges=" + edges + ", immediate_width=" + immediateWidth
+                    + ", real_chars=" + real + ", anchor_x=" + x.ToString(CultureInfo.InvariantCulture));
+        }
+        window.CloseSearch();
+        window.matchRegex.IsChecked = false;
+        window.SetText(original);
+        PumpLongLineWindow(window);
+    }
+
+    static void VerifyMarkdownSourceProtection(MainWindow window, StringBuilder report, ref int failures) {
+        window.SetMode(true);
+        var editor = window.source;
+        var document = editor.Document;
+        var session = LongLineWindow.Find(editor);
+        window.loading = true; window.preview.IsChecked = true; window.loading = false;
+        window.SwitchSurface();
+        PumpLongLineWindow(window);
+        bool raw = window.editing && window.preview.IsChecked == true && !window.PlainText && !window.LivePreviewAttached;
+        bool wrapHeight = double.IsNaN(editor.TextArea.TextView.LineHeight) && TxtStruts(window, 1) == 1;
+        window.SetWrap(false);
+        PumpLongLineWindow(window);
+        var view = editor.TextArea.TextView;
+        var line = document.GetLineByNumber(4);
+        var visual = view.GetOrConstructVisualLine(line);
+        int folded = 0;
+        foreach (VisualLineElement element in visual.Elements)
+            if (element is LongLineWindow.HFoldElement) folded += element.DocumentLength;
+        bool sameSession = session != null && session.IsAttached && Object.ReferenceEquals(session, LongLineWindow.Find(window.source));
+        bool noWrapHeight = Math.Abs(view.LineHeight - window.fontSize * window.linePercent / 100) < 0.01 && TxtStruts(window, 1) == 0;
+        LongLineWindowProbe.Check(report, ref failures, "R2-01 Markdown Source View keeps protection",
+            raw && sameSession && Object.ReferenceEquals(document, window.source.Document) && wrapHeight && noWrapHeight
+                && folded > 0 && line.Length - folded <= LongLineWindow.MaxHorizontalWindowChars,
+            "raw=" + raw + ", same_session=" + sameSession + ", wrap_height=" + wrapHeight
+                + ", no_wrap_height=" + noWrapHeight + ", real_chars=" + (line.Length - folded));
+        window.loading = true; window.preview.IsChecked = false; window.loading = false;
+        window.SwitchSurface();
+        window.SetWrap(true);
+        PumpLongLineWindow(window);
+        LongLineWindowProbe.Check(report, ref failures, "R2-01 preview resumes height ownership",
+            window.LivePreviewAttached && session != null && Object.ReferenceEquals(session, LongLineWindow.Find(window.source))
+                && double.IsNaN(view.LineHeight) && TxtStruts(window, 1) == 0,
+            "preview=" + window.LivePreviewAttached + ", long_line_struts=" + TxtStruts(window, 1));
     }
 
     static void PumpLongLineWindow(MainWindow window) {

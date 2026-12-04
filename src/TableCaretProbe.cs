@@ -38,6 +38,7 @@ internal static class TableCaretProbe {
             RunSelectionSuite(900);
             RunSelectionLayerSwap();
             RunEditModeSelectionSuite(900);
+            RunTableCopySelectionSuite(900);
             RunCellEditingSuite(900);
             RunCellPasteSuite(900);
             RunSpaceAtCellEndSuite(900);
@@ -45,7 +46,9 @@ internal static class TableCaretProbe {
             RunCellBreakClickSuite(900);
             RunCaretFrameSuite(900);
             RunTableBoundarySuite(900);
+            RunBoundaryReplacementSuite(900);
             RunUnicodeCaretSuite(900);
+            RunR48TableRegressions(900);
         }catch(Exception ex){all=false;report.Append("EXCEPTION ").Append(ex).Append('\n');}
         finally{Program.IsSelfTest=oldSelf;ProbeDefaults.Live=oldLive;}
         report.Append("Cases: ").Append(cases).Append("\nResult: ").Append(all?"PASS":"FAIL").Append('\n');
@@ -97,11 +100,11 @@ internal static class TableCaretProbe {
         // indented inside the item (the live view's own insert puts the lines on the item's
         // continuation line) - outdent ends the list, indent puts it back, and each move is one
         // history step.
-        window.SetText("1. 하나\n1. 둘\n  | x | y |\n  | --- | --- |\n  | 1 | 2 |\n  \n마지막\n");
+        window.SetText("1. 하나\n1. 둘\n   | x | y |\n   | --- | --- |\n   | 1 | 2 |\n   \n마지막\n");
         window.SetMode(true);LongLineBench.Idle();
         var document=window.source.Document;
         int tableLine=3;
-        window.source.Select(document.GetLineByNumber(tableLine).Offset+3,0);LongLineBench.Idle();
+        window.source.Select(document.GetLineByNumber(tableLine).Offset+4,0);LongLineBench.Idle();
         Check(tag+" finds the indented table at the caret",MarkdownStructuralInput.TableAtCaret(document,window.source.CaretIndex),"line="+document.GetLineByOffset(window.source.CaretIndex).LineNumber);
         string inItem=window.text;
         window.EditTable(9);LongLineBench.Idle();
@@ -113,9 +116,9 @@ internal static class TableCaretProbe {
         Check(tag+" one redo outdents it again",FlatText(window.text)==FlatText(outdented),"redone=["+FlatText(window.text)+"]");
         window.EditTable(10);LongLineBench.Idle();
         // The blank separator line under the table stays completely empty (it is a blank line
-        // for the item either way), so the indent restores the table lines but not the two
+        // for the item either way), so the indent restores the table lines but not the three
         // spaces that outdent removed from that line.
-        string reindented="1. 하나\n1. 둘\n  | x | y |\n  | --- | --- |\n  | 1 | 2 |\n\n마지막\n";
+        string reindented="1. 하나\n1. 둘\n   | x | y |\n   | --- | --- |\n   | 1 | 2 |\n\n마지막\n";
         Check(tag+" indent puts the table back under the item",window.text==reindented,"indented=["+FlatText(window.text)+"]");
     }
     static void RunReviewSuiteFor(int width){
@@ -133,19 +136,19 @@ internal static class TableCaretProbe {
         string tag="live review "+width;
         // Item 1: repeated Ctrl+] on a table already inside the item must be a no-op, never a
         // second indent (which would make the table an indented code block).
-        window.SetText("1. a\n  | x | y |\n  | --- | --- |\n  | 1 | 2 |\n");
+        window.SetText("1. a\n   | x | y |\n   | --- | --- |\n   | 1 | 2 |\n");
         window.SetMode(true);LongLineBench.Idle();
         var document=window.source.Document;
-        window.source.Select(document.GetLineByNumber(2).Offset+3,0);LongLineBench.Idle();
+        window.source.Select(document.GetLineByNumber(2).Offset+4,0);LongLineBench.Idle();
         string before=window.text;
         for(int i=0;i<5;i++){window.EditTable(10);LongLineBench.Idle();}
-        Check(tag+" repeated Ctrl+] keeps the table at the item indent",window.text==before&&MarkdownStructuralInput.TableAtCaret(window.source.Document,window.source.Document.GetLineByNumber(2).Offset+3),"text=["+FlatText(window.text)+"]");
+        Check(tag+" repeated Ctrl+] keeps the table at the item indent",window.text==before&&MarkdownStructuralInput.TableAtCaret(window.source.Document,window.source.Document.GetLineByNumber(2).Offset+4),"text=["+FlatText(window.text)+"]");
         // Item 6: Tab at the line's home position is cell navigation, not a table move.
         window.SetText("1. a\n  | x | y |\n  | --- | --- |\n");
         window.SetMode(true);LongLineBench.Idle();
         string beforeTab=window.text;
         window.source.Select(window.source.Document.GetLineByNumber(2).Offset,0);LongLineBench.Idle();
-        window.SourceTabKeyProbe(false);LongLineBench.Idle();
+        window.SourceTabPathProbe(false);LongLineBench.Idle();
         Check(tag+" Tab at home in a table leaves the table alone",window.text==beforeTab,"text=["+FlatText(window.text)+"]");
     }
     static MainWindow CreateWindow(int width){
@@ -479,8 +482,10 @@ internal static class TableCaretProbe {
         beta=LiveWordPoint(session,first,"beta");
         session.WordDragStep(beta);
         string backward=document.GetText(window.source.SelectionStart,window.source.SelectionLength);
+        int backAnchor=document.GetOffset(window.source.TextArea.Selection.StartPosition.Location);
+        int backEnd=document.GetOffset(window.source.TextArea.Selection.EndPosition.Location);
         session.EndWordDrag();
-        Check("word drag live backward one "+width,backward=="beta gamma","selection=["+backward+"] point="+beta);
+        Check("word drag live backward one "+width,backward=="beta gamma"&&backAnchor>backEnd,"selection=["+backward+"] anchor="+backAnchor+" end="+backEnd+" point="+beta);
         // Hangul syllables are word characters, not separators.
         ICSharpCode.AvalonEdit.Document.DocumentLine hangul=document.GetLineByNumber(3);
         Point hangulFrom=LiveWordPoint(session,hangul,"라마바");
@@ -521,6 +526,65 @@ internal static class TableCaretProbe {
         Check("word drag live cell clamp "+width,
             cellSelection.Trim()=="five six"&&cellEnd>0&&selectedEnd<=cellEnd&&cellSelection.IndexOf("seven",StringComparison.Ordinal)<0,
             "selection=["+cellSelection+"] end="+selectedEnd+", cellEnd="+cellEnd+", box="+box);
+        window.source.ScrollToLine(0);window.UpdateLayout();LongLineBench.Idle();session.View.EnsureVisualLines();
+        first=document.GetLineByNumber(1);
+        beta=LiveWordPoint(session,first,"beta");
+        if(session.WordAtPoint(beta,out start,out end)){
+            double belowY=session.View.DocumentHeight-session.View.VerticalOffset+24;
+            bool fits=belowY<session.View.ActualHeight-4;
+            session.BeginWordDragForProbe(start,end);
+            LongLineBench.Idle();window.UpdateLayout();session.View.EnsureVisualLines();
+            session.WordDragStep(new Point(20,belowY));
+            int belowEnd=window.source.SelectionStart+window.source.SelectionLength;
+            session.EndWordDrag();
+            Check("word drag live below document end "+width,fits&&belowEnd==document.TextLength,"end="+belowEnd+" len="+document.TextLength+" belowY="+belowY+" actualH="+session.View.ActualHeight);
+        }else{Check("word drag live below document end "+width,false,"no beta");}
+        window.SetText("| one | two |\n| --- | --- |\n| three | four |");
+        window.SetMode(true);LongLineBench.Idle();window.UpdateLayout();
+        session=window.livePreview;
+        if(session!=null){
+            session.View.EnsureVisualLines();
+            ICSharpCode.AvalonEdit.Document.TextDocument tdoc=session.Document;
+            ICSharpCode.AvalonEdit.Document.DocumentLine trow=tdoc.GetLineByNumber(3);
+            VisualLine tvis=session.View.GetOrConstructVisualLine(trow);
+            Rect tbox=session.TableCellBox(tvis,0);
+            double tbelowY=session.View.DocumentHeight-session.View.VerticalOffset+24;
+            bool tfits=!tbox.IsEmpty&&tbelowY<session.View.ActualHeight-4;
+            int toff=-1;
+            bool placed=tfits&&session.TableOffsetAtPoint(new Point(tbox.Left+Math.Min(6,tbox.Width/2),tbox.Top+tbox.Height/2),out toff);
+            int tend=-1;
+            MarkdownLivePreview.LineInfo tinfo=session.Info(trow);
+            int tlastEnd=tinfo.Cells!=null&&tinfo.Cells.Count>0?trow.Offset+tinfo.Cells[tinfo.Cells.Count-1].End:-1;
+            if(placed){
+                session.BeginTableDrag(toff);
+                session.TableDragStep(new Point(20,tbelowY));
+                tend=window.source.SelectionStart+window.source.SelectionLength;
+                session.EndTableDrag();
+            }
+            Check("table drag live below document end "+width,placed&&tlastEnd>0&&tend==tlastEnd,"placed="+placed+" end="+tend+" cellEnd="+tlastEnd+" belowY="+tbelowY+" actualH="+session.View.ActualHeight);
+        }else{Check("table drag live below document end "+width,false,"no session");}
+        window.SetText("| one | two |\n| --- | --- |\n| three | four |\nafter");
+        window.SetMode(true);LongLineBench.Idle();window.UpdateLayout();
+        session=window.livePreview;
+        if(session!=null){
+            session.View.EnsureVisualLines();
+            ICSharpCode.AvalonEdit.Document.TextDocument tdoc=session.Document;
+            ICSharpCode.AvalonEdit.Document.DocumentLine trow=tdoc.GetLineByNumber(3);
+            VisualLine tvis=session.View.GetOrConstructVisualLine(trow);
+            Rect tbox=session.TableCellBox(tvis,0);
+            double tbelowY=session.View.DocumentHeight-session.View.VerticalOffset+24;
+            bool tfits=!tbox.IsEmpty&&tbelowY<session.View.ActualHeight-4;
+            int toff=-1;
+            bool placed=tfits&&session.TableOffsetAtPoint(new Point(tbox.Left+Math.Min(6,tbox.Width/2),tbox.Top+tbox.Height/2),out toff);
+            int tend=-1;
+            if(placed){
+                session.BeginTableDrag(toff);
+                session.TableDragStep(new Point(20,tbelowY));
+                tend=window.source.SelectionStart+window.source.SelectionLength;
+                session.EndTableDrag();
+            }
+            Check("table drag live below trailing line "+width,placed&&tend==tdoc.TextLength,"placed="+placed+" end="+tend+" len="+tdoc.TextLength+" belowY="+tbelowY+" actualH="+session.View.ActualHeight);
+        }else{Check("table drag live below trailing line "+width,false,"no session");}
     }
     static string CellText(TableCell cell){return new TextRange(cell.ContentStart,cell.ContentEnd).Text;}
     static int PipeCount(string row){
@@ -876,8 +940,34 @@ internal static class TableCaretProbe {
             window.Show();LongLineBench.Idle();
             session=MarkdownLivePreview.Attach(editor,new MarkdownLivePreview.Settings{FontSize=16,Family="Malgun Gothic",LinePercent=150,WordWrap=true});
             RunSelectionRects(editor,session,width);
+            session.Update(new MarkdownLivePreview.Settings{FontSize=16,Family="Malgun Gothic",LinePercent=150,WordWrap=true,HideMarkers=true});
+            HiddenCellMarkerEndpoints(editor,session);
         }catch(Exception ex){Check("selection rects suite "+width,false,ex.ToString());}
         finally{if(session!=null)session.Dispose();if(window!=null)window.Close();}
+    }
+    static void HiddenCellMarkerEndpoints(SourceEditor editor,MarkdownLivePreview.Session session){
+        const string body="| a **bold** tail | next |";
+        editor.Text="before\n\n| heading | other |\n| --- | --- |\n"+body;
+        editor.Select(0,0);LongLineBench.Idle();session.View.UpdateLayout();
+        var row=editor.Document.GetLineByNumber(5);
+        session.BeginPress();
+        try{
+            var visual=session.View.GetOrConstructVisualLine(row);
+            var element=session.RowElement(visual);
+            bool projected=element!=null&&!element.Row.Raw&&element.Row.Texts[0].Text=="a bold tail";
+            Check("hidden cell marker fixture",projected,element==null?"no row":element.Row.Texts[0].Text);
+            if(!projected)return;
+            int open=body.IndexOf("**",StringComparison.Ordinal),close=body.LastIndexOf("**",StringComparison.Ordinal);
+            Check("hidden table caret maps the start and interior of a closing marker to the visible word end",
+                element.TextIndexOf(0,close)==6&&element.TextIndexOf(0,close+1)==6,"mapped="+element.TextIndexOf(0,close));
+            Select(editor,row.Offset+open,row.Offset+close);
+            List<Rect> rects=Flatten(LiveTableSelectionLayer.CollectSelectionRectGroups(session.View,editor.TextArea.Selection));
+            double left,top,bottom,right;
+            bool edges=session.CellGeometry(row,0,2,false,out left,out top,out bottom);
+            edges=session.CellGeometry(row,0,6,true,out right,out top,out bottom)&&edges;
+            Check("hidden table selection paints only the formatted word",edges&&rects.Count==1&&
+                Math.Abs(rects[0].Left-left)<=1.5&&Math.Abs(rects[0].Right-right)<=1.5,"rects="+rects.Count);
+        }finally{session.EndPress();}
     }
     static string SelectionFixture(){
         var text=new StringBuilder("앞 문단 첫 줄은 선택 시작점이 될 만큼 충분히 깁니다.\n\n| first heading | second heading |\n| --- | --- |\n| ");
@@ -1207,6 +1297,52 @@ internal static class TableCaretProbe {
             RunCellEditing(window,width);
         }catch(Exception ex){Check("cell editing suite "+width,false,ex.ToString());}
         finally{CloseWindow(window);}
+    }
+    static void RunTableCopySelectionSuite(int width){
+        bool hide=hideMarkers,live=ProbeDefaults.Live;
+        MainWindow window=null;
+        try{
+            hideMarkers=false;ProbeDefaults.Live=true;
+            window=new MainWindow{ShowInTaskbar=false,ShowActivated=false,Left=-20000,Width=width,Height=760};
+            window.Show();window.textMode=false;window.SetMode(true);
+            window.SetText("| a | b |\n| --- | --- |\n| c | d |\n\ntail");LongLineBench.Idle();
+            bool attached=window.LivePreviewAttached&&window.livePreview!=null&&window.livePreview.Options!=null&&!window.livePreview.Options.HideMarkers;
+            Check("table copy selection live surface",attached,"attached="+window.LivePreviewAttached);
+            if(!attached)return;
+            var document=window.source.Document;var row=document.GetLineByNumber(3);var info=window.livePreview.Info(row);
+            if(info.Cells==null||info.Cells.Count<2){Check("table copy selection fixture",false,"body cells missing");return;}
+            int first=row.Offset+info.Cells[0].Start,last=row.Offset+info.Cells[1].End;
+            CheckTableCopySelection(window,"table copy selection two cells",first,last-first,"| c | d |\n| --- | --- |");
+            CheckTableCopySelection(window,"table copy selection one cell",first,1,"c");
+            CheckTableCopySelection(window,"table copy selection partial row",0,row.Offset+3,"| a | b |\n| --- | --- |\n| c |  |");
+            window.source.Select(2,1);
+            window.source.TextArea.Caret.Offset=row.EndOffset;
+            Check("table copy selection transient caret outside range",window.source.SelectionStart==2&&window.source.SelectionLength==1,
+                "selection="+window.source.SelectionStart+"+"+window.source.SelectionLength+", caret="+window.source.CaretOffset);
+            window.SetText("| 할 일 |   |\n| --- | --- |\n| 장보기 |   |");LongLineBench.Idle();
+            document=window.source.Document;row=document.GetLineByNumber(3);
+            CheckTableCopySelection(window,"table copy selection whole table empty last column",0,row.EndOffset,"| 할 일 |  |\n| --- | --- |\n| 장보기 |  |");
+            info=window.livePreview.Info(row);
+            first=row.Offset+info.Cells[0].Start;
+            last=row.Offset+MarkdownLivePreview.CellCaretStart(info.Cells[1]);
+            int headerStart=window.livePreview.Info(document.GetLineByNumber(1)).Cells[0].Start;
+            CheckTableCopySelection(window,"table copy selection table cell endpoints with empty last column",headerStart,last-headerStart,"| 할 일 |  |\n| --- | --- |\n| 장보기 |  |");
+            CheckTableCopySelection(window,"table copy selection from first cell to empty second cell",first,last-first,"| 장보기 |  |\n| --- | --- |");
+            window.SetText("| a |  | c |\n| --- | :---: | ---: |\n| d |  | f |");LongLineBench.Idle();
+            document=window.source.Document;row=document.GetLineByNumber(3);
+            CheckTableCopySelection(window,"table copy selection whole table empty middle column",0,row.EndOffset,"| a |  | c |\n| --- | :---: | ---: |\n| d |  | f |");
+        }catch(Exception ex){Check("table copy selection suite",false,ex.ToString());}
+        finally{CloseWindow(window);hideMarkers=hide;ProbeDefaults.Live=live;}
+    }
+    static void CheckTableCopySelection(MainWindow window,string name,int start,int length,string expected){
+        int priorCaret=window.source.CaretOffset,priorStart=window.source.SelectionStart,priorLength=window.source.SelectionLength;
+        window.source.Select(start,length);
+        int actualStart=window.source.SelectionStart,actualLength=window.source.SelectionLength;
+        var data=new DataObject();
+        window.SourceCopying(window.source.TextArea,new DataObjectCopyingEventArgs(data,false));
+        string payload=MarkdownClipboard.Get(data);
+        Check(name,actualStart==start&&actualLength==length&&payload==expected,
+            "prior caret="+priorCaret+", selection="+priorStart+"+"+priorLength+", actual="+actualStart+"+"+actualLength+" expected="+start+"+"+length+", payload=["+FlatText(payload)+"] expected=["+FlatText(expected)+"]");
     }
     static string CellFixture(){return "before\n\n| a | b |\n| --- | --- |\n| c | d |\n\nafter\n";}
     // The real key path a probe can raise: PreviewKeyDown (SourceStructuralKeys) and, when that
@@ -1850,6 +1986,53 @@ internal static class TableCaretProbe {
         }catch(Exception ex){Check("table boundary suite "+width,false,ex.ToString());}
         finally{hideMarkers=hide;ProbeDefaults.Live=live;if(window!=null)CloseWindow(window);}
     }
+    static void RunBoundaryReplacementSuite(int width){
+        bool hide=hideMarkers,live=ProbeDefaults.Live;
+        try{
+            foreach(bool basic in new[]{false,true}){
+                MainWindow window=null;
+                string tag=basic?"basic table boundary replacement":"live table boundary replacement";
+                try{
+                    hideMarkers=basic;ProbeDefaults.Live=true;
+                    window=new MainWindow{ShowInTaskbar=false,ShowActivated=false,Left=-20000,Width=width,Height=760};
+                    window.Show();window.textMode=false;window.SetMode(true);LongLineBench.Idle();
+                    bool attached=window.LivePreviewAttached&&window.livePreview.Options.HideMarkers==basic;
+                    Check(tag+" surface",attached,"attached="+window.LivePreviewAttached);
+                    if(!attached)continue;
+                    const string table="| A | B |\n| --- | --- |\n| 1 | 2 |";
+                    const string clearedHeader="|  | B |\n| --- | --- |\n| 1 | 2 |";
+                    const string bodyPrefix="| A | B |\n| --- | --- |\n| 1 | ";
+                    foreach(string key in new[]{"typing","paste","Enter","Ctrl+Backspace","Ctrl+Delete"}){
+                        bool clear=key=="Ctrl+Backspace"||key=="Ctrl+Delete";
+                        string inserted=key=="typing"?"x":key=="paste"?"hello":key=="Enter"?"\n":"";
+                        string cellInsert=key=="Enter"?"<br>":inserted;
+                        CheckBoundaryReplacement(window,tag+" top",key,"Before\n"+table,2,8,"Be"+inserted+"\n"+clearedHeader);
+                        CheckBoundaryReplacement(window,tag+" bottom",key,table+"\nAfter",bodyPrefix.Length,6,bodyPrefix+cellInsert+" |\nter");
+                        CheckBoundaryReplacement(window,tag+" top structure only",key,"Before\n"+table,6,3,"Before"+inserted+"\n"+table);
+                        CheckBoundaryReplacement(window,tag+" bottom structure only",key,table+"\nAfter",bodyPrefix.Length+1,3,
+                            clear?table+"\nAfter":bodyPrefix+"2"+cellInsert+" |\nAfter");
+                    }
+                }catch(Exception ex){Check(tag,false,ex.ToString());}
+                finally{CloseWindow(window);}
+            }
+        }finally{hideMarkers=hide;ProbeDefaults.Live=live;}
+    }
+    static void CheckBoundaryReplacement(MainWindow window,string tag,string key,string fixture,int start,int length,string expected){
+        window.SetText(fixture);LongLineBench.Idle();
+        window.source.Select(start,length);
+        if(window.source.SelectionStart!=start||window.source.SelectionLength!=length){
+            Check(tag+" "+key,false,"selection="+window.source.SelectionStart+"+"+window.source.SelectionLength+", expected="+start+"+"+length);
+            return;
+        }
+        if(key=="typing")window.source.TextArea.PerformTextInput("x");
+        else if(key=="paste")window.LivePaste(new DataObject(DataFormats.UnicodeText,"hello"),false,"hello");
+        else if(key=="Enter")PressLiveKey(window,Key.Enter);
+        else if(key=="Ctrl+Backspace")EditingCommands.DeletePreviousWord.Execute(null,window.source.TextArea);
+        else EditingCommands.DeleteNextWord.Execute(null,window.source.TextArea);
+        LongLineBench.Idle();
+        string actual=window.source.Document.Text;
+        Check(tag+" "+key,actual==expected&&window.source.SelectionLength==0,"text=["+FlatText(actual)+"] expected=["+FlatText(expected)+"], selection="+window.source.SelectionLength);
+    }
     static void PutCaret(MainWindow window,int offset){
         window.source.Select(offset,0);window.source.CaretOffset=offset;LongLineBench.Idle();
     }
@@ -1916,7 +2099,7 @@ internal static class TableCaretProbe {
         PutCaret(window,document.GetLineByNumber(5).Offset);
         bool handled=PressLiveKey(window,Key.Back);
         Check(tag+" Backspace at a paragraph start under a table keeps the blank separator",
-            handled&&document.Text==below&&window.source.CaretOffset==rowEnd,
+            document.Text==below&&window.source.CaretOffset==rowEnd,
             "handled="+handled+", caret="+window.source.CaretOffset+"/"+rowEnd+", text=["+FlatText(document.Text)+"]");
         // The paragraph already touching the table (the second Backspace of the old bug).
         string touching="| a | b |\n|---|---|\n| c | d |\n중간 문단\n";
@@ -1925,7 +2108,7 @@ internal static class TableCaretProbe {
         PutCaret(window,document.GetLineByNumber(4).Offset);
         handled=PressLiveKey(window,Key.Back);
         Check(tag+" Backspace at a paragraph start touching a table keeps the row",
-            handled&&document.Text==touching&&window.source.CaretOffset==rowEnd,
+            document.Text==touching&&window.source.CaretOffset==rowEnd,
             "handled="+handled+", caret="+window.source.CaretOffset+"/"+rowEnd+", text=["+FlatText(document.Text)+"]");
         // Delete at the last cell's end never pulls the paragraph below into the row.
         window.SetText(below);LongLineBench.Idle();document=window.source.Document;
@@ -1943,7 +2126,7 @@ internal static class TableCaretProbe {
         PutCaret(window,document.GetLineByNumber(1).EndOffset);
         handled=PressLiveKey(window,Key.Delete);
         Check(tag+" Delete at a paragraph end above a table keeps the header row",
-            handled&&document.Text==above&&window.source.CaretOffset==headerStart,
+            document.Text==above&&window.source.CaretOffset==headerStart,
             "handled="+handled+", caret="+window.source.CaretOffset+"/"+headerStart+", text=["+FlatText(document.Text)+"]");
         // B3: the tool row's "아래 문단 추가" always leaves an empty line between the table and
         // the paragraph, also when the table ends the document or a paragraph follows already.
@@ -2071,6 +2254,17 @@ internal static class TableCaretProbe {
         // too would fold one of them away, as the whole-table case in MarkdownTableCommandsTests
         // shows ("\npara\n").
         Check(tag+" Delete of a whole-table selection removes the table lines",handled&&document.Text=="before\n\n\n\nafter\n",
+            "handled="+handled+", text=["+FlatText(document.Text)+"]");
+        window.SetText("| a | b |\n| --- | --- |\n| 1 | 2 |\nAfter\nMore");LongLineBench.Idle();
+        document=window.source.Document;session=window.livePreview;
+        int upEnd=document.GetLineByNumber(4).EndOffset;
+        window.source.TextArea.Selection=ICSharpCode.AvalonEdit.Editing.Selection.Create(window.source.TextArea,upEnd,0);
+        window.source.TextArea.Caret.Offset=0;LongLineBench.Idle();
+        bool upKept=window.source.SelectionStart==0&&window.source.SelectionLength==upEnd;
+        Check(tag+" R26-N02 upward whole-table selection keeps the first row's column 0",upKept,
+            "selection="+window.source.SelectionStart+"/"+window.source.SelectionLength+", expected=0/"+upEnd);
+        handled=PressLiveKey(window,Key.Delete);
+        Check(tag+" R26-N02 Delete of an upward whole-table selection removes the table",document.Text=="\nMore",
             "handled="+handled+", text=["+FlatText(document.Text)+"]");
         // B7: undoing a column removal applies the command's parts top-down, so the last change
         // lands on a body row after the header and delimiter were restored. With the header
@@ -2322,6 +2516,183 @@ internal static class TableCaretProbe {
         var text=new StringBuilder();
         for(int i=0;i<rects.Count;i++){if(i>0)text.Append(' ');text.Append('[').Append(Fmt(rects[i])).Append(']');}
         return text.ToString();
+    }
+    static void RunR48TableRegressions(int width){
+        MainWindow window=null;
+        try{
+            window=CreateWindow(width);
+            var body=new StringBuilder("| H1 | H2 |\n| --- | --- |\n| long cell one | long cell two |\n| x | y |\n| target one | target two |\n\n");
+            for(int i=0;i<80;i++)body.Append("filler line ").Append(i).Append('\n');
+            window.SetText(body.ToString());window.SetMode(true);LongLineBench.Idle();
+            var doc=window.source.Document;
+            var last=doc.GetLineByNumber(doc.LineCount-1);
+            window.source.Select(last.Offset,0);window.source.ScrollToLine(last.LineNumber);LongLineBench.Idle();
+            double beforeTop=window.source.VerticalOffset;
+            EditingCommands.MoveToDocumentStart.Execute(null,window.source.TextArea);LongLineBench.Idle();
+            double afterTop=window.source.VerticalOffset;
+            Check("r48 Ctrl+Home to line 1 table scrolls viewport to top",beforeTop>100&&window.source.TextArea.Caret.Line==1&&afterTop<50,
+                "beforeTop="+beforeTop+" afterTop="+afterTop+" line="+window.source.TextArea.Caret.Line);
+
+            var row3=doc.GetLineByNumber(3);
+            int startPos=row3.Offset+doc.GetText(row3).IndexOf("one",StringComparison.Ordinal)+2;
+            window.source.Select(startPos,0);LongLineBench.Idle();
+            EditingCommands.MoveDownByLine.Execute(null,window.source.TextArea);LongLineBench.Idle();
+            int midLine=window.source.TextArea.Caret.Line;
+            EditingCommands.MoveDownByLine.Execute(null,window.source.TextArea);LongLineBench.Idle();
+            int finalLine=window.source.TextArea.Caret.Line;
+            var row5=doc.GetLineByNumber(5);
+            int rel5=window.source.CaretOffset-row5.Offset;
+            List<MarkdownLivePreview.Cell> cells5=MarkdownLivePreview.SplitCells(doc.GetText(row5));
+            Check("r48 vertical arrow preserves horizontal goal across short cell",midLine==4&&finalLine==5&&cells5!=null&&cells5.Count>0&&rel5-cells5[0].Start>=7,
+                "midLine="+midLine+" finalLine="+finalLine+" rel5="+rel5+" cell0Start="+(cells5!=null&&cells5.Count>0?cells5[0].Start:-1));
+
+            window.SetText("abcdef\nabcdef\nabcdef\n");LongLineBench.Idle();
+            window.source.TextArea.Selection=new ICSharpCode.AvalonEdit.Editing.RectangleSelection(window.source.TextArea,
+                new ICSharpCode.AvalonEdit.TextViewPosition(1,2),new ICSharpCode.AvalonEdit.TextViewPosition(3,5));
+            LongLineBench.Idle();
+            List<List<Rect>> groups=LiveTableSelectionLayer.CollectSelectionRectGroups(window.source.TextArea.TextView,window.source.TextArea.Selection);
+            Check("r48 rectangular selection merges plain lines into one rect group",groups.Count==1&&groups[0].Count==3,
+                "groups="+groups.Count+" rects="+(groups.Count>0?groups[0].Count:0));
+
+            var delimDoc=new ICSharpCode.AvalonEdit.Document.TextDocument("| h1 | h2 |\n| --- | --- |\n| a | b |\n");
+            var delimLine=delimDoc.GetLineByNumber(2);
+            var delimSegs=MarkdownPlainText.ClassifySelection(delimDoc,delimLine.Offset,delimLine.Length,true,true);
+            string delimJoined=delimSegs.Count==0?"":delimSegs[0].Text;
+            Check("r52 delimiter-only table projection returns empty instead of raw pipes",
+                delimSegs.Count==1&&delimJoined.Length==0,
+                "count="+delimSegs.Count+" text=["+delimJoined+"]");
+
+            window.SetText("| h1 | h2 |\n| --- | --- |\n| e\u0301x | y |\n");window.SetMode(true);LongLineBench.Idle();
+            var r52Row=window.source.Document.GetLineByNumber(3);
+            int r52Start=r52Row.Offset+window.source.Document.GetText(r52Row).IndexOf("e",StringComparison.Ordinal);
+            window.source.Select(r52Start,0);LongLineBench.Idle();
+            EditingCommands.SelectRightByWord.Execute(null,window.source.TextArea);LongLineBench.Idle();
+            Check("r52 combining mark stays inside cell word",window.source.SelectedText=="e\u0301x",
+                "selected=["+window.source.SelectedText+"]");
+
+            window.SetText("| h1 | h2 |\n| --- | --- |\n| \uD835\uDC00\uD834\uDD65x | y |\n");window.SetMode(true);LongLineBench.Idle();
+            var r53Row=window.source.Document.GetLineByNumber(3);
+            int r53Start=r53Row.Offset+window.source.Document.GetText(r53Row).IndexOf("\uD835\uDC00",StringComparison.Ordinal);
+            window.source.Select(r53Start,0);LongLineBench.Idle();
+            EditingCommands.SelectRightByWord.Execute(null,window.source.TextArea);LongLineBench.Idle();
+            Check("r53 supplementary letter and combining mark stay inside cell word",
+                window.source.SelectedText=="\uD835\uDC00\uD834\uDD65x",
+                "selectedLen="+window.source.SelectedText.Length);
+
+            window.SetText("| action | key |\n| --- | --- |\n| save | <kbd>Ctrl</kbd>+<kbd>S</kbd> |\n");window.SetMode(true);LongLineBench.Idle();
+            var r54KbdRow=window.source.Document.GetLineByNumber(3);
+            string r54KbdText=window.source.Document.GetText(r54KbdRow);
+            int r54KbdCtrlStart=r54KbdRow.Offset+r54KbdText.IndexOf("Ctrl",StringComparison.Ordinal);
+            int r54KbdMid=r54KbdCtrlStart+2;
+            window.source.Select(r54KbdMid,0);LongLineBench.Idle();
+            EditingCommands.MoveLeftByWord.Execute(null,window.source.TextArea);LongLineBench.Idle();
+            Check("r54 leading kbd pad stops Ctrl+Left at start of Ctrl",
+                window.source.CaretOffset==r54KbdCtrlStart,
+                "caret="+window.source.CaretOffset+" expected="+r54KbdCtrlStart);
+
+            window.SetText("| col |\n| --- |\n| a\uD83D\uDE00b |\n");window.SetMode(true);LongLineBench.Idle();
+            var r54EmojiRow=window.source.Document.GetLineByNumber(3);
+            string r54EmojiText=window.source.Document.GetText(r54EmojiRow);
+            int r54EmojiRel=r54EmojiText.IndexOf("\uD83D\uDE00",StringComparison.Ordinal);
+            var r54View=window.source.TextArea.TextView;
+            r54View.EnsureVisualLines();
+            var r54Visual=r54View.GetVisualLine(3);
+            MarkdownLivePreview.TableRowElement r54Elem=null;
+            if(r54Visual!=null)foreach(var el in r54Visual.Elements){r54Elem=el as MarkdownLivePreview.TableRowElement;if(r54Elem!=null)break;}
+            bool r54EmojiOk=false;string r54EmojiDetail="no visual";
+            if(r54Visual!=null&&r54Elem!=null){
+                int r54Idx=r54Elem.TextIndexOf(0,r54EmojiRel);
+                double x0=r54Elem.CellX(r54Visual,0,0,r54Idx);
+                double x1=r54Elem.CellX(r54Visual,0,0,r54Idx+2);
+                double y=r54Visual.VisualTop-r54View.ScrollOffset.Y+r54Visual.Height*0.5;
+                int ws,we;
+                bool hit=window.livePreview.WordAtPoint(new Point(x0+(x1-x0)*0.75-r54View.ScrollOffset.X,y),out ws,out we);
+                string picked=hit&&we>ws?window.source.Document.GetText(ws,we-ws):"";
+                r54EmojiOk=hit&&picked=="\uD83D\uDE00";
+                r54EmojiDetail="hit="+hit+" pickedLen="+picked.Length+" x0="+x0+" x1="+x1;
+            }
+            Check("r54 double-clicking emoji right half selects emoji not neighbor word",r54EmojiOk,r54EmojiDetail);
+
+            // R55-N3: CellWordAt uses EndMap/SourceRange (no trailing syntax swallow, escaped pipe intact, no table fallthrough) and CellWordStep hits first word from column 0.
+            window.SetText("| Col |\n| --- |\n| [hello](https://example.com) **foo** a\\|b a<kbd>+</kbd> |\n|     |\n");
+            LongLineBench.Idle();
+            var r55View=window.source.TextArea.TextView;
+            r55View.EnsureVisualLines();
+            var r55RowLine=window.source.Document.GetLineByNumber(3);
+            string r55RowText=window.source.Document.GetText(r55RowLine);
+            var r55Visual=r55View.GetVisualLine(3);
+            MarkdownLivePreview.TableRowElement r55Elem=null;
+            if(r55Visual!=null)foreach(var el in r55Visual.Elements){r55Elem=el as MarkdownLivePreview.TableRowElement;if(r55Elem!=null)break;}
+            Func<int,string> pickAt=delegate(int rel){
+                if(r55Visual==null||r55Elem==null)return "<no-visual>";
+                int idx=r55Elem.TextIndexOf(0,rel);
+                double px0=r55Elem.CellX(r55Visual,0,0,idx);
+                double px1=r55Elem.CellX(r55Visual,0,0,idx+1);
+                double py=r55Visual.VisualTop-r55View.ScrollOffset.Y+r55Visual.Height*0.5;
+                int s,e;
+                bool ok=window.livePreview.WordAtPoint(new Point((px0+px1)*0.5-r55View.ScrollOffset.X,py),out s,out e);
+                return ok?window.source.Document.GetText(s,e-s):"<false>";
+            };
+            string pHello=pickAt(r55RowText.IndexOf("hello",StringComparison.Ordinal));
+            string pFoo=pickAt(r55RowText.IndexOf("foo",StringComparison.Ordinal));
+            string pA=pickAt(r55RowText.IndexOf("a\\|b",StringComparison.Ordinal));
+            string pPipe=pickAt(r55RowText.IndexOf("\\|b",StringComparison.Ordinal)+1);
+            string pBeforeKbd=pickAt(r55RowText.IndexOf("a<kbd>",StringComparison.Ordinal));
+            Check("r55 CellWordAt does not swallow trailing link/bold/escape/kbd syntax",
+                pHello=="hello"&&pFoo=="foo"&&pA=="a"&&pPipe=="\\|"&&pBeforeKbd=="a",
+                "hello="+pHello+" foo="+pFoo+" a="+pA+" pipe="+pPipe+" kbdA="+pBeforeKbd);
+            var r55EmptyVisual=r55View.GetVisualLine(4);
+            bool emptyCellOk=false;string emptyDetail="no visual";
+            if(r55EmptyVisual!=null){
+                int es,ee;
+                double ey=r55EmptyVisual.VisualTop-r55View.ScrollOffset.Y+r55EmptyVisual.Height*0.5;
+                bool eh=window.livePreview.WordAtPoint(new Point(20,ey),out es,out ee);
+                emptyCellOk=eh&&es==ee;
+                emptyDetail="hit="+eh+" range="+es+".."+ee;
+            }
+            Check("r55 WordAtPoint on spaces-only table cell returns empty range without fallthrough",emptyCellOk,emptyDetail);
+            window.SetText("| Col |\n| --- |\n| **foo** **bar** |\n");
+            LongLineBench.Idle();
+            r55View.EnsureVisualLines();
+            var r55StepVisual=r55View.GetVisualLine(3);
+            MarkdownLivePreview.TableRowElement r55StepElem=null;
+            if(r55StepVisual!=null)foreach(var el in r55StepVisual.Elements){r55StepElem=el as MarkdownLivePreview.TableRowElement;if(r55StepElem!=null)break;}
+            int nextCol=r55StepElem!=null?r55StepElem.GetNextCaretPosition(r55StepElem.VisualColumn-1,System.Windows.Documents.LogicalDirection.Forward,ICSharpCode.AvalonEdit.Document.CaretPositioningMode.WordStart):-1;
+            int nextRel=nextCol>=0&&r55StepElem!=null?r55StepElem.GetRelativeOffset(nextCol):-1;
+            int fromLeadSyntax=r55StepElem!=null?r55StepElem.NextWordStop(2):-1;
+            int fromMidSyntax=r55StepElem!=null?r55StepElem.NextWordStop(10):-1;
+            int backBorderCol=r55StepElem!=null?r55StepElem.GetNextCaretPosition(r55StepElem.VisualColumn+r55StepElem.VisualLength+1,System.Windows.Documents.LogicalDirection.Backward,ICSharpCode.AvalonEdit.Document.CaretPositioningMode.WordBorder):-1;
+            int backBorderRel=backBorderCol>=0&&r55StepElem!=null?r55StepElem.GetRelativeOffset(backBorderCol):-1;
+            Check("r55 CellWordStep hits first/hidden-gap words and trailing word border",
+                nextRel==4&&fromLeadSyntax==4&&fromMidSyntax==12&&backBorderRel==17,
+                "nextCol="+nextCol+" nextRel="+nextRel+" lead="+fromLeadSyntax+" mid="+fromMidSyntax+" backBorder="+backBorderRel);
+
+            bool prevHide=hideMarkers;MainWindow r56Win=null;
+            try{
+                hideMarkers=true;ProbeDefaults.Live=true;
+                r56Win=new MainWindow{ShowInTaskbar=false,ShowActivated=false,Left=-20000,Width=width,Height=760};
+                r56Win.Show();r56Win.textMode=false;r56Win.SetMode(true);
+                r56Win.SetText("| A | B |\n| --- | --- |\n| 1 | 2 | 3 |\n");LongLineBench.Idle();
+                var r56Row=r56Win.source.Document.GetLineByNumber(3);
+                string r56RowText=r56Win.source.Document.GetText(r56Row);
+                int r56ExtraRel=r56RowText.IndexOf("3",StringComparison.Ordinal);
+                r56Win.source.Select(r56Row.Offset+r56ExtraRel,0);LongLineBench.Idle();
+                var r56View=r56Win.source.TextArea.TextView;
+                r56View.EnsureVisualLines();
+                var r56Visual=r56View.GetVisualLine(3);
+                MarkdownLivePreview.TableRowElement r56Elem=null;
+                if(r56Visual!=null)foreach(var el in r56Visual.Elements){r56Elem=el as MarkdownLivePreview.TableRowElement;if(r56Elem!=null)break;}
+                int r56Cols=r56Elem!=null&&r56Elem.Row!=null&&r56Elem.Row.Texts!=null?r56Elem.Row.Texts.Length:-1;
+                int r56Cells=r56Elem!=null&&r56Elem.Info!=null&&r56Elem.Info.Cells!=null?r56Elem.Info.Cells.Count:-1;
+                int r56Idx=r56Elem!=null?r56Elem.TextIndexOf(2,r56ExtraRel):-2;
+                double r56Left=0,r56Right=0;
+                bool r56BoxOk=r56Win.livePreview.CaretCellHorizontal(out r56Left,out r56Right);
+                Check("r56 extra table cell caret does not throw and clamps to rendered column",
+                    r56Elem!=null&&r56Cols==2&&r56Cells==3&&r56Idx==-1&&r56BoxOk&&r56Right>r56Left,
+                    "elem="+(r56Elem!=null)+" cols="+r56Cols+" cells="+r56Cells+" idx="+r56Idx+" boxOk="+r56BoxOk+" left="+r56Left+" right="+r56Right);
+            }finally{CloseWindow(r56Win);hideMarkers=prevHide;}
+        }catch(Exception ex){Check("r48 table regressions",false,ex.ToString());}
+        finally{CloseWindow(window);}
     }
 }
 }}

@@ -125,6 +125,23 @@ static class HtmlTableProbe {
         string pass = Path.Combine(folder, "html-table-probe-PASS.txt");
         string fail = Path.Combine(folder, "html-table-probe-FAIL.txt");
         report.Append("# HtmlTableProbe\n\n- Timestamp: ").Append(DateTime.Now.ToString("o", CultureInfo.InvariantCulture)).Append('\n');
+        Check("fb18r15-linesig-extra-gt", HtmlTableModel.TableCloseScanner.LineSignature("  data-arrow=\"->\"") != HtmlTableModel.TableCloseScanner.LineSignature("  data-arrow=\"->\">"), "multiline tag close");
+        Check("fb18r15-linesig-script-delim", HtmlTableModel.TableCloseScanner.LineSignature("</scriptx>") != HtmlTableModel.TableCloseScanner.LineSignature("</script>"), "closing rawtext tag delim");
+        Check("fb18r15-linesig-quote-gt-order", HtmlTableModel.TableCloseScanner.LineSignature("x>\"\"") != HtmlTableModel.TableCloseScanner.LineSignature("x\">\""), "quote vs gt order");
+        Check("fb18r15-linesig-comment-overlap", HtmlTableModel.TableCloseScanner.LineSignature("<!-->") != HtmlTableModel.TableCloseScanner.LineSignature("<!--x>"), "comment close overlap");
+        Check("fb18r15-linesig-comment-3vs4-dash", HtmlTableModel.TableCloseScanner.LineSignature("<!--->") != HtmlTableModel.TableCloseScanner.LineSignature("<!---->"), "comment 3 vs 4 dashes");
+        Check("fb18r16-linesig-gt-trailing-nonspace",
+            HtmlTableModel.TableCloseScanner.LineSignature(">x") != HtmlTableModel.TableCloseScanner.LineSignature(">") &&
+            HtmlTableModel.TableCloseScanner.LineSignature(">   ") == HtmlTableModel.TableCloseScanner.LineSignature(">") &&
+            HtmlTableModel.TableCloseScanner.LineSignature("</table><!-- c -->") == HtmlTableModel.TableCloseScanner.LineSignature("</table><!-- d -->") &&
+            HtmlTableModel.TableCloseScanner.LineSignature("</table><!-- c -->x") != HtmlTableModel.TableCloseScanner.LineSignature("</table><!-- c -->") &&
+            HtmlTableModel.TableCloseScanner.LineSignature("<td>a</td>") == HtmlTableModel.TableCloseScanner.LineSignature("<td>b</td>"),
+            "trailing non-space after > distinguishes invalid close tail");
+        Check("fb18r15-tokenizer-selfclosing-quote",
+            HtmlTableModel.FindCloseLine(new string[] { "<table>", "<tr><td><script /\"\">a</td></tr>", "</table>" }, 0) < 0 &&
+            HtmlTableModel.FindCloseLine(new string[] { "<table>", "<tr><td><script />a</td></tr>", "</table>" }, 0) == 2 &&
+            HtmlTableModel.FindCloseLine(new string[] { "<table>", "<tr><td><script/", ">a</td></tr>", "</table>" }, 0) < 0,
+            "self-closing resets on quote and line end");
         int exit = 0;
         Stopwatch total = Stopwatch.StartNew();
         try {
@@ -180,6 +197,11 @@ static class HtmlTableProbe {
             !HtmlTableModel.IsTableOpener("    <table>") &&
             !HtmlTableModel.IsTableOpener("\t<table>") &&
             !HtmlTableModel.IsTableOpener("<tablex>"), null);
+        HtmlTableModel slashAttr = HtmlTableModel.Parse("<table><tr><td align=center/>x</td></tr></table>");
+        Check("r52 unquoted attribute trailing slash",
+            slashAttr != null && slashAttr.Rows.Length == 1 && slashAttr.Rows[0].Cells.Length == 1 &&
+            slashAttr.Rows[0].Cells[0].Align == HtmlTableAlign.Center,
+            slashAttr == null ? "null" : "align=" + slashAttr.Rows[0].Cells[0].Align);
 
         string sample =
             "<table>\n" +
@@ -226,6 +248,47 @@ static class HtmlTableProbe {
                 r2c0.Col == 1 && r2c0.Align == HtmlTableAlign.Right && PlainRuns(r2c0.Runs) == "R1",
                 "col=" + r2c0.Col + " align=" + r2c0.Align);
         }
+
+        // R42-06: block elements inside td/th keep line boundaries without leading or trailing breaks.
+        string blockSample =
+            "<table><tr>" +
+            "<td><p>First</p><p>Second</p></td>" +
+            "<td><p>Only</p></td>" +
+            "<td><ul><li>One</li><li>Two</li></ul></td>" +
+            "<td><p>Trim </p> \n <p> Next</p></td>" +
+            "</tr></table>";
+        HtmlTableVisibleMap blockMap;
+        HtmlTableModel bm = HtmlTableModel.Parse(blockSample);
+        bool bmVis = HtmlTableModel.ParseVisible(blockSample, 0, out blockMap);
+        Check("R42-06 block tags inside table cells keep line breaks",
+            bm != null && bmVis && blockMap != null && bm.Rows.Length == 1 && bm.Rows[0].Cells.Length == 4 &&
+            PlainRuns(bm.Rows[0].Cells[0].Runs) == "First\nSecond" &&
+            PlainRuns(bm.Rows[0].Cells[1].Runs) == "Only" &&
+            PlainRuns(bm.Rows[0].Cells[2].Runs) == "One\nTwo" &&
+            PlainRuns(bm.Rows[0].Cells[3].Runs) == "Trim\nNext",
+            bm == null ? "null" : PlainRuns(bm.Rows[0].Cells[0].Runs) + " | " + PlainRuns(bm.Rows[0].Cells[1].Runs) + " | " + PlainRuns(bm.Rows[0].Cells[2].Runs) + " | " + PlainRuns(bm.Rows[0].Cells[3].Runs));
+
+        // R43-08: explicit <br> after </p> keeps the blank line in model and visible map.
+        const string pBrSample = "<table><tr><td><p>First</p><br>Second</td></tr></table>";
+        HtmlTableVisibleMap pBrMap;
+        HtmlTableModel pBrModel = HtmlTableModel.Parse(pBrSample);
+        bool pBrVis = HtmlTableModel.ParseVisible(pBrSample, 0, out pBrMap);
+        Check("R43-08 p followed by br keeps blank line inside table cell",
+            pBrModel != null && pBrVis && pBrMap != null && pBrModel.Rows.Length == 1 && pBrModel.Rows[0].Cells.Length == 1 &&
+            PlainRuns(pBrModel.Rows[0].Cells[0].Runs) == "First\n\nSecond" && pBrMap.Text == "First\n\nSecond",
+            pBrModel == null ? "null" : PlainRuns(pBrModel.Rows[0].Cells[0].Runs).Replace("\n", "\\n") + " / " + (pBrMap == null ? "null" : pBrMap.Text.Replace("\n", "\\n")));
+
+        const string unclosedTdCap1 = "<table><tr><td>first<caption>Cap<tr><td>second</table>";
+        const string unclosedTdCap2 = "<table><tr><td>first</td><caption>Cap<td>second</table>";
+        HtmlTableModel utc1 = HtmlTableModel.Parse(unclosedTdCap1);
+        HtmlTableModel utc2 = HtmlTableModel.Parse(unclosedTdCap2);
+        Check("fb18r7-sol2 caption closes open td and row uniformly",
+            utc1 != null && utc1.Caption != null && PlainRuns(utc1.Caption) == "Cap" &&
+            utc1.Rows.Length == 2 && PlainRuns(utc1.Rows[0].Cells[0].Runs) == "first" && PlainRuns(utc1.Rows[1].Cells[0].Runs) == "second" &&
+            utc2 != null && utc2.Caption != null && PlainRuns(utc2.Caption) == "Cap" &&
+            utc2.Rows.Length == 2 && PlainRuns(utc2.Rows[0].Cells[0].Runs) == "first" && PlainRuns(utc2.Rows[1].Cells[0].Runs) == "second",
+            "utc1=" + (utc1 == null ? "null" : utc1.Rows.Length + "/" + PlainRuns(utc1.Caption)) +
+            " utc2=" + (utc2 == null ? "null" : utc2.Rows.Length + "/" + PlainRuns(utc2.Caption)));
 
         Check("parse nested table -> null",
             HtmlTableModel.Parse("<table><tr><td><table><tr><td>x</td></tr></table></td></tr></table>") == null, null);
@@ -1076,6 +1139,37 @@ static class HtmlTableProbe {
             Check("S#13-render: HtmlTableInvalidate walks past commented </table> to <table> opener",
                 walksDelta >= 5,
                 "walks+" + walksDelta);
+        }
+
+        // R43-02: typing a quoted attribute inside an HTML table one char at a time recovers HtmlTable > 0 on closing quote.
+        const string quoteTable = "<table>\n<tr>\n<td colspan=>A</td>\n<td>B</td>\n</tr>\n</table>\n";
+        using (Env env = Open(quoteTable, false, false, 900)) {
+            Caret(env, 3, 1);
+            Pump(env);
+            DocumentLine tdLine = env.Editor.Document.GetLineByNumber(3);
+            int eqPos = tdLine.Offset + "<td colspan=".Length;
+            bool beforeOk = env.Session.Info(env.Editor.Document.GetLineByNumber(4)).Before.HtmlTable > 0;
+            env.Editor.Document.Insert(eqPos, "\"");
+            Pump(env);
+            bool brokenDuring = env.Session.Info(env.Editor.Document.GetLineByNumber(4)).Before.HtmlTable == 0;
+            env.Editor.Document.Insert(eqPos + 1, "2\"");
+            Pump(env);
+            bool recoveredLive = env.Session.Info(env.Editor.Document.GetLineByNumber(4)).Before.HtmlTable > 0;
+            Check("R43-02 live HtmlTable recovers after typing quoted attribute",
+                beforeOk && brokenDuring && recoveredLive,
+                "before=" + beforeOk + " broken=" + brokenDuring + " recovered=" + recoveredLive);
+        }
+        {
+            var detDoc = new TextDocument(quoteTable);
+            bool detBefore = MarkdownLivePreview.BlockAt(detDoc, detDoc.GetLineByNumber(4), false, 100).Before.HtmlTable > 0;
+            int eqPos = detDoc.GetLineByNumber(3).Offset + "<td colspan=".Length;
+            detDoc.Insert(eqPos, "\"");
+            bool detBroken = MarkdownLivePreview.BlockAt(detDoc, detDoc.GetLineByNumber(4), false, 100).Before.HtmlTable == 0;
+            detDoc.Insert(eqPos + 1, "2\"");
+            bool detRecovered = MarkdownLivePreview.BlockAt(detDoc, detDoc.GetLineByNumber(4), false, 100).Before.HtmlTable > 0;
+            Check("R43-02 detached BlockCache HtmlTable recovers after typing quoted attribute",
+                detBefore && detBroken && detRecovered,
+                "before=" + detBefore + " broken=" + detBroken + " recovered=" + detRecovered);
         }
     }
 

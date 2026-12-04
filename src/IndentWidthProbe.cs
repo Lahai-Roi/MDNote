@@ -194,8 +194,13 @@ static class IndentWidthProbe {
             Check(key + " list items keep their own indent rule", listTabs == 0, "tab elements on list lines=" + listTabs);
             MarkdownLivePreview.LineInfo code = env.Session.Info(env.Editor.Document.GetLineByNumber(LineCode));
             int codeTabs = CountElements(env, LineCode, true), codeMarkers = CountElements(env, LineCode, false);
-            Check(key + " fenced code line keeps its native tab", code.Code && code.TabIndentEnd == 0 && codeTabs == 0 && codeMarkers == 0,
-                "code=" + code.Code + " tabEnd=" + code.TabIndentEnd + " tabs=" + codeTabs + " markers=" + codeMarkers);
+            double codeLeadX = XAt(env, LineCode, 0);
+            CaretTo(env, LineCode, 0); double codeLeadCaretX = XAt(env, LineCode, 0);
+            CaretTo(env, LineEnd, 0);
+            double codeLead = MarkdownLivePreview.CodeLeadWidth(fontSize / 16);
+            Check(key + " fenced code line keeps its native tab and code lead",
+                code.Code && code.TabIndentEnd == 0 && codeTabs == 0 && codeMarkers == 1 && Near(codeLeadX - start, codeLead) && Near(codeLeadCaretX - start, codeLead),
+                "code=" + code.Code + " tabEnd=" + code.TabIndentEnd + " tabs=" + codeTabs + " markers=" + codeMarkers + " lead=" + N(codeLeadX - start) + "/" + N(codeLeadCaretX - start) + " want " + N(codeLead));
             // The caret line: the live view reveals its source (raw stops), the basic view keeps it formatted.
             CaretTo(env, LineD, 1); double dRaw = TextX(env, LineD);
             CaretTo(env, LineE, 2); double eRaw = TextX(env, LineE);

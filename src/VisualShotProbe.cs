@@ -341,12 +341,49 @@ public partial class MainWindow {
                 saw=true;
                 try{
                     VisualShotSettle(dialog);
+                    VisualShotCheckShortcutFonts(window,dialog,baseName+"-collapsed",failures);
+                    VisualShotShoot(dialog,dir,baseName+"-collapsed",1.0,null,"shortcut settings dialog with all categories collapsed, "+theme+" theme","group2 shortcut settings dialog",false,checks,failures,entries);
+                    captured++;
+                    var shortcutDialog=dialog as ShortcutDialog;
+                    if(shortcutDialog==null||!shortcutDialog.ToggleGroup(ShortcutGroup.File))failures.Add(baseName+": could not expand the 파일 category");
+                    VisualShotSettle(dialog);
+                    VisualShotCheckShortcutFonts(window,dialog,baseName,failures);
                     foreach(double scale in VisualShotScales){
                         string name=baseName+(scale==1.0?"":"-150");
                         string description="F1-F12 shortcut settings dialog, "+theme+" theme, opened from the 단축키 top menu";
                         VisualShotShoot(dialog,dir,name,scale,null,description,"group2 shortcut settings dialog",false,checks,failures,entries);
                         captured++;
                     }
+                    // Second picture: the row being worked on (keyboard focus on 저장's primary key) shows its band and clear/default buttons.
+                    var focusKey=VisualShotFindNamed(dialog,"저장 — 주 단축키");
+                    DependencyObject hoveredHost=null;
+                    if(focusKey==null)failures.Add(baseName+"-row: the 저장 primary key cell was not found");
+                    else{
+                        // The hidden desktop never activates the dialog, so keyboard focus cannot move: hover the row instead.
+                        DependencyObject host=focusKey;
+                        while(host!=null&&!(host is Border&&((Border)host).Child is Grid))host=System.Windows.Media.VisualTreeHelper.GetParent(host);
+                        if(host!=null){
+                            hoveredHost=host;
+                            ((UIElement)host).RaiseEvent(new System.Windows.Input.MouseEventArgs(System.Windows.Input.Mouse.PrimaryDevice,0){RoutedEvent=System.Windows.Input.Mouse.MouseEnterEvent});
+                        }else failures.Add(baseName+"-row: the 저장 row host was not found");
+                        VisualShotSettle(dialog);
+                        VisualShotShoot(dialog,dir,baseName+"-row",1.0,null,"shortcut dialog with the 저장 row focused, "+theme+" theme","group2 shortcut settings dialog",false,checks,failures,entries);
+                        captured++;
+                    }
+                    if(hoveredHost!=null)((UIElement)hoveredHost).RaiseEvent(new System.Windows.Input.MouseEventArgs(System.Windows.Input.Mouse.PrimaryDevice,0){RoutedEvent=System.Windows.Input.Mouse.MouseLeaveEvent});
+                    if(shortcutDialog==null||!shortcutDialog.ProbeSelectRow("저장"))failures.Add(baseName+"-selected: the 저장 row was not found");
+                    else{
+                        VisualShotSettle(dialog);
+                        VisualShotShoot(dialog,dir,baseName+"-selected",1.0,null,"shortcut dialog with the 저장 row selected, "+theme+" theme","group2 shortcut settings dialog",false,checks,failures,entries);
+                        captured++;
+                        shortcutDialog.ProbeSelectRow(null);
+                        VisualShotSettle(dialog);
+                    }
+                    dialog.MaxWidth=Math.Max(dialog.MaxWidth,980);
+                    dialog.Width=980;
+                    VisualShotSettle(dialog);
+                    VisualShotShoot(dialog,dir,baseName+"-wide",1.0,null,"shortcut settings dialog widened to 980 px with 파일 expanded, "+theme+" theme","group2 shortcut settings dialog",false,checks,failures,entries);
+                    captured++;
                 }catch(Exception error){
                     failures.Add(baseName+": "+VisualShotError(error));
                 }
@@ -362,6 +399,42 @@ public partial class MainWindow {
         }finally{
             if(window!=null)window.Close();
         }
+    }
+
+    static void VisualShotCheckShortcutFonts(Window owner,Window dialog,string label,List<string> failures){
+        if(dialog==null)return;
+        string expected=dialog.FontFamily==null?"":dialog.FontFamily.Source;
+        string ownerFont=owner==null||owner.FontFamily==null?"":owner.FontFamily.Source;
+        if(expected.Length==0||!String.Equals(expected,ownerFont,StringComparison.OrdinalIgnoreCase)){
+            failures.Add(label+": dialog FontFamily is ["+expected+"], expected owner ["+ownerFont+"]");
+        }
+        int mismatches=0;
+        VisualShotCheckTextBlockFonts(dialog,expected,label,failures,ref mismatches);
+    }
+
+    static void VisualShotCheckTextBlockFonts(DependencyObject root,string expected,string label,List<string> failures,ref int mismatches){
+        if(root==null||mismatches>=5)return;
+        var block=root as TextBlock;
+        if(block!=null){
+            string actual=block.FontFamily==null?"":block.FontFamily.Source;
+            if(!String.Equals(actual,expected,StringComparison.OrdinalIgnoreCase)){
+                string sample=block.Text??"";
+                if(sample.Length>24)sample=sample.Substring(0,24)+"…";
+                failures.Add(label+": TextBlock ["+sample+"] FontFamily is ["+actual+"], expected ["+expected+"]");
+                mismatches++;
+            }
+        }
+        int count=VisualTreeHelper.GetChildrenCount(root);
+        for(int i=0;i<count;i++)VisualShotCheckTextBlockFonts(VisualTreeHelper.GetChild(root,i),expected,label,failures,ref mismatches);
+    }
+
+    static UIElement VisualShotFindNamed(DependencyObject root,string prefix){
+        if(root==null)return null;
+        var element=root as UIElement;
+        if(element!=null){string name=System.Windows.Automation.AutomationProperties.GetName(element);if(name!=null&&name.StartsWith(prefix,StringComparison.Ordinal))return element;}
+        int count=System.Windows.Media.VisualTreeHelper.GetChildrenCount(root);
+        for(int i=0;i<count;i++){var found=VisualShotFindNamed(System.Windows.Media.VisualTreeHelper.GetChild(root,i),prefix);if(found!=null)return found;}
+        return null;
     }
 
     static void VisualShotOverflowShots(string dir,string fixture,bool dark,StringBuilder checks,List<string> failures,List<VisualShotEntry> entries){

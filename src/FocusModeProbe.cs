@@ -39,10 +39,29 @@ static class FocusModeProbe {
             Progress("blocks");
             var document=new TextDocument(Fixture);
             for(int i=0;i<Expected.GetLength(0);i++){
-                int start,end;FocusBlocks.Find(document,Expected[i,0],null,false,out start,out end);
+                int start,end;FocusBlocks.Find(document,Expected[i,0],false,out start,out end);
                 Check("a raw "+CaseNames[i]+" (line "+Expected[i,0]+")",start==Expected[i,1]&&end==Expected[i,2],"block="+start+"-"+end+" expected="+Expected[i,1]+"-"+Expected[i,2]);
             }
             SharedBlockCases(null);
+            SharedFocusRanges();
+            var malformed=new TextDocument("prose\n| a | b |\n|:-- :-:|\n-\n  child\n1.\n  child");
+            int blockStart,blockEnd;
+            FocusBlocks.Find(malformed,2,false,out blockStart,out blockEnd);
+            Check("malformed table delimiter stays in prose",blockStart==1,"start="+blockStart);
+            Check("bare list markers are not list items",FocusBlocks.KindOf(FocusBlocks.Kind(malformed,malformed.GetLineByNumber(4)))==FocusBlocks.Plain&&FocusBlocks.KindOf(FocusBlocks.Kind(malformed,malformed.GetLineByNumber(6)))==FocusBlocks.Plain,null);
+            var definition=new TextDocument("[ref]: https://example.com\n---\n[^1]: note\n===");
+            FocusBlocks.Find(definition,2,false,out blockStart,out blockEnd);
+            bool dashSeparate=blockStart==2&&blockEnd==2;
+            FocusBlocks.Find(definition,4,false,out blockStart,out blockEnd);
+            Check("definitions do not form setext headings",dashSeparate&&blockStart==4&&blockEnd==4,null);
+            var adjCode=new TextDocument("```js\na\n```\n```py\nb\n```\n$$\nx\n$$");
+            int s1,e1,s2,e2,s3,e3;
+            FocusBlocks.Find(adjCode,2,false,out s1,out e1);
+            FocusBlocks.Find(adjCode,5,false,out s2,out e2);
+            FocusBlocks.Find(adjCode,8,false,out s3,out e3);
+            Check("R41-05 adjacent fenced code and math blocks stay separate",
+                s1==1&&e1==3&&s2==4&&e2==6&&s3==7&&e3==9,
+                "b1="+s1+"-"+e1+" b2="+s2+"-"+e2+" b3="+s3+"-"+e3);
             Prefs(dir);
             string file=Path.Combine(dir,"focusmode-fixture.md");File.WriteAllText(file,Fixture,new UTF8Encoding(false));
             window=OpenWindow(file);
@@ -58,7 +77,7 @@ static class FocusModeProbe {
                     // The basic view folds a closing fence away, and its caret guard moves a caret
                     // set there to the next line; the block must then be that line's block.
                     int at=editor.TextArea.Caret.Line,wantStart=Expected[i,1],wantEnd=Expected[i,2];
-                    if(at!=Expected[i,0])FocusBlocks.Find(editor.Document,at,null,false,out wantStart,out wantEnd);
+                    if(at!=Expected[i,0])FocusBlocks.Find(editor.Document,at,false,out wantStart,out wantEnd);
                     Check("a "+mode+" "+CaseNames[i]+" (line "+Expected[i,0]+")",surface.BlockStart==wantStart&&surface.BlockEnd==wantEnd,"block="+surface.BlockStart+"-"+surface.BlockEnd+" caretLine="+at+(at!=Expected[i,0]?" (caret moved by the view; expected "+wantStart+"-"+wantEnd+")":""));
                 }
                 MoveCaret(editor,3);editor.TextArea.Caret.Offset=editor.Document.GetLineByNumber(3).EndOffset;Pump();
@@ -141,6 +160,9 @@ static class FocusModeProbe {
             string plainFile=Path.Combine(dir,"focusmode-plain.txt");File.WriteAllText(plainFile,body.ToString(),new UTF8Encoding(false));
             plainWindow=OpenWindow(plainFile);
             GutterClipAll(plainWindow,plainWindow.FocusProbeEditor,"text",dir,true);
+            window.SetModeRestoring(true,true);Pump();
+            ThemeDimLayer(window,"Source");ThemeDimLayer(plainWindow,"TXT");
+            OversizedParagraph(plainWindow,body.ToString());
         }catch(Exception ex){Check("exception",false,ex.ToString());}
         finally{
             foreach(MainWindow open in new[]{window,longWindow,plainWindow})if(open!=null){try{Discard(open);open.Close();}catch(Exception ex){Check("close",false,ex.Message);}}
@@ -152,6 +174,42 @@ static class FocusModeProbe {
         File.WriteAllText(all?passPath:failPath,report.ToString(),new UTF8Encoding(false));
         Progress("done");
         return all?0:1;
+    }
+    static void OversizedParagraph(MainWindow window,string restore){
+        Progress("oversized-paragraph");
+        string longLine=new String('x',3*1024*1024);
+        var raw=new TextDocument("first\n> "+longLine+"\nlast\n");
+        int start,end;
+        int kind=FocusBlocks.Find(raw,2,false,out start,out end);
+        Check("r2-14 oversized raw line is plain, not a truncated Markdown block",kind==FocusBlocks.Plain&&start==1&&end==3,"signature="+kind+" block="+start+"-"+end);
+
+        var editor=window.FocusProbeEditor;
+        try{
+            editor.Document.Text="first\n"+longLine+"\nlast\n";Pump();
+            MoveCaret(editor,2);
+            window.FocusProbeSetLevel(1,false,false);Pump();
+            var surface=MainWindow.FocusSurfaceOf(editor);
+            int before=surface.BlockComputes;
+            // The old per-key signature scanned the entire line and changed when it found this far pipe.
+            editor.Document.Insert(editor.Document.GetLineByNumber(2).EndOffset,"|");Pump();
+            Check("r2-14 oversized edited line keeps its paragraph without recomputing",surface.BlockComputes==before&&surface.BlockStart==1&&surface.BlockEnd==3,
+                "extra="+(surface.BlockComputes-before)+" block="+surface.BlockStart+"-"+surface.BlockEnd);
+        }finally{window.FocusProbeSetLevel(0,false,false);editor.Document.Text=restore;Pump();}
+    }
+    static void ThemeDimLayer(MainWindow window,string mode){
+        Call(window,"SetDark",false);window.FocusProbeSetLevel(2,false,false);
+        var editor=window.FocusProbeEditor;editor.ScrollToVerticalOffset(0);MoveCaret(editor,2);
+        window.UpdateLayout();Pump();
+        var surface=MainWindow.FocusSurfaceOf(editor);
+        if(surface==null){Check("BH-14 "+mode+" focus surface exists",false,"");return;}
+        int before=surface.Redraws;
+        try{
+            Call(window,"SetDark",true);window.UpdateLayout();Pump();Pump();
+            var layer=typeof(MainWindow.FocusSurface).GetField("layer",Members).GetValue(surface);
+            var page=((SolidColorBrush)window.Resources["Paper"]).Color;
+            var brush=layer==null?null:layer.GetType().GetField("brush",Members).GetValue(layer) as SolidColorBrush;
+            Check("BH-14 "+mode+" theme alone redraws the dim layer",editor.GuardedSelectionClear==null&&surface.Redraws>before&&surface.DimmedRectangles>0&&brush!=null&&brush.Color.R==page.R&&brush.Color.G==page.G&&brush.Color.B==page.B,"redraws="+before+"->"+surface.Redraws+", brush="+brush);
+        }finally{window.FocusProbeSetLevel(0,false,false);Call(window,"SetDark",false);Pump();}
     }
     // Typewriter cases that follow the caret row after something other than a key: a window resize
     // (the middle moved) and a "#heading" link jump (a programmatic caret move), then a mouse-style
@@ -556,6 +614,29 @@ static class FocusModeProbe {
         foreach(MethodInfo method in typeof(MainWindow).GetMethods(Members))if(method.Name==name&&method.GetParameters().Length==args.Length)return method.Invoke(window,args);
         throw new MissingMethodException("MainWindow",name);
     }
+    static void SharedFocusRanges(){
+        FocusRange("heading ends lazy quote","> # 제목\n본문",1,1,1);
+        FocusRange("definition ends lazy quote","> 문단\n[id]: url",1,1,1);
+        FocusRange("HTML heading ends prose","앞 문단\n<h2>제목</h2>\n뒤 문단",2,2,2);
+        FocusRange("list heading keeps its item range","- # 제목\n  본문",1,1,2);
+        FocusRange("ordered list rejects under-indented continuation","10. 항목\n 다음",1,1,1);
+        FocusRange("ordered list accepts continuation at body column","10. 항목\n    다음",1,1,2);
+        FocusRange("continuation uses shared tab width","10. 항목\n \t다음",2,1,2);
+        var quotedHeading=new TextDocument("    > # heading");
+        Check("indented quoted heading is classified as a quote",FocusBlocks.KindOf(FocusBlocks.Kind(quotedHeading,quotedHeading.GetLineByNumber(1)))==FocusBlocks.Quote,null);
+        FocusRange("HTML pre opener stays with body","before\n<pre>\ncode\n</pre>\nafter",2,2,4);
+        FocusRange("HTML pre body stays with tags","before\n<pre>\ncode\n</pre>\nafter",3,2,4);
+        FocusRange("HTML pre closer stays with body","before\n<pre>\ncode\n</pre>\nafter",4,2,4);
+        FocusRange("single-line math separates prose","before\n$$x$$\nafter",2,2,2);
+        FocusRange("prose stops before single-line math","before\n$$x$$\nafter",1,1,1);
+        const string nested="- item 0\n- item 1\n  - sub 1\n    child continuation\n  parent continuation\n- item 2";
+        FocusRange("parent continuation crosses nested item",nested,5,2,5);
+        FocusRange("child continuation stays in nested item",nested,4,3,4);
+    }
+    static void FocusRange(string name,string text,int line,int first,int last){
+        int start,end;FocusBlocks.Find(new TextDocument(text),line,false,out start,out end);
+        Check(name,start==first&&end==last,"block="+start+"-"+end);
+    }
     static void SharedBlockCases(MainWindow window){
         string[] names={"front matter with ```","<pre> with ```","<table> with ```","$$ math with ```","inline ```foo``` code span"};
         string[] docs={
@@ -566,16 +647,16 @@ static class FocusModeProbe {
             "paragraph\n```foo```\n\n# Real\n"
         };
         int[] innerLine={4,3,4,3,2};
-        int[] innerStart={1,2,1,1,1};
-        int[] innerEnd={5,3,6,4,2};
+        int[] innerStart={1,1,1,1,1};
+        int[] innerEnd={5,4,6,4,2};
         int[] realLine={7,6,8,6,4};
         if(window==null){
             for(int i=0;i<docs.Length;i++){
                 var doc=new TextDocument(docs[i]);
                 int start,end;
-                FocusBlocks.Find(doc,innerLine[i],null,false,out start,out end);
+                FocusBlocks.Find(doc,innerLine[i],false,out start,out end);
                 Check("r11 raw inner "+names[i],start==innerStart[i]&&end==innerEnd[i],"block="+start+"-"+end+" expected="+innerStart[i]+"-"+innerEnd[i]);
-                FocusBlocks.Find(doc,realLine[i],null,false,out start,out end);
+                FocusBlocks.Find(doc,realLine[i],false,out start,out end);
                 Check("r11 raw real "+names[i],start==realLine[i]&&end==realLine[i],"block="+start+"-"+end+" expected="+realLine[i]+"-"+realLine[i]);
             }
             return;

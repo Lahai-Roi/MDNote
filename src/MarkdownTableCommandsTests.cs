@@ -338,10 +338,21 @@ internal static class MarkdownTableCommandsTests {
     static Func<TextDocument, int, string> BasicParseCheck() {
         return delegate(TextDocument document, int caret) {
             FlowDocument parsed = Markdown.Parse(document.Text, 16, "Malgun Gothic", System.Windows.Media.Brushes.Black, false, "");
-            int tables = 0;
-            foreach (Block block in parsed.Blocks) if (block is Table) tables++;
+            int tables = CountTables(parsed.Blocks);
             return "tables=" + tables.ToString(CultureInfo.InvariantCulture);
         };
+    }
+
+    static int CountTables(BlockCollection blocks) {
+        int tables = 0;
+        foreach (Block block in blocks) {
+            if (block is Table) tables++;
+            var list = block as List;
+            if (list != null) foreach (ListItem item in list.ListItems) tables += CountTables(item.Blocks);
+            var section = block as Section;
+            if (section != null) tables += CountTables(section.Blocks);
+        }
+        return tables;
     }
 
     // Markdown.Cells feeds the basic view's table columns. Under GFM, only an odd backslash run
@@ -794,8 +805,38 @@ internal static class MarkdownTableCommandsTests {
         };
     }
 
+    static Func<TextDocument, int, CommandResult> BoundaryReplace(int length, string insert) {
+        return delegate(TextDocument document, int caret) {
+            return MarkdownTableCommands.ReplaceBoundarySelection(document, caret, length, insert);
+        };
+    }
+
     static List<TableCase> BuildCases() {
         List<TableCase> cases = new List<TableCase>();
+        const string boundaryHeader = "| A | B |\n| --- | --- |\n";
+        const string boundaryBody = "| 1 | 2 |";
+        Add(cases, "replace from paragraph into header inserts in paragraph",
+            "Be‸fore\n" + boundaryHeader + boundaryBody,
+            "Bex‸\n|  | B |\n| --- | --- |\n" + boundaryBody, BoundaryReplace(8, "x"));
+        Add(cases, "replace from paragraph into header keeps CRLF on Enter",
+            "Be‸fore\r\n" + (boundaryHeader + boundaryBody).Replace("\n", "\r\n"),
+            "Be\r\n‸\r\n|  | B |\r\n| --- | --- |\r\n" + boundaryBody, BoundaryReplace(9, "\r\n"));
+        Add(cases, "replace from body into paragraph escapes cell paste",
+            boundaryHeader + "| 1 | ‸2 |\nAfter", boundaryHeader + "| 1 | a\\|b<br>c‸ |\nter", BoundaryReplace(6, "a|b\r\nc"));
+        Add(cases, "replace from body into paragraph keeps compact closing pipe",
+            boundaryHeader + "|1|‸2|\nAfter", boundaryHeader + "|1|x\\\\‸|\nter", BoundaryReplace(5, "x\\"));
+        Add(cases, "clear just the leading pipe and table break is a caret-only plan",
+            "Before‸\n" + boundaryHeader + boundaryBody,
+            "Before‸\n" + boundaryHeader + boundaryBody, BoundaryReplace(3, string.Empty));
+        Add(cases, "clear just the trailing pipe and table break is a caret-only plan",
+            boundaryHeader + "| 1 | 2‸ |\nAfter", boundaryHeader + "| 1 | 2‸ |\nAfter", BoundaryReplace(3, string.Empty));
+        Add(cases, "replace the trailing pipe and break inserts at the last cell end",
+            boundaryHeader + "| 1 | 2‸ |\nAfter", boundaryHeader + "| 1 | 2x‸ |\nAfter", BoundaryReplace(3, "x"));
+        const string betweenTables = "aa | keep |\r\n\r\n| middle |\r\n| --- |\r\n\r\n| C | D |\r\n| --- | --- |\r\n| cc";
+        Add(cases, "replace across two partial tables removes wholly selected blocks and keeps CRLF",
+            boundaryHeader.Replace("\n", "\r\n") + "| a‸" + betweenTables + "c | last |",
+            boundaryHeader.Replace("\n", "\r\n") + "| a<br>‸ |  |\r\n\r\n|  |  |\r\n| --- | --- |\r\n| c | last |",
+            BoundaryReplace(betweenTables.Length, "\r\n"));
 
         // AddRowBelow: body, header, delimiter, last column, three columns, CRLF, end, one column.
         // The new row keeps the table's own cell padding, and a padding-only cell's caret stop is
@@ -1020,6 +1061,8 @@ internal static class MarkdownTableCommandsTests {
         Add(cases, "add column right one column",
             "| ‸a |\n|---|",
             "| a | ‸  |\n|---| --- |", AddColumn());
+        Add(cases, "add column right keeps caret on zero-cell row",
+            "| a |\n|---|\n‸|", "| a |   |\n|---| --- |\n‸|", AddColumn());
         Add(cases, "add column right outside table returns null",
             "plain ‸text", null, AddColumn());
 
@@ -1033,6 +1076,9 @@ internal static class MarkdownTableCommandsTests {
         Add(cases, "remove column first of three",
             "| ‸a | b | c |\n|---|---|---|\n| d | e | f |",
             "| ‸b | c |\n|---|---|\n| e | f |", RemoveColumnCommand());
+        Add(cases, "S7-05 removing the only populated cell in a short row leaves an editable cell",
+            "| ‸a | b |\n|---|---|\n| value |",
+            "| ‸b |\n|---|\n|  |", RemoveColumnCommand());
         Add(cases, "remove column one column deletes table",
             "| a |\n|---|\n| ‸c |",
             "‸", RemoveColumnCommand());
@@ -1232,7 +1278,7 @@ internal static class MarkdownTableCommandsTests {
             "- item\n  ‸| a | b |\n  | --- | --- |\n  | 1 | 2 |", IndentTableCommand());
         Add(cases, "indent table under an ordered item",
             "1. item\n‸| a | b |\n| --- | --- |",
-            "1. item\n  ‸| a | b |\n  | --- | --- |", IndentTableCommand());
+            "1. item\n   ‸| a | b |\n   | --- | --- |", IndentTableCommand());
         Add(cases, "indent table under a task item",
             "- [ ] item\n‸| a |\n| --- |",
             "- [ ] item\n  ‸| a |\n  | --- |", IndentTableCommand());
@@ -1244,10 +1290,15 @@ internal static class MarkdownTableCommandsTests {
             "- a\n  - b\n    ‸| x |\n    | --- |", IndentTableCommand());
         Add(cases, "indent table under a tab indented item",
             "\t- item\n‸| a |\n| --- |",
-            "\t- item\n\t\t‸| a |\n\t\t| --- |", IndentTableCommand());
+            "\t- item\n\t  ‸| a |\n\t  | --- |", IndentTableCommand());
         Add(cases, "indent table skips blank lines to reach the item",
             "- item\n\n‸| a |\n| --- |",
             "- item\n\n  ‸| a |\n  | --- |", IndentTableCommand());
+        Add(cases, "R7-11 U+3000 is content and ends the list before a table",
+            "- item\n　\n‸| a |\n| --- |", null, IndentTableCommand());
+        Add(cases, "R7-11 outdent does not attach to an unrelated list above a heading",
+            "- old\n# section\n  - item\n    ‸| a |\n    | --- |",
+            "- old\n# section\n  - item\n‸| a |\n| --- |", OutdentTableCommand());
         Add(cases, "indent table CRLF document",
             "- item\r\n‸| a |\r\n| --- |",
             "- item\r\n  ‸| a |\r\n  | --- |", IndentTableCommand());
@@ -1315,6 +1366,9 @@ internal static class MarkdownTableCommandsTests {
         AddRich(cases, "live Enter at a table boundary", delegate(MainWindow window) {
             return window.TableCommandsLiveEnterProbe();
         });
+        AddRich(cases, "R29 table boundary editing, plain paste and typed pipe parity in both views", delegate(MainWindow window) {
+            return window.TableBoundarySelectionRound29Probe();
+        });
         AddRich(cases, "table indent and outdent in the live view", delegate(MainWindow window) {
             return window.TableCommandsLevelProbe();
         });
@@ -1326,6 +1380,12 @@ internal static class MarkdownTableCommandsTests {
         });
         AddRich(cases, "live table insert after a table writes the gap", delegate(MainWindow window) {
             return window.TableCommandsInsertGapProbe();
+        });
+        AddRich(cases, "R31 table insert above tables and pipe lines in all views", delegate(MainWindow window) {
+            return window.TableInsertAboveRound31Probe();
+        });
+        AddRich(cases, "R31 armed bold preserves both table gaps", delegate(MainWindow window) {
+            return window.TableArmedGapRound31Probe();
         });
         AddRich(cases, "block commands keep table rows out of a spanning selection", delegate(MainWindow window) {
             return window.TableCommandsBlockSpanProbe();
@@ -1360,6 +1420,21 @@ internal static class MarkdownTableCommandsTests {
         AddRich(cases, "live and basic table drag move clears the source cells", delegate(MainWindow window) {
             return window.TableDragMoveCellsProbe();
         });
+        AddRich(cases, "Ctrl+V uses one selection target for Markdown, HTML and RTF", delegate(MainWindow window) {
+            return window.PasteFormatsAtSelectionProbe();
+        });
+        AddRich(cases, "table paste uses the final drop target and preserves a nonempty line after a table", delegate(MainWindow window) {
+            return window.PasteTableDestinationProbe();
+        });
+        AddRich(cases, "R29 table paste after a heading leaves the earlier table intact in Live and Basic", delegate(MainWindow window) {
+            return window.PasteTableAfterHeadingProbe();
+        });
+        AddRich(cases, "table cell drag move and cut/paste share underscore repair", delegate(MainWindow window) {
+            return window.PasteMoveIntoCellProbe();
+        });
+        AddRich(cases, "R29-02 drag from paragraph through header into a cell follows cut and paste", delegate(MainWindow window) {
+            return window.TableBoundaryDragIntoCellProbe();
+        });
         AddRich(cases, "live Delete from inside the delimiter row to the data row is swallowed", delegate(MainWindow window) {
             return window.TableDelimiterPartialToDataRowProbe();
         });
@@ -1374,6 +1449,8 @@ internal static class MarkdownTableCommandsTests {
         AddHelper(cases, "find table basic", "| a | b |\n|---|---|\n| c | ‸d |", "true 1 3", FindTableCheck());
         AddHelper(cases, "find table without delimiter", "| a | b |\n| c | ‸d |", "false", FindTableCheck());
         AddHelper(cases, "find table delimiter with text", "| a | b |\n| x | y |\n| c | ‸d |", "false", FindTableCheck());
+        AddHelper(cases, "R29 ATX heading with pipes ends the table", "| a |\n| --- |\n| ‸1 |\n## h | x |", "true 1 3", FindTableCheck());
+        AddHelper(cases, "R29 ATX heading with pipes is not a table row", "| a |\n| --- |\n| 1 |\n## h | ‸x |", "false", FindTableCheck());
         AddHelper(cases, "find table outside paragraph", "plain ‸text", "false", FindTableCheck());
         AddHelper(cases, "find table colon dashes", "| ‸a |\n|:--:|\n| b |", "true 1 3", FindTableCheck());
         AddHelper(cases, "find table after paragraph", "para\n| a |\n|---|\n| ‸b |", "true 2 4", FindTableCheck());
@@ -1467,6 +1544,94 @@ internal static class MarkdownTableCommandsTests {
 public partial class MainWindow {
     internal static int VerifyTableCommands(string outDir) { return MarkdownTableCommandsTests.Run(outDir); }
     internal void MarkProbeWindowClean() { saved = text; }
+
+    internal string TableBoundarySelectionRound29Probe() {
+        EnsureProbeEditSurface();
+        if (!LivePreviewAttached || !LiveFormat) return "live surface did not attach";
+        const string left = "| A | B |\n| --- | --- |\n";
+        const string right = "| C | D |\n| --- | --- |\n| ccc | last |";
+        const string initial = left + "| aaa | keep |\n\n" + right;
+        const string unsafeTable = left + "| aaa | keep |\n\nC | D\n--- | ---\n| ccc | last |";
+        bool wasHide = hideMarkers;
+        var previousCutHook = LiveTableCutHook;
+        try {
+            foreach (bool basic in new[] { false, true }) {
+                hideMarkers = basic; UpdateLivePreview(); LongLineBench.Idle();
+                string mode = basic ? "basic" : "live";
+                foreach (string operation in new[] { "Delete", "Cut", "typing", "Enter", "paste" }) {
+                    foreach (bool refuse in new[] { false, true }) {
+                        string before = refuse ? unsafeTable : initial;
+                        SetText(before); LongLineBench.Idle();
+                        string raw = source.Document.Text;
+                        int start = raw.IndexOf("aaa", StringComparison.Ordinal) + 1;
+                        int end = raw.IndexOf("ccc", StringComparison.Ordinal) + 2;
+                        if (refuse) {
+                            var plan = MarkdownTableCommands.PlanBoundarySelection(source.Document, start, end - start);
+                            if (plan == null || (!plan.Refused && plan.Build(string.Empty) != null)) return mode + ": owner accepted an unplannable table";
+                        }
+                        SelectDelimiterBlock(start, end);
+                        bool copied = false;
+                        LiveTableCutHook = delegate(DataObject data) { copied = MarkdownClipboard.Get(data) != null; };
+                        if (operation == "Delete") PressDeleteKey();
+                        else if (operation == "Cut") System.Windows.Input.ApplicationCommands.Cut.Execute(null, source.TextArea);
+                        else if (operation == "typing") source.TextArea.PerformTextInput("X");
+                        else if (operation == "Enter") PressStructuralKey(System.Windows.Input.Key.Enter);
+                        else LivePaste(new DataObject(DataFormats.UnicodeText, "X"), true, "X");
+                        livePreview.EndPress(); LongLineBench.Idle();
+                        string insert = operation == "Enter" ? "<br>" : operation == "typing" || operation == "paste" ? "X" : "";
+                        string expected = refuse ? before : left + "| a" + insert + " |  |\n\n|  |  |\n| --- | --- |\n| c | last |";
+                        if (MarkdownClipboard.CanonicalNewlines(source.Document.Text) != expected)
+                            return mode + " " + operation + (refuse ? " (refusal)" : "") + ": " + Flat(source.Document.Text);
+                        if (operation == "Cut" && copied == refuse) return mode + ": Cut copied on refusal or skipped copying on success";
+                    }
+                }
+                const string oldCell = left + "| left | old |";
+                var plain = new DataObject(DataFormats.UnicodeText, "**new**");
+                SetText(oldCell); LongLineBench.Idle();
+                int old = source.Document.Text.IndexOf("old", StringComparison.Ordinal);
+                SelectDelimiterBlock(old, old + 3);
+                LivePaste(plain, true, "**new**");
+                livePreview.EndPress(); LongLineBench.Idle();
+                string single = MarkdownClipboard.CanonicalNewlines(source.Document.Text);
+                var cellRow = source.Document.GetLineByNumber(3);
+                var pastedCells = MarkdownTableCommands.CellsAt(source.Document, cellRow.Offset);
+                if (pastedCells == null || pastedCells.Count != 2) return mode + ": single-cell plain paste changed the table shape";
+                var pasted = pastedCells[1];
+                if (MarkdownPlainText.ConvertInline(source.Document.GetText(cellRow.Offset + pasted.Start, pasted.End - pasted.Start)) != "**new**")
+                    return mode + ": single-cell plain paste was not literal";
+                SetText(oldCell + "\n\n끝 문장"); LongLineBench.Idle();
+                old = source.Document.Text.IndexOf("old", StringComparison.Ordinal);
+                SelectDelimiterBlock(old, source.Document.Text.IndexOf("문장", StringComparison.Ordinal));
+                LivePaste(plain, true, "**new**");
+                livePreview.EndPress(); LongLineBench.Idle();
+                if (MarkdownClipboard.CanonicalNewlines(source.Document.Text) != single + "\n문장")
+                    return mode + ": boundary plain paste differed from single-cell paste: " + Flat(source.Document.Text);
+
+                foreach (string typed in new[] { @"a\\|b", @"a\|b" }) {
+                    foreach (bool multipleRows in new[] { false, true }) {
+                        string before = left + "| old | next |" + (multipleRows ? "\n| next | keep |" : "");
+                        SetText(before); LongLineBench.Idle();
+                        var document = source.Document;
+                        int start = document.Text.IndexOf("old", StringComparison.Ordinal);
+                        int end = document.Text.LastIndexOf("next", StringComparison.Ordinal) + 4;
+                        var cells = MarkdownTableCommands.CellsAt(document, start);
+                        string serialized = MarkdownTableCommands.CellInsertText(document, start, 3, typed, cells);
+                        SelectDelimiterBlock(start, end);
+                        source.TextArea.PerformTextInput(typed);
+                        livePreview.EndPress(); LongLineBench.Idle();
+                        string expected = left + "| " + serialized + (multipleRows ? " |  |\n|  | keep |" : " |  |");
+                        if (MarkdownClipboard.CanonicalNewlines(document.Text) != expected)
+                            return mode + ": multi-cell typing differed from single-cell serialization: " + Flat(document.Text);
+                    }
+                }
+            }
+        } finally {
+            LiveTableCutHook = previousCutHook;
+            if (livePreview != null) livePreview.EndPress();
+            hideMarkers = wasHide; UpdateLivePreview(); LongLineBench.Idle();
+        }
+        return null;
+    }
 
     // Live surface: Enter at a table boundary writes a paragraph line, never a table row, and the
     // source toggle keeps today's plain newline. Drives the real key path (SourceStructuralKeys
@@ -1929,6 +2094,160 @@ public partial class MainWindow {
     // A drag move that starts on a table row clears the source cells with the delete rule (the
     // "|" separators stay) and inserts at the drop with the cell paste rule, as one undo step.
     // Both view modes: one whole row, then a run across the row's two cells.
+    internal string PasteFormatsAtSelectionProbe() {
+        EnsureProbeEditSurface();
+        bool wasHide = hideMarkers;
+        IDataObject previous = Clipboard.GetDataObject();
+        try {
+            hideMarkers = true; UpdateLivePreview();
+            const string initial = "**before old after**";
+            const string expected = "**before new after**";
+            foreach (string format in new[] { DataFormats.Html, DataFormats.Rtf, MarkdownClipboard.Format }) {
+                SetText(initial); LongLineBench.Idle();
+                source.Select(initial.IndexOf("old", StringComparison.Ordinal), 3);
+                var data = new DataObject();
+                if (format == MarkdownClipboard.Format) MarkdownClipboard.Set(data, "**new**");
+                else data.SetData(format, format == DataFormats.Html ? "<strong>new</strong>" : @"{\rtf1\ansi\b new\b0}");
+                Clipboard.SetDataObject(data, true);
+                if (!PasteClipboard(false)) return format + ": Ctrl+V handler did not consume the clipboard";
+                string actual = source.Document.GetText(0, source.Document.TextLength);
+                if (actual != expected) return format + ": wrote " + Flat(actual);
+            }
+            return null;
+        } finally {
+            if (previous == null) Clipboard.Clear(); else Clipboard.SetDataObject(previous);
+            hideMarkers = wasHide; UpdateLivePreview();
+        }
+    }
+    internal string PasteTableDestinationProbe() {
+        EnsureProbeEditSurface();
+        const string table = "| a | b |\n| --- | --- |\n| c | d |";
+        SetText(table + "\nabc"); LongLineBench.Idle();
+        source.Select(source.Document.GetLineByNumber(4).Offset + 1, 0);
+        var textData = new DataObject(DataFormats.UnicodeText, "x|y");
+        PasteData(textData, false);
+        string actual = MarkdownClipboard.CanonicalNewlines(source.Document.GetText(0, source.Document.TextLength));
+        if (actual != table + "\nabc") return "a pasted pipe pulled the paragraph under the table into it, or split the line: " + Flat(actual);
+        const string fence = "```\ncode\n```\n\n";
+        SetText(fence); LongLineBench.Idle();
+        source.Select(source.Document.GetLineByNumber(2).Offset + 1, 0);
+        var spreadsheet = new DataObject(DataFormats.UnicodeText, "h1\th2\nr1\tr2");
+        spreadsheet.SetData(DataFormats.Html, "<style>.x { color: black; }</style>");
+        spreadsheet.SetData("Csv", "h1,h2\nr1,r2");
+        if (!PasteDropAt(spreadsheet, false, source.Document.TextLength)) return "spreadsheet drop not accepted";
+        LongLineBench.Idle();
+        actual = MarkdownClipboard.CanonicalNewlines(source.Document.GetText(0, source.Document.TextLength));
+        string expected = fence + "| h1 | h2 |\n| --- | --- |\n| r1 | r2 |";
+        return actual == expected ? null : "spreadsheet drop from a code caret: " + Flat(actual);
+    }
+    internal string PasteTableAfterHeadingProbe() {
+        EnsureProbeEditSurface();
+        bool wasHide = hideMarkers;
+        const string top = "| a | b | c | d |\n|:---:|---|---|---:|\n|  |  |  |  |";
+        const string heading = "## 한글 붙여넣기 값 42";
+        const string payload = "| 가 | 나 |\n| --- | --- |\n| 다 | 라 |\n";
+        const string input = top + "\n" + heading + "\n";
+        const string expected = top + "\n" + heading + "\n\n" + payload + "\n";
+        try {
+            foreach (bool hide in new[] { false, true }) {
+                hideMarkers = hide; UpdateLivePreview();
+                foreach (bool plain in new[] { false, true }) {
+                    SetText(input); LongLineBench.Idle();
+                    var document = source.Document;
+                    source.Select(document.GetLineByNumber(4).EndOffset, 0);
+                    var data = plain ? new DataObject() : new DataObject(DataFormats.UnicodeText, payload);
+                    string mode = (hide ? "Basic" : "Live") + " plain=" + plain;
+                    if (!LivePaste(data, plain, payload)) return mode + ": paste not handled";
+                    string actual = MarkdownClipboard.CanonicalNewlines(document.GetText(0, document.TextLength));
+                    if (plain) {
+                        int top0, top1;
+                        if (!actual.StartsWith(input.TrimEnd(new[] { (char)10 }), StringComparison.Ordinal) || actual.IndexOf("| 가 | 나 |", StringComparison.Ordinal) < 0 ||
+                            !MarkdownTableCommands.FindTable(document, 0, out top0, out top1) || top0 != 1 || top1 != 3) return mode + ": wrote " + Flat(actual);
+                        continue;
+                    }
+                    if (actual != expected) return mode + ": wrote " + Flat(actual);
+                    int first, last;
+                    if (!MarkdownTableCommands.FindTable(document, 0, out first, out last) || first != 1 || last != 3)
+                        return mode + ": earlier table extent changed";
+                    if (!MarkdownTableCommands.FindTable(document, document.GetLineByNumber(6).Offset, out first, out last) || first != 6 || last != 8)
+                        return mode + ": pasted table did not form its own block";
+                }
+            }
+            return null;
+        } finally {
+            hideMarkers = wasHide; UpdateLivePreview();
+        }
+    }
+    internal string PasteMoveIntoCellProbe() {
+        EnsureProbeEditSurface();
+        bool wasHide = hideMarkers;
+        var oldWriter = CutClipboardWriterHook;
+        try {
+            hideMarkers = true; UpdateLivePreview();
+            const string initial = "x\n\n| h | j |\n| --- | --- |\n| a _b_ | k |";
+            SetText(initial); LongLineBench.Idle();
+            source.Select(0, 1); source.NoteDragSource();
+            int at = initial.IndexOf("_b_", StringComparison.Ordinal);
+            if (!MoveSelectionTo(at)) return "move not accepted";
+            string moved = MarkdownClipboard.CanonicalNewlines(source.Document.GetText(0, source.Document.TextLength));
+            SetText(initial); LongLineBench.Idle();
+            DataObject cut = null;
+            CutClipboardWriterHook = delegate(DataObject data) { cut = data; return true; };
+            source.Select(0, 1);
+            System.Windows.Input.ApplicationCommands.Cut.Execute(null, source.TextArea);
+            if (cut == null) return "cut did not produce a clipboard payload";
+            string afterCut = source.Document.GetText(0, source.Document.TextLength);
+            source.Select(afterCut.IndexOf("_b_", StringComparison.Ordinal), 0);
+            PasteData(cut, false);
+            string pasted = MarkdownClipboard.CanonicalNewlines(source.Document.GetText(0, source.Document.TextLength));
+            return moved == pasted && pasted.Contains("x*b*") ? null : "move: " + Flat(moved) + "; cut/paste: " + Flat(pasted);
+        } finally {
+            CutClipboardWriterHook = oldWriter;
+            hideMarkers = wasHide; UpdateLivePreview();
+        }
+    }
+    internal string TableBoundaryDragIntoCellProbe() {
+        EnsureProbeEditSurface();
+        bool wasHide = hideMarkers;
+        var oldWriter = CutClipboardWriterHook;
+        try {
+            foreach (bool hidden in new[] { false, true }) {
+                hideMarkers = hidden; UpdateLivePreview();
+                const string initial = "Before\n\n| A | B |\n| --- | --- |\n| X | Y |";
+                int start = 2, end = initial.IndexOf(" | B", StringComparison.Ordinal);
+                int target = initial.IndexOf("Y", StringComparison.Ordinal) + 1;
+                SetText(initial); LongLineBench.Idle();
+                livePreview.BeginPress();
+                source.Select(start, end - start); source.NoteDragSource();
+                History.Clear();
+                bool consumed = MoveSelectionTo(target);
+                LongLineBench.Idle();
+                string moved = MarkdownClipboard.CanonicalNewlines(source.Document.Text);
+                int first, last;
+                bool valid = MarkdownTableCommands.FindTable(source.Document, moved.IndexOf("Y", StringComparison.Ordinal), out first, out last);
+                Undo(); LongLineBench.Idle();
+                bool undone = MarkdownClipboard.CanonicalNewlines(source.Document.Text) == initial && !History.CanUndo;
+                SetText(initial); LongLineBench.Idle();
+                DataObject cut = null;
+                CutClipboardWriterHook = delegate(DataObject data) { cut = data; return true; };
+                source.Select(start, end - start);
+                System.Windows.Input.ApplicationCommands.Cut.Execute(null, source.TextArea);
+                if (cut == null) return "cut did not produce a payload hidden=" + hidden;
+                string afterCut = source.Document.Text;
+                source.Select(afterCut.IndexOf("Y", StringComparison.Ordinal) + 1, 0);
+                PasteData(cut, false); LongLineBench.Idle();
+                string pasted = MarkdownClipboard.CanonicalNewlines(source.Document.Text);
+                if (!consumed || !valid || !undone || moved != pasted)
+                    return "hidden=" + hidden + " valid=" + valid + " undo=" + undone + " move=" + Flat(moved) + " cut/paste=" + Flat(pasted);
+                livePreview.EndPress();
+            }
+            return null;
+        } finally {
+            if (livePreview != null) livePreview.EndPress();
+            CutClipboardWriterHook = oldWriter;
+            hideMarkers = wasHide; UpdateLivePreview();
+        }
+    }
     internal string TableDragMoveCellsProbe() {
         EnsureProbeEditSurface();
         if (!LivePreviewAttached || !LiveFormat) return "live surface did not attach (attached=" + LivePreviewAttached + ", live=" + LiveFormat + ")";
@@ -2230,7 +2549,7 @@ public partial class MainWindow {
         if (detail != null) return detail;
         detail = RowAddCase("indented header row",
             "#### 제목\n | 가 | 나 <span style=\"font-size:18px\">붙인 글자</span> |\n| --- | --- |\n|  |  |****`<span style=\"font-size:18px\">붙인 글자*", 2, 2,
-            "#### 제목\n | 가 | 나 <span style=\"font-size:18px\">붙인 글자</span> |\n| --- | --- |\n|  |  |\n|  |  |****`<span style=\"font-size:18px\">붙인 글자*", 2);
+            "#### 제목\n | 가 | 나 <span style=\"font-size:18px\">붙인 글자</span> |\n| --- | --- |\n |  |  |\n|  |  |****`<span style=\"font-size:18px\">붙인 글자*", 3);
         if (detail != null) return detail;
         // The abuse sequences flip the view with the mode key, and the row button then runs in
         // the formatted view (markers hidden, preview attached), where the row's pipe/padding run
@@ -2329,6 +2648,64 @@ public partial class MainWindow {
     // G5 end to end on the live surface: the table button on a table row writes the grid below the
     // old table with one blank line on each side (the existing separator is reused) and selects
     // the new first header cell, all as one undo step.
+    internal string TableInsertAboveRound31Probe() {
+        EnsureProbeEditSurface();
+        bool wasHide = hideMarkers;
+        bool wasPreview = preview.IsChecked == true;
+        try {
+            for (int mode = 0; mode < 3; mode++) {
+                if (preview.IsChecked == true) { loading = true; preview.IsChecked = false; loading = false; SwitchSurface(); }
+                SetLiveMode(mode != 1); LongLineBench.Idle();
+                if (mode == 2) { loading = true; preview.IsChecked = true; loading = false; SwitchSurface(); LongLineBench.Idle(); }
+                if ((mode == 2) == LivePreviewAttached) return "view not set: " + mode;
+                foreach (bool tableBelow in new[] { false, true }) {
+                    string suffix = tableBelow ? "| A | B |\n| --- | --- |\n| 1 | 2 |" : "foo | bar";
+                    string initial = tableBelow ? "hello\n\n" + suffix : "hello\n" + suffix;
+                    SetText(initial); LongLineBench.Idle();
+                    source.Select(tableBelow ? source.Document.GetLineByNumber(2).Offset : source.Document.GetLineByNumber(1).EndOffset, 0);
+                    LongLineBench.Idle();
+                    InsertTable(2, 2); LongLineBench.Idle();
+                    string header = T("제목");
+                    string expected = "hello\n" + (tableBelow ? "\n" : "") + "| " + header + "1 | " + header + "2 |\n|---|---|\n|  |  |\n\n" + suffix;
+                    string actual = MarkdownClipboard.CanonicalNewlines(source.Document.Text);
+                    if (actual != expected) return "mode=" + mode + " table=" + tableBelow + " got=" + Flat(actual);
+                    int first = expected.IndexOf("| " + header + "1", StringComparison.Ordinal) + 2;
+                    if (source.SelectionStart != first || source.SelectionLength != header.Length + 1)
+                        return "mode=" + mode + " selection=" + source.SelectionStart + "+" + source.SelectionLength;
+                }
+            }
+            return null;
+        } finally {
+            loading = true; preview.IsChecked = wasPreview; loading = false; SwitchSurface();
+            hideMarkers = wasHide; UpdateLivePreview(); LongLineBench.Idle();
+        }
+    }
+    internal string TableArmedGapRound31Probe() {
+        EnsureProbeEditSurface();
+        bool wasHide = hideMarkers;
+        try {
+            foreach (bool basic in new[] { false, true }) {
+                hideMarkers = basic; UpdateLivePreview();
+                const string first = "| A | B |\n| --- | --- |\n| 1 | 2 |";
+                const string second = "| C | D |\n| --- | --- |\n| 3 | 4 |";
+                string initial = first + "\n\n" + second;
+                SetText(initial); LongLineBench.Idle();
+                source.Select(source.Document.GetLineByNumber(4).Offset, 0); LongLineBench.Idle();
+                if (!LiveInline("bold") || !TypingStyleArmed) return "bold not armed basic=" + basic;
+                source.TextArea.PerformTextInput("a"); LongLineBench.Idle();
+                string expected = first + "\n\n**a**\n\n" + second;
+                string actual = MarkdownClipboard.CanonicalNewlines(source.Document.Text);
+                if (actual != expected) return "basic=" + basic + " got=" + Flat(actual);
+                int caret = expected.IndexOf("**a**", StringComparison.Ordinal) + 3;
+                if (source.CaretIndex != caret) return "basic=" + basic + " caret=" + source.CaretIndex + " expected=" + caret;
+                Undo(); LongLineBench.Idle();
+                if (MarkdownClipboard.CanonicalNewlines(source.Document.Text) != initial) return "basic=" + basic + " undo=" + Flat(source.Document.Text);
+            }
+            return null;
+        } finally {
+            ClearTypingStyle(); hideMarkers = wasHide; UpdateLivePreview(); LongLineBench.Idle();
+        }
+    }
     internal string TableCommandsInsertGapProbe() {
         EnsureProbeEditSurface();
         if (!LivePreviewAttached || !LiveFormat) return "live surface did not attach (attached=" + LivePreviewAttached + ", live=" + LiveFormat + ")";
@@ -2380,6 +2757,12 @@ public partial class MainWindow {
         source.Select(fixture.IndexOf("| a", StringComparison.Ordinal), "| a | b |\n|---|---|\n| c | d |".Length); LongLineBench.Idle();
         LiveQuote(); LongLineBench.Idle();
         if (text != fixture) return "quote of only table rows changed the document: \"" + Flat(text) + "\"";
+        const string indented = "    - one";
+        SetText(indented); LongLineBench.Idle();
+        source.Select(0, indented.Length);
+        LiveHeading(3); LongLineBench.Idle();
+        if (text != "### one" || source.SelectionStart != 4 || source.SelectionLength != 3)
+            return "R7-03 heading did not preserve the command selection after the new marker";
         return null;
     }
     // R2: the table gate turns the block buttons off on a table row and puts them back when the

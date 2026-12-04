@@ -199,10 +199,13 @@ internal static class UiFixProbe {
             VerifyFixRound(ref all,report);
             Progress("fix-round-done");
             VerifyViewBughuntRound(ref all,report);
+            VerifyRound8ViewFixes(ref all,report);
             Progress("view-bughunt-done");
             VerifyOverflowStability(ref all,report);
+            VerifyInkRegistryPruning(ref all,report);
             Progress("overflow-stability-done");
             VerifyOutlineAndStatusSurfaces(ref all,report);
+            VerifyCurrentOutline(ref all,report);
             Progress("p2-surfaces-done");
         }catch(Exception error){
             all=false;
@@ -326,6 +329,24 @@ internal static class UiFixProbe {
             var matchCaseBox=FieldValue<CheckBox>(window,"matchCase");
             var row=FieldValue<StackPanel>(window,"replaceRow");
             WaitUntil(delegate{return host!=null&&host.Visibility==Visibility.Visible&&row!=null&&row.Visibility==Visibility.Visible;},600,"bh ShowReplace visible",ref all,report);
+            if(entry!=null){
+                var hint=((Grid)entry.Parent).Children[1] as TextBlock;
+                bool empty=hint!=null&&hint.Visibility==Visibility.Visible;
+                Raise(entry,TextCompositionManager.PreviewTextInputStartEvent,"ㅎ");
+                bool started=hint!=null&&hint.Visibility==Visibility.Collapsed&&entry.Text.Length==0;
+                Raise(entry,TextCompositionManager.PreviewTextInputUpdateEvent,"한");
+                bool updated=hint!=null&&hint.Visibility==Visibility.Collapsed&&entry.Text.Length==0;
+                Raise(entry,TextCompositionManager.PreviewTextInputEvent,"한");
+                entry.Text="한";
+                bool committed=hint!=null&&hint.Visibility==Visibility.Collapsed;
+                entry.Text="";
+                bool cleared=hint!=null&&hint.Visibility==Visibility.Visible;
+                Raise(entry,TextCompositionManager.PreviewTextInputUpdateEvent,"ㅎ");
+                Raise(entry,TextCompositionManager.PreviewTextInputUpdateEvent,"");
+                Check(ref all,report,"R5-21 replace hint follows composition, commit, clearing and cancellation",
+                    empty&&started&&updated&&committed&&cleared&&hint.Visibility==Visibility.Visible,
+                    "empty="+empty+" start="+started+" update="+updated+" commit="+committed+" clear="+cleared);
+            }else Check(ref all,report,"R5-21 replace field exists",false,"");
             if(queryBox!=null){queryBox.Text="alpha";WaitUntil(delegate{return replaceAll!=null&&replaceAll.IsEnabled&&Total(CountOf(window))=="2";},600,"bh query alpha ready",ref all,report);}
             /* h1: Aa must not be a stop for the keyboard. Focus() is the claim a mouse click makes on a
                focusable button; it has to fail while the field keeps the keyboard, and the IsChecked
@@ -675,9 +696,10 @@ internal static class UiFixProbe {
         /* The reader's view is the first visible line and where it sits on screen. A replacement
            that rewrites the lines above the view drops their measured heights, so the scroll
            offset in pixels can change while the same text stays in the same place (11-01). */
+        int expectedCaret=source.Document.GetLineByNumber(40).Offset;
         Check(ref all,report,"s4 replace-all keeps the view and the caret in place",
-            lineAfter==lineBefore&&Math.Abs(topAfter-topBefore)<=1.0&&source.SelectionLength==0&&source.CaretIndex==caret,
-            "first line="+lineBefore+"->"+lineAfter+", top="+topBefore.ToString("0.##")+"->"+topAfter.ToString("0.##")+", offset="+before.ToString("0.##")+"->"+after.ToString("0.##")+", caret="+caret+"->"+source.CaretIndex+", selection="+source.SelectionLength);
+            lineAfter==lineBefore&&Math.Abs(topAfter-topBefore)<=1.0&&source.SelectionLength==0&&source.CaretIndex==expectedCaret,
+            "first line="+lineBefore+"->"+lineAfter+", top="+topBefore.ToString("0.##")+"->"+topAfter.ToString("0.##")+", offset="+before.ToString("0.##")+"->"+after.ToString("0.##")+", caret="+caret+"->"+source.CaretIndex+" (expected="+expectedCaret+"), selection="+source.SelectionLength);
     }
     // Item 2: the Save As target is another tab's file. It must be refused with the localized
     // message before anything is written, and both tabs must survive.
@@ -757,10 +779,7 @@ internal static class UiFixProbe {
             Discard(window);window.Close();
         }
     }
-    /* Finding 1: the conflict prompt's "yes" belongs to the save that asked for it. It travels as the
-       retry save's parameter now, not window state, so a second save started while that retry waits
-       for a counted IME result must still meet the external edit and ask again instead of inheriting
-       the approval and overwriting it. The approved save is started through the parameter seam. */
+    /* The conflict approval belongs to the retry, and an overlapping save is ignored. */
     static void CheckConflictApprovalNotShared(string dir,ref bool all,StringBuilder report){
         string file=Path.Combine(dir,"s4-approval.md");
         File.WriteAllText(file,"origin line\r\n",new UTF8Encoding(false));
@@ -786,7 +805,7 @@ internal static class UiFixProbe {
             source.SimulateImeComposition();source.SimulateImeCommit(1);
             var retry=(System.Threading.Tasks.Task<bool>)Call(window,"RetrySaveOnDispatcher",approved,approvedVersion);
             bool waiting=retry!=null&&!retry.IsCompleted;
-            /* Same turn, before that wait ends: an ordinary save carries no approval and must ask. */
+            /* Same turn, before that wait ends: an overlapping save is ignored. */
             var second=(System.Threading.Tasks.Task<bool>)Call(window,"SaveTaskOnDispatcher",false);
             bool secondSaved=second!=null&&second.GetAwaiter().GetResult();
             int prompts=MainWindow.ConflictPrompts-promptsBefore;
@@ -796,8 +815,19 @@ internal static class UiFixProbe {
             string disk=File.Exists(file)?File.ReadAllText(file,new UTF8Encoding(false)):null;
             bool stored=typeof(MainWindow).GetField("conflictApprovedPath",Members)!=null;
             Check(ref all,report,"s4 the conflict approval is not reused by a second save",
-                waiting&&!secondSaved&&prompts==1&&retried&&String.Equals(disk,expected,StringComparison.Ordinal)&&!stored,
+                waiting&&!secondSaved&&prompts==0&&retried&&String.Equals(disk,expected,StringComparison.Ordinal)&&!stored,
                 "waiting="+waiting+" second="+secondSaved+" prompts="+prompts+" retried="+retried+" storedField="+stored+" disk=["+OneLine(disk)+"] expected=["+OneLine(expected)+"]");
+            string external="fresh external version\r\n";
+            File.WriteAllText(file,external,new UTF8Encoding(false));
+            int freshPromptsBefore=MainWindow.ConflictPrompts;
+            var fresh=(System.Threading.Tasks.Task<bool>)Call(window,"SaveTaskOnDispatcher",false);
+            WaitUntil(delegate{return fresh!=null&&fresh.IsCompleted;},1200,"s4 fresh save completion",ref all,report);
+            bool freshSaved=fresh!=null&&fresh.IsCompleted&&fresh.GetAwaiter().GetResult();
+            int freshPrompts=MainWindow.ConflictPrompts-freshPromptsBefore;
+            string freshDisk=File.Exists(file)?File.ReadAllText(file,new UTF8Encoding(false)):null;
+            Check(ref all,report,"s4 the completed retry does not share its approval with a fresh save",
+                fresh!=null&&fresh.IsCompleted&&!freshSaved&&freshPrompts==1&&String.Equals(freshDisk,external,StringComparison.Ordinal),
+                "saved="+freshSaved+" prompts="+freshPrompts+" disk=["+OneLine(freshDisk)+"] expected=["+OneLine(external)+"]");
         }catch(Exception error){
             all=false;report.Append("FAIL s4 conflict approval exception: ").Append(OneLine(error.ToString())).Append('\n');
         }finally{
@@ -1154,60 +1184,88 @@ internal static class UiFixProbe {
        lose a live IME composition (AvalonEdit cancels it from LostKeyboardFocus). Ctrl+F and an F-key
        (F5 = 글자 크기 선택, which focuses the size box) are raised through the window's own
        PreviewKeyDown handler while a counted IME result is pending. The commit request must name the
-       body caret, and the result that arrives after the focus left must land in the document instead
-       of following the new focus. Keyboard.Modifiers cannot be set from a probe, so the handler's
+       body caret, and the command must wait until the result lands in the document before opening
+       the new control. Keyboard.Modifiers cannot be set from a probe, so the handler's
        ShortcutModifiersProbe seam supplies Ctrl; KeyboardCommandFocus stands in for the body's
        keyboard focus (the same seam pattern as FunctionKeyFocus). */
     static void VerifyKeyboardCompositionCommit(ref bool all,StringBuilder report){
         Progress("kbd-ime-start");
         MainWindow window=NewWindow();
-        string[] oldKeys=null;
-        Func<bool> oldFocus=null;
-        ModifierKeys? oldModifiers=null;
+        var oldProfile=ShortcutStore.Current;
+        var oldFocus=MainWindow.KeyboardCommandFocus;
+        var oldShortcutFocus=MainWindow.FunctionKeyFocus;
+        var oldModifiers=MainWindow.ShortcutModifiersProbe;
         try{
             window.SetText("가나");window.SetMode(true);
             var source=(SourceEditor)FieldOf(window,"source");
+            MainWindow.FunctionKeyFocus=delegate{return source.TextArea;};
             WaitUntil(delegate{return source.Text=="가나"&&!source.IsReadOnly;},300,"k1 SetText",ref all,report);
             source.Select(source.Document.TextLength,0);
             WaitUntil(delegate{return source.CaretIndex==2;},120,"k1 caret end",ref all,report);
-            oldFocus=MainWindow.KeyboardCommandFocus;MainWindow.KeyboardCommandFocus=delegate{return true;};
+            MainWindow.KeyboardCommandFocus=delegate{return true;};
             /* k1: Ctrl+F through the window's key handler; the find field takes the keyboard next. */
             source.SimulateImeCommit(1);
             int requests=source.CompositionRequests,caret=source.CaretIndex;
-            oldModifiers=MainWindow.ShortcutModifiersProbe;MainWindow.ShortcutModifiersProbe=ModifierKeys.Control;
+            MainWindow.ShortcutModifiersProbe=ModifierKeys.Control;
             RaiseKey(window,window,Key.F);MainWindow.ShortcutModifiersProbe=oldModifiers;
             bool asked=source.CompositionRequests>requests&&source.CompositionRequestCaret==caret;
             var host=FieldValue<Border>(window,"searchHost");
-            bool barOpen=host!=null&&host.Visibility==Visibility.Visible;
+            bool barWaited=host!=null&&host.Visibility!=Visibility.Visible&&source.Text=="가나";
             Keyboard.ClearFocus();
             bool adopted=source.AcceptLateImeCommit("다");
-            WaitUntil(delegate{return String.Equals(source.Text,"가나다",StringComparison.Ordinal);},150,"k1 AcceptLateImeCommit 다",ref all,report);
+            WaitUntil(delegate{return host!=null&&host.Visibility==Visibility.Visible;},150,"k1 find opens after commit",ref all,report);
             Check(ref all,report,"k1 Ctrl+F commits the composing syllable before the find bar takes focus",
-                asked&&adopted&&barOpen&&String.Equals(source.Text,"가나다",StringComparison.Ordinal),
-                "asked="+asked+" adopted="+adopted+" bar="+barOpen+" text=["+OneLine(source.Text)+"]");
+                asked&&adopted&&barWaited&&host.Visibility==Visibility.Visible&&source.Text=="가나다",
+                "asked="+asked+" adopted="+adopted+" waited="+barWaited+" text=["+OneLine(source.Text)+"]");
             Call(window,"CloseSearch");
             WaitUntil(delegate{return host==null||host.Visibility!=Visibility.Visible;},150,"k1 CloseSearch",ref all,report);
             /* k2: an F-key that moves the focus (F5 = 글자 크기 선택) through the same handler. */
-            oldKeys=(string[])typeof(MainWindow).GetField("functionKeys",Members).GetValue(null);
-            string[] keys=new string[12];for(int i=0;i<keys.Length;i++)keys[i]="none";keys[4]="size";
-            typeof(MainWindow).GetField("functionKeys",Members).SetValue(null,keys);
+            ShortcutGesture sizeKey;ShortcutProfile withSize;string conflict;
+            if(!ShortcutGesture.TryCreate(ModifierKeys.None,Key.F5,out sizeKey)||
+               !oldProfile.TrySetBinding("format.fontSize",0,sizeKey,true,out withSize,out conflict))
+                throw new InvalidOperationException("Cannot assign F5 to font size for k2");
+            ShortcutStore.Apply(withSize);
             Keyboard.ClearFocus();
+            MainWindow.ShortcutModifiersProbe=ModifierKeys.None;
             source.SimulateImeCommit(1);
             requests=source.CompositionRequests;caret=source.CaretIndex;
             RaiseFunctionKey(window,Key.F5);
             bool fAsked=source.CompositionRequests>requests&&source.CompositionRequestCaret==caret;
+            var sizes=FieldValue<ComboBox>(window,"sizes");
+            var overflow=FieldValue<ContextMenu>(window,"ribbonOverflowMenu");
+            Func<bool> sizeOpened=delegate{return sizes!=null&&sizes.IsDropDownOpen||overflow!=null&&overflow.IsOpen;};
+            bool sizeWaited=!sizeOpened()&&source.Text=="가나다";
             Keyboard.ClearFocus();
             bool fAdopted=source.AcceptLateImeCommit("라");
-            WaitUntil(delegate{return String.Equals(source.Text,"가나다라",StringComparison.Ordinal);},150,"k2 AcceptLateImeCommit 라",ref all,report);
+            WaitUntil(sizeOpened,150,"k2 size chooser opens after commit",ref all,report);
             Check(ref all,report,"k2 an F-key that moves the focus commits the composing syllable first",
-                fAsked&&fAdopted&&String.Equals(source.Text,"가나다라",StringComparison.Ordinal),
-                "asked="+fAsked+" adopted="+fAdopted+" text=["+OneLine(source.Text)+"]");
+                fAsked&&fAdopted&&sizeWaited&&sizeOpened()&&source.Text=="가나다라",
+                "asked="+fAsked+" adopted="+fAdopted+" waited="+sizeWaited+" text=["+OneLine(source.Text)+"]");
+            if(sizes!=null)sizes.IsDropDownOpen=false;
+            if(overflow!=null)overflow.IsOpen=false;
+
+            // F10 was classified as a non-committing shortcut. A toggle also detects a double run.
+            ShortcutStore.Apply(ShortcutStore.Defaults);
+            Keyboard.ClearFocus();
+            source.Select(source.Document.TextLength,0);
+            source.SimulateImeCommit(1);
+            requests=source.CompositionRequests;
+            bool outlineOpen=(bool)FieldOf(window,"outlinePanelOpen");
+            RaiseFunctionKey(window,Key.F10);
+            bool outlineWaited=(bool)FieldOf(window,"outlinePanelOpen")==outlineOpen&&source.Text=="가나다라";
+            bool outlineAsked=source.CompositionRequests==requests+1;
+            bool outlineAdopted=source.AcceptLateImeCommit("마");
+            WaitUntil(delegate{return (bool)FieldOf(window,"outlinePanelOpen")!=outlineOpen;},150,"k3 outline toggles after commit",ref all,report);
+            Check(ref all,report,"k3 F10 waits for the pending syllable and toggles outline once",
+                outlineAsked&&outlineWaited&&outlineAdopted&&(bool)FieldOf(window,"outlinePanelOpen")!=outlineOpen&&source.Text=="가나다라마",
+                "asked="+outlineAsked+" waited="+outlineWaited+" adopted="+outlineAdopted+" text=["+OneLine(source.Text)+"]");
         }catch(Exception error){
             all=false;report.Append("FAIL k keyboard composition exception: ").Append(OneLine(error.ToString())).Append('\n');
         }finally{
             MainWindow.KeyboardCommandFocus=oldFocus;
+            MainWindow.FunctionKeyFocus=oldShortcutFocus;
             MainWindow.ShortcutModifiersProbe=oldModifiers;
-            if(oldKeys!=null){try{typeof(MainWindow).GetField("functionKeys",Members).SetValue(null,oldKeys);}catch(Exception){}}
+            ShortcutStore.Apply(oldProfile);
             Discard(window);window.Close();
         }
     }
@@ -1466,7 +1524,50 @@ internal static class UiFixProbe {
             WaitUntil(delegate{return sizes.Text=="48 px"&&field!=null&&Math.Abs(field.FontSize-13)<.01;},200,"d1 whole size caption",ref all,report);
             bool whole=field!=null&&Math.Abs(field.FontSize-13)<.01&&MeasureSizeText(field,"48 px",field.FontSize)<=available+0.51;
             Check(ref all,report,"d1 whole pixel caption keeps the label size",whole,"font="+(field==null?0:field.FontSize)+" text="+sizes.Text);
+            VerifyChromeInkLimits(field,ref all,report);
+            if(field!=null)VerifySizeEscape(window,source,sizes,field,ref all,report);
         }finally{Discard(window);window.Close();}
+    }
+    static void VerifySizeEscape(MainWindow window,SourceEditor source,ComboBox sizes,TextBox field,ref bool all,StringBuilder report){
+        Call(window,"ShowSearch");Pump();
+        source.Select(source.Document.GetLineByNumber(5).Offset,2);
+        Call(window,"RefreshSizeBox");
+        window.Activate();Keyboard.Focus(field);
+        WaitUntil(delegate{return sizes.IsKeyboardFocusWithin;},300,"R5-09 size field focus",ref all,report);
+        var version=source.Document.Version;
+        string previous=(string)FieldOf(window,"sizeText");
+        field.Text="28";
+        bool entered=sizes.Text=="28"&&!sizes.IsDropDownOpen;
+        var modifiers=MainWindow.ShortcutModifiersProbe;
+        try{MainWindow.ShortcutModifiersProbe=ModifierKeys.None;RaiseKey(field,window,Key.Escape);}
+        finally{MainWindow.ShortcutModifiersProbe=modifiers;}
+        Pump();
+        bool unchanged=Object.ReferenceEquals(version,source.Document.Version);
+        bool barKept=FieldValue<Border>(window,"searchHost").Visibility==Visibility.Visible;
+        Check(ref all,report,"R5-09 Escape cancels the typed size before leaving the field",
+            entered&&unchanged&&sizes.Text==previous&&source.IsKeyboardFocusWithin&&barKept,
+            "entered="+entered+" unchanged="+unchanged+" text="+sizes.Text+" previous="+previous+" bar="+barKept);
+    }
+    static void VerifyChromeInkLimits(TextBox field,ref bool all,StringBuilder report){
+        Check(ref all,report,"R3-01 font-size editor has a 16-character input limit",field!=null&&field.MaxLength==16,"limit="+(field==null?0:field.MaxLength));
+        if(field==null)return;
+        var converter=new Ui.ChromeInkConverter();
+        var culture=System.Globalization.CultureInfo.InvariantCulture;
+        string normal=field.Text;
+        bool normalCentered=converter.Convert(new object[]{field,28.0},typeof(Transform),"field",culture) is TranslateTransform;
+        try{
+            // Setting Text directly bypasses MaxLength, so the converter's backstop must still hold.
+            field.Text=new string('x',300);
+            object result=converter.Convert(new object[]{field,28.0},typeof(Transform),"field",culture);
+            Check(ref all,report,"R3-01 a long caption skips optical correction but normal sizes still use it",
+                normalCentered&&field.Text.Length==300&&Object.ReferenceEquals(result,Transform.Identity),"normal="+normalCentered+" length="+field.Text.Length);
+        }finally{field.Text=normal;}
+        var face=new Typeface(Ui.LabelFamily,FontStyles.Normal,FontWeights.Normal,FontStretches.Normal);
+        var wide=new FormattedText(new string('W',256),culture,FlowDirection.LeftToRight,face,32,Brushes.Black,1.0);
+        var tall=new FormattedText("W",culture,FlowDirection.LeftToRight,face,300,Brushes.Black,1.0);
+        bool width=Double.IsNaN(Ui.ChromeInkConverter.InkCentre(wide,"probe:wide"));
+        bool height=Double.IsNaN(Ui.ChromeInkConverter.InkCentre(tall,"probe:tall"));
+        Check(ref all,report,"R3-01 oversized raster dimensions skip optical correction",width&&height,"width="+width+" height="+height);
     }
     // E1: an undo/redo restores a caret that can be a screenful away from the scrolled view.
     static void VerifyUndoCaretScroll(ref bool all,StringBuilder report){
@@ -1670,6 +1771,9 @@ internal static class UiFixProbe {
             string surface=PickerSurface(picker);
             bool darkSurface=surface.Contains("bg="+ColorText(paper))&&surface.Contains("root="+ColorText(paper));
             Check(ref all,report,"f4 dark table grid uses the dark popup surface",reopened&&darkSurface,"paper="+ColorText(paper)+" "+surface);
+            var gridItem=picker==null||picker.Items.Count==0?null:picker.Items[0] as MenuItem;
+            var pickerTemplate=typeof(MainWindow).GetMethod("PickerSurfaceTemplate",Members).Invoke(null,null);
+            Check(ref all,report,"R8-23 dark picker keeps its own surface and grid style",picker!=null&&Object.ReferenceEquals(picker.Template,pickerTemplate)&&picker.Padding==new Thickness(4)&&gridItem!=null&&!Object.ReferenceEquals(gridItem.Style,Ui.DarkSubMenuItemStyle()),"padding="+(picker==null?"missing":picker.Padding.ToString()));
             if(picker!=null){picker.IsOpen=false;WaitUntil(delegate{return !picker.IsOpen;},200,"f4 table grid closed",ref all,report);}else oldWaitMs+=200;
             string untouched=source.Text;
             bool linkSaw,linkRaised,linkForced;
@@ -1989,6 +2093,7 @@ internal static class UiFixProbe {
             Check(ref all,report,"h3 Escape closes the palette and the find bar keeps its own Escape",
                 popupOpened&&popupClosed&&barOpen&&popupWithBar&&closedWithBar&&barKept&&barClosed,
                 "open="+popupOpened+" closed="+popupClosed+" bar="+barOpen+" popupWithBar="+popupWithBar+" closedWithBar="+closedWithBar+" barKept="+barKept+" barClosed="+barClosed);
+            VerifyColorChrome(window,ref all,report);
             /* h4: every table tool button has to stay inside a 360 px window (the row was clipped). */
             window.Width=360;window.Height=620;window.UpdateLayout();
             WaitUntil(delegate{window.UpdateLayout();return Math.Abs(window.ActualWidth-360)<=5;},400,"h4 360px layout",ref all,report);
@@ -2030,29 +2135,12 @@ internal static class UiFixProbe {
                 firstBefore>0&&Math.Abs(firstAfter-firstBefore)<=2,"before="+firstBefore+" after="+firstAfter+" viewport="+source.ViewportHeight.ToString("0.#"));
             Call(window,"SetLinePercent",new object[]{150.0});
             WaitUntil(delegate{return Math.Abs((double)FieldOf(window,"linePercent")-150.0)<0.1;},400,"h5 SetLinePercent 150",ref all,report);
-            /* h6: Alt+Down reaches the » that the narrow window paints. */
+            /* h6 / S3-06: the same chord belongs to the document or to the focused overflow row. */
             window.Width=360;window.UpdateLayout();window.ToolbarRefreshOverflow();
-            WaitUntil(delegate{window.UpdateLayout();return Math.Abs(window.ActualWidth-360)<=5&&(bool)Call(window,"ToolbarOverflowShown",false);},1000,"h6 360px overflow shown",ref all,report);
-            var topButton=FieldOf(window,"topOverflow") as Button;
-            var topMenu=FieldOf(window,"topOverflowMenu") as ContextMenu;
-            bool overflowShown=(bool)Call(window,"ToolbarOverflowShown",false);
-            bool keyOpened=false,systemKeyWritable=false;
-            var presentation=PresentationSource.FromVisual(window);
-            if(presentation!=null&&topButton!=null&&topMenu!=null){
-                var args=new KeyEventArgs(Keyboard.PrimaryDevice,presentation,0,Key.System){RoutedEvent=Keyboard.PreviewKeyDownEvent};
-                /* Alt+Down arrives as Key.System with the real key in SystemKey; set it through reflection so
-                   this probe does not depend on the property setter being public. */
-                var systemKey=typeof(KeyEventArgs).GetProperty("SystemKey",Members);
-                if(systemKey!=null&&systemKey.CanWrite){systemKey.SetValue(args,Key.Down,null);systemKeyWritable=true;}
-                window.RaiseEvent(args);
-                if(systemKeyWritable&&overflowShown){WaitUntil(delegate{window.UpdateLayout();return topMenu.IsOpen;},600,"h6 Alt+Down opened » menu",ref all,report);}else Pump();
-                keyOpened=topMenu.IsOpen;
-                if(topMenu.IsOpen){topMenu.IsOpen=false;WaitUntil(delegate{return !topMenu.IsOpen;},200,"h6 » menu closed",ref all,report);}else oldWaitMs+=200;
-            }
-            bool buttonFocusable=topButton!=null&&topButton.Focusable;
-            Check(ref all,report,"h6 Alt+Down opens the » menu without a focusable button",
-                (systemKeyWritable?overflowShown&&keyOpened:true)&&!buttonFocusable,
-                "shown="+overflowShown+" open="+keyOpened+" systemKey="+systemKeyWritable+" focusable="+buttonFocusable);
+            WaitUntil(delegate{window.UpdateLayout();return Math.Abs(window.ActualWidth-360)<=5&&window.ToolbarOverflowShown(false)&&window.ToolbarOverflowShown(true);},1000,"h6 both 360px overflow rows shown",ref all,report);
+            var topMenu=FieldValue<ContextMenu>(window,"topOverflowMenu");
+            var topButton=FieldValue<Button>(window,"topOverflow");
+            VerifyOverflowKeyOwnership(window,source,ref all,report);
             /* h7: a bar item that was parked in the » list takes the bar skin again when it comes back. */
             window.Width=450;window.UpdateLayout();
             WaitUntil(delegate{window.UpdateLayout();return Math.Abs(window.ActualWidth-450)<=5;},300,"h7 450px layout",ref all,report);
@@ -2126,6 +2214,77 @@ internal static class UiFixProbe {
                 "still="+stillClosed+" samePoint="+samePointClosed+" moved="+hoverOpened);
         }catch(Exception error){all=false;report.Append("FAIL h fix-round exception: ").Append(OneLine(error.ToString())).Append((char)10);}
         finally{Discard(window);window.Close();}
+    }
+    static void VerifyOverflowKeyOwnership(MainWindow window,SourceEditor source,ref bool all,StringBuilder report){
+        var oldModifiers=MainWindow.ShortcutModifiersProbe;
+        var oldProfile=ShortcutStore.Current;
+        var top=FieldValue<ContextMenu>(window,"topOverflowMenu");
+        var ribbon=FieldValue<ContextMenu>(window,"ribbonOverflowMenu");
+        try{
+            ShortcutStore.Apply(ShortcutStore.Defaults);
+            window.SetText("alpha\nbeta\ngamma");window.SetMode(true);Pump();
+            source.Select(0,0);
+            window.Activate();Keyboard.Focus(source.TextArea);
+            WaitUntil(delegate{return source.TextArea.IsKeyboardFocusWithin;},500,"S3-06 editor focus",ref all,report);
+            MainWindow.ShortcutModifiersProbe=ModifierKeys.Alt;
+            RaiseKey(source.TextArea,window,Key.Down);
+            bool moved=source.Document.GetText(source.Document.GetLineByNumber(1))=="beta"&&
+                source.Document.GetText(source.Document.GetLineByNumber(2))=="alpha";
+            Check(ref all,report,"S3-06 editor Alt+Down moves the line instead of opening either overflow",moved&&!top.IsOpen&&!ribbon.IsOpen,"moved="+moved);
+            foreach(bool topRow in new[]{true,false}){
+                var button=FieldValue<Button>(window,topRow?"topOverflow":"ribbonOverflow");
+                var menu=topRow?top:ribbon;var other=topRow?ribbon:top;
+                Keyboard.Focus(button);
+                WaitUntil(delegate{return button.IsKeyboardFocused;},500,"S3-06 overflow button focus",ref all,report);
+                bool focused=button.IsKeyboardFocused;
+                RaiseKey(button,window,Key.Down);
+                Check(ref all,report,"S3-06 focused "+(topRow?"top":"ribbon")+" overflow opens from Alt+Down",focused&&button.IsTabStop&&menu.IsOpen&&!other.IsOpen,
+                    "focused="+focused+" open="+menu.IsOpen);
+                menu.IsOpen=false;Pump();
+            }
+        }finally{
+            top.IsOpen=false;ribbon.IsOpen=false;
+            FieldSet(window,"shortcutAltRelease",false);
+            MainWindow.ShortcutModifiersProbe=oldModifiers;
+            ShortcutStore.Apply(oldProfile);
+        }
+    }
+    static void VerifyColorChrome(MainWindow window,ref bool all,StringBuilder report){
+        bool oldDark=(bool)FieldOf(window,"dark");
+        try{
+            Call(window,"EnsureColorPopupBuilt");
+            var faces=FieldValue<List<Border>>(window,"colorSwatchFaces");
+            var indicator=FieldValue<Border>(window,"colorSwatch");
+            var overflow=new ContextMenu();
+            var items=(object[])Call(window,"ColorOverflowItems");
+            foreach(object item in items)overflow.Items.Add(item);
+            var palette=(UniformGrid)((MenuItem)items[3]).Header;
+            var clone=(Canvas)Call(window,"OverflowColorIcon");
+            var overflowIndicator=(Border)clone.Children[clone.Children.Count-1];
+            Call(window,"ChooseNoColor");
+            foreach(bool darkTheme in new[]{true,false}){
+                Call(window,"SetDarkNow",darkTheme);
+                Call(window,"ApplyMenuSkin",overflow);
+                Pump();
+                var ink=(Brush)window.Resources["Ink"];
+                var line=(Brush)window.Resources["ButtonLine"];
+                bool borders=faces.Count==32&&palette.Children.Count==faces.Count;
+                for(int i=0;borders&&i<faces.Count;i++){
+                    var face=(Border)((Button)palette.Children[i]).Content;
+                    borders=SameBrush(faces[i].BorderBrush,line)&&SameBrush(face.BorderBrush,line)&&SameBrush(face.Background,faces[i].Background);
+                }
+                Check(ref all,report,"R2-22 regular and overflow swatch borders follow ButtonLine",borders,"dark="+darkTheme);
+                Check(ref all,report,"R2-22 default-colour glyphs follow Ink",SameBrush(indicator.Background,ink)&&SameBrush(overflowIndicator.Background,ink),"dark="+darkTheme);
+                FieldSet(window,"colorKeyboardIndex",0);
+                Call(window,"ShowColorKeyboardSelection");
+                bool selected=SameBrush(faces[0].BorderBrush,ink)&&SameBrush(faces[1].BorderBrush,line);
+                Call(window,"ClearColorKeyboardSelection");
+                Check(ref all,report,"R2-22 keyboard highlight resets to ButtonLine",selected&&SameBrush(faces[0].BorderBrush,line),"dark="+darkTheme);
+            }
+            Call(window,"RecordTextColorChoice",Colors.Black);
+            Pump();
+            Check(ref all,report,"R2-22 explicit black still paints both glyphs black",SameBrush(indicator.Background,Brushes.Black)&&SameBrush(overflowIndicator.Background,Brushes.Black),"");
+        }finally{Call(window,"SetDarkNow",oldDark);}
     }
     /* b58 view items (view bughunt, 2026-10-31): the table outdent/indent tooltips were rewritten in
        Korean on every toolbar refresh, word wrap dropped the reading place and left a far-right caret
@@ -2265,6 +2424,63 @@ internal static class UiFixProbe {
             Discard(window);window.Close();
         }
     }
+    static void VerifyRound8ViewFixes(ref bool all,StringBuilder report){
+        MainWindow window=NewWindow();
+        var editor=FieldValue<SourceEditor>(window,"source");
+        try{
+            window.SetText("view settings\n");window.SetMode(true);Pump();
+            FieldSet(window,"imeComposing",true);
+            Call(window,"SetLinePercent",200.0);Call(window,"SetWrapNow",false);Call(window,"SetBaseFont",editor.FontFamily.Source,18.0);
+            bool queued=(bool)FieldOf(window,"linePercentQueued")&&(bool)FieldOf(window,"wrapQueued")&&FieldOf(window,"pendingViewSettings")!=null;
+            FieldSet(window,"imeComposing",false);Pump();
+            Check(ref all,report,"R8-02 idle editor defers view changes without recursion",queued&&!(bool)FieldOf(window,"linePercentQueued")&&!(bool)FieldOf(window,"wrapQueued")&&FieldOf(window,"pendingViewSettings")==null&&Math.Abs((double)FieldOf(window,"linePercent")-200)<.01&&!(bool)FieldOf(window,"wordWrap")&&Math.Abs(editor.FontSize-18)<.01,"queued="+queued);
+            editor.SimulateImeCommit(1);
+            Call(window,"SetLinePercent",125.0);Call(window,"SetWrapNow",true);Call(window,"SetBaseFont",editor.FontFamily.Source,20.0);
+            bool parked=(bool)FieldOf(window,"linePercentQueued")&&(bool)FieldOf(window,"wrapQueued")&&FieldOf(window,"pendingViewSettings")!=null;
+            editor.Document=new ICSharpCode.AvalonEdit.Document.TextDocument("replacement");
+            editor.ResetCompositionSimulation();Pump();
+            bool cleared=!(bool)FieldOf(window,"linePercentQueued")&&!(bool)FieldOf(window,"wrapQueued")&&FieldOf(window,"pendingViewSettings")==null;
+            Call(window,"SetLinePercent",150.0);Call(window,"SetWrapNow",true);Call(window,"SetBaseFont",editor.FontFamily.Source,16.0);Pump();
+            Check(ref all,report,"R8-02 document replacement clears parked view changes and permits new ones",parked&&cleared&&Math.Abs((double)FieldOf(window,"linePercent")-150)<.01&&(bool)FieldOf(window,"wordWrap")&&Math.Abs(editor.FontSize-16)<.01,"parked="+parked+" cleared="+cleared);
+            window.SetMode(false);window.SetReadingImmersion(true);Pump();
+            var area=FieldValue<Grid>(window,"area");var host=FieldValue<Border>(window,"searchHost");
+            window.ImmersionProbePinned=true;Call(window,"ShowSearch");window.UpdateLayout();Pump();
+            bool pinned=window.ReadingImmersed&&host.Visibility==Visibility.Visible&&Math.Abs(host.Margin.Top-32)<.01&&Math.Abs(area.Margin.Top)<.01;
+            window.ImmersionProbePinned=false;window.UpdateLayout();Pump();
+            bool hover=host.Margin.Top==32&&area.Margin.Top==0;
+            Call(window,"CloseSearch");Pump();bool closed=host.Margin.Top==0&&area.Margin.Top==0;
+            window.ImmersionProbePinned=true;Pump();bool editorInset=area.Margin.Top==32;
+            Call(window,"ShowSearch");window.SetReadingImmersion(false);Pump();
+            bool exited=host.Margin.Top==0&&area.Margin.Top==0;
+            Check(ref all,report,"R8-11 immersive search receives the top inset and exit clears it",pinned&&hover&&closed&&editorInset&&exited,"pinned="+pinned+" hover="+hover+" closed="+closed+" editor="+editorInset+" exit="+exited);
+            Call(window,"EnsureFolderTabContent");
+            FieldSet(window,"folderRootRequest",123);FieldSet(window,"pendingFolderPick",123);
+            Call(window,"RebuildFolderRoot",Path.GetTempPath(),true,null,null,false);
+            bool folderKept=(int)FieldOf(window,"folderRootRequest")==123&&(int)FieldOf(window,"pendingFolderPick")==123;
+            Check(ref all,report,"R8-24 automatic refresh cannot supersede pending manual folder pick",folderKept,"pending="+FieldOf(window,"pendingFolderPick")+" request="+FieldOf(window,"folderRootRequest"));
+        }catch(Exception error){all=false;report.Append("FAIL R8 view fixes exception: ").Append(OneLine(error.ToString())).Append('\n');}
+        finally{FieldSet(window,"imeComposing",false);FieldSet(window,"pendingFolderPick",0);if(editor!=null)editor.ResetCompositionSimulation();Discard(window);window.Close();}
+    }
+    static void VerifyInkRegistryPruning(ref bool all,StringBuilder report){
+        var paths=(IList)typeof(Ui).GetField("inkPaths",Members).GetValue(null);
+        var keep=(Canvas)Ui.GridIcon("image");
+        var keptPath=keep.Children[0];
+        var retired=new List<WeakReference>();
+        for(int i=0;i<64;i++){
+            Ui.GridIcon("image");
+            retired.Add((WeakReference)paths[paths.Count-1]);
+        }
+        Pump();GC.Collect();GC.WaitForPendingFinalizers();GC.Collect();
+        // The next ordinary icon creation must reap the dead registrations without a theme change.
+        Ui.GridIcon("image");
+        int dead=0,remaining=0;
+        foreach(var reference in retired)if(!reference.IsAlive){dead++;if(paths.Contains(reference))remaining++;}
+        bool live=false;
+        foreach(WeakReference reference in paths)if(Object.ReferenceEquals(reference.Target,keptPath)){live=true;break;}
+        GC.KeepAlive(keep);
+        Check(ref all,report,"R3-22 icon creation reaps dead registrations and preserves a live path",dead>0&&remaining==0&&live,
+            "retired="+dead+" remaining="+remaining+" live="+live);
+    }
     /* b57: the two measured toolbar rows must settle in one pass per width, and a bar menu that spent time
        in the » list must open its dropdown where it did before the move. The resize walk goes through the
        real path: setting Width raises SizeChanged at the forced layout, and the posted Background pass then
@@ -2311,16 +2527,17 @@ internal static class UiFixProbe {
             var overflowMenu=FieldValue<ContextMenu>(window,"topOverflowMenu");
             MenuItem item=null;
             int parkedWidth=0;
-            if(bar!=null&&topButton!=null&&overflowMenu!=null&&bar.Items.Count>0){
+            if(bar!=null&&topButton!=null&&overflowMenu!=null){
                 window.Width=1000;window.UpdateLayout();window.ToolbarRefreshOverflow();
-                WaitUntil(delegate{window.UpdateLayout();return Math.Abs(window.ActualWidth-1000)<=5;},500,"i2 1000px initial",ref all,report);
+                WaitUntil(delegate{window.UpdateLayout();return Math.Abs(window.ActualWidth-1000)<=5&&bar.Items.Count>0;},500,"i2 1000px initial",ref all,report);
                 var topItems=new List<MenuItem>();
-                for(int i=0;i<bar.Items.Count;i++){var candidate=bar.Items[i] as MenuItem;if(candidate!=null)topItems.Add(candidate);}
-                /* The » list is filled from the front of the top row's units and the 원문 toggle is one of
-                   them (InsertControls.BuildTopOverflowUnits), so a narrow width can park only that button
-                   while every bar menu stays on the row. The item under test is the one that really moves
-                   into the list at a width where » is shown; 450 is the probe's usual width, narrower
-                   windows (down to MinWidth 360) are tried when 450 parks no menu item. */
+                foreach(var entry in window.ToolbarOverflowSources(false)){
+                    var candidate=entry as MenuItem;
+                    if(candidate!=null&&candidate.HasItems&&bar.Items.Contains(candidate))topItems.Add(candidate);
+                }
+                /* At the end of i1, every menu may already be parked in »; look for a submenu on
+                   the restored wide bar first. Skip the shortcut settings item: it opens a dialog
+                   on click, not a dropdown. Try narrower widths until a real submenu moves. */
                 for(int width=450;width>=360&&item==null;width-=30){
                     window.Width=width;window.UpdateLayout();window.ToolbarRefreshOverflow();
                     WaitUntil(delegate{window.UpdateLayout();return Math.Abs(window.ActualWidth-width)<=5;},240,"i2 find parked item at "+width,ref all,report);
@@ -2423,6 +2640,95 @@ internal static class UiFixProbe {
        P2-5 the heading-change test reads headings behind list/quote prefixes and leaves ordinary
             typing, an Enter in a plain paragraph and a bullet line below alone;
        P3-1 the outline grammar matches the line the view draws. */
+    static void VerifyCurrentOutline(ref bool all,StringBuilder report){
+        MainWindow window=NewWindow();
+        try{
+            var tree=FieldValue<TreeView>(window,"outline");
+            Call(window,"ShowOutlineTab",false);Call(window,"SetOutlinePanel",true);
+            foreach(int size in new[]{3,1100}){
+                var body=new StringBuilder("intro\n");
+                for(int i=0;i<size;i++)body.Append("# Heading ").Append(i).Append("\nbody\n");
+                window.SetText(body.ToString());window.SetMode(true);Pump();Call(window,"RefreshOutline");
+                var editor=FieldValue<SourceEditor>(window,"source");
+                string label="outline-current-"+size;
+                WaitUntil(delegate{return tree.Items.Count==size;},3000,label+" items",ref all,report);
+                editor.Select(0,0);Pump(150);
+                CheckOutlineMarks(window,-1,label+" above first",ref all,report);
+                editor.Select(editor.Document.GetLineByNumber(4).Offset,0);Pump(150);
+                CheckOutlineMarks(window,1,label+" unique current",ref all,report);
+                editor.Document.Insert(0,"another intro line\n");
+                editor.Select(editor.Document.GetLineByNumber(5).Offset,0);Pump(250);
+                CheckOutlineMarks(window,1,label+" shifted heading",ref all,report);
+                if(size>3){
+                    VerifyOutlineAfterParagraphEdits(window,editor,label,ref all,report);
+                    var scroll=ScrollChild(tree);
+                    if(scroll!=null){
+                        scroll.ScrollToTop();tree.UpdateLayout();Pump(100);
+                        var old=tree.ItemContainerGenerator.ContainerFromIndex(1) as TreeViewItem;
+                        editor.Select(editor.Document.GetLineByNumber(2*size+1).Offset,0);Pump(150);
+                        scroll.ScrollToBottom();tree.UpdateLayout();Pump(150);
+                        var last=tree.ItemContainerGenerator.ContainerFromIndex(size-1) as TreeViewItem;
+                        bool tailCurrent=last!=null&&(bool)last.GetValue(OutlineHighlight.IsCurrentProperty);
+                        scroll.ScrollToTop();tree.UpdateLayout();Pump(150);
+                        var first=tree.ItemContainerGenerator.ContainerFromIndex(1) as TreeViewItem;
+                        Check(ref all,report,label+" virtualized rows reflect the current node",old!=null&&tailCurrent&&first!=null&&!(bool)first.GetValue(OutlineHighlight.IsCurrentProperty),"tail current="+tailCurrent+" top realized="+(first!=null));
+                    }else Check(ref all,report,label+" virtualized rows",false,"no outline scroll viewer");
+                }
+                Call(window,"ShowOutlineTab",true);editor.Select(1,0);Pump(150);
+                CheckOutlineDormant(window,label+" files tab",ref all,report);
+                Call(window,"ShowOutlineTab",false);Call(window,"SetOutlinePanel",false);editor.Select(0,0);Pump(150);
+                CheckOutlineDormant(window,label+" closed",ref all,report);
+                Call(window,"SetOutlinePanel",true);
+            }
+            FieldSet(window,"openInTabs",true);
+            var tabs=FieldValue<System.Windows.Controls.Primitives.Selector>(window,"documentTabs");
+            int original=tabs.SelectedIndex;
+            Call(window,"CreateTab");Pump();
+            window.SetText("intro\n# Other document\nbody");window.SetMode(true);Pump();
+            Call(window,"RefreshOutline");
+            var other=FieldValue<SourceEditor>(window,"source");other.Select(other.Document.GetLineByNumber(2).Offset,0);Pump(180);
+            CheckOutlineMarks(window,0,"outline-current second document",ref all,report);
+            tabs.SelectedIndex=original;Pump();
+            WaitUntil(delegate{return tree.Items.Count==1100;},3000,"outline-current restore original document",ref all,report);
+            var restored=FieldValue<SourceEditor>(window,"source");restored.Select(restored.Document.GetLineByNumber(5).Offset,0);Pump(180);
+            CheckOutlineMarks(window,1,"outline-current original document again",ref all,report);
+        }finally{Discard(window);window.Close();}
+    }
+    static void VerifyOutlineAfterParagraphEdits(MainWindow window,SourceEditor editor,string label,ref bool all,StringBuilder report){
+        object publishedRows=FieldOf(window,"outlineHeadingItems");
+        var document=editor.Document;
+        int oldSecond=document.GetLineByNumber(5).Offset;
+        // 512 edits confined to the intro paragraph, with a net shift of 256 characters.
+        for(int i=0;i<384;i++){
+            document.Insert(1,"x");
+            if(i%3==0)document.Remove(1,1);
+        }
+        int first=document.GetLineByNumber(3).Offset,second=document.GetLineByNumber(5).Offset;
+        editor.Select(second-1,0);Pump(150);
+        CheckOutlineMarks(window,0,label+" paragraph edits just before shifted second heading",ref all,report);
+        editor.Select(second,0);Pump(150);
+        CheckOutlineMarks(window,1,label+" paragraph edits at shifted second heading",ref all,report);
+        editor.Select(first-1,0);Pump(150);
+        CheckOutlineMarks(window,-1,label+" paragraph edits above shifted first heading",ref all,report);
+        bool same=publishedRows!=null&&Object.ReferenceEquals(publishedRows,FieldOf(window,"outlineHeadingItems"));
+        Check(ref all,report,label+" paragraph edits shifted headings without republishing",same&&second-oldSecond==256,
+            "same rows="+same+" shift="+(second-oldSecond));
+    }
+    static void CheckOutlineMarks(MainWindow window,int expected,string label,ref bool all,StringBuilder report){
+        var items=FieldOf(window,"outlineHeadingItems") as object[];
+        int count=0,index=-1;
+        if(items!=null)for(int i=0;i<items.Length;i++){
+            var row=items[i] as TreeViewItem;
+            bool marked=row!=null?(bool)row.GetValue(OutlineHighlight.IsCurrentProperty):(bool)items[i].GetType().GetProperty("IsCurrent").GetValue(items[i],null);
+            if(marked){count++;index=i;}
+        }
+        Check(ref all,report,label,items!=null&&count==(expected<0?0:1)&&index==expected,"marked="+count+" index="+index+" expected="+expected);
+    }
+    static void CheckOutlineDormant(MainWindow window,string label,ref bool all,StringBuilder report){
+        var timer=FieldOf(window,"outlineCurrentTimer") as DispatcherTimer;
+        bool stopped=FieldOf(window,"outlineCaretSource")==null&&(timer==null||!timer.IsEnabled);
+        Check(ref all,report,label,stopped&&(int)FieldOf(window,"outlineCurrentIndex")==-1,"caret detached and timer stopped="+stopped);
+    }
     static void VerifyOutlineAndStatusSurfaces(ref bool all,StringBuilder report){
         Progress("p2-start");
         MainWindow window=NewWindow();

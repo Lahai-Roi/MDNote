@@ -7,87 +7,185 @@ using System.Windows.Media;
 namespace MDNote {
 internal sealed class SearchHighlight : Adorner {
     internal int SourceStart=-1,SourceLength;
+#if PROBES
     internal int RectCount;
+#endif
+    const int MaxRectangles=2000,MaxMeasuredCharacters=LongLineWindow.Threshold;
     List<Rect> geometry=new List<Rect>();
-    readonly List<int> realSpans=new List<int>();
-    /* E2: while the user is still typing a query no match is the "current" one, but every match
-       the reader can see must be marked (the old engine did this and the live source path only
-       ever drew the one current match). Extras are the other matches as source ranges. */
+    readonly List<int> visibleSpans=new List<int>(),realSpans=new List<int>();
+#if PROBES
+    internal int MeasuredCharacters;
+#endif
     readonly List<int> extraStarts=new List<int>(),extraLengths=new List<int>();
-    internal int ExtraCount{get{return extraStarts.Count;}}
+    const int IndexedThreshold=4000;
+    MatchRanges indexedExtras;
+    List<int> extraMatchList;
+    ICSharpCode.AvalonEdit.Document.TextDocument extrasDocument;
+    object extrasVersion;
+#if PROBES
+    internal int ExtraCount{get{return indexedExtras!=null?indexedExtras.Count:extraStarts.Count;}}
+#endif
     internal SearchHighlight(UIElement element):base(element){IsHitTestVisible=false;}
-    internal void Clear(){SourceStart=-1;SourceLength=0;extraStarts.Clear();extraLengths.Clear();Reposition();}
-    internal void SetExtras(List<int> starts,List<int> lengths){
-        extraStarts.Clear();extraLengths.Clear();
-        if(starts==null||lengths==null)return;
-        int count=Math.Min(starts.Count,lengths.Count);
-        for(int i=0;i<count;i++)if(lengths[i]>0){extraStarts.Add(starts[i]);extraLengths.Add(lengths[i]);}
+    internal void Clear(){SourceStart=-1;SourceLength=0;ClearExtras();Reposition();}
+    internal void ClearExtras(){extraStarts.Clear();extraLengths.Clear();indexedExtras=null;extraMatchList=null;extrasDocument=null;extrasVersion=null;}
+    internal void SetMatches(MainWindow.SearchMap map,List<int> matches,int plainLength){
+        if(Object.ReferenceEquals(extraMatchList,matches)){Reposition();return;}
+        SourceStart=-1;SourceLength=0;ClearExtras();
+        var source=(SourceEditor)AdornedElement;
+        extrasDocument=source.Document;extrasVersion=extrasDocument.Version;extraMatchList=matches;
+        if(matches.Count>IndexedThreshold){
+            indexedExtras=map.HighlightRanges;
+        }else{
+            for(int i=0;i<matches.Count;i++){
+                int at,length;bool isProtected;
+                MainWindow.MapMatchSourceRange(map,matches[i],map.Lengths==null?plainLength:map.Lengths[i],extrasDocument.TextLength,out at,out length,out isProtected);
+                if(length>0){extraStarts.Add(at);extraLengths.Add(length);}
+            }
+        }
+        Reposition();
+    }
+    internal static void PrepareMatches(MainWindow.SearchMap map,List<int> matches,int plainLength,int documentLength){
+        if(matches.Count>IndexedThreshold&&map.HighlightRanges==null)map.HighlightRanges=new MatchRanges(map,matches,plainLength,documentLength);
+    }
+    internal sealed class MatchRanges {
+        readonly MainWindow.SearchMap map;
+        readonly List<int> matches;
+        readonly int plainLength;
+        readonly int[] starts,ends,maxEnds;
+        internal MatchRanges(MainWindow.SearchMap map,List<int> matches,int plainLength,int documentLength){
+            this.map=map;this.matches=matches;this.plainLength=plainLength;
+            if(map.SourceOffsets==null)return;
+            starts=new int[matches.Count];ends=new int[matches.Count];maxEnds=new int[matches.Count];
+            bool sorted=true;
+            for(int i=0;i<matches.Count;i++){
+                int at,length;bool isProtected;
+                MainWindow.MapMatchSourceRange(map,matches[i],Length(i),documentLength,out at,out length,out isProtected);
+                starts[i]=at;ends[i]=at+length;
+                if(i>0&&at<starts[i-1])sorted=false;
+            }
+            if(!sorted)Array.Sort(starts,ends);
+            int end=0;
+            for(int i=0;i<ends.Length;i++){end=Math.Max(end,ends[i]);maxEnds[i]=end;}
+        }
+        internal int Count{get{return matches.Count;}}
+        int Length(int index){return map.Lengths==null?plainLength:map.Lengths[index];}
+        internal int Start(int index){return starts!=null?starts[index]:map.DocumentOffset(matches[index]);}
+        internal int End(int index){return ends!=null?ends[index]:map.DocumentOffset(matches[index]+Length(index));}
+        internal int FirstOverlapping(int offset){
+            int lo=0,hi=Count;
+            while(lo<hi){int mid=lo+(hi-lo)/2;if((maxEnds!=null?maxEnds[mid]:End(mid))<=offset)lo=mid+1;else hi=mid;}
+            return lo;
+        }
     }
     internal void Reposition(){
-        /* 2.6.0: the LayoutUpdated hook calls this on every layout pass of the editor; with no match and nothing drawn there is nothing to compute or allocate. */
-        if(SourceStart<0&&extraStarts.Count==0&&geometry.Count==0)return;
-        var rectangles=new List<Rect>();var source=AdornedElement as SourceEditor;
-        if(source!=null){
-            if(SourceStart>=0&&SourceLength>0)AddRange(rectangles,source,SourceStart,SourceLength);
-            if(extraStarts.Count>0)AddVisibleExtras(rectangles,source);
+#if PROBES
+        MeasuredCharacters=0;
+#endif
+        var source=AdornedElement as SourceEditor;
+        if(extrasDocument!=null&&(source==null||source.Document!=extrasDocument||!Object.ReferenceEquals(source.Document.Version,extrasVersion)))ClearExtras();
+        bool hasMatches=SourceStart>=0&&SourceLength>0||extraStarts.Count>0||indexedExtras!=null;
+        if(!hasMatches&&geometry.Count==0)return;
+        var rectangles=new List<Rect>();
+        if(hasMatches&&source!=null){
+            BuildVisibleSpans(source);
+            if(visibleSpans.Count>0){
+                int budget=MaxMeasuredCharacters;
+                AddRange(rectangles,source,SourceStart,SourceLength,ref budget);
+                if(indexedExtras!=null)AddIndexedExtras(rectangles,source,ref budget);
+                else for(int i=0;i<extraStarts.Count&&budget>0&&rectangles.Count<MaxRectangles;i++)AddRange(rectangles,source,extraStarts[i],extraLengths[i],ref budget);
+#if PROBES
+                MeasuredCharacters=MaxMeasuredCharacters-budget;
+#endif
+            }
         }
         bool changed=rectangles.Count!=geometry.Count;if(!changed)for(int i=0;i<rectangles.Count;i++)if(rectangles[i]!=geometry[i]){changed=true;break;}
         if(changed){geometry=rectangles;InvalidateVisual();}
     }
-    // Only the parts laid out as real text are drawn: a folded character's rectangle sits at the
-    // fold edge, not at its place.
-    void AddRange(List<Rect> rectangles,SourceEditor source,int start,int length){
-        if(start<0||length<=0||start>=source.Document.TextLength)return;
-        LongLineWindow.RealSpans(source,start,start+length,realSpans);
-        for(int s=0;s<realSpans.Count;s+=2)for(int i=realSpans[s];i<realSpans[s+1]&&i<source.Document.TextLength;i++)Add(rectangles,source.GetRectFromCharacterIndex(i,false),source.GetRectFromCharacterIndex(i,true));
-    }
-    /* Q8: an extra match is drawn only while its line is in the viewport, so a query that matches
-       thousands of times still costs the visible ones per layout pass instead of the whole document. */
-    void AddVisibleExtras(List<Rect> rectangles,SourceEditor source){
-        int viewStart=0,viewEnd=Int32.MaxValue;bool viewKnown=false;
+    void BuildVisibleSpans(SourceEditor source){
+        visibleSpans.Clear();
         var view=source.TextArea.TextView;
-        if(view!=null&&view.VisualLinesValid&&view.VisualLines.Count>0){
-            var lines=view.VisualLines;var document=source.Document;
-            /* The TextView keeps its last measured list until the next measure: a document change
-               drops the disposed lines from its own list, but this copy stays and a whole-text
-               replace deletes the lines it still names. Reading LineNumber from a deleted line
-               throws (DocumentLine.LineNumber), so a copy that no longer belongs to this text is
-               left out; the LayoutUpdated after the measure calls this again with real lines. */
-            var firstLine=lines[0];var lastLine=lines[lines.Count-1];
-            if(firstLine.FirstDocumentLine.IsDeleted||lastLine.LastDocumentLine.IsDeleted)return;
-            int first=firstLine.FirstDocumentLine.LineNumber,last=lastLine.LastDocumentLine.LineNumber;
-            viewStart=document.GetLineByNumber(Math.Max(1,first)).Offset;
-            viewEnd=document.GetLineByNumber(Math.Min(document.LineCount,last)).EndOffset;
-            viewKnown=true;
+        if(source.Document==null||!view.VisualLinesValid)return;
+        double top=view.VerticalOffset,bottom=top+view.ActualHeight;
+        foreach(var visual in view.VisualLines){
+            var line=visual.FirstDocumentLine;
+            if(visual.IsDisposed||line.IsDeleted||visual.VisualTop>=bottom||visual.VisualTop+visual.Height<=top)continue;
+            int first=line.Offset,end=line.EndOffset+line.DelimiterLength;
+            bool clipTop=top>visual.VisualTop,clipBottom=bottom<visual.VisualTop+visual.Height;
+            if(visual.TextLines.Count>1&&(clipTop||clipBottom)&&!HasTableProjection(visual)){
+                if(top>visual.VisualTop){
+                    var row=visual.GetTextLineByVisualYPosition(top);
+                    first+=Math.Min(line.Length,visual.GetRelativeOffset(visual.GetTextLineVisualStartColumn(row)));
+                }
+                if(bottom<visual.VisualTop+visual.Height){
+                    var row=visual.GetTextLineByVisualYPosition(bottom);
+                    int column=Math.Min(visual.VisualLength,visual.GetTextLineVisualStartColumn(row)+row.Length);
+                    end=line.Offset+Math.Min(line.Length,visual.GetRelativeOffset(column));
+                }
+            }
+            if(indexedExtras!=null&&!source.WordWrap&&visual.TextLines.Count==1){
+                var row=visual.TextLines[0];
+                int left=visual.GetVisualColumn(row,view.HorizontalOffset,false);
+                int right=visual.GetVisualColumn(row,view.HorizontalOffset+view.ActualWidth,false);
+                int firstColumn=Math.Max(0,Math.Min(left,right)-1),lastColumn=Math.Min(visual.VisualLength,Math.Max(left,right)+1);
+                first=Math.Max(first,line.Offset+Math.Min(line.Length,visual.GetRelativeOffset(firstColumn)));
+                end=Math.Min(end,line.Offset+Math.Min(line.TotalLength,visual.GetRelativeOffset(lastColumn)));
+            }
+            LongLineWindow.RealSpans(source,first,end,realSpans);
+            visibleSpans.AddRange(realSpans);
         }
-        /* Without a laid-out viewport every extra would be drawn (and measured) blindly; the
-           LayoutUpdated that follows the next layout pass calls this again with the real lines. */
-        if(!viewKnown)return;
-        for(int i=0;i<extraStarts.Count;i++){
-            int start=extraStarts[i],length=extraLengths[i];
-            if(viewKnown&&(start+length<viewStart||start>viewEnd))continue;
-            AddRange(rectangles,source,start,length);
-            if(rectangles.Count>2000)return;
+    }
+    static bool HasTableProjection(ICSharpCode.AvalonEdit.Rendering.VisualLine visual){
+        foreach(var element in visual.Elements)if(element is MarkdownLivePreview.TableRowElement)return true;
+        return false;
+    }
+    void AddIndexedExtras(List<Rect> rectangles,SourceEditor source,ref int budget){
+        for(int s=0;s<visibleSpans.Count&&budget>0&&rectangles.Count<MaxRectangles;s+=2){
+            int first=visibleSpans[s],last=visibleSpans[s+1];
+            for(int i=indexedExtras.FirstOverlapping(first);i<indexedExtras.Count&&budget>0&&rectangles.Count<MaxRectangles;i++){
+                int start=indexedExtras.Start(i);if(start>=last)break;
+                AddSpan(rectangles,source,Math.Max(start,first),Math.Min(indexedExtras.End(i),last),ref budget);
+            }
         }
+    }
+    void AddRange(List<Rect> rectangles,SourceEditor source,int start,int length,ref int budget){
+        if(start<0||length<=0||start>=source.Document.TextLength)return;
+        int end=start+Math.Min(length,source.Document.TextLength-start);
+        int lo=0,hi=visibleSpans.Count/2;
+        while(lo<hi){int mid=lo+(hi-lo)/2;if(visibleSpans[mid*2+1]<=start)lo=mid+1;else hi=mid;}
+        for(int s=lo*2;s<visibleSpans.Count&&visibleSpans[s]<end&&budget>0&&rectangles.Count<MaxRectangles;s+=2){
+            AddSpan(rectangles,source,Math.Max(start,visibleSpans[s]),Math.Min(end,visibleSpans[s+1]),ref budget);
+        }
+    }
+    static void AddSpan(List<Rect> rectangles,SourceEditor source,int first,int last,ref int budget){
+        for(int i=first;i<last&&budget>0&&rectangles.Count<MaxRectangles;i++,budget--)
+            Add(rectangles,source.GetRectFromCharacterIndex(i,false),source.GetRectFromCharacterIndex(i,true));
     }
     protected override void OnRender(DrawingContext drawing){
+#if PROBES
         RectCount=0;
+#endif
         drawing.PushClip(new RectangleGeometry(new Rect(0,0,Math.Max(0,AdornedElement.RenderSize.Width-SystemParameters.VerticalScrollBarWidth),Math.Max(0,AdornedElement.RenderSize.Height))));
-        foreach(var rectangle in geometry){drawing.DrawRoundedRectangle(MatchFill,MatchOutline,rectangle,2,2);RectCount++;}drawing.Pop();
+        foreach(var rectangle in geometry){
+            drawing.DrawRoundedRectangle(MatchFill,MatchOutline,rectangle,2,2);
+#if PROBES
+            RectCount++;
+#endif
+        }
+        drawing.Pop();
     }
-    /* 2.6.0: fixed colors (they do not follow the theme), so one frozen brush and pen serve every paint. */
     static readonly Brush MatchFill=FrozenBrush(Color.FromArgb(115,250,204,21));
     static readonly Pen MatchOutline=FrozenPen(Color.FromArgb(220,217,119,6));
     static Brush FrozenBrush(Color color){var brush=new SolidColorBrush(color);brush.Freeze();return brush;}
     static Pen FrozenPen(Color color){var pen=new Pen(FrozenBrush(color),1);pen.Freeze();return pen;}
-    // Probe seam: the rectangles Reposition computed, before the adorner renders.
+#if PROBES
     internal int GeometryCount{get{return geometry.Count;}}
     internal Rect GeometryAt(int index){return index>=0&&index<geometry.Count?geometry[index]:Rect.Empty;}
+#endif
     static void Add(List<Rect> rectangles,Rect left,Rect right){
         if(left.IsEmpty||right.IsEmpty||Double.IsInfinity(left.X)||Double.IsInfinity(right.X))return;
         double width=Math.Abs(right.Right-left.Left);if(Math.Abs(left.Top-right.Top)>Math.Max(left.Height,right.Height)*.6)width=Math.Max(4,left.Width);
         var rectangle=new Rect(Math.Min(left.Left,right.Left),Math.Min(left.Top,right.Top),Math.Max(3,width),Math.Max(left.Height,right.Height));
-        if(rectangles.Count>0){var previous=rectangles[rectangles.Count-1];if(Math.Abs(previous.Top-rectangle.Top)<1&&Math.Abs(previous.Height-rectangle.Height)<1&&rectangle.Left<=previous.Right+2){previous.Union(rectangle);rectangles[rectangles.Count-1]=previous;return;}}
+        if(rectangles.Count>0){var previous=rectangles[rectangles.Count-1];if(Math.Abs(previous.Top-rectangle.Top)<1&&Math.Abs(previous.Height-rectangle.Height)<1&&rectangle.Left<=previous.Right+2&&previous.Left<=rectangle.Right+2){previous.Union(rectangle);rectangles[rectangles.Count-1]=previous;return;}}
         rectangles.Add(rectangle);
     }
 }
@@ -103,19 +201,10 @@ public partial class MainWindow {
         if(index<0||searchHost.Visibility!=Visibility.Visible)return;
         if(created!=null){created.SourceStart=index;created.SourceLength=QueryText().Length;created.Reposition();}
     }
-    /* While the query is still being typed (or composed) no match owns the selection, so the
-       current-match range is empty. Mark every match the viewport shows instead. */
     void UpdateSearchHighlightAll(SearchMap map,List<int> matches){
         var highlight=EnsureSourceHighlight();if(highlight==null)return;
-        highlight.Clear();
-        if(matches==null||matches.Count==0||searchHost.Visibility!=Visibility.Visible)return;
-        int cap=Math.Min(matches.Count,4000);
-        var starts=new List<int>(cap);var lengths=new List<int>(cap);
-        for(int i=0;i<cap;i++){
-            int at,length;bool isProtected;MatchSourceRange(map,i,matches[i],QueryText().Length,out at,out length,out isProtected);
-            if(length>0){starts.Add(at);lengths.Add(length);}
-        }
-        highlight.SetExtras(starts,lengths);highlight.Reposition();
+        if(matches==null||matches.Count==0||searchHost.Visibility!=Visibility.Visible){highlight.Clear();return;}
+        highlight.SetMatches(map,matches,QueryText().Length);
     }
 }
 }

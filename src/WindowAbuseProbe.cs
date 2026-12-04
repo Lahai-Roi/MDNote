@@ -24,7 +24,7 @@ namespace MDNote {
 // Dialogs: the save prompt is answered through the app's own queuedSaveChoices seam, never by a
 // real modal wait. The WPF dialogs the commands themselves open (about, shortcuts, link text,
 // custom table) are closed by a probe timer so their open/close path is exercised; native file /
-// print / font / colour dialogs are not invoked. The clipboard, the user's settings, the recovery
+// print / font dialogs are not invoked. The custom colour dialog is closed by a probe timer. The clipboard, the user's settings, the recovery
 // store and the desktop are never touched: fixtures are generated under the result folder only.
 // Report: <dir>\window-abuse-probe.txt, window-abuse-probe-PASS.txt / window-abuse-probe-FAIL.txt.
 internal static class WindowAbuseProbe {
@@ -510,6 +510,13 @@ internal static class WindowAbuseProbe {
         TabControl tabs=Tabs(window);
         if (tabs==null||index<0||index>=tabs.Items.Count) return;
         tabs.SelectedIndex=index;
+    }
+    static void ForceSwitchTab(MainWindow window,int index) {
+        TabControl tabs=Tabs(window);
+        TabItem item=(TabItem)tabs.Items[index];
+        Call(window,"SwitchTab",item.Tag);
+        // SwitchTab changes the document but not the strip. Match the already-active tab.
+        tabs.SelectedItem=item;
     }
     static void Type(MainWindow window,string text) { Source(window).TextArea.PerformTextInput(text); }
     static void Select(MainWindow window,int start,int length) { Source(window).Select(start,length); }
@@ -1503,10 +1510,8 @@ internal static class WindowAbuseProbe {
         currentMode="live";
         MainWindow window=null;
         bool oldAlways=false,oldNewText=false;
-        string[] oldKeys=null;
         try { oldAlways=StaticField<bool>("alwaysEditing"); } catch (Exception) { }
         try { oldNewText=StaticField<bool>("newDocumentsText"); } catch (Exception) { }
-        try { oldKeys=(string[])((string[])StaticField<string[]>("functionKeys")).Clone(); } catch (Exception) { }
         try {
             window=NewWindow(1200,820);
             Call(window,"SetLiveMode",new object[] {true});
@@ -1525,7 +1530,7 @@ internal static class WindowAbuseProbe {
             // File > New: the menu item and the toolbar new button both add one tab.
             ParityStep(window,"menu:new",null,
                 delegate { Press(ChildItem(fileMenu,"새로 만들기")); Pump(); },
-                delegate { Press(ToolbarButtonByTip(window,"새 문서 만들기 (Ctrl+N)")); Pump(); });
+                delegate { Press(ButtonField(window,"quickNew")); Pump(); });
             ResetBaseline(window,"Menu fixture line one\n\nsecond paragraph\n",0);
             Check("menu:new","menu:new",Documents(window).Count==1,"the baseline reset removed the extra tab",
                 "documents="+Documents(window).Count);
@@ -1757,7 +1762,6 @@ internal static class WindowAbuseProbe {
         } finally {
             try { SetStaticField("alwaysEditing",oldAlways); } catch (Exception) { }
             try { SetStaticField("newDocumentsText",oldNewText); } catch (Exception) { }
-            if (oldKeys!=null) { try { SetStaticField("functionKeys",oldKeys); } catch (Exception) { } }
             CloseQuiet(window);
         }
     }
@@ -2400,9 +2404,25 @@ internal static class WindowAbuseProbe {
     static bool TagActive(FrameworkElement control) {
         return control!=null&&String.Equals(Convert.ToString(control.Tag),"Active",StringComparison.Ordinal);
     }
+    static ShortcutProfile BindProbeKey(ShortcutProfile profile,string id,Key key) {
+        ShortcutGesture gesture;ShortcutProfile updated;string conflict;
+        if (!ShortcutGesture.TryCreate(ModifierKeys.None,key,out gesture)||
+            !profile.TrySetBinding(id,0,gesture,true,out updated,out conflict))
+            throw new InvalidOperationException("Cannot assign "+key+" to "+id);
+        return updated;
+    }
+    static void RaiseAssignedFunctionKey(MainWindow window,string legacyId) {
+        var command=ShortcutCatalog.FindLegacy(legacyId);
+        if (command==null) throw new InvalidOperationException("Unknown shortcut: "+legacyId);
+        var previous=ShortcutStore.Current;
+        ShortcutStore.Apply(BindProbeKey(previous,command.Id,Key.F13));
+        try {
+            if (!RaiseKey(window,Key.F13)) throw new InvalidOperationException("Window did not handle F13 for "+command.Id);
+        } finally { ShortcutStore.Apply(previous); }
+    }
     static void ShortcutParity(MainWindow window,string id,string fixture,int caret,Action counterpart,bool expectTextChange) {
         ResetBaseline(window,fixture,caret);
-        RunStep("shortcut:"+id+":fkey",delegate { Call(window,"ExecuteFunction",new object[] {id}); Pump(); });
+        RunStep("shortcut:"+id+":fkey",delegate { RaiseAssignedFunctionKey(window,id); Pump(); });
         Flush(window);
         string fkey=Outcome(window);
         string fkeyText=Buffer(window);
@@ -2421,7 +2441,7 @@ internal static class WindowAbuseProbe {
         string table="| A | B |\n| --- | --- |\n| C | D |\n";
         int caret=table.IndexOf("| C",StringComparison.Ordinal)+2;
         ResetBaseline(window,table,caret);
-        RunStep("shortcut:"+id+":fkey",delegate { Call(window,"ExecuteFunction",new object[] {id}); Pump(); });
+        RunStep("shortcut:"+id+":fkey",delegate { RaiseAssignedFunctionKey(window,id); Pump(); });
         Flush(window);
         string fkey=Outcome(window);
         Check("shortcut:effect",id,!String.Equals(Buffer(window),table,StringComparison.Ordinal),
@@ -2447,7 +2467,7 @@ internal static class WindowAbuseProbe {
             SelectTab(window,0);
             Pump();
             string label=pass==0?"shortcut:"+id+":fkey":"shortcut:"+id+":toolbar";
-            if (pass==0) RunStep(label,delegate { Call(window,"ExecuteFunction",new object[] {id}); Pump(); });
+            if (pass==0) RunStep(label,delegate { RaiseAssignedFunctionKey(window,id); Pump(); });
             else RunStep(label,delegate { Call(window,"CycleTab",new object[] {direction}); Pump(); });
             Flush(window);
             string outcome=Outcome(window);
@@ -2465,10 +2485,13 @@ internal static class WindowAbuseProbe {
     static void ScenarioShortcuts() {
         currentMode="live";
         MainWindow window=null;
-        string[] oldKeys=null;
-        try { oldKeys=(string[])((string[])StaticField<string[]>("functionKeys")).Clone(); } catch (Exception) { }
+        var oldProfile=ShortcutStore.Current;
+        var oldFocus=MainWindow.FunctionKeyFocus;
+        var oldModifiers=MainWindow.ShortcutModifiersProbe;
         try {
             window=NewWindow(1100,780);
+            MainWindow.FunctionKeyFocus=delegate { return Source(window).TextArea; };
+            MainWindow.ShortcutModifiersProbe=ModifierKeys.None;
             Call(window,"SetLiveMode",new object[] {true});
             Call(window,"SetText",new object[] {"Shortcut fixture\n"});
             Call(window,"SetMode",new object[] {true});
@@ -2480,10 +2503,8 @@ internal static class WindowAbuseProbe {
             for (int i=0;i<dispatchIds.Length;i++) {
                 string id=dispatchIds[i];
                 ResetBaseline(window,"Function key baseline\n",0);
-                string[] keys=new string[12];
-                for (int j=0;j<keys.Length;j++) keys[j]="none";
-                keys[i]=id;
-                SetStaticField("functionKeys",keys);
+                Key key=Key.F1+i;
+                ShortcutStore.Apply(BindProbeKey(ShortcutStore.Defaults,ShortcutCatalog.FindLegacy(id).Id,key));
                 bool darkBefore=FieldBool(window,"dark");
                 bool wrapBefore=FieldBool(window,"wordWrap");
                 double fontBefore=(double)FieldObject(window,"fontSize");
@@ -2519,27 +2540,23 @@ internal static class WindowAbuseProbe {
 
             // An unassigned F key must leave the event unhandled, so the IME (for example the
             // Japanese IME's F6-F10 conversion outside composition) still receives it.
-            string[] noneKeys=new string[12];
-            for (int j=0;j<noneKeys.Length;j++) noneKeys[j]="none";
-            SetStaticField("functionKeys",noneKeys);
+            ShortcutProfile unbound;string conflict;
+            if (!ShortcutStore.Defaults.TrySetBinding("format.inlineCode",0,default(ShortcutGesture),false,out unbound,out conflict))
+                throw new InvalidOperationException("Cannot clear F7 for the unassigned-key test");
+            ShortcutStore.Apply(unbound);
+            ResetBaseline(window,"None shortcut\n",0);
             bool noneHandled=true;
             RunStep("shortcut:F7=none",delegate { noneHandled=RaiseKey(window,Key.F7); });
-            Check("shortcut:unassigned","F7=none",!noneHandled,
-                "an unassigned F key leaves the event unhandled","handled="+noneHandled);
+            Check("shortcut:unassigned","F7=none",!noneHandled&&Buffer(window)=="None shortcut\n",
+                "an unassigned F key is unhandled and changes nothing","handled="+noneHandled+" text=["+OneLine(Buffer(window))+"]");
 
-            if (oldKeys!=null) SetStaticField("functionKeys",oldKeys);
+            ShortcutStore.Apply(ShortcutStore.Defaults);
 
-            // Every ShortcutSettings id, through ExecuteFunction (the F-key dispatch target) and its
-            // toolbar/menu counterpart.
-            string[] ids=(string[])StaticField<string[]>("ShortcutIds");
-            for (int i=0;i<ids.Length;i++) {
-                string id=ids[i];
-                if (id=="none") {
-                    ResetBaseline(window,"None shortcut\n",0);
-                    RunStep("shortcut:none",delegate { Call(window,"ExecuteFunction",new object[] {"none"}); Pump(); });
-                    Check("shortcut:noop","none",String.Equals(Buffer(window),"None shortcut\n",StringComparison.Ordinal),
-                        "the unassigned shortcut changes nothing","text=["+OneLine(Buffer(window))+"]");
-                } else if (id=="edit") {
+            // Compare the legacy command set via a real binding in the current router.
+            foreach (var command in ShortcutCatalog.Commands) {
+                string id=command.LegacyId;
+                if (id==null) continue;
+                if (id=="edit") {
                     ShortcutParity(window,id,"Edit mode fixture\n",0,delegate { Press(ButtonField(window,"editButton")); Pump(); },false);
                 } else if (id=="source") {
                     ShortcutParity(window,id,"Source mode fixture\n",0,delegate {
@@ -2591,7 +2608,7 @@ internal static class WindowAbuseProbe {
                     ResetBaseline(window,"Colour fixture line\n",0);
                     SetField(window,"customColor",System.Windows.Media.Colors.Red);
                     Call(window,"RenderPreservingView"); Pump();
-                    RunStep("shortcut:clearColor:fkey",delegate { Call(window,"ExecuteFunction",new object[] {id}); Pump(); });
+                    RunStep("shortcut:clearColor:fkey",delegate { RaiseAssignedFunctionKey(window,id); Pump(); });
                     Flush(window);
                     string fkey=Outcome(window);
                     ResetBaseline(window,"Colour fixture line\n",0);
@@ -2606,7 +2623,7 @@ internal static class WindowAbuseProbe {
                     TableShortcutParity(window,id,action);
                 } else if (id=="color") {
                     ResetBaseline(window,"Colour popup fixture\n",0);
-                    RunStep("shortcut:color",delegate { Call(window,"ExecuteFunction",new object[] {"color"}); Pump(); });
+                    RunStep("shortcut:color",delegate { RaiseAssignedFunctionKey(window,"color"); Pump(); });
                     var popup=(System.Windows.Controls.Primitives.Popup)FieldObject(window,"colorPopup");
                     Check("shortcut:effect","color",popup!=null&&popup.IsOpen,"the colour shortcut opens the palette","open="+(popup!=null&&popup.IsOpen));
                     if (popup!=null) popup.IsOpen=false;
@@ -2614,7 +2631,7 @@ internal static class WindowAbuseProbe {
                         "the colour palette does not change the text","text=["+OneLine(Buffer(window))+"]");
                 } else if (id=="size") {
                     ResetBaseline(window,"Size box fixture\n",0);
-                    RunStep("shortcut:size",delegate { Call(window,"ExecuteFunction",new object[] {"size"}); Pump(); });
+                    RunStep("shortcut:size",delegate { RaiseAssignedFunctionKey(window,"size"); Pump(); });
                     var sizes=Field<ComboBox>(window,"sizes");
                     Check("shortcut:effect","size",sizes.IsDropDownOpen,"the size shortcut opens the size list","open="+sizes.IsDropDownOpen);
                     sizes.IsDropDownOpen=false;
@@ -2622,7 +2639,7 @@ internal static class WindowAbuseProbe {
                         "the size list does not change the text","text=["+OneLine(Buffer(window))+"]");
                 } else if (id=="link") {
                     ResetBaseline(window,"Link shortcut fixture\n",0);
-                    ModalResult first=RunModal(window,delegate { Call(window,"ExecuteFunction",new object[] {"link"}); },100);
+                    ModalResult first=RunModal(window,delegate { RaiseAssignedFunctionKey(window,"link"); },100);
                     string firstText=Buffer(window);
                     ResetBaseline(window,"Link shortcut fixture\n",0);
                     ModalResult second=RunModal(window,delegate { Press(ButtonField(window,"linkButton")); },100);
@@ -2632,7 +2649,7 @@ internal static class WindowAbuseProbe {
                         "fkeySaw="+first.Saw+", toolbarSaw="+second.Saw+", text=["+OneLine(Buffer(window))+"]");
                 } else if (id=="table") {
                     ResetBaseline(window,"Table shortcut fixture\n",0);
-                    ModalResult custom=RunModal(window,delegate { Call(window,"ExecuteFunction",new object[] {"table"}); },100);
+                    ModalResult custom=RunModal(window,delegate { RaiseAssignedFunctionKey(window,"table"); },100);
                     Check("shortcut:effect",id,custom.Saw,"the table shortcut opens its size prompt","saw="+custom.Saw);
                     Check("shortcut:effect",id,String.Equals(Buffer(window),"Table shortcut fixture\n",StringComparison.Ordinal),
                         "the table shortcut does not change the text when cancelled","text=["+OneLine(Buffer(window))+"]");
@@ -2755,7 +2772,9 @@ internal static class WindowAbuseProbe {
         } catch (Exception ex) {
             Fail("shortcut:scenario","shortcut","the shortcut scenario completes",ExceptionText(ex));
         } finally {
-            if (oldKeys!=null) { try { SetStaticField("functionKeys",oldKeys); } catch (Exception) { } }
+            MainWindow.FunctionKeyFocus=oldFocus;
+            MainWindow.ShortcutModifiersProbe=oldModifiers;
+            ShortcutStore.Apply(oldProfile);
             CloseQuiet(window);
         }
     }
@@ -3154,6 +3173,167 @@ internal static class WindowAbuseProbe {
         }
         return result;
     }
+    delegate bool NativeWindowVisitor(IntPtr window,IntPtr data);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    static extern uint GetCurrentThreadId();
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern bool EnumThreadWindows(uint thread,NativeWindowVisitor visitor,IntPtr data);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern IntPtr GetWindow(IntPtr window,uint command);
+    [System.Runtime.InteropServices.DllImport("user32.dll",CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
+    static extern int GetClassName(IntPtr window,StringBuilder name,int capacity);
+    [System.Runtime.InteropServices.DllImport("user32.dll",CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
+    static extern bool PostMessage(IntPtr window,uint message,IntPtr wParam,IntPtr lParam);
+    static IntPtr FindOwnedNativeNotice(uint thread,IntPtr owner) {
+        IntPtr result=IntPtr.Zero;
+        EnumThreadWindows(thread,delegate(IntPtr window,IntPtr data) {
+            if (GetWindow(window,4)!=owner) return true; // GW_OWNER
+            var name=new StringBuilder(32);
+            if (GetClassName(window,name,name.Capacity)==0||name.ToString()!="#32770") return true;
+            result=window;
+            return false;
+        },IntPtr.Zero);
+        return result;
+    }
+    static void CheckNativeNoticeDispatch() {
+        const string step="windows:native-notice-defers-dispatch";
+        MainWindow window=NewWindow(900,700);
+        var timer=new DispatcherTimer(DispatcherPriority.Normal) {Interval=TimeSpan.FromMilliseconds(30)};
+        try {
+            window.ApplyOpenInTabs(true);
+            window.SetText("Original document\n");
+            MarkSaved(window);
+            Pump();
+            object origin=ActiveDocument(window);
+            int count=Documents(window).Count;
+            string file=WriteFixture("native-notice-deferred.md","# Forwarded during image notice\n");
+            IntPtr owner=new System.Windows.Interop.WindowInteropHelper(window).Handle;
+            if (owner==IntPtr.Zero) throw new InvalidOperationException("No window handle for native notice probe");
+            uint uiThread=GetCurrentThreadId();
+            bool dispatched=false,sawGuard=false,stayed=false,dismissed=false;
+            bool timedOut=false,waiting=true;
+            object timeoutGate=new object();
+            string error=null;
+            timer.Tick+=delegate {
+                IntPtr notice=FindOwnedNativeNotice(uiThread,owner);
+                if (notice==IntPtr.Zero) return;
+                try {
+                    if (!dispatched) {
+                        sawGuard=window.IsDocumentDialogOpen&&MainWindow.HasOpenDocumentDialog(Application.Current);
+                        SetActivationWindow(window);
+                        dispatched=true;
+                        DispatchFiles(new string[] {file});
+                        stayed=Documents(window).Count==count&&Object.ReferenceEquals(ActiveDocument(window),origin)&&!window.ContainsFile(file);
+                    }
+                    // The notice has one button (OK). Click the actual button rather than posting
+                    // a bare IDOK to the dialog; do it on this tick, without waiting for another.
+                    IntPtr button=GetWindow(notice,5); // GW_CHILD
+                    while (button!=IntPtr.Zero) {
+                        var name=new StringBuilder(32);
+                        if (GetClassName(button,name,name.Capacity)>0&&name.ToString()=="Button") break;
+                        button=GetWindow(button,2); // GW_HWNDNEXT
+                    }
+                    if (button==IntPtr.Zero) { error="Native notice OK button not found."; return; }
+                    dismissed=PostMessage(button,0x00F5,IntPtr.Zero,IntPtr.Zero); // BM_CLICK
+                    if (dismissed) timer.Stop();
+                } catch (Exception ex) { error=ExceptionText(ex); }
+            };
+            timer.Start();
+            // The deadline must still dismiss the notice if dispatcher ticks stop inside the native loop.
+            using (var timeout=new Timer(delegate(object state) {
+                lock (timeoutGate) {
+                    if (!waiting) return;
+                    timedOut=true;
+                    IntPtr notice=FindOwnedNativeNotice(uiThread,owner);
+                    if (notice!=IntPtr.Zero) PostMessage(notice,0x0010,IntPtr.Zero,IntPtr.Zero); // WM_CLOSE
+                }
+            },null,5000,100)) {
+                try { Call(window,"ShowImageTxtNotice"); }
+                finally {
+                    lock (timeoutGate) { waiting=false; }
+                    timer.Stop();
+                }
+            }
+            Pump();
+            bool opened=Documents(window).Count==count+1&&TabSelectedFor(window,file)&&window.DocumentDialogDepth==0;
+            bool kept=Documents(window).Contains(origin);
+            if (timedOut) error="Native notice did not return within 5 seconds. "+error;
+            Check("window:native-notice-guard",step,dispatched&&sawGuard&&stayed&&dismissed&&opened&&kept&&error==null,
+                "the real image notice holds forwarded opens until dismissal and keeps the original tab",
+                "dispatched="+dispatched+", guard="+sawGuard+", stayed="+stayed+", dismissed="+dismissed+", opened="+opened+", kept="+kept+", error="+OneLine(error));
+        } finally {
+            timer.Stop();
+            SetActivationWindow(null);
+            CloseQuiet(window);
+        }
+    }
+    static void CheckCustomColorOwner() {
+        const string step="windows:custom-color-owner";
+        MainWindow owner=NewWindow(900,700),other=NewWindow(900,700);
+        try {
+            Call(owner,"SetLiveMode",new object[] {true});
+            Call(owner,"SetText",new object[] {"Color owner fixture\n"});
+            Call(owner,"SetMode",new object[] {true});
+            MarkSaved(owner); Pump();
+            owner.Topmost=true;
+            IntPtr ownerHandle=new System.Windows.Interop.WindowInteropHelper(owner).Handle;
+            IntPtr otherHandle=new System.Windows.Interop.WindowInteropHelper(other).Handle;
+            uint thread=GetCurrentThreadId();
+            var existing=new HashSet<IntPtr>();
+            EnumThreadWindows(thread,delegate(IntPtr candidate,IntPtr data) { existing.Add(candidate); return true; },IntPtr.Zero);
+            SetActiveWindow(otherHandle);
+            bool otherActive=GetActiveWindow()==otherHandle;
+            object gate=new object();
+            bool waiting=true,saw=false,owned=false,dismissed=false;
+            using (var timeout=new Timer(delegate(object state) {
+                lock (gate) {
+                    if (!waiting) return;
+                    EnumThreadWindows(thread,delegate(IntPtr candidate,IntPtr data) {
+                        if (existing.Contains(candidate)) return true;
+                        var name=new StringBuilder(32);
+                        if (GetClassName(candidate,name,name.Capacity)==0||name.ToString()!="#32770") return true;
+                        saw=true; owned=GetWindow(candidate,4)==ownerHandle;
+                        dismissed=PostMessage(candidate,0x0010,IntPtr.Zero,IntPtr.Zero);
+                        return false;
+                    },IntPtr.Zero);
+                }
+            },null,100,100)) {
+                try { Call(owner,"ChooseCustomTextColor"); }
+                finally { lock (gate) { waiting=false; } }
+            }
+            Check("window:custom-color-owner",step,otherActive&&saw&&owned&&dismissed,
+                "the custom color dialog is owned by its topmost editor", "saw="+saw+", owned="+owned+", dismissed="+dismissed+", otherActive="+otherActive);
+        } finally { CloseQuiet(other); CloseQuiet(owner); }
+    }
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern IntPtr SetActiveWindow(IntPtr window);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern IntPtr GetActiveWindow();
+    static void CheckUpdateDialogOwner() {
+        const string step="windows:update-dialog-restores-owner";
+        MainWindow owner=NewWindow(900,700);
+        try {
+            MethodInfo present=typeof(UpdateChecker).GetMethod("Present",Members);
+            if (present==null) throw new MissingMemberException("UpdateChecker.Present");
+            Version current=new Version(1,0,0),latest=new Version(2,0,0);
+            for (int i=0;i<3;i++) {
+                int kind=i;
+                owner.WindowState=WindowState.Minimized; Pump();
+                bool minimized=owner.WindowState==WindowState.Minimized,restored=false,correctOwner=false;
+                ModalResult result=DriveModal(owner,delegate {
+                    if (kind==2) UpdateChecker.ShowDetails(owner,current,latest,null);
+                    else present.Invoke(null,new object[] {owner,kind==1,current,latest,null});
+                },delegate {
+                    restored=owner.WindowState!=WindowState.Minimized;
+                    foreach (Window candidate in Application.Current.Windows) {
+                        if (!(candidate is MainWindow)&&candidate.IsLoaded&&candidate.IsVisible&&Object.ReferenceEquals(candidate.Owner,owner)) correctOwner=true;
+                    }
+                },delegate(Window dialog) { dialog.Close(); });
+                Check("window:update-dialog-restores-owner",step+"-"+kind,minimized&&restored&&correctOwner&&result.Saw&&result.Closed&&result.Error==null,
+                    "each update dialog restores its minimized owner before showing", "minimized="+minimized+", restored="+restored+", owned="+correctOwner+", saw="+result.Saw+", closed="+result.Closed+", error="+OneLine(result.Error));
+            }
+        } finally { CloseQuiet(owner); }
+    }
     static void ScenarioWindows() {
         currentMode="live";
         MainWindow first=null,second=null,closer=null;
@@ -3327,7 +3507,6 @@ internal static class WindowAbuseProbe {
             MainWindow promptWin=NewWindow(900,700);
             try {
                 object originTab=null,otherTab=null;
-                string originBefore="",otherBefore="";
                 RunStep("windows:prompt-defers-dispatch",delegate {
                     Call(promptWin,"SetLiveMode",new object[] {true});
                     Call(promptWin,"SetText",new object[] {"Click word\n"});
@@ -3351,7 +3530,6 @@ internal static class WindowAbuseProbe {
                     object secondTab=Documents(promptWin).Count>1?Documents(promptWin)[1]:null;
                     string secondAfter=secondTab==null?"":TabBufferFor(promptWin,secondTab);
                     otherTab=secondTab;
-                    otherBefore=secondAfter;
                     Check("window:prompt-dispatch","windows:prompt-defers-dispatch",
                         modal.Saw&&modal.Closed&&modal.Error==null&&sawGuard&&!openedWhileModal&&
                         Documents(promptWin).Count==2&&
@@ -3373,10 +3551,11 @@ internal static class WindowAbuseProbe {
                     SetField(promptWin,"saved",Buffer(promptWin));
                     Pump();
                     Select(promptWin,6,4);
-                    originBefore=TabBufferFor(promptWin,originTab);
+                    string originBefore=TabBufferFor(promptWin,originTab);
+                    string otherBefore=TabBufferFor(promptWin,otherTab);
                     ModalResult stale=DriveInputPrompt(promptWin,
                         delegate { Call(promptWin,"InsertLink"); },
-                        delegate { SelectTab(promptWin,1); },
+                        delegate { ForceSwitchTab(promptWin,1); },
                         "https://example.org/stale-wrong-tab");
                     Pump();
                     bool linkDropped=stale.Saw&&stale.Closed&&stale.Error==null&&
@@ -3418,10 +3597,13 @@ internal static class WindowAbuseProbe {
                             try { candidate.Close(); } catch (Exception) { }
                         }
                     };
+                    string originBefore,otherBefore;
                     strayGuard.Start();
                     try {
                         MainWindow.KeyboardCommandFocus=delegate { return true; };
                         MainWindow.ShortcutModifiersProbe=ModifierKeys.Control;
+                        originBefore=TabBufferFor(promptWin,originTab);
+                        otherBefore=TabBufferFor(promptWin,otherTab);
                         ed0.SimulateImeCommit(1);
                         RaiseKey(promptWin,Key.K);
                         MethodInfo runParked=typeof(SourceEditor).GetMethod("RunParked",Members);
@@ -3454,9 +3636,11 @@ internal static class WindowAbuseProbe {
                 RunStep("windows:table-prompt-target",delegate {
                     SelectTab(promptWin,0); Pump();
                     Select(promptWin,6,4);
+                    string originBefore=TabBufferFor(promptWin,originTab);
+                    string otherBefore=TabBufferFor(promptWin,otherTab);
                     ModalResult tableStale=DriveModal(promptWin,
                         delegate { Call(promptWin,"ShowCustomTable"); },
-                        delegate { SelectTab(promptWin,1); },
+                        delegate { ForceSwitchTab(promptWin,1); },
                         delegate(Window tableModal) {
                             Button insertBtn=FindDefaultButton(tableModal);
                             if (insertBtn!=null) Press(insertBtn); else tableModal.Close();
@@ -3469,13 +3653,14 @@ internal static class WindowAbuseProbe {
 
                     SelectTab(promptWin,0); Pump();
                     Select(promptWin,0,0);
+                    string cancelBefore=Buffer(promptWin);
                     ModalResult tableCancel=DriveModal(promptWin,
                         delegate { Call(promptWin,"ShowCustomTable"); },
                         null,
                         delegate(Window tableModal) { tableModal.Close(); });
                     Pump();
                     bool tableCancelled=tableCancel.Saw&&tableCancel.Closed&&tableCancel.Error==null&&
-                        String.Equals(Buffer(promptWin),originBefore,StringComparison.Ordinal);
+                        String.Equals(Buffer(promptWin),cancelBefore,StringComparison.Ordinal);
 
                     ModalResult tableAccept=DriveModal(promptWin,
                         delegate { Call(promptWin,"ShowCustomTable"); },
@@ -3539,6 +3724,36 @@ internal static class WindowAbuseProbe {
                 }
             });
 
+            RunStep("windows:native-notice-defers-dispatch",CheckNativeNoticeDispatch);
+            RunStep("windows:custom-color-owner",CheckCustomColorOwner);
+            RunStep("windows:update-dialog-restores-owner",CheckUpdateDialogOwner);
+
+            RunStep("windows:modal-license-theme",delegate {
+                MainWindow owner=NewWindow(900,700);
+                try {
+                    Call(owner,"SetDark",new object[] {true});Pump();
+                    bool merged=false,font=false,styled=false;
+                    ModalResult license=DriveModal(owner,delegate { Call(owner,"ShowLicense",new object[] {owner}); },null,delegate(Window dialog) {
+                        try {
+                            merged=dialog.Resources.MergedDictionaries.Contains(owner.Resources);
+                            var box=dialog.Content as TextBox;
+                            font=box!=null&&box.FontFamily.Source==owner.FontFamily.Source;
+                            if(box!=null){
+                                dialog.UpdateLayout();box.ApplyTemplate();
+                                var viewer=box.Template.FindName("PART_ContentHost",box) as ScrollViewer;
+                                if(viewer!=null){
+                                    viewer.ApplyTemplate();
+                                    var bar=viewer.Template.FindName("PART_VerticalScrollBar",viewer) as System.Windows.Controls.Primitives.ScrollBar;
+                                    styled=bar!=null&&bar.Style!=null&&Object.ReferenceEquals(bar.Style,owner.TryFindResource(typeof(System.Windows.Controls.Primitives.ScrollBar)))&&viewer.ComputedVerticalScrollBarVisibility==Visibility.Visible;
+                                }
+                            }
+                        } finally { dialog.Close(); }
+                    });
+                    Check("window:modal-license-theme","windows:modal-license-theme",license.Saw&&license.Closed&&license.Error==null&&merged&&font&&styled,
+                        "BH-23 license uses the main window font and themed scrollbar", "saw="+license.Saw+", merged="+merged+", font="+font+", scrollbar="+styled+", err="+OneLine(license.Error));
+                } finally { CloseQuiet(owner); }
+            });
+
             RunStep("windows:modal-dialog-depth-guard",delegate {
                 MainWindow depthWin=NewWindow(900,700);
                 try {
@@ -3579,8 +3794,25 @@ internal static class WindowAbuseProbe {
                     });
                     bool nestedOk=caughtNested&&nestedOuter1==1&&nestedInner==2&&nestedOuter2==1&&depthWin.DocumentDialogDepth==0;
 
+                    TabControl depthTabs=Tabs(depthWin);
+                    object originalTab=ActiveDocument(depthWin),originalItem=depthTabs.SelectedItem;
+                    bool selectionReady=originalTab!=null&&depthTabs.SelectedIndex==0&&depthTabs.Items.Count>1;
+                    int selectedWhileModal=-1;
+                    bool activeUnchanged=false,selectionRestored=false;
+                    depthWin.RunModalDialog(delegate {
+                        SelectTab(depthWin,1);
+                        selectedWhileModal=depthTabs.SelectedIndex;
+                        activeUnchanged=Object.ReferenceEquals(ActiveDocument(depthWin),originalTab);
+                        selectionRestored=selectedWhileModal==0&&Object.ReferenceEquals(depthTabs.SelectedItem,originalItem);
+                    });
+                    Check("window:modal-tab-switch-refused","windows:modal-dialog-depth-guard",
+                        selectionReady&&activeUnchanged&&selectionRestored,
+                        "a user tab switch during a document dialog leaves the active document and selected tab unchanged",
+                        "ready="+selectionReady+", requested=1, selected="+selectedWhileModal+", activeUnchanged="+activeUnchanged+
+                        ", selectionRestored="+selectionRestored);
+
                     string keptTab=depthWin.RunModalDialog<string>(delegate { return "kept"; },true);
-                    string switchedTab=depthWin.RunModalDialog<string>(delegate { SelectTab(depthWin,1); return "stale"; },true);
+                    string switchedTab=depthWin.RunModalDialog<string>(delegate { ForceSwitchTab(depthWin,1); return "stale"; },true);
                     bool sameTabOk=keptTab=="kept"&&switchedTab==null&&depthWin.DocumentDialogDepth==0;
 
                     int asyncSawOk=-1,asyncSawErr=-1;
@@ -3708,7 +3940,7 @@ internal static class WindowAbuseProbe {
         text.Append("- windows: offscreen MainWindow instances; no SendInput; no window is raised on the user's desktop\n");
         text.Append("- dialogs: save prompts answered through the app's queuedSaveChoices seam; the app's own WPF dialogs\n")
             .Append("  (about, shortcut settings, link text, custom table/line spacing) are closed by a probe timer;\n")
-            .Append("  native file/print/font/colour dialogs are not opened\n");
+            .Append("  the native custom colour dialog is closed by a timer; file/print/font dialogs are not opened\n");
         text.Append("- runtime: ").Append(watch==null?0:watch.ElapsedMilliseconds).Append(" ms")
             .Append(budgetReached?" (budget reached; run incomplete)":"").Append('\n');
         if (fatal!=null) text.Append("\n## Fatal\n- ").Append(OneLine(fatal.ToString())).Append('\n');

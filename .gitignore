@@ -1,6 +1,9 @@
 # 공개하지 않는 작업 파일 (로컬 전용)
 /CLAUDE.md
+/AGENTS.md
+/이전 지침 백업/
 /.claude/
+/.mixdog/
 /tools/
 /work/
 /vm/

@@ -6,16 +6,17 @@ using System.Windows.Media;
 namespace MDNote {
 public partial class MainWindow {
     string language="ko";
-    /* Weak keys: ApplyLanguage walks the whole window and every translated one-shot dialog, so a plain
-       Dictionary kept each closed window/menu (and the Click closures on it) alive for the whole session. */
+    sealed class FileSystemLabel : TextBlock {}
     readonly System.Runtime.CompilerServices.ConditionalWeakTable<DependencyObject,string> originalLabels=new System.Runtime.CompilerServices.ConditionalWeakTable<DependencyObject,string>();
     readonly System.Runtime.CompilerServices.ConditionalWeakTable<DependencyObject,string> originalTips=new System.Runtime.CompilerServices.ConditionalWeakTable<DependencyObject,string>();
-    /* Screen-reader names are a second string a control carries in one language; the tooltip pass is
-       the only place that re-applies text after a language switch, so it re-applies this one too. */
     readonly System.Runtime.CompilerServices.ConditionalWeakTable<DependencyObject,string> originalNames=new System.Runtime.CompilerServices.ConditionalWeakTable<DependencyObject,string>();
     readonly List<MenuItem> languageItems=new List<MenuItem>();
     static readonly string[] languageCodes={"ko","en","ja","zh-CN","zh-TW"};
     static readonly string[] languageNames={"한국어(Korean)","English","日本語(Japanese)","简体中文(Simplified Chinese)","繁體中文(Traditional Chinese)"};
+    internal static string KnownLanguage(string code){
+        foreach(string known in languageCodes)if(String.Equals(known,code,StringComparison.OrdinalIgnoreCase))return known;
+        return null;
+    }
     static Dictionary<string,string[]> translations;
     static Dictionary<string,string[]> EnsureTranslations(){
         if(translations!=null)return translations;
@@ -39,10 +40,7 @@ public partial class MainWindow {
         {"H1 제목(큰 제목)",new[]{"H1 heading (largest)","H1 見出し（大）","H1 标题（大标题）","H1 標題（大標題）"}},
         {"줄",new[]{" Ln"," 行"," 行"," 行"}},
 
-        /* b55: the status bar's caret, one pattern per language. The key is the Korean text itself, so Korean
-           output is unchanged; the old shared "줄"/"열" keys made English read "8 Ln, 4Columns". */
         {"{0}줄, {1}열",new[]{"Ln {0}, Col {1}","{0} 行、{1} 列","第 {0} 行，第 {1} 列","第 {0} 行，第 {1} 欄"}},
-        /* 2.6.0: go to line, selected count, date/time, line move/duplicate (T3 agy Hydrogen Medium). */
         {"줄 번호로 이동…",new[]{"Go To Line…","行へ移動…","转到行…","移至行…"}},
         {"줄 번호로 이동",new[]{"Go To Line","行へ移動","转到行","移至行"}},
         {"줄 번호",new[]{"Line number","行番号","行号","行號"}},
@@ -67,8 +65,6 @@ public partial class MainWindow {
 
         {"TXT 모드",new[]{"TXT mode","TXTモード","TXT 模式","TXT 模式"}},
 
-        /* 2026-11-09: the status bar's TXT toggle. Its tooltip names the direction the press will
-           take (TXT on/off); the accessibility name stays the short "TXT 모드" above. */
         {"TXT 모드 켜기: .txt 파일 형식으로 전환합니다.",new[]{"Turn on TXT mode: Switches to the .txt file format.","TXTモードをオン: .txt ファイル形式に切り替えます。","开启 TXT 模式：切换为 .txt 文件格式。","開啟 TXT 模式：切換為 .txt 檔案格式。"}},
         {"TXT 모드 끄기: .md 파일 형식으로 전환합니다.",new[]{"Turn off TXT mode: Switches to the .md file format.","TXTモードをオフ: .md ファイル形式に切り替えます。","关闭 TXT 模式：切换为 .md 文件格式。","關閉 TXT 模式：切換為 .md 檔案格式。"}},
 
@@ -95,11 +91,8 @@ public partial class MainWindow {
         {"확대율 초기화",new[]{"Reset zoom","ズームをリセット","重置缩放","重設縮放"}},
         {"체크/해제 | 저장 필요",new[]{"Check/uncheck | Save required","チェック切替 | 保存が必要","勾选/取消 | 需要保存","勾選/取消 | 需要儲存"}},
 
-        /* b55: link hover tooltip. The host appends " · <target>"; Translate() splits on " · "
-           so only this phrase is looked up and the target is kept verbatim. */
         {"Ctrl+클릭하여 열기",new[]{"Ctrl+click to open","Ctrl+クリックで開く","Ctrl+单击打开","Ctrl+按一下開啟"}},
         {"클릭하여 열기",new[]{"Click to open","クリックで開く","单击打开","按一下開啟"}},
-        /* 2.5.0: the tooltip now reads "<target> (Ctrl+클릭)"; only the gesture is looked up. */
         {"Ctrl+클릭",new[]{"Ctrl+click","Ctrl+クリック","Ctrl+单击","Ctrl+按一下"}},
         {"클릭",new[]{"Click","クリック","单击","按一下"}},
 
@@ -120,7 +113,6 @@ public partial class MainWindow {
         {"본문",new[]{"Body","本文","正文","內文"}},
         {"원문",new[]{"Source","ソース","源码","原始碼"}},
         {"코드",new[]{"Code","コード","代码","程式碼"}},
-        /* Live code block copy button: the transient status line answer. */
         {"코드를 복사했습니다",new[]{"Code copied","コードをコピーしました","已复制代码","已複製程式碼"}},
         {"구분",new[]{"Divider","水平線","分隔线","分隔線"}},
         {"체크리스트 삽입",new[]{"Insert task list","チェックリストを挿入","插入待办清单","插入待辦清單"}},
@@ -215,15 +207,12 @@ public partial class MainWindow {
         {"다크 모드 켜기/끄기",new[]{"Toggle dark mode","ダークモードの切り替え","切换深色模式","切換深色模式"}},
         {"수정 모드 켜기: 본문을 편집할 수 있습니다. (Ctrl+E)",new[]{"Turn on editing mode: Lets you edit the text. (Ctrl+E)","編集モードをオン: 本文を編集できます。(Ctrl+E)","开启编辑模式：可以编辑正文。(Ctrl+E)","開啟編輯模式：可以編輯內文。(Ctrl+E)"}},
         {"수정 모드 끄기: 읽기 모드로 전환합니다. (Ctrl+E)",new[]{"Turn off editing mode: Switches to read mode. (Ctrl+E)","編集モードをオフ: 閲覧モードに切り替えます。(Ctrl+E)","关闭编辑模式：切换到阅读模式。(Ctrl+E)","關閉編輯模式：切換到閱讀模式。(Ctrl+E)"}},
-        /* b56: the narrow toolbar row's overflow button ("»") */
         {"도구 더 보기",new[]{"More tools","その他のツール","更多工具","更多工具"}},
         {"탭 닫기 (Ctrl+W)",new[]{"Close tab (Ctrl+W)","タブを閉じる (Ctrl+W)","关闭标签页 (Ctrl+W)","關閉分頁 (Ctrl+W)"}},
         {"글자 크기는 6~120 사이의 숫자로 입력해 주세요.",new[]{"Enter a text size from 6 to 120.","文字サイズは6～120の数値で入力してください。","请输入 6～120 之间的文字大小。","請輸入 6～120 之間的文字大小。"}},
         {"적용",new[]{"Apply","適用","应用","套用"}},
         {"이전 검색 결과 (Shift+F3)",new[]{"Previous match (Shift+F3)","前の検索結果 (Shift+F3)","上一个匹配项 (Shift+F3)","上一個符合項目 (Shift+F3)"}},
         {"다음 검색 결과 (F3)",new[]{"Next match (F3)","次の検索結果 (F3)","下一个匹配项 (F3)","下一個符合項目 (F3)"}},
-        /* b58: the find bar's up/down buttons use these shorter captions for both the tooltip and the
-           screen-reader name; only the "(Shift+F3)"/"(F3)" variants existed. */
         {"이전 검색 결과",new[]{"Previous match","前の検索結果","上一个匹配项","上一個符合項目"}},
         {"다음 검색 결과",new[]{"Next match","次の検索結果","下一个匹配项","下一個符合項目"}},
         {"현재 항목 바꾸기",new[]{"Replace current match","現在の検索結果を置換","替换当前匹配项","取代目前符合項目"}},
@@ -238,23 +227,16 @@ public partial class MainWindow {
         {"보기(_V)",new[]{"View(_V)","表示(_V)","视图(_V)","檢視(_V)"}},
         {"도움말(_H)",new[]{"Help(_H)","ヘルプ(_H)","帮助(_H)","說明(_H)"}},
         {"최근 파일",new[]{"Recent files","最近使ったファイル","最近的文件","最近的檔案"}},
-        /* 2026-11-07: the two commands the recent-files submenu now carries below its entries (a forum
-           reader asked how to clear the history). */
         {"최근 파일 기록 삭제",new[]{"Clear recent files","最近使ったファイルの履歴を消去","清除最近的文件记录","清除最近的檔案記錄"}},
         {"최근 파일 사용 안 함",new[]{"Disable recent files","最近使ったファイルを無効にする","禁用最近的文件","停用最近的檔案"}},
         {"언어",new[]{"Language","言語","语言","語言"}},
         {"새로 만들기",new[]{"New","新規作成","新建","新增"}},
         {"열기…",new[]{"Open…","開く…","打开…","開啟…"}},
-        /* b56: the two File-menu entries that were built in Korean only (OpenEncoding.cs, Recovery.cs); the
-           strings come from the shared menu-translation list, zh-TW/zh-CN keep their own wording. */
         {"인코딩을 지정하여 열기…",new[]{"Open with Encoding…","エンコードを指定して開く…","以指定编码打开…","以指定編碼開啟…"}},
         {"복구할 문서…",new[]{"Recover Unsaved Documents…","保存されていない文書の回復…","恢复未保存的文档…","復原未儲存的文件…"}},
         {"저장",new[]{"Save","保存","保存","儲存"}},
         {"다른 이름으로 저장…",new[]{"Save as…","名前を付けて保存…","另存为…","另存新檔…"}},
         {"인쇄…",new[]{"Print…","印刷…","打印…","列印…"}},
-        /* 이전 세션 계속하기 (user, 2026-11-03): the File-menu option that closes without the save
-           prompt and reopens the unsaved text on the next start, named after Windows 11 Notepad's
-           own item. */
         {"이전 세션 계속하기",new[]{"Continue previous session","前のセッションを続行","继续上一个会话","繼續先前的工作階段"}},
         {"끝내기",new[]{"Exit","終了","退出","結束"}},
         {"수정 시작/종료",new[]{"Toggle editing","編集の開始 / 終了","开始 / 结束编辑","開始 / 結束編輯"}},
@@ -277,17 +259,14 @@ public partial class MainWindow {
         {"기본 글자색…",new[]{"Default text color…","既定の文字色…","默认文字颜色…","預設文字色彩…"}},
         {"기본 글자색 초기화",new[]{"Reset default text color","既定の文字色をリセット","重置默认文字颜色","重設預設文字色彩"}},
         {"다크 모드",new[]{"Dark mode","ダークモード","深色模式","深色模式"}},
-        /* 2.4.0 memory study (user 2026-11-09): the View-menu switch back to hardware drawing, off by default. */
         {"GPU 가속 사용",new[]{"Use GPU acceleration","GPU アクセラレーションを使う","使用 GPU 加速","使用 GPU 加速"}},
         {"끄면 메모리를 덜 씁니다. 화면이 끊기면 켜세요.",new[]{"Off uses less memory. Turn on if scrolling stutters.","オフにするとメモリ使用量が減ります。表示がカクつく場合はオンにしてください。","关闭可减少内存占用。若滚动卡顿请开启。","關閉可減少記憶體使用量。若捲動卡頓請開啟。"}},
         {"MDNote 정보",new[]{"About MDNote","MDNoteについて","关于 MDNote","關於 MDNote"}},
-        /* The help menu's manual update check (UpdateCheck.cs): its menu item, title, three outcomes and the one new button. */
         {"업데이트 확인",new[]{"Check for updates","更新の確認","检查更新","檢查更新"}},
         {"새 버전이 있습니다: {0}\n현재 버전: {1}",new[]{"A new version, {0}, is available.\nCurrent version: {1}","新しいバージョン {0} があります。\n現在のバージョン: {1}","有新版本 {0}。\n当前版本：{1}","有新版本 {0}。\n目前版本：{1}"}},
         {"최신 버전입니다. ({0})",new[]{"You are up to date. ({0})","最新バージョンです。({0})","已是最新版本。({0})","已是最新版本。({0})"}},
         {"업데이트를 확인하지 못했습니다.\n인터넷 연결을 확인한 뒤 다시 시도해 주세요.",new[]{"Could not check for updates.\nCheck your internet connection and try again.","更新を確認できませんでした。\nインターネット接続を確認してから、もう一度お試しください。","无法检查更新。\n请检查网络连接后重试。","無法檢查更新。\n請檢查網路連線後再試一次。"}},
         {"릴리스 페이지 열기",new[]{"Open release page","リリースページを開く","打开发布页面","開啟發行頁面"}},
-        /* 2.2.0 automatic check: the Help item that switches it, and the new-version dialog's check box. */
         {"업데이트 자동 확인",new[]{"Check for updates automatically","更新を自動的に確認","自动检查更新","自動檢查更新"}},
         {"새 버전({0})이 나왔습니다.",new[]{"Version {0} is available.","バージョン {0} が利用可能です。","新版本 {0} 已发布。","新版本 {0} 已發布。"}},
         {"자세히",new[]{"Details","詳細","详情","詳細資訊"}},
@@ -340,6 +319,7 @@ public partial class MainWindow {
 {"내 변경 내용 유지",new[]{"Keep my changes","変更を保持","保留我的更改","保留我的變更"}},
 {"저장하려는 파일이 다른 프로그램에서 바뀌었습니다.\n{0}\n\n덮어쓸까요?",new[]{"The file you are trying to save has been modified by another program.\n{0}\n\nDo you want to overwrite it?","保存しようとしているファイルは別のプログラムによって変更されました。\n{0}\n\n上書きしますか？","要保存的文件已被其他程序修改。\n{0}\n\n要覆盖吗？","要儲存的檔案已被其他程式修改。\n{0}\n\n要覆寫嗎？"}},
 {"덮어쓰기",new[]{"Overwrite","上書き","覆盖","覆寫"}},
+{"이 파일이 이미 있습니다.\n{0}\n\n덮어쓸까요?",new[]{"This file already exists.\n{0}\n\nDo you want to overwrite it?","このファイルは既に存在します。\n{0}\n\n上書きしますか？","此文件已存在。\n{0}\n\n要覆盖吗？","此檔案已存在。\n{0}\n\n要覆寫嗎？"}},
 {"이 파일이 없어졌습니다(지워졌거나 옮겨졌습니다).\n{0}\n\n지금 내용은 그대로 남아 있고, 저장하면 파일을 다시 만듭니다.",new[]{"This file is missing (deleted or moved).\n{0}\n\nThe current content is kept in the editor, and saving will recreate the file.","このファイルが見つかりません（削除または移動されました）。\n{0}\n\n現在の内容はそのまま残っており、保存するとファイルが再作成されます。","此文件已不存在（已被删除或移动）。\n{0}\n\n当前内容仍保留在编辑器中，保存时将重新创建该文件。","此檔案已不存在（已被刪除或移動）。\n{0}\n\n目前內容仍保留在編輯器中，儲存時將重新建立該檔案。"}},
 {"정규식",new[]{"Regular expression","正規表現","正则表达式","正規表示式"}},
 {"정규식 사용",new[]{"Use regular expression","正規表現を使用する","使用正则表达式","使用正規表示式"}},
@@ -348,14 +328,12 @@ public partial class MainWindow {
         {"새 문서",new[]{"Untitled","無題","未命名","未命名"}},
         {"수정",new[]{"Edit","編集","编辑","編輯"}},
 
-        /* b57: strings the localization audit found hardcoded (bughunt-ui item 8 / missing-keys). The
-           Korean text is the key, so Korean output is unchanged; "인용" is also inserted at runtime by
-           InsertControls, and shipping it keeps the two routes identical. */
         {"현재 인코딩 유지",new[]{"Keep current encoding","現在のエンコードを維持","保持当前编码","維持目前編碼"}},
         {"문서가 저장되지 않았습니다.",new[]{"The document was not saved.","文書は保存されませんでした。","文档未保存。","文件未儲存。"}},
         {"저장이 취소되었거나 다른 작업 때문에 중단되었습니다.",new[]{"Saving was canceled or interrupted by another operation.","保存がキャンセルされたか、別の操作により中断されました。","保存已取消或因其他操作而中断。","儲存已取消或因其他作業而中斷。"}},
         {"화면 준비 중…",new[]{"Preparing view…","画面を準備中…","正在准备视图…","正在準備畫面…"}},
         {"화면 구성 중…",new[]{"Building view…","画面を構成中…","正在构建视图…","正在建構畫面…"}},
+        {"저장을 마무리하는 중…",new[]{"Finishing save…","保存の最終処理中…","正在完成保存…","正在完成儲存…"}},
         {"파일을 읽는 중…",new[]{"Reading file…","ファイルを読み込み中…","正在读取文件…","正在讀取檔案…"}},
         {"자동 감지",new[]{"Auto-detect","自動検出","自动检测","自動偵測"}},
         {"인코딩 지정",new[]{"Choose Encoding","エンコードの指定","指定编码","指定編碼"}},
@@ -370,6 +348,7 @@ public partial class MainWindow {
         {"선택 복구",new[]{"Recover selected","選択した文書を回復","恢复所选","復原所選"}},
         {"복구할 수 없습니다.\n",new[]{"Cannot recover the document.\n","回復できません。\n","无法恢复文档。\n","無法復原文件。\n"}},
         {"검색 중…",new[]{"Searching…","検索中…","正在查找…","正在尋找…"}},
+        {"시간 초과",new[]{"Timed out","タイムアウト","超时","逾時"}},
         {"검색 실패",new[]{"Search failed","検索失敗","查找失败","尋找失敗"}},
         {"형식 변환 중…",new[]{"Converting format…","形式を変換中…","正在转换格式…","正在轉換格式…"}},
         {"인쇄 준비 중…",new[]{"Preparing to print…","印刷を準備中…","正在准备打印…","正在準備列印…"}},
@@ -406,20 +385,12 @@ public partial class MainWindow {
         {"이 파일은 다른 탭이나 창에서 이미 열려 있습니다. 그 탭이나 창에서 저장해 주세요.",new[]{"This file is already open in another tab or window. Please save it from that tab or window.","このファイルは別のタブまたはウィンドウで既に開かれています。そのタブまたはウィンドウで保存してください。","此文件已在其他标签页或窗口中打开。请在该标签页或窗口中保存。","此檔案已在其他索引標籤或視窗中開啟。請在該索引標籤或視窗中儲存。"}},
         {"선택한 인코딩과 파일의 BOM이 다릅니다. 자동 감지 또는 BOM에 맞는 인코딩을 선택해 주세요.",new[]{"The selected encoding does not match the file's BOM. Choose Auto-detect or the encoding that matches the BOM.","選択したエンコードとファイルの BOM が一致しません。自動検出、または BOM に合うエンコードを選択してください。","所选编码与文件的 BOM 不一致。请选择自动检测或与 BOM 匹配的编码。","所選編碼與檔案的 BOM 不一致。請選擇自動偵測或與 BOM 相符的編碼。"}},
 
-        /* 2026-10-31 bug hunt 4/6: these two sentences reached the user in Korean under every UI
-           language (TextMode.cs's aborted conversion tail and Workspace.cs's image-busy notice). */
         {"변환 중에 보기나 문서가 바뀌어 저장하지 못했습니다. 다시 저장해 주세요.",new[]{"The view or document changed during conversion, so the file was not saved. Please save again.","変換中に表示または文書が変わったため保存できませんでした。もう一度保存してください。","转换过程中视图或文档发生了变化，未能保存。请重新保存。","轉換過程中檢視或文件發生變化，未能儲存。請重新儲存。"}},
         {"지금은 이미지를 넣을 수 없습니다. 파일을 여는/저장하는 작업이 끝난 뒤 다시 시도해 주세요.",new[]{"Images cannot be inserted right now. Try again after the open or save operation finishes.","現在は画像を挿入できません。ファイルを開く／保存する操作が終わった後で、もう一度お試しください。","现在无法插入图片。请等文件打开或保存操作结束后再试。","現在無法插入圖片。請等檔案開啟或儲存操作結束後再試。"}},
-        /* 2026-10-31 bug hunt 4/6: dropping a folder answered in Korean under every UI language
-           (FileOpening.cs threw the raw Korean sentence). */
         {"폴더는 열 수 없습니다. MDNote는 파일만 열 수 있습니다.",new[]{"Folders cannot be opened. MDNote can open files only.","フォルダーを開くことはできません。MDNote で開けるのはファイルだけです。","无法打开文件夹。MDNote 只能打开文件。","無法開啟資料夾。MDNote 只能開啟檔案。"}},
-        /* 2026-11-01: another program can hold the clipboard for a moment; after the retries the
-           status line says so instead of a paste or copy that silently did nothing. */
         {"인쇄 미리 보기",new[]{"Print Preview","印刷プレビュー","打印预览","預覽列印"}},
         {"클립보드를 열 수 없습니다. 잠시 후 다시 붙여넣으세요.",new[]{"The clipboard cannot be opened. Please try pasting again in a moment.","クリップボードを開けません。しばらくしてからもう一度貼り付けてください。","无法打开剪贴板。请稍后再次粘贴。","無法開啟剪貼簿。請稍後再次貼上。"}},
         {"클립보드를 열 수 없습니다. 잠시 후 다시 복사하세요.",new[]{"The clipboard cannot be opened. Please try copying again in a moment.","クリップボードを開けません。しばらくしてからもう一度コピーしてください。","无法打开剪贴板。请稍后再次复制。","無法開啟剪貼簿。請稍後再次複製。"}},
-        /* 2026-11-09: the 파일 tab's own captions, moved here from the file-tab table in FolderTree.cs
-           so the panel reads them through T() like every other caption ("목차" is already above). */
         {"파일",new[]{"Files","ファイル","文件","檔案"}},
         {"다른 폴더 열기",new[]{"Open another folder","別のフォルダーを開く","打开其他文件夹","開啟其他資料夾"}},
         {"새로 고침",new[]{"Refresh","更新","刷新","重新整理"}},
@@ -439,44 +410,104 @@ public partial class MainWindow {
         {"마지막 저장 상태를 복원할 수 없어 편집 상태를 유지합니다.",new[]{"Cannot restore the last saved state, so the editor remains in edit mode.","最後に保存した状態を復元できないため、編集モードのままにします。","无法恢复上次保存的状态，将继续保持编辑状态。","無法復原上次儲存的狀態，將繼續保持編輯狀態。"}},
         {"파일을 지정한 인코딩({0})으로 읽을 수 없습니다.\n{1}\n\n자동 감지로 다시 불러올까요?",new[]{"Cannot read the file using the selected encoding ({0}).\n{1}\n\nReload using auto-detect?","指定されたエンコード ({0}) でファイルを読み込めません。\n{1}\n\n自動検出で再読み込みしますか？","无法使用所选编码 ({0}) 读取文件。\n{1}\n\n要使用自动检测重新加载吗？","無法使用所選編碼 ({0}) 讀取檔案。\n{1}\n\n要使用自動偵測重新載入嗎？"}},
         {"자동 감지로 다시 불러오기",new[]{"Reload with auto-detect","自動検出で再読み込み","用自动检测重新加载","以自動偵測重新載入"}},
-        {"문서 이미지 폴더를 만들거나 이미지를 복사할 수 없습니다.",new[]{"Could not create the document image folder or copy images.","文書画像フォルダーを作成できないか、画像をコピーできません。","无法创建文档图片文件夹或复制图片。","無法建立文件圖片資料夾或複製圖片。"}}
+        {"문서 이미지 폴더를 만들거나 이미지를 복사할 수 없습니다.",new[]{"Could not create the document image folder or copy images.","文書画像フォルダーを作成できないか、画像をコピーできません。","无法创建文档图片文件夹或复制图片。","無法建立文件圖片資料夾或複製圖片。"}},
+
+        {"새 문서 만들기",new[]{"New document","新規文書","新建文档","新增文件"}},
+        {"이 이름은 파일 이름으로 쓸 수 없습니다.",new[]{"This file name isn't valid.","この名前はファイル名として使用できません。","此名称不能用作文件名。","此名稱無法作為檔案名稱。"}},
+        {"이 폴더에 파일을 만들 권한이 없습니다.",new[]{"You don't have permission to create a file in this folder.","このフォルダーにファイルを作成する権限がありません。","没有权限在此文件夹中创建文件。","沒有權限在此資料夾中建立檔案。"}},
+        {"파일 이름이나 폴더 경로가 너무 깁니다.",new[]{"The file name or folder path is too long.","ファイル名またはフォルダーパスが長すぎます。","文件名或文件夹路径过长。","檔案名稱或資料夾路徑過長。"}},
+        {"같은 이름의 파일이 이미 있습니다.",new[]{"A file with this name already exists.","同じ名前のファイルがすでに存在します。","已存在同名文件。","已存在相同名稱的檔案。"}},
+        {"이 폴더에 파일을 만들 수 없습니다.",new[]{"Couldn't create a file in this folder.","このフォルダーにファイルを作成できません。","无法在此文件夹中创建文件。","無法在此資料夾中建立檔案。"}},
+        {"새 창으로 옮기기",new[]{"Move to new window","新しいウィンドウに移動","移至新窗口","移至新視窗"}},
+        {"항상 위",new[]{"Always on top","常に手前に表示","窗口置顶","最上層顯示"}},
+        {"서식",new[]{"Format","書式","格式","格式"}},
+        {"밑줄",new[]{"Underline","下線","下划线","底線"}},
+        {"밑줄 켜기/끄기",new[]{"Toggle underline","下線の切り替え","切换下划线","切換底線"}},
+        {"줄바꿈 형식 전환",new[]{"Change line ending","改行コードの切り替え","切换换行符","切換換行符號"}},
+        {"공백 제외 글자 수: {0:N0}\n단어 수: {1:N0}\n줄 수: {2:N0}",new[]{"Characters excluding whitespace: {0:N0}\nWords: {1:N0}\nLines: {2:N0}","空白を除く文字数: {0:N0}\n単語数: {1:N0}\n行数: {2:N0}","不含空格字符数: {0:N0}\n词数: {1:N0}\n行数: {2:N0}","不含空白字元數: {0:N0}\n字詞數: {1:N0}\n行數: {2:N0}"}},
+        {"글자 수와 단어 수는 본문 앞 200만 자 기준",new[]{"Character and word counts cover the first 2 million characters of the document body.","文字数と単語数は本文の先頭 200 万文字が対象です。","字符数和词数仅统计正文前 200 万字符。","字元數與字詞數僅統計內文前 200 萬字元。"}},
+        {"편집",new[]{"Edit","編集","编辑","編輯"}},
+        {"보기",new[]{"View","表示","视图","檢視"}},
+        {"문단과 서식",new[]{"Paragraph & Formatting","段落と書式","段落与格式","段落與格式"}},
+        {"표",new[]{"Table","表","表格","表格"}},
+        {"탭",new[]{"Tabs","タブ","标签页","分頁"}},
+        {"줄 위로 이동",new[]{"Move line up","行を上に移動","上移一行","上移一行"}},
+        {"줄 아래로 이동",new[]{"Move line down","行を下に移動","下移一行","下移一行"}},
+        {"줄 위로 복제",new[]{"Duplicate line up","行を上に複製","向上复制行","向上複製行"}},
+        {"줄 아래로 복제",new[]{"Duplicate line down","行を下に複製","向下复制行","向下複製行"}},
+        {"닫은 탭 다시 열기",new[]{"Reopen closed tab","閉じたタブを再度開く","重新打开关闭的标签页","重新開啟已關閉的分頁"}},
+        {"단축키 찾기",new[]{"Search shortcuts","ショートカットを検索","搜索快捷键","搜尋快速鍵"}},
+        {"내보내기…",new[]{"Export…","エクスポート…","导出…","匯出…"}},
+        {"불러오기…",new[]{"Import…","インポート…","导入…","匯入…"}},
+        {"기본값으로",new[]{"Reset to defaults","初期設定に戻す","恢复默认值","還原預設值"}},
+        {"기능",new[]{"Command","機能","功能","功能"}},
+        {"주 단축키",new[]{"Primary","主ショートカット","主快捷键","主要快速鍵"}},
+        {"보조 단축키",new[]{"Secondary","補助ショートカット","备用快捷键","次要快速鍵"}},
+        {"이 기능을 기본값으로",new[]{"Reset this command to default","この機能を初期設定に戻す","将此功能恢复为默认值","將此功能還原為預設值"}},
+        {"고정",new[]{"Fixed","固定","固定","固定"}},
+        {"고정 단축키",new[]{"Fixed shortcut","固定ショートカット","固定快捷键","固定快速鍵"}},
+        {"단축키 지우기",new[]{"Clear shortcut","ショートカットを消去","清除快捷键","清除快速鍵"}},
+        {"기능 이름 또는 단축키 검색…",new[]{"Search by command or shortcut…","機能名またはショートカットを検索…","按功能名称或快捷键搜索…","依功能名稱或快速鍵搜尋…"}},
+        {"고정 단축키로 변경할 수 없습니다.",new[]{"Fixed shortcut — cannot be changed.","固定ショートカットのため変更できません。","此为固定快捷键，无法更改。","此為固定快速鍵，無法變更。"}},
+        {"일치하는 단축키가 없습니다.",new[]{"No matching shortcuts.","一致するショートカットがありません。","没有匹配的快捷键。","沒有符合的快速鍵。"}},
+        {"클릭하여 단축키 지정",new[]{"Click to assign a shortcut","クリックしてショートカットを割り当て","点击分配快捷键","按一下以指派快速鍵"}},
+        {"기본값",new[]{"Default","初期設定","默认值","預設值"}},
+        {"지우기",new[]{"Clear","消去","清除","清除"}},
+        {"없음",new[]{"None","なし","无","無"}},
+        {"키 입력 대기…",new[]{"Press a key…","キー入力待ち…","请按快捷键…","請按快速鍵…"}},
+        {"Esc로 기록 취소",new[]{"Press Esc to cancel","Esc でキャンセル","按 Esc 取消","按 Esc 取消"}},
+        {"지정할 수 없는 단축키입니다.",new[]{"This shortcut cannot be assigned.","割り当てられないショートカットです。","无法分配此快捷键。","無法指派此快速鍵。"}},
+        {"{0}에 쓰고 있음 — 바꿀까요?",new[]{"Already assigned to {0} — replace it?","{0} に割り当て済み — 置き換えますか？","已分配给 {0} — 是否替换？","已指派給 {0} — 是否取代？"}},
+        {"단축키 파일 (*.txt)",new[]{"Shortcut files (*.txt)","ショートカットファイル (*.txt)","快捷键文件 (*.txt)","快速鍵檔案 (*.txt)"}},
+        {"단축키를 내보냈습니다.",new[]{"Shortcuts exported.","ショートカットをエクスポートしました。","已导出快捷键。","已匯出快速鍵。"}},
+        {"단축키 파일을 저장할 수 없습니다.",new[]{"Cannot save the shortcut file.","ショートカットファイルを保存できません。","无法保存快捷键文件。","無法儲存快速鍵檔案。"}},
+        {"단축키 파일을 열 수 없습니다.",new[]{"Cannot open the shortcut file.","ショートカットファイルを開けません。","无法打开快捷键文件。","無法開啟快速鍵檔案。"}},
+        {"단축키 {0}개를 불러왔습니다. 확인을 누르면 적용됩니다.",new[]{"Imported {0} shortcuts. Click OK to apply.","{0} 件のショートカットを読み込みました。「OK」を押すと適用されます。","已导入 {0} 个快捷键。点击“确定”应用。","已匯入 {0} 個快速鍵。按「確定」套用。"}},
+        {"{0}줄을 건너뛰었습니다.",new[]{"Skipped {0} lines.","{0} 行をスキップしました。","已跳过 {0} 行。","已略過 {0} 行。"}},
+        {"겹친 기본 단축키 {0}개를 비웠습니다.",new[]{"Cleared {0} conflicting default shortcuts.","競合する既定のショートカット {0} 件をクリアしました。","已清除 {0} 个冲突的默认快捷键。","已清除 {0} 個衝突的預設快速鍵。"}},
+        {"단축키 파일은 256KB를 넘을 수 없습니다.",new[]{"Shortcut files cannot exceed 256 KB.","ショートカットファイルは 256KB を超えることはできません。","快捷键文件不能超过 256KB。","快速鍵檔案不能超過 256KB。"}},
+        {"UTF-8 단축키 파일이 아닙니다.",new[]{"Not a UTF-8 shortcut file.","UTF-8 のショートカットファイルではありません。","不是 UTF-8 快捷键文件。","不是 UTF-8 快速鍵檔案。"}},
+        {"이 파일은 더 새 버전의 MDNote에서 만들어졌습니다.",new[]{"This file was created by a newer version of MDNote.","このファイルはより新しいバージョンの MDNote で作成されました。","此文件由更新版本的 MDNote 创建。","此檔案由較新版本的 MDNote 建立。"}},
+        {"불러올 수 있는 단축키가 없습니다.",new[]{"No valid shortcuts found to import.","読み込めるショートカットがありません。","没有可导入的有效快捷键。","沒有可匯入的有效快速鍵。"}},
+        {"MDNote 단축키 파일이 아닙니다.",new[]{"Not an MDNote shortcut file.","MDNote のショートカットファイルではありません。","不是 MDNote 快捷键文件。","不是 MDNote 快速鍵檔案。"}},
+        {"변경 {0}/{1}",new[]{"Changed {0}/{1}","変更 {0}/{1}","已更改 {0}/{1}","已變更 {0}/{1}"}},
+        {"일치 {0}/{1}",new[]{"Match {0}/{1}","一致 {0}/{1}","匹配 {0}/{1}","符合 {0}/{1}"}}
         };
         return translations;
     }
     internal string TranslateLabel(string value){return T(value);}
     string OriginalKey(string value){if(translations==null)return value;if(translations.ContainsKey(value))return value;foreach(var pair in translations)foreach(string translated in pair.Value)if(translated==value)return pair.Key;return value;}
     string T(string key){return TranslatedText(language,key);}
-    /* Stateless lookup for a caller with no window: the second instance reports a failed file forward
-       (DocumentActivation.Run) before any MainWindow exists. Same rules as T. */
-    internal static string TranslatedText(string code,string key){int exact=Array.IndexOf(languageCodes,code)-1;if(exact<0)return key;var map=EnsureTranslations();string[] whole;if(map.TryGetValue(key,out whole))return whole[exact];/* a whole key first: "제목 단계 표시" must not become "Heading 단계 표시" */if(key.StartsWith("제목 ",StringComparison.Ordinal))return TranslatedText(code,"제목")+key.Substring(2).Replace("적용",TranslatedText(code,"적용"));if(key.Contains(" · ")){int split=key.IndexOf(" · ",StringComparison.Ordinal);return TranslatedText(code,key.Substring(0,split))+key.Substring(split);}return key;}
-    /* A probe never loads the user's settings file (LoadPreferences), so a window-less message read from
-       that file came out in whatever language the user last picked (VM uifix s4, 11-10). In a probe the
-       language the probe window last applied answers instead. */
+    internal static string TranslatedText(string code,string key){int exact=Array.IndexOf(languageCodes,code)-1;if(exact<0)return key;var map=EnsureTranslations();string[] whole;if(map.TryGetValue(key,out whole))return whole[exact];if(key.StartsWith("제목 ",StringComparison.Ordinal))return TranslatedText(code,"제목")+key.Substring(2).Replace("적용",TranslatedText(code,"적용"));if(key.Contains(" · ")){int split=key.IndexOf(" · ",StringComparison.Ordinal);return TranslatedText(code,key.Substring(0,split))+key.Substring(split);}return key;}
+#if PROBES
     static string probeLanguage;
-    internal static string SavedLanguage(){if(Program.IsSelfTest&&probeLanguage!=null)return probeLanguage;try{bool unreadable;return ViewPreferences.Load(PreferencesPath,out unreadable).Language;}catch(Exception){return "ko";}}
+#endif
+    internal static string SavedLanguage(){
+#if PROBES
+        if(Program.IsSelfTest&&probeLanguage!=null)return probeLanguage;
+#endif
+        try{bool unreadable;return ViewPreferences.Load(PreferencesPath,out unreadable).Language;}catch(Exception){return "ko";}}
     void BuildLanguages(Menu menu,MenuItem help){
         var languages=new MenuItem {Header="언어"};menu.Items.Insert(menu.Items.IndexOf(help),languages);
         for(int i=0;i<languageCodes.Length;i++){string code=languageCodes[i];var item=new MenuItem {Header=languageNames[i],IsCheckable=true,Tag=code};item.Click+=delegate{language=code;ApplyLanguage();SavePreferences();};languages.Items.Add(item);languageItems.Add(item);}
         ApplyLanguage();
     }
     void ApplyLanguage(){
+        language=KnownLanguage(language)??"ko";
+#if PROBES
         if(Program.IsSelfTest)probeLanguage=language;
-        if(Array.IndexOf(languageCodes,language)<0)language="ko";FontFamily=Ui.ChromeFamily(language);Resources["ChromeFont"]=FontFamily;foreach(var chrome in new DependencyObject[]{root.Children[0],documentTabs,ribbonHost,tableToolsBuilt?tableToolsHost:null,searchBuilt?searchHost:null,statusBar,saveMenu,headingMenu,colorPopup.Child})if(chrome!=null)Ui.ToolbarText(chrome,FontFamily);TranslateTree(root);if(colorPopup.Child!=null)TranslateTree(colorPopup.Child);TranslateTree(saveMenu);/* b58: the » lists are built once per width change; their items keep the old language until they are rebuilt, so translate them now (names and tooltips). */if(ribbonOverflowMenu!=null)TranslateTree(ribbonOverflowMenu);if(topOverflowMenu!=null)TranslateTree(topOverflowMenu);foreach(var document in documents){var header=document.Item.Header as StackPanel;if(header!=null&&header.Children.Count>1)((Button)header.Children[1]).ToolTip=T("탭 닫기 (Ctrl+W)");}UpdateEditCaption();editButton.ToolTip=EditToggleTip();preview.ToolTip=SourceToggleTip();if(outlineButton!=null)outlineButton.ToolTip=OutlineToggleTip();if(quickText!=null)quickText.ToolTip=TextToggleTip();SyncViewButtonWidths();/* b58: this one name follows the mode, not only the language (UpdateTools rewrites it on a mode change); re-apply it after the tree pass so a switch in either direction is right. */System.Windows.Automation.AutomationProperties.SetName(editButton,editing?T("수정 종료"):T("수정 시작"));if(sizes.Items.Count>0)sizes.Items[0]=T("크기");UpdateHeadingCaption();UpdateListCaption();UpdateTitle();UpdateLineMenu();foreach(var item in languageItems)item.IsChecked=Object.Equals(item.Tag,language);
+#endif
+        FontFamily=Ui.ChromeFamily(language);Resources["ChromeFont"]=FontFamily;foreach(var chrome in new DependencyObject[]{root.Children[0],documentTabs,ribbonHost,tableToolsBuilt?tableToolsHost:null,searchBuilt?searchHost:null,statusBar,saveMenu,headingMenu,colorPopup.Child})if(chrome!=null)Ui.ToolbarText(chrome,FontFamily);TranslateTree(root);if(colorPopup.Child!=null)TranslateTree(colorPopup.Child);TranslateTree(saveMenu);if(ribbonOverflowMenu!=null)TranslateTree(ribbonOverflowMenu);if(topOverflowMenu!=null)TranslateTree(topOverflowMenu);foreach(var document in documents){var header=document.Item.Header as StackPanel;if(header!=null&&header.Children.Count>1)((Button)header.Children[1]).ToolTip=T("탭 닫기 (Ctrl+W)");}UpdateEditCaption();editButton.ToolTip=EditToggleTip();preview.ToolTip=SourceToggleTip();if(outlineButton!=null)outlineButton.ToolTip=OutlineToggleTip();if(quickText!=null)quickText.ToolTip=TextToggleTip();SyncViewButtonWidths();System.Windows.Automation.AutomationProperties.SetName(editButton,editing?T("수정 종료"):T("수정 시작"));if(sizes.Items.Count>0)sizes.Items[0]=T("크기");UpdateHeadingCaption();UpdateListCaption();UpdateTitle();UpdateLineMenu();foreach(var item in languageItems)item.IsChecked=Object.Equals(item.Tag,language);
+        RefreshSupplementalChrome(false);
     }
     void TranslateTree(DependencyObject element){
-        /* The list dropdown headers are composed in UpdateListCaption ("· " / "1. " plus the
-           translated name); translating them here would replace the header and drop the prefix.
-           The custom line-spacing caption ("사용자 지정 (175%)") is rebuilt by UpdateLineMenu after
-           the translation pass; its cached original would otherwise put the Korean caption back
-           when a narrow window's View menu is translated after that rebuild. */
         if(TranslateFocusChoice(element))return;
-        if(element==status||element==documentTabs||element==source||element==outline||element==listBulletMenuItem||element==listNumberMenuItem||element==customLine)return;var menu=element as MenuItem;var content=element as ContentControl;var textBlock=element as TextBlock;
+        if(element==status||element==documentTabs||element==source||element==outline||element is FileSystemLabel||element==listBulletMenuItem||element==listNumberMenuItem||element==customLine)return;var menu=element as MenuItem;var content=element as ContentControl;var textBlock=element as TextBlock;
         string value=menu!=null?menu.Header as string:content!=null?content.Content as string:textBlock!=null?textBlock.Text:null;
         if(value!=null){string original;if(!originalLabels.TryGetValue(element,out original)){original=OriginalKey(value);originalLabels.Remove(element);originalLabels.Add(element,original);}string translated=T(original);if(menu!=null)menu.Header=translated;else if(content!=null)content.Content=translated;else textBlock.Text=translated;}
-        var framework=element as FrameworkElement;if(framework!=null&&framework.ToolTip is string){string tip;if(!originalTips.TryGetValue(element,out tip)){tip=(string)framework.ToolTip;tip=OriginalKey(tip);originalTips.Remove(element);originalTips.Add(element,tip);}framework.ToolTip=T(tip);}
-        /* b58: AutomationProperties.Name was a Korean literal or the startup language for the life of
-           the window (the toolbar icons, the find bar and the » button are created once). It is
-           re-applied here, next to the tooltip, so a language switch reaches what Narrator reads. */
+        var framework=element as FrameworkElement;
+        if(framework!=null&&shortcutTipIds.ContainsKey(framework))RefreshShortcutTip(framework);
+        else if(framework!=null&&framework.ToolTip is string){string tip;if(!originalTips.TryGetValue(element,out tip)){tip=(string)framework.ToolTip;tip=OriginalKey(tip);originalTips.Remove(element);originalTips.Add(element,tip);}framework.ToolTip=T(tip);}
         string automationName=System.Windows.Automation.AutomationProperties.GetName(element);
         if(!String.IsNullOrEmpty(automationName)){string originalName;if(!originalNames.TryGetValue(element,out originalName)){originalName=OriginalKey(automationName);originalNames.Remove(element);originalNames.Add(element,originalName);}System.Windows.Automation.AutomationProperties.SetName(element,T(originalName));}
         foreach(object child in LogicalTreeHelper.GetChildren(element)){var dependency=child as DependencyObject;if(dependency!=null)TranslateTree(dependency);}

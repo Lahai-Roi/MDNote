@@ -1,7 +1,5 @@
 using System;using System.Text;using ICSharpCode.AvalonEdit.Document;
 namespace MDNote {public static partial class Markdown {
-// Immutable normalized text. Initial parsing can borrow a string; an updated
-// LF source can borrow its rope snapshot without joining the entire document.
 sealed class MarkdownText {
     readonly string value;readonly ITextSource snapshot;
     internal MarkdownText(string text){if(text==null)throw new ArgumentNullException("text");value=text;}

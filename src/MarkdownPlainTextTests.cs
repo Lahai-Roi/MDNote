@@ -3,7 +3,392 @@ using System.Diagnostics;
 using System.IO;
 using System.Text;
 using System.Windows.Media;
-namespace MDNote {public partial class MainWindow {
+using Live = MDNote.MarkdownLivePreview;
+namespace MDNote {
+internal static class MarkdownOwnerProbe {
+    static bool InlineRange(Live.InlineToken token,Live.InlineTokenKind kind,int start,int end,int bodyStart,int bodyEnd){
+        return token.Kind==kind&&token.Start==start&&token.End==end&&token.BodyStart==bodyStart&&token.BodyEnd==bodyEnd;
+    }
+    static void CheckReferenceFallback(Action<string,bool> check,ReferenceTable references){
+        const string plain="a[i][j]", bold="[TODO][**urgent**]", inline="[NEW][Docs](https://example.com/docs)";
+        const string full="[x][ ID ]", collapsed="[id][]", chain="[tag][missing][id]";
+        const string definition="\n\n[id]: https://example.com";
+        check("r18-01.no-reference-without-context",Live.InlineTokens(full).Count==0&&Live.InlineTokens(collapsed).Count==0);
+        foreach(string source in new[]{full,collapsed,"[a][missing]"}){
+            var guarded=Live.InlineTokens(source,conservativeReferences:true);
+            check("r18-02.conservative-"+source,guarded.Count==1&&guarded[0].Kind==Live.InlineTokenKind.Reference&&guarded[0].End==source.Length);
+        }
+        check("r18-02.paste-link-guard",LinkPasteRules.TouchesLinkOrReference("[a][id]",1,2)&&
+            LinkPasteRules.TouchesLinkOrReference("[a][missing]",4,6)&&!LinkPasteRules.TouchesLinkOrReference("\\[a][id]",1,3));
+        var guardDoc=new ICSharpCode.AvalonEdit.Document.TextDocument("[a][id]\n\n[id]: https://example.com");
+        var guardBold=MarkdownCommands.ToggleInline(guardDoc,1,1,"**");
+        if(guardBold!=null)foreach(SourceEdit edit in guardBold.Edits)guardDoc.Replace(edit.Offset,edit.Length,edit.Text);
+        check("r18-02.bold-preserves-reference",guardBold!=null&&guardDoc.GetText(0,11)=="**[a][id]**");
+        var linkDoc=new ICSharpCode.AvalonEdit.Document.TextDocument("[abc][id] [other][id]"+definition);
+        var linkEdit=MarkdownCommands.InsertLink(linkDoc,2,0,"new");
+        if(linkEdit!=null)foreach(SourceEdit edit in linkEdit.Edits)linkDoc.Replace(edit.Offset,edit.Length,edit.Text);
+        check("r18-02.edit-reference-occurrence",linkEdit!=null&&linkDoc.Text=="[abc](new) [other][id]"+definition);
+        check("r18-01.undefined-indexes",Live.InlineTokens(plain,references:references).Count==0&&
+            Live.ParseInlineText(plain,false).Replacements.Count==0);
+        var tokens=Live.InlineTokens(bold,references:references);
+        check("r18-01.undefined-before-bold",tokens.Count==1&&InlineRange(tokens[0],Live.InlineTokenKind.Strong,7,17,9,15));
+        tokens=Live.InlineTokens(inline,references:references);
+        check("r18-01.undefined-before-link",tokens.Count==1&&InlineRange(tokens[0],Live.InlineTokenKind.Link,5,inline.Length,6,10)&&
+            inline.Substring(tokens[0].TargetStart,tokens[0].TargetEnd-tokens[0].TargetStart)=="https://example.com/docs");
+        foreach(string source in new[]{full,collapsed}){
+            tokens=Live.InlineTokens(source,references:references);
+            check("r18-01.defined-"+source,tokens.Count==1&&InlineRange(tokens[0],Live.InlineTokenKind.Reference,0,source.Length,1,source.IndexOf(']')));
+        }
+        check("r18-01.expand-following-reference",MarkdownPlainText.ExpandReferences(chain,references)=="[tag][missing](https://example.com)");
+        string[,] cases={
+            {plain,"a[i][j]",plain},
+            {bold,"[TODO][<strong>urgent</strong>]","[TODO][urgent]"},
+            {inline,"[NEW]<a href=\"https://example.com/docs\">Docs</a>","[NEW]Docs"},
+            {full,"<a href=\"https://example.com\">x</a>","x"},
+            {collapsed,"<a href=\"https://example.com\">id</a>","id"},
+            {chain,"[tag]<a href=\"https://example.com\">missing</a>","[tag]missing"}
+        };
+        for(int i=0;i<cases.GetLength(0);i++){
+            string source=cases[i,0]+definition;
+            check("r18-01.html-"+i,HtmlExporter.Convert(source,null,null).Contains("<p>"+cases[i,1]+"</p>"));
+            check("r18-01.txt-"+i,MarkdownPlainText.Convert(source)==cases[i,2]+"\n");
+        }
+        const string specials="[tag][^1] ![a][img]\n\n[^1]: note\n[img]: photo.png";
+        string html=HtmlExporter.Convert(specials,null,null);
+        check("r18-01.footnote-and-reference-image",html.Contains("[tag]<sup><a href=\"#fn-1\"")&&
+            html.Contains("<img src=\"photo.png\" alt=\"a\">")&&
+            MarkdownPlainText.Convert(specials,"[image: ")=="[tag]1 [image: a]\n\n1. note");
+    }
+    static void CheckReferenceImages(Action<string,bool> check){
+        const string definitions="\n\n[logo]: <logo space.png> \"Logo title\"\n[id]: https://example.com/ref\n[foo]: https://example.com/foo\n[icon]: icon.png";
+        const string target="(<logo space.png>)";
+        const string url="(https://example.com/)";
+        var references=new ReferenceTable();references.Scan(definitions.Split('\n'),0);
+        string[,] cases={
+            {"full","![alt][ logo ]","![alt]"+target,"[이미지: alt]"},
+            {"collapsed","![logo][]","![logo]"+target,"[이미지: logo]"},
+            {"shortcut","![logo]","![logo]"+target,"[이미지: logo]"},
+            {"missing-shortcut","![*draft*]","![*draft*]","![draft]"},
+            {"missing-full","![*draft*][missing]","![*draft*][missing]","![draft][missing]"},
+            {"missing-before-inline-link","![icon][click]"+url,"![icon][click]"+url,"![icon]click"},
+            {"missing-image-bracket-is-not-a-link","![icon][missing]","![icon][missing]","![icon][missing]"},
+            {"full-in-link","[![alt][logo]]"+url,"[![alt]"+target+"]"+url,"[이미지: alt]"},
+            {"shortcut-in-link","[![logo]]"+url,"[![logo]"+target+"]"+url,"[이미지: logo]"},
+            {"shortcut-in-reference-link","[![logo]][id]","[![logo]"+target+"](https://example.com/ref)","[이미지: logo]"},
+            {"nested-link-suppressed","[![logo] [read][id]]"+url,"[![logo]"+target+" [read][id]]"+url,"[이미지: logo] [read][id]"},
+            {"unfinished-link","[foo][bar","[foo][bar","[foo][bar"},
+            {"unfinished-image","![logo][bar","![logo][bar","![logo][bar"}
+        };
+        for(int i=0;i<cases.GetLength(0);i++){
+            string name="r21-reference-image."+cases[i,0],source=cases[i,1],expanded=cases[i,2];
+            var prepared=MarkdownPlainText.PrepareInline(source,references);
+            string actualExpanded=MarkdownPlainText.ExpandReferences(source,references);
+            check(name+".expand"+(actualExpanded==expanded?"":" got=["+actualExpanded+"] prepared=["+(prepared.Length==1?prepared[0].Value:"#"+prepared.Length)+"]"),actualExpanded==expanded&&
+                prepared.Length==1&&prepared[0].Value==expanded);
+            check(name+".txt",MarkdownPlainText.Convert(source+definitions)==cases[i,3]+"\n");
+        }
+    }
+    static void CheckRound24Owners(Action<string,bool> check){
+        var pendingBracket = Live.InlineTokens("[note][draft [docs](https://example.com)", conservativeReferences: true);
+        check("R22-18 does not swallow the inline link", pendingBracket.Count == 1 && pendingBracket[0].Kind == Live.InlineTokenKind.Link);
+        const string refsFixture = "[`foo_bar`] [docs][a\\_b] [![logo]](https://example.com)\n\n"
+            + "[`foo_bar`]: https://example.com/a(b\n"
+            + "[a\\_b]: https://example.com/a)b \"Title\"\n"
+            + "[logo]: logo.png";
+        string refsHtml = HtmlExporter.Convert(refsFixture, null, null);
+        check("R22-03/R22-06 code and escaped labels keep their full targets",
+            refsHtml.Contains("<a href=\"https://example.com/a(b\"><code>foo_bar</code></a>") &&
+            refsHtml.Contains("<a href=\"https://example.com/a)b\" title=\"Title\">docs</a>"));
+        check("R20-03 shortcut image inside a link", refsHtml.Contains("<a href=\"https://example.com\"><img src=\"logo.png\" alt=\"logo\"></a>"));
+        check("R22-06 trailing backslash keeps the link", MarkdownPlainText.Convert("[folder]\n[folder]: C:\\Docs\\") == "folder");
+        check("R19-07 undefined suffix preserves code backslash", HtmlExporter.Convert("[Win][`C:\\`]", null, null).Contains("[Win][<code>C:\\</code>]"));
+        check("R18-10 definitions do not leave a row", MarkdownPlainText.Convert("before\n[id]: https://example.com\nafter") == "before\nafter");
+        const string saveImage = "![Screenshot][shot] ![shot]\n\n[shot]: <Notes/shot one.png> \"Title\"";
+        var imageDoc = new ICSharpCode.AvalonEdit.Document.TextDocument(saveImage);
+        var imageSpans = Live.ImageSpans(imageDoc);
+        check("S22-02 only the used definition address is editable",
+            imageSpans.Count == 1 && imageSpans[0].Angle && imageDoc.GetText(imageSpans[0].Offset, imageSpans[0].Length) == "<Notes/shot one.png>");
+        var toc = MainWindow.ScanTocEntries("# See [Docs][ref]\n\n[ref]: https://example.com");
+        check("outline resolves a forward reference", toc.Count == 1 && toc[0].Title == "See Docs");
+        const string splitList = "1. a\n2. b\n\n1) c\n2) d";
+        string listHtml = HtmlExporter.Convert(splitList, null, null);
+        check("list delimiter restarts HTML and TXT numbering",
+            MarkdownPlainText.Convert(splitList) == "1. a\n2. b\n\n1. c\n2. d" &&
+            listHtml.IndexOf("<ol>", StringComparison.Ordinal) != listHtml.LastIndexOf("<ol>", StringComparison.Ordinal));
+        var spanInfo = Live.ParseInlineText("<span style=\"background-color:#ff0\">word</span>", false);
+        check("S15-03 background-only span stays hidden", spanInfo.Replacements.Exists(r => r.Start == 0 && r.Kind == Live.ReplacementKind.Hidden));
+        check("R22-13 URL paste does not claim math selections", LinkPasteRules.CutsInlinePair("Formula $a + b$ here", 9, 10));
+    }
+    static bool Round25Link(string source,string selected,string target,bool extendPrefix){
+        var document=new ICSharpCode.AvalonEdit.Document.TextDocument(source);
+        int start=source.IndexOf(selected,StringComparison.Ordinal);
+        if(start<0)return false;
+        var rich=Markdown.ParseSelectionForRichCopy(document,start,selected.Length,extendPrefix,16,"Malgun Gothic",Brushes.Black,false,"");
+        var paragraph=rich.Blocks.FirstBlock as System.Windows.Documents.Paragraph;
+        if(paragraph==null)return false;
+        var link=paragraph.Inlines.FirstInline as System.Windows.Documents.Hyperlink;
+        if(link==null||!Object.Equals(link.Tag,target)||new System.Windows.Documents.TextRange(link.ContentStart,link.ContentEnd).Text!=selected)return false;
+        if(target.IndexOf(' ')>=0)return true;
+        using(var stream=new MemoryStream()){
+            new System.Windows.Documents.TextRange(rich.ContentStart,rich.ContentEnd).Save(stream,System.Windows.DataFormats.Rtf);
+            string rtf=Encoding.ASCII.GetString(stream.ToArray());
+            return rtf.Contains("HYPERLINK")&&rtf.Contains(target);
+        }
+    }
+    static void CheckRound25Owners(Action<string,bool> check){
+        const string defs="\n\n[Release notes]: https://example.com/releases\n[Hello World]: <https://example.com/a b>\n[notes]: https://wrong.example";
+        foreach(bool extend in new[]{false,true}){
+            check("r25.reference-collapsed-"+extend,Round25Link("[Release notes][]"+defs,"notes","https://example.com/releases",extend));
+            check("r25.reference-shortcut-space-"+extend,Round25Link("[Hello World]"+defs,"World","https://example.com/a b",extend));
+            check("r25.reference-explicit-"+extend,Round25Link("[Release notes][Hello World]"+defs,"notes","https://example.com/a b",extend));
+            string table="| h | other |\n| --- | --- |\n| [Release notes](https://example.com/releases) | x |";
+            check("r25.table-partial-link-"+extend,Round25Link(table,"notes","https://example.com/releases",extend));
+            string tableRef="| h | other |\n| --- | --- |\n| [Hello World] | x |"+defs;
+            check("r25.table-partial-reference-"+extend,Round25Link(tableRef,"World","https://example.com/a b",extend));
+            var codeDoc=new ICSharpCode.AvalonEdit.Document.TextDocument("| h | x |\n| --- | --- |\n| `*foo*` | z |");
+            int codeStart=codeDoc.Text.IndexOf("*foo*",StringComparison.Ordinal);
+            var codeSegments=MarkdownPlainText.ClassifySelection(codeDoc,codeStart,5,extend);
+            string codeCopy=MarkdownClipboard.LiveSelection(codeDoc,codeStart,5,extend);
+            var codeRich=Markdown.ParseSelectionForRichCopy(codeDoc,codeStart,5,extend,16,"Malgun Gothic",Brushes.Black,false,"");
+            var codeParagraph=codeRich.Blocks.FirstBlock as System.Windows.Documents.Paragraph;
+            var codeRun=codeParagraph==null?null:codeParagraph.Inlines.FirstInline as System.Windows.Documents.Run;
+            check("r25.table-code-kind-"+extend,codeSegments.Count==1&&codeSegments[0].PureInlineCode&&
+                MarkdownPlainText.SelectionPayloadKind(codeSegments,false,codeCopy)==MarkdownClipboard.PayloadKind.Literal&&
+                MarkdownPlainText.ConvertSegments(codeSegments)=="*foo*"&&(!extend||codeCopy=="`*foo*`")&&
+                codeRun!=null&&codeRun.Text=="*foo*"&&codeRun.FontFamily.Source=="Consolas");
+            var listDoc=new ICSharpCode.AvalonEdit.Document.TextDocument("  - alpha");
+            bool startsWithList;
+            string listCopy=MarkdownClipboard.LiveSelection(listDoc,2,7,extend,out startsWithList);
+            var listSegments=MarkdownPlainText.ClassifySelection(listDoc,2,7,extend);
+            var kind=MarkdownPlainText.SelectionPayloadKind(listSegments,false,listCopy).WithStartsWithList(startsWithList);
+            check("r25.indented-list-"+extend,kind==MarkdownClipboard.PayloadKind.BlockMarkdown&&kind.StartsWithList&&
+                MainWindow.ListPasteAllowed(listCopy,true,true,kind,false));
+            var headingDoc=new ICSharpCode.AvalonEdit.Document.TextDocument("  ## Summary");
+            var heading=MarkdownPlainText.ClassifySelection(headingDoc,2,10,extend);
+            var rich=Markdown.ParseSelectionForRichCopy(headingDoc,2,10,extend,16,"Malgun Gothic",Brushes.Black,false,"");
+            var paragraph=rich.Blocks.FirstBlock as System.Windows.Documents.Paragraph;
+            check("r25.indented-heading-"+extend,heading.Count==1&&heading[0].Kind==MarkdownPlainText.SelectionSegmentKind.Markdown&&
+                paragraph!=null&&paragraph.FontWeight.ToOpenTypeWeight()>=600&&new System.Windows.Documents.TextRange(paragraph.ContentStart,paragraph.ContentEnd).Text=="Summary");
+        }
+        var pipes=new ICSharpCode.AvalonEdit.Document.TextDocument("| h | x |\n| --- | --- |\n| a \\| b | z |");
+        int pipeStart=pipes.Text.IndexOf("a \\| b",StringComparison.Ordinal);
+        var pipeSegments=MarkdownPlainText.ClassifySelection(pipes,pipeStart,6,true);
+        check("r25.table-escaped-pipe-owner",pipeSegments.Count==1&&pipeSegments[0].Text=="a | b"&&
+            MarkdownClipboard.LiveSelection(pipes,pipeStart,6,true)==pipeSegments[0].Text);
+        const string mappedSelection="a \\| b [Release notes";
+        var mappedDoc=new ICSharpCode.AvalonEdit.Document.TextDocument("| h | x |\n| --- | --- |\n| "+mappedSelection+"](https://example.com/releases) | z |");
+        int mappedStart=mappedDoc.Text.IndexOf(mappedSelection,StringComparison.Ordinal);
+        var mappedRich=Markdown.ParseSelectionForRichCopy(mappedDoc,mappedStart,mappedSelection.Length,true,16,"Malgun Gothic",Brushes.Black,false,"");
+        var mappedParagraph=mappedRich.Blocks.FirstBlock as System.Windows.Documents.Paragraph;
+        var mappedLink=mappedParagraph==null?null:mappedParagraph.Inlines.LastInline as System.Windows.Documents.Hyperlink;
+        check("r25.table-link-after-escaped-pipe",mappedLink!=null&&Object.Equals(mappedLink.Tag,"https://example.com/releases")&&
+            new System.Windows.Documents.TextRange(mappedLink.ContentStart,mappedLink.ContentEnd).Text=="Release notes");
+        var middle=new ICSharpCode.AvalonEdit.Document.TextDocument("prefix ## Summary");
+        var fragment=MarkdownPlainText.ClassifySelection(middle,7,10,false);
+        check("r25.nonwhitespace-prefix-remains-inline",fragment.Count==1&&fragment[0].Kind==MarkdownPlainText.SelectionSegmentKind.InlineMarkdown);
+    }
+    internal static void Run(Action<string,bool> check){
+        CheckRound24Owners(check);
+        CheckRound25Owners(check);
+        Live.ListPrefix list;
+        check("owners.list.raw-and-display",Live.ReadList("000000000) item",out list)&&list.RawNumber=="000000000"&&list.Number==1&&list.Delimiter==')'&&list.Content==11&&list.Body==11);
+        check("owners.list.ascii-and-width",!Live.ReadList("1234567890. item",out list)&&!Live.ReadList("١. item",out list));
+        check("owners.list.task-only-unordered",Live.ReadList("- [X]item",out list)&&list.Task&&list.Checked&&list.Body==5&&
+            Live.ReadList("- [ ] item",out list)&&list.Task&&!list.Checked&&Live.ReadList("1. [x] item",out list)&&!list.Task&&list.Body==3);
+        Live.QuotePrefix quote=Live.QuoteMarkers(">>>>>>> text");
+        check("owners.quote.marker-depth",quote.Depth==6&&quote.BodyStart==6&&quote.FirstBodyStart==1);
+        quote=Live.QuoteMarkers("> > > text",4);
+        check("owners.quote.remaining-depth",quote.Depth==2&&quote.BodyStart==4&&quote.FirstBodyStart==2&&Live.QuoteMarkers("> text",6).Depth==0);
+        string[] quoteLines={"> paragraph","[TOC]","","[TOC]","> # heading","plain"};
+        var state=new Live.BlockState();Live.LineBlockInfo block;
+        state=Live.StepBlock(quoteLines,0,0,state,out block);
+        state=Live.StepBlock(quoteLines,1,0,state,out block);
+        check("owners.quote.lazy-toc",Live.QuoteDepthAt(block)==1&&!Live.IsTocAt(block));
+        state=Live.StepBlock(quoteLines,2,0,state,out block);
+        state=Live.StepBlock(quoteLines,3,0,state,out block);
+        check("owners.quote.top-toc",Live.QuoteDepthAt(block)==0&&Live.IsTocAt(block));
+        state=Live.StepBlock(quoteLines,4,0,state,out block);
+        Live.StepBlock(quoteLines,5,0,state,out block);
+        check("owners.quote.heading-is-not-lazy",Live.QuoteDepthAt(block)==0);
+        string oversized="> "+new string('x',Live.ParseLimit);
+        string[] oversizedLines={"> paragraph",oversized,"plain","```",oversized,"```"};
+        state=Live.StepBlock(oversizedLines,0,0,new Live.BlockState(),out block);
+        state=Live.StepBlock(oversizedLines,1,0,state,out block);
+        bool raw=Live.QuoteDepthAt(block)==0&&!state.QuoteParagraph;
+        state=Live.StepBlock(oversizedLines,2,0,state,out block);
+        check("owners.quote.oversized-breaks-lazy-state",raw&&Live.QuoteDepthAt(block)==0);
+        state=Live.StepBlock(oversizedLines,3,0,state,out block);
+        Live.StepBlock(oversizedLines,4,0,state,out block);
+        check("owners.block.oversized-fence-body",block.InFence&&block.Kind==Live.LineBlockKind.Code);
+        Live.TableShape shape;
+        check("owners.table.shape",Live.TryTableShape("a\\|b | c | d","|:---|:---:|---:|",out shape)&&shape.HeaderCells.Count==3&&
+            shape.HeaderCells[0].End==4&&shape.HeaderEscapedPipes.Count==1&&shape.HeaderEscapedPipes[0]==2&&shape.HeaderPipes[0]==5&&
+            shape.Alignments[0]==Live.TableAlignment.Left&&shape.Alignments[1]==Live.TableAlignment.Center&&shape.Alignments[2]==Live.TableAlignment.Right);
+        var emptyCells=Live.SplitCells("| |");
+        check("owners.table.limits-and-empty-edge",!Live.TryTableShape(new string('a',Live.CodeLineLimit)+" | b","--- | ---",out shape)&&
+            emptyCells.Count==1&&emptyCells[0].Start==emptyCells[0].End&&emptyCells[0].InnerStart==1&&emptyCells[0].InnerEnd==2);
+        string[] tableLines={"a | b","--- | ---","1 | 2","~~~x|y","raw","~~~"};
+        state=Live.StepBlock(tableLines,0,0,new Live.BlockState(),out block);
+        check("owners.table.header-not-body",block.InTable&&!Live.IsTableRowStateAt(block));
+        state=Live.StepBlock(tableLines,1,0,state,out block);
+        check("owners.table.delimiter-not-body",block.InTable&&!Live.IsTableRowStateAt(block));
+        state=Live.StepBlock(tableLines,2,0,state,out block);
+        check("owners.table.body",Live.IsTableRowStateAt(block));
+        Live.StepBlock(tableLines,3,0,state,out block);
+        check("owners.table.fence-priority",block.IsFenceOpener&&!Live.IsTableRowStateAt(block));
+        check("owners.inline.flanking",Live.InlineTokens("** x** a__b__c ~~ y~~").Count==0);
+        check("owners.inline.CommonMark punctuation, whitespace and intraword underscore",
+            MarkdownPlainText.Convert("a*\"b\"* a_é_b") == "a*\"b\"* a_é_b" &&
+            Live.InlineTokens("* x* a*“b”*").Count==0 && Live.InlineTokens("(“*x*”)").Count==1);
+        var tokens=Live.InlineTokens("==` a==b `==");
+        check("owners.inline.highlight-and-code",tokens.Count==2&&tokens[0].Kind==Live.InlineTokenKind.Highlight&&tokens[0].End==12&&
+            tokens[1].Kind==Live.InlineTokenKind.Code&&tokens[1].BodyStart==4&&tokens[1].BodyEnd==8);
+        const string link="[label](a(b)*c*d)";
+        tokens=Live.InlineTokens(link);
+        check("owners.inline.link-skips-target",tokens.Count==1&&tokens[0].Kind==Live.InlineTokenKind.Link&&
+            link.Substring(tokens[0].TargetStart,tokens[0].TargetEnd-tokens[0].TargetStart)=="a(b)*c*d");
+        tokens=Live.InlineTokens("<span title=\">*x*\">y</span> <u@host.example> $x$");
+        check("owners.inline.html-autolink-math",tokens.Count==3&&tokens[0].Kind==Live.InlineTokenKind.Html&&
+            tokens[1].Kind==Live.InlineTokenKind.Autolink&&tokens[2].Kind==Live.InlineTokenKind.Math);
+        foreach(string triple in new[]{"***hello***","___hello___"}){
+            tokens=Live.InlineTokens(triple);
+            check("owners.inline.triple-"+triple,tokens.Count==2&&
+                InlineRange(tokens[0],Live.InlineTokenKind.Emphasis,0,11,1,10)&&
+                InlineRange(tokens[1],Live.InlineTokenKind.Strong,1,10,3,8)&&MarkdownPlainText.ConvertInline(triple)=="hello"&&
+                HtmlExporter.Convert(triple,null,null).Contains("<em><strong>hello</strong></em>"));
+            var preview=Live.ParseInlineText(triple,false);
+            check("owners.inline.triple-preview-"+triple,preview.Styles.Count==2&&
+                preview.Styles[0].Style==Live.Style.Bold&&preview.Styles[0].Start==3&&preview.Styles[0].Length==5&&
+                preview.Styles[1].Style==Live.Style.Italic&&preview.Styles[1].Start==1&&preview.Styles[1].Length==9&&
+                preview.Replacements.Count==4&&preview.Replacements[0].Start==0&&preview.Replacements[0].Length==1&&
+                preview.Replacements[1].Start==1&&preview.Replacements[1].Length==2&&
+                preview.Replacements[2].Start==8&&preview.Replacements[2].Length==2&&
+                preview.Replacements[3].Start==10&&preview.Replacements[3].Length==1);
+        }
+        tokens=Live.InlineTokens("**foo *bar***");
+        check("owners.inline.triple-shared-close",tokens.Count==2&&
+            InlineRange(tokens[0],Live.InlineTokenKind.Strong,0,13,2,11)&&
+            InlineRange(tokens[1],Live.InlineTokenKind.Emphasis,6,11,7,10));
+        tokens=Live.InlineTokens("***foo* bar**");
+        check("owners.inline.triple-shared-open",tokens.Count==2&&
+            InlineRange(tokens[0],Live.InlineTokenKind.Strong,0,13,2,11)&&
+            InlineRange(tokens[1],Live.InlineTokenKind.Emphasis,2,7,3,6));
+        check("owners.inline.no-pair-across-table-cell",Live.InlineTokens("***a | b***",table:true).Count==0);
+        check("owners.inline.ambidextrous-run",MarkdownPlainText.ConvertInline("*a**b*")=="a**b");
+
+        var inlineReferences=new ReferenceTable();
+        inlineReferences.Links.Add("a *b","https://example.com");
+        inlineReferences.Links.Add("a **b","https://example.com");
+        inlineReferences.Links.Add("a *b*","https://example.com");
+        inlineReferences.Links.Add("id","https://example.com");
+        CheckReferenceFallback(check,inlineReferences);
+        CheckReferenceImages(check);
+        foreach(string label in new[]{"[a *b] c*","[a *b][id] c*","[a *b](url) c*","*a [b*](url)"}){
+            tokens=Live.InlineTokens(label,references:inlineReferences);
+            check("owners.inline.link-delimiter-isolation-"+label,tokens.Count==1&&
+                (tokens[0].Kind==Live.InlineTokenKind.Reference||tokens[0].Kind==Live.InlineTokenKind.Link));
+        }
+        tokens=Live.InlineTokens("**outer [a **b] c**",references:inlineReferences);
+        check("owners.inline.shortcut-restores-outer",tokens.Count==2&&
+            InlineRange(tokens[0],Live.InlineTokenKind.Strong,0,19,2,17)&&
+            InlineRange(tokens[1],Live.InlineTokenKind.Reference,8,15,9,14));
+        tokens=Live.InlineTokens("[a *b*]",references:inlineReferences);
+        check("owners.inline.shortcut-keeps-label-emphasis",tokens.Count==2&&
+            InlineRange(tokens[0],Live.InlineTokenKind.Reference,0,7,1,6)&&
+            InlineRange(tokens[1],Live.InlineTokenKind.Emphasis,3,6,4,5));
+
+        const string nestedImage="![Report [draft]](chart.png)";
+        tokens=Live.InlineTokens(nestedImage);
+        var nestedImagePreview=Live.ParseInlineText(nestedImage,false);
+        check("s8-06.balanced-image-label",tokens.Count==1&&
+            InlineRange(tokens[0],Live.InlineTokenKind.Image,0,nestedImage.Length,2,16)&&
+            nestedImagePreview.Replacements.Count==1&&nestedImagePreview.Replacements[0].Kind==Live.ReplacementKind.Image&&
+            nestedImagePreview.Replacements[0].Label=="Report [draft]"&&nestedImagePreview.Replacements[0].Source=="chart.png");
+        tokens=Live.InlineTokens("[![Report [draft]](chart.png)](url)");
+        check("s8-06.nested-image-in-link",tokens.Count==2&&tokens[0].Kind==Live.InlineTokenKind.Link&&tokens[1].Kind==Live.InlineTokenKind.Image);
+        tokens=Live.InlineTokens("![a \\[b\\]](x.png)");
+        check("s8-06.escaped-image-brackets",tokens.Count==1&&tokens[0].Kind==Live.InlineTokenKind.Image);
+        tokens=Live.InlineTokens("![a [b](x.png)");
+        check("s8-06.unbalanced-image-brackets",tokens.Count==0||tokens[0].Kind!=Live.InlineTokenKind.Image);
+        const string pictureFallback="<picture>*fallback*</picture>";
+        tokens=Live.InlineTokens(pictureFallback);
+        check("owners.inline.picture-fallback",tokens.Count==3&&
+            InlineRange(tokens[0],Live.InlineTokenKind.HtmlLiteral,0,9,9,9)&&
+            InlineRange(tokens[1],Live.InlineTokenKind.Emphasis,9,19,10,18)&&
+            InlineRange(tokens[2],Live.InlineTokenKind.HtmlLiteral,19,pictureFallback.Length,pictureFallback.Length,pictureFallback.Length));
+        const string picture="<picture><img src=photo.png></picture>";
+        tokens=Live.InlineTokens(picture);
+        var picturePreview=Live.ParseInlineText(picture,false);
+        check("owners.inline.picture-with-image",tokens.Count==1&&tokens[0].Kind==Live.InlineTokenKind.Html&&tokens[0].End==picture.Length&&
+            picturePreview.Replacements.Count==1&&picturePreview.Replacements[0].Kind==Live.ReplacementKind.Image&&picturePreview.Replacements[0].Length==picture.Length);
+        tokens=Live.InlineTokens("<b>*a</b> b* *c*");
+        check("owners.inline.crossing-html-is-not-returned",tokens.Count==2&&
+            InlineRange(tokens[0],Live.InlineTokenKind.Html,0,9,3,5)&&
+            InlineRange(tokens[1],Live.InlineTokenKind.Emphasis,13,16,14,15));
+        Live.StepBlock(new[]{"$$x+1$$"},0,0,new Live.BlockState(),out block);
+        string math;
+        check("owners.block.display-math",Live.TryOneLineMath(block,out math)&&math=="x+1");
+        foreach(string prior in new[]{"[TOC]","<div>hello</div>","<hr>","$$x+1$$"}){
+            string[] lines={prior,"---"};
+            state=Live.StepBlock(lines,0,0,new Live.BlockState(),out block);
+            bool notHeading=!state.Setext;
+            Live.StepBlock(lines,1,0,state,out block);
+            check("r8-05.block-rule-after-"+prior,notHeading&&block.IsThematicBreak);
+        }
+        string[] lazyRule={"> quoted","lazy line","---"};
+        state=Live.StepBlock(lazyRule,0,0,new Live.BlockState(),out block);
+        state=Live.StepBlock(lazyRule,1,0,state,out block);
+        bool lazyNotHeading=state.Quote>0&&!state.Setext;
+        Live.StepBlock(lazyRule,2,0,state,out block);
+        check("r8-05.lazy-quote-rule",lazyNotHeading&&block.IsThematicBreak);
+        string[] tocList={"- Plan","  [TOC]"};
+        state=Live.StepBlock(tocList,0,0,new Live.BlockState(),out block);
+        Live.StepBlock(tocList,1,0,state,out block);
+        check("s8-08.item-toc-is-literal",block.After.List!=null&&!block.IsToc);
+        Live.HeadingRange nestedTitle;
+        foreach(string headingText in new[]{"- >  # Heading","- >   # Heading","- >    # Heading"})
+            check("r8-20.item-quote-heading-"+headingText,Live.TryHeadingLine(headingText,out nestedTitle)&&nestedTitle.Level==1&&nestedTitle.Body(headingText)=="Heading");
+        check("r8-20.item-quote-heading-too-indented",!Live.TryHeadingLine("- >     # Heading",out nestedTitle));
+        InlineHtml.Tag pre;
+        check("owners.block.raw-pre",InlineHtml.SingleLineBlock("<pre>\\</pre>",out pre)&&pre.End==5&&pre.CloseStart==6&&pre.CloseEnd==12);
+        string[,] rawPreCases={
+            {"<pre><b>raw</b></pre>","<b>raw</b>"},
+            {"<pre>C:\\</pre>","C:\\"},
+            {"<pre>a < b</pre>","a < b"},
+            {"  <PRE class=code>raw <x>\\</PrE> \t","raw <x>\\"}
+        };
+        for(int i=0;i<rawPreCases.GetLength(0);i++){
+            string source=rawPreCases[i,0],body=rawPreCases[i,1];
+            bool parsed=InlineHtml.SingleLineBlock(source,out pre);
+            check("r26-07.raw-pre-owner-"+i,parsed&&pre.Name=="pre"&&source.Substring(pre.End,pre.CloseStart-pre.End)==body);
+            var document=new ICSharpCode.AvalonEdit.Document.TextDocument(source);
+            check("r26-07.raw-pre-text-"+i,MarkdownPlainText.Convert(source)==body&&
+                MarkdownPlainText.ConvertSelection(document,source.IndexOf(body,StringComparison.Ordinal),body.Length,false)==body);
+            check("r26-07.raw-pre-code-"+i,MarkdownPlainText.IsBlockCodeAt(document,source.IndexOf(body,StringComparison.Ordinal)));
+        }
+        check("r26-07.raw-pre-boundaries",!InlineHtml.SingleLineBlock("<pre>x</pre> tail",out pre)&&
+            !InlineHtml.SingleLineBlock("<pre>x</pre> </pre>",out pre)&&!InlineHtml.SingleLineBlock("<pre>x\ny</pre>",out pre)&&
+            !InlineHtml.SingleLineBlock("<pre>x</prex>",out pre)&&InlineHtml.SingleLineBlock("<div><b>x</b></div>",out pre)&&pre.Name=="div");
+        int fmLine,fmOffset;
+        check("owners.block.front-matter",Live.TryFrontMatterRange("---\r\n```\r\n...\r\nbody",out fmLine,out fmOffset)&&fmLine==3&&fmOffset==15);
+        string[] notes={"[^n]: first","    next","\tagain","   stop","    outside"};
+        Live.StepBlock(notes,0,0,new Live.BlockState(),out block);
+        ReferenceTable.FootnoteBodyRange range;
+        check("owners.block.footnote-range",ReferenceTable.TryFootnoteBodyRange(notes,0,block,out range)&&range.FirstStart==6&&range.EndLineExclusive==3&&
+            ReferenceTable.FootnoteContinuationStart(notes[1])==4&&ReferenceTable.FootnoteContinuationStart(notes[2])==1);
+        const string definition="[id]: <a b> (title)";
+        MarkdownPlainText.TargetRange target;
+        bool note;int idStart,idEnd,colon,bodyStart,end;
+        bool valid=MarkdownPlainText.DefinitionAt(definition,0,out note,out idStart,out idEnd,out colon,out bodyStart,out end,out target);
+        string address,title;
+        MarkdownPlainText.TargetParts(definition,target,out address,out title);
+        check("owners.definition.angle-and-paren-title",valid&&!note&&target.Angle&&address=="a b"&&title=="title"&&end==11);
+        MarkdownPlainText.TargetParts("target (title)",0,14,out address,out title);
+        check("owners.definition.target-parts-paren-title",address=="target"&&title=="title");
+        check("owners.path.drive-root",Live.DocumentBaseFolder(@"C:\note.md")==@"C:\"&&Live.DocumentBaseFolder(@"C:\a\..\note.md")==@"C:\");
+    }
+}
+public partial class MainWindow {
     // --md2txt-probe <outDir>: compares MarkdownPlainText.Convert with the FlowDocument oracle
     // ReadableText(Markdown.Parse(...)). Generated text only; no external files are read.
     internal static int VerifyMarkdownPlainText(string outDir){
@@ -27,6 +412,119 @@ namespace MDNote {public partial class MainWindow {
                 report.Append("  oracle: ").Append(Md2TxtEscape(Md2TxtSnippet(expected,at))).Append('\n');
                 report.Append("  actual: ").Append(Md2TxtEscape(Md2TxtSnippet(actual,at))).Append('\n');
             };
+            MarkdownOwnerProbe.Run(delegate(string name,bool ok){
+                if(ok)passed++;else failed++;
+                report.Append(ok?"PASS ":"FAIL ").Append(name).Append('\n');
+            });
+            Action<string,bool> assertTxt=delegate(string name,bool ok){
+                if(ok)passed++;else failed++;
+                report.Append(ok?"PASS ":"FAIL ").Append(name).Append('\n');
+            };
+            string[] literals={"$$x$$","$$\r\nx\r\n$$","$x$", "```math\nx\n```", "&amp; &#36; \\$$x$$", " \t",new string('a',256*1024)+"\n$$x$$"};
+            for(int l=0;l<literals.Length;l++){
+                string original=Canonical(literals[l]);
+                assertTxt("s7-02.literal-round-trip-"+l,MarkdownPlainText.Convert(LiteralMarkdown(literals[l]))==original&&
+                    MarkdownPlainText.Convert(FullLiteralMarkdown(literals[l]))==original);
+            }
+            assertTxt("s7-02.inline-math-protected",LiteralMarkdown("$x$")=="&#36;x&#36;");
+            const string literalMath="$\\{a\\} \\|x\\| 100\\% &amp; :smile:$";
+            assertTxt("r8-inline-math-literal",MarkdownPlainText.ConvertInline(literalMath)==literalMath);
+            assertTxt("s8-escaped-punctuation-flanking",MarkdownPlainText.ConvertInline("word*\\!*")=="word*!*");
+            string longFootnote="[^n]: "+new string('a',9000)+" **first**\n    "+new string('b',9000)+" **second**";
+            string longFootnoteText=MarkdownPlainText.Convert(longFootnote);
+            assertTxt("r8-long-footnote-inline",longFootnoteText.Contains(" first\n")&&longFootnoteText.EndsWith(" second",StringComparison.Ordinal));
+            string longRefTarget="https://example.com/"+new string('a',16300);
+            string longRefLine=new string('x',100)+" **bold** [link][r]";
+            string longRefText=MarkdownPlainText.Convert(longRefLine+"\n\n[r]: "+longRefTarget);
+            assertTxt("r8-long-reference-inline",longRefText.StartsWith(new string('x',100)+" bold link",StringComparison.Ordinal)&&!longRefText.Contains("**"));
+            string longRefNote="[^n]: "+new string('x',9000)+" **bold** [link][r]\n    "+new string('z',9000)+" **second**\n\n[r]: "+longRefTarget;
+            string longRefNoteText=MarkdownPlainText.Convert(longRefNote);
+            assertTxt("r8-long-reference-multiline",longRefNoteText.Contains(" bold link\n")&&longRefNoteText.Contains(" second")&&!longRefNoteText.Contains("**"));
+            var limitRefs=new ReferenceTable();limitRefs.Links.Add("r",longRefTarget);
+            var limitParts=MarkdownPlainText.PrepareInline(longRefLine+"\n"+new string('z',MarkdownLivePreview.ParseLimit)+" **literal**",limitRefs);
+            assertTxt("r8-long-reference-source-line-limit",limitParts.Length==2&&limitParts[0].Value.Length<=limitParts[0].Limit&&limitParts[1].Value.Length>limitParts[1].Limit);
+            assertTxt("s7-02.literal-caret",FullLiteralMarkdownPrefixLength("$$x$$",2)==10&&FullLiteralMarkdownPrefixLength(" \t",2)==9);
+            foreach(string nonList in new[]{"1234567890. x","١. x","1."}){
+                assertTxt("txt.non-list-literal-"+nonList,FullLiteralMarkdownLine(nonList)==nonList);
+            }
+            assertTxt("txt.ordered-literal",FullLiteralMarkdownLine("1. x")=="1&#46; x");
+            assertTxt("txt.lazy-quote-toc",MarkdownPlainText.Convert("# title\n\n> body\n[TOC]")=="title\n\nbody\n[TOC]");
+            assertTxt("n29-09.indented-lazy-quote",MarkdownPlainText.Convert("> a\n    b")=="a\nb");
+            assertTxt("txt.quote-depth",MarkdownPlainText.Convert(">>>>>>> text")=="> text");
+            assertTxt("txt.table-fence-priority",MarkdownPlainText.Convert("a | b\n--- | ---\n~~~x|y\nraw\n~~~")=="a\tb\nraw");
+            assertTxt("txt.table-empty-edge",MarkdownPlainText.Cells("| |").Length==1&&MarkdownPlainText.Cells("|").Length==0);
+            assertTxt("txt.html-table",MarkdownPlainText.Convert("<table>\n<tr>\n<td>a</td><td>b</td>\n</tr>\n</table>")=="a\tb");
+            const string htmlTable="<table><tr><td>a</td><td>b</td></tr></table>";
+            assertTxt("txt.quoted-html-table-literal",MarkdownPlainText.Convert("> "+htmlTable)==htmlTable);
+            assertTxt("txt.item-quoted-html-table-literal",MarkdownPlainText.Convert("- > "+htmlTable)=="- "+htmlTable);
+            string preLiteral="<pre>\\</pre>";
+            var preSelection=new ICSharpCode.AvalonEdit.Document.TextDocument(preLiteral);
+            assertTxt("txt.raw-pre-close",MarkdownPlainText.Convert(preLiteral)=="\\"&&MarkdownPlainText.ConvertSelection(preSelection,5,1,false)=="\\");
+            foreach(string notStyled in new[]{"* x*","**x **","~~ x~~","a__b__c","==x ===","<span bad<x>body</span>"})
+                assertTxt("txt.literal-inline-"+notStyled,MarkdownPlainText.ConvertInline(notStyled)==notStyled);
+            var references=new ReferenceTable();references.Links.Add("id","target");
+            const string referenceCode="``[id]` [id]``";
+            assertTxt("txt.reference-matching-backticks",MarkdownPlainText.ExpandReferences(referenceCode+" [id]",references)==referenceCode+" [id](target)");
+            var nestedReferences=new ReferenceTable();nestedReferences.Links.Add("1","https://example.com");
+            assertTxt("r10-10.nested-reference-expand",MarkdownPlainText.ExpandReferences("See [[1]]",nestedReferences)=="See [[1](https://example.com)]"&&
+                MarkdownPlainText.Convert("See [[1]]\n\n[1]: https://example.com").StartsWith("See [1]",StringComparison.Ordinal));
+            assertTxt("r21-reference-image.missing-with-inner-link",MarkdownPlainText.ExpandReferences("![a [1]][missing]",nestedReferences)=="![a [1](https://example.com)][missing]"&&
+                MarkdownPlainText.Convert("![a [1]][missing]\n\n[1]: https://example.com")=="![a 1][missing]\n");
+            foreach(string prefix in new[]{"1234567890. ","[x] "}){
+                var selection=new ICSharpCode.AvalonEdit.Document.TextDocument(prefix+"body");
+                assertTxt("txt.selection-non-prefix-"+prefix,MarkdownPlainText.ConvertSelection(selection,prefix.Length,4,true)=="body");
+            }
+            const string nestedHeading="- > # Heading";
+            var nestedHeadingDoc=new ICSharpCode.AvalonEdit.Document.TextDocument(nestedHeading);
+            var headingAtStart=MarkdownPlainText.ClassifySelection(nestedHeadingDoc,6,7,true);
+            var headingInside=MarkdownPlainText.ClassifySelection(nestedHeadingDoc,7,6,true);
+            assertTxt("txt.selection-item-quote-heading-prefix",headingAtStart.Count==1&&headingAtStart[0].Text==nestedHeading&&
+                MarkdownClipboard.LiveSelection(nestedHeadingDoc,6,7,true)==nestedHeading&&
+                MarkdownPlainText.ConvertSelection(nestedHeadingDoc,6,7,true)=="- Heading");
+            var partialBoldDoc=new ICSharpCode.AvalonEdit.Document.TextDocument("**bold** tail");
+            assertTxt("r48.partial-emphasis-readable-copy",MarkdownPlainText.ConvertSelection(partialBoldDoc,3,10,true)=="old tail");
+            var raggedTableDoc=new ICSharpCode.AvalonEdit.Document.TextDocument("| Name |\n| --- |\n| Ada | Internal note |");
+            string raggedCopied=MarkdownPlainText.ConvertSelection(raggedTableDoc,0,raggedTableDoc.TextLength,true);
+            assertTxt("r48.table-copy-excludes-extra-body-columns",raggedCopied.Contains("Ada")&&!raggedCopied.Contains("Internal note"));
+            var bigPlain=new StringBuilder(300*1024);
+            for(int b=0;b<4500;b++)bigPlain.Append("Plain prose line [note ").Append(b).Append("] without markdown\n");
+            bigPlain.Append("# heading line\n");
+            string bigPlainText=bigPlain.ToString();
+            string bigMinimal=LiteralMarkdown(bigPlainText);
+            assertTxt("r48.minimal-literal-over-256kb-keeps-plain-lines",bigMinimal.Contains("[note 0]")&&!bigMinimal.Contains("&#91;note 0&#93;")&&
+                Canonical(MarkdownPlainText.Convert(bigMinimal))==Canonical(bigPlainText));
+            string crossLine="Plain [note]\n\nTitle line\n===\n\nTail [keep]";
+            string crossMinimal=LiteralMarkdown(crossLine);
+            assertTxt("r48.minimal-literal-cross-line-refines-locally",crossMinimal.Contains("Plain [note]")&&crossMinimal.Contains("Tail [keep]")&&
+                Canonical(MarkdownPlainText.Convert(crossMinimal))==Canonical(crossLine));
+            assertTxt("txt.selection-item-quote-heading-interior",headingInside.Count==1&&headingInside[0].Text=="eading"&&
+                MarkdownClipboard.LiveSelection(nestedHeadingDoc,7,6,true)=="eading");
+            var pipeDoc=new ICSharpCode.AvalonEdit.Document.TextDocument("a | b\n--- | ---\na\\|b | c");
+            int pipeStart=pipeDoc.GetLineByNumber(3).Offset+2;
+            var pipeSelection=MarkdownPlainText.ClassifySelection(pipeDoc,pipeStart,2,false);
+            assertTxt("txt.selection-escaped-pipe",pipeSelection.Count==1&&pipeSelection[0].Kind==MarkdownPlainText.SelectionSegmentKind.InlineMarkdown&&pipeSelection[0].Text=="|b");
+            string[,] exportBlocks={
+                {"r6-reference-prose","[Note]: this is important\n\n[Note]","[Note]: this is important\n\n[Note]"},
+                {"r6-quoted-toc","> [TOC]","[TOC]"},
+                {"n29-08-list-fence-carry","1. First\n\n   ```js\n   x = 1;\n   ```\n\n1. Second","1. First\n\n   x = 1;\n\n2. Second"},
+                {"n29-08-list-fence-outside","1. First\n\n```js\nx = 1;\n```\n\n1. Second","1. First\n\nx = 1;\n\n1. Second"},
+                {"n29-08-list-math-carry","1. First\n\n   $$\n   x\n   $$\n\n1. Second","1. First\n\n   x\n\n2. Second"},
+                {"r6-list-table-carry","1. a\n| h |\n| --- |\n1. b","1. a\nh\n2. b"},
+                {"r6-list-table-gap","1. a\n\n| h |\n| --- |\n1. b","1. a\n\nh\n1. b"},
+                {"list-html-table-carry","1. a\n<table><tr><td>x</td></tr></table>\n1. b","1. a\nx\n2. b"},
+                {"list-html-table-gap","1. a\n\n<table><tr><td>x</td></tr></table>\n1. b","1. a\n\nx\n1. b"},
+                {"r6-list-table-nested-carry","1. a\n   1. b\n   | h |\n   | --- |\n   | v |\n   1. c\n1. d","1. a\n  1. b\nh\nv\n  2. c\n2. d"},
+                {"r28-list-source-number-after-blank","1. 첫째\n2. 둘째\n\n9. 셋째","1. 첫째\n2. 둘째\n\n3. 셋째"},
+                {"r28-nested-list-owns-table-and-quote","1. a\n   1. b\n\n      | h |\n      | --- |\n      > note\n   9. c\n9. d","1. a\n  1. b\n\nh\nnote\n  2. c\n2. d"},
+                {"r28-numbering-does-not-cross-quote"," > 5. in quote\n9. outside","5. in quote\n9. outside"},
+                {"r28-pre-expiry-resumes-heading","<pre>\n"+String.Concat(System.Linq.Enumerable.Repeat("raw\n",MarkdownLivePreview.HtmlLineLimit))+"after\n===",String.Concat(System.Linq.Enumerable.Repeat("raw\n",MarkdownLivePreview.HtmlLineLimit))+"after"}
+            };
+            for(int f=0;f<exportBlocks.GetLength(0);f++){
+                string actual=MarkdownPlainText.Convert(exportBlocks[f,1]);
+                bool ok=actual==exportBlocks[f,2];
+                if(ok)passed++;else failed++;
+                report.Append(ok?"PASS ":"FAIL ").Append(exportBlocks[f,0]).Append("-output [").Append(Md2TxtEscape(actual)).Append("]\n");
+            }
             // Headings.
             check("atx-h1","# 제목");
             check("atx-h6","###### 여섯");
@@ -39,6 +537,28 @@ namespace MDNote {public partial class MainWindow {
             check("setext-h2","제목\n---");
             check("setext-guard-list","- 항목\n---");
             check("setext-vs-rule","본문\n---\n본문");
+            string[,] blockForms={
+                {"r4-rule-indentation","\t---\n\n　---\n\n- - -","\t---\n\n　---\n"},
+                {"r4-setext-long-number","1234567890. a\n===","1234567890. a"},
+                {"r4-setext-unicode-number","١. a\n===","١. a"},
+                {"r4-setext-trim-indentation","   Indented\n===","Indented"},
+                {"r4-setext-consecutive","a\n===\n--\n===","a\n--"}
+            };
+            for(int f=0;f<blockForms.GetLength(0);f++){
+                check(blockForms[f,0],blockForms[f,1]);
+                string actual=MarkdownPlainText.Convert(blockForms[f,1]);
+                bool ok=actual==blockForms[f,2];
+                if(ok)passed++;else failed++;
+                report.Append(ok?"PASS ":"FAIL ").Append(blockForms[f,0]).Append("-output [").Append(Md2TxtEscape(actual)).Append("]\n");
+            }
+            var setextToc=ScanTocEntries("a\r\n===\r\n--\r\n===");
+            bool tocOk=setextToc.Count==2&&setextToc[0].Title=="a"&&setextToc[0].Offset==0&&setextToc[0].Level==1&&
+                setextToc[1].Title=="--"&&setextToc[1].Offset==8&&setextToc[1].Level==1;
+            if(tocOk)passed++;else failed++;
+            report.Append(tocOk?"PASS ":"FAIL ").Append("r4-consecutive-setext-toc (count ").Append(setextToc.Count).Append(")\n");
+            string adjacentRules=MarkdownPlainText.Convert("> quote text\n---\n---\n***\n---");
+            if(adjacentRules=="quote text"){passed++;report.Append("PASS setext-guard-quote-and-rules-output\n");}
+            else{failed++;report.Append("FAIL setext-guard-quote-and-rules-output [").Append(Md2TxtEscape(adjacentRules)).Append("]\n");}
             check("heading-entity","# A &amp; B");
             // Emphasis and strike.
             check("bold","**굵게**");
@@ -55,6 +575,7 @@ namespace MDNote {public partial class MainWindow {
             check("nested-bold-italic","**굵게 *기울임* 끝**");
             check("emphasis-entity","*&amp;*");
             check("bold-across-lines-footnote","[^1]: **강조\n    계속**");
+            assertTxt("bold-across-lines-footnote-output",MarkdownPlainText.Convert("[^1]: **강조\n    계속**")=="1. 강조\n계속");
             // Inline code.
             check("code","`코드`");
             check("code-double","`` a ` b ``");
@@ -62,9 +583,28 @@ namespace MDNote {public partial class MainWindow {
             check("code-tick-only","`` ` ``");
             check("code-entity","`&amp;`");
             check("code-unclosed","`코드");
+            string[,] codeEscapes={
+                {"Use `C:\\Users\\` and \\*text\\*", "Use C:\\Users\\ and *text*"},
+                {"Use `` a\\`b\\ `` here", "Use a\\`b\\ here"},
+                {"Keep \\`literal and `unclosed\\*", "Keep `literal and `unclosed*"},
+                {"**`a\\*b\\`**", "a\\*b\\"},
+                {"`\uFDD0\uE020 \\`", "\uFDD0\uE020 \\"},
+                {"<code>C:\\</code> <tt>\\*</tt> <samp>\\&amp;</samp> <var>\\_</var>", "C:\\ \\* \\& \\_"},
+                {"<pre>C:\\</pre>", "C:\\"},
+                {"Before <pre>\\* &amp; C:\\</pre> after", "Before \\* &amp; C:\\ after"},
+                {"[link `a](https://example.com) `b\\*c`", "link `a b\\*c"}
+            };
+            for(int c=0;c<codeEscapes.GetLength(0);c++){
+                string input=codeEscapes[c,0],expected=codeEscapes[c,1];
+                check("inline-code-escape-print-parity-"+c,input);
+                string actual=MarkdownPlainText.Convert(input);
+                if(actual==expected){passed++;report.Append("PASS inline-code-escape-output-").Append(c).Append('\n');}
+                else{failed++;report.Append("FAIL inline-code-escape-output-").Append(c).Append(" [").Append(Md2TxtEscape(actual)).Append("]\n");}
+            }
             // Links and images.
             check("link","[텍스트](https://example.com/a)");
             check("link-empty-url","[a]()");
+            assertTxt("link-empty-url-output",MarkdownPlainText.Convert("[a]()")=="a");
             check("link-in-heading","## [링크](https://example.com)");
             check("image-relative","![대체](img.png)");
             check("image-empty-alt","![](img.png)");
@@ -74,6 +614,16 @@ namespace MDNote {public partial class MainWindow {
             check("span-nested","<span a><span b>x</span></span>");
             check("span-unclosed","<span a>닫히지 않음");
             check("font","<font color=red>글자</font>");
+            // R2-21: inspect the FlowDocument attributes, not just its readable text.
+            foreach(string tipTag in new[]{"abbr","dfn","time"}){
+                string key=tipTag=="time"?"datetime":"title";
+                var tipDoc=Markdown.Parse("<"+tipTag+" "+key+"=\"a\\*b &amp; c\">x</"+tipTag+">",16,"Malgun Gothic",Brushes.Black,false,"");
+                var tipParagraph=tipDoc.Blocks.FirstBlock as System.Windows.Documents.Paragraph;
+                var tip=tipParagraph==null?null:tipParagraph.Inlines.FirstInline as System.Windows.Documents.Span;
+                bool tipOk=tip!=null&&Object.Equals(tip.ToolTip,"a*b & c");
+                if(tipOk)passed++;else failed++;
+                report.Append(tipOk?"PASS ":"FAIL ").Append("html-tooltip-").Append(tipTag).Append('\n');
+            }
             check("br","위<br>아래");
             check("br-space","위<br />아래");
             check("entities","&amp; &lt; &gt; &quot; &#65; &nbsp;");
@@ -126,7 +676,7 @@ namespace MDNote {public partial class MainWindow {
                 {"heading-in-list-with-body","- ## x\n  본문\n- y","- x\n  본문\n- y"},
                 {"heading-in-list-not-heading-no-space","- ##x","- ##x"},
                 {"heading-in-list-not-heading-seven","- ####### x","- ####### x"},
-                {"heading-in-list-not-heading-bare","- ##","- ##"}
+                {"heading-in-list-empty-bare","- ##","- "}
             };
             for(int f=0;f<headingForms.GetLength(0);f++){
                 check(headingForms[f,0],headingForms[f,1]);
@@ -156,6 +706,10 @@ namespace MDNote {public partial class MainWindow {
             check("list-quote-continuation-nested","- x\n  - > a\n    > b\n  - c");
             check("list-quote-continuation-after-blank","- > a\n\n  > b");
             check("list-quote-column-zero-ends-list","- a\n> b\n- c");
+            assertTxt("txt.item-to-document-quote-restarts-list",
+                MarkdownPlainText.Convert("1. first\n   > item quote\n> outer quote\n1. second")=="1. first\nitem quote\nouter quote\n1. second");
+            assertTxt("txt.item-quote-stops-at-next-quoted-item",
+                MarkdownPlainText.Convert("1. first\n   > item quote\n1. > next quote\n   > same quote\n1. third")=="1. first\nitem quote\n2. next quote\nsame quote\n3. third");
             check("list-quote-under-content-column","1. a\n  > b");
             check("list-quote-holding-list-stays-quote","- a\n  > - b");
             // A setext heading ("b" over "===") indented to an open item's content column is a heading inside that item and the
@@ -163,7 +717,7 @@ namespace MDNote {public partial class MainWindow {
             string[,] setextForms={
                 {"list-setext-continuation-keeps-numbers","1. a\n   b\n   ===\n1. c","1. a\n   b\n2. c"},
                 {"list-setext-h2-keeps-list","- a\n  b\n  ---\n- c","- a\n  b\n- c"},
-                {"list-setext-underline-column-zero-ends-list","1. a\n   b\n===\n1. c","1. a\n   b\n1. c"},
+                {"list-setext-underline-column-zero-ends-list","1. a\n   b\n===\n1. c","1. a\nb\n1. c"},
                 {"list-setext-unindented-text-ends-list","1. a\nb\n===\n1. c","1. a\nb\n1. c"},
                 // A nested item's underline sits at column 5, past the three columns a setext underline may be indented, so it is no
                 // underline in any view: "===" stays text, the nested list goes on and the outer numbers go on past it (the oracle agrees).
@@ -238,7 +792,7 @@ namespace MDNote {public partial class MainWindow {
             // Tab-indented fences: 0-3 ASCII spaces only (matching MarkdownLivePreview.TryReadFence).
             check("fence-tab-indented","\t```\n*a*\n\t```");
             check("fence-tab-closer","```\n\t```\n*a*\n```");
-            check("fence-tab-ref","\t```\n[x]: https://example.com\n\t```\n[x]");
+            assertTxt("fence-tab-ref",MarkdownPlainText.Convert("\t```\n[x]: https://example.com\n\t```\n[x]")=="\t```\n\t```\nx");
             // [TOC] directive parity with Markdown.Parse oracle (empty when no headings, expands headings otherwise).
             check("toc-alone","[TOC]");
             check("toc-with-heading","# 제목\n\n[TOC]");
@@ -246,7 +800,7 @@ namespace MDNote {public partial class MainWindow {
             check("pua-e000-literal","\uE000 \uE01F \\*esc\\* `\uE000 \\*` \uFDD0\uE000");
             // #9: literal ``` inside YAML front matter does not hide reference definitions below.
             // MD->TXT keeps YAML front matter as source lines (the renderer oracle hides it), so this case is checked directly: the ``` inside it must not hide the [ref] definition below.
-            {string fmActual=MarkdownPlainText.Convert("---\nnote: |\n  ```\n---\n\nSee [ref].\n\n[ref]: https://example.com");bool fmOk=String.Equals(fmActual,"---\nnote: |\n  ```\n---\n\nSee ref.\n\n",StringComparison.Ordinal);if(fmOk)passed++;else failed++;report.Append(fmOk?"PASS ":"FAIL ").Append("frontmatter-fence-ref").Append(fmOk?"":" actual="+Md2TxtEscape(fmActual)).Append('\n');}
+            {string fmActual=MarkdownPlainText.Convert("---\nnote: |\n  ```\n---\n\nSee [ref].\n\n[ref]: https://example.com");bool fmOk=String.Equals(fmActual,"---\nnote: |\n  ```\n---\n\nSee ref.\n",StringComparison.Ordinal);if(fmOk)passed++;else failed++;report.Append(fmOk?"PASS ":"FAIL ").Append("frontmatter-fence-ref").Append(fmOk?"":" actual="+Md2TxtEscape(fmActual)).Append('\n');}
             // GitHub alerts / Obsidian callouts: a title line (the text after the marker, else the default
             // English title), then the body.
             check("alert-note","> [!NOTE]\n> 본문");
@@ -277,6 +831,8 @@ namespace MDNote {public partial class MainWindow {
             // Fenced code.
             check("fence-plain","```\na **b** &amp;\n```");
             check("fence-js","```js\nlet a = 1;\n```");
+            check("r5-26-fence-mixed-case-alias-with-info","```JS\ttitle\nlet a = 1;\n```");
+            check("r5-26-fence-unknown-language-with-info","```unknown title\nlet a = 1;\n```");
             check("fence-js-trailing","```js\na\n\n```");
             check("fence-text-trailing","```text\na\n\n```");
             check("fence-unclosed","```js\nlet a = 1;");
@@ -295,13 +851,42 @@ namespace MDNote {public partial class MainWindow {
             check("cr-only","a\rb");
             check("trailing-blank","a\n\n\n");
             // Reference links and footnotes.
-            check("reference-link","문장 [텍스트][a]\n\n[a]: https://example.com");
-            check("reference-shortcut","[a]\n\n[a]: x");
+            const string n29Quote="> [source]: https://example.com/a";
+            var n29QuoteDoc=new ICSharpCode.AvalonEdit.Document.TextDocument(n29Quote);
+            assertTxt("n29-02.quoted-reference",MarkdownPlainText.Convert(n29Quote)=="[source]: https://example.com/a"&&
+                MarkdownPlainText.ConvertSelection(n29QuoteDoc,0,n29Quote.Length,true)=="[source]: https://example.com/a");
+            const string n29Notes="> [^a]: quoted\n\n[^a]: first\n\n[^a]: second";
+            assertTxt("n29-02.quoted-and-duplicate-notes",MarkdownPlainText.Convert(n29Notes)=="[^a]: quoted\n\n1. first\n\n[^a]: second");
+            const string n29Links="[id]: https://example.com/a\n\n[id]: https://example.com/b";
+            assertTxt("n29-02.duplicate-link-definition",MarkdownPlainText.Convert(n29Links)=="\nid: https://example.com/b");
+            var n29Segments=new System.Collections.Generic.List<MarkdownPlainText.SelectionSegment>{
+                new MarkdownPlainText.SelectionSegment {Kind=MarkdownPlainText.SelectionSegmentKind.Markdown,Text="[^a]: first"},
+                new MarkdownPlainText.SelectionSegment {Kind=MarkdownPlainText.SelectionSegmentKind.CodeBlock,Text="code"},
+                new MarkdownPlainText.SelectionSegment {Kind=MarkdownPlainText.SelectionSegmentKind.Markdown,Text="[^a]: second"}};
+            assertTxt("n29-02.segment-note-owner",MarkdownPlainText.ConvertSegments(n29Segments)=="1. first\ncode\n[^a]: second");
+            const string n29CopySource="prefix\n\n[^a]: first\n```\ncode\n```\n[^a]: second";
+            var n29CopyDoc=new ICSharpCode.AvalonEdit.Document.TextDocument(n29CopySource);
+            string n29Copied=MarkdownPlainText.ConvertSelection(n29CopyDoc,0,n29CopyDoc.TextLength,true);
+            assertTxt("n29-02.selection-note-owner",n29Copied.Contains("1. first")&&n29Copied.Contains("[^a]: second"));
+            assertTxt("reference-link",MarkdownPlainText.Convert("문장 [텍스트][a]\n\n[a]: https://example.com")=="문장 텍스트\n");
+            assertTxt("reference-shortcut",MarkdownPlainText.Convert("[a]\n\n[a]: x")=="a\n");
             check("reference-undefined","[없음]");
-            check("reference-empty-id","[텍스트][]\n\n[텍스트]: x");
+            assertTxt("reference-empty-id",MarkdownPlainText.Convert("[텍스트][]\n\n[텍스트]: x")=="텍스트\n");
+            string angleReferences=MarkdownPlainText.Convert("[doc][r]\n![pic][img]\n\n[r]: <my notes).md>\n[img]: <my photo.png>");
+            if(angleReferences=="doc\n[이미지: pic]\n"){passed++;report.Append("PASS reference-angle-destinations-output\n");}
+            else{failed++;report.Append("FAIL reference-angle-destinations-output [").Append(Md2TxtEscape(angleReferences)).Append("]\n");}
             check("footnote","본문[^1]\n\n[^1]: 각주");
             check("footnote-multiline","[^1]: 첫 줄\n    둘째 줄");
+            const string missingNotes="Text [^missing] **and** [^a_b_] end";
+            const string missingNotesText="Text [^missing] and [^a_b_] end";
+            assertTxt("txt.undefined-footnotes-literal",MarkdownPlainText.Convert(missingNotes)==missingNotesText&&
+                MarkdownPlainText.ConvertInline(missingNotes)==missingNotesText);
+            assertTxt("txt.defined-and-undefined-footnotes",MarkdownPlainText.Convert("[^known] [^missing]\n\n[^known]: body")=="1 [^missing]\n\n1. body");
             // Unicode.
+            const string emojiRuns=":smile: \\:smile: `:smile:` &#58;smile:";
+            const string emojiRunsText="\U0001F604 :smile: :smile: \U0001F604";
+            assertTxt("n29-07.emoji-text-runs",MarkdownPlainText.Convert(emojiRuns)==emojiRunsText&&
+                MarkdownPlainText.ConvertSelection(new ICSharpCode.AvalonEdit.Document.TextDocument(emojiRuns),0,emojiRuns.Length,true)==emojiRunsText);
             check("emoji","😀 이모지 *😀*");
             check("mixed-korean","한국어 문장입니다. **굵게** 그리고 `코드`.");
             var longLine=new StringBuilder();
@@ -346,6 +931,41 @@ namespace MDNote {public partial class MainWindow {
             if(ok){passCount++;report.Append("PASS ").Append(name).Append('\n');}
             else{failCount++;report.Append("FAIL ").Append(name).Append(" [").Append(detail).Append("]\n");}
         };
+        string[] separators={"```\n[hidden]: https://bad.example\n```","<pre>\n[hidden]: https://bad.example\n</pre>","$$\n[hidden]: https://bad.example\n$$"};
+        for(int split=0;split<separators.Length;split++){
+            string sample="First[^a] [link][r] [hidden]\n\n[^a]: first note\n\n"+separators[split]+"\n\nSecond[^b]\n\n[^b]: second note\n[r]: https://example.com";
+            var selected=new ICSharpCode.AvalonEdit.Document.TextDocument(sample);
+            string plain=MarkdownPlainText.ConvertSelection(selected,0,selected.TextLength,true);
+            var rich=Markdown.ParseSelectionForRichCopy(selected,0,selected.TextLength,true,16,"Malgun Gothic",Brushes.Black,false,"");
+            var first=rich.Blocks.FirstBlock as System.Windows.Documents.Paragraph;
+            bool link=false,note=false;
+            if(first!=null)foreach(System.Windows.Documents.Inline item in first.Inlines){
+                var hyperlink=item as System.Windows.Documents.Hyperlink;
+                if(hyperlink!=null&&Object.Equals(hyperlink.Tag,"https://example.com"))link=true;
+                if(hyperlink!=null&&Object.Equals(hyperlink.Resources["FootnoteId"],"a"))note=true;
+            }
+            string richText=new System.Windows.Documents.TextRange(rich.ContentStart,rich.ContentEnd).Text;
+            assertCase("r10-07.shared-selection-"+split,plain.StartsWith("First1 link [hidden]",StringComparison.Ordinal)&&plain.Contains("Second2")&&
+                richText.Contains("First1 link [hidden]")&&richText.Contains("Second2")&&link&&note,"plain="+Md2TxtEscape(plain)+" rich="+Md2TxtEscape(richText));
+        }
+        const string referenceLine="Read [Docs][guide] before installing. See [guide] and ![logo][id]; keep [missing].";
+        const string referencePlain="Read Docs before installing. See guide and [image: logo]; keep [missing].";
+        const string referenceDefinitions="\n\n[GUIDE]: https://example.com/guide\n[id]: <logo image.png> \"Logo\"";
+        var referenceDoc=new ICSharpCode.AvalonEdit.Document.TextDocument(referenceLine+referenceDefinitions);
+        string referenceResult=MarkdownPlainText.ConvertSelection(referenceDoc,0,referenceLine.Length,false,"[image: ");
+        assertCase("s22-03.selection-resolves-document-links-and-image",referenceResult==referencePlain,"got="+Md2TxtEscape(referenceResult));
+        const string localReference="Open [local].\n[local]: https://example.com/local";
+        var localSegments=new System.Collections.Generic.List<MarkdownPlainText.SelectionSegment>{new MarkdownPlainText.SelectionSegment{
+            Kind=MarkdownPlainText.SelectionSegmentKind.Markdown,Text=localReference}};
+        string localResult=MarkdownPlainText.ConvertSegments(localSegments,documentLinks:Live.CopyReferenceDestinations(referenceDoc,
+            MarkdownPlainText.ClassifySelection(referenceDoc,0,referenceLine.Length,false)));
+        assertCase("s22-03.selection-only-definition-is-added",localResult.TrimEnd('\n')=="Open local.","got="+Md2TxtEscape(localResult));
+        var largeReferenceDoc=new ICSharpCode.AvalonEdit.Document.TextDocument(referenceLine+referenceDefinitions+"\n\n"+new string('x',1048576));
+        int copyScans=Live.Session.ReferenceScansProbe;
+        string largeReferenceResult=MarkdownPlainText.ConvertSelection(largeReferenceDoc,0,referenceLine.Length,false);
+        assertCase("s22-03.large-detached-copy-falls-back-without-scan",largeReferenceResult==referenceLine&&Live.Session.ReferenceScansProbe==copyScans,
+            "got="+Md2TxtEscape(largeReferenceResult));
+
         // 1. Direct context-aware conversion checks (no MainWindow, no clipboard).
         string userLine="먼저 배당성장률(g) = 내부유보율(b) * ROE = 0.8 * 15% = 12%(0.12)이다.";
         string tokenLine="*a* **b** _c_ `d` [e](f) <b>g</b>";
@@ -433,6 +1053,25 @@ namespace MDNote {public partial class MainWindow {
             ProbeDefaults.Live=true;
             window=new MainWindow {ShowInTaskbar=false,ShowActivated=false,Width=900,Height=700};
             window.Show();window.Left=-20000;window.SetMode(true);LongLineBench.Idle();
+            window.SetText("[a][id]\n\n[id]: https://example.com");
+            var publish=typeof(Live.Session).GetMethod("PublishReferenceDestinations",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic);
+            var emptyIds=new System.Collections.Generic.Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+            var definedIds=new System.Collections.Generic.Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);definedIds.Add("id","https://example.com");
+            object refVersion=window.source.Document.Version;
+            publish.Invoke(window.livePreview,new object[]{emptyIds,refVersion});
+            var beforeKey=window.livePreview.ProjectionKey();
+            var beforeProjection=window.livePreview.VisibleProjectionNow();
+            publish.Invoke(window.livePreview,new object[]{definedIds,refVersion});
+            var definedKey=window.livePreview.ProjectionKey();
+            var definedProjection=window.livePreview.VisibleProjectionNow();
+            publish.Invoke(window.livePreview,new object[]{emptyIds,refVersion});
+            var removedKey=window.livePreview.ProjectionKey();
+            var removedProjection=window.livePreview.VisibleProjectionNow();
+            assertCase("r18-02.reference-index-invalidates-search",!beforeKey.SameAs(definedKey)&&!definedKey.SameAs(removedKey)&&
+                beforeProjection.Text.StartsWith("[a][id]",StringComparison.Ordinal)&&definedProjection.Text.StartsWith("a\n",StringComparison.Ordinal)&&
+                removedProjection.Text.StartsWith("[a][id]",StringComparison.Ordinal),"before="+Md2TxtEscape(beforeProjection.Text)+" defined="+Md2TxtEscape(definedProjection.Text)+" removed="+Md2TxtEscape(removedProjection.Text));
+            VerifyRound20AttachedReferenceLookup(publish,definedIds,assertCase);
+            VerifyRound20ReferenceSearch(window,publish,emptyIds,definedIds,assertCase);
             string[] viewNames={"basic","live"};
             bool[] viewHide={true,false};
             for(int v=0;v<2;v++){
@@ -441,6 +1080,50 @@ namespace MDNote {public partial class MainWindow {
                 window.UpdateLivePreview();LongLineBench.Idle();
                 bool hideOk=viewHide[v]?window.livePreview.Options.HideMarkers:(MarkdownLivePreview.Settings.HideMarkersFromEnvironment()||!window.livePreview.Options.HideMarkers);
                 assertCase(tag+".attached",window.LivePreviewAttached&&hideOk,"attached="+window.LivePreviewAttached);
+
+                const string copiedLine="Read [Docs][guide] before installing.";
+                window.SetText(copiedLine+"\n\n[guide]: https://example.com/guide");
+                window.source.Select(0,copiedLine.Length);
+                var copyData=new System.Windows.DataObject();
+                window.SourceCopying(window.source.TextArea,new System.Windows.DataObjectCopyingEventArgs(copyData,false));
+                string copyRtf=copyData.GetData(System.Windows.DataFormats.Rtf) as string;
+                const string copiedPlain="Read Docs before installing.";
+                assertCase(tag+".s22-03-partial-reference-copy",window.ReadableSelectionText()==copiedPlain&&
+                    MarkdownClipboard.GetPlainText(copyData)==copiedPlain&&MarkdownClipboard.Get(copyData)==copiedLine&&
+                    copyRtf!=null&&copyRtf.Contains("HYPERLINK")&&copyRtf.Contains("https://example.com/guide"),"rtf="+(copyRtf!=null));
+
+                window.SetText("See [Guide][g]\n![Logo][g]\n\nplaceholder");
+                var refDoc=window.source.Document;
+                var refSession=window.livePreview;
+                var definitionLine=refDoc.GetLineByNumber(4);
+                window.source.Select(definitionLine.Offset,0);
+                LongLineBench.Idle();
+                refSession.Info(refDoc.GetLineByNumber(1));
+                LongLineBench.Idle();
+                bool undefined=refSession.LinkAt(6)==null &&
+                    !refSession.Info(refDoc.GetLineByNumber(2)).Replacements.Exists(r=>r.Kind==Live.ReplacementKind.Image);
+                refDoc.Replace(definitionLine.Offset,definitionLine.Length,"[g]: first.png");
+                LongLineBench.Idle();
+                var added=refSession.CurrentReferenceDestinations();
+                bool defined=added!=null && added.ContainsKey("g") && refSession.LinkAt(6)=="ref:g" &&
+                    refSession.Info(refDoc.GetLineByNumber(2)).Replacements.Exists(r=>r.Kind==Live.ReplacementKind.Image&&r.Source=="first.png");
+                refDoc.Replace(definitionLine.Offset,definitionLine.Length,"[g]: second.png");
+                LongLineBench.Idle();
+                var changed=refSession.CurrentReferenceDestinations();
+                bool retargeted=changed!=null && changed.ContainsKey("g") && changed["g"]=="second.png" &&
+                    refSession.Info(refDoc.GetLineByNumber(2)).Replacements.Exists(r=>r.Kind==Live.ReplacementKind.Image&&r.Source=="second.png");
+                refDoc.Replace(definitionLine.Offset,definitionLine.Length,"placeholder");
+                LongLineBench.Idle();
+                var removed=refSession.CurrentReferenceDestinations();
+                bool literal=removed!=null && !removed.ContainsKey("g") && refSession.LinkAt(6)==null &&
+                    !refSession.Info(refDoc.GetLineByNumber(2)).Replacements.Exists(r=>r.Kind==Live.ReplacementKind.Image);
+                assertCase(tag+".r19-02.reference-definition-edits",undefined&&defined&&retargeted&&literal,
+                    "initial="+undefined+" added="+defined+" changed="+retargeted+" removed="+literal);
+
+                window.SetText("a\n===\n--\n===");LongLineBench.Idle();
+                var headingDoc=window.source.Document;
+                int dashHeading=FindLiveAnchorOffset(headingDoc,window.livePreview,"--");
+                assertCase(tag+".r4-setext-anchor",dashHeading==headingDoc.GetLineByNumber(3).Offset,"offset="+dashHeading);
 
                 // Fenced block + outside Markdown in one document.
                 string docText="---\n"+fmLine+"\n---\n\n```text\n"+userLine+"\n"+tokenLine+"\n```\n\n"+tokenLine;
@@ -510,7 +1193,7 @@ namespace MDNote {public partial class MainWindow {
                 bool[] cellExpectBold={false,false,false,false,false,false,true};
                 // "3. item": plain paste shares TXT→MD's minimal-escape rule (TextMode MinimalLiteral, 2.5.4 behaviour):
                 // a line whose plain reading is unchanged stays unescaped, so an ordered-list-looking line is not escaped.
-                string[] cellExpectedPaste={"---","```","\\[TOC\\]","\\# Title","\\> quote","3. item","bold"};
+                string[] cellExpectedPaste={"\\---","\\```","\\[TOC\\]","\\# Title","\\> quote","3. item","bold"};
                 for(int c=0;c<cellTexts.Length;c++){
                     window.SetText(tbl);LongLineBench.Idle();
                     var row3=window.source.Document.GetLineByNumber(3);
@@ -537,7 +1220,7 @@ namespace MDNote {public partial class MainWindow {
                 //    and inline code interior carries PayloadKind.Literal so Ctrl+Shift+V preserves syntax
                 //    and "---" lines while Ctrl+V still pastes verbatim.
                 string literalSample="# header\n---\n**stars**\n> text";
-                string literalExpectedPlain="\\# header\n---\n\\*\\*stars\\*\\*\n\\> text";
+                string literalExpectedPlain="\\# header\n\\---\n\\*\\*stars\\*\\*\n\\> text";
                 // YAML front matter uses a non-delimiter body (a bare "---" line closes front matter by grammar).
                 string fmSample="# header\nkey: **stars**\n> text";
                 string fmExpectedPlain="\\# header\nkey: \\*\\*stars\\*\\*\n\\> text";
@@ -613,6 +1296,22 @@ namespace MDNote {public partial class MainWindow {
                 window.PasteData(dataMix,true);LongLineBench.Idle();
                 string mixGot=window.source.Document.Text.Replace("\r\n","\n");
                 assertCase(tag+".mixed-fence-prose-plainpaste",String.Equals(mixGot,"\\*lit\\* \\*\\*stars\\*\\*\nprose bold",StringComparison.Ordinal),"got="+Md2TxtEscape(mixGot));
+
+                string codePathSource="Use `C:\\Users\\` here",codePathPlain="Use C:\\Users\\ here";
+                window.SetText(codePathSource);LongLineBench.Idle();
+                window.source.Select(0,window.source.Document.TextLength);
+                string readablePath=window.ReadableSelectionText();
+                assertCase(tag+".inline-code-backslash-readable",readablePath==codePathPlain,"got="+Md2TxtEscape(readablePath));
+                var dataPath=new System.Windows.DataObject();
+                window.SourceCopying(window.source.TextArea,new System.Windows.DataObjectCopyingEventArgs(dataPath,false));
+                string pathRtfText;bool pathItalic,pathBold,pathMono;
+                InspectRtf(dataPath.GetData(System.Windows.DataFormats.Rtf) as string,out pathRtfText,out pathItalic,out pathBold,out pathMono);
+                assertCase(tag+".inline-code-backslash-rtf",pathRtfText==codePathPlain&&pathMono,"got="+Md2TxtEscape(pathRtfText));
+                window.SetText("");LongLineBench.Idle();
+                window.source.Select(0,0);
+                window.PasteData(dataPath,true);LongLineBench.Idle();
+                string pastedPath=MarkdownPlainText.Convert(window.source.Document.Text);
+                assertCase(tag+".inline-code-backslash-plainpaste",pastedPath==codePathPlain,"got="+Md2TxtEscape(pastedPath));
             }
 
             // #4: real PUA U+E000..U+E01F and U+FDD0 survive MD->TXT verbatim (not decoded to '!'/'~').
@@ -751,6 +1450,105 @@ namespace MDNote {public partial class MainWindow {
             ProbeDefaults.Live=oldLive;
         }
         passed=passCount;failed=failCount;
+    }
+    static void VerifyRound20AttachedReferenceLookup(System.Reflection.MethodInfo publish,
+        System.Collections.Generic.Dictionary<string,string> definedIds,Action<string,bool,string> assertCase){
+        const string line="[id]";
+        var editor=new SourceEditor {Text=line+"\n\n[id]: https://example.com\n\n"+new string('x',1048576)};
+        var doc=editor.Document;
+        using(var session=Live.Attach(editor,new Live.Settings {Family="Malgun Gothic",FontSize=16,LinePercent=150})){
+            int scans=Live.Session.ReferenceScansProbe;
+            var cold=Live.CommandInlineTokens(doc,line);
+            bool skipped=cold.Count==0&&Live.Session.ReferenceScansProbe==scans;
+            publish.Invoke(session,new object[]{definedIds,doc.Version});
+            bool warmCopy=MarkdownPlainText.ConvertSelection(doc,0,line.Length,false)=="id";
+            doc.Insert(0,"placeholder\n\n");
+            bool stale=session.CurrentReferenceDestinations()==null;
+            bool staleCopy=MarkdownPlainText.ConvertSelection(doc,"placeholder\n\n".Length,line.Length,false)==line;
+            assertCase("s22-03.large-attached-copy-uses-only-current-index",skipped&&warmCopy&&stale&&staleCopy&&
+                Live.Session.ReferenceScansProbe==scans,"warm="+warmCopy+" stale="+staleCopy);
+            scans=Live.Session.ReferenceScansProbe;
+            var tokens=Live.CommandInlineTokens(doc,line);
+            assertCase("r20-02.large-attached-command-reuses-stale-index-without-scanning",
+                skipped&&stale&&tokens.Count==1&&tokens[0].Kind==Live.InlineTokenKind.Reference&&Live.Session.ReferenceScansProbe==scans,
+                "coldSkipped="+skipped+" stale="+stale+" tokens="+tokens.Count+" scans="+(Live.Session.ReferenceScansProbe-scans));
+        }
+    }
+    static void VerifyRound20ReferenceSearch(MainWindow window,System.Reflection.MethodInfo publish,
+        System.Collections.Generic.Dictionary<string,string> emptyIds,System.Collections.Generic.Dictionary<string,string> definedIds,
+        Action<string,bool,string> assertCase){
+        bool oldHide=hideMarkers;
+        Live.Session largeSession=null;
+        try{
+            hideMarkers=true;
+            window.UpdateLivePreview();
+            window.SetText("![**WIP**] x\n![fig][docs](https://e.com)\n[body][id]");
+            LongLineBench.Idle();
+            var session=window.livePreview;
+            var doc=window.source.Document;
+            publish.Invoke(session,new object[]{emptyIds,doc.Version});
+            var bold=session.Info(doc.GetLineByNumber(1));
+            assertCase("r20-05.unresolved-image-preserves-bold",
+                bold.Styles.Exists(s=>s.Start==4&&s.Length==3&&(s.Style&Live.Style.Bold)!=0)&&
+                !bold.Replacements.Exists(r=>r.Kind==Live.ReplacementKind.Image),"expected bold WIP, not an image");
+            int linkOffset=doc.GetLineByNumber(2).Offset+7;
+            assertCase("r20-05.unresolved-image-preserves-following-inline-link",
+                session.LinkAt(linkOffset)=="https://e.com","link="+session.LinkAt(linkOffset));
+
+            window.OpenSearch(false);
+            window.query.Text="[id]";
+            string initial=window.matchCount.Text;
+            publish.Invoke(session,new object[]{definedIds,doc.Version});
+            bool refreshed=WaitForRound20Search(window,delegate{return window.matchCount.Text=="0 / 0";});
+            assertCase("r20-01.small-search-restarts-on-reference-publication",initial=="0 / 1"&&refreshed,
+                "before="+initial+" after="+window.matchCount.Text);
+            window.CloseSearch();
+
+            const string largeHead="first [tag][id]\nsecond [tag][id]\n";
+            var fixture=new StringBuilder(largeHead);
+            string filler=new string('x',96)+"\n";
+            for(int i=0;i<350;i++)fixture.Append(filler);
+            window.SetText(fixture.ToString());
+            LongLineBench.Idle();
+            largeSession=window.livePreview;
+            doc=window.source.Document;
+            largeSession.Info(doc.GetLineByNumber(1));
+            bool seeded=WaitForRound20Search(window,delegate{return largeSession.CurrentReferenceDestinations()!=null;});
+            publish.Invoke(largeSession,new object[]{emptyIds,doc.Version});
+            largeSession.ReleaseVisibleSearchCache();
+            bool changedInProjection=false;
+            largeSession.BeforeVisibleProjectionSlicesProbe=delegate{
+                largeSession.BeforeVisibleProjectionSlicesProbe=null;
+                changedInProjection=true;
+                window.Dispatcher.BeginInvoke(new Action(delegate{publish.Invoke(largeSession,new object[]{definedIds,doc.Version});}));
+            };
+            window.OpenSearch(false);
+            window.source.Select(0,0);
+            window.query.Text="tag";
+            window.FindNext(true);
+            bool queued=window.pendingSearchDirection==-1;
+            bool finished=WaitForRound20Search(window,delegate{
+                return window.LargeSearchCurrent()&&window.pendingSearchDirection==0&&window.matchCount.Text=="2 / 2";
+            });
+            assertCase("r20-01.large-search-restarts-after-generation-cancel-with-previous",
+                seeded&&queued&&changedInProjection&&finished&&window.source.SelectionStart==largeHead.LastIndexOf("tag",StringComparison.Ordinal)&&
+                window.source.SelectionLength==3,"seeded="+seeded+" queued="+queued+" changed="+changedInProjection+" count="+window.matchCount.Text+" start="+window.source.SelectionStart);
+        }finally{
+            if(largeSession!=null)largeSession.BeforeVisibleProjectionSlicesProbe=null;
+            if(window.searchHost.Visibility==System.Windows.Visibility.Visible)window.CloseSearch();
+            hideMarkers=oldHide;
+            window.UpdateLivePreview();
+        }
+    }
+    static bool WaitForRound20Search(MainWindow window,Func<bool> done){
+        if(done())return true;
+        var frame=new System.Windows.Threading.DispatcherFrame();
+        var timer=new System.Windows.Threading.DispatcherTimer(System.Windows.Threading.DispatcherPriority.Background,window.Dispatcher){Interval=TimeSpan.FromMilliseconds(25)};
+        var clock=System.Diagnostics.Stopwatch.StartNew();
+        timer.Tick+=delegate{if(done()||clock.ElapsedMilliseconds>=5000)frame.Continue=false;};
+        timer.Start();
+        try{System.Windows.Threading.Dispatcher.PushFrame(frame);}finally{timer.Stop();}
+        return done();
     }
     static bool HasHyperlink(System.Windows.Documents.FlowDocument doc){
         if(doc==null)return false;

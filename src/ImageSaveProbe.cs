@@ -463,6 +463,7 @@ internal static class ImageSaveProbe {
             RunFailedShared();
             RunSaveUndoAndDraft();
             RunFailingHtmlExport();
+            Check("r44-08-unc-no-recycle-bin",!ImageTempCleanup.SupportsRecycleBin(@"\\server\share\img.png"),"false",ImageTempCleanup.SupportsRecycleBin(@"\\server\share\img.png").ToString());
             if(DispatchError!=null)Check("dispatcher exception",false,"none",DispatchError.GetType().Name+": "+DispatchError.Message);
         }catch(Exception ex){Check("probe run",false,"no exception",ex.GetType().Name+": "+ex.Message);}
         MainWindow.ImageTempFolderOverride=null;

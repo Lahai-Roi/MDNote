@@ -9,7 +9,6 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 
 namespace MDNote {
-// --ui-shot <outDir>: real-window screenshots for the UI mockup (generated text only).
 public partial class MainWindow {
     internal static int CaptureUiShots(string outDir) {
         outDir = Path.GetFullPath(outDir); Directory.CreateDirectory(outDir);
@@ -109,7 +108,6 @@ public partial class MainWindow {
     }
     static void SavePart(MainWindow window, string outDir, string name, FrameworkElement element, double scale, double maxHeight, string backdropKey) {
         if (element == null) return;
-        // Full layout pass first: part bounds are only final after the pending layout/render work drains.
         window.Dispatcher.Invoke(System.Windows.Threading.DispatcherPriority.ContextIdle, new Action(delegate { }));
         window.UpdateLayout();
         element.UpdateLayout();
@@ -117,13 +115,10 @@ public partial class MainWindow {
         var rootVisual = window.Content as Visual;
         if (rootVisual == null) return;
         var rootElement = (FrameworkElement)rootVisual;
-        // Crop in the captured window's own coordinate space; rendering the element on its own
-        // shifts or loses its content (offsets are relative to the parent visual).
         Rect bounds = element.TransformToAncestor(rootVisual).TransformBounds(new Rect(0, 0, element.ActualWidth, element.ActualHeight));
         if (maxHeight > 0 && bounds.Height > maxHeight) bounds.Height = maxHeight;
         bounds.Intersect(new Rect(0, 0, rootElement.ActualWidth, rootElement.ActualHeight));
         if (bounds.IsEmpty || bounds.Width < 1 || bounds.Height < 1) return;
-        // Render the window at its own DPI (times the requested zoom), then crop the element rect.
         DpiScale dpi = VisualTreeHelper.GetDpi(rootVisual);
         double scaleX = dpi.DpiScaleX * scale, scaleY = dpi.DpiScaleY * scale;
         int fullWidth = Math.Max(1, (int)Math.Ceiling(rootElement.ActualWidth * scaleX));

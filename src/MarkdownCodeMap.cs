@@ -6,14 +6,11 @@ using System.Runtime.CompilerServices;
 using System.Text;
 using System.Threading;
 using System.Windows.Media;
+using System.Windows.Threading;
 using ICSharpCode.AvalonEdit.Document;
 using ICSharpCode.AvalonEdit.Utils;
 
 namespace MDNote {
-// Single rule set for what MarkdownLivePreview treats as code (YAML front matter, fenced code blocks,
-// multiline and single-line <pre> blocks, per-line inline code spans with GFM table cell and link-label
-// boundaries, and inline HTML code tags). Shared by BlockCache.Scan, ParseInline, IsInCodeSpan, the
-// save-time picture scanner (PasteSupport) and 원문-view paste checks (LiveMarkdownCommands).
 internal static partial class MarkdownLivePreview {
     internal const int CodeLineLimit = ParseLimit;
     const int TableLookbackLimit = 4096;
@@ -22,7 +19,9 @@ internal static partial class MarkdownLivePreview {
 
     internal const int KeystrokeBlockScanLimit = 2000;
     internal const int CommandBlockScanLimit = 100000;
+#if PROBES
     internal static long DiagDetachedBlockScans;
+#endif
 
     internal struct InlineImageSpan {
         internal int Offset;
@@ -32,15 +31,16 @@ internal static partial class MarkdownLivePreview {
     }
 
     internal enum FenceStatus { None, Closed, Unclosed, Unknown }
+    internal enum BlockClosure { None, Closed, Unclosed, Unknown }
     internal enum TableExtentStatus { None, Found, Unknown }
 
-    // Snapshot of MarkdownLivePreview's block state at one line plus (when requested) its fence pairing
-    // and pipe-table extent. StateKnown is false when a detached walk hits maxScanLines before reaching
-    // the line (Fence == FenceStatus.Unknown, Table == TableExtentStatus.Unknown) or when document/line is null.
     internal struct LineBlockInfo {
         internal bool StateKnown;
         internal bool InFrontMatter;
         internal bool InTable;
+        internal bool IsToc;
+        internal bool IsThematicBreak;
+        internal string OneLineMath;
         internal TableExtentStatus Table;
         internal int TableFirstLine;
         internal int TableLastLine;
@@ -56,28 +56,79 @@ internal static partial class MarkdownLivePreview {
         internal DocumentLine FenceOpener;
         internal DocumentLine FenceCloser;
         internal FenceStatus Fence;
+        internal BlockClosure Closure;
+        internal int CloserLine;
         internal LineBlockKind Kind;
         internal BlockState Before;
         internal BlockState After;
 
-        // Matches basic-view fence hiding: a fence line is hidden only once its closing fence is confirmed.
         internal bool IsHiddenFence {
             get { return IsFenceLine && Fence == FenceStatus.Closed; }
         }
 
-        // The one "literal source, not Markdown" answer for commands and structural keys: YAML front
-        // matter, a fenced block, an HTML <pre> block, display math and an HTML <table> block, each
-        // with its delimiter lines. The <pre> / </pre> tag lines classify as NonInline (InHtmlPre is
-        // false there), so the open <pre> state on either side of the line counts as well. A one-line
-        // <pre>..</pre>, $$..$$ and <table>..</table> are covered by InHtmlPre / InMath / InHtmlTable.
-        // Callers treat StateKnown == false as verbatim too (decline instead of guessing).
         internal bool IsVerbatim {
             get { return InFrontMatter || InFence || InHtmlPre || IsHtmlPre(Before) || IsHtmlPre(After) || InMath || InHtmlTable; }
         }
+
+        internal bool BlocksStructuralEditing { get { return !StateKnown || IsVerbatim; } }
     }
 
-    // Parses one line using ReadFence's exact CommonMark rule (0..3 leading spaces, >=3 backticks or tildes,
-    // no backticks in backtick info strings, tailBlank true iff remaining text is spaces/tabs). Cost: O(line length).
+    internal static int QuoteDepthAt(LineBlockInfo block) {
+        return !block.StateKnown || block.IsVerbatim ? 0 : Math.Max(block.After.Quote, block.After.ItemQuote);
+    }
+
+    internal static int DocumentQuoteDepthAt(LineBlockInfo block) {
+        return !block.StateKnown || block.IsVerbatim ? 0 : block.After.Quote;
+    }
+
+    internal static ListState ItemQuoteOwnerAt(LineBlockInfo block) {
+        return !block.StateKnown || block.IsVerbatim || block.After.ItemQuote == 0 ? null : block.After.List;
+    }
+
+    internal static bool ContinuesQuoteRun(ListState itemOwner, LineBlockInfo block, bool allowExplicitDocumentQuote = false) {
+        ListState nextOwner = ItemQuoteOwnerAt(block);
+        if (itemOwner != null) return Object.ReferenceEquals(itemOwner, nextOwner);
+        return nextOwner == null && (allowExplicitDocumentQuote || DocumentQuoteDepthAt(block) > 0);
+    }
+
+    internal static string CollectQuoteRun(string[] lines, int frontMatter, int depth, ListState itemOwner,
+        string firstBody, bool explicitOnly, ref int index, ref BlockState state, Action checkpoint = null) {
+        var body = new StringBuilder(firstBody);
+        while ((!explicitOnly || itemOwner != null) && index + 1 < lines.Length) {
+            if (checkpoint != null) checkpoint();
+            string line = lines[index + 1];
+            QuotePrefix quote = QuoteMarkers(line, depth);
+            bool explicitQuote = quote.Depth > 0;
+            if (explicitOnly && !explicitQuote) break;
+            LineBlockInfo nextBlock;
+            BlockState next = StepOutputBlock(lines, index + 1, frontMatter, state, out nextBlock);
+            if (!ContinuesQuoteRun(itemOwner, nextBlock, explicitQuote && !explicitOnly)) break;
+            index++;
+            state = next;
+            body.Append('\n').Append(explicitQuote ? line.Substring(quote.FirstBodyStart) : line.TrimStart(' ', '\t'));
+        }
+        return body.ToString();
+    }
+
+    internal static bool IsTocAt(LineBlockInfo block) { return block.StateKnown && block.IsToc; }
+
+    internal static bool IsTableRowStateAt(LineBlockInfo block) {
+        return block.StateKnown && block.InTable && !block.IsVerbatim && block.Before.Table && !block.Before.TableHeader;
+    }
+
+    internal static bool TryOneLineMath(LineBlockInfo block, out string math) {
+        math = block.StateKnown ? block.OneLineMath : null;
+        return math != null;
+    }
+
+    internal static string DocumentBaseFolder(string documentPath) {
+        if (String.IsNullOrWhiteSpace(documentPath)) return null;
+        try { return Path.GetDirectoryName(Path.GetFullPath(documentPath)); }
+        catch (ArgumentException) { return null; }
+        catch (NotSupportedException) { return null; }
+        catch (PathTooLongException) { return null; }
+    }
+
     internal static bool TryReadFence(string text, out char fence, out int length, out bool tailBlank) {
         fence = '\0';
         length = 0;
@@ -86,7 +137,6 @@ internal static partial class MarkdownLivePreview {
         return TryReadFenceCore(text, text.Length, out fence, out length, out tailBlank);
     }
 
-    // Parses one char[] line head using ReadFence's exact CommonMark rule. Cost: O(length).
     internal static bool TryReadFence(char[] head, int length, out char fence, out int fenceLength, out bool tailBlank) {
         fence = '\0';
         fenceLength = 0;
@@ -152,8 +202,6 @@ internal static partial class MarkdownLivePreview {
         return true;
     }
 
-    // Abstracted line source with bounded forward lookahead so attached TextDocument, string[], and
-    // streaming ITextSource walkers share one zero-duplication StepBlock implementation.
     interface IBlockLineSource {
         bool HasLine(int lookahead);
         int LineNumber(int lookahead);
@@ -248,6 +296,485 @@ internal static partial class MarkdownLivePreview {
         public TextDocument DocumentAt() { return null; }
     }
 
+    struct PlannedBlockSource : IBlockLineSource {
+        readonly TextDocument document;
+        readonly DocumentLine first, last;
+        readonly string[] rows;
+        readonly int number, shift;
+        readonly bool keepsLast;
+
+        internal PlannedBlockSource(TextDocument document, DocumentLine first, DocumentLine last, string[] rows, int number, bool keepsLast) {
+            this.document = document; this.first = first; this.last = last; this.rows = rows;
+            this.number = number; this.keepsLast = keepsLast;
+            shift = rows.Length - (last.LineNumber - first.LineNumber + 1);
+        }
+        int Index(int ahead) { return number + ahead - first.LineNumber; }
+        string Planned(int ahead) {
+            int index = Index(ahead);
+            return index >= 0 && index < rows.Length ? rows[index] : null;
+        }
+        DocumentLine Original(int ahead) {
+            int line = number + ahead;
+            if (Index(ahead) >= rows.Length) line -= shift;
+            return line >= 1 && line <= document.LineCount ? document.GetLineByNumber(line) : null;
+        }
+        public bool HasLine(int ahead) { return Planned(ahead) != null || Original(ahead) != null; }
+        public int LineNumber(int ahead) { return number + ahead; }
+        public int LineLength(int ahead) {
+            string text = Planned(ahead);
+            if (text != null) return text.Length;
+            DocumentLine line = Original(ahead);
+            return line == null ? 0 : line.Length;
+        }
+        public int CharScanLimit(int ahead) { return LineLength(ahead); }
+        public char CharAt(int ahead, int column) {
+            string text = Planned(ahead);
+            if (text != null) return column >= 0 && column < text.Length ? text[column] : '\0';
+            DocumentLine line = Original(ahead);
+            return line != null && column >= 0 && column < line.Length ? document.GetCharAt(line.Offset + column) : '\0';
+        }
+        public string ShortText(int ahead) {
+            string text = Planned(ahead);
+            if (text != null) return text.Length <= ParseLimit ? text : text.Substring(0, ParseLimit);
+            DocumentLine line = Original(ahead);
+            return line == null ? string.Empty : MarkdownLivePreview.ShortText(document, line);
+        }
+        public string Text(int ahead, int maxChars) {
+            string text = Planned(ahead);
+            if (text != null) return text.Length <= Math.Max(ParseLimit, maxChars) ? text : null;
+            DocumentLine line = Original(ahead);
+            return line == null ? null : new DocumentLineSource(document, line).Text(0, maxChars);
+        }
+        public DocumentLine DocumentLineAt(int ahead) {
+            if (Planned(ahead) == null) return Original(ahead);
+            int index = Index(ahead);
+            if (keepsLast && index == rows.Length - 1) return last;
+            return index == 0 ? first : null;
+        }
+        public TextDocument DocumentAt() { return document; }
+    }
+
+    struct GuardPlannedBlockSource : IBlockLineSource {
+        readonly TextDocument document;
+        readonly DocumentLine first;
+        readonly List<string> finalized;
+        readonly List<string> pending;
+        readonly int finalizedCount, pendingStart, totalCount, number, shift;
+
+        internal GuardPlannedBlockSource(TextDocument document, DocumentLine first, DocumentLine last,
+            List<string> finalized, List<string> pending, int pendingStart, int number) {
+            this.document = document; this.first = first;
+            this.finalized = finalized; this.pending = pending;
+            this.finalizedCount = finalized.Count;
+            this.pendingStart = pendingStart;
+            this.totalCount = this.finalizedCount + (pending.Count - pendingStart);
+            this.number = number;
+            this.shift = this.totalCount - (last.LineNumber - first.LineNumber + 1);
+        }
+        int Index(int ahead) { return number + ahead - first.LineNumber; }
+        string Planned(int ahead) {
+            int idx = Index(ahead);
+            if (idx < 0 || idx >= totalCount) return null;
+            return idx < finalizedCount ? finalized[idx] : pending[pendingStart + (idx - finalizedCount)];
+        }
+        DocumentLine Original(int ahead) {
+            int line = number + ahead;
+            if (Index(ahead) >= totalCount) line -= shift;
+            return line >= 1 && line <= document.LineCount ? document.GetLineByNumber(line) : null;
+        }
+        public bool HasLine(int ahead) { return Planned(ahead) != null || Original(ahead) != null; }
+        public int LineNumber(int ahead) { return number + ahead; }
+        public int LineLength(int ahead) {
+            string text = Planned(ahead);
+            if (text != null) return text.Length;
+            DocumentLine line = Original(ahead);
+            return line == null ? 0 : line.Length;
+        }
+        public int CharScanLimit(int ahead) { return LineLength(ahead); }
+        public char CharAt(int ahead, int column) {
+            string text = Planned(ahead);
+            if (text != null) return column >= 0 && column < text.Length ? text[column] : '\0';
+            DocumentLine line = Original(ahead);
+            return line != null && column >= 0 && column < line.Length ? document.GetCharAt(line.Offset + column) : '\0';
+        }
+        public string ShortText(int ahead) {
+            string text = Planned(ahead);
+            if (text != null) return text.Length <= ParseLimit ? text : text.Substring(0, ParseLimit);
+            DocumentLine line = Original(ahead);
+            return line == null ? string.Empty : MarkdownLivePreview.ShortText(document, line);
+        }
+        public string Text(int ahead, int maxChars) {
+            string text = Planned(ahead);
+            if (text != null) return text.Length <= Math.Max(ParseLimit, maxChars) ? text : null;
+            DocumentLine line = Original(ahead);
+            return line == null ? null : new DocumentLineSource(document, line).Text(0, maxChars);
+        }
+        public DocumentLine DocumentLineAt(int ahead) {
+            if (Planned(ahead) == null) return Original(ahead);
+            return Index(ahead) == 0 ? first : null;
+        }
+        public TextDocument DocumentAt() { return document; }
+    }
+
+    static bool FrontMatterCandidate<TSource>(TSource source, int front) where TSource : struct, IBlockLineSource {
+        return front == 0 && source.LineNumber(0) == 1 && source.LineLength(0) == 3 && source.ShortText(0) == "---";
+    }
+
+    static int PlannedFrontMatterEnd<TSource>(TSource source) where TSource : struct, IBlockLineSource {
+        if (!FrontMatterCandidate(source, 0)) return 0;
+        var lines = new string[200];
+        for (int i = 0; i < lines.Length && source.HasLine(i); i++) {
+            if (source.LineLength(i) == 3) lines[i] = source.ShortText(i);
+        }
+        return FrontMatterEnd(lines);
+    }
+
+    static DocumentLine PlannedLookback(TextDocument document, DocumentLine first) {
+        DocumentLine begin = first.PreviousLine ?? first;
+        DocumentLine line = first.PreviousLine;
+        for (int distance = 1; line != null && distance < HtmlTableModel.BlockLines; distance++, line = line.PreviousLine) {
+            if (line.Length < 2 || line.Length > ParseLimit) continue;
+            int lead = 0;
+            while (lead < line.Length && lead < 4 && document.GetCharAt(line.Offset + lead) == ' ') lead++;
+            if (lead >= line.Length || lead >= 4) continue;
+            char marker = document.GetCharAt(line.Offset + lead);
+            if (marker == '<' && line.Length - lead >= 6) {
+                char next = document.GetCharAt(line.Offset + lead + 1);
+                if ((next == 't' || next == 'T') && HtmlTableRender.IsTableOpener(ShortText(document, line))) begin = line;
+            } else if (distance <= MathRender.BlockLines && (marker == '$' || marker == '`' || marker == '~')) {
+                char fence; int length;
+                string text = ShortText(document, line);
+                if (MathRender.IsDollarLine(text) || MathRender.IsMathFence(text, out fence, out length)) begin = line;
+            }
+        }
+        return begin;
+    }
+
+    static bool SamePlannedRow(LineBlockInfo before, LineBlockInfo after) {
+        return before.Kind == after.Kind && before.InFrontMatter == after.InFrontMatter &&
+            before.InTable == after.InTable && before.After.TableHeader == after.After.TableHeader &&
+            (!before.InTable || before.Before.TableHeader == after.Before.TableHeader) &&
+            before.IsFenceOpener == after.IsFenceOpener && before.IsFenceCloser == after.IsFenceCloser &&
+            before.Before.HtmlDepth - before.After.HtmlDepth == after.Before.HtmlDepth - after.After.HtmlDepth &&
+            before.InMath == after.InMath && before.InHtmlTable == after.InHtmlTable && before.InHtmlPre == after.InHtmlPre &&
+            before.IsToc == after.IsToc && before.IsThematicBreak == after.IsThematicBreak;
+    }
+
+    static bool SameGateRow(DocumentLineSource source, LineBlockInfo before, LineBlockInfo after) {
+        if (before.IsThematicBreak != after.IsThematicBreak && !before.IsVerbatim && !after.IsVerbatim &&
+            (before.Before.Setext || after.Before.Setext) && ReadSetextUnderlineLevel(source.ShortText(0)) > 0) {
+            before.IsThematicBreak = after.IsThematicBreak = false;
+        }
+        return SamePlannedRow(before, after);
+    }
+
+    static bool SamePlannedHtmlSince(int beforeSince, int afterSince, int firstLine, int oldNumber, int newNumber) {
+        if (beforeSince == 0 || afterSince == 0) return beforeSince == afterSince;
+        if (beforeSince < firstLine) return afterSince == beforeSince;
+        if (beforeSince == oldNumber) return afterSince == newNumber;
+        return afterSince >= firstLine && afterSince < newNumber;
+    }
+
+    static bool HtmlCloserExceedsLimit(TextDocument document, DocumentLine next, int front, LineBlockInfo before, LineBlockInfo after, int newNumber, int closureLimit) {
+        int afterBeforeSince = after.Before.HtmlOriginLine();
+        if (before.Before.HtmlDepth > 0 && afterBeforeSince > 0 && newNumber - afterBeforeSince > HtmlLineLimit) return true;
+        int afterSince = after.After.HtmlOriginLine();
+        if (before.After.HtmlDepth <= 0 || afterSince <= 0) return false;
+        if (newNumber - afterSince <= next.LineNumber - before.After.HtmlOriginLine()) return false;
+        if (newNumber - afterSince > HtmlLineLimit) return true;
+        var resolved = ResolveBlockClosure(document, next, front, before, Math.Min(closureLimit, HtmlLineLimit + 1), true);
+        if (resolved.Closure != BlockClosure.Closed) return false;
+        return resolved.CloserLine + (newNumber - next.LineNumber) - afterSince > HtmlLineLimit;
+    }
+
+    static bool SameGuardList(ListState a, ListState b) {
+        while (a != b) {
+            if (a == null || b == null || a.Indent != b.Indent || a.Content != b.Content || a.Depth != b.Depth ||
+                !SameListKind(a.Ordered, a.Task, a.Delimiter, b.Ordered, b.Task, b.Delimiter)) return false;
+            a = a.Parent; b = b.Parent;
+        }
+        return true;
+    }
+
+    internal static bool SameGuardState(BlockState before, BlockState after) {
+        if (!SameGuardList(before.List, after.List)) return false;
+        before.List = after.List = null;
+        before.FenceStart = after.FenceStart = before.TableStart = after.TableStart = null;
+        before.MathStart = after.MathStart = before.HtmlTableStart = after.HtmlTableStart = null;
+        before.HtmlSince = after.HtmlSince = 0;
+        before.HtmlStart = after.HtmlStart = null;
+        before.HtmlOl = after.HtmlOl = null;
+        long oldHtmlMask = (1L << (before.HtmlDepth * 4)) - 1, newHtmlMask = (1L << (after.HtmlDepth * 4)) - 1;
+        before.HtmlKinds &= oldHtmlMask; after.HtmlKinds &= newHtmlMask;
+        return before.Equals(after);
+    }
+
+    static bool SamePlannedContinuation(BlockState before, int firstLine, int oldNumber, BlockState after, int newNumber) {
+        if (!SamePlannedHtmlSince(before.HtmlOriginLine(), after.HtmlOriginLine(), firstLine, oldNumber, newNumber)) return false;
+        before.List = after.List = null;
+        before.ListGap = after.ListGap = before.QuoteParagraph = after.QuoteParagraph = before.Setext = after.Setext = false;
+        before.Quote = after.Quote = before.ItemQuote = after.ItemQuote = before.AlertLevel = after.AlertLevel = before.ItemAlertLevel = after.ItemAlertLevel = 0;
+        before.Alert = after.Alert = before.ItemAlert = after.ItemAlert = AlertKind.None;
+        before.FenceStart = after.FenceStart = before.TableStart = after.TableStart = null;
+        before.MathStart = after.MathStart = before.HtmlTableStart = after.HtmlTableStart = null;
+        before.HtmlSince = after.HtmlSince = 0;
+        before.HtmlStart = after.HtmlStart = null;
+        long oldHtmlMask = (1L << (before.HtmlDepth * 4)) - 1, newHtmlMask = (1L << (after.HtmlDepth * 4)) - 1;
+        before.HtmlKinds &= oldHtmlMask; after.HtmlKinds &= newHtmlMask;
+        before.HtmlOl = after.HtmlOl = null;
+        return before.Equals(after);
+    }
+
+    static int StartAbove(DocumentLine start, int firstLine) {
+        return start != null && start.LineNumber < firstLine ? start.LineNumber : 0;
+    }
+    static bool JoinsBlockAbove(LineBlockInfo placed, LineBlockInfo original, int firstLine) {
+        return Joins(placed.InTable, placed.Before.TableStart ?? placed.After.TableStart, original.InTable, original.Before.TableStart ?? original.After.TableStart, firstLine) ||
+            Joins(placed.InFence, placed.Before.FenceStart ?? placed.After.FenceStart, original.InFence, original.Before.FenceStart ?? original.After.FenceStart, firstLine) ||
+            Joins(placed.InMath, placed.Before.MathStart ?? placed.After.MathStart, original.InMath, original.Before.MathStart ?? original.After.MathStart, firstLine) ||
+            Joins(placed.InHtmlTable, placed.Before.HtmlTableStart ?? placed.After.HtmlTableStart, original.InHtmlTable, original.Before.HtmlTableStart ?? original.After.HtmlTableStart, firstLine);
+    }
+    static bool Joins(bool placedIn, DocumentLine placedStart, bool originalIn, DocumentLine originalStart, int firstLine) {
+        int above = placedIn ? StartAbove(placedStart, firstLine) : 0;
+        return above != 0 && !(originalIn && StartAbove(originalStart, firstLine) == above);
+    }
+    static bool PlannedBlockStructureChanges(TextDocument document, BlockCache cache, DocumentLine first, DocumentLine last, string[] rows, bool keepsLast,
+        int touchedLast, int closureLimit, out int brokenCloser) {
+        brokenCloser = 0;
+        int front = cache.FrontMatter.EndLine;
+        int nextFront = first.LineNumber > 200 ? front : PlannedFrontMatterEnd(new PlannedBlockSource(document, first, last, rows, 1, keepsLast));
+        DocumentLine begin = PlannedLookback(document, first);
+        if (front != nextFront && (first.LineNumber <= front || first.LineNumber <= nextFront)) begin = document.GetLineByNumber(1);
+        BlockState state = cache.Before(begin.LineNumber);
+        for (DocumentLine line = begin; line != null && line != first; line = line.NextLine) {
+            int number = line.LineNumber;
+            var oldSource = new DocumentLineSource(document, line);
+            var newSource = new PlannedBlockSource(document, first, last, rows, number, keepsLast);
+            var oldBlock = GateBlock(oldSource, front, cache.Before(number), cache.After(number));
+            var newBlock = GateBlock(newSource, nextFront, state);
+            if (!SameGateRow(oldSource, oldBlock, newBlock)) return true;
+            state = newBlock.After;
+        }
+        int index = 0;
+        DocumentLine next = keepsLast ? last : last.NextLine;
+        var firstBefore = GateBlock(new DocumentLineSource(document, first), front, cache.Before(first.LineNumber), cache.After(first.LineNumber));
+        bool staysInTableAbove = firstBefore.InTable && StartAbove(firstBefore.Before.TableStart ?? firstBefore.After.TableStart, first.LineNumber) != 0;
+        int placedCount = rows.Length - (keepsLast ? 1 : 0);
+        for (; index < placedCount; index++) {
+            var source = new PlannedBlockSource(document, first, last, rows, first.LineNumber + index, keepsLast);
+            var placed = GateBlock(source, nextFront, state);
+            if (JoinsBlockAbove(placed, firstBefore, first.LineNumber)) return true;
+            if (index == 0 && staysInTableAbove && !placed.InTable && (rows[0].Length > 0 || placedCount > 1)) return true;
+            if (next == null && index == 0 && LeavesLookaheadOpener(firstBefore, placed, source)) return true;
+            state = placed.After;
+        }
+        if (next == null) {
+            var oldTail = cache.Before(last.LineNumber);
+            var oldEnd = cache.After(last.LineNumber);
+            var newHead = new PlannedBlockSource(document, first, last, rows, 1, keepsLast);
+            BlockState originalHtml = oldTail.HtmlDepth > oldEnd.HtmlDepth ? oldTail :
+                firstBefore.Before.HtmlDepth > firstBefore.After.HtmlDepth ? firstBefore.Before : firstBefore.After;
+            return (oldEnd.Fence == '\0' && state.Fence != '\0' && state.FenceStart != null &&
+                    (state.FenceStart == oldTail.FenceStart || state.FenceStart == firstBefore.FenceOpener)) ||
+                (originalHtml.HtmlDepth > oldEnd.HtmlDepth && state.HtmlDepth > oldEnd.HtmlDepth &&
+                    originalHtml.HtmlOriginLine() == state.HtmlOriginLine() && last.LineNumber - originalHtml.HtmlOriginLine() <= HtmlLineLimit) ||
+                (front > 0 && FrontMatterCandidate(newHead, nextFront));
+        }
+        var oldNext = new DocumentLineSource(document, next);
+        var before = GateBlock(oldNext, front, cache.Before(next.LineNumber), cache.After(next.LineNumber));
+        int newNumber = first.LineNumber + index;
+        var after = GateBlock(new PlannedBlockSource(document, first, last, rows, newNumber, keepsLast), nextFront, state);
+        if (SameGateRow(oldNext, before, after) &&
+            SamePlannedContinuation(before.After, first.LineNumber, next.LineNumber, after.After, newNumber) &&
+            !HtmlCloserExceedsLimit(document, next, front, before, after, newNumber, closureLimit)) return false;
+        if (before.InTable) return true;
+        int opener = BlockOpeningBefore(before);
+        bool openerTouched = opener >= first.LineNumber && opener <= touchedLast && opener < next.LineNumber;
+        bool outerHtml = openerTouched && before.Before.HtmlDepth > 0 &&
+            !before.InFrontMatter && !before.InMath && !before.InHtmlTable && !before.InFence;
+        var resolved = ResolveBlockClosure(document, next, front, before, closureLimit, outerHtml);
+        if (resolved.Closure == BlockClosure.Closed && resolved.CloserLine > last.LineNumber &&
+            openerTouched) brokenCloser = resolved.CloserLine;
+        return resolved.Closure != BlockClosure.Unclosed;
+    }
+
+    static int BlockOpeningBefore(LineBlockInfo block) {
+        if (block.InFrontMatter) return 1;
+        DocumentLine opener = block.InMath ? block.Before.MathStart : block.InHtmlTable ? block.Before.HtmlTableStart :
+            block.InFence ? block.Before.FenceStart : null;
+        if (block.InMath || block.InHtmlTable || block.InFence) return opener != null ? opener.LineNumber : 0;
+        int afterOrigin = block.After.HtmlOriginLine(), beforeOrigin = block.Before.HtmlOriginLine();
+        return afterOrigin != 0 && afterOrigin != beforeOrigin ? 0 : beforeOrigin;
+    }
+
+    static bool LeavesLookaheadOpener(LineBlockInfo before, LineBlockInfo after, PlannedBlockSource source) {
+        if (before.Before.Math == 0 && before.After.Math > 0 && !after.InMath) {
+            BlockClosure closure;
+            MathOpenAt(source, after.Before, Math.Min(KeystrokeBlockScanLimit, MathRender.BlockLines), out closure);
+            return closure == BlockClosure.Unclosed || closure == BlockClosure.Unknown;
+        }
+        if (before.Before.HtmlTable == 0 && before.After.HtmlTable > 0 && !after.InHtmlTable) {
+            BlockClosure closure;
+            HtmlTableOpenAt(source, after.Before, Math.Min(KeystrokeBlockScanLimit, HtmlTableModel.BlockLines - 1), out closure);
+            return closure == BlockClosure.Unclosed || closure == BlockClosure.Unknown;
+        }
+        return false;
+    }
+
+    struct PlacementRow {
+        internal LineBlockInfo Block;
+        internal int Heading, Setext, List, Quote;
+        internal string Html;
+        internal bool Standalone { get { return Block.IsVerbatim || Block.InTable || Block.IsThematicBreak || Block.IsToc ||
+            Heading != 0 || Setext != 0 || List != 0 || Quote != 0 || Html != null; } }
+    }
+    static PlacementRow PlacementShape<TSource>(TSource source, int front, BlockState before)
+        where TSource : struct, IBlockLineSource {
+        var row = new PlacementRow { Block = GateBlock(source, front, before) };
+        if (row.Block.IsVerbatim || row.Block.InTable || source.LineLength(0) > ParseLimit) return row;
+        string text = source.ShortText(0);
+        var quote = QuoteMarkers(text);
+        ListPrefix list;
+        row.Quote = quote.Depth;
+        bool listed = ReadList(text, quote.BodyStart, out list);
+        if (listed) row.List = list.Delimiter;
+        HeadingRange heading;
+        if (TryAtxHeadingAt(text, SkipHeadingSpace(text, listed ? list.Body : quote.BodyStart), out heading)) row.Heading = heading.Level;
+        if (row.Block.After.Setext) row.Setext = ReadSetextUnderlineLevel(source.ShortText(1));
+        if (before.Setext && row.Setext == 0) row.Setext = ReadSetextUnderlineLevel(text);
+        int tagStart;
+        InlineHtml.Tag tag = InlineHtml.BlockTagLine(text, out tagStart), sumTag;
+        if (tag != null || MarkdownPlainText.SingleLineHtmlBlock(text, out tag) || InlineHtml.DetailsSummaryLine(text, out tag, out sumTag)) row.Html = tag.Name;
+        return row;
+    }
+    static bool SamePlacementShape(PlacementRow expected, PlacementRow actual) {
+        return SamePlannedRow(expected.Block, actual.Block) && expected.Heading == actual.Heading && expected.Setext == actual.Setext &&
+            expected.List == actual.List && expected.Quote == actual.Quote && expected.Html == actual.Html;
+    }
+    static int BlockGapSide(TextDocument document, BlockCache cache, DocumentLine line) {
+        if (line.Length != 0) return 0;
+        int number = line.LineNumber;
+        var block = GateBlock(new DocumentLineSource(document, line), cache.FrontMatter.EndLine, cache.Before(number), cache.After(number));
+        if (block.IsVerbatim) return 0;
+        return (line.NextLine != null && cache.After(number + 1).TableHeader ? 2 : 0) | (block.Before.Table ? 1 : 0);
+    }
+    static CommandResult PlanBlockPlacement(TextDocument document, BlockCache cache, int start, int length, string payload, string newline,
+        bool keepOpenTableGap, bool literal, bool linewise, bool atBlockEdge, Session session) {
+        if (String.IsNullOrEmpty(payload) || start < 0 || length < 0 || start > document.TextLength - length) return null;
+        int end = start + length;
+        DocumentLine first = document.GetLineByOffset(start), last = document.GetLineByOffset(end);
+        int front = cache.FrontMatter.EndLine;
+        var original = GateBlock(new DocumentLineSource(document, first), front, cache.Before(first.LineNumber), cache.After(first.LineNumber));
+        if (original.BlocksStructuralEditing || (original.InTable && !((linewise && start == first.Offset && original.After.TableHeader) ||
+            (atBlockEdge && length == 0 && start == first.EndOffset)))) return null;
+        string prefix = document.GetText(first.Offset, start - first.Offset), suffix = document.GetText(end, last.EndOffset - end);
+        string[] lines = MarkdownInlineSpans.PasteLines(payload);
+        var shape = new PlacementRow[lines.Length];
+        BlockState state = new BlockState();
+        int tail = lines.Length - 1;
+        bool terminalBreak = tail > 0 && lines[tail].Length == 0;
+        if (terminalBreak) tail--;
+        if (!literal) for (int i = 0; i < lines.Length; i++) {
+            shape[i] = PlacementShape(new LinesBlockSource(lines, i), 0, state);
+            state = shape[i].Block.After;
+        }
+        bool left = shape[0].Standalone, right = shape[tail].Standalone;
+        int beforeMin = left && prefix.Length > 0 ? 1 : 0;
+        int afterMin = right && suffix.Length > 0 && !terminalBreak ? 1 : 0;
+        if (shape[0].Block.InTable && !linewise && prefix.Length > 0) beforeMin++;
+        if (shape[tail].Block.InTable && !linewise && (suffix.Length > 0 || last.NextLine != null && last.NextLine.Length > 0))
+            afterMin += terminalBreak && suffix.Length == 0 ? 0 : 1;
+        if (keepOpenTableGap && first == last) {
+            int side = BlockGapSide(document, cache, first);
+            if ((side & 2) != 0) afterMin = Math.Max(afterMin, 1);
+            if ((side & 1) != 0) beforeMin = Math.Max(beforeMin, 1);
+        }
+        if (!linewise && !left && !right && beforeMin == 0 && afterMin == 0 && first == last &&
+            !original.Before.Table && (last.NextLine == null || !cache.After(last.NextLine.LineNumber).TableHeader)) return null;
+        for (int breaks = beforeMin + afterMin; breaks <= 4; breaks++) for (int before = beforeMin; before <= Math.Min(2, breaks - afterMin); before++) {
+            int after = breaks - before;
+            if (after > 2 || before > beforeMin && prefix.Length > 0 && !left || after > afterMin && suffix.Length > 0 && !right) continue;
+            string lead = before == 2 ? newline + newline : before == 1 ? newline : string.Empty;
+            string trail = after == 2 ? newline + newline : after == 1 ? newline : string.Empty;
+            string insert = lead + payload + trail;
+            var edits = new[] { new SourceEdit(start, length, insert) };
+            if (Session.StructureGate(document, cache, edits)) continue;
+            var rows = MarkdownInlineSpans.PasteLines(prefix + insert + suffix);
+            if (!PlacementKeepsShape(document, cache, first, last, rows, shape, tail, before, after, suffix, literal, linewise)) continue;
+            if (!linewise && before == 0 && after == 0) return null;
+            if (session != null && !literal && !linewise && !original.InTable && first == last) {
+                LineInfo info = session.Info(first);
+                if (info.Text != null && info.Text.Length == first.Length && insert.IndexOfAny(new[] { '\r', '\n' }) >= 0) {
+                    var balanced = MainWindow.PlanSpanBalancedPaste(info, first.Offset, start - first.Offset, length, insert, newline, false, false, null);
+                    if (balanced != null && !Session.StructureGate(document, cache, balanced.Edits) &&
+                        BalancedKeepsShape(document, cache, first, balanced.Edits, rows.Length, shape, tail, before, after, suffix)) return balanced;
+                }
+            }
+            var result = new CommandResult { SelectionStart = start + lead.Length + payload.Length + (linewise ? trail.Length : 0) };
+            result.Add(start, length, insert);
+            return result;
+        }
+        return new CommandResult { SelectionStart = start, SelectionLength = length };
+    }
+
+    static bool PlacementKeepsShape(TextDocument document, BlockCache cache, DocumentLine first, DocumentLine last,
+        string[] rows, PlacementRow[] shape, int tail, int before, int after, string suffix, bool literal, bool linewise) {
+        int front = cache.FrontMatter.EndLine;
+        BlockState state = cache.Before(first.LineNumber);
+        for (int i = 0; i < rows.Length; i++) {
+            var placed = PlacementShape(new PlannedBlockSource(document, first, last, rows, first.LineNumber + i, false), front, state);
+            state = placed.Block.After;
+            int p = i - before;
+            if (p >= 0 && p <= tail) {
+                if (!literal && shape[p].Standalone && !SamePlacementShape(shape[p], placed)) return false;
+                if (!shape[p].Block.InTable && placed.Block.InTable) return false;
+            }
+            if (i == rows.Length - 1 && suffix.Length > 0 && (before != 0 || after != 0)) {
+                var old = GateBlock(new DocumentLineSource(document, last), front, cache.Before(last.LineNumber), cache.After(last.LineNumber));
+                if (!SamePlannedRow(old, placed.Block) || !linewise && after != 0 &&
+                    ((old.After.List == null && state.List != null) || state.Quote > old.After.Quote)) return false;
+            }
+        }
+        return true;
+    }
+
+    static bool BalancedKeepsShape(TextDocument document, BlockCache cache, DocumentLine line, IList<SourceEdit> edits,
+        int rowCount, PlacementRow[] shape, int tail, int before, int after, string suffix) {
+        var ordered = new List<SourceEdit>(edits);
+        ordered.Sort(delegate(SourceEdit a, SourceEdit b) { return b.Offset.CompareTo(a.Offset); });
+        string text = document.GetText(line.Offset, line.Length);
+        foreach (SourceEdit edit in ordered) {
+            int at = edit.Offset - line.Offset;
+            if (at < 0 || at + edit.Length > text.Length) return false;
+            text = text.Substring(0, at) + (edit.Text ?? string.Empty) + text.Substring(at + edit.Length);
+        }
+        string[] rows = MarkdownInlineSpans.PasteLines(text);
+        return rows.Length == rowCount && PlacementKeepsShape(document, cache, line, line, rows, shape, tail, before, after, suffix, false, false);
+    }
+
+    internal static bool PlacementKeepsShape(TextDocument document, BlockCache cache, IList<SourceEdit> edits, SourceEdit primary) {
+        if (Session.StructureGate(document, cache, edits)) return false;
+        int end = primary.Offset + primary.Length;
+        DocumentLine first = document.GetLineByOffset(primary.Offset), last = document.GetLineByOffset(end);
+        string prefix = document.GetText(first.Offset, primary.Offset - first.Offset);
+        string suffix = document.GetText(end, last.EndOffset - end);
+        string[] rows = MarkdownInlineSpans.PasteLines(prefix + primary.Text + suffix);
+        var shape = new PlacementRow[rows.Length];
+        BlockState state = new BlockState();
+        for (int i = 0; i < rows.Length; i++) {
+            shape[i] = PlacementShape(new LinesBlockSource(rows, i), 0, state);
+            state = shape[i].Block.After;
+        }
+        return PlacementKeepsShape(document, cache, first, last, rows, shape, rows.Length - 1, 0, 0, suffix, false, false);
+    }
+
+    static LineBlockInfo GateBlock<TSource>(TSource source, int front, BlockState before, BlockState? after = null)
+        where TSource : struct, IBlockLineSource {
+        string text = null; bool sawHtml;
+        BlockState state = after ?? StepBlockCore(source, before, front, false, out sawHtml, out text);
+        return BuildLineBlockInfo(source, ref text, front, before, state);
+    }
+
     struct RingLineEntry {
         internal int Number;
         internal int Offset;
@@ -257,9 +784,8 @@ internal static partial class MarkdownLivePreview {
         internal bool BacktickPastCap;
     }
 
-    // Bounded lookahead ring over ITextSource.CreateReader() for O(1) memory background scans.
     sealed class StreamRingBuffer : IDisposable {
-        const int RingCapacity = HtmlTableModel.BlockLines + 1;
+        const int RingCapacity = HtmlLineLimit + HtmlTableModel.BlockLines + 2;
         const int MaxLineChars = HtmlTableModel.SourceLimit;
         readonly TextReader reader;
         readonly CancellationToken cancellation;
@@ -371,8 +897,22 @@ internal static partial class MarkdownLivePreview {
         public TextDocument DocumentAt() { return null; }
     }
 
+    internal static bool TryReadFence(TextDocument document, DocumentLine line, out int markerStart, out int markerLength) {
+        char fence;
+        bool tailBlank;
+        ReadFenceAt(new DocumentLineSource(document, line), 0, out fence, out markerLength, out tailBlank, out markerStart);
+        return fence != '\0';
+    }
+
     static void ReadFenceAt<TSource>(TSource source, int lookahead, out char fence, out int length, out bool tailBlank)
         where TSource : struct, IBlockLineSource {
+        int markerStart;
+        ReadFenceAt(source, lookahead, out fence, out length, out tailBlank, out markerStart);
+    }
+
+    static void ReadFenceAt<TSource>(TSource source, int lookahead, out char fence, out int length, out bool tailBlank, out int markerStart)
+        where TSource : struct, IBlockLineSource {
+        markerStart = -1;
         fence = '\0';
         length = 0;
         tailBlank = false;
@@ -398,6 +938,7 @@ internal static partial class MarkdownLivePreview {
         fence = c;
         length = p - start;
         tailBlank = blankTail;
+        markerStart = start;
     }
 
     static bool StepFenceAt<TSource>(TSource source, int lookahead, ref char openFence, ref int openLength, out bool isFenceLine)
@@ -419,15 +960,24 @@ internal static partial class MarkdownLivePreview {
     static bool NextIsDelimiterAt<TSource>(TSource source)
         where TSource : struct, IBlockLineSource {
         if (!source.HasLine(1) || source.LineLength(1) > ParseLimit) return false;
-        string delimiter = source.ShortText(1);
-        if (!IsDelimiter(delimiter)) return false;
-        return SplitCells(source.ShortText(0)).Count == SplitCells(delimiter).Count;
+        return IsTableHeaderPair(source.ShortText(0), source.ShortText(1));
     }
 
-    static bool IsTableRowStateAt<TSource>(TSource source, string text, bool beforeTable)
+    static bool IsTableRowStateAt<TSource>(TSource source, string text, bool beforeTable, bool beforeHeader)
         where TSource : struct, IBlockLineSource {
+        return (beforeHeader && IsTableDelimiter(text)) ||
+            (beforeTable ? CanBePipeTableRow(text) : CanBePipeTableHeader(text) && NextIsDelimiterAt(source));
+    }
+
+    static bool CanBePipeTableHeader(string text) {
         if (String.IsNullOrEmpty(text)) return false;
-        return HasTablePipe(text) && (beforeTable || NextIsDelimiterAt(source));
+        int marker = SkipHeadingSpace(text, 0);
+        return !(marker <= 3 && AtxStart(text, marker)) && HasTablePipe(text);
+    }
+
+    static bool CanBePipeTableRow(string text) {
+        ListPrefix list;
+        return CanBePipeTableHeader(text) && !ReadList(text, out list);
     }
 
     static bool BlockSuppressesOpeners(BlockState before) {
@@ -440,71 +990,120 @@ internal static partial class MarkdownLivePreview {
         return lineLength > 4 && lineLength <= ParseLimit && MathRender.OneLineDisplay(text, out mathOne);
     }
 
-    static int MathOpenAt<TSource>(TSource source, BlockState before)
+    static bool ReadMathOpenerAt<TSource>(TSource source, BlockState before, out char marker, out int markerLength)
         where TSource : struct, IBlockLineSource {
-        if (BlockSuppressesOpeners(before) || before.Quote > 0) return 0;
+        marker = '\0';
+        markerLength = 0;
+        if (BlockSuppressesOpeners(before) || before.Quote > 0) return false;
         int lineLength = source.LineLength(0);
-        if (lineLength < 2 || lineLength > 64) return 0;
+        if (lineLength < 2 || lineLength > 64) return false;
         int p = 0;
         while (p < lineLength && p < 4 && source.CharAt(0, p) == ' ') p++;
-        if (p > 3 || p >= lineLength) return 0;
+        if (p > 3 || p >= lineLength) return false;
         char first = source.CharAt(0, p);
-        if (first != '$' && first != '`' && first != '~') return 0;
+        if (first != '$' && first != '`' && first != '~') return false;
         string text = source.ShortText(0);
-        char marker = '\0';
-        int markerLength = 0;
-        bool dollar = MathRender.IsDollarLine(text);
-        if (!dollar && !MathRender.IsMathFence(text, out marker, out markerLength)) return 0;
+        return first == '$' ? MathRender.IsDollarLine(text) : MathRender.IsMathFence(text, out marker, out markerLength);
+    }
+
+    static int MathOpenAt<TSource>(TSource source, BlockState before)
+        where TSource : struct, IBlockLineSource {
+        BlockClosure closure;
+        return MathOpenAt(source, before, MathRender.BlockLines, out closure);
+    }
+
+    static int MathOpenAt<TSource>(TSource source, BlockState before, int limit, out BlockClosure closure)
+        where TSource : struct, IBlockLineSource {
+        closure = BlockClosure.None;
+        char marker;
+        int markerLength;
+        if (!ReadMathOpenerAt(source, before, out marker, out markerLength)) return 0;
         MathRender.Seen = true;
-        for (int count = 1; count <= MathRender.BlockLines && source.HasLine(count); count++) {
+        closure = BlockClosure.Unknown;
+        int count = 1;
+        for (; count <= limit && source.HasLine(count); count++) {
             if (source.LineLength(count) > ParseLimit) return 0;
             string value = source.ShortText(count);
-            if (BlankLine(value)) return 0;
-            if (dollar) {
-                if (MathRender.IsDollarLine(value)) return count;
+            if (BlankLine(value)) {
+                if (marker == '\0' && count == 1 && limit >= 2 && source.HasLine(2) &&
+                    source.LineLength(2) <= ParseLimit && MathRender.IsDollarLine(source.ShortText(2))) {
+                    closure = BlockClosure.Closed;
+                    return 2;
+                }
+                if (!source.HasLine(count + 1)) closure = BlockClosure.Unclosed;
+                return 0;
+            }
+            if (marker == '\0') {
+                if (!MathRender.IsDollarLine(value)) continue;
             } else {
                 char other;
                 int otherLength;
                 bool otherBlank;
                 ReadFenceAt(source, count, out other, out otherLength, out otherBlank);
-                if (other == marker && otherLength >= markerLength && otherBlank) return count;
+                if (other != marker || otherLength < markerLength || !otherBlank) continue;
             }
+            closure = BlockClosure.Closed;
+            return count;
         }
+        if (!source.HasLine(count)) closure = BlockClosure.Unclosed;
         return 0;
     }
 
-    // Returns -1 when not an HTML table block, 0 for a one-line <table>...</table> block,
-    // or the remaining line count (>= 1) up to the closing line for a multi-line block.
-    static int HtmlTableOpenAt<TSource>(TSource source, BlockState before, out bool sawOpener)
+    static string HtmlTableOpenerAt<TSource>(TSource source, BlockState before)
         where TSource : struct, IBlockLineSource {
-        sawOpener = false;
-        if (before.Fence != '\0' || before.Math > 0 || before.HtmlTable > 0 || before.Quote > 0 || HtmlHas(before, HtmlPre)) return -1;
+        if (BlockSuppressesOpeners(before) || before.Quote > 0) return null;
         int lineLength = source.LineLength(0);
-        if (lineLength < 6 || lineLength > ParseLimit) return -1;
+        if (lineLength < 6 || lineLength > ParseLimit) return null;
         int p = 0;
         while (p < lineLength && p < 4 && source.CharAt(0, p) == ' ') p++;
-        if (p > 3 || p + 6 > lineLength || source.CharAt(0, p) != '<') return -1;
+        if (p > 3 || p + 6 > lineLength || source.CharAt(0, p) != '<') return null;
         char c1 = source.CharAt(0, p + 1);
-        if (c1 != 't' && c1 != 'T') return -1;
+        if (c1 != 't' && c1 != 'T') return null;
         string text = source.ShortText(0);
-        if (!HtmlTableRender.IsTableOpener(text)) return -1;
-        sawOpener = true;
+        return HtmlTableRender.IsTableOpener(text) ? text : null;
+    }
+
+    static int HtmlTableOpenAt<TSource>(TSource source, BlockState before, out bool sawOpener)
+        where TSource : struct, IBlockLineSource {
+        BlockClosure closure;
+        int result = HtmlTableOpenAt(source, before, HtmlTableModel.BlockLines - 1, out closure);
+        sawOpener = closure != BlockClosure.None;
+        return result;
+    }
+
+    static int HtmlTableOpenAt<TSource>(TSource source, BlockState before, int limit, out BlockClosure closure)
+        where TSource : struct, IBlockLineSource {
+        closure = BlockClosure.None;
+        string text = HtmlTableOpenerAt(source, before);
+        if (text == null) return -1;
+        closure = BlockClosure.Unknown;
         var scanner = new HtmlTableModel.TableCloseScanner(true);
         int firstScan = scanner.ScanLine(text);
         if (firstScan < 0) return -1;
-        if (firstScan > 0) return 0;
-        int totalChars = lineLength + 1;
-        for (int count = 1; count < HtmlTableModel.BlockLines && source.HasLine(count); count++) {
+        if (firstScan > 0) { closure = BlockClosure.Closed; return 0; }
+        int totalChars = source.LineLength(0) + 1, count = 1;
+        for (; count <= limit && source.HasLine(count); count++) {
             totalChars += source.LineLength(count) + 1;
             if (totalChars > HtmlTableModel.SourceLimit + 2) return -1;
             string nextText = source.Text(count, HtmlTableModel.SourceLimit);
             if (nextText != null) {
                 int scanState = scanner.ScanLine(nextText);
                 if (scanState < 0) return -1;
-                if (scanState > 0) return count;
+                if (scanState > 0) { closure = BlockClosure.Closed; return count; }
             }
         }
+        if (!source.HasLine(count)) closure = BlockClosure.Unclosed;
         return -1;
+    }
+
+    static BlockClosure LookaheadClosure<TSource>(TSource source, BlockState before, int limit, out int closerLine)
+        where TSource : struct, IBlockLineSource {
+        BlockClosure closure;
+        int distance = MathOpenAt(source, before, Math.Min(limit, MathRender.BlockLines), out closure);
+        if (closure == BlockClosure.None)
+            distance = HtmlTableOpenAt(source, before, Math.Min(limit, HtmlTableModel.BlockLines - 1), out closure);
+        closerLine = closure == BlockClosure.Closed ? source.LineNumber(0) + distance : 0;
+        return closure;
     }
 
     static bool LazyQuoteLineAt<TSource>(string text, BlockState before, TSource source)
@@ -532,6 +1131,22 @@ internal static partial class MarkdownLivePreview {
         return false;
     }
 
+    internal static bool StartsShallowBlock(string text, int start) {
+        if (text == null || start < 0 || start >= text.Length) return false;
+        if (IsRule(text, start, 0)) return true;
+        if (FenceStart(text, start)) return true;
+        if (AtxStart(text, start)) return true;
+        string slice = start == 0 ? text : text.Substring(start);
+        if (SetextUnderlineLevel(slice) > 0) return true;
+        bool note; int idStart, idEnd, colon, bodyStart;
+        if (DefinitionLine(text, start, out note, out idStart, out idEnd, out colon, out bodyStart)) return true;
+        char c = text[start];
+        if (c == '<') return true;
+        if (c == '$' && start + 1 < text.Length && text[start + 1] == '$') return true;
+        if (c == '[' && string.Equals(slice.TrimEnd(' ', '\t'), "[TOC]", StringComparison.OrdinalIgnoreCase)) return true;
+        return false;
+    }
+
     internal struct StreamBlockLine {
         internal int LineNumber;
         internal int Offset;
@@ -548,14 +1163,264 @@ internal static partial class MarkdownLivePreview {
         internal LineBlockInfo Block;
     }
 
-    // True when `state` is currently inside a multiline HTML <pre> container.
     internal static bool IsHtmlPre(BlockState state) { return HtmlHas(state, HtmlPre); }
 
-    // True when `text` matches MarkdownLivePreview's GFM table delimiter row rule.
-    internal static bool IsTableDelimiter(string text) { return !String.IsNullOrEmpty(text) && IsDelimiter(text); }
+    static int SkipHeadingSpace(string text, int start) {
+        while (start < text.Length && (text[start] == ' ' || text[start] == '\t')) start++;
+        return start;
+    }
 
-    // Streams an ITextSource on any thread (no attachedSessions access) in O(1) memory via a bounded
-    // lookahead ring buffer, stepping every line through StepBlockCore and emitting LineBlockInfo.
+    internal static bool IsRule(string text) {
+        if (text == null || text.Length > ParseLimit) return false;
+        int indent = 0, start = 0;
+        while (start < text.Length && (text[start] == ' ' || text[start] == '\t')) {
+            indent += text[start++] == '\t' ? 4 : 1;
+            if (indent > 3) return false;
+        }
+        return IsRule(text, start, indent);
+    }
+
+    internal static bool IsContainerRule(string text, int bodyStart, int indent) {
+        return text.Length <= ParseLimit && IsRule(text, bodyStart, indent);
+    }
+
+    internal static int TableRowColumnCount(string text) { return text != null && HasTablePipe(text) ? SplitCells(text).Count : 0; }
+
+    internal sealed class TableShape {
+        internal List<Cell> HeaderCells, DelimiterCells;
+        internal readonly List<int> HeaderPipes = new List<int>();
+        internal readonly List<int> HeaderEscapedPipes = new List<int>();
+        internal readonly List<int> DelimiterPipes = new List<int>();
+        internal readonly List<TableAlignment> Alignments = new List<TableAlignment>();
+    }
+
+    internal static bool IsTableHeaderPair(string header, string delimiter) { return ReadTableShape(header, delimiter, null); }
+
+    internal static bool TryTableShape(string header, string delimiter, out TableShape shape) {
+        shape = new TableShape();
+        if (ReadTableShape(header, delimiter, shape)) return true;
+        shape = null;
+        return false;
+    }
+
+    static bool ReadTableShape(string header, string delimiter, TableShape shape) {
+        if (header == null || header.Length > ParseLimit || delimiter == null || delimiter.Length > ParseLimit ||
+            !CanBePipeTableHeader(header) || !IsDelimiter(delimiter, shape == null ? null : shape.Alignments)) return false;
+        if (shape == null) return SplitCells(header).Count == SplitCells(delimiter).Count;
+        shape.HeaderCells = SplitCells(header, shape.HeaderPipes, shape.HeaderEscapedPipes);
+        shape.DelimiterCells = SplitCells(delimiter, shape.DelimiterPipes, null);
+        return shape.HeaderCells.Count == shape.DelimiterCells.Count;
+    }
+
+    internal static bool IsThematicBreakAt(TextDocument document, DocumentLine line, int maxScanLines) {
+        if (document == null || line == null || line.IsDeleted || line.Length > ParseLimit) return false;
+        int start;
+        if (!TryThematicBreak(document.GetText(line), new BlockState(), true, out start)) return false;
+        return BlockAt(document, line, false, maxScanLines).IsThematicBreak;
+    }
+
+    internal static string NeutralizeDashRule(string line) {
+        if (line == null || line.Length > ParseLimit || ReadSetextUnderlineLevel(line) != 2) return null;
+        int dashes = 0;
+        for (int i = 0; i < line.Length; i++) if (line[i] == '-') dashes++;
+        return dashes >= 3 ? line.Replace('-', '*') : null;
+    }
+
+    static bool TryThematicBreak(string text, BlockState before, bool suppressSetext, out int start) {
+        start = 0;
+        if (String.IsNullOrEmpty(text) || text.Length > ParseLimit) return false;
+        QuotePrefix quote = QuoteMarkers(text);
+        start = quote.Depth > 0 ? quote.BodyStart : 0;
+        int columns = 0;
+        while (start < text.Length && (text[start] == ' ' || text[start] == '\t')) {
+            columns += text[start++] == '\t' ? 4 : 1;
+        }
+        if (start == text.Length || columns > 3) return false;
+        char marker = text[start];
+        if (marker == '<' && quote.Depth == 0) {
+            int tagStart;
+            InlineHtml.Tag tag = InlineHtml.BlockTagLine(text, out tagStart);
+            return tag != null && tag.Name == "hr";
+        }
+        if (marker != '*' && marker != '_' && marker != '-') return false;
+        if (marker == '-' && quote.Depth == 0 && before.Setext && !suppressSetext && SetextUnderlineLevel(text) > 0) return false;
+        return IsRule(text, start, columns);
+    }
+
+    internal static bool IsListMarkerLine(string text) {
+        ListPrefix prefix;
+        return text != null && ReadList(text, out prefix);
+    }
+
+    internal static int SetextPairLevel(string text, string underline) {
+        int level = ReadSetextUnderlineLevel(underline);
+        return level > 0 && CanStartSetext(text) ? level : 0;
+    }
+
+    internal static bool IsSetextUnderline(TextDocument document, DocumentLine line, int maxScanLines) {
+        if (line == null || line.Length > ParseLimit || !SetextUnderlineStart(document, line)
+            || ReadSetextUnderlineLevel(ShortText(document, line)) == 0) return false;
+        LineBlockInfo block = BlockAt(document, line, false, maxScanLines);
+        return block.StateKnown && !block.IsVerbatim && block.Before.Setext;
+    }
+
+    internal static bool CanStartSetext(string text) {
+        return text != null && text.Length <= ParseLimit && SetextText(text, false);
+    }
+
+    internal static int ReadSetextUnderlineLevel(string text) {
+        return text != null && text.Length <= ParseLimit ? SetextUnderlineLevel(text) : 0;
+    }
+
+    internal static int SetextHeadingBodyStart(string text) { return SkipHeadingSpace(text, 0); }
+
+    internal static string SetextHeadingBody(string text) {
+        return text.Substring(SetextHeadingBodyStart(text));
+    }
+
+    internal struct HeadingRange {
+        internal int Level, OpenStart, OpenEnd, BodyStart, BodyEnd, CloseStart, CloseEnd;
+        internal bool Html;
+        internal string Body(string text) { return text.Substring(BodyStart, BodyEnd - BodyStart); }
+    }
+
+    internal static bool TryAtxHeadingAt(string text, int marker, out HeadingRange heading) {
+        heading = new HeadingRange();
+        if (text == null || text.Length > ParseLimit || marker < 0 || !AtxStart(text, marker)) return false;
+        int end = marker + 1;
+        while (end < text.Length && text[end] == '#') end++;
+        int body = SkipHeadingSpace(text, end);
+        int tail = text.Length;
+        while (tail > body && (text[tail - 1] == ' ' || text[tail - 1] == '\t')) tail--;
+        int closing = AtxClosingStart(text, body);
+        heading = new HeadingRange { Level = end - marker, OpenStart = marker, OpenEnd = end,
+            BodyStart = body, BodyEnd = closing < 0 ? tail : closing,
+            CloseStart = closing, CloseEnd = closing < 0 ? -1 : tail };
+        return true;
+    }
+
+    internal static bool TryAtxHeading(string text, out int level, out string body) {
+        level = 0; body = string.Empty;
+        if (text == null || text.Length > ParseLimit) return false;
+        int marker = SkipHeadingSpace(text, 0);
+        HeadingRange heading;
+        if (marker > 3 || !TryAtxHeadingAt(text, marker, out heading)) return false;
+        level = heading.Level;
+        body = heading.Body(text);
+        return true;
+    }
+
+    internal static bool TryHtmlHeading(InlineHtml.Tag tag, out HeadingRange heading) {
+        heading = new HeadingRange();
+        string name = tag.Name;
+        if (name.Length != 2 || name[0] != 'h' || name[1] < '1' || name[1] > '6') return false;
+        heading = new HeadingRange { Level = name[1] - '0', Html = true, OpenStart = tag.Start,
+            OpenEnd = tag.End, BodyStart = tag.End, BodyEnd = tag.CloseStart,
+            CloseStart = tag.CloseStart, CloseEnd = tag.CloseEnd };
+        return true;
+    }
+
+    internal static bool TryHeadingLine(string text, out HeadingRange heading) {
+        InlineHtml.Tag html;
+        return TryHeadingLine(text, out heading, out html);
+    }
+
+    static bool TryHeadingLine(string text, out HeadingRange heading, out InlineHtml.Tag html) {
+        heading = new HeadingRange();
+        html = null;
+        if (string.IsNullOrEmpty(text) || text.Length > ParseLimit) return false;
+        QuotePrefix quote = QuoteMarkers(text);
+        int lead = quote.IndentEnd;
+        if (lead == text.Length) return false;
+        if (lead <= 3 && text[lead] == '<' && InlineHtml.SingleLineBlock(text, out html))
+            return TryHtmlHeading(html, out heading);
+        int from = quote.Depth > 0 ? quote.BodyStart : 0;
+        int marker = SkipHeadingSpace(text, from);
+        if (marker - from <= 3 && TryAtxHeadingAt(text, marker, out heading)) return true;
+        ListPrefix prefix;
+        if (!ReadList(text, from, out prefix)) return false;
+        return TryAtxHeadingAfterQuote(text, QuoteMarkersAt(text, prefix.Body, quote.Depth).BodyStart, out heading);
+    }
+
+    static bool TryAtxHeadingAfterQuote(string text, int start, out HeadingRange heading) {
+        int marker = SkipHeadingSpace(text, start);
+        if (marker - start <= 3) return TryAtxHeadingAt(text, marker, out heading);
+        heading = new HeadingRange();
+        return false;
+    }
+
+    internal static string HeadingLineBody(string text, bool setext) {
+        if (setext) return SetextHeadingBody(text);
+        HeadingRange heading;
+        return TryHeadingLine(text, out heading) ? heading.Body(text) : null;
+    }
+
+    internal static bool IsHeadingLine(string text) {
+        HeadingRange heading;
+        return TryHeadingLine(text, out heading);
+    }
+
+    internal static bool PossibleDefinitionText(string text, bool includeFootnotes) {
+        if (String.IsNullOrEmpty(text) || text.Length < 4 || text.Length > ParseLimit) return false;
+        int first = 0, limit = Math.Min(text.Length, 3);
+        while (first < limit && (text[first] == ' ' || text[first] == '\t')) first++;
+        if (first >= text.Length || text[first] != '[') return false;
+        string id, body; bool note;
+        return MarkdownPlainText.TryDefinition(text, out id, out body, out note) && (includeFootnotes || !note);
+    }
+
+    internal static bool PossibleLinkDefinitionText(string text) {
+        return PossibleDefinitionText(text, false);
+    }
+
+    internal static void WalkHeadings(ITextSource snapshot, CancellationToken cancellation, Action<int, int, string> visit, Action<StreamBlockLine> observe = null) {
+        string pending = null;
+        int pendingOffset = 0;
+        WalkBlocks(snapshot, cancellation, delegate(StreamBlockLine entry) {
+            if (observe != null) observe(entry);
+            LineBlockInfo block = entry.Block;
+            if (!HeadingBlock(block)) { pending = null; return; }
+            string text = entry.Text;
+            HeadingRange heading; InlineHtml.Tag html;
+            if (TryHeadingLine(text, out heading, out html)) {
+                visit(entry.Offset, heading.Level, heading.Body(text));
+                pending = null;
+                return;
+            }
+            if (pending != null && TrySetextHeading(pending, text, block, out heading))
+                visit(pendingOffset, heading.Level, heading.Body(pending));
+            pending = block.After.Setext ? text : null;
+            pendingOffset = entry.Offset;
+        });
+    }
+
+    internal static string HeadingBodyAt(TextDocument document, DocumentLine line, int maxScanLines, out bool stateKnown) {
+        stateKnown = true;
+        if (document == null || line == null || line.Length > CodeLineLimit) return null;
+        LineBlockInfo block = BlockAt(document, line, false, maxScanLines);
+        stateKnown = block.StateKnown;
+        if (!block.StateKnown || !HeadingBlock(block)) return null;
+        string text = ShortText(document, line);
+        HeadingRange heading; InlineHtml.Tag html;
+        if (TryHeadingLine(text, out heading, out html)) return heading.Body(text);
+        if (block.After.Setext && line.NextLine != null && line.NextLine.Length <= CodeLineLimit) {
+            string nextText = ShortText(document, line.NextLine);
+            if (ReadSetextUnderlineLevel(nextText) == 0) return null;
+            LineBlockInfo nextBlock = BlockAt(document, line.NextLine, false, maxScanLines);
+            stateKnown = nextBlock.StateKnown;
+            if (!nextBlock.StateKnown) return null;
+            if (TrySetextHeading(text, nextText, nextBlock, out heading)) return heading.Body(text);
+        }
+        return null;
+    }
+
+    internal static bool IsTableDelimiter(string text) { return !String.IsNullOrEmpty(text) && IsDelimiter(text); }
+    internal static TableAlignment[] DelimiterAlignments(string text) {
+        if (text == null || text.Length > ParseLimit) return new TableAlignment[0];
+        var alignments = new List<TableAlignment>();
+        return IsDelimiter(text, alignments) ? alignments.ToArray() : new TableAlignment[0];
+    }
+
     internal static void WalkBlocks(ITextSource source, CancellationToken cancellation, Action<StreamBlockLine> visitor) {
         if (source == null || visitor == null) return;
         int frontMatter = FrontMatterEnd(source);
@@ -583,8 +1448,6 @@ internal static partial class MarkdownLivePreview {
         }
     }
 
-    // Walks `lines` sequentially via StepBlockCore without touching attachedSessions or UI state.
-    // Stops early if `visitor` returns false.
     internal static void WalkBlocks(string[] lines, int frontMatter, Func<ArrayBlockLine, bool> visitor) {
         if (lines == null || visitor == null) return;
         BlockState state = new BlockState();
@@ -605,7 +1468,6 @@ internal static partial class MarkdownLivePreview {
         }
     }
 
-    // Steps a single array line `lines[index]` through shared StepBlockCore (safe off the UI thread).
     internal static BlockState StepBlock(string[] lines, int index, int frontMatter, BlockState before, out LineBlockInfo info) {
         info = new LineBlockInfo();
         if (lines == null || index < 0 || index >= lines.Length) return before;
@@ -617,7 +1479,144 @@ internal static partial class MarkdownLivePreview {
         return after;
     }
 
-    // Advances `before` across lines[fromIndex..toIndexInclusive] using StepBlockCore.
+    internal static string FenceInfo(string line) {
+        char fence; int length; bool blank;
+        if (!TryReadFence(line, out fence, out length, out blank) || blank) return null;
+        int start = 0;
+        while (line[start] == ' ') start++;
+        string info = line.Substring(start + length).Trim();
+        return info.Length == 0 ? null : info;
+    }
+
+    internal struct OutputCodeLine {
+        internal bool Fence, Opens, Closes;
+        internal InlineHtml.Tag Pre;
+        internal bool Single { get { return Pre != null && Opens && Closes; } }
+        internal bool Exists { get { return Fence || Pre != null || Opens || Closes || PreBody; } }
+        internal bool PreBody;
+    }
+
+    internal static OutputCodeLine DescribeOutputCode(string line, LineBlockInfo block) {
+        if (block.InFence) return new OutputCodeLine { Fence = true, Opens = block.IsFenceOpener, Closes = block.IsFenceCloser };
+        if (block.InFrontMatter || block.InMath || block.InHtmlTable) return new OutputCodeLine();
+        bool before = IsHtmlPre(block.Before), after = IsHtmlPre(block.After);
+        InlineHtml.Tag tag;
+        if (!before && !after && block.InHtmlPre && TrySingleLineCodeBlock(line, out tag))
+            return new OutputCodeLine { Opens = true, Closes = true, Pre = tag };
+        if (before && after) return new OutputCodeLine { PreBody = true };
+        if (!before && !after && block.Kind != LineBlockKind.NonInline) return new OutputCodeLine();
+        int tagStart;
+        tag = InlineHtml.BlockTagLine(line, out tagStart);
+        if (tag != null && tag.Name != "pre") tag = null;
+        return new OutputCodeLine { Opens = !before && after, Closes = before || tag != null && tag.Closing, Pre = tag };
+    }
+
+    internal static bool ExpireOutputPre(int lineNumber, ref BlockState before) {
+        int origin = before.HtmlOriginLine();
+        if (!IsHtmlPre(before) || origin <= 0 || lineNumber - origin <= HtmlLineLimit) return false;
+        before.HtmlDepth = 0; before.HtmlKinds = 0; before.HtmlOl = null; before.HtmlSince = 0; before.HtmlStart = null;
+        return true;
+    }
+
+    internal static LineBlockInfo SelectionBlockInfo(TextDocument document, DocumentLine line, ref string text, int frontMatter, BlockState before, BlockState after) {
+        return BuildLineBlockInfo(new DocumentLineSource(document, line), ref text, frontMatter, before, after);
+    }
+
+    internal struct OutputCodeRange {
+        internal int Opener, BodyFirst, BodyEnd, Closer;
+        internal string Info;
+        internal OutputCodeLine Start, End;
+        internal int Last { get { return Closer >= 0 ? Closer : Math.Max(Opener, BodyEnd - 1); } }
+        internal string Body(string[] lines) {
+            if (Start.Single) return lines[Opener].Substring(Start.Pre.End, Start.Pre.CloseStart - Start.Pre.End);
+            return String.Join("\n", lines, BodyFirst, BodyEnd - BodyFirst);
+        }
+    }
+
+    internal static bool TryOutputCodeRange(string[] lines, int index, int frontMatter, LineBlockInfo block,
+        out OutputCodeRange range, out BlockState state, Action checkpoint = null) {
+        state = block.After;
+        var start = DescribeOutputCode(lines[index], block);
+        range = new OutputCodeRange { Start = start, Opener = index, BodyFirst = index + 1, BodyEnd = index + 1, Closer = -1 };
+        if (!start.Opens) return false;
+        if (start.Single) { range.Closer = index; return true; }
+        if (start.Fence) range.Info = FenceInfo(lines[index]);
+        for (int i = index + 1; i < lines.Length; i++) {
+            if (checkpoint != null) checkpoint();
+            LineBlockInfo next;
+            var following = StepOutputBlock(lines, i, frontMatter, state, out next);
+            if (!start.Fence && !IsHtmlPre(next.Before)) break;
+            var end = DescribeOutputCode(lines[i], next);
+            if (end.Closes) {
+                if (start.Fence || end.Pre != null && end.Pre.Closing) {
+                    range.Closer = i; range.End = end; state = following;
+                }
+                break;
+            }
+            state = following;
+            range.BodyEnd = i + 1;
+        }
+        return true;
+    }
+
+    internal static BlockState StepOutputBlock(string[] lines, int index, int frontMatter, BlockState before, out LineBlockInfo info) {
+        ExpireOutputPre(index + 1, ref before);
+        BlockState state = StepBlock(lines, index, frontMatter, before, out info);
+        if (state.Quote > 0 || IsOutputThematicBreak(lines[index], info)) {
+            state.List = null;
+            state.ListGap = false;
+            info.After = state;
+        }
+        return state;
+    }
+
+    internal static bool IsOutputThematicBreak(string line, LineBlockInfo block) {
+        return block.IsThematicBreak && QuoteMarkers(line).Depth == 0;
+    }
+
+    internal static ListState OutputHeadingOwner(LineBlockInfo block, LineBlockInfo underline) {
+        return underline.StateKnown ? (underline.After.List != null ? block.After.List : null) : block.After.List;
+    }
+
+    internal static bool TryOutputListItem(string line, LineBlockInfo block, out ListPrefix prefix) {
+        prefix = new ListPrefix();
+        return block.After.List != null && block.Kind == LineBlockKind.None && !block.IsVerbatim &&
+            !block.InTable && !block.IsThematicBreak && ReadList(line, out prefix);
+    }
+
+    internal static bool OutputListSiblings(ListState a, ListState b) {
+        return a != null && b != null && a.Parent == b.Parent && a.Indent == b.Indent &&
+            SameListKind(a.Ordered, a.Task, a.Delimiter, b.Ordered, b.Task, b.Delimiter);
+    }
+
+    internal static ListState OutputTableOwner(LineBlockInfo block) {
+        return TableOwnerList(block.Before.List, block.After.TableColumns);
+    }
+
+    static bool HeadingBlock(LineBlockInfo block) {
+        return !block.IsVerbatim && !block.InTable && block.Kind == LineBlockKind.None && !block.IsToc;
+    }
+
+    static bool TrySetextHeading(string text, string underline, LineBlockInfo block, out HeadingRange heading) {
+        heading = new HeadingRange();
+        if (!HeadingBlock(block) || !block.Before.Setext) return false;
+        int level = ReadSetextUnderlineLevel(underline);
+        if (level == 0) return false;
+        heading = new HeadingRange { Level = level, BodyStart = SetextHeadingBodyStart(text), BodyEnd = text.Length };
+        return true;
+    }
+
+    internal static bool TryOutputHeading(string[] lines, int index, int frontMatter, LineBlockInfo block,
+        out HeadingRange heading, out LineBlockInfo underline) {
+        heading = new HeadingRange(); underline = new LineBlockInfo();
+        if (!HeadingBlock(block)) return false;
+        string text = lines[index];
+        if (QuoteMarkers(text).Depth == 0 && ItemQuoteOwnerAt(block) == null && TryHeadingLine(text, out heading)) return true;
+        if (!block.After.Setext || index + 1 >= lines.Length || ReadSetextUnderlineLevel(lines[index + 1]) == 0) return false;
+        StepOutputBlock(lines, index + 1, frontMatter, block.After, out underline);
+        return TrySetextHeading(text, lines[index + 1], underline, out heading);
+    }
+
     internal static BlockState AdvanceBlocks(string[] lines, int fromIndex, int toIndexInclusive, int frontMatter, BlockState before) {
         if (lines == null) return before;
         int start = Math.Max(0, fromIndex);
@@ -631,23 +1630,56 @@ internal static partial class MarkdownLivePreview {
         return state;
     }
 
-    // Transitions (openFence, openLength) across `line` using ReadFenceAt. Returns true when `line` is part
-    // of a fenced block (opening line, body line, or closing line) and reports via isFenceLine whether
-    // `line` itself is an opening or closing fence delimiter.
+    internal static int GuardFrontMatterEnd(TextDocument document) {
+        return document == null ? 0 : EffectiveFrontMatterEnd(document);
+    }
+
+    internal static int GuardPlannedFrontMatterEnd(TextDocument document, DocumentLine first, DocumentLine last,
+        List<string> finalized, List<string> pending, int pendingStart, int originalFront) {
+        if (document == null || first == null || last == null) return originalFront;
+        return first.LineNumber > 200 ? originalFront : PlannedFrontMatterEnd(new GuardPlannedBlockSource(document, first, last, finalized, pending, pendingStart, 1));
+    }
+
+    internal static BlockState StepGuardDocumentRow(TextDocument document, DocumentLine line, int frontMatter, BlockState before, out bool isSetextUnderline) {
+        var src = new DocumentLineSource(document, line);
+        bool sawHtml;
+        string lineText;
+        BlockState after = StepBlockCore(src, before, frontMatter, false, out sawHtml, out lineText);
+        LineBlockInfo info = BuildLineBlockInfo(src, ref lineText, frontMatter, before, after);
+        isSetextUnderline = !info.IsVerbatim && before.Setext && ReadSetextUnderlineLevel(lineText) > 0;
+        return after;
+    }
+
+    internal static BlockState StepGuardPlannedRow(TextDocument document, DocumentLine first, DocumentLine last,
+        List<string> finalized, List<string> pending, int pendingStart, int lineNumber, int frontMatter, BlockState before, out bool isSetextUnderline) {
+        var src = new GuardPlannedBlockSource(document, first, last, finalized, pending, pendingStart, lineNumber);
+        bool sawHtml;
+        string lineText;
+        BlockState after = StepBlockCore(src, before, frontMatter, false, out sawHtml, out lineText);
+        LineBlockInfo info = BuildLineBlockInfo(src, ref lineText, frontMatter, before, after);
+        isSetextUnderline = !info.IsVerbatim && before.Setext && ReadSetextUnderlineLevel(lineText) > 0;
+        return after;
+    }
+
     internal static bool StepFence(TextDocument document, DocumentLine line, ref char openFence, ref int openLength, out bool isFenceLine) {
         if (document == null || line == null) { isFenceLine = false; return openFence != '\0'; }
         return StepFenceAt(new DocumentLineSource(document, line), 0, ref openFence, ref openLength, out isFenceLine);
     }
 
-    // The renderer's GFM table-row rule (BlockCache.Scan): an unescaped pipe continuing an open table
-    // or starting one directly above a delimiter row with matching column count.
-    internal static bool IsTableRowState(TextDocument document, DocumentLine line, string text, bool beforeTable) {
-        if (document == null || line == null || String.IsNullOrEmpty(text)) return false;
-        return IsTableRowStateAt(new DocumentLineSource(document, line), text, beforeTable);
+    internal static int InlineLinkLabelEnd(string text, int open, ref int budget) { return LinkLabelEnd(text, open, ref budget); }
+    internal static int InlineLinkTargetEnd(string text, int start, ref int budget) { return ImageEnd(text, start, ref budget); }
+    internal static int InlineLinkTargetEnd(string text, int start, int limit, ref int budget) {
+        int initial = Math.Min(budget, limit - start), bounded = initial;
+        int close = ImageEnd(text, start, ref bounded);
+        budget -= initial - bounded;
+        return close < limit ? close : -1;
     }
 
-    // Matches a backtick code span opening at text[start] against the renderer's FindCodeEnd rule,
-    // rejecting closes that fall at or past `limit` (a table cell's pipe or a link label's ']').
+    internal static bool IsTableRowState(TextDocument document, DocumentLine line, string text, bool beforeTable, bool beforeHeader) {
+        if (document == null || line == null || String.IsNullOrEmpty(text)) return false;
+        return IsTableRowStateAt(new DocumentLineSource(document, line), text, beforeTable, beforeHeader);
+    }
+
     internal static bool MatchCodeSpan(string text, int start, int limit, ref int budget, out int run, out int close) {
         run = 1;
         while (start + run < text.Length && text[start + run] == '`') run++;
@@ -667,8 +1699,6 @@ internal static partial class MarkdownLivePreview {
         return null;
     }
 
-    // True when `document` is currently bound to an active Basic-view live session (HideMarkers = true).
-    // Detached documents (raw/원문 view) and Live-view sessions (HideMarkers = false) return false.
     internal static bool IsBasicView(TextDocument document) {
         Session session = AttachedSession(document);
         return session != null && session.Options != null && session.Options.HideMarkers;
@@ -688,14 +1718,14 @@ internal static partial class MarkdownLivePreview {
 
     static readonly ConditionalWeakTable<TextDocument, DetachedBlockCache> detachedCaches = new ConditionalWeakTable<TextDocument, DetachedBlockCache>();
 
-    // Incremental block index for a detached TextDocument (CompressingTreeList<BlockState> +
-    // WeakLineTracker invalidation from the changed line via StepBlock). Lifetime tracks `document`.
     internal sealed class DetachedBlockCache : ILineTracker, IDisposable {
         readonly TextDocument document;
         readonly CompressingTreeList<BlockState> states = new CompressingTreeList<BlockState>(delegate(BlockState a, BlockState b) { return a.Equals(b); });
         readonly CompressingTreeList<bool> valid = new CompressingTreeList<bool>(delegate(bool a, bool b) { return a == b; });
         readonly WeakLineTracker tracker;
         int firstInvalid;
+        int warmThrough;
+        bool warmQueued;
         int frontMatterEnd;
         bool frontMatterValid;
         bool sawHtmlTableOpener;
@@ -793,6 +1823,39 @@ internal static partial class MarkdownLivePreview {
             }
         }
 
+        internal void RequestWarmThrough(int targetLine) {
+            if (frontMatterValid && (targetLine <= frontMatterEnd || targetLine < firstInvalid)) return;
+            Dispatcher dispatcher = Dispatcher.FromThread(Thread.CurrentThread);
+            if (dispatcher == null || dispatcher.HasShutdownStarted) return;
+            warmThrough = Math.Max(warmThrough, targetLine);
+            if (warmQueued) return;
+            warmQueued = true;
+            var weak = new WeakReference<DetachedBlockCache>(this);
+            dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(delegate {
+                DetachedBlockCache cache;
+                if (weak.TryGetTarget(out cache)) cache.WarmSlice();
+            }));
+        }
+
+        void WarmSlice() {
+            warmQueued = false;
+            int target = Math.Min(warmThrough, document.LineCount);
+            warmThrough = 0;
+            if (target <= 0 || AttachedSession(document) != null) return;
+            BlockState before, after;
+            if (!TryEnsure(target, 256, out before, out after)) RequestWarmThrough(target);
+        }
+
+        void AdvanceFirstInvalid(int number) {
+            int next = number + 1;
+            if (next >= valid.Count) firstInvalid = int.MaxValue;
+            else if (!valid[next]) firstInvalid = next;
+            else {
+                int invalid = valid.IndexOf(false);
+                firstInvalid = invalid < 0 ? int.MaxValue : invalid;
+            }
+        }
+
         internal bool TryEnsure(int targetLine, int maxSteps, out BlockState before, out BlockState after) {
             before = new BlockState();
             after = new BlockState();
@@ -807,8 +1870,7 @@ internal static partial class MarkdownLivePreview {
                 if (number <= frontMatterEnd) {
                     states[number] = new BlockState();
                     valid[number] = true;
-                    int nextFmInv = valid.IndexOf(false);
-                    firstInvalid = nextFmInv < 0 ? int.MaxValue : nextFmInv;
+                    AdvanceFirstInvalid(number);
                     continue;
                 }
                 if (steps >= budget) return false;
@@ -819,12 +1881,13 @@ internal static partial class MarkdownLivePreview {
                 BlockState next = StepBlock(document, line, states[number - 1], frontMatterEnd, out sawHtmlTable, out unusedText);
                 if (sawHtmlTable) sawHtmlTableOpener = true;
                 steps++;
+#if PROBES
                 DiagDetachedBlockScans++;
+#endif
                 states[number] = next;
                 valid[number] = true;
                 if (!old.Equals(next) && number + 1 < valid.Count) valid[number + 1] = false;
-                int invalid = valid.IndexOf(false);
-                firstInvalid = invalid < 0 ? int.MaxValue : invalid;
+                AdvanceFirstInvalid(number);
             }
             before = states[targetLine - 1];
             after = states[targetLine];
@@ -942,9 +2005,7 @@ internal static partial class MarkdownLivePreview {
                 if (opener == null) {
                     bool tag = IsHtmlTableTagRange(document, number, lastNumber, 32);
                     if (!tag && !known) tag = true;
-                    // A comment delimiter typed or removed can hide or reveal the </table> an
-                    // opener above is waiting for (same rule as the live HtmlTableInvalidate).
-                    if (!tag && CommentDelimitersChanged(document, e)) tag = true;
+                    if (!tag && HtmlTableBoundaryChanged(document, e, number, lastNumber)) tag = true;
                     if (tag) opener = FindHtmlTableOpenerAbove(document, edited, lastNumber, null, this);
                 }
                 if (opener != null) Invalidate(opener.LineNumber);
@@ -954,15 +2015,16 @@ internal static partial class MarkdownLivePreview {
         public void Dispose() { tracker.Deregister(); }
     }
 
-    // Invalidates display-math openers within MathRender.BlockLines non-blank lines above `edited`
-    // (same rule as MathOpenAt) for both live BlockCache (MathInvalidate) and DetachedBlockCache.
     internal static int InvalidateMathLookback(TextDocument document, DocumentLine edited, BlockCache liveBlocks, DetachedBlockCache detachedBlocks, ref List<DocumentLine> dirtyPath) {
         if (!MathRender.Seen || document == null || edited == null) return 0;
         int farthest = 0;
         int walkedPath = 0;
         DocumentLine at = edited.PreviousLine;
         for (int walked = 0; at != null && walked <= MathRender.BlockLines; walked++, at = at.PreviousLine) {
-            if (at.Length == 0) break;
+            if (at.Length == 0) {
+                if (walked == 0) continue;
+                break;
+            }
             if (dirtyPath != null) dirtyPath.Add(at);
             walkedPath++;
             if (at.Length > 64) continue;
@@ -994,50 +2056,64 @@ internal static partial class MarkdownLivePreview {
         return false;
     }
 
-    // Whether edit `e` changed the HTML comment delimiters around it (DetachedBlockCache has no pre-edit
-    // line text). A delimiter is at most 4 characters, so only one within 3 characters of the edit can
-    // appear or vanish: the new text [Offset-3, Offset+inserted+3) is compared with the same 3-character
-    // edges around the removed text. O(edit); a removal larger than one HTML table source answers true.
-    static bool CommentDelimitersChanged(TextDocument document, DocumentChangeEventArgs e) {
-        if (document == null || e == null) return false;
-        if (e.RemovalLength > HtmlTableModel.SourceLimit || e.InsertionLength > HtmlTableModel.SourceLimit) return true;
-        int offset = Math.Max(0, Math.Min(e.Offset, document.TextLength));
-        int insertEnd = Math.Min(document.TextLength, offset + Math.Max(0, e.InsertionLength));
-        int left = Math.Max(0, offset - 3);
-        int right = Math.Min(document.TextLength, insertEnd + 3);
-        string prefix = document.GetText(left, offset - left);
-        string inserted = document.GetText(offset, insertEnd - offset);
-        string suffix = document.GetText(insertEnd, right - insertEnd);
-        string removed = e.RemovalLength > 0 && e.RemovedText != null ? e.RemovedText.Text : string.Empty;
-        // Every delimiter holds a '-': with none in the window before or after the edit, nothing changed.
-        if (prefix.IndexOf('-') < 0 && inserted.IndexOf('-') < 0 && suffix.IndexOf('-') < 0 && removed.IndexOf('-') < 0) return false;
-        return HtmlTableModel.CommentDelimiters(prefix + removed + suffix) != HtmlTableModel.CommentDelimiters(prefix + inserted + suffix);
+    static int HtmlTableTextSignature(string text, out bool hasTag) {
+        hasTag = false;
+        if (string.IsNullOrEmpty(text)) return 0;
+        int sig = 0, start = 0, len = text.Length;
+        while (start <= len) {
+            int end = start;
+            while (end < len && text[end] != '\r' && text[end] != '\n') end++;
+            if (end > start) {
+                string line = start == 0 && end == len ? text : text.Substring(start, end - start);
+                if (line.Length <= HtmlTableModel.SourceLimit) {
+                    sig = unchecked(sig * 31 + HtmlTableModel.TableCloseScanner.LineSignature(line));
+                    if (!hasTag && line.Length >= 3 && (HtmlTableModel.IsTableOpener(line) || HtmlTableModel.ContainsTableClose(line)))
+                        hasTag = true;
+                }
+            }
+            if (end >= len) break;
+            start = text[end] == '\r' && end + 1 < len && text[end + 1] == '\n' ? end + 2 : end + 1;
+        }
+        return sig;
     }
 
-    // HtmlTableModel.CommentDelimiters summed over lines [firstLine, lastNumber] (both the live
-    // HtmlTableInvalidate and DetachedBlockCache compare it with the same lines before the edit).
-    internal static int HtmlCommentDelimiters(TextDocument document, int firstLine, int lastNumber) {
+    static bool HtmlTableBoundaryChanged(TextDocument document, DocumentChangeEventArgs e, int firstLine, int lastNumber) {
+        if (document == null || e == null) return false;
+        if (e.RemovalLength > HtmlTableModel.SourceLimit || e.InsertionLength > HtmlTableModel.SourceLimit) return true;
+        if (lastNumber - firstLine > 32) return true;
+        DocumentLine first = document.GetLineByNumber(Math.Max(1, Math.Min(firstLine, document.LineCount)));
+        DocumentLine last = document.GetLineByNumber(Math.Max(1, Math.Min(lastNumber, document.LineCount)));
+        int spanLength = last.EndOffset - first.Offset;
+        if (spanLength > HtmlTableModel.SourceLimit) return true;
+        string after = document.GetText(first.Offset, spanLength);
+        string removed = e.RemovalLength > 0 && e.RemovedText != null ? e.RemovedText.Text : string.Empty;
+        int localOffset = Math.Max(0, Math.Min(e.Offset - first.Offset, after.Length));
+        int localInsertEnd = Math.Min(after.Length, localOffset + Math.Max(0, e.InsertionLength));
+        string before = after.Substring(0, localOffset) + removed + after.Substring(localInsertEnd);
+        bool beforeTag, afterTag;
+        int beforeSig = HtmlTableTextSignature(before, out beforeTag);
+        if (beforeTag) return true;
+        int afterSig = HtmlTableTextSignature(after, out afterTag);
+        return afterTag || beforeSig != afterSig;
+    }
+
+    internal static int HtmlTableRangeSignature(TextDocument document, int firstLine, int lastNumber) {
         if (document == null) return 0;
-        int sum = 0;
+        int sig = 0;
         int last = Math.Min(lastNumber, document.LineCount);
         for (int n = Math.Max(1, firstLine); n <= last; n++) {
             DocumentLine line = document.GetLineByNumber(n);
-            if (line == null || line.Length < 3 || line.Length > HtmlTableModel.SourceLimit) continue;
-            sum += HtmlTableModel.CommentDelimiters(line.Length <= ParseLimit ? ShortText(document, line) : document.GetText(line));
+            if (line == null || line.Length == 0 || line.Length > HtmlTableModel.SourceLimit) continue;
+            string text = line.Length <= ParseLimit ? ShortText(document, line) : document.GetText(line);
+            sig = unchecked(sig * 31 + HtmlTableModel.TableCloseScanner.LineSignature(text));
         }
-        return sum;
+        return sig;
     }
 
     internal static DocumentLine FindHtmlTableOpenerAbove(TextDocument document, DocumentLine edited, BlockCache liveBlocks, DetachedBlockCache detachedBlocks) {
         return FindHtmlTableOpenerAbove(document, edited, edited != null ? edited.LineNumber : 0, liveBlocks, detachedBlocks);
     }
 
-    // Walks up to HtmlTableModel.BlockLines lines backward above `edited` using the same comment,
-    // closer, and open-fence rules for both BlockCache (HtmlTableInvalidate) and DetachedBlockCache.
-    // The comment state starts from the edited lines [edited, lastNumber] themselves: a "-->" typed
-    // there puts the lines above inside a comment, so a one-line <table>..</table> among them is
-    // comment text, not the block boundary the walk stops at (it used to stop there, and the
-    // "<table><!--" opener above that the "-->" now completes was never re-read).
     internal static DocumentLine FindHtmlTableOpenerAbove(TextDocument document, DocumentLine edited, int lastNumber, BlockCache liveBlocks, DetachedBlockCache detachedBlocks) {
         if (document == null || edited == null) return null;
         DocumentLine at = edited.PreviousLine;
@@ -1049,7 +2125,9 @@ internal static partial class MarkdownLivePreview {
             inComment = HtmlTableModel.BackwardCommentState(seedLine.Length <= ParseLimit ? ShortText(document, seedLine) : document.GetText(seedLine), inComment);
         }
         for (int walked = 0; at != null && walked <= HtmlTableModel.BlockLines; walked++, at = at.PreviousLine) {
+#if PROBES
             HtmlTableRender.DiagInvalidateWalks++;
+#endif
             if (at.Length < 3 || at.Length > HtmlTableModel.SourceLimit) continue;
             string text = at.Length <= ParseLimit ? ShortText(document, at) : document.GetText(at);
             bool startInComment = HtmlTableModel.BackwardCommentState(text, inComment);
@@ -1063,8 +2141,6 @@ internal static partial class MarkdownLivePreview {
                     if (start != null && !start.IsDeleted && start.LineNumber <= document.LineCount && Object.ReferenceEquals(document.GetLineByNumber(start.LineNumber), start))
                         return start;
                 }
-                // A one-line table ends the walk unless the line starts inside a comment that an
-                // edited line below closes: then its tags are comment text for any opener above.
                 if (afterAt.HtmlTableOne && !startInComment) break;
             }
             if (HtmlTableModel.ContainsTableClose(text, startInComment)) {
@@ -1095,7 +2171,6 @@ internal static partial class MarkdownLivePreview {
         return Math.Min(FrontMatterEnd(document), document.LineCount);
     }
 
-    // One block-state transition shared by BlockCache.Scan and every offline block/paste walk.
     internal static BlockState Step(TextDocument document, DocumentLine line, BlockState before) {
         if (document == null || line == null) return before;
         int frontMatter = EffectiveFrontMatterEnd(document);
@@ -1109,8 +2184,6 @@ internal static partial class MarkdownLivePreview {
         return StepBlockCore(new DocumentLineSource(document, line), before, frontMatter, false, out sawHtmlTable, out lineText);
     }
 
-    // One container-only transition (FrontMatter, Math, Fence, HtmlTable, HtmlDepth/HtmlPre) sharing StepBlockCore
-    // with containersOnly = true so non-container lines allocate zero strings.
     internal static BlockState StepContainer(TextDocument document, DocumentLine line, BlockState before) {
         if (document == null || line == null) return before;
         int frontMatter = EffectiveFrontMatterEnd(document);
@@ -1119,31 +2192,86 @@ internal static partial class MarkdownLivePreview {
         return StepBlockCore(new DocumentLineSource(document, line), before, frontMatter, true, out sawHtmlTable, out unusedText);
     }
 
+    static ListState TableOwnerList(ListState list, int tableColumns, bool includeAligned = false) {
+        if (tableColumns <= 0 && !includeAligned) return null;
+        for (; list != null; list = list.Parent)
+            if (tableColumns > list.Indent || includeAligned && tableColumns == list.Indent) return list;
+        return null;
+    }
+
+    struct OffsetBlockSource<TSource> : IBlockLineSource where TSource : struct, IBlockLineSource {
+        readonly TSource inner;
+        readonly int offset;
+        internal OffsetBlockSource(TSource inner, int offset) { this.inner = inner; this.offset = offset; }
+        public bool HasLine(int lookahead) { return inner.HasLine(lookahead + offset); }
+        public int LineNumber(int lookahead) { return inner.LineNumber(lookahead + offset); }
+        public int LineLength(int lookahead) { return inner.LineLength(lookahead + offset); }
+        public int CharScanLimit(int lookahead) { return inner.CharScanLimit(lookahead + offset); }
+        public char CharAt(int lookahead, int column) { return inner.CharAt(lookahead + offset, column); }
+        public string ShortText(int lookahead) { return inner.ShortText(lookahead + offset); }
+        public string Text(int lookahead, int maxChars) { return inner.Text(lookahead + offset, maxChars); }
+        public DocumentLine DocumentLineAt(int lookahead) { return inner.DocumentLineAt(lookahead + offset); }
+        public TextDocument DocumentAt() { return inner.DocumentAt(); }
+    }
+
+    static int HtmlReversedItems<TSource>(TSource source, string text, BlockState before, int frontMatter, bool containersOnly) where TSource : struct, IBlockLineSource {
+        if (text == null || text.IndexOf("reversed", StringComparison.OrdinalIgnoreCase) < 0) return -1;
+        int at, explicitStart;
+        InlineHtml.Tag tag = InlineHtml.BlockTagLine(text, out at);
+        if (tag == null || tag.Closing || tag.Name != "ol" || HtmlIntAttribute(text, tag, "start", out explicitStart) ||
+            !HtmlTagHasAttribute(text, tag, "reversed")) return -1;
+        int lineNumber = source.LineNumber(0);
+        int beforeOrigin = before.HtmlOriginLine();
+        int effectiveBeforeDepth = before.HtmlDepth > 0 && beforeOrigin > 0 && lineNumber - beforeOrigin > HtmlLineLimit ? 0 : before.HtmlDepth;
+        bool unusedSaw;
+        string unusedText;
+        int unusedCounted;
+        BlockState state = StepBlockCore(source, before, frontMatter, containersOnly, true, out unusedSaw, out unusedText, out unusedCounted);
+        int targetDepth = state.HtmlDepth;
+        if (targetDepth != effectiveBeforeDepth + 1 || HtmlKindAt(state.HtmlKinds, targetDepth - 1) != HtmlOl) return -1;
+        int origin = state.HtmlOriginLine();
+        if (origin <= 0) origin = lineNumber;
+        int last = origin + HtmlLineLimit - lineNumber, count = 0;
+        for (int ahead = 1; ahead <= last && source.HasLine(ahead); ahead++) {
+            var atAhead = new OffsetBlockSource<TSource>(source, ahead);
+            int countedLevel;
+            state = StepBlockCore(atAhead, state, frontMatter, containersOnly, true, out unusedSaw, out unusedText, out countedLevel);
+            if (countedLevel == targetDepth - 1) count++;
+            if (state.HtmlDepth < targetDepth || state.HtmlOriginLine() != origin) break;
+        }
+        return count;
+    }
+
     static BlockState StepBlockCore<TSource>(TSource source, BlockState before, int frontMatter, bool containersOnly, out bool sawHtmlTable, out string lineText)
+        where TSource : struct, IBlockLineSource {
+        int countedOlLevel;
+        return StepBlockCore(source, before, frontMatter, containersOnly, false, out sawHtmlTable, out lineText, out countedOlLevel);
+    }
+
+    static BlockState StepBlockCore<TSource>(TSource source, BlockState before, int frontMatter, bool containersOnly, bool skipReversed, out bool sawHtmlTable, out string lineText, out int countedOlLevel)
         where TSource : struct, IBlockLineSource {
         sawHtmlTable = false;
         lineText = null;
+        countedOlLevel = -1;
         int lineNumber = source.LineNumber(0);
-        // Front matter is not Markdown: no fence, list, quote, setext or table state may leak
-        // out of it into the body below (a "```" in a YAML value would otherwise turn the rest
-        // of the document into code).
         if (frontMatter > 0 && lineNumber <= frontMatter) return new BlockState();
-        // Inside a display-math block every line is formula source up to the closer.
-        if (before.Math > 0) return HtmlCarry(before, before.Math == 1 ? new BlockState() : new BlockState { Math = before.Math - 1, MathStart = before.MathStart });
-        // Inside a multiline <table>...</table> block, suppress fences/pipes/setext/<pre> leakage.
-        if (before.HtmlTable > 0) return HtmlCarry(before, before.HtmlTable == 1 ? new BlockState() : new BlockState { HtmlTable = before.HtmlTable - 1, HtmlTableStart = before.HtmlTableStart });
+        if (before.Math > 0) return HtmlCarry(before, before.Math == 1
+            ? new BlockState { List = before.List, ListGap = before.ListGap }
+            : new BlockState { Math = before.Math - 1, MathStart = before.MathStart, List = before.List, ListGap = before.ListGap });
+        if (before.HtmlTable > 0) return HtmlCarry(before, before.HtmlTable == 1
+            ? new BlockState { List = before.List }
+            : new BlockState { List = before.List, HtmlTable = before.HtmlTable - 1, HtmlTableStart = before.HtmlTableStart });
         char openFence = before.Fence;
         int openLength = before.FenceLength;
         bool isFenceLine;
         if (openFence != '\0') {
             StepFenceAt(source, 0, ref openFence, ref openLength, out isFenceLine);
-            return isFenceLine ? HtmlCarry(before, new BlockState()) : before;
+            return isFenceLine ? HtmlCarry(before, new BlockState { List = before.List, ListGap = before.ListGap }) : before;
         }
         DocumentLine docLine = source.DocumentLineAt(0);
         bool inHtmlPre = HtmlHas(before, HtmlPre);
         int lineLength = source.LineLength(0);
         if (containersOnly) {
-            // Fast char-only gate so container walks allocate zero strings on ordinary/table/prose lines.
             int spaces = 0;
             int scanCap = Math.Min(lineLength, ParseLimit);
             int lead = 0;
@@ -1157,32 +2285,59 @@ internal static partial class MarkdownLivePreview {
             bool maybeMathOrFence = !inHtmlPre && spaces <= 3 && (firstChar == '$' || firstChar == '`' || firstChar == '~');
             bool maybeHtml = firstChar == '<' && lineLength <= ParseLimit;
             if (!maybeMathOrFence && !maybeHtml) {
-                if (before.HtmlDepth > 0 && before.HtmlSince > 0 && lineNumber - before.HtmlSince > HtmlLineLimit)
+                int origin = before.HtmlOriginLine();
+                if (before.HtmlDepth > 0 && origin > 0 && lineNumber - origin > HtmlLineLimit)
                     return new BlockState();
                 return HtmlCarry(before, new BlockState());
             }
         }
         int math = MathOpenAt(source, before);
-        if (math > 0 && (!containersOnly || !PreviousLineEndsInQuote(source.DocumentAt(), docLine, frontMatter)))
-            return HtmlCarry(before, new BlockState { Math = math, MathStart = docLine });
-        if (!inHtmlPre && StepFenceAt(source, 0, ref openFence, ref openLength, out isFenceLine))
-            return HtmlCarry(before, new BlockState { Fence = openFence, FenceLength = openLength, FenceStart = docLine });
+        if (math > 0 && (!containersOnly || !PreviousLineEndsInQuote(source.DocumentAt(), docLine, frontMatter))) {
+            int columns = 0;
+            while (columns < lineLength && source.CharAt(0, columns) == ' ') columns++;
+            ListState owner = containersOnly || before.Quote > 0 ? null : TableOwnerList(before.List, columns);
+            return HtmlCarry(before, new BlockState { Math = math, MathStart = docLine, List = owner, ListGap = owner != null && before.ListGap });
+        }
+        if (!inHtmlPre && StepFenceAt(source, 0, ref openFence, ref openLength, out isFenceLine)) {
+            int columns = 0;
+            while (columns < lineLength && source.CharAt(0, columns) == ' ') columns++;
+            ListState owner = containersOnly || before.Quote > 0 ? null : TableOwnerList(before.List, columns);
+            return HtmlCarry(before, new BlockState { Fence = openFence, FenceLength = openLength, FenceStart = docLine, List = owner, ListGap = owner != null && before.ListGap });
+        }
         int htmlTable = HtmlTableOpenAt(source, before, out sawHtmlTable);
         if (htmlTable >= 0 && (!containersOnly || !PreviousLineEndsInQuote(source.DocumentAt(), docLine, frontMatter))) {
+            int htmlTableColumns = 0;
+            while (htmlTableColumns < lineLength && source.CharAt(0, htmlTableColumns) == ' ') htmlTableColumns++;
+            ListState owner = containersOnly ? null : TableOwnerList(before.List, htmlTableColumns, !before.ListGap && before.Quote == 0);
             return HtmlCarry(before, htmlTable == 0
-                ? new BlockState { HtmlTableOne = true }
-                : new BlockState { HtmlTable = htmlTable, HtmlTableStart = docLine });
+                ? new BlockState { HtmlTableOne = true, List = owner, TableColumns = htmlTableColumns }
+                : new BlockState { HtmlTable = htmlTable, HtmlTableStart = docLine, List = owner, TableColumns = htmlTableColumns });
         }
-        string text = source.ShortText(0);
+        bool oversized = lineLength > ParseLimit;
+        string text = oversized ? null : source.ShortText(0);
         lineText = text;
-        // Block HTML state: carried through code and math lines above, read from the text here.
         int htmlDepth = before.HtmlDepth, htmlSince = before.HtmlSince;
-        long htmlKinds = before.HtmlKinds, htmlNumbers = before.HtmlNumbers;
-        HtmlScanLine(text, lineNumber, ref htmlDepth, ref htmlKinds, ref htmlNumbers, ref htmlSince);
-        // Inside an unclosed <pre> block or containersOnly mode, only HTML container state advances here.
-        if (inHtmlPre || containersOnly)
-            return new BlockState { HtmlDepth = htmlDepth, HtmlKinds = htmlKinds, HtmlNumbers = htmlNumbers, HtmlSince = htmlSince };
-        bool table = IsTableRowStateAt(source, text, before.Table);
+        DocumentLine htmlStart = before.HtmlStart;
+        long htmlKinds = before.HtmlKinds;
+        HtmlOlState htmlOl = before.HtmlOl;
+        int reversedItems = skipReversed ? -1 : HtmlReversedItems(source, text, before, frontMatter, containersOnly);
+        HtmlScanLine(text, lineNumber, docLine, ref htmlDepth, ref htmlKinds, ref htmlOl, ref htmlSince, ref htmlStart, reversedItems, out countedOlLevel);
+        if (oversized || inHtmlPre || containersOnly) {
+            if (oversized && !inHtmlPre && !containersOnly && before.Table && !before.TableHeader && CanBePipeTableRow(source.ShortText(0)))
+                return new BlockState {
+                    Table = true,
+                    TableStart = before.TableStart,
+                    TableColumns = before.TableColumns,
+                    List = before.List,
+                    HtmlDepth = htmlDepth,
+                    HtmlKinds = htmlKinds,
+                    HtmlOl = htmlOl,
+                    HtmlSince = htmlSince,
+                    HtmlStart = htmlStart
+                };
+            return new BlockState { HtmlDepth = htmlDepth, HtmlKinds = htmlKinds, HtmlOl = htmlOl, HtmlSince = htmlSince, HtmlStart = htmlStart };
+        }
+        bool table = IsTableRowStateAt(source, text, before.Table, before.TableHeader);
         int quoteBody;
         int quote = QuoteMarkers(text, out quoteBody);
         bool blank = (before.Quote <= 0 && BlankLine(text)) ||
@@ -1192,7 +2347,7 @@ internal static partial class MarkdownLivePreview {
             if (before.Table) tableColumns = before.TableColumns;
             else for (int p = 0; p < text.Length && (text[p] == ' ' || text[p] == '\t'); p++) tableColumns += text[p] == '\t' ? 4 : 1;
         }
-        ListState list = table ? before.ListGap ? null : before.List
+        ListState list = table ? (before.Table ? before.List : TableOwnerList(before.List, tableColumns, !before.ListGap && before.Quote == quote))
             : blank ? before.List : NextList(text, ListScanStart(text), docLine, before.List);
         if (list == null && !table && !blank && before.List != null && (before.Quote <= 0 || quote > 0))
             list = ContinuationList(text, ListScanStart(text), before.List, before.Setext && quote == 0 && SetextUnderlineLevel(text) > 0);
@@ -1214,16 +2369,12 @@ internal static partial class MarkdownLivePreview {
         if (itemQuote == 0 && quote == 0 && !table && !blank && list != null) {
             ListPrefix itemPrefix;
             if (ReadList(text, 0, out itemPrefix)) {
-                int at = itemPrefix.Body, levels = 0;
-                while (at < text.Length && text[at] == '>' && levels < 6) {
-                    at++; levels++;
-                    if (at < text.Length && (text[at] == ' ' || text[at] == '\t')) at++;
-                }
-                if (levels > 0) {
-                    itemQuote = levels;
+                QuotePrefix markers = QuoteMarkersAt(text, itemPrefix.Body);
+                if (markers.Depth > 0) {
+                    itemQuote = markers.Depth;
                     int itemEnd, itemTitle; string itemWord;
-                    itemAlert = MarkdownPlainText.AlertMarker(text, at, out itemEnd, out itemTitle, out itemWord);
-                    if (itemAlert != AlertKind.None) itemAlertLevel = levels;
+                    itemAlert = MarkdownPlainText.AlertMarker(text, markers.BodyStart, out itemEnd, out itemTitle, out itemWord);
+                    if (itemAlert != AlertKind.None) itemAlertLevel = markers.Depth;
                 }
             }
         }
@@ -1243,13 +2394,26 @@ internal static partial class MarkdownLivePreview {
             if (alert != AlertKind.None) alertLevel = quote;
             else if (before.Alert != AlertKind.None && quote >= before.AlertLevel) { alert = before.Alert; alertLevel = before.AlertLevel; }
         }
+        string oneLineMath;
+        int tagStart;
+        InlineHtml.Tag singleHtml, detHtml, sumHtml;
+        InlineHtml.Tag leadHtml = InlineHtml.LeadingBlockTag(text, out tagStart);
+        long unusedListNum;
+        bool leadingHtmlLi = leadHtml != null && !leadHtml.Closing && leadHtml.Name == "li" && HtmlListOf(before, out unusedListNum) != 0;
+        bool toc = list == null && quote == 0 && itemQuote == 0 && before.HtmlDepth == 0 && htmlDepth == 0 && MarkdownPlainText.TocLine(text);
+        bool setext = !table && quote == 0 && itemQuote == 0 && !toc &&
+            !TryOneLineMath(before, lineLength, text, out oneLineMath) &&
+            InlineHtml.BlockTagLine(text, out tagStart) == null && !MarkdownPlainText.SingleLineHtmlBlock(text, out singleHtml) &&
+            !InlineHtml.DetailsSummaryLine(text, out detHtml, out sumHtml) && !leadingHtmlLi &&
+            SetextText(text, before.Setext);
         return new BlockState {
             Table = table,
+            TableHeader = table && !before.Table,
             TableStart = table ? before.Table ? before.TableStart : docLine : null,
             TableColumns = tableColumns,
             List = list,
             ListGap = listGap,
-            Setext = !table && lineLength <= ParseLimit && SetextText(text, before.Setext),
+            Setext = setext,
             Quote = quote,
             QuoteParagraph = quoteParagraph,
             Alert = alert,
@@ -1259,8 +2423,9 @@ internal static partial class MarkdownLivePreview {
             ItemAlertLevel = itemAlertLevel,
             HtmlDepth = htmlDepth,
             HtmlKinds = htmlKinds,
-            HtmlNumbers = htmlNumbers,
-            HtmlSince = htmlSince
+            HtmlOl = htmlOl,
+            HtmlSince = htmlSince,
+            HtmlStart = htmlStart
         };
     }
 
@@ -1270,17 +2435,15 @@ internal static partial class MarkdownLivePreview {
         return false;
     }
 
-    // Classifies one line under the renderer's block rules (ParseLine 13190..13570) using the
-    // surrounding (before, after) states from StepBlock / BlockCache.
     internal static LineBlockKind ClassifyLineBlock(TextDocument document, DocumentLine line, ref string text, int frontMatter, BlockState before, BlockState after) {
         if (document == null || line == null) return LineBlockKind.None;
-        bool oneLineMath;
+        string oneLineMath;
         return ClassifyLineBlockCore(new DocumentLineSource(document, line), ref text, frontMatter, before, after, out oneLineMath);
     }
 
-    static LineBlockKind ClassifyLineBlockCore<TSource>(TSource source, ref string text, int frontMatter, BlockState before, BlockState after, out bool oneLineMath)
+    static LineBlockKind ClassifyLineBlockCore<TSource>(TSource source, ref string text, int frontMatter, BlockState before, BlockState after, out string oneLineMath)
         where TSource : struct, IBlockLineSource {
-        oneLineMath = false;
+        oneLineMath = null;
         int lineNumber = source.LineNumber(0);
         int lineLength = source.LineLength(0);
         if (frontMatter > 0 && lineNumber <= frontMatter) return LineBlockKind.Code;
@@ -1288,11 +2451,7 @@ internal static partial class MarkdownLivePreview {
         if (before.Fence != '\0' || after.Fence != '\0') return LineBlockKind.Code;
         if (lineLength > ParseLimit) return LineBlockKind.NonInline;
         if (text == null) text = source.ShortText(0);
-        string mathOne;
-        if (TryOneLineMath(before, lineLength, text, out mathOne)) {
-            oneLineMath = true;
-            return LineBlockKind.NonInline;
-        }
+        if (TryOneLineMath(before, lineLength, text, out oneLineMath)) return LineBlockKind.NonInline;
         if (before.HtmlTable > 0 || after.HtmlTable > 0 || after.HtmlTableOne) return LineBlockKind.NonInline;
         int blockTagStart;
         InlineHtml.Tag blockTag = InlineHtml.BlockTagLine(text, out blockTagStart);
@@ -1319,9 +2478,11 @@ internal static partial class MarkdownLivePreview {
         } else {
             info.Table = TableExtentStatus.None;
         }
-        bool oneLineMath;
-        info.Kind = ClassifyLineBlockCore(source, ref lineText, frontMatter, before, after, out oneLineMath);
-        info.InMath = before.Math > 0 || after.Math > 0 || oneLineMath;
+        info.Kind = ClassifyLineBlockCore(source, ref lineText, frontMatter, before, after, out info.OneLineMath);
+        info.InMath = before.Math > 0 || after.Math > 0 || info.OneLineMath != null;
+        info.IsToc = info.Kind == LineBlockKind.None && !info.InTable && after.Quote == 0 &&
+            after.ItemQuote == 0 && after.List == null && before.HtmlDepth == 0 && after.HtmlDepth == 0 &&
+            MarkdownPlainText.TocLine(lineText);
         info.InHtmlTable = before.HtmlTable > 0 || after.HtmlTable > 0 || after.HtmlTableOne;
         bool openBefore = before.Fence != '\0';
         bool openAfter = after.Fence != '\0';
@@ -1330,6 +2491,9 @@ internal static partial class MarkdownLivePreview {
         info.IsFenceCloser = openBefore && !openAfter;
         info.IsFenceLine = info.IsFenceOpener || info.IsFenceCloser;
         info.InHtmlPre = info.Kind == LineBlockKind.Code && !info.InFrontMatter && !info.InFence;
+        int ruleStart;
+        info.IsThematicBreak = !info.IsVerbatim && !info.InTable &&
+            TryThematicBreak(lineText, before, false, out ruleStart);
         if (!info.InFence) {
             info.Fence = FenceStatus.None;
             return info;
@@ -1346,15 +2510,234 @@ internal static partial class MarkdownLivePreview {
         return info;
     }
 
-    // Single inline tokenizer shared by ParseInline (info != null), CollectLineCodeSpans (codeRanges != null),
-    // ImageSpans (images != null), and IsInCodeSpan (queryIndex >= 0). Typing-path callers pass
-    // codeRanges = null and images = null so no extra collections are allocated on keystrokes.
-    // Returns true only when queryIndex >= 0 lands inside a backtick span.
+    internal static bool IsImageBang(string text, int bracketIndex) {
+        if (bracketIndex <= 0 || text[bracketIndex - 1] != '!') return false;
+        int back = bracketIndex - 2;
+        while (back >= 0 && text[back] == '\\') back--;
+        return ((bracketIndex - 2 - back) & 1) == 0;
+    }
+
     static bool ParseInlineCore(LineInfo info, string text, int start, bool table, Session session, List<int> codeRanges, int lineOffset, bool includeMarkers, bool includeHtmlCode, int queryIndex) {
         return ParseInlineCore(info, text, start, table, session, codeRanges, lineOffset, includeMarkers, includeHtmlCode, queryIndex, null);
     }
 
-    static bool ParseInlineCore(LineInfo info, string text, int start, bool table, Session session, List<int> codeRanges, int lineOffset, bool includeMarkers, bool includeHtmlCode, int queryIndex, List<InlineImageSpan> images) {
+    internal enum InlineTokenKind { Emphasis, Strong, Strike, Highlight, Code, Link, Image, Reference, Footnote, Autolink, Html, HtmlLiteral, HtmlComment, Math }
+    internal struct InlineToken {
+        internal InlineTokenKind Kind;
+        internal int Start, End, BodyStart, BodyEnd, TargetStart, TargetEnd;
+        internal int DelimiterLength;
+        internal InlineHtml.Tag Tag;
+        internal string Destination;
+        internal InlineToken(InlineTokenKind kind, int start, int end, int bodyStart, int bodyEnd, int targetStart = -1, int targetEnd = -1, InlineHtml.Tag tag = null, int delimiterLength = 0, string destination = null) {
+            Kind = kind; Start = start; End = end; BodyStart = bodyStart; BodyEnd = bodyEnd;
+            TargetStart = targetStart; TargetEnd = targetEnd; Tag = tag; DelimiterLength = delimiterLength; Destination = destination;
+        }
+    }
+
+    internal static bool InlineMathOverlaps(InlineToken token, int from, int to) {
+        return token.Kind == InlineTokenKind.Math && token.Start < to && token.End > from;
+    }
+
+    internal static List<InlineToken> InlineTokens(string line, int start = 0, bool table = false, ReferenceTable references = null, int limit = ParseLimit, bool conservativeReferences = false) {
+        return CollectInlineTokens(line, start, table, references, limit, conservativeReferences, null);
+    }
+
+    internal static List<InlineToken> CommandInlineTokens(TextDocument document, string line, bool table = false, bool linkEdit = false) {
+        var lookup = CommandReferenceLookup(document, line, !linkEdit);
+        return CollectInlineTokens(line, 0, table, null, ParseLimit, false, lookup, linkEdit);
+    }
+
+    static List<InlineToken> CollectInlineTokens(string line, int start, bool table, ReferenceTable references, int limit, bool conservativeReferences, Func<Dictionary<string,string>> referenceLookup, bool protectUnknownReferences = false) {
+        var result = new List<InlineToken>();
+        if (line != null && line.Length <= limit && start >= 0 && start < line.Length) {
+            ParseInlineCore(null, line, start, table, null, null, 0, false, false, -1, null, result, references, conservativeReferences, referenceLookup, protectUnknownReferences);
+            OrderInlineTokens(result);
+        }
+        return result;
+    }
+
+    static void OrderInlineTokens(List<InlineToken> tokens) {
+        if (tokens.Count < 2) return;
+        tokens.Sort(delegate(InlineToken a, InlineToken b) { return a.Start != b.Start ? a.Start.CompareTo(b.Start) : b.End.CompareTo(a.End); });
+        Stack<InlineToken> parents = null;
+        InlineToken parent = tokens[0];
+        int kept = 1;
+        for (int i = 1; i < tokens.Count; i++) {
+            InlineToken token = tokens[i];
+            while (token.Start >= parent.End && parents != null && parents.Count > 0) parent = parents.Pop();
+            if (token.Start < parent.End) {
+                if (token.Start <= parent.Start || token.End >= parent.End ||
+                    token.Start < parent.BodyStart || token.End > parent.BodyEnd) continue;
+                if (parents == null) parents = new Stack<InlineToken>();
+                parents.Push(parent);
+            }
+            tokens[kept++] = parent = token;
+        }
+        if (kept < tokens.Count) tokens.RemoveRange(kept, tokens.Count - kept);
+    }
+
+    struct InlineDelimiter {
+        internal int Start, End, Group, Previous;
+    }
+
+    sealed class InlineDelimiters {
+        readonly List<InlineDelimiter> runs = new List<InlineDelimiter>();
+        readonly int[] latest = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };
+
+        internal void Push(int start, int end, int group) {
+            int previous = latest[group];
+            latest[group] = runs.Count;
+            runs.Add(new InlineDelimiter { Start = start, End = end, Group = group, Previous = previous });
+        }
+
+        void Pop() {
+            int last = runs.Count - 1;
+            InlineDelimiter run = runs[last];
+            latest[run.Group] = run.Previous;
+            runs.RemoveAt(last);
+        }
+
+        internal void DiscardFrom(int start) {
+            while (runs.Count > 0 && runs[runs.Count - 1].Start >= start) Pop();
+        }
+
+        internal bool HasExtension(int group, int floor) {
+            int index = latest[group];
+            return index >= 0 && runs[index].Start >= floor;
+        }
+
+        internal int Match(int at, int floor, int group, bool emphasis, bool canOpen, int runLength, int available, out int width) {
+            int index = -1;
+            int groups = emphasis ? 6 : 1;
+            for (int t = 0; t < groups; t++) {
+                int candidate = latest[group + t];
+                if (candidate <= index) continue;
+                InlineDelimiter run = runs[candidate];
+                if (emphasis && (canOpen || t >= 3) && (t % 3 != 0 || runLength % 3 != 0) && (t % 3 + runLength) % 3 == 0) {
+                    int openLength = run.End - run.Start;
+                    if ((runLength & 1) != 0 || openLength < 2 || (openLength & 1) != 0) continue;
+                }
+                if (run.Start >= floor && run.End < at) index = candidate;
+            }
+            if (index < 0) { width = 0; return -1; }
+            while (runs.Count - 1 > index) Pop();
+            InlineDelimiter open = runs[index];
+            width = emphasis && (available == 1 || open.End - open.Start == 1) ? 1 : 2;
+            open.End -= width;
+            if (open.End == open.Start) Pop();
+            else runs[index] = open;
+            return open.End;
+        }
+    }
+
+    internal static int ReferenceIdEnd(string text, int start, ref int budget) {
+        for (int p = start; p < text.Length && p - start <= 128 && budget > 0; p++, budget--) {
+            char c = text[p];
+            if (c == ']') return p;
+            if (c == '[' || c == '\r' || c == '\n') break;
+            if (c == '\\' && p + 1 < text.Length && (text[p + 1] == '[' || text[p + 1] == ']' || text[p + 1] == '\\')) p++;
+        }
+        return -1;
+    }
+
+    static bool TryInlineReference(string text, int labelStart, int labelEnd, int limit, bool table,
+        Session session, ReferenceTable references, Func<Dictionary<string,string>> referenceLookup, bool conservativeReferences, bool protectUnknownReferences,
+        ref int budget, out int close, out int targetStart, out string id, out string destination) {
+        close = -1; targetStart = -1; id = null; destination = null;
+        if (labelEnd < labelStart || labelEnd >= limit ||
+            (!conservativeReferences && session == null && references == null && referenceLookup == null)) return false;
+        bool explicitId = Matches(text, labelEnd, "][");
+        if (Matches(text, labelEnd, "](")) return false;
+        if (explicitId) {
+            targetStart = labelEnd + 2;
+            close = ReferenceIdEnd(text, targetStart, ref budget);
+            if (close < targetStart || close >= limit) return false;
+            if (close > targetStart && close + 2 < limit && Matches(text, close, "](")) {
+                int inlineClose = ImageEnd(text, close + 2, ref budget);
+                if (inlineClose >= 0 && inlineClose < limit) return false;
+            }
+            id = ReferenceTable.LinkId(text.Substring(targetStart, close - targetStart));
+        } else close = labelEnd;
+        if (String.IsNullOrEmpty(id)) id = text.Substring(labelStart, labelEnd - labelStart);
+        id = ReferenceTable.LinkId(table ? UnescapeTablePipes(id) : id);
+        return id.Length > 0 && (TryInlineReferenceDestination(id, session, references, referenceLookup, out destination) ||
+            explicitId && conservativeReferences || protectUnknownReferences && referenceLookup != null && referenceLookup() == null);
+    }
+
+    sealed class CommandReferenceIndex {
+        internal object Version, PendingVersion;
+        internal Dictionary<string,string> Destinations;
+        internal System.Threading.Tasks.Task<Dictionary<string,string>> Pending;
+    }
+    static readonly ConditionalWeakTable<TextDocument, CommandReferenceIndex> commandReferenceIndices = new ConditionalWeakTable<TextDocument, CommandReferenceIndex>();
+
+    static Func<Dictionary<string,string>> CommandReferenceLookup(TextDocument document, string text, bool allowStale = true) {
+        if (document == null || String.IsNullOrEmpty(text) || text.IndexOf('[') < 0) return null;
+        Dictionary<string,string> destinations = null;
+        bool resolved = false;
+        return delegate {
+            if (resolved) return destinations;
+            resolved = true;
+            return destinations = DocumentReferenceDestinations(document, allowStale);
+        };
+    }
+
+    internal static IReadOnlyDictionary<string,string> CopyReferenceDestinations(TextDocument document, List<MarkdownPlainText.SelectionSegment> segments) {
+        if (document == null || segments == null) return null;
+        foreach (var segment in segments) {
+            if ((segment.Kind == MarkdownPlainText.SelectionSegmentKind.Markdown ||
+                 segment.Kind == MarkdownPlainText.SelectionSegmentKind.InlineMarkdown) &&
+                !segment.PureInlineCode && !String.IsNullOrEmpty(segment.Text) && segment.Text.IndexOf('[') >= 0)
+                return DocumentReferenceDestinations(document, false);
+        }
+        return null;
+    }
+
+    static Dictionary<string,string> DocumentReferenceDestinations(TextDocument document, bool allowStale) {
+        Session session = AttachedSession(document);
+        Dictionary<string,string> live = null;
+        if (session != null) {
+            live = session.ReferenceDestinationsForParse();
+            var current = session.CurrentReferenceDestinations();
+            if (current != null) return current;
+        }
+        object version = document.Version;
+        var index = commandReferenceIndices.GetValue(document, delegate { return new CommandReferenceIndex(); });
+        if (index.Pending != null && index.Pending.IsCompleted) {
+            if (index.Pending.Status == System.Threading.Tasks.TaskStatus.RanToCompletion) {
+                index.Destinations = index.Pending.Result;
+                index.Version = index.PendingVersion;
+            } else if (index.Pending.IsFaulted) {
+                var error = index.Pending.Exception;
+                System.Diagnostics.Debug.WriteLine(error);
+            }
+            index.Pending = null; index.PendingVersion = null;
+        }
+        if (Object.ReferenceEquals(index.Version, version)) return index.Destinations;
+        if (document.TextLength <= 4096) {
+            index.Destinations = Session.ReferenceDestinations(Session.ScanFootnotes(document.CreateSnapshot(), true));
+            index.Version = version;
+            return index.Destinations;
+        }
+        if (session == null && index.Pending == null) {
+            ITextSource snapshot = document.CreateSnapshot();
+            index.PendingVersion = version;
+            index.Pending = System.Threading.Tasks.Task.Run(delegate { return Session.ReferenceDestinations(Session.ScanFootnotes(snapshot, true)); });
+        }
+        return allowStale ? live ?? index.Destinations : null;
+    }
+
+    static bool TryInlineReferenceDestination(string id, Session session, ReferenceTable references, Func<Dictionary<string,string>> referenceLookup, out string destination) {
+        if (session != null) return session.TryReferenceDestination(id, out destination);
+        destination = null;
+        if (referenceLookup != null) {
+            var destinations = referenceLookup();
+            return destinations != null && destinations.TryGetValue(ReferenceTable.LinkId(id), out destination);
+        }
+        return references != null && references.FindLink(id, out destination);
+    }
+
+    static bool ParseInlineCore(LineInfo info, string text, int start, bool table, Session session, List<int> codeRanges, int lineOffset, bool includeMarkers, bool includeHtmlCode, int queryIndex, List<InlineImageSpan> images, List<InlineToken> inlineTokens = null, ReferenceTable references = null, bool conservativeReferences = false, Func<Dictionary<string,string>> referenceLookup = null, bool protectUnknownReferences = false) {
         if (string.IsNullOrEmpty(text)) return false;
         int budget = text.Length * 4;
         Dictionary<int, InlineHtml.Tag> html = (info != null || text.IndexOf('<') >= 0) ? InlineHtml.Parse(text) : null;
@@ -1370,15 +2753,14 @@ internal static partial class MarkdownLivePreview {
             for (int p = text.Length - 1; p >= 0; p--)
                 nextPipe[p] = isPipe[p] ? p : nextPipe[p + 1];
         }
-        int[] opens = info != null ? new int[] { -1, -1, -1, -1, -1, -1 } : null;
-        string[] tokens = info != null ? new string[] { "**", "__", "*", "_", "~~", "==" } : null;
-        Style[] styles = info != null ? new Style[] { Style.Bold, Style.Bold, Style.Italic, Style.Italic, Style.Strike, Style.Highlight } : null;
-        int linkResume = -1, linkSkip = -1;
-        int[] linkOpens = null;
+        bool trackStyles = info != null || inlineTokens != null;
+        InlineDelimiters delimiters = null;
+        int linkStart = -1, linkResume = -1, linkSkip = -1, lastCodeEnd = -1;
+        HashSet<int> matchedHtmlCloses = null;
         for (int i = start; i < text.Length && (info == null || info.Styles.Count < MaxSpans) && budget > 0; ) {
             if (linkResume >= 0 && i >= linkResume) {
-                if (linkOpens != null && opens != null) { Array.Copy(linkOpens, opens, opens.Length); linkOpens = null; }
-                i = linkSkip; linkResume = -1; linkSkip = -1;
+                if (delimiters != null) delimiters.DiscardFrom(linkStart);
+                i = linkSkip; linkStart = linkResume = linkSkip = -1;
                 continue;
             }
             if (queryIndex >= 0 && linkResume < 0 && i > queryIndex) return false;
@@ -1392,11 +2774,11 @@ internal static partial class MarkdownLivePreview {
                 i += Math.Min(2, text.Length - i);
                 continue;
             }
-            if (info != null && c == '&') {
+            if (trackStyles && c == '&') {
                 int semicolon = text.IndexOf(';', i + 1, Math.Min(10, text.Length - i - 1));
                 string decoded = semicolon > i + 1 ? DecodeEntity(text.Substring(i, semicolon + 1 - i)) : null;
                 if (decoded != null) {
-                    info.Replacements.Add(new Replacement { Start = i, Length = semicolon + 1 - i, Kind = ReplacementKind.Glyph, Label = decoded });
+                    if (info != null) info.Replacements.Add(new Replacement { Start = i, Length = semicolon + 1 - i, Kind = ReplacementKind.Glyph, Label = decoded });
                     i = semicolon + 1;
                     continue;
                 }
@@ -1411,10 +2793,13 @@ internal static partial class MarkdownLivePreview {
                         codeRanges.Add(lineOffset + (includeMarkers ? i : i + run));
                         codeRanges.Add(lineOffset + (includeMarkers ? close + run : close));
                     }
+                    bool padded = (info != null || inlineTokens != null) && close - i - run >= 2 &&
+                        text[i + run] == ' ' && text[close - 1] == ' ' && !OnlySpaces(text, i + run, close);
+                    if (inlineTokens != null) inlineTokens.Add(new InlineToken(InlineTokenKind.Code, i, close + run, i + run + (padded ? 1 : 0), close - (padded ? 1 : 0), delimiterLength: run));
                     if (info != null) {
                         info.Hide(i, run);
                         info.Hide(close, run);
-                        if (close - i - run >= 2 && text[i + run] == ' ' && text[close - 1] == ' ' && !OnlySpaces(text, i + run, close)) {
+                        if (padded) {
                             info.Hide(i + run, 1);
                             info.Hide(close - 1, 1);
                         }
@@ -1430,6 +2815,7 @@ internal static partial class MarkdownLivePreview {
                         }
                         info.AddStyle(i + run, close - i - run, Style.Code, null);
                     }
+                    lastCodeEnd = close + run;
                     i = close + run;
                     continue;
                 }
@@ -1441,6 +2827,7 @@ internal static partial class MarkdownLivePreview {
                 int mathClose = MathRender.InlineEnd(text, i, ref budget);
                 if (mathClose > i + 1 && table && nextPipe[i + 1] < mathClose) mathClose = -1;
                 if (mathClose > i + 1 && !(linkResume >= 0 && mathClose >= linkResume)) {
+                    if (inlineTokens != null) inlineTokens.Add(new InlineToken(InlineTokenKind.Math, i, mathClose + 1, i + 1, mathClose));
                     if (info != null) {
                         string mathSource = text.Substring(i + 1, mathClose - i - 1);
                         if (info.Table && mathSource.IndexOf("\\|", StringComparison.Ordinal) >= 0) mathSource = mathSource.Replace("\\|", "|");
@@ -1455,32 +2842,50 @@ internal static partial class MarkdownLivePreview {
                 continue;
             }
             if (c == '!' && Matches(text, i, "![")) {
-                int labelEnd = Find(text, "]", i + 2, ref budget);
-                int middle = labelEnd >= 0 && Matches(text, labelEnd, "](") ? labelEnd : -1;
-                int close = middle < 0 ? -1 : ImageEnd(text, middle + 2, ref budget);
-                if (close >= 0 && !(table && nextPipe[i + 2] < close)) {
-                    if (images != null) {
+                int labelEnd = LinkLabelEnd(text, i + 1, ref budget);
+                int targetStart = -1, targetEnd = -1, close = -1;
+                string destination = null, id = null;
+                if (labelEnd >= 0 && Matches(text, labelEnd, "](")) {
+                    targetStart = labelEnd + 2;
+                    targetEnd = close = ImageEnd(text, targetStart, ref budget);
+                } else {
+                    int referenceClose, referenceStart;
+                    int limit = linkResume >= 0 ? linkResume : text.Length;
+                    if (table) limit = Math.Min(limit, nextPipe[i + 2]);
+                    if (TryInlineReference(text, i + 2, labelEnd, limit, table, session, references, referenceLookup,
+                        conservativeReferences, false, ref budget, out referenceClose, out referenceStart, out id, out destination)) close = referenceClose;
+                }
+                if (close >= 0 && (linkResume < 0 || close < linkResume) && !(table && nextPipe[i + 2] < close)) {
+                    if (inlineTokens != null) inlineTokens.Add(new InlineToken(InlineTokenKind.Image, i, close + 1, i + 2, labelEnd, targetStart, targetEnd, destination: destination));
+                    if (targetStart >= 0 && (images != null || info != null)) {
+                        destination = ImageSource(text.Substring(targetStart, targetEnd - targetStart));
+                        if (table) destination = UnescapeTablePipes(destination);
+                    }
+                    if (images != null && targetStart >= 0) {
                         int destOffset, destLength;
                         bool angle;
-                        ImageDestinationSpan(text, middle + 2, close, out destOffset, out destLength, out angle);
-                        if (destLength > 0) {
-                            string src = ImageSource(text.Substring(middle + 2, close - middle - 2));
-                            if (table) src = UnescapeTablePipes(src);
-                            images.Add(new InlineImageSpan {
-                                Offset = lineOffset + destOffset,
-                                Length = destLength,
-                                Angle = angle,
-                                Source = src
-                            });
+                        ImageDestinationSpan(text, targetStart, targetEnd, out destOffset, out destLength, out angle);
+                        if (destLength > 0) images.Add(new InlineImageSpan {
+                            Offset = lineOffset + destOffset,
+                            Length = destLength,
+                            Angle = angle,
+                            Source = destination
+                        });
+                    }
+                    if (images != null && targetStart < 0 && id != null) {
+                        var imageReferences = references as ImageReferenceTable;
+                        InlineImageSpan span;
+                        if (imageReferences != null && imageReferences.Spans.TryGetValue(id, out span)) {
+                            images.Add(span);
+                            imageReferences.Spans.Remove(id);
                         }
                     }
                     if (info != null) {
-                        string alt = text.Substring(i + 2, middle - i - 2);
-                        string src = ImageSource(text.Substring(middle + 2, close - middle - 2));
-                        if (info.Table) { alt = UnescapeTablePipes(alt); src = UnescapeTablePipes(src); }
+                        string alt = text.Substring(i + 2, labelEnd - i - 2);
+                        if (table) alt = UnescapeTablePipes(alt);
                         info.Replacements.Add(new Replacement {
                             Start = i, Length = close + 1 - i, Kind = ReplacementKind.Image,
-                            Label = alt, Source = src
+                            Label = alt, Source = destination
                         });
                     }
                     i = close + 1;
@@ -1490,6 +2895,7 @@ internal static partial class MarkdownLivePreview {
             if (c == '[' && i + 2 < text.Length && text[i + 1] == '^' && linkResume < 0) {
                 int note = Find(text, "]", i + 2, ref budget);
                 if (note > i + 2 && (note + 1 >= text.Length || text[note + 1] != ':') && !(table && nextPipe[i + 2] < note)) {
+                    if (inlineTokens != null) inlineTokens.Add(new InlineToken(InlineTokenKind.Footnote, i, note + 1, i + 2, note));
                     if (info != null) {
                         info.Hide(i, 2);
                         info.Hide(note, 1);
@@ -1501,30 +2907,30 @@ internal static partial class MarkdownLivePreview {
                     continue;
                 }
             }
-            if (c == '[' && (i == 0 || text[i - 1] != '!') && linkResume < 0) {
+            if (c == '[' && linkResume < 0 && !IsImageBang(text, i)) {
                 int labelEnd = LinkLabelEnd(text, i, ref budget);
-                if (labelEnd > i + 1 && labelEnd + 1 < text.Length && text[labelEnd + 1] == '[') {
-                    int idEnd = Find(text, "]", labelEnd + 2, ref budget);
-                    if (idEnd >= 0 && !(table && nextPipe[i + 1] < idEnd)) {
-                        if (info != null) {
-                            info.Hide(i, 1);
-                            info.Hide(labelEnd, idEnd + 1 - labelEnd);
-                            info.AddStyle(i + 1, labelEnd - i - 1, Style.Link, null);
-                            string id = text.Substring(labelEnd + 2, idEnd - labelEnd - 2).Trim();
-                            if (id.Length == 0) id = text.Substring(i + 1, labelEnd - i - 1);
-                            if (info.Table) id = UnescapeTablePipes(id);
-                            if (info.Links == null) info.Links = new List<LinkPart>();
-                            info.Links.Add(new LinkPart { Start = i, Length = idEnd + 1 - i, Url = "ref:" + id });
-                            linkOpens = (int[])opens.Clone();
-                        }
-                        linkResume = labelEnd; linkSkip = idEnd + 1;
-                        i++;
-                        continue;
+                int referenceClose, referenceStart;
+                string id, destination;
+                if (labelEnd > i + 1 && TryInlineReference(text, i + 1, labelEnd, table ? nextPipe[i + 1] : text.Length,
+                    table, session, references, referenceLookup, conservativeReferences, protectUnknownReferences, ref budget,
+                    out referenceClose, out referenceStart, out id, out destination)) {
+                    if (inlineTokens != null) inlineTokens.Add(new InlineToken(InlineTokenKind.Reference, i, referenceClose + 1, i + 1, labelEnd,
+                        referenceStart, referenceStart < 0 ? -1 : referenceClose, destination: destination));
+                    if (info != null) {
+                        info.Hide(i, 1);
+                        info.Hide(labelEnd, referenceClose + 1 - labelEnd);
+                        info.AddStyle(i + 1, labelEnd - i - 1, Style.Link, null);
+                        if (info.Links == null) info.Links = new List<LinkPart>();
+                        info.Links.Add(new LinkPart { Start = i, Length = referenceClose + 1 - i, Url = "ref:" + id });
                     }
+                    linkStart = i + 1; linkResume = labelEnd; linkSkip = referenceClose + 1;
+                    i++;
+                    continue;
                 }
                 int middle = labelEnd > i + 1 && Matches(text, labelEnd, "](") ? labelEnd : -1;
                 int close = middle < 0 ? -1 : ImageEnd(text, middle + 2, ref budget);
                 if (close >= 0 && !(table && nextPipe[i + 1] < close)) {
+                    if (inlineTokens != null) inlineTokens.Add(new InlineToken(InlineTokenKind.Link, i, close + 1, i + 1, middle, middle + 2, close));
                     if (info != null) {
                         info.Hide(i, 1);
                         info.Hide(middle, close + 1 - middle);
@@ -1533,64 +2939,46 @@ internal static partial class MarkdownLivePreview {
                         string url = ImageSource(text.Substring(middle + 2, close - middle - 2));
                         if (info.Table) url = UnescapeTablePipes(url);
                         info.Links.Add(new LinkPart { Start = i, Length = close + 1 - i, Url = url });
-                        linkOpens = (int[])opens.Clone();
                     }
-                    linkResume = middle; linkSkip = close + 1;
+                    linkStart = i + 1; linkResume = middle; linkSkip = close + 1;
                     i++;
                     continue;
                 }
-                if (labelEnd > i + 1 &&
-                    (labelEnd + 1 >= text.Length || text[labelEnd + 1] != '(' && text[labelEnd + 1] != '[')) {
-                    if (session != null && !(table && nextPipe[i + 1] < labelEnd)) {
-                        string shortcut = ReferenceLabel(text.Substring(i + 1, labelEnd - i - 1));
-                        if (table) shortcut = UnescapeTablePipes(shortcut);
-                        if (shortcut.Length > 0 && session.ReferenceLabelDefined(shortcut)) {
-                            if (info != null) {
-                                info.Hide(i, 1);
-                                info.Hide(labelEnd, 1);
-                                info.AddStyle(i + 1, labelEnd - i - 1, Style.Link, null);
-                                if (info.Links == null) info.Links = new List<LinkPart>();
-                                info.Links.Add(new LinkPart { Start = i, Length = labelEnd + 1 - i, Url = "ref:" + shortcut });
-                                linkOpens = (int[])opens.Clone();
-                            }
-                            linkResume = labelEnd; linkSkip = labelEnd + 1;
-                            i++;
-                            continue;
-                        }
-                    }
-                }
             }
             if (c == '<') {
-                InlineHtml.Tag tag;
-                if (html != null && html.TryGetValue(i, out tag) && (linkResume < 0 || tag.CloseEnd <= linkResume) && !(table && nextPipe[i] < tag.CloseEnd)) {
+                InlineHtml.Tag tag, pictureImage = null;
+                if (html != null && html.TryGetValue(i, out tag) && (linkResume < 0 || tag.CloseEnd <= linkResume) &&
+                    !(table && nextPipe[i] < tag.CloseEnd) && (tag.Name != "picture" || (pictureImage = InlineHtml.PictureImage(html, tag)) != null)) {
+                    if (inlineTokens != null) {
+                        inlineTokens.Add(new InlineToken(InlineTokenKind.Html, i, tag.CloseEnd, tag.End, tag.CloseStart, tag: tag));
+                        if (tag.CloseEnd > tag.End) {
+                            if (matchedHtmlCloses == null) matchedHtmlCloses = new HashSet<int>();
+                            matchedHtmlCloses.Add(tag.CloseStart);
+                        }
+                    }
                     if (tag.Name == "span" || tag.Name == "font") {
                         if (info != null) {
-                            string rawTag = text.Substring(i, tag.End - i);
+                            string rawTag = InlineHtml.StyleSource(text, tag);
                             Brush color = SpanColor(rawTag); double em;
                             double size = SpanSize(rawTag, out em);
-                            if (tag.Name == "font" || color != null || size > 0 || em > 0) {
-                                info.Hide(i, tag.End - i); info.Hide(tag.CloseStart, tag.CloseEnd - tag.CloseStart);
+                            info.Hide(i, tag.End - i); info.Hide(tag.CloseStart, tag.CloseEnd - tag.CloseStart);
+                            if (color != null || size > 0 || em > 0)
                                 info.AddStyle(tag.End, tag.CloseStart - tag.End, Style.None, color, size, em);
-                                i = tag.End; continue;
-                            }
-                        } else {
-                            i = tag.End; continue;
                         }
+                        i = tag.End; continue;
                     } else if (tag.Name == "img" || tag.Name == "picture") {
-                        InlineHtml.Tag image = tag.Name == "img" ? tag : InlineHtml.PictureImage(html, tag);
-                        if (image != null) {
-                            if (info != null) {
-                                string src = InlineHtml.Attribute(text, image, "src");
-                                string alt = InlineHtml.Attribute(text, image, "alt");
-                                if (info.Table) { src = UnescapeTablePipes(src); alt = UnescapeTablePipes(alt); }
-                                info.Replacements.Add(new Replacement {
-                                    Start = i, Length = tag.CloseEnd - i, Kind = ReplacementKind.Image,
-                                    Source = src, Label = alt,
-                                    ImageWidth = InlineHtml.Dimension(text, image, "width"), ImageHeight = InlineHtml.Dimension(text, image, "height")
-                                });
-                            }
-                            i = tag.CloseEnd; continue;
+                        InlineHtml.Tag image = pictureImage ?? tag;
+                        if (info != null) {
+                            string src = InlineHtml.Attribute(text, image, "src");
+                            string alt = InlineHtml.Attribute(text, image, "alt");
+                            if (info.Table) { src = UnescapeTablePipes(src); alt = UnescapeTablePipes(alt); }
+                            info.Replacements.Add(new Replacement {
+                                Start = i, Length = tag.CloseEnd - i, Kind = ReplacementKind.Image,
+                                Source = src, Label = alt,
+                                ImageWidth = InlineHtml.Dimension(text, image, "width"), ImageHeight = InlineHtml.Dimension(text, image, "height")
+                            });
                         }
+                        i = tag.CloseEnd; continue;
                     } else if (tag.Name == "br" || tag.Name == "wbr") {
                         if (info != null) {
                             info.Replacements.Add(new Replacement {
@@ -1629,7 +3017,7 @@ internal static partial class MarkdownLivePreview {
                                 }
                             }
                         }
-                        if (InlineHtml.Code(tag.Name)) {
+                        if (InlineHtml.Code(tag.Name) || tag.Name == "pre") {
                             if (codeRanges != null && includeHtmlCode) {
                                 codeRanges.Add(lineOffset + (includeMarkers ? i : tag.End));
                                 codeRanges.Add(lineOffset + (includeMarkers ? tag.CloseEnd : tag.CloseStart));
@@ -1652,23 +3040,31 @@ internal static partial class MarkdownLivePreview {
                     }
                 }
                 InlineHtml.Tag literal = InlineHtml.Read(text, i);
-                if (literal != null && !(table && nextPipe[i] < literal.End)) { i = literal.End; continue; }
+                if (literal != null && (linkResume < 0 || literal.End <= linkResume) && !(table && nextPipe[i] < literal.End)) {
+                    if (inlineTokens != null && (matchedHtmlCloses == null || !matchedHtmlCloses.Contains(i)))
+                        inlineTokens.Add(new InlineToken(InlineTokenKind.HtmlLiteral, i, literal.End, literal.End, literal.End, tag: literal));
+                    i = literal.End; continue;
+                }
                 int lineBreak = LineBreakEnd(text, i);
                 if (lineBreak > i) {
+                    if (inlineTokens != null) inlineTokens.Add(new InlineToken(InlineTokenKind.Html, i, lineBreak, lineBreak, lineBreak));
                     if (info != null) info.Replacements.Add(new Replacement { Start = i, Length = lineBreak - i, Kind = ReplacementKind.LineBreak });
                     i = lineBreak;
                     continue;
                 }
                 if (Matches(text, i, "<!--")) {
                     int comment = Find(text, "-->", i + 4, ref budget);
-                    if (comment >= 0 && !(table && nextPipe[i + 4] < comment)) {
+                    if (comment >= 0 && (linkResume < 0 || comment + 3 <= linkResume) &&
+                        text.IndexOf('\n', i + 4, comment - i - 4) < 0 && !(table && nextPipe[i + 4] < comment)) {
+                        if (inlineTokens != null) inlineTokens.Add(new InlineToken(InlineTokenKind.HtmlComment, i, comment + 3, i + 4, comment));
                         if (info != null) info.Hide(i, comment + 3 - i);
                         i = comment + 3;
                         continue;
                     }
                 }
                 int autolink = AutolinkEnd(text, i);
-                if (autolink > i && !(table && nextPipe[i + 1] < autolink - 1)) {
+                if (autolink > i && (linkResume < 0 || autolink <= linkResume) && !(table && nextPipe[i + 1] < autolink - 1)) {
+                    if (inlineTokens != null) inlineTokens.Add(new InlineToken(InlineTokenKind.Autolink, i, autolink, i + 1, autolink - 1, i + 1, autolink - 1));
                     if (info != null) {
                         string address = text.Substring(i + 1, autolink - i - 2);
                         if (info.Table) address = UnescapeTablePipes(address);
@@ -1683,14 +3079,14 @@ internal static partial class MarkdownLivePreview {
                     continue;
                 }
             }
-            if (info == null) {
+            if (!trackStyles) {
                 i++;
                 continue;
             }
             if (c == ':') {
                 int emojiEnd;
                 if (MarkdownPlainText.EmojiAt(text, i, out emojiEnd)) {
-                    info.Replacements.Add(new Replacement {
+                    if (info != null) info.Replacements.Add(new Replacement {
                         Start = i, Length = emojiEnd - i, Kind = ReplacementKind.Glyph,
                         Label = EmojiShortcodes.Lookup(text.Substring(i + 1, emojiEnd - i - 2)), Emoji = true
                     });
@@ -1698,114 +3094,142 @@ internal static partial class MarkdownLivePreview {
                     continue;
                 }
             }
-            if (info.Table && c == '|') {
-                for (int t = 0; t < opens.Length; t++) opens[t] = -1;
+            if (table && c == '|') {
+                if (delimiters != null) delimiters.DiscardFrom(start);
                 i++;
                 continue;
             }
-            int kind = -1;
-            for (int t = 0; t < tokens.Length; t++) if (Matches(text, i, tokens[t])) { kind = t; break; }
-            if (kind < 0) { i++; continue; }
-            int length = tokens[kind].Length;
-            if (c == '_' && i > 0 && i + length < text.Length && char.IsLetterOrDigit(text[i - 1]) && char.IsLetterOrDigit(text[i + length])) { i += length; continue; }
-            if (opens[kind] < 0) {
-                if (i + length < text.Length && !char.IsWhiteSpace(text[i + length])) opens[kind] = i;
-            } else if (i > opens[kind] + length && !char.IsWhiteSpace(text[i - 1])) {
-                int open = opens[kind];
-                info.Hide(open, length);
-                info.Hide(i, length);
-                info.AddStyle(open + length, i - open - length, styles[kind], null);
-                opens[kind] = -1;
-            }
-            i += length;
+            if (c == '*' || c == '_' || (c == '~' || c == '=') && i + 1 < text.Length && text[i + 1] == c) {
+                int codeLimit = linkResume >= 0 ? linkResume : text.Length;
+                if (table) codeLimit = Math.Min(codeLimit, nextPipe[i]);
+                i = ParseInlineDelimiter(text, i, linkStart >= 0 ? linkStart : start, lastCodeEnd, codeLimit, info, inlineTokens, ref delimiters, ref budget);
+            } else i++;
         }
         return false;
     }
 
-    // Extracts [offset, offset + length) and whether wrapped in '<...>' of an inline image
-    // destination span inside '(' .. ')' (`regionStart .. regionEnd`), matching ImageSource's rules.
-    static void ImageDestinationSpan(string text, int regionStart, int regionEnd, out int offset, out int length, out bool angle) {
-        offset = regionStart;
-        length = 0;
-        angle = false;
-        int left = regionStart;
-        while (left < regionEnd && char.IsWhiteSpace(text[left])) left++;
-        int right = regionEnd;
-        while (right > left && char.IsWhiteSpace(text[right - 1])) right--;
-        if (left >= right) return;
-        if (text[left] == '<') {
-            int gt = text.IndexOf('>', left + 1, right - left - 1);
-            if (gt > left) {
-                offset = left;
-                length = gt - left + 1;
-                angle = true;
-                return;
-            }
+    static int ParseInlineDelimiter(string text, int at, int floor, int lastCodeEnd, int codeLimit, LineInfo info, List<InlineToken> tokens,
+        ref InlineDelimiters delimiters, ref int budget) {
+        char marker = text[at];
+        bool emphasis = marker == '*' || marker == '_';
+        int group = marker == '*' ? 0 : marker == '_' ? 6 : marker == '~' ? 12 : 13;
+        int end = at + (emphasis ? 1 : 2);
+        bool canOpen, canClose;
+        if (emphasis) {
+            while (end < text.Length && text[end] == marker) end++;
+            EmphasisFlanks(text, floor, at, end, marker, lastCodeEnd, codeLimit, ref budget, out canOpen, out canClose);
+        } else {
+            canOpen = end < text.Length && !IsInlineFlankingWhitespace(text[end], true);
+            canClose = at > floor && !IsInlineFlankingWhitespace(text[at - 1], true);
         }
-        int title = -1;
-        for (int p = left; p + 1 < right; p++) {
-            if (text[p] == ' ' && text[p + 1] == '"') { title = p; break; }
-        }
-        if (title < 0) {
-            for (int p = left; p + 1 < right; p++) {
-                if (text[p] == ' ' && text[p + 1] == '\'') { title = p; break; }
-            }
-        }
-        if (title < 0 && right - left > 1 && text[right - 1] == ')') {
-            int depth = 0;
-            for (int p = right - 1; p >= left; p--) {
-                if (text[p] == ')') depth++;
-                else if (text[p] == '(') {
-                    depth--;
-                    if (depth == 0) {
-                        if (p > left && (text[p - 1] == ' ' || text[p - 1] == '\t')) title = p;
-                        break;
-                    }
+        int length = end - at;
+        budget -= length - 1;
+        if (canClose && delimiters != null) {
+            while (at < end && (info == null || info.Styles.Count < MaxSpans)) {
+                int width;
+                int open = delimiters.Match(at, floor, group, emphasis, canOpen, length, end - at, out width);
+                if (open < 0) break;
+                if (tokens != null) {
+                    InlineTokenKind kind = emphasis ? (width == 1 ? InlineTokenKind.Emphasis : InlineTokenKind.Strong) :
+                        marker == '~' ? InlineTokenKind.Strike : InlineTokenKind.Highlight;
+                    tokens.Add(new InlineToken(kind, open, at + width, open + width, at));
                 }
+                if (info != null) {
+                    Style style = emphasis ? (width == 1 ? Style.Italic : Style.Bold) : marker == '~' ? Style.Strike : Style.Highlight;
+                    info.Hide(open, width);
+                    info.Hide(at, width);
+                    info.AddStyle(open + width, at - open - width, style, null);
+                }
+                at += width;
             }
         }
-        if (title >= 0) {
-            right = title;
-            while (right > left && char.IsWhiteSpace(text[right - 1])) right--;
+        if (at < end && canOpen && (emphasis || delimiters == null || !delimiters.HasExtension(group, floor))) {
+            if (delimiters == null) delimiters = new InlineDelimiters();
+            delimiters.Push(at, end, group + (emphasis ? length % 3 + (canClose ? 3 : 0) : 0));
         }
-        offset = left;
-        length = Math.Max(0, right - left);
+        return end;
     }
 
-    // All inline image links ![alt](target) outside front matter, code fences, multiline math/HTML
-    // tables, <pre> blocks, backtick code spans, and inline HTML <code>/<pre> tags, tokenized by
-    // ParseInlineCore on the shared block walk. Cost: O(document) first call, O(lines) reusing cache.
+    static int EmphasisSide(string text, int index) {
+        char c = text[index];
+        if (c < 128) {
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f') return 1;
+            return (c >= '!' && c <= '/') || (c >= ':' && c <= '@') ||
+                (c >= '[' && c <= '`') || (c >= '{' && c <= '~') ? 2 : 0;
+        }
+        if (c == '﷐' || (c >= '' && c <= '')) return 2;
+        if (char.IsLowSurrogate(c) && index > 0 && char.IsHighSurrogate(text[index - 1])) index--;
+        UnicodeCategory category = CharUnicodeInfo.GetUnicodeCategory(text, index);
+        if (category == UnicodeCategory.SpaceSeparator) return 1;
+        if ((int)category >= (int)UnicodeCategory.ConnectorPunctuation && (int)category <= (int)UnicodeCategory.OtherSymbol) return 2;
+        int code = char.IsHighSurrogate(text[index]) && index + 1 < text.Length && char.IsLowSurrogate(text[index + 1]) ? char.ConvertToUtf32(text[index], text[index + 1]) : text[index];
+        return IsCjkLetter(code) ? 3 : 0;
+    }
+
+    static bool IsCjkLetter(int code) {
+        return (code >= 0x1100 && code <= 0x11FF) || (code >= 0x3040 && code <= 0x30FF) || (code >= 0x3130 && code <= 0x318F) ||
+            (code >= 0x3400 && code <= 0x4DBF) || (code >= 0x4E00 && code <= 0x9FFF) || (code >= 0xA960 && code <= 0xA97F) ||
+            (code >= 0xAC00 && code <= 0xD7FF) || (code >= 0xF900 && code <= 0xFAFF) || (code >= 0xFF66 && code <= 0xFF9F) ||
+            (code >= 0x20000 && code <= 0x3FFFF);
+    }
+
+    static void EmphasisFlanks(string text, int floor, int start, int end, char marker, int lastCodeEnd, int codeLimit, ref int budget, out bool canOpen, out bool canClose) {
+        int before = start <= floor ? 1 : (start == lastCodeEnd ? 0 : EmphasisSide(text, start - 1));
+        int after = end >= text.Length ? 1 : EmphasisSide(text, end);
+        if (after == 2 && before == 0 && text[end] == '`' && end < codeLimit) {
+            int codeRun, codeClose;
+            if (MatchCodeSpan(text, end, codeLimit, ref budget, out codeRun, out codeClose)) after = 0;
+        }
+        bool left = after != 1 && (after != 2 || before != 0);
+        bool right = before != 1 && (before != 2 || after != 0);
+        canOpen = left && (marker != '_' || !right || before == 2);
+        canClose = right && (marker != '_' || !left || after == 2);    }
+
+    internal static bool IsInlineFlankingWhitespace(char c, bool includeLineSeparators = false) {
+        return char.IsWhiteSpace(c) && (includeLineSeparators ||
+            (c != '\r' && c != '\n' && c != '\v' && c != '\f' && c != '\u0085' && c != '\u2028' && c != '\u2029'));
+    }
+
+    static void ImageDestinationSpan(string text, int regionStart, int regionEnd, out int offset, out int length, out bool angle) {
+        MarkdownLivePreview.ImageDestinationRange(text, regionStart, regionEnd, out offset, out length, out angle);
+    }
+
     internal static List<InlineImageSpan> ImageSpans(TextDocument document) {
         var images = new List<InlineImageSpan>();
         if (document == null || document.TextLength == 0) return images;
-        Session session = AttachedSession(document);
-        int cachedFm;
-        BlockCache attached = AttachedBlocks(document, out cachedFm);
-        DetachedBlockCache detached = attached == null ? DetachedBlocks(document) : null;
-        int frontMatter = attached != null && cachedFm >= 0 ? cachedFm : (detached != null ? detached.EnsureFrontMatter() : EffectiveFrontMatterEnd(document));
-        int lineCount = document.LineCount;
-        for (int n = frontMatter + 1; n <= lineCount; n++) {
-            DocumentLine line = document.GetLineByNumber(n);
-            if (line.Length > ParseLimit) continue;
-            BlockState before, after;
-            if (attached != null) {
-                before = attached.Before(n);
-                after = attached.After(n);
-            } else if (detached != null) {
-                if (!detached.TryEnsure(n, int.MaxValue, out before, out after)) break;
-            } else {
-                break;
-            }
-            string text = ShortText(document, line);
-            if (ClassifyLineBlock(document, line, ref text, frontMatter, before, after) != LineBlockKind.None) continue;
-            if (text.IndexOf("![", StringComparison.Ordinal) < 0) continue;
-            ParseInlineCore(null, text, 0, after.Table, session, null, line.Offset, false, false, -1, images);
-        }
+        var referenceImages = new ImageReferenceTable();
+        var candidates = new List<StreamBlockLine>();
+        WalkBlocks(document.CreateSnapshot(), CancellationToken.None, delegate(StreamBlockLine line) {
+            if (line.Block.Kind != LineBlockKind.None || line.Text == null || line.Length > ParseLimit) return;
+            if (!referenceImages.CollectImageDefinition(line) && line.Text.IndexOf("![", StringComparison.Ordinal) >= 0) candidates.Add(line);
+        });
+        foreach (var line in candidates)
+            ParseInlineCore(null, line.Text, 0, line.Block.InTable, null, null, line.Offset, false, false, -1, images, references: referenceImages);
         return images;
     }
 
-    // Emits sorted, non-overlapping code-span / inline-HTML-code offsets relative to `lineOffset` on one line.
-    // includeMarkers=true emits [openStart, closeEnd); includeMarkers=false emits content [openEnd, closeStart).
+    sealed class ImageReferenceTable : ReferenceTable {
+        internal readonly Dictionary<string, InlineImageSpan> Spans = new Dictionary<string, InlineImageSpan>(StringComparer.OrdinalIgnoreCase);
+
+        internal bool CollectImageDefinition(StreamBlockLine line) {
+            if (!CanDefine(line.Block)) return false;
+            string text = line.Text;
+            bool note; int idStart, idEnd, colon, bodyStart, end;
+            MarkdownPlainText.TargetRange target;
+            if (!MarkdownPlainText.DefinitionAt(text, MarkdownPlainText.DefinitionStart(text), out note, out idStart, out idEnd,
+                out colon, out bodyStart, out end, out target) || note) return false;
+            string id = LinkId(text.Substring(idStart, idEnd - idStart));
+            if (Links.ContainsKey(id)) return true;
+            int start = target.DestinationStart - (target.Angle ? 1 : 0);
+            AddLink(id, text.Substring(start, end - start));
+            if (target.DestinationEnd > target.DestinationStart) Spans.Add(id, new InlineImageSpan {
+                Offset = line.Offset + start, Length = end - start, Angle = target.Angle,
+                Source = text.Substring(target.DestinationStart, target.DestinationEnd - target.DestinationStart)
+            });
+            return true;
+        }
+    }
+
     static void CollectLineCodeSpans(string text, int lineOffset, bool table, bool includeMarkers, bool includeHtmlCode, Session session, List<int> ranges) {
         if (String.IsNullOrEmpty(text)) return;
         if (text.IndexOf('`') < 0 && (!includeHtmlCode || text.IndexOf('<') < 0)) return;
@@ -1822,10 +3246,6 @@ internal static partial class MarkdownLivePreview {
         ranges.Add(end);
     }
 
-    // Sorted, non-overlapping [start, end) pairs of Markdown regions where the renderer skips inline
-    // links/images: YAML front matter, fenced code blocks, multiline math/HTML tables, multiline and
-    // single-line <pre> blocks, inline code spans and inline HTML code tags (respecting link labels
-    // and table cell pipes).
     internal static List<int> CodeRanges(TextDocument document) {
         var ranges = new List<int>();
         if (document == null || document.TextLength == 0) return ranges;
@@ -1863,25 +3283,14 @@ internal static partial class MarkdownLivePreview {
         return ranges;
     }
 
-    // Returns block state at `line` without resolving fence closers.
-    // Cost: O(1) amortized when an attached live session's BlockCache covers `line` (or incremental from the
-    // dirty line after an edit); on a detached document, bounded O(min(line, KeystrokeBlockScanLimit)) via StepBlock.
-    // If the bound is hit, StateKnown is false and Fence is FenceStatus.Unknown.
     internal static LineBlockInfo BlockAt(TextDocument document, DocumentLine line) {
         return BlockAtCore(document, line, -1, false, false, KeystrokeBlockScanLimit);
     }
 
-    // Returns block state at `line`, optionally resolving fence pairs and table extents up to `maxScanLines` lines.
-    // Cost: upward state uses attached BlockCache when available or walks at most `limit` detached lines via StepBlock;
-    // when includePair is true, downward closer/table-end scan walks at most `limit` lines (O(1) cached per version on
-    // attached BlockCache for tables; zero string allocations on fences). Non-positive maxScanLines clamps to
-    // KeystrokeBlockScanLimit. On bound exhaustion, Fence/Table report Unknown explicitly.
     internal static LineBlockInfo BlockAt(TextDocument document, DocumentLine line, bool includePair, int maxScanLines) {
         return BlockAtCore(document, line, -1, includePair, false, maxScanLines);
     }
 
-    // Convenience wrapper resolving the fenced block enclosing or delimited by `line`.
-    // Cost: same bounded BlockAt(document, line, true, maxScanLines).
     internal static FenceStatus TryFencePair(TextDocument document, DocumentLine line, int maxScanLines, out DocumentLine opener, out char fenceChar, out int fenceLength, out DocumentLine closer) {
         LineBlockInfo info = BlockAtCore(document, line, -1, true, true, maxScanLines);
         opener = info.FenceOpener;
@@ -1891,14 +3300,132 @@ internal static partial class MarkdownLivePreview {
         return info.Fence;
     }
 
-    // Resolves container/fence state (FrontMatter, Math, Fence, HtmlTable, HtmlPre) at `line` using StepBlockCore
-    // with containersOnly = true (zero per-line string allocations on non-container lines when detached, or O(1) via
-    // attached BlockCache). Bound exhaustion returns StateKnown = false and Fence/Table = Unknown.
+    internal static bool TryVerbatimBlockExtent(TextDocument doc, DocumentLine line, int maxScanLines, out int firstLine, out int lastLine, out bool unknown) {
+        bool atomic;
+        return TryVerbatimBlockExtent(doc, line, maxScanLines, out firstLine, out lastLine, out unknown, out atomic);
+    }
+
+    internal static bool TryVerbatimBlockExtent(TextDocument doc, DocumentLine line, int maxScanLines, out int firstLine, out int lastLine, out bool unknown, out bool atomic) {
+        firstLine = lastLine = 0;
+        unknown = atomic = false;
+        if (doc == null || line == null) return false;
+        int limit = maxScanLines > 0 ? maxScanLines : KeystrokeBlockScanLimit;
+        LineBlockInfo block = BlockAtCore(doc, line, -1, false, false, limit);
+        if (!block.StateKnown) { unknown = true; return false; }
+        int number = line.LineNumber;
+        int first = number, last = number;
+        if (HasDetailsContainer(block.Before) || HasDetailsContainer(block.After)) {
+            if (!TryHtmlDetailsExtent(doc, line, block, limit, out first, out last)) {
+                unknown = true; return false;
+            }
+            atomic = true;
+        } else if (block.InFrontMatter) {
+            first = 1;
+            last = EffectiveFrontMatterEnd(doc);
+        } else if (block.InFence) {
+            if (block.FenceOpener == null) { unknown = true; return false; }
+            first = block.FenceOpener.LineNumber;
+            if (!block.IsFenceCloser) {
+                int remaining = limit - (number - first + 1);
+                DocumentLine opener, closer;
+                char marker;
+                int length;
+                if (remaining <= 0 || TryFencePair(doc, line, remaining, out opener, out marker, out length, out closer) != FenceStatus.Closed || closer == null) {
+                    unknown = true; return false;
+                }
+                last = closer.LineNumber;
+            }
+        } else if (block.InMath && (block.Before.Math > 0 || block.After.Math > 0)) {
+            DocumentLine opener = block.Before.Math > 0 ? block.Before.MathStart : block.After.MathStart;
+            if (opener == null) { unknown = true; return false; }
+            first = opener.LineNumber;
+            last = number + block.After.Math;
+        } else if (block.InHtmlTable && (block.Before.HtmlTable > 0 || block.After.HtmlTable > 0)) {
+            DocumentLine opener = block.Before.HtmlTable > 0 ? block.Before.HtmlTableStart : block.After.HtmlTableStart;
+            if (opener == null) { unknown = true; return false; }
+            first = opener.LineNumber;
+            last = number + block.After.HtmlTable;
+        } else if (IsHtmlPre(block.Before) || IsHtmlPre(block.After)) {
+            if (!TryHtmlPreExtent(doc, line, block, Math.Min(limit, HtmlLineLimit + 1), out first, out last)) {
+                unknown = true; return false;
+            }
+        } else if (!block.IsVerbatim) {
+            var source = new DocumentLineSource(doc, line);
+            char marker;
+            int length;
+            unknown = ReadMathOpenerAt(source, block.Before, out marker, out length) || HtmlTableOpenerAt(source, block.Before) != null;
+            return false;
+        } else {
+            atomic = true;
+        }
+        if (first > number || last < number || last > doc.LineCount || last - first >= limit) {
+            unknown = true; return false;
+        }
+        firstLine = first;
+        lastLine = last;
+        return true;
+    }
+
+    internal static bool HasDetailsContainer(BlockState state) {
+        return HtmlHas(state, HtmlDetails);
+    }
+
+    static bool TryHtmlDetailsExtent(TextDocument doc, DocumentLine line, LineBlockInfo block, int limit, out int first, out int last) {
+        first = last = line.LineNumber;
+        int span = Math.Min(limit, HtmlLineLimit + 1);
+        DocumentLine start = line;
+        LineBlockInfo at = block;
+        while (HasDetailsContainer(at.Before)) {
+            start = start.PreviousLine;
+            if (start == null || line.LineNumber - start.LineNumber >= span) return false;
+            at = BlockAtCore(doc, start, -1, false, false, limit);
+            if (!at.StateKnown || !HasDetailsContainer(at.After)) return false;
+        }
+        if (start.Length > ParseLimit) return false;
+        first = start.LineNumber;
+        for (DocumentLine cur = start.NextLine; cur != null && cur.LineNumber - first < span; cur = cur.NextLine) {
+            if (cur.LineNumber - at.After.HtmlOriginLine() > HtmlLineLimit) return false;
+            at = BlockAtCore(doc, cur, -1, false, false, limit);
+            if (!at.StateKnown) return false;
+            bool remains = HasDetailsContainer(at.After);
+            if (!remains || (at.Before.HtmlDepth >= HtmlMaxLevels && !at.IsVerbatim)) {
+                int tagStart;
+                InlineHtml.Tag tag = cur.Length <= ParseLimit ? InlineHtml.BlockTagLine(ShortText(doc, cur), out tagStart) : null;
+                if (!remains) {
+                    last = cur.LineNumber;
+                    return tag != null && tag.Name == "details" && tag.Closing;
+                }
+                if (tag != null && tag.Name == "details" && !tag.Closing) return false;
+            }
+        }
+        return false;
+    }
+
+    static bool TryHtmlPreExtent(TextDocument doc, DocumentLine line, LineBlockInfo block, int limit, out int first, out int last) {
+        first = last = line.LineNumber;
+        DocumentLine start = line;
+        LineBlockInfo startBlock = block;
+        while (IsHtmlPre(startBlock.Before)) {
+            start = start.PreviousLine;
+            if (start == null || line.LineNumber - start.LineNumber >= limit) return false;
+            startBlock = BlockAtCore(doc, start, -1, false, false, limit);
+            if (!startBlock.StateKnown || !IsHtmlPre(startBlock.After)) return false;
+        }
+        first = start.LineNumber;
+        BlockState state = startBlock.After;
+        for (DocumentLine cur = start.NextLine; cur != null && cur.LineNumber - first < limit; cur = cur.NextLine) {
+            int number = cur.LineNumber;
+            if (number - state.HtmlOriginLine() > HtmlLineLimit) return false;
+            HtmlScanLine(ShortText(doc, cur), number, cur, ref state.HtmlDepth, ref state.HtmlKinds, ref state.HtmlOl, ref state.HtmlSince, ref state.HtmlStart);
+            if (!IsHtmlPre(state)) { last = number; return true; }
+        }
+        return false;
+    }
+
     internal static LineBlockInfo ContainerBlockAt(TextDocument document, DocumentLine line, int maxScanLines) {
         return BlockAtCore(document, line, -1, false, true, maxScanLines);
     }
 
-    // Called only when MathOpenAt or HtmlTableOpenAt matched; resolves whether the preceding paragraph run ended in a quote.
     static bool PreviousLineEndsInQuote(TextDocument document, DocumentLine openerLine, int frontMatter) {
         if (document == null || openerLine == null || openerLine.PreviousLine == null) return false;
         DocumentLine cur = openerLine.PreviousLine;
@@ -1925,18 +3452,10 @@ internal static partial class MarkdownLivePreview {
         return state.Quote > 0;
     }
 
-    // Resolves block state and full fence-aware GFM pipe-table extent [TableFirstLine, TableLastLine] at `line`.
-    // Cost: when an attached BlockCache is current, TableFirstLine is O(1) from TableStart and TableLastLine is
-    // cached per (Document.Version, TableStart) after one bounded forward walk (subsequent calls on the same
-    // version are O(1) with no call-site invalidation). When detached, bounded O(min(line + rows, 2 * limit))
-    // via StepBlockCore. Explicitly sets Table = TableExtentStatus.Unknown when a bound is hit.
     internal static LineBlockInfo TableExtentAt(TextDocument document, DocumentLine line, int maxScanLines) {
         return BlockAtCore(document, line, -1, true, false, maxScanLines);
     }
 
-    // Resolves the GFM pipe-table extent [firstLine, lastLine] owning `line` under the shared renderer rules.
-    // On TableExtentStatus.Unknown: firstLine/lastLine are 0 if upward detached scan hit the bound before reaching
-    // `line`, or firstLine > 0 and lastLine = last row scanned before downward bound exhaustion. Cost matches TableExtentAt.
     internal static TableExtentStatus TryTableExtent(TextDocument document, DocumentLine line, int maxScanLines, out int firstLine, out int lastLine) {
         LineBlockInfo info = BlockAtCore(document, line, -1, true, false, maxScanLines);
         firstLine = info.TableFirstLine;
@@ -1944,7 +3463,16 @@ internal static partial class MarkdownLivePreview {
         return info.Table;
     }
 
-    static LineBlockInfo BlockAtCore(TextDocument document, DocumentLine line, int frontMatterOverride, bool includePair, bool containersOnly, int maxScanLines) {
+    internal static LineBlockInfo StructuralBlockAt(TextDocument document, DocumentLine line) {
+        return BlockAtCore(document, line, -1, false, true, KeystrokeBlockScanLimit, true);
+    }
+
+    internal static void WarmDetachedBlocksThrough(TextDocument document, DocumentLine line) {
+        if (document == null || line == null || AttachedSession(document) != null) return;
+        DetachedBlocks(document).RequestWarmThrough(line.LineNumber);
+    }
+
+    static LineBlockInfo BlockAtCore(TextDocument document, DocumentLine line, int frontMatterOverride, bool includePair, bool containersOnly, int maxScanLines, bool warmDetached = false) {
         LineBlockInfo info = new LineBlockInfo();
         if (document == null || line == null) return info;
         int limit = maxScanLines > 0 ? maxScanLines : KeystrokeBlockScanLimit;
@@ -1959,7 +3487,8 @@ internal static partial class MarkdownLivePreview {
         BlockState after = new BlockState();
         string lineText = null;
         if (line.LineNumber <= floor) {
-            return BuildLineBlockInfo(new DocumentLineSource(document, line), ref lineText, floor, before, after);
+            info = BuildLineBlockInfo(new DocumentLineSource(document, line), ref lineText, floor, before, after);
+            return ResolveBlockClosure(document, line, floor, info, limit);
         }
         bool usedAttached = blocks != null && (frontMatterOverride < 0 || floor == cachedFm);
         bool usedDetached = !usedAttached && detached != null && (frontMatterOverride < 0 || floor == detachedFm);
@@ -1968,8 +3497,10 @@ internal static partial class MarkdownLivePreview {
             after = blocks.After(line.LineNumber);
         } else if (usedDetached) {
             if (!detached.TryEnsure(line.LineNumber, limit, out before, out after)) {
+                if (warmDetached) detached.RequestWarmThrough(line.LineNumber);
                 info.StateKnown = false;
                 info.Fence = FenceStatus.Unknown;
+                info.Closure = BlockClosure.Unknown;
                 info.Table = TableExtentStatus.Unknown;
                 return info;
             }
@@ -1977,6 +3508,7 @@ internal static partial class MarkdownLivePreview {
             if (line.LineNumber - floor > limit) {
                 info.StateKnown = false;
                 info.Fence = FenceStatus.Unknown;
+                info.Closure = BlockClosure.Unknown;
                 info.Table = TableExtentStatus.Unknown;
                 return info;
             }
@@ -2036,62 +3568,107 @@ internal static partial class MarkdownLivePreview {
             return info;
         }
 
-        if (!info.InFence || info.IsFenceCloser) return info;
-
-        // Inside an active fence, StepBlock transitions solely via StepFence until EOF or closing fence.
-        char curFence = info.FenceChar;
-        int curLength = info.FenceLength;
-        int fenceSteps = 0;
-        DocumentLine nextFence = line.NextLine;
-        while (nextFence != null && fenceSteps < limit) {
-            bool isCloser;
-            StepFence(document, nextFence, ref curFence, ref curLength, out isCloser);
-            if (isCloser) {
-                info.FenceCloser = nextFence;
-                info.Fence = FenceStatus.Closed;
+        if (usedAttached && info.InFence && !info.IsFenceCloser) {
+            DocumentLine fenceStart = info.IsFenceOpener ? line : info.Before.FenceStart;
+            DocumentLine closer;
+            if (fenceStart != null && blocks.TryGetFenceCloser(fenceStart, info.After.Fence, info.After.FenceLength, out closer)) {
+                info.FenceCloser = closer;
+                info.Fence = closer != null ? FenceStatus.Closed : FenceStatus.Unclosed;
+                info.Closure = closer != null ? BlockClosure.Closed : BlockClosure.Unclosed;
+                if (closer != null) info.CloserLine = closer.LineNumber;
                 return info;
             }
-            fenceSteps++;
-            nextFence = nextFence.NextLine;
         }
-        info.Fence = nextFence == null ? FenceStatus.Unclosed : FenceStatus.Unknown;
+
+        return ResolveBlockClosure(document, line, floor, info, limit);
+    }
+
+    static LineBlockInfo ResolveBlockClosure(TextDocument document, DocumentLine line, int front, LineBlockInfo info, int limit, bool outerHtml = false) {
+        int number = line.LineNumber;
+        if (info.InFrontMatter || (!outerHtml && (info.InMath || info.InHtmlTable || info.IsFenceCloser))) {
+            info.Closure = BlockClosure.Closed;
+            info.CloserLine = info.InFrontMatter ? front : number + (info.InMath ? info.After.Math : info.InHtmlTable ? info.After.HtmlTable : 0);
+            return info;
+        }
+        var source = new DocumentLineSource(document, line);
+        if (FrontMatterCandidate(source, front)) {
+            info.Closure = document.LineCount > Math.Min(200, limit) ? BlockClosure.Unknown : BlockClosure.Unclosed;
+            return info;
+        }
+        BlockState state = info.After;
+        bool followFence = !outerHtml && info.InFence;
+        int htmlDepth = outerHtml ? 1 : state.HtmlDepth;
+        if (!followFence) {
+            if (info.Before.HtmlDepth > state.HtmlDepth && (!outerHtml || state.HtmlDepth == 0)) {
+                info.Closure = number - info.Before.HtmlOriginLine() > HtmlLineLimit ? BlockClosure.Unknown : BlockClosure.Closed;
+                if (info.Closure == BlockClosure.Closed) info.CloserLine = number;
+                return info;
+            }
+            if (htmlDepth == 0) {
+                if (info.InHtmlPre) {
+                    info.Closure = BlockClosure.Closed;
+                    info.CloserLine = number;
+                } else info.Closure = LookaheadClosure(source, info.Before, limit, out info.CloserLine);
+                return info;
+            }
+        }
+        int steps = 0;
+        DocumentLine next = line.NextLine;
+        while (next != null && steps < limit) {
+            if (followFence) {
+                bool closes;
+                StepFence(document, next, ref state.Fence, ref state.FenceLength, out closes);
+                if (closes) {
+                    info.FenceCloser = next;
+                    info.Fence = FenceStatus.Closed;
+                    info.Closure = BlockClosure.Closed;
+                    info.CloserLine = next.LineNumber;
+                    return info;
+                }
+            } else {
+                if (next.LineNumber - state.HtmlOriginLine() > HtmlLineLimit) break;
+                bool sawHtmlTable;
+                string text;
+                state = StepBlock(document, next, state, front, out sawHtmlTable, out text);
+                if (state.HtmlDepth < htmlDepth) {
+                    info.Closure = BlockClosure.Closed;
+                    info.CloserLine = next.LineNumber;
+                    return info;
+                }
+            }
+            steps++;
+            next = next.NextLine;
+        }
+        info.Closure = next == null ? BlockClosure.Unclosed : BlockClosure.Unknown;
+        if (followFence) info.Fence = next == null ? FenceStatus.Unclosed : FenceStatus.Unknown;
         return info;
     }
 
-    // Uses BlockCache when an attached session exists for `document`, otherwise bounded StepBlockCore container walk.
     internal static bool IsInsideFence(TextDocument document, DocumentLine line, int frontMatter) {
         return BlockAtCore(document, line, frontMatter, false, true, CommandBlockScanLimit).InFence;
     }
 
-    // LineBlockInfo.IsVerbatim at `line` through the container walk (attached BlockCache O(1); detached,
-    // the bounded zero-alloc container walk). A state the bound could not reach counts as verbatim.
     internal static bool IsVerbatimLine(TextDocument document, DocumentLine line) {
         if (document == null || line == null) return false;
-        LineBlockInfo info = ContainerBlockAt(document, line, CommandBlockScanLimit);
-        return !info.StateKnown || info.IsVerbatim;
+        return StructuralBlockAt(document, line).BlocksStructuralEditing;
     }
 
-    // True when any of `lines` (consecutive, top-down) is verbatim, or the first line's state is unknown.
     internal static bool TouchesVerbatim(TextDocument document, List<DocumentLine> lines) {
         return VerbatimScan(document, lines, null);
     }
 
-    // The lines of `lines` (consecutive, top-down) that are not verbatim; empty when the first line's
-    // state is unknown. One container lookup for the first line, then one container step per line.
     internal static List<DocumentLine> NonVerbatimLines(TextDocument document, List<DocumentLine> lines) {
         List<DocumentLine> kept = new List<DocumentLine>();
         VerbatimScan(document, lines, kept);
         return kept;
     }
 
-    // kept == null stops at the first verbatim line. Returns whether a verbatim (or unknown) line was seen.
     static bool VerbatimScan(TextDocument document, List<DocumentLine> lines, List<DocumentLine> kept) {
         if (document == null || lines == null || lines.Count == 0) return false;
-        LineBlockInfo info = ContainerBlockAt(document, lines[0], CommandBlockScanLimit);
-        if (!info.StateKnown) return true;
-        bool seen = info.IsVerbatim;
+        LineBlockInfo info = StructuralBlockAt(document, lines[0]);
+        bool seen = info.BlocksStructuralEditing;
+        if (seen && (kept == null || !info.StateKnown)) return true;
         if (!seen && kept != null) kept.Add(lines[0]);
-        if (seen && kept == null) return true;
         int frontMatter = EffectiveFrontMatterEnd(document);
         BlockState cur = info.After;
         for (int i = 1; i < lines.Count; i++) {
@@ -2111,9 +3688,6 @@ internal static partial class MarkdownLivePreview {
         return seen;
     }
 
-    // The content of the fenced block `line` belongs to (its opening or closing fence line counts), as
-    // [start, end): from the line after the opening fence to the end of the line before the closing fence
-    // (or the document end for an unclosed fence). Uses BlockCache when attached, otherwise bounded StepBlockCore.
     internal static bool FencedBlockContent(TextDocument document, DocumentLine line, out int start, out int end) {
         start = end = -1;
         LineBlockInfo info = BlockAtCore(document, line, -1, true, true, CommandBlockScanLimit);
@@ -2127,9 +3701,6 @@ internal static partial class MarkdownLivePreview {
         return end >= start;
     }
 
-    // Pre-edit table-row classifier for Search Replace All and batch callers. Uses attached BlockCache
-    // when available, otherwise DetachedBlockCache, advancing at most once per line across all queries
-    // against the same pre-edit document version with no 100k line-number truncation.
     internal sealed class TableRowSnapshot {
         readonly TextDocument document;
         readonly BlockCache attached;
@@ -2181,7 +3752,6 @@ internal static partial class MarkdownLivePreview {
         return result;
     }
 
-    // True when `line` (outside front matter, math, HTML tables, and fences) is a recognized GFM table row.
     internal static bool IsTableLine(TextDocument document, DocumentLine line, int frontMatter) {
         if (document == null || line == null || line.LineNumber <= frontMatter || line.Length > ParseLimit) return false;
         int cachedFm;
@@ -2193,25 +3763,28 @@ internal static partial class MarkdownLivePreview {
             if (detached.TryEnsure(line.LineNumber, int.MaxValue, out before, out after)) return after.Table;
         }
         string lineText = ShortText(document, line);
-        if (!HasTablePipe(lineText)) return false;
+        if (!CanBePipeTableHeader(lineText) && !IsTableDelimiter(lineText)) return false;
         DocumentLine top = line;
         int steps = 0;
         while (top.PreviousLine != null && top.PreviousLine.LineNumber > frontMatter && steps < TableLookbackLimit) {
             DocumentLine prev = top.PreviousLine;
-            if (prev.Length > ParseLimit || !HasTablePipe(ShortText(document, prev))) break;
+            if (prev.Length > ParseLimit) break;
+            string previous = ShortText(document, prev);
+            if (!CanBePipeTableHeader(previous) && !IsTableDelimiter(previous)) break;
             top = prev;
             steps++;
         }
-        bool table = false;
+        bool table = false, header = false;
         for (DocumentLine cur = top; cur != null; cur = cur.NextLine) {
             string text = cur.LineNumber == line.LineNumber ? lineText : ShortText(document, cur);
-            table = IsTableRowState(document, cur, text, table);
+            bool next = IsTableRowState(document, cur, text, table, header);
+            header = next && !table;
+            table = next;
             if (cur.LineNumber == line.LineNumber) return table;
         }
         return false;
     }
 
-    // Bounds [from, to) of the table cell containing `column` using the renderer's TablePipes escape rule.
     internal static void TableCellRange(string text, int column, out int from, out int to) {
         from = 0;
         to = text == null ? 0 : text.Length;
@@ -2239,8 +3812,6 @@ internal static partial class MarkdownLivePreview {
         return false;
     }
 
-    // Classifies both offsets (caret or selection endpoints) in ONE walk using BlockCache if attached
-    // for the current document version, otherwise one single-pass StepBlock walk from frontMatter + 1.
     internal static void ClassifyCodeEndpoints(TextDocument document, int offsetA, int offsetB, out bool codeA, out bool codeB) {
         codeA = false;
         codeB = false;
@@ -2298,8 +3869,6 @@ internal static partial class MarkdownLivePreview {
         else codeB = EvaluateLineCodeAt(document, lineB, colB, textB, frontMatter, beforeB, afterB);
     }
 
-    // Insertion-point check for raw-view paste: front matter, fenced code blocks, multiline and
-    // single-line <pre> blocks, inline code spans, and inline HTML code tags.
     internal static bool IsCodeAt(TextDocument document, int offset) {
         bool codeA, codeB;
         ClassifyCodeEndpoints(document, offset, offset, out codeA, out codeB);

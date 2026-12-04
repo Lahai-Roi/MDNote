@@ -7,7 +7,7 @@ namespace MDNote {public partial class MainWindow {
 internal static int VerifyClipboard(string outDir){return ClipboardProbe.Run(outDir);}
 // #27 probe: copy -> paste through the real DataObject handlers. Only the live surface is
 // left: the basic view's clipboards were removed with the rich renderer.
-// Samples are generated text; nothing is read from the system clipboard or the disk.
+// Samples are generated text. Only RunNativeTextCopy uses the OS clipboard (VM only).
 static class ClipboardProbe {
     static StringBuilder report;
     static bool all;
@@ -19,7 +19,8 @@ static class ClipboardProbe {
         bool old=ProbeDefaults.Live;
         try{
             liveSource=Create();liveTarget=Create();
-            RunCases();RunWholeDocument();RunBlankLine();RunWord();RunRichEmphasis();RunPrecedence();RunParagraphGaps();RunReadableCopy();RunLiveTableCells();RunMergedTable();RunWordList();RunPasteEscapes();RunRawCopy();RunRectangle();RunCut();
+            RunCases();RunWholeDocument();RunBlankLine();RunWord();RunRichEmphasis();RunPrecedence();RunParagraphGaps();RunReadableCopy();RunLiveTableCells();RunMergedTable();RunWordList();RunPasteEscapes();RunRawCopy();RunRectangle();RunCut();RunDragMoveParity();
+            RunNativeTextCopy();
         }catch(Exception ex){all=false;report.Append("EXCEPTION: ").Append(ex.ToString()).Append('\n');}
         finally{
             CloseWindow(liveSource);CloseWindow(liveTarget);
@@ -44,6 +45,34 @@ static class ClipboardProbe {
     static void CloseWindow(MainWindow window){
         if(window==null)return;
         try{window.saved=window.text;window.savedTextMode=window.PlainText;window.Close();}catch(Exception){}
+    }
+    // VM only: the same native writer used by code-block and path Copy.
+    static void RunNativeTextCopy(){
+        var app=Application.Current;
+        app.MainWindow=liveSource;
+        const string sentinel="R4-01 before copy",expected="R4-01 코드 복사";
+        bool seeded=ClipboardRetry.TrySetText(sentinel);
+        CloseWindow(liveSource);
+        bool closed=new System.Windows.Interop.WindowInteropHelper(liveSource).Handle==IntPtr.Zero;
+        bool survivor=new System.Windows.Interop.WindowInteropHelper(liveTarget).Handle!=IntPtr.Zero;
+        Check("R4-01.native-copy-fixture",seeded&&closed&&survivor,"seeded="+seeded+", first closed="+closed+", second live="+survivor);
+        if(!seeded||!closed||!survivor)return;
+        liveSource=null;
+        liveTarget.CopyLiveCode(expected);
+        string actual;
+        bool copied=ClipboardRetry.TryGetText(out actual)&&actual==expected;
+        Check("R4-01.native-copy-after-first-close",copied,"second window's code text reached the clipboard="+copied);
+
+        bool reseeded=ClipboardRetry.TrySetText(sentinel);
+        CloseWindow(liveTarget);
+        bool noWindows=app.Windows.Count==0;
+        if(noWindows)liveTarget=null;
+        bool keptOnClose=ClipboardRetry.TryGetText(out actual)&&actual==sentinel;
+        Check("R4-01.no-owner-fixture",reseeded&&noWindows&&keptOnClose,"seeded="+reseeded+", no windows="+noWindows+", payload survived close="+keptOnClose);
+        if(!reseeded||!noWindows||!keptOnClose)return;
+        bool refused=!ClipboardRetry.TrySetText(expected);
+        bool kept=ClipboardRetry.TryGetText(out actual)&&actual==sentinel;
+        Check("R4-01.no-owner-preserves-clipboard",refused&&kept,"refused="+refused+", prior text unchanged="+kept);
     }
     static void SetLive(MainWindow window,string text){Use(true,delegate{window.SetText(text);LongLineBench.Idle();});}
     static DataObject LiveCopy(MainWindow window,int start,int length){
@@ -154,6 +183,83 @@ static class ClipboardProbe {
     // Y1: emphasis must not be emitted with whitespace inside its delimiters; Y2: a rich paste
     // inside an existing emphasis run of the same kind must not nest (and close) that pair.
     static void RunRichEmphasis(){
+        foreach(int count in new[]{2100,100005})foreach(bool fenced in new[]{false,true}){
+            var text=new StringBuilder();
+            if(fenced)text.Append("```text\n");
+            for(int i=0;i<count;i++)text.Append("line\n");
+            int start=text.Length;
+            text.Append("- alpha\n- beta");
+            var doc=new ICSharpCode.AvalonEdit.Document.TextDocument(text.ToString());
+            bool startsWithList;
+            string copied=MarkdownClipboard.LiveSelection(doc,start,doc.TextLength-start,false,out startsWithList);
+            Check("R22-04 list classification count="+count+" fenced="+fenced,
+                copied=="- alpha\n- beta"&&startsWithList==!fenced,Show(copied)+" list="+startsWithList);
+        }
+        var line=new DataObject();
+        line.SetData(DataFormats.UnicodeText,"copied\r\n");
+        line.SetData("MSDEVLineSelect",new MemoryStream(new byte[]{1}),false);
+        string whole=LivePasteInto(liveTarget,"alpha\nbeta","alpha\nbe".Length,line);
+        Check("R16-08 whole line inserts above caret line",whole=="alpha\ncopied\nbeta"&&
+            liveTarget.source.SelectionStart==liveTarget.source.Document.GetLineByNumber(3).Offset+2,Show(whole));
+        MainWindow txt=Create();
+        try{
+            txt.textMode=true;txt.SetText("alpha\nbeta");LongLineBench.Idle();txt.SetMode(true);LongLineBench.Idle();
+            txt.source.Select(txt.source.Document.GetLineByNumber(2).Offset+2,0);
+            txt.PasteData(line,false);txt.FlushDocumentChanges();LongLineBench.Idle();
+            string value=Canonical(txt.source.Text);
+            Check("R16-08 whole line also works in TXT",txt.PlainText&&value=="alpha\ncopied\nbeta"&&
+                txt.source.SelectionStart==txt.source.Document.GetLineByNumber(3).Offset+2,Show(value));
+            SetLive(liveSource,"**bold**");
+            DataObject boldCopy=LiveCopy(liveSource,0,8);
+            txt.SetText("head ");LongLineBench.Idle();txt.source.Select(5,0);
+            txt.PasteData(boldCopy,true);txt.FlushDocumentChanges();LongLineBench.Idle();
+            Check("R38-01 plain paste into TXT drops Markdown markers",Canonical(txt.source.Text)=="head bold",Show(Canonical(txt.source.Text)));
+            txt.SetText("head ");LongLineBench.Idle();txt.source.Select(5,0);
+            txt.PasteData(boldCopy,false);txt.FlushDocumentChanges();LongLineBench.Idle();
+            Check("R38-01 normal paste into TXT keeps Markdown source",Canonical(txt.source.Text)=="head **bold**",Show(Canonical(txt.source.Text)));
+            DataObject boldLine=LiveCopy(liveSource,0,8);
+            boldLine.SetData("MSDEVLineSelect",new MemoryStream(new byte[]{1}),false);
+            txt.SetText("alpha\nbeta");LongLineBench.Idle();txt.source.Select(txt.source.Document.GetLineByNumber(2).Offset+2,0);
+            txt.PasteData(boldLine,true);txt.FlushDocumentChanges();LongLineBench.Idle();
+            Check("R38-01 plain whole-line paste into TXT drops Markdown markers",Canonical(txt.source.Text)=="alpha\nbold\nbeta",Show(Canonical(txt.source.Text)));
+            txt.SetText("ab12cd\nab34cd");LongLineBench.Idle();
+            var txtArea=txt.source.TextArea;
+            txtArea.Selection=new ICSharpCode.AvalonEdit.Editing.RectangleSelection(txtArea,new ICSharpCode.AvalonEdit.TextViewPosition(1,3),new ICSharpCode.AvalonEdit.TextViewPosition(2,5));
+            LongLineBench.Idle();
+            txt.PasteData(boldCopy,true);txt.FlushDocumentChanges();LongLineBench.Idle();
+            Check("R38-01 plain rectangle paste into TXT drops Markdown markers",Canonical(txt.source.Text)=="abboldcd\nabboldcd",Show(Canonical(txt.source.Text)));
+            Use(true,delegate{
+                liveTarget.SetText("```text\n\n```");LongLineBench.Idle();
+                liveTarget.source.Select(liveTarget.source.Document.GetLineByNumber(2).Offset,0);
+                liveTarget.PasteData(boldCopy,true);liveTarget.FlushDocumentChanges();LongLineBench.Idle();
+                Check("R38-01 plain paste into fenced code drops Markdown markers",Canonical(liveTarget.source.Text)=="```text\nbold\n```",Show(Canonical(liveTarget.source.Text)));
+                liveTarget.SetText("```text\n\n```");LongLineBench.Idle();
+                liveTarget.source.Select(liveTarget.source.Document.GetLineByNumber(2).Offset,0);
+                liveTarget.PasteData(boldCopy,false);liveTarget.FlushDocumentChanges();LongLineBench.Idle();
+                Check("R38-01 normal paste into fenced code keeps Markdown source",Canonical(liveTarget.source.Text)=="```text\n**bold**\n```",Show(Canonical(liveTarget.source.Text)));
+                liveTarget.SetText("`a`");LongLineBench.Idle();
+                liveTarget.source.Select(2,0);
+                liveTarget.PasteData(boldCopy,true);liveTarget.FlushDocumentChanges();LongLineBench.Idle();
+                Check("R38-01 plain paste into inline code drops Markdown markers",Canonical(liveTarget.source.Text)=="`abold`",Show(Canonical(liveTarget.source.Text)));
+            });
+        }finally{CloseWindow(txt);}
+        var literal=new DataObject();
+        literal.SetData(DataFormats.UnicodeText,"a == b");
+        string highlight=LivePasteInto(liveTarget,"==check this==","==check ".Length,literal);
+        Check("R17-02 highlight survives single-line paste",highlight=="==check a \\=\\= bthis==",Show(highlight));
+        literal.SetData(DataFormats.UnicodeText,"foo</span>");
+        const string colorHead="<span style=\"color:red\">hello ";
+        string color=LivePasteInto(liveTarget,colorHead+"world</span>",colorHead.Length,literal);
+        Check("R17-02 pasted end tag does not close destination span",color==colorHead+"fooworld</span>",Show(color));
+        string draft=LivePasteInto(liveTarget,"release",7,RichHtml("<p><strong>(draft)</strong></p>","(draft)"));
+        Check("S18-06 adjacent pasted punctuation stays bold",draft=="release<strong>(draft)</strong>",Show(draft));
+        Use(true,delegate{
+            liveTarget.SetText("**alpha**");LongLineBench.Idle();
+            bool handled=liveTarget.PasteDropAt(RichHtml("<p><b>X</b></p>","X"),false,4);
+            liveTarget.FlushDocumentChanges();LongLineBench.Idle();
+            string dropped=Canonical(liveTarget.source.Text);
+            Check("R22-10 drop shares destination paste formatting",handled&&dropped=="**alXpha**",Show(dropped));
+        });
         string got=LivePasteAtEnd(liveTarget,RichHtml("<p><b>Word </b><span style=\"color:#C00000\">문서</span> 본문</p>","Word 문서 본문"));
         Check("rich.trailing-space",got=="**Word** <span style=\"color:#C00000\">문서</span> 본문","got="+Show(got));
         got=LivePasteAtEnd(liveTarget,RichHtml("<p>x<b> y </b>z</p>","x y z"));
@@ -167,13 +273,20 @@ static class ClipboardProbe {
         got=LivePasteInto(liveTarget,"**굵은글자**",4,RichHtml("<p><i>it</i></p>","it"));
         Check("rich.italic-inside-bold",got=="**굵은*it*글자**","got="+Show(got));
         got=LivePasteInto(liveTarget,"**굵은글자**",6,RichHtml("<p><i>it</i></p>","it"));
-        Check("rich.italic-at-bold-close-edge",got=="**굵은글자it**","got="+Show(got));
+        Check("rich.italic-at-bold-close-edge",got=="**굵은글자*it***","got="+Show(got));
         got=LivePasteInto(liveTarget,"*기울임글자* 끝",6,RichHtml("<p><i>it</i> x</p>","it x"));
         Check("rich.italic-inside-italic",got=="*기울임글자it x* 끝","got="+Show(got));
         got=LivePasteInto(liveTarget,"~~취소글자~~",5,RichHtml("<p><s>gone</s></p>","gone"));
         Check("rich.strike-inside-strike",got=="~~취소글gone자~~","got="+Show(got));
         got=LivePasteInto(liveTarget,"**굵은글자** 중간",6,RichRtf("{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Malgun Gothic;}}\\f0\\fs24 plain \\b bold\\b0{} text}","plain bold text"));
         Check("rich.rtf-inside-bold",got=="**굵은글자plain bold text** 중간","got="+Show(got));
+        var underlined=RichHtml("<p><u>X</u></p>","X");
+        got=LivePasteInto(liveTarget,"<ins>ab</ins>",6,underlined);
+        Check("rich.underline-inside-ins",got=="<ins>aXb</ins>","got="+Show(got));
+        got=LivePasteInto(liveTarget,"<u>ab</u>",4,underlined);
+        Check("rich.underline-inside-u",got=="<u>aXb</u>","got="+Show(got));
+        got=LivePasteAtEnd(liveTarget,underlined);
+        Check("rich.underline-does-not-leak",got=="<ins>X</ins>","got="+Show(got));
     }
     // #18: every paste path separates source paragraphs with exactly one blank line, while a
     // line break inside a paragraph stays a single line break.
@@ -420,6 +533,174 @@ static class ClipboardProbe {
         });
         RunRectangleCopyRoundTrip();
         RunRectangleOverTable();
+        RectangleRefusalNotice(liveSource,"raw");
+        RectangleRefusalNotice(liveTarget,"live");
+        RectangleOverFence(liveTarget);
+        RectangleCaretPaste(liveSource,"raw");
+        bool oldHide=hideMarkers;
+        try{
+            foreach(bool basic in new[]{false,true}){
+                hideMarkers=basic;liveTarget.UpdateLivePreview();LongLineBench.Idle();
+                RectangleCaretPaste(liveTarget,basic?"basic":"live");
+                if(basic)RectangleHiddenVisualPadding(liveTarget);
+                else RectangleTab(liveTarget,"live");
+            }
+        }finally{hideMarkers=oldHide;liveTarget.UpdateLivePreview();LongLineBench.Idle();}
+        RectangleTab(liveSource,"raw");
+        RectangleVirtualPadding(liveSource);
+        RectangleMoveEmptyFirst(liveSource);
+    }
+    static void RectangleRefusalNotice(MainWindow window,string mode){
+        foreach(bool plain in new[]{false,true}){
+            if(!SetTableRectangle(window)){Check("N29-10.rectangle-notice."+mode+"."+plain,false,"rectangle setup failed");continue;}
+            window.History.Clear();window.ClearStatusNotice();
+            var selection=window.source.TextArea.Selection;
+            window.PasteData(new DataObject(DataFormats.UnicodeText,"X\nY"),plain);
+            string notice=window.statusNotice;
+            bool shown=notice==window.T("이 항목은 구조에 걸려 바꿀 수 없습니다")&&window.statusLead.Text.StartsWith(notice,StringComparison.Ordinal);
+            Check("N29-10.rectangle-notice."+mode+"."+plain,shown&&SourceText(window)==CutTable&&Object.ReferenceEquals(selection,window.source.TextArea.Selection)&&!window.History.CanUndo,
+                "notice="+Show(notice)+", text="+Show(SourceText(window)));
+            window.ClearStatusNotice();
+        }
+    }
+    static void RectangleOverFence(MainWindow window){
+        bool oldHide=hideMarkers;
+        try{
+            hideMarkers=false;window.UpdateLivePreview();
+            const string before="lead\n```text\ncode\n```\ntail";
+            window.SetText(before);LongLineBench.Idle();
+            var area=window.source.TextArea;
+            area.Selection=new ICSharpCode.AvalonEdit.Editing.RectangleSelection(area,new ICSharpCode.AvalonEdit.TextViewPosition(1,1),new ICSharpCode.AvalonEdit.TextViewPosition(3,2));
+            bool setup=window.MultiRowRectangle();
+            var version=window.source.Document.Version;window.History.Clear();
+            window.PasteData(new DataObject(DataFormats.UnicodeText,"X\nY\nZ"),false);
+            Check("rectangle.fenced-row-paste-refused",setup&&Object.ReferenceEquals(version,window.source.Document.Version)&&SourceText(window)==before&&!window.History.CanUndo,
+                "setup="+setup+", text="+Show(SourceText(window)));
+        }finally{hideMarkers=oldHide;window.UpdateLivePreview();LongLineBench.Idle();}
+    }
+    static void RectangleVirtualPadding(MainWindow window){
+        var area=window.source.TextArea;bool old=area.Options.ShowEndOfLine;
+        try{
+            area.Options.ShowEndOfLine=true;
+            window.SetText("ab\ncd");LongLineBench.Idle();
+            var line=area.Document.GetLineByNumber(1);
+            var visual=area.TextView.GetOrConstructVisualLine(line);
+            const int column=4;
+            var slice=new ICSharpCode.AvalonEdit.Editing.SelectionSegment(line.EndOffset,column,line.EndOffset,column);
+            string padded=RectangleSelectionHelper.PadToSlice(area,slice,"X");
+            var slices=new System.Collections.Generic.List<ICSharpCode.AvalonEdit.Editing.SelectionSegment>{slice};
+            bool zeroWidth;var edits=RectangleSelectionHelper.PlanTabEdits(area,slices,false,out zeroWidth);
+            Check("BH-12 paste and Tab pad from the text end, not the visible EOL mark",visual.VisualLength==2&&visual.VisualLengthWithEndOfLineMarker==3&&padded=="  X"&&zeroWidth&&edits.Count==1&&edits[0].Text=="  "+area.Options.GetIndentationString(column+1),"padded="+Show(padded)+", visual="+visual.VisualLength+"/"+visual.VisualLengthWithEndOfLineMarker);
+        }finally{area.Options.ShowEndOfLine=old;LongLineBench.Idle();}
+    }
+    static void RectangleHiddenVisualPadding(MainWindow window){
+        window.SetText("anchor\n\n[x](https://example.invalid/a-long-target)");LongLineBench.Idle();
+        var area=window.source.TextArea;var line=area.Document.GetLineByNumber(3);
+        var visual=area.TextView.GetOrConstructVisualLine(line);
+        int column=RectangleSelectionHelper.ContentVisualLength(visual)+2;
+        var slice=new ICSharpCode.AvalonEdit.Editing.SelectionSegment(line.EndOffset,column,line.EndOffset,column);
+        string padded=RectangleSelectionHelper.PadToSlice(area,slice,"X");
+        Check("BH-12 padding works even when the virtual column is within the raw length",column<=line.Length&&padded=="  X","visual="+visual.VisualLength+", raw="+line.Length+", padded="+Show(padded));
+    }
+    static void RectangleCaretPaste(MainWindow window,string mode){
+        string oldFamily=window.family;bool oldWrap=window.wordWrap;
+        var options=window.source.TextArea.Options;int oldIndent=options.IndentationSize;bool oldEol=options.ShowEndOfLine;
+        try{
+            window.family="Consolas";window.wordWrap=false;options.IndentationSize=4;options.ShowEndOfLine=false;
+            RectangleCaretCases(window,mode);
+        }finally{
+            options.IndentationSize=oldIndent;options.ShowEndOfLine=oldEol;
+            window.family=oldFamily;window.wordWrap=oldWrap;window.source.WordWrap=oldWrap;window.UpdateLivePreview();LongLineBench.Idle();
+        }
+    }
+    static void RectangleCaretCases(MainWindow window,string mode){
+        string name="rectangle.caret-"+mode;
+        const string before="abcd\nx\nyz",expected="abPcd\nx Q\nyz\n  S";
+        window.SetText(before);LongLineBench.Idle();window.source.Select(2,0);
+        var data=new DataObject();RectangleSelectionHelper.WriteRectangleDataObject(data,"P\nQ\n\nS",true);
+        window.History.Clear();window.PasteData(data,false);window.FlushDocumentChanges();LongLineBench.Idle();
+        Check(name,SourceText(window)==expected&&window.source.CaretIndex==3&&window.source.SelectionLength==0,"text="+Show(SourceText(window)));
+        window.Undo();window.FlushDocumentChanges();LongLineBench.Idle();
+        Check(name+".one-undo",SourceText(window)==before&&!window.History.CanUndo,"text="+Show(SourceText(window)));
+        if(window.PlainText){
+            const string tabs="\t0\n00000\n0",aligned="\tP0\n0000Q0\n0   R\n    S";
+            window.SetText(tabs);LongLineBench.Idle();window.source.Select(1,0);window.History.Clear();
+            var tabRows=new DataObject();RectangleSelectionHelper.WriteRectangleDataObject(tabRows,"P\nQ\nR\nS",true);
+            window.PasteData(tabRows,false);window.FlushDocumentChanges();LongLineBench.Idle();
+            Check("R2-08 rectangle caret pastes at the tab stop on long, short and new rows",SourceText(window)==aligned&&window.source.CaretIndex==2&&window.source.SelectionLength==0,"text="+Show(SourceText(window)));
+            window.Undo();window.FlushDocumentChanges();LongLineBench.Idle();
+            Check("R2-08 rectangle caret tab paste is one undo",SourceText(window)==tabs&&!window.History.CanUndo,"text="+Show(SourceText(window)));
+            return;
+        }
+        const string table="zz\n| a | b |\n| --- | --- |\n| c | d |";
+        RectangleCaretRefusal(window,name+".later-table-refused",table,data);
+        if(mode=="basic"){
+            const string fence="zz\n```\nline\n```";
+            RectangleCaretRefusal(window,name+".later-fence-refused",fence,data);
+            const string hidden="<ins>00000</ins>\n00000",aligned="<ins>00P000</ins>\n00Q000";
+            window.SetText(hidden);LongLineBench.Idle();window.source.Select(7,0);window.History.Clear();
+            var hiddenRows=new DataObject();RectangleSelectionHelper.WriteRectangleDataObject(hiddenRows,"P\nQ",true);
+            window.PasteData(hiddenRows,false);window.FlushDocumentChanges();LongLineBench.Idle();
+            Check("R2-08 rectangle caret ignores hidden markup when aligning the next row",SourceText(window)==aligned,"text="+Show(SourceText(window)));
+        }
+    }
+    static void RectangleCaretRefusal(MainWindow window,string name,string before,DataObject data){
+        window.SetText(before);LongLineBench.Idle();window.source.Select(1,0);window.History.Clear();
+        window.ClearStatusNotice();
+        window.PasteData(data,false);
+        string notice=window.statusNotice;
+        bool shown=notice==window.T("이 항목은 구조에 걸려 바꿀 수 없습니다")&&window.statusLead.Text.StartsWith(notice,StringComparison.Ordinal);
+        window.FlushDocumentChanges();LongLineBench.Idle();
+        Check(name,SourceText(window)==before&&!window.History.CanUndo&&shown,"text="+Show(SourceText(window))+", notice="+Show(notice));
+        window.ClearStatusNotice();
+    }
+    static void RectangleTab(MainWindow window,string mode){
+        string name="rectangle.tab-"+mode;
+        string rows=SetRectangle(window);
+        if(rows!="12|34|56"){Check(name,false,"rows="+Show(rows));return;}
+        var area=window.source.TextArea;
+        string indent=area.Options.IndentationString;
+        string expected=indent+"ab12cd\n"+indent+"ab34cd\n"+indent+"ab56cd";
+        window.History.Clear();
+        EditingCommands.TabForward.Execute(null,area);window.FlushDocumentChanges();LongLineBench.Idle();
+        var rect=area.Selection as ICSharpCode.AvalonEdit.Editing.RectangleSelection;
+        Check(name,SourceText(window)==expected&&rect!=null&&RowsOf(window)==rows&&rect.StartPosition.Line==1&&rect.EndPosition.Line==3&&
+            rect.StartPosition.Column==3+indent.Length&&rect.EndPosition.Column==5+indent.Length,"text="+Show(SourceText(window))+", rows="+Show(RowsOf(window)));
+        EditingCommands.TabBackward.Execute(null,area);window.FlushDocumentChanges();LongLineBench.Idle();
+        Check(name+".shift",SourceText(window)==RectangleSample&&RowsOf(window)==rows,"text="+Show(SourceText(window))+", rows="+Show(RowsOf(window)));
+        window.Undo();window.FlushDocumentChanges();LongLineBench.Idle();
+        Check(name+".shift-undo",SourceText(window)==expected,"text="+Show(SourceText(window)));
+        window.Undo();window.FlushDocumentChanges();LongLineBench.Idle();
+        Check(name+".undo",SourceText(window)==RectangleSample&&!window.History.CanUndo,"text="+Show(SourceText(window)));
+        const string caretSample="abcd\nabcd\nabcd";
+        window.SetText(caretSample);LongLineBench.Idle();
+        area.Selection=new ICSharpCode.AvalonEdit.Editing.RectangleSelection(area,new ICSharpCode.AvalonEdit.TextViewPosition(1,3),new ICSharpCode.AvalonEdit.TextViewPosition(3,3));
+        string atColumn=area.Options.GetIndentationString(3);
+        EditingCommands.TabForward.Execute(null,area);window.FlushDocumentChanges();LongLineBench.Idle();
+        string edited="ab"+atColumn+"cd";
+        rect=area.Selection as ICSharpCode.AvalonEdit.Editing.RectangleSelection;
+        Check(name+".zero-width",SourceText(window)==edited+"\n"+edited+"\n"+edited&&rect!=null&&rect.Length==0&&rect.StartPosition.Column==3+atColumn.Length,
+            "text="+Show(SourceText(window))+", rows="+Show(RowsOf(window)));
+        EditingCommands.TabBackward.Execute(null,area);window.FlushDocumentChanges();LongLineBench.Idle();
+        Check(name+".zero-width-shift",SourceText(window)==caretSample&&window.MultiRowRectangle(),"text="+Show(SourceText(window)));
+        if(!window.PlainText){
+            if(!SetTableRectangle(window)){Check(name+".table",false,"not a table rectangle");return;}
+            window.History.Clear();EditingCommands.TabForward.Execute(null,area);EditingCommands.TabBackward.Execute(null,area);
+            Check(name+".table",SourceText(window)==CutTable&&window.MultiRowRectangle()&&!window.History.CanUndo,"text="+Show(SourceText(window)));
+        }
+    }
+    static void RectangleMoveEmptyFirst(MainWindow window){
+        const string before="ab\nab34cd\nab56cd\naaZZzz\naaZZzz\naaZZzz";
+        const string expected="ab\nabcd\nabcd\naaZZzz\naa34ZZzz\naa56ZZzz";
+        window.SetText(before);LongLineBench.Idle();
+        var area=window.source.TextArea;
+        var box=new ICSharpCode.AvalonEdit.Editing.RectangleSelection(area,new ICSharpCode.AvalonEdit.TextViewPosition(1,3),new ICSharpCode.AvalonEdit.TextViewPosition(3,5));
+        area.Selection=box;window.History.Clear();
+        bool moved=window.MoveRectangleTo(box,window.source.Document.GetLineByNumber(4).Offset+2);
+        window.FlushDocumentChanges();LongLineBench.Idle();
+        Check("rectangle.drag-move.empty-first",moved&&SourceText(window)==expected,"text="+Show(SourceText(window)));
+        window.Undo();window.FlushDocumentChanges();LongLineBench.Idle();
+        Check("rectangle.drag-move.one-undo",SourceText(window)==before&&!window.History.CanUndo,"text="+Show(SourceText(window)));
     }
     // The rectangle's copy carries MDNote's payload built from its rows (never the span between
     // them), so a paste writes the rows' Markdown back in both views. The copy is made in the 원문
@@ -495,6 +776,43 @@ static class ClipboardProbe {
     // Surfaces: TXT (its own window), the 원문 view (liveSource, detached by RunRawCopy) and the live
     // view (liveTarget). The basic view cannot make a rectangle (Alt+drag is off there), so its
     // rectangle cases would only be a selection assigned by hand and are left out.
+    static void RunDragMoveParity(){
+        bool oldHide=hideMarkers;
+        try{
+            foreach(bool basic in new[]{false,true}){
+                hideMarkers=basic;liveTarget.UpdateLivePreview();LongLineBench.Idle();
+                string[] names={"paragraph","list-body","fence-boundary","emphasis-boundary"};
+                string[] texts={"alpha beta\ngamma","alpha\n- beta","lead\n```text\nbody\n```\ntail","alpha\n**beta** tail"};
+                for(int i=0;i<texts.Length;i++){
+                    string text=texts[i];
+                    int start=i==2?3:0,length=i==2?text.IndexOf("body",StringComparison.Ordinal)+2-start:5;
+                    int target=i==1?text.IndexOf("beta",StringComparison.Ordinal)+2:i==3?text.IndexOf("**",text.IndexOf("beta",StringComparison.Ordinal),StringComparison.Ordinal)+2:text.Length;
+                    MainWindow window=liveTarget;
+                    window.SetText(text);LongLineBench.Idle();
+                    var editor=window.source;editor.Select(start,length);LongLineBench.Idle();
+                    var anchor=editor.Document.CreateAnchor(target);
+                    DataObject payload;int calls=CutThroughHook(window,true,out payload);
+                    if(calls>0&&payload!=null&&!anchor.IsDeleted){editor.Select(anchor.Offset,0);window.PasteData(payload,false);LongLineBench.Idle();}
+                    string expected=editor.Document.Text;int expectedCaret=editor.CaretIndex,expectedLength=editor.SelectionLength;
+                    window.SetText(text);LongLineBench.Idle();editor.Select(start,length);LongLineBench.Idle();
+                    window.History.Clear();editor.NoteDragSource();
+                    bool handled=window.MoveSelectionTo(target);LongLineBench.Idle();
+                    string actual=editor.Document.Text;int actualCaret=editor.CaretIndex,actualLength=editor.SelectionLength;
+                    bool cutWidens=i==2&&basic;
+                    bool parity=cutWidens?actual==text:handled&&actual==expected&&actualLength>0&&actualCaret==expectedCaret;
+                    Check("drag.cut-paste-parity."+names[i]+".basic="+basic,parity,
+                        "cut="+calls+", text="+Show(actual)+" expected="+Show(expected)+", caret="+actualCaret+"/"+expectedCaret+", selection="+actualLength+"/"+expectedLength);
+                    if(actual!=text){
+                        window.Undo();LongLineBench.Idle();
+                        bool undo=editor.Document.Text==text&&!window.History.CanUndo;
+                        window.Redo();LongLineBench.Idle();
+                        Check("drag.one-undo-redo."+names[i]+".basic="+basic,undo&&editor.Document.Text==actual&&editor.CaretIndex==actualCaret&&editor.SelectionLength==actualLength,
+                            "undo="+undo+", redo="+Show(editor.Document.Text));
+                    }
+                }
+            }
+        }finally{hideMarkers=oldHide;liveTarget.UpdateLivePreview();LongLineBench.Idle();}
+    }
     static void RunCut(){
         RunCutTxt();
         CutFailureAndSuccess(liveSource,"cut.raw");
@@ -526,7 +844,11 @@ static class ClipboardProbe {
             window.textMode=true;window.SetText("");LongLineBench.Idle();window.SetMode(true);LongLineBench.Idle();
             bool txt=window.PlainText&&window.editing&&!window.LivePreviewAttached;
             Check("cut.txt.surface",txt,"plain="+window.PlainText+", editing="+window.editing+", attached="+window.LivePreviewAttached);
-            if(txt)CutFailureAndSuccess(window,"cut.txt");
+            if(txt){
+                CutFailureAndSuccess(window,"cut.txt");
+                RectangleCaretPaste(window,"txt");
+                RectangleTab(window,"txt");
+            }
         }finally{CloseWindow(window);ProbeDefaults.Live=old;}
     }
     // Runs the Cut command with the writer hook answering allow; the number of writes it saw.
@@ -626,6 +948,29 @@ static class ClipboardProbe {
                 window.FlushDocumentChanges();LongLineBench.Idle();
                 Check(name+".table-rectangle-typing-refused",SourceText(window)==CutTable,"text="+Show(SourceText(window)));
             }else Check(name+".table-rectangle-typing",false,"rows="+Show(RowsOf(window)));
+            if(SetTableRectangle(window)){
+                var editor=window.source;var area=editor.TextArea;
+                var selection=area.Selection;int sessionId=editor.ImeSessionId;
+                window.ClearStatusNotice();
+                bool refused=editor.RefuseRectangleImeStart(IntPtr.Zero);
+                string notice=window.statusNotice;
+                bool shown=notice==window.T("이 항목은 구조에 걸려 바꿀 수 없습니다")&&window.statusLead.Text.StartsWith(notice,StringComparison.Ordinal);
+                Check("R29-05 live rectangle IME start refused with notice",refused&&shown&&!editor.ImeComposing&&!editor.ImeBusy&&editor.ImeSessionId==sessionId&&Object.ReferenceEquals(selection,area.Selection)&&SourceText(window)==CutTable,
+                    "refused="+refused+", notice="+Show(notice)+", composing="+editor.ImeComposing+", session="+editor.ImeSessionId);
+                window.ClearStatusNotice();
+            }else Check("R29-05 live rectangle IME setup",false,"rows="+Show(RowsOf(window)));
+            if(SetTableRectangle(window)){
+                var editor=window.source;var area=editor.TextArea;
+                var box=area.Selection;
+                var row=editor.Document.GetLineByNumber(3);
+                int at=row.Offset+2; // just before the 1, inside the first body cell
+                editor.Select(at,0);LongLineBench.Idle();area.Selection=box;
+                bool attached=editor.GuardedSelectionClear!=null&&editor.RectangleEditSession!=null;
+                editor.ClearSelectionForImeComposition();
+                bool kept=window.MultiRowRectangle()&&!area.Selection.IsEmpty&&SourceText(window)==CutTable;
+                editor.SimulateImeCommit(1);area.PerformTextInput("가");window.FlushDocumentChanges();LongLineBench.Idle();
+                Check("BH-11 live table rectangle stays refused across IME start and commit",attached&&kept&&window.MultiRowRectangle()&&SourceText(window)==CutTable,"attached="+attached+", kept="+kept+", text="+Show(SourceText(window)));
+            }else Check("BH-11 live table rectangle setup",false,"rows="+Show(RowsOf(window)));
         });
     }
     // (c) A rectangle over plain lines: a locked clipboard keeps everything; a written one removes
@@ -651,6 +996,7 @@ static class ClipboardProbe {
     static void RunRectangleEmptyRows(){
         RectangleRowsRoundTrip("rectangle.empty-first-row","ab\nab34cd\nab56cd",1,3,3,5,"34|56","\r\n34\r\n56","abcd\nab34cd\nab56cd");
         RectangleRowsRoundTrip("rectangle.empty-last-row","ab12cd\nab34cd\nab",1,5,3,3,"12|34|","12\r\n34\r\n","ab12cd\nab34cd\nabcd");
+        RectangleRowsRoundTrip("rectangle.empty-middle-row","ab12cd\nab\nab56cd",1,3,3,5,"12||56","12\r\n\r\n56","ab12cd\nabcd\nab56cd");
     }
     static void RectangleRowsRoundTrip(string name,string sample,int startLine,int startColumn,int endLine,int endColumn,string expectedRows,string expectedUnicode,string expectedPaste){
         DataObject data=null;
@@ -665,6 +1011,13 @@ static class ClipboardProbe {
             if(rows!=expectedRows)return;
             data=area.Selection.CreateDataObject(area);
             window.SourceCopying(area,new DataObjectCopyingEventArgs(data,false));
+            var drag=area.Selection.CreateDataObject(area);
+            area.RaiseEvent(new DataObjectCopyingEventArgs(drag,true));
+            bool marker=drag.GetDataPresent(ICSharpCode.AvalonEdit.Editing.RectangleSelection.RectangularSelectionDataType,false);
+            Check(name+".drag-text",marker&&UnicodeOf(drag)==expectedUnicode&&
+                (drag.GetData(DataFormats.Text,false) as string)==expectedUnicode&&(drag.GetData(DataFormats.StringFormat,false) as string)==expectedUnicode&&
+                MarkdownClipboard.Get(drag)==null&&!drag.GetDataPresent(DataFormats.Html,false)&&!drag.GetDataPresent(DataFormats.Rtf,false),
+                "unicode="+Show(UnicodeOf(drag))+", marker="+marker);
         });
         if(data==null)return;
         Check(name+".copy-text",UnicodeOf(data)==expectedUnicode,"unicode="+Show(UnicodeOf(data)));

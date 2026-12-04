@@ -9,28 +9,18 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
 namespace MDNote {
-/* 파일 tab (2026-11-09, user): a lazy folder tree beside the outline. The helpers in FolderTree own
-   the directory read, the natural sort, the icons, the folder picker and the localized strings; the
-   MainWindow methods here only turn that data into TreeViewItems and route clicks to the existing
-   open path (LoadFile, which switches to a tab that already holds the file).
-
-   Cost rule: nothing here touches the file system and no TreeView exists until the 파일 tab is first
-   shown (EnsureFolderTabContent is called from ShowOutlineTab). There is no FileSystemWatcher: a
-   folder is read only when it is expanded, once, and the refresh button re-reads what is expanded. */
 public partial class MainWindow {
     Border folderPanel;
     TreeView folderTree;
     TextBlock folderName;
-    string folderRootPath="",folderFollowPath,folderMenuPath;
-    bool folderManual;
-    /* Every re-root bumps this; a background read from an older root is dropped when it lands. */
-    int folderGeneration;
-    // Folder paths the refresh must reopen once their rows are rebuilt.
+    Button folderNewButton;
+    MenuItem folderNewMenu,folderRevealMenu,folderCopyMenu;
+    const string FolderNewDocumentText="새 문서 만들기";
+    string folderRootPath="",folderFollowPath,folderMenuPath,folderMenuCreateDir,folderCreatedOpenPath;
+    bool folderManual,folderCreatingFile;
+    int folderGeneration,folderFollowGeneration,folderRootRequest,pendingFolderPick;
     HashSet<string> folderExpandOnLoad;
     FontFamily folderItemFont;
-    // The language the tree's user text (folder/file names) was last painted in.
-    string folderLanguage;
-
     void EnsureFolderTabContent(){
         if(folderPanel!=null)return;
         var panel=new DockPanel {LastChildFill=true};
@@ -39,9 +29,11 @@ public partial class MainWindow {
         nameRow.ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(1,GridUnitType.Star)});
         nameRow.ColumnDefinitions.Add(new ColumnDefinition {Width=GridLength.Auto});
         var folderGlyph=FolderTree.Icon(FolderTreeIcon.Folder);folderGlyph.Margin=new Thickness(0,0,5,0);folderGlyph.VerticalAlignment=VerticalAlignment.Center;nameRow.Children.Add(folderGlyph);
-        folderName=new TextBlock {FontSize=FolderTree.RowFontSize(fontSize),TextTrimming=TextTrimming.CharacterEllipsis,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,4,0)};
+        folderName=new FileSystemLabel {FontSize=FolderTree.RowFontSize(fontSize),TextTrimming=TextTrimming.CharacterEllipsis,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,4,0)};
         folderName.SetResourceReference(TextBlock.ForegroundProperty,"Muted");Grid.SetColumn(folderName,1);nameRow.Children.Add(folderName);
         var buttons=new StackPanel {Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center};Grid.SetColumn(buttons,2);nameRow.Children.Add(buttons);
+        folderNewButton=FolderIconButton(FolderTreeIcon.NewFile,FolderNewDocumentText,delegate{CreateNewFileInFolder(folderRootPath);});
+        folderNewButton.IsEnabled=false;buttons.Children.Add(folderNewButton);
         buttons.Children.Add(FolderIconButton(FolderTreeIcon.Refresh,"새로 고침",delegate{RefreshFolderTab();}));
         buttons.Children.Add(FolderIconButton(FolderTreeIcon.Folder,"다른 폴더 열기",delegate{RunAfterCompositionOrNow(OpenFolderPicker);}));
         DockPanel.SetDock(nameRow,Dock.Top);panel.Children.Add(nameRow);
@@ -52,89 +44,88 @@ public partial class MainWindow {
         folderTree.PreviewKeyDown+=delegate(object sender,KeyEventArgs args){FolderTreeKey(args);};
         folderTree.ContextMenuOpening+=delegate(object sender,ContextMenuEventArgs args){FolderTreeMenuOpening(args);};
         var menu=new ContextMenu();
-        var reveal=new MenuItem {Header=T("탐색기에서 보기")};reveal.Click+=delegate{FolderTreeReveal(folderMenuPath);};menu.Items.Add(reveal);
-        var copy=new MenuItem {Header=T("경로 복사")};copy.Click+=delegate{FolderTreeCopyPath(folderMenuPath);};menu.Items.Add(copy);
-        /* The menu is not in the window's logical tree, so a later language switch is picked up here
-           instead of by Localization's tree pass. */
-        menu.Opened+=delegate{reveal.Header=T("탐색기에서 보기");copy.Header=T("경로 복사");};
+        folderNewMenu=new MenuItem {Header=T(FolderNewDocumentText)};folderNewMenu.Click+=delegate{CreateNewFileInFolder(folderMenuCreateDir);};menu.Items.Add(folderNewMenu);
+        folderRevealMenu=new MenuItem {Header=T("탐색기에서 보기")};folderRevealMenu.Click+=delegate{FolderTreeReveal(folderMenuPath);};menu.Items.Add(folderRevealMenu);
+        folderCopyMenu=new MenuItem {Header=T("경로 복사")};folderCopyMenu.Click+=delegate{FolderTreeCopyPath(folderMenuPath);};menu.Items.Add(folderCopyMenu);
+        menu.Opened+=delegate{folderNewMenu.Header=T(FolderNewDocumentText);folderRevealMenu.Header=T("탐색기에서 보기");folderCopyMenu.Header=T("경로 복사");};
         folderTree.ContextMenu=menu;
         panel.Children.Add(folderTree);
         folderPanel=new Border {Child=panel,Visibility=Visibility.Collapsed};
         folderPanel.SetResourceReference(Border.BackgroundProperty,"Ribbon");
         outlineBody.Children.Add(folderPanel);
-        folderLanguage=language;
     }
     Button FolderIconButton(FolderTreeIcon kind,string tip,Action action){
         var button=new Button {Content=FolderTree.Icon(kind),Width=22,Height=22,MinWidth=22,MinHeight=22,Padding=new Thickness(0),Margin=new Thickness(2,0,0,0),ToolTip=T(tip)};
         button.Template=FolderTree.IconButtonTemplate();button.Click+=delegate{action();};
         System.Windows.Automation.AutomationProperties.SetName(button,T(tip));
+        originalTips.Add(button,tip);originalNames.Add(button,tip);
         return button;
     }
-    /* The tree follows the current file's folder unless the reader picked a folder by hand; a manual
-       root survives tab switches and file opens until the next folder pick. */
-    void FolderTabPathChanged(){
-        FolderTabLanguageSync();
-        if(folderTree==null||!outlinePanelOpen||!outlineFilesTab)return;
+    async void FolderTabPathChanged(){
+        if(folderTree==null||!outlinePanelOpen||!outlineFilesTab||pendingFolderPick!=0)return;
         string current=path;
         if(Object.Equals(current,folderFollowPath))return;
         folderFollowPath=current;
-        if(folderManual){SelectCurrentFolderFile();return;}
-        /* An unsaved tab has no file of its own: the most recent file wins (the recent list, or -
-           when 최근 파일 사용 안 함 is on and that list stays empty - any file already open). */
+        int generation=++folderFollowGeneration;
+        if(folderManual||(folderCreatedOpenPath!=null&&(current.Length==0||String.Equals(current,folderCreatedOpenPath,StringComparison.OrdinalIgnoreCase)))){SelectOrRefreshFolderFile();return;}
         string reference=current;
         if(reference.Length==0)foreach(var state in documents){string candidate=state==activeDocument?path:state.Path;if(!String.IsNullOrEmpty(candidate)){reference=candidate;break;}}
-        string root=FolderTree.FolderFor(reference,recentFiles);
+        string root=await FolderTree.FolderFor(reference,recentFiles);
+        if(fileOpenClosed||generation!=folderFollowGeneration||folderManual||!outlinePanelOpen||!outlineFilesTab||!Object.Equals(current,path)){if(generation==folderFollowGeneration)folderFollowPath=null;return;}
         if(String.IsNullOrEmpty(root))return;
-        if(String.Equals(root,folderRootPath,StringComparison.OrdinalIgnoreCase)){SelectCurrentFolderFile();return;}
-        SetFolderRoot(root,false);
+        if(String.Equals(root,folderRootPath,StringComparison.OrdinalIgnoreCase)){SelectOrRefreshFolderFile();return;}
+        RebuildFolderRoot(root,false,null,generation);
     }
-    /* Localization's tree pass treats every TextBlock as UI text; folder and file names are user
-       data (a folder literally named "Files" must not read "파일" in another language). After a
-       language switch the labels are painted back from their entries; UpdateTitle runs this once
-       per switch through FolderTabPathChanged. */
-    void FolderTabLanguageSync(){
-        if(folderTree==null||Object.Equals(folderLanguage,language))return;
-        folderLanguage=language;
-        ResetFolderLabels(folderTree.Items);
-        if(folderName!=null&&!String.IsNullOrEmpty(folderRootPath))folderName.Text=FolderTree.DisplayName(folderRootPath);
+    void FolderDocumentSaved(){
+        if(folderTree==null||!outlinePanelOpen||!outlineFilesTab||pendingFolderPick!=0||!Object.Equals(path,folderFollowPath))return;
+        SelectOrRefreshFolderFile();
     }
-    static void ResetFolderLabels(ItemCollection items){
-        foreach(object child in items){
-            var item=child as TreeViewItem;if(item==null)continue;
-            var entry=item.Tag as FolderTreeEntry;
-            if(entry!=null){
-                var row=item.Header as Grid;
-                if(row!=null&&row.Children.Count>1){var label=row.Children[1] as TextBlock;if(label!=null)label.Text=entry.Name;}
-            }
-            ResetFolderLabels(item.Items);
-        }
-    }
-    void SetFolderRoot(string folder,bool keepExpanded){
-        if(folderTree==null||String.IsNullOrEmpty(folder))return;
+    void SetFolderRoot(string folder,bool keepExpanded){RebuildFolderRoot(folder,keepExpanded,null);}
+    async void RebuildFolderRoot(string folder,bool keepExpanded,string expandTo,int? followGeneration=null,bool manual=false){
+        if(folderTree==null||String.IsNullOrEmpty(folder)||(!manual&&pendingFolderPick!=0))return;
         string full;
         try{full=System.IO.Path.GetFullPath(folder);}catch(ArgumentException){return;}catch(NotSupportedException){return;}catch(System.IO.PathTooLongException){return;}catch(System.Security.SecurityException){return;}
-        if(!Directory.Exists(full))return;
+        int request=++folderRootRequest;
+        if(manual)pendingFolderPick=request;
+        try{
+            bool asynchronous=manual||FolderTree.MayUseNetwork(full);
+            bool exists=asynchronous?await Task.Run(delegate{return Directory.Exists(full);}):Directory.Exists(full);
+            var tree=folderTree;var newButton=folderNewButton;
+            if(!exists||fileOpenClosed||request!=folderRootRequest||tree==null||newButton==null)return;
+            if((asynchronous||followGeneration.HasValue)&&(!outlinePanelOpen||!outlineFilesTab))return;
+            if(followGeneration.HasValue&&(followGeneration.Value!=folderFollowGeneration||folderManual||!Object.Equals(folderFollowPath,path)))return;
+            if(manual)folderManual=true;
+            BeginFolderRootLoad(tree,newButton,full,keepExpanded,expandTo);
+        }catch(Exception error){ReportFolderFollowUpError("새로 고침",full,error);}
+        finally{
+            if(manual&&pendingFolderPick==request){
+                pendingFolderPick=0;
+                folderFollowPath=null;
+                if(!fileOpenClosed)FolderTabPathChanged();
+            }
+        }
+    }
+    void BeginFolderRootLoad(TreeView tree,Button newButton,string full,bool keepExpanded,string expandTo){
         folderGeneration++;
-        folderRootPath=full;
+        folderRootPath=full;newButton.IsEnabled=true;
         if(folderName!=null){folderName.Text=FolderTree.DisplayName(full);folderName.ToolTip=full;folderName.FontSize=FolderTree.RowFontSize(fontSize);}
-        folderExpandOnLoad=keepExpanded?FolderTree.ExpandedPaths(folderTree.Items):null;
+        folderExpandOnLoad=keepExpanded?FolderTree.ExpandedPaths(tree.Items):null;
+        if(expandTo!=null&&folderExpandOnLoad!=null)FolderTree.AddExpansionBranch(folderExpandOnLoad,full,expandTo);
         int generation=folderGeneration;
-        folderTree.Items.Clear();folderTree.Items.Add(FolderPlaceholder());
+        tree.Items.Clear();tree.Items.Add(FolderPlaceholder());
         Task.Run<FolderTreeReadResult>(delegate{return FolderTree.ReadFolder(full);}).ContinueWith(delegate(Task<FolderTreeReadResult> task){
             FolderTreeReadResult result;
             try{result=task.Result;}catch(Exception){result=new FolderTreeReadResult();}
-            try{Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background,new Action(delegate{ApplyFolderRoot(generation,result);}));}catch(InvalidOperationException){}
+            try{Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background,new Action(delegate{ApplyFolderRowsSafely(full,delegate{ApplyFolderRoot(generation,result);});}));}catch(InvalidOperationException){}
         });
     }
     void ApplyFolderRoot(int generation,FolderTreeReadResult result){
-        if(generation!=folderGeneration||folderTree==null)return;
+        if(fileOpenClosed||generation!=folderGeneration||folderTree==null)return;
         folderTree.Items.Clear();
         FolderTreeFill(folderTree.Items,result);
         ApplyFolderExpansion(folderTree.Items);
         SelectCurrentFolderFile();
     }
-    /* After a refresh the folders that were open are opened again as their rows come back; each
-       re-expansion loads that folder itself, so a deep open path rebuilds level by level. */
     void ApplyFolderExpansion(ItemCollection items){
         if(folderExpandOnLoad==null||folderExpandOnLoad.Count==0)return;
         foreach(object child in items){
@@ -145,19 +136,15 @@ public partial class MainWindow {
     }
     void FolderTreeFill(ItemCollection target,FolderTreeReadResult result){
         foreach(FolderTreeEntry entry in result.Entries)target.Add(FolderItem(entry));
-        /* The cap is per folder: one Muted last row says the listing was cut, never a truncated
-           tree the reader mistakes for the whole folder. */
         if(result.Capped)target.Add(FolderMoreItem());
     }
     TreeViewItem FolderItem(FolderTreeEntry entry){
-        /* A star column gives the label the row's spare width, so TextTrimming really ellipsizes a
-           long name instead of letting the horizontal StackPanel overflow at its measured width. */
         var row=new Grid();
         row.ColumnDefinitions.Add(new ColumnDefinition {Width=GridLength.Auto});
         row.ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(1,GridUnitType.Star)});
         FolderTreeIcon kind=entry.IsFolder?FolderTreeIcon.Folder:(FolderTree.IsMarkdown(entry.Name)?FolderTreeIcon.Markdown:FolderTreeIcon.Text);
         var icon=FolderTree.Icon(kind);icon.Margin=new Thickness(0,0,5,0);icon.VerticalAlignment=VerticalAlignment.Center;row.Children.Add(icon);
-        var label=new TextBlock {Text=entry.Name,FontFamily=FolderItemFont(),FontSize=FolderTree.RowFontSize(fontSize),VerticalAlignment=VerticalAlignment.Center,TextTrimming=TextTrimming.CharacterEllipsis};
+        var label=new FileSystemLabel {Text=entry.Name,FontFamily=FolderItemFont(),FontSize=FolderTree.RowFontSize(fontSize),VerticalAlignment=VerticalAlignment.Center,TextTrimming=TextTrimming.CharacterEllipsis};
         label.SetResourceReference(TextBlock.ForegroundProperty,"Ink");Grid.SetColumn(label,1);row.Children.Add(label);
         var item=new TreeViewItem {Header=row,ToolTip=entry.FullPath,Style=OutlineRowStyle(),Padding=new Thickness(0)};
         item.Tag=entry;
@@ -176,7 +163,6 @@ public partial class MainWindow {
         var text=new TextBlock {Text=T("더 있음"),FontSize=12,VerticalAlignment=VerticalAlignment.Center};text.SetResourceReference(TextBlock.ForegroundProperty,"Muted");
         return new TreeViewItem {Header=text,Style=OutlineRowStyle(),Padding=new Thickness(0),Focusable=false,IsHitTestVisible=false};
     }
-    /* One directory read per expanded folder, on the worker pool; the rows land on the UI thread. */
     void LoadFolderChildren(TreeViewItem item,FolderTreeEntry entry){
         if(item==null||entry==null||!entry.IsFolder||entry.Loading||entry.Loaded)return;
         entry.Loading=true;
@@ -185,32 +171,25 @@ public partial class MainWindow {
         Task.Run<FolderTreeReadResult>(delegate{return FolderTree.ReadFolder(folder);}).ContinueWith(delegate(Task<FolderTreeReadResult> task){
             FolderTreeReadResult result;
             try{result=task.Result;}catch(Exception){result=new FolderTreeReadResult();}
-            try{Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background,new Action(delegate{ApplyFolderChildren(item,entry,generation,result);}));}catch(InvalidOperationException){}
+            try{Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background,new Action(delegate{ApplyFolderRowsSafely(folder,delegate{ApplyFolderChildren(item,entry,generation,result);});}));}catch(InvalidOperationException){}
         });
     }
     void ApplyFolderChildren(TreeViewItem item,FolderTreeEntry entry,int generation,FolderTreeReadResult result){
-        if(generation!=folderGeneration||item==null)return;
+        if(fileOpenClosed||generation!=folderGeneration||item==null)return;
         entry.Loading=false;entry.Loaded=true;
         item.Items.Clear();FolderTreeFill(item.Items,result);
         ApplyFolderExpansion(item.Items);
         SelectCurrentFolderFile();
     }
-    /* The refresh button re-reads the folders the reader has open (their paths are collected before
-       the rebuild and reopened as their rows come back). */
     void RefreshFolderTab(){
         if(folderTree==null||String.IsNullOrEmpty(folderRootPath))return;
         SetFolderRoot(folderRootPath,true);
     }
     void OpenFolderPicker(){
+        if(DocumentActionBlocked)return;
         string picked=RunModalDialog(delegate{return FolderPicker.Pick(this,folderRootPath,T("폴더 열기"));});
-        if(String.IsNullOrEmpty(picked))return;
-        string full;
-        try{full=System.IO.Path.GetFullPath(picked);}catch(ArgumentException){return;}catch(NotSupportedException){return;}catch(System.IO.PathTooLongException){return;}catch(System.Security.SecurityException){return;}
-        if(!Directory.Exists(full))return;
-        folderManual=true;SetFolderRoot(full,false);
+        if(!DocumentActionBlocked&&!String.IsNullOrEmpty(picked))RebuildFolderRoot(picked,false,null,manual:true);
     }
-    /* A click on a file opens it exactly like File > Open (LoadFile switches to a tab that already
-       holds it); a double click on a folder toggles it like its chevron. */
     void FolderTreeClicked(MouseButtonEventArgs args){
         if(args.ChangedButton!=System.Windows.Input.MouseButton.Left)return;
         var item=FolderTreeRowUnder(args.OriginalSource as DependencyObject);
@@ -234,14 +213,74 @@ public partial class MainWindow {
         if(entry.IsFolder)item.IsExpanded=!item.IsExpanded;
         else LoadFile(entry.FullPath);
     }
-    /* One menu for the whole tree: Explorer's /select and the path; nothing that can rename or
-       delete a file lives in this panel. */
     void FolderTreeMenuOpening(ContextMenuEventArgs args){
         var item=FolderTreeRowUnder(args.OriginalSource as DependencyObject);
-        if(item==null&&folderTree!=null)item=folderTree.SelectedItem as TreeViewItem;
-        var entry=item==null?null:item.Tag as FolderTreeEntry;
+        if(item==null&&args.CursorLeft==-1&&args.CursorTop==-1)item=folderTree.SelectedItem as TreeViewItem;
+        if(!PrepareFolderTreeMenu(item==null?null:item.Tag as FolderTreeEntry))args.Handled=true;
+    }
+    bool PrepareFolderTreeMenu(FolderTreeEntry entry){
         folderMenuPath=entry==null?null:entry.FullPath;
-        if(folderMenuPath==null)args.Handled=true;
+        folderMenuCreateDir=FolderTree.CreateTargetDirectory(folderRootPath,entry);
+        folderNewMenu.Visibility=String.IsNullOrEmpty(folderMenuCreateDir)?Visibility.Collapsed:Visibility.Visible;
+        folderRevealMenu.Visibility=folderCopyMenu.Visibility=folderMenuPath==null?Visibility.Collapsed:Visibility.Visible;
+        return folderNewMenu.Visibility==Visibility.Visible||folderMenuPath!=null;
+    }
+    string FolderNewDocumentExtension(){return PlainText?".txt":".md";}
+    string FolderNewDocumentName(string extension){return T("새 문서")+extension;}
+    void CreateNewFileInFolder(string targetDir){
+        if(DocumentActionBlocked)return;
+        string root=folderRootPath;
+        if(!String.IsNullOrEmpty(targetDir))RunAfterCompositionOrNow(delegate{PromptForFolderFile(root,targetDir);});
+    }
+    async void PromptForFolderFile(string root,string targetDir){
+        if(folderCreatingFile||fileOpenClosed||DocumentActionBlocked)return;
+        folderCreatingFile=true;
+        try{
+            string extension=FolderNewDocumentExtension();
+            string name=Input(T(FolderNewDocumentText),FolderNewDocumentName(extension));
+            if(name!=null&&!fileOpenClosed&&!DocumentActionBlocked)await CreateAndOpenFolderFileAsync(root,targetDir,name,extension);
+        }catch(ArgumentException){ReportFolderCreateError("이 이름은 파일 이름으로 쓸 수 없습니다.");}
+        catch(UnauthorizedAccessException){ReportFolderCreateError("이 폴더에 파일을 만들 권한이 없습니다.");}
+        catch(System.Security.SecurityException){ReportFolderCreateError("이 폴더에 파일을 만들 권한이 없습니다.");}
+        catch(PathTooLongException){ReportFolderCreateError("파일 이름이나 폴더 경로가 너무 깁니다.");}
+        catch(IOException error){
+            int code=error.HResult&0xffff;
+            ReportFolderCreateError(code==80||code==183?"같은 이름의 파일이 이미 있습니다.":"이 폴더에 파일을 만들 수 없습니다.");
+        }finally{folderCreatingFile=false;}
+    }
+    void ReportFolderCreateError(string key){
+        if(!fileOpenClosed&&!Program.IsSelfTest)RunModalDialog(delegate{MessageBox.Show(this,T(key),T(FolderNewDocumentText),MessageBoxButton.OK,MessageBoxImage.Warning);});
+    }
+    async Task CreateAndOpenFolderFileAsync(string root,string targetDir,string name,string extension){
+        string full=await Task.Run(delegate{return FolderFileCreator.CreateNewDocument(targetDir,name,extension);});
+        if(fileOpenClosed)return;
+        bool keepRoot=String.Equals(root,folderRootPath,StringComparison.OrdinalIgnoreCase);
+        if(keepRoot)RebuildFolderRoot(root,true,targetDir);
+        try{
+            MainWindow receiver=this;
+            if(!openInTabs&&!CanReuseUntouchedBlankTab()){
+                receiver=new MainWindow();receiver.SetOpenInTabs(false);receiver.Show();receiver.EnsureVisibleForeground();
+            }
+            if(keepRoot)folderCreatedOpenPath=full;
+            await receiver.OpenFolderCreatedFileAsync(full);
+        }catch(Exception error){ReportFolderFollowUpError(FolderNewDocumentText,full,error);}
+        finally{if(keepRoot)folderCreatedOpenPath=null;}
+    }
+    void ApplyFolderRowsSafely(string full,Action apply){
+        try{apply();}catch(Exception error){ReportFolderFollowUpError("새로 고침",full,error);}
+    }
+    void ReportFolderFollowUpError(string title,string full,Exception error){
+        try{
+            System.Diagnostics.Trace.TraceError("MDNote folder follow-up: {0}: {1}",full,error);
+            if(!fileOpenClosed&&!Program.IsSelfTest)RunModalDialog(delegate{MessageBox.Show(this,full+"\n\n"+error.Message,T(title),MessageBoxButton.OK,MessageBoxImage.Warning);});
+        }catch(Exception){}
+    }
+    async Task OpenFolderCreatedFileAsync(string full){
+        if(fileOpenClosed)return;
+        var operation=new FileOperation {Name=full,ForceEditing=true,Completion=new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously)};
+        EnqueueFileOperation(operation);
+        try{await operation.Completion.Task;}
+        catch(Exception){}
     }
     void FolderTreeReveal(string target){
         if(String.IsNullOrEmpty(target))return;
@@ -251,8 +290,32 @@ public partial class MainWindow {
         if(String.IsNullOrEmpty(target))return;
         ClipboardRetry.TrySetText(target);
     }
-    /* The current file wears the tree's selected look only along an already expanded branch (the
-       brief: highlight it when it is visible), so opening the tab never scans the disk to find it. */
+    void SelectOrRefreshFolderFile(){
+        if(folderTree==null)return;
+        string current=path;
+        ClearStaleFolderSelection(current);
+        if(String.IsNullOrEmpty(current)||String.IsNullOrEmpty(folderRootPath)||FindVisibleFolderItem(folderTree.Items,current)!=null){SelectCurrentFolderFile();return;}
+        string directory;
+        try{directory=System.IO.Path.GetDirectoryName(current);}catch(ArgumentException){return;}catch(PathTooLongException){return;}
+        if(String.IsNullOrEmpty(directory))return;
+        if(SameFolderPath(directory,folderRootPath)||FindExpandedFolderItem(folderTree.Items,directory)!=null)RebuildFolderRoot(folderRootPath,true,current);
+    }
+    void ClearStaleFolderSelection(string current){
+        var selected=folderTree.SelectedItem as TreeViewItem;if(selected==null)return;
+        var entry=selected.Tag as FolderTreeEntry;
+        if(entry!=null&&!entry.IsFolder&&!String.IsNullOrEmpty(current)&&String.Equals(entry.FullPath,current,StringComparison.OrdinalIgnoreCase))return;
+        selected.IsSelected=false;
+    }
+    static bool SameFolderPath(string a,string b){return String.Equals(a.TrimEnd(System.IO.Path.DirectorySeparatorChar),b.TrimEnd(System.IO.Path.DirectorySeparatorChar),StringComparison.OrdinalIgnoreCase);}
+    static TreeViewItem FindExpandedFolderItem(ItemCollection items,string full){
+        foreach(object entry in items){
+            var item=entry as TreeViewItem;if(item==null||!item.IsExpanded)continue;
+            var folder=item.Tag as FolderTreeEntry;if(folder==null||!folder.IsFolder)continue;
+            if(SameFolderPath(folder.FullPath,full))return item;
+            var found=FindExpandedFolderItem(item.Items,full);if(found!=null)return found;
+        }
+        return null;
+    }
     void SelectCurrentFolderFile(){
         if(folderTree==null)return;
         string current=path;
@@ -269,8 +332,6 @@ public partial class MainWindow {
         }
         return null;
     }
-    /* The row under the pointer, and whether the press landed on a fold chevron (the small ToggleButton
-       of the shared row template). Local copies so this tab does not lean on SourceOutline's helpers. */
     static TreeViewItem FolderTreeRowUnder(DependencyObject element){
         while(element!=null){
             var item=element as TreeViewItem;
@@ -290,13 +351,36 @@ public partial class MainWindow {
     }
 }
 
-internal enum FolderTreeIcon {Folder,Markdown,Text,Refresh}
+internal enum FolderTreeIcon {Folder,Markdown,Text,Refresh,NewFile}
+
+internal static class FolderFileCreator {
+    internal static string CreateNewDocument(string dir,string inputName,string defaultExt){
+        string name=DocumentFileName(inputName,defaultExt);
+        string full=System.IO.Path.GetFullPath(System.IO.Path.Combine(dir,name));
+        using(new FileStream(full,FileMode.CreateNew,FileAccess.Write,FileShare.None)){}
+        return full;
+    }
+    internal static string DocumentFileName(string inputName,string defaultExt){
+        if(String.IsNullOrWhiteSpace(inputName)||inputName[0]==' '||inputName.EndsWith(".",StringComparison.Ordinal)||
+           inputName.EndsWith(" ",StringComparison.Ordinal)||inputName.IndexOfAny(System.IO.Path.GetInvalidFileNameChars())>=0||
+           IsReservedDevice(inputName))throw new ArgumentException("Invalid file name.");
+        return FolderTree.IsShownFile(inputName)?inputName:inputName+defaultExt;
+    }
+    static bool IsReservedDevice(string name){
+        int dot=name.IndexOf('.');
+        string stem=(dot<0?name:name.Substring(0,dot)).TrimEnd(' ').ToUpperInvariant();
+        switch(stem){
+            case "CON":case "PRN":case "AUX":case "NUL":case "CONIN$":case "CONOUT$":return true;
+        }
+        return stem.Length==4&&(stem.StartsWith("COM",StringComparison.Ordinal)||stem.StartsWith("LPT",StringComparison.Ordinal))&&
+            "123456789¹²³".IndexOf(stem[3])>=0;
+    }
+}
 
 internal sealed class FolderTreeEntry {
     internal string FullPath="";
     internal string Name="";
     internal bool IsFolder;
-    /* UI-thread only: a folder is read once, on its first expansion. */
     internal bool Loaded;
     internal bool Loading;
 }
@@ -306,11 +390,7 @@ internal sealed class FolderTreeReadResult {
     internal bool Capped;
 }
 
-/* Everything that is not UI wiring for the 파일 tab. No instance state: two windows share it safely. */
 internal static class FolderTree {
-    /* One row text size for the panel (the folder name row, the tree's file names and the heading
-       list): the two tabs read alike and a zoomed document never inflates the narrow panel (user,
-       2026-11-09). */
     internal static double RowFontSize(double baseSize){return Math.Max(12,Math.Min(14,baseSize));}
     internal const int MaxEntries=2000;
     internal const uint FosPickFolders=0x20,FosForceFileSystem=0x40,FosPathMustExist=0x800;
@@ -324,9 +404,6 @@ internal static class FolderTree {
     internal static bool IsShownFile(string name){
         return IsMarkdown(name)||String.Equals(System.IO.Path.GetExtension(name),".txt",StringComparison.OrdinalIgnoreCase);
     }
-    /* One EnumerateFileSystemInfos pass, hidden/system entries skipped, at most MaxEntries rows with
-       one extra seen row proving the listing was cut. A folder that holds none of the extensions is
-       still listed: checking that at any depth would cost time on every expansion. */
     internal static FolderTreeReadResult ReadFolder(string folder){
         var result=new FolderTreeReadResult();
         var folders=new List<FolderTreeEntry>();
@@ -354,15 +431,27 @@ internal static class FolderTree {
     internal static string DisplayName(string folder){
         try{var info=new DirectoryInfo(folder);string name=info.Name;return String.IsNullOrEmpty(name)?folder:name;}catch(ArgumentException){return folder;}catch(IOException){return folder;}catch(System.Security.SecurityException){return folder;}
     }
-    /* Current tab's file folder; when that tab is unsaved, the most recent file's folder; then
-       Documents. */
-    internal static string FolderFor(string file,List<string> recent){
-        string folder=ExistingFolder(file);
-        if(folder!=null)return folder;
-        if(recent!=null)foreach(string entry in recent){folder=ExistingFolder(entry);if(folder!=null)return folder;}
-        string documents=Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
-        if(!String.IsNullOrEmpty(documents)&&Directory.Exists(documents))return documents;
-        return Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,ExactSpelling=true)]
+    static extern uint GetDriveTypeW(string root);
+    internal static bool MayUseNetwork(string file){
+        if(String.IsNullOrEmpty(file))return false;
+        if(file.Length<3||file[1]!=':'||(file[2]!='\\'&&file[2]!='/'))return true;
+        uint type=GetDriveTypeW(file.Substring(0,2)+"\\");
+        return type==0||type==1||type==4;
+    }
+    internal static async Task<string> FolderFor(string file,List<string> recent){
+        var candidates=recent==null?new List<string>():new List<string>(recent);
+        candidates.Insert(0,file);
+        foreach(string entry in candidates){
+            string folder=MayUseNetwork(entry)?await Task.Run(delegate{return ExistingFolder(entry);}):ExistingFolder(entry);
+            if(folder!=null)return folder;
+        }
+        string documents=Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments,Environment.SpecialFolderOption.DoNotVerify);
+        if(!String.IsNullOrEmpty(documents)){
+            bool exists=MayUseNetwork(documents)?await Task.Run(delegate{return Directory.Exists(documents);}):Directory.Exists(documents);
+            if(exists)return documents;
+        }
+        return Environment.GetFolderPath(Environment.SpecialFolder.UserProfile,Environment.SpecialFolderOption.DoNotVerify);
     }
     static string ExistingFolder(string file){
         if(String.IsNullOrEmpty(file))return null;
@@ -372,7 +461,16 @@ internal static class FolderTree {
             return folder!=null&&Directory.Exists(folder)?folder:null;
         }catch(ArgumentException){return null;}catch(NotSupportedException){return null;}catch(IOException){return null;}catch(System.Security.SecurityException){return null;}
     }
-    /* Folders the reader has open, read before a refresh rebuilds the tree. */
+    internal static string CreateTargetDirectory(string root,FolderTreeEntry entry){
+        if(entry==null)return root;
+        return entry.IsFolder?entry.FullPath:System.IO.Path.GetDirectoryName(entry.FullPath);
+    }
+    internal static void AddExpansionBranch(HashSet<string> paths,string root,string target){
+        char slash=System.IO.Path.DirectorySeparatorChar,alt=System.IO.Path.AltDirectorySeparatorChar;
+        string rootPrefix=root.TrimEnd(slash,alt)+slash;
+        for(string dir=target.TrimEnd(slash,alt);dir!=null&&dir.Length>rootPrefix.Length&&dir.StartsWith(rootPrefix,StringComparison.OrdinalIgnoreCase);dir=System.IO.Path.GetDirectoryName(dir))
+            paths.Add(dir);
+    }
     internal static HashSet<string> ExpandedPaths(ItemCollection items){
         var paths=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         AddExpandedPaths(items,paths);
@@ -389,16 +487,13 @@ internal static class FolderTree {
             AddExpandedPaths(item.Items,paths);
         }
     }
-    /* 14 px folder / markdown / text / refresh marks, one round stroke in the panel's Muted ink
-       (a DynamicResource, so a theme switch repaints them without a rebuild). The shared Ui.GridIcon
-       set has no folder or file key (it has a 20 px "open" folder and a Markdown badge), so the
-       file tab draws its own smaller family here. */
     internal static FrameworkElement Icon(FolderTreeIcon kind){
         string data;
         switch(kind){
             case FolderTreeIcon.Markdown:data="M3 1.6 H8.1 L10.9 4.4 V12.4 H3 Z M8.1 1.6 V4.4 H10.9 M4.6 10.4 V6.8 L5.9 8.4 L7.2 6.8 V10.4";break;
             case FolderTreeIcon.Text:data="M3 1.6 H8.1 L10.9 4.4 V12.4 H3 Z M8.1 1.6 V4.4 H10.9 M4.8 6.4 H9.1 M4.8 8.4 H9.1 M4.8 10.4 H7.6";break;
             case FolderTreeIcon.Refresh:data="M11.7 5.4 A4.6 4.6 0 1 0 12.2 9.3 M11.7 2.3 V5.5 H8.5";break;
+            case FolderTreeIcon.NewFile:data="M3 7 H11 M7 3 V11";break;
             default:data="M1.5 3.5 H5.2 L6.8 5.3 H12.5 V11.4 H1.5 Z";break;
         }
         var shape=new System.Windows.Shapes.Path {Data=Geometry.Parse(data),StrokeThickness=1.1,StrokeStartLineCap=PenLineCap.Round,StrokeEndLineCap=PenLineCap.Round,StrokeLineJoin=PenLineJoin.Round};
@@ -414,8 +509,6 @@ internal static class FolderTree {
     }
 }
 
-/* Natural order (digit runs compare as numbers) that ignores case; the app's UI is ordinal, so no
-   culture rules are mixed in. */
 internal sealed class FolderNameComparer : IComparer<string> {
     internal static readonly FolderNameComparer Instance=new FolderNameComparer();
     public int Compare(string left,string right){
@@ -447,8 +540,6 @@ internal sealed class FolderNameComparer : IComparer<string> {
     }
 }
 
-/* Vista IFileOpenDialog with FOS_PICKFOLDERS, so the file tab never loads System.Windows.Forms (the
-   memory goal of this release). The dialog is modal on this window and returns null on cancel. */
 internal static class FolderPicker {
     internal static string Pick(Window owner,string start,string title){
         IFileOpenDialog dialog=null;

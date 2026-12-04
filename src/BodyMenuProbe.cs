@@ -69,6 +69,10 @@ public partial class MainWindow {
     internal void ProbeBodyClearReferences(SourceEditor closing){ClearBodyMenuReferences(closing);}
     internal ContextMenu ProbeBodyOpen(bool keyboard){return BodyMenuForOpen(keyboard);}
     internal ContextMenu ProbeBodyPrepare(int offset){return PrepareBodyMenu(offset);}
+    internal ContextMenu ProbePrepareTabMenu(){UpdateTabMenu(activeDocument);return tabMenu;}
+    internal void ProbeClearMenus(){ClearBodyMenuReferences(null);ClearTabMenuReferences(null);}
+    internal void ProbeMenuDark(bool value){SetDarkNow(value);}
+    internal bool ProbeMenuIsDark {get{return dark;}}
     internal string LiveCodeBodyProbe(int offset){return LiveCodeBodyAt(offset);}
     internal bool ProbePressOnBody(bool onBody){
         var args=new MouseButtonEventArgs(Mouse.PrimaryDevice,Environment.TickCount,MouseButton.Right) {RoutedEvent=UIElement.PreviewMouseDownEvent};
@@ -140,6 +144,7 @@ static class BodyMenuProbe {
             oldHide=window.ProbeBodyHideMarkers;
             window.ProbeBodyLoad(mdFile);Pump(window);
             Check("nothing is built before the first open",!window.ProbeBodyMenuBuilt,"built="+window.ProbeBodyMenuBuilt);
+            CheckMenuSkinBeforeOpen(window);
             SourceEditor editor=window.ProbeBodyEditor;
             Check("the TextArea keeps no stock menu",editor.TextArea.ContextMenu==null,"menu="+(editor.TextArea.ContextMenu==null?"none":"set"));
             Check("a right press on the body belongs to the body menu",window.ProbePressOnBody(true)&&!window.ProbePressOnBody(false),"body="+window.ProbePressOnBody(true)+", window="+window.ProbePressOnBody(false));
@@ -175,6 +180,25 @@ static class BodyMenuProbe {
         File.WriteAllText(Path.Combine(folder,"body-menu-probe.txt"),text,new UTF8Encoding(false));
         File.WriteAllText(all&&exit==0?pass:fail,text,new UTF8Encoding(false));
         return all&&exit==0?0:1;
+    }
+
+    static void CheckMenuSkinBeforeOpen(MainWindow window){
+        bool oldDark=window.ProbeMenuIsDark;
+        try{
+            window.ProbeMenuDark(true);
+            ContextMenu body=window.ProbeBodyPrepare(0),tabs=window.ProbePrepareTabMenu();
+            Check("body menu is dark before popup opens",HasDarkMenuSkin(body),"");
+            Check("tab menu is dark before popup opens",HasDarkMenuSkin(tabs),"");
+            window.ProbeMenuDark(false);
+            Check("body menu restores system skin before popup opens",HasSystemMenuSkin(window.ProbeBodyPrepare(0)),"");
+            Check("tab menu restores system skin before popup opens",HasSystemMenuSkin(window.ProbePrepareTabMenu()),"");
+        }finally{window.ProbeClearMenus();window.ProbeMenuDark(oldDark);}
+    }
+    static bool HasDarkMenuSkin(ContextMenu menu){
+        return !menu.IsOpen&&Object.ReferenceEquals(menu.Template,Ui.DarkMenuTemplate())&&Object.ReferenceEquals(((MenuItem)menu.Items[0]).Style,Ui.DarkSubMenuItemStyle());
+    }
+    static bool HasSystemMenuSkin(ContextMenu menu){
+        return !menu.IsOpen&&!Object.ReferenceEquals(menu.Template,Ui.DarkMenuTemplate())&&!Object.ReferenceEquals(((MenuItem)menu.Items[0]).Style,Ui.DarkSubMenuItemStyle());
     }
 
     // Offsets and line numbers are read from the loaded document, not from the fixture constant.

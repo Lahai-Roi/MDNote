@@ -1,22 +1,12 @@
 using System;
 using System.Collections.Generic;
-using System.Text.RegularExpressions;
 using System.Windows.Media;
 using ICSharpCode.AvalonEdit.Document;
 using ICSharpCode.AvalonEdit.Rendering;
 namespace MDNote {
-// Live preview port of the basic view's fenced-code colors (CodeHighlight.cs, DecorateCode).
-// The tokenizer, keyword set and language set are reused, not copied: the partial part of
-// Markdown at the bottom of this file reaches the private statics in CodeHighlight.cs because
-// every Markdown source file declares the same partial class. Only the color table is mirrored
-// here, because DecorateCode builds FlowDocument Runs and cannot be called from the live view.
-// The host supplies "fence language of this code body line, or null" as a delegate, so a
-// colorize call never scans the document and costs O(line length). Fence lines and unknown
-// languages are left untouched; only the foreground of colored tokens changes.
 internal sealed class LiveCodeHighlight : DocumentColorizingTransformer {
     internal enum TokenKind { None=0, Comment=1, String=2, Number=3, Keyword=4 }
     internal struct Token { internal int Start, Length; internal TokenKind Kind; }
-    // Same light/dark values as the inline table on CodeHighlight.cs:16.
     const string CommentTextHex="#5A7150", CommentDarkHex="#91A18C";
     const string StringTextHex="#92512D", StringDarkHex="#DAB48B";
     const string NumberTextHex="#246D58", NumberDarkHex="#A6C7B7";
@@ -27,57 +17,170 @@ internal sealed class LiveCodeHighlight : DocumentColorizingTransformer {
     static readonly Brush KeywordText=Ui.Brush(KeywordTextHex), KeywordDark=Ui.Brush(KeywordDarkHex);
     readonly Func<DocumentLine,string> languageOf;
     readonly Func<bool> isDark;
-    // Primary form: the host answers the fence language per line from its own per-line state
-    // (null on fence lines and on every line outside a fenced block).
     internal LiveCodeHighlight(Func<DocumentLine,string> languageOf, Func<bool> isDark) {
         this.languageOf = languageOf;
         this.isDark = isDark;
     }
-    // Convenience form for a host whose per-line state only distinguishes code body lines
-    // (live LineInfo has Code/FenceLine but no information string): the language is recovered
-    // from the block's opening fence by LanguageResolver and cached per block.
     internal LiveCodeHighlight(TextDocument document, Func<DocumentLine,bool> isCodeBody, Func<bool> isDark) {
         languageOf = LanguageResolver(document, isCodeBody);
         this.isDark = isDark;
     }
+    const int BlockCommentWindow = 512, BlockCommentRuns = 16, FenceSearchLimit = 1024;
+    sealed class FenceRun {
+        internal DocumentLine Fence;
+        internal int Start, LineCount;
+        internal readonly List<DocumentLine> Lines = new List<DocumentLine>();
+        internal readonly List<int> Exit = new List<int>();
+        internal ITextSourceVersion Version;
+        internal bool Check;
+    }
+    readonly Dictionary<DocumentLine,FenceRun> runs = new Dictionary<DocumentLine,FenceRun>();
+    TextDocument runDocument;
+    bool flipRequested, redrawPending;
     protected override void ColorizeLine(DocumentLine line) {
-        if (line == null || line.Length == 0 || languageOf == null) return;
+        if (line == null || languageOf == null) return;
         string language = languageOf(line);
         if (language == null || language.Length == 0) return;
-        string text = CurrentContext.Document.GetText(line.Offset, line.Length);
-        bool dark = isDark != null && isDark();
-        foreach (Token token in Tokens(text, language)) {
-            int start = line.Offset + token.Start;
-            Brush brush = TokenBrush(token.Kind, dark);
-            if (brush == null) continue;
-            ChangeLinePart(start, start + token.Length, delegate(VisualLineElement element) {
-                element.TextRunProperties.SetForegroundBrush(brush);
-            });
+        bool track = Markdown.HasBlockComment(language), colorize = Markdown.CanColorizeCode(line.Length);
+        if (!track && !colorize) return;
+        TextDocument document = CurrentContext.Document;
+        string text = document.GetText(line.Offset, line.Length);
+        FenceRun run = null;
+        int index = 0;
+        int entering = 0;
+        if (track) {
+            DocumentLine fence = FenceFor(document, line);
+            if (fence != null) {
+                run = runs[fence];
+                index = line.LineNumber - fence.LineNumber - 1;
+                entering = IncomingState(document, run, index, language);
+            }
+        }
+        int exiting = entering;
+        if (colorize) {
+            bool complete;
+            bool dark = isDark != null && isDark();
+            foreach (Token token in Markdown.ScanCodeTokens(text, language, null, true, ref exiting, out complete)) {
+                int start = line.Offset + token.Start;
+                Brush brush = TokenBrush(token.Kind, dark);
+                if (brush == null) continue;
+                ChangeLinePart(start, start + token.Length, delegate(VisualLineElement element) {
+                    element.TextRunProperties.SetForegroundBrush(brush);
+                });
+            }
+        } else exiting = Markdown.BlockCommentExit(text, language, entering);
+        if (run != null && index - run.Start == run.Lines.Count) AppendExit(run, line, exiting);
+        if (flipRequested) {
+            flipRequested = false;
+            ScheduleRedraw(CurrentContext.TextView);
         }
     }
-    // Pure tokenizer for probes: the colored spans of one line of code, in document order.
-    // Unknown or plain-text languages and uncolored words produce no span. Comments and
-    // strings that span lines are colored on each line only (no state is carried across
-    // lines, so the cost stays O(line); the basic view sees the whole block at once).
+    DocumentLine FenceFor(TextDocument document, DocumentLine line) {
+        if (!Object.ReferenceEquals(runDocument, document)) { runs.Clear(); runDocument = document; }
+        DocumentLine previous = line.PreviousLine;
+        if (previous == null) return null;
+        foreach (FenceRun run in runs.Values) {
+            DocumentLine fence = run.Fence;
+            if (fence.IsDeleted) continue;
+            SyncRun(document, run);
+            bool adjacent = Object.ReferenceEquals(previous, fence);
+            if (!adjacent) {
+                int at = previous.LineNumber - fence.LineNumber - 1 - run.Start;
+                adjacent = at >= 0 && at < run.Lines.Count && Object.ReferenceEquals(run.Lines[at], previous);
+            }
+            if (adjacent && languageOf(fence) == null) return fence;
+        }
+        int steps = 0;
+        while (previous != null && languageOf(previous) != null) {
+            if (++steps > FenceSearchLimit) return null;
+            previous = previous.PreviousLine;
+        }
+        if (previous == null) return null;
+        if (!runs.ContainsKey(previous)) {
+            if (runs.Count >= BlockCommentRuns) runs.Clear();
+            runs[previous] = new FenceRun { Fence = previous, Version = document.Version, LineCount = document.LineCount };
+        }
+        return previous;
+    }
+    int IncomingState(TextDocument document, FenceRun run, int index, string language) {
+        if (index <= 0) return 0;
+        int need = index - 1, end = run.Start + run.Lines.Count;
+        if (need < run.Start || need - end >= BlockCommentWindow) {
+            run.Start = Math.Max(0, need - BlockCommentWindow + 1);
+            ClearRun(run);
+            end = run.Start;
+        }
+        if (need >= end) {
+            DocumentLine at = run.Lines.Count > 0 ? run.Lines[run.Lines.Count - 1].NextLine : document.GetLineByNumber(run.Fence.LineNumber + 1 + end);
+            int state = run.Lines.Count > 0 ? run.Exit[run.Lines.Count - 1] : 0;
+            for (int i = end; i <= need; i++) {
+                int exit = Markdown.BlockCommentExit(document.GetText(at.Offset, at.Length), language, state);
+                AppendExit(run, at, exit);
+                state = exit;
+                at = at.NextLine;
+            }
+        }
+        return run.Exit[need - run.Start];
+    }
+    void AppendExit(FenceRun run, DocumentLine line, int exit) {
+        int at = run.Lines.Count;
+        if (run.Check) {
+            if (at < run.Exit.Count && run.Exit[at] != exit) flipRequested = true;
+            run.Check = false;
+        }
+        run.Lines.Add(line);
+        if (at < run.Exit.Count) run.Exit[at] = exit; else run.Exit.Add(exit);
+    }
+    static void ClearRun(FenceRun run) {
+        run.Lines.Clear();
+        run.Exit.Clear();
+        run.Check = false;
+    }
+    static bool HasNewline(ITextSource text) {
+        return text != null && text.TextLength > 0 &&
+            (text.IndexOf('\n', 0, text.TextLength) >= 0 || text.IndexOf('\r', 0, text.TextLength) >= 0);
+    }
+    void MarkUnknown(FenceRun run, int keep) {
+        bool rendered = run.Exit.Count > keep;
+        if (run.Lines.Count > keep) run.Lines.RemoveRange(keep, run.Lines.Count - keep);
+        if (run.Exit.Count > keep) run.Exit.RemoveRange(keep, run.Exit.Count - keep);
+        run.Check = false;
+        if (rendered) flipRequested = true;
+    }
+    void SyncRun(TextDocument document, FenceRun run) {
+        ITextSourceVersion now = document.Version;
+        if (Object.ReferenceEquals(run.Version, now)) return;
+        int changes = 0, offset = 0;
+        bool multiline = document.LineCount != run.LineCount;
+        foreach (TextChangeEventArgs change in run.Version.GetChangesTo(now)) {
+            if (++changes > 1) break;
+            offset = change.Offset;
+            if (!multiline && (HasNewline(change.RemovedText) || HasNewline(change.InsertedText))) multiline = true;
+        }
+        run.Version = now;
+        run.LineCount = document.LineCount;
+        if (changes != 1) { MarkUnknown(run, 0); return; }
+        int fenceNumber = run.Fence.LineNumber;
+        int changeLine = document.GetLineByOffset(Math.Min(offset, document.TextLength)).LineNumber;
+        if (changeLine < fenceNumber) return;
+        if (changeLine == fenceNumber) { ClearRun(run); return; }
+        int raw = changeLine - fenceNumber - 1 - run.Start;
+        int keep = Math.Max(0, Math.Min(run.Lines.Count, raw));
+        if (multiline) { MarkUnknown(run, keep); return; }
+        if (run.Lines.Count > keep) run.Lines.RemoveRange(keep, run.Lines.Count - keep);
+        if (raw <= keep) run.Check = true;
+    }
+    void ScheduleRedraw(TextView view) {
+        if (redrawPending || view == null) return;
+        redrawPending = true;
+        view.Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, new Action(delegate {
+            redrawPending = false;
+            view.Redraw();
+        }));
+    }
     internal static List<Token> Tokens(string text, string language) {
-        var tokens = new List<Token>();
-        if (text == null || text.Length == 0 || !Markdown.IsCodeTokenLanguage(language)) return tokens;
-        int at = 0;
-        while (at < text.Length) {
-            Match match = Markdown.NextCodeToken(text, at);
-            if (!match.Success || match.Length <= 0) break;
-            TokenKind kind = TokenKindOf(match);
-            if (kind != TokenKind.None) tokens.Add(new Token { Start=match.Index, Length=match.Length, Kind=kind });
-            at = match.Index + match.Length;
-        }
-        return tokens;
-    }
-    static TokenKind TokenKindOf(Match match) {
-        if (match.Groups["comment"].Success) return TokenKind.Comment;
-        if (match.Groups["str"].Success) return TokenKind.String;
-        if (match.Groups["num"].Success) return TokenKind.Number;
-        if (match.Groups["word"].Success && Markdown.IsCodeTokenKeyword(match.Value)) return TokenKind.Keyword;
-        return TokenKind.None;
+        bool complete;
+        return Markdown.ScanCodeTokens(text, language, null, out complete);
     }
     internal static Brush TokenBrush(TokenKind kind, bool dark) {
         switch (kind) {
@@ -88,7 +191,7 @@ internal sealed class LiveCodeHighlight : DocumentColorizingTransformer {
         }
         return null;
     }
-    // Hex twin of TokenBrush for probes that assert colors without touching brushes.
+#if PROBES
     internal static string TokenColorHex(TokenKind kind, bool dark) {
         switch (kind) {
             case TokenKind.Comment: return dark ? CommentDarkHex : CommentTextHex;
@@ -98,28 +201,10 @@ internal sealed class LiveCodeHighlight : DocumentColorizingTransformer {
         }
         return null;
     }
-    // Information string of a fence opener: "```python", "~~~js title=x", up to three leading
-    // spaces (same shape as the live ReadFence and MDNote.cs's fence regex, which rejects a
-    // backtick fence whose info string contains a backtick). Returns null for non-fence lines.
+#endif
     internal static string FenceLanguage(string text) {
-        if (text == null) return null;
-        int p = 0;
-        while (p < text.Length && p < 4 && text[p] == ' ') p++;
-        if (p > 3 || p >= text.Length) return null;
-        char c = text[p];
-        if (c != '`' && c != '~') return null;
-        int start = p;
-        while (p < text.Length && text[p] == c) p++;
-        if (p - start < 3) return null;
-        string info = text.Substring(p).Trim();
-        if (info.Length == 0) return null;
-        if (c == '`' && info.IndexOf('`') >= 0) return null;
-        return info;
+        return MarkdownLivePreview.FenceInfo(text);
     }
-    // Fallback language source: walks back over the host's code body lines to the opening
-    // fence and caches it. Lines are colorized top to bottom, so only the first line of a
-    // block pays the walk; the following lines re-read the (short) fence line so an edited
-    // information string is picked up on the next render.
     internal static Func<DocumentLine,string> LanguageResolver(TextDocument document, Func<DocumentLine,bool> isCodeBody) {
         return new FenceLanguages(document, isCodeBody).LanguageFor;
     }
@@ -145,23 +230,10 @@ internal sealed class LiveCodeHighlight : DocumentColorizingTransformer {
             lastBody = previous == null ? null : line;
             return previous == null ? null : FenceLanguage(document.GetText(previous.Offset, previous.Length));
         }
-        // A whole-document replace detaches DocumentLine objects without IsDeleted, so the
-        // cached fence is only trusted while the document still returns the same object.
         bool Alive(DocumentLine line) {
             return document != null && line != null && !line.IsDeleted && line.LineNumber >= 1 && line.LineNumber <= document.LineCount &&
                 document.GetLineByNumber(line.LineNumber) == line;
         }
-    }
-}
-// Thin wrappers over the basic view's tokenizer. Keep the rules themselves in CodeHighlight.cs:
-// these three fields are private members of the same partial class, so nothing is duplicated.
-public static partial class Markdown {
-    internal static Match NextCodeToken(string text, int start) { return CodeTokenRegex.Tokens.Match(text, start); }
-    internal static bool IsCodeTokenKeyword(string word) { return codeKeywords.Contains(word); }
-    internal static bool IsCodeTokenLanguage(string language) {
-        if (language == null) return false;
-        if (codeLanguages.Contains(language)) return true;
-        return codeLanguages.Contains(language.Split(' ')[0]);
     }
 }
 }

@@ -17,8 +17,6 @@ using ICSharpCode.AvalonEdit.Rendering;
 using ICSharpCode.AvalonEdit.Utils;
 
 namespace MDNote {
-// Research window and bench adapter for MarkdownLivePreview. Unlike the product host,
-// it applies the font/wrap/colors to the editor itself and restores them on Dispose.
 internal static class LivePreviewSpike {
     internal sealed class Options {
         internal double FontSize=16;
@@ -87,14 +85,11 @@ internal static class LivePreviewSpike {
     internal static int RunWindow(string file) {
         var app = new Application { ShutdownMode=ShutdownMode.OnMainWindowClose };
         var options = new Options { BaseDirectory=Path.GetDirectoryName(Path.GetFullPath(file)) };
-        // Generated text only; this comparison precedes installation on the real editor.
         string heights = ProbeHeights(options);
         var editor = new SourceEditor {
             FontFamily=new FontFamily(options.Family), FontSize=options.FontSize,
             WordWrap=options.WordWrap
         };
-        // Configure default metrics while the document is still empty: this fork
-        // traverses its height tree when DefaultLineHeight changes.
         editor.TextArea.TextView.LineHeight = double.NaN;
         editor.Text = File.ReadAllText(file, Encoding.UTF8);
         editor.Document.UndoStack.SizeLimit = int.MaxValue;
@@ -122,7 +117,6 @@ internal static class LivePreviewSpike {
         Window oldMain = app == null ? null : app.MainWindow;
         ShutdownMode oldShutdown = app == null ? ShutdownMode.OnExplicitShutdown : app.ShutdownMode;
         try {
-            // Showing the first temporary window must not shut down RunWindow's Application.
             if (app != null) app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
             probe = new SourceEditor {
                 FontFamily=new FontFamily(options.Family), FontSize=options.FontSize,

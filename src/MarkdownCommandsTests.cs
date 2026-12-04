@@ -38,6 +38,15 @@ internal static class MarkdownCommandsProbe {
                     report.Append('\n');
                 }
             }
+            cases++;
+            if (LargeCommandReferenceLookupIsBounded()) {
+                passed++;
+                report.Append("PASS R20-02 large detached command reference lookup is bounded\n");
+            } else {
+                failed++;
+                all = false;
+                report.Append("FAIL R20-02 large detached command reference lookup is bounded\n");
+            }
             // The "#heading" rule the live jump shares with the basic view (AnchorRule): Korean
             // letters survive, text is trimmed and lower-cased, everything outside letters, digits,
             // '_', ' ' and '-' is dropped, and then every space becomes '-'.
@@ -96,6 +105,24 @@ internal static class MarkdownCommandsProbe {
         return exit;
     }
 
+    static bool LargeCommandReferenceLookupIsBounded() {
+        const string line = "[guide]";
+        const string markdown = line + "\n\n[guide]: https://example.com";
+        string larger = "\n\n" + new string('x', 1048576);
+        var cold = new TextDocument(markdown + larger);
+        int scans = MarkdownLivePreview.Session.ReferenceScansProbe;
+        var coldTokens = MarkdownLivePreview.CommandInlineTokens(cold, line);
+        bool coldSkipped = coldTokens.Count == 0 && MarkdownLivePreview.Session.ReferenceScansProbe == scans;
+        var warm = new TextDocument(markdown);
+        var warmTokens = MarkdownLivePreview.CommandInlineTokens(warm, line);
+        bool found = warmTokens.Count == 1 && warmTokens[0].Kind == MarkdownLivePreview.InlineTokenKind.Reference;
+        warm.Insert(warm.TextLength, larger);
+        scans = MarkdownLivePreview.Session.ReferenceScansProbe;
+        var reused = MarkdownLivePreview.CommandInlineTokens(warm, line);
+        return coldSkipped && found && reused.Count == 1 && reused[0].Kind == MarkdownLivePreview.InlineTokenKind.Reference &&
+            MarkdownLivePreview.Session.ReferenceScansProbe == scans;
+    }
+
     sealed class CommandCase {
         internal string Name;
         internal string Input;
@@ -111,6 +138,8 @@ internal static class MarkdownCommandsProbe {
         // The armed pair plus this input must not be written at all: the host then inserts the
         // input plainly instead of wrapping it into a fence-starting run.
         internal bool TypedNull;
+        internal string SteppedPast;
+        internal string DisarmedProperty;
     }
 
     static void Add(List<CommandCase> cases, string name, string input, string expected,
@@ -315,6 +344,14 @@ internal static class MarkdownCommandsProbe {
             start = result.SelectionStart;
             length = result.SelectionLength;
         }
+        if (test.SteppedPast != null && test.SteppedPast != result.SteppedPast) {
+            detail = "expected ended marker " + test.SteppedPast + ", got " + result.SteppedPast;
+            return false;
+        }
+        if (test.DisarmedProperty != null && (test.DisarmedProperty != result.DisarmedProperty || result.Edits.Count != 0)) {
+            detail = "expected disarm-only result for " + test.DisarmedProperty;
+            return false;
+        }
         string actual = edited.Text;
         if (actual != expected) {
             detail = "text expected=\"" + Escape(expected) + "\" actual=\"" + Escape(actual) + "\"";
@@ -422,6 +459,43 @@ internal static class MarkdownCommandsProbe {
         Add(cases, "bold keeps end spaces outside", "« hello »", " **«hello»** ", Inline("**"));
         Add(cases, "bold removes outside markers", "**«world»**", "«world»", Inline("**"));
         Add(cases, "bold removes inside markers", "«**world**»", "«world»", Inline("**"));
+        Add(cases, "bold removes underscores outside selection", "__«world»__", "«world»", Inline("**"));
+        Add(cases, "bold removes underscores inside selection", "«__world__»", "«world»", Inline("**"));
+        Add(cases, "bold splits an underscore run", "__«a» b__", "«a» __b__", Inline("**"));
+        Add(cases, "italic removes underscores outside selection", "_«world»_", "«world»", Inline("*"));
+        Add(cases, "underscore bold remove right", "__hello«world»__", "**hello**«world»", Inline("**"));
+        Add(cases, "underscore bold remove left", "__«hello»world__", "«hello»**world**", Inline("**"));
+        Add(cases, "underscore italic remove middle", "_hello«wor»ld_", "*hello*«wor»*ld*", Inline("*"));
+        Add(cases, "underscore bold keep valid left", "__hello «wor»ld__", "__hello__ «wor»**ld**", Inline("**"));
+        Add(cases, "underscore bold extend from left", "pr«e __bold__»", "pr**«e bold**»", Inline("**"));
+        Add(cases, "underscore bold extend to right", "__bold__« wo»rd", "**bold« wo»**rd", Inline("**"));
+        Add(cases, "underscore bold merge two runs", "pr«e __one__ two __three__ f»oo", "pr**«e one two three f»**oo", Inline("**"));
+        Add(cases, "underscore bold keep valid remainder", "__hello «world»__", "__hello__ «world»", Inline("**"));
+        Add(cases, "underscore insertion repair touches only the affected run in a virtual quote/list line",
+            "> - before ‸_word_ after", "> - before x‸*word* after",
+            delegate(TextDocument document, int start, int length) {
+                string line = document.GetText(0, document.TextLength);
+                var spans = MarkdownInlineSpans.Build(MarkdownLivePreview.ParseInlineText(line, false), line);
+                var plan = MarkdownInlineSpans.PlanUnderscoreInsertion(spans, line, start, "x");
+                return plan != null && plan.Edits.Count == 1 && plan.Edits[0].Offset == start && plan.Edits[0].Length == 6 ? plan : null;
+            });
+        Add(cases, "table pipe separates emphasis for URL paste", "| «*a» | b* |", null,
+            delegate(TextDocument document, int start, int length) {
+                string row = document.GetText(0, document.TextLength);
+                return LinkPasteRules.CutsInlinePair(row, start, start + length) &&
+                    !LinkPasteRules.CutsInlinePair(row, start, start + length, true) ? null : new CommandResult();
+            });
+        Add(cases, "table pipe separates link labels for URL paste", "| «[a» | b](https://example.com) |", null,
+            delegate(TextDocument document, int start, int length) {
+                string row = document.GetText(0, document.TextLength);
+                return LinkPasteRules.TouchesLinkOrReference(row, start, start + length) &&
+                    !LinkPasteRules.TouchesLinkOrReference(row, start, start + length, true) ? null : new CommandResult();
+            });
+        Add(cases, "mermaid fence follows shared backtick tail rule", "‸", null,
+            delegate(TextDocument document, int start, int length) {
+                return !MermaidRender.IsMermaidFence("```mermaid `x") && MermaidRender.IsMermaidFence("  ~~~~\tMermaid `x") &&
+                    MermaidRender.IsMermaidFence("```mermaid option") ? null : new CommandResult();
+            });
         AddArm(cases, "bold caret with no word arms the style", "ab ‸", "**", "**", Inline("**"));
         AddArm(cases, "bold caret with no word wraps the first input", "ab ‸", "**", "**", "x", "ab **x‸**", Inline("**"));
         Add(cases, "bold multi-line adds per line", "«one\ntwo»", "**«one**\n**two»**", Inline("**"));
@@ -518,6 +592,10 @@ internal static class MarkdownCommandsProbe {
         Add(cases, "code needing three ticks at a line start returns null", "«`a``b»", null, Inline("`"));
         Add(cases, "code removes a padded single tick", "«` ``a `»", "«``a»", Inline("`"));
         Add(cases, "code removes single fence", "`«x»`", "«x»", Inline("`"));
+        Add(cases, "code between adjacent spans preserves both pairs and spaces", "`foo` «and» `bar`", "`foo` `«and»` `bar`", Inline("`"));
+        Add(cases, "code caret between adjacent spans wraps its word", "`foo` a‸nd `bar`", "`foo` `a‸nd` `bar`", Inline("`"));
+        Add(cases, "code across two spans wraps without stripping their ticks", "«`a` and `b`»", "`` «`a` and `b`» ``", Inline("`"));
+        Add(cases, "code between adjacent spans in a cell preserves both pairs", "| h |\n|---|\n| `foo` «and» `bar` |", "| h |\n|---|\n| `foo` `«and»` `bar` |", Inline("`"));
         Add(cases, "code removes long fence with padding", "`` «a`b» ``", "«a`b»", Inline("`"));
         Add(cases, "code removes long fence selected whole", "«`` a`b ``»", "«a`b»", Inline("`"));
         // 11-08 user video: "`코드`" pasted from a page whose code showed the backticks ("`` `코드` ``"), then the code button on it split the markers.
@@ -581,6 +659,8 @@ internal static class MarkdownCommandsProbe {
         Add(cases, "heading on empty quoted list item", "> - ‸", "> # ‸", Heading(1));
         Add(cases, "heading on empty quoted line", "> ‸", "> # ‸", Heading(1));
         Add(cases, "heading mixed levels keeps line and sets all", "«# one\ntwo»", "«## one\n## two»", Heading(2));
+        Add(cases, "R7-03 heading decides once across a table",
+            "«# one\n| a |\n|---|\ntwo»", "«# one\n| a |\n|---|\n# two»", Heading(1));
         Add(cases, "heading CRLF multi-line", "«one\r\ntwo»", "# «one\r\n# two»", Heading(1));
         Add(cases, "heading level zero on body returns null", "«x»", null, Heading(0));
         Add(cases, "heading invalid level returns null", "«x»", null, Heading(7));
@@ -597,11 +677,14 @@ internal static class MarkdownCommandsProbe {
         Add(cases, "level zero over paragraphs around a fence leaves the fence alone",
             "«# ```\n```\n# code\n```\n# below»", "«# ```\n```\n# code\n```\nbelow»", Heading(0));
         Add(cases, "heading caret on a fence line returns null", "‸```\ntext\n```", null, Heading(2));
-        // A "====" under a closing fence is not a setext underline of the fence: the command used
-        // to read the fence line as its paragraph, write "## " onto the fence and leave the block
-        // unclosed (b56c9 format-abuse: cmd:h2 left a code fence unclosed).
+        // A closing fence cannot supply a setext paragraph. Dashes are a rule here;
+        // equals signs are ordinary text and can take a heading without touching the fence.
         Add(cases, "heading on a rule under a closing fence returns null",
-            "```\ncode\n```\n«====»\ntail", null, Heading(2));
+            "```\ncode\n```\n«---»\ntail", null, Heading(2));
+        Add(cases, "heading on literal equals under a closing fence leaves the fence alone",
+            "```\ncode\n```\n«====»\ntail", "```\ncode\n```\n## «====»\ntail", Heading(2));
+        Add(cases, "heading skips a spaced rule inside a quote",
+            "> «- - -»", null, Heading(2));
         // A setext heading ("제목" + "====" / "----") is the heading the screen draws, so the
         // heading command writes the ATX marker and takes the underline with it in one command
         // (the old marker left the "====" as a body line or turned "----" into a rule), and the
@@ -612,16 +695,34 @@ internal static class MarkdownCommandsProbe {
         Add(cases, "heading same level on a setext heading returns to body", "«제목»\n====", "«제목»", Heading(1));
         Add(cases, "heading level zero on a setext heading drops the underline", "«제목»\n====", "«제목»", Heading(0));
         Add(cases, "heading caret on the underline edits its paragraph", "제목\n«====»", "## 제목‸", Heading(2));
+        Add(cases, "heading preserves rule below a link definition", "«[ref]: https://example.com»\n---", "## «[ref]: https://example.com»\n---", Heading(2));
+        Add(cases, "heading preserves equals below a footnote definition", "«[^1]: note»\n===", "# «[^1]: note»\n===", Heading(1));
         Add(cases, "heading over a setext heading keeps the next line", "«제목»\n====\n본문", "## «제목»\n본문", Heading(2));
         Add(cases, "heading over a setext heading CRLF", "«제목»\r\n====", "## «제목»", Heading(2));
+        Add(cases, "heading skips blank lines in multi-paragraph selection", "«a\n\nb»", "## «a\n\n## b»", Heading(2));
+        Add(cases, "heading toggles off across blank lines", "«## a\n\n## b»", "«a\n\nb»", Heading(2));
+        Add(cases, "heading toggles off across quoted blank lines", "«> ## a\n>\n> ## b»", "«> a\n>\n> b»", Heading(2));
 
         // ToggleList.
         Add(cases, "bullet add", "«a»", "- «a»", ListAs(ListKind.Bullet));
         Add(cases, "bullet add multi-line", "«a\nb»", "- «a\n- b»", ListAs(ListKind.Bullet));
         Add(cases, "bullet remove", "- «a»", "«a»", ListAs(ListKind.Bullet));
+        Add(cases, "R6-02 merged descending list edits map both selection endpoints", "- «aaa\n- bbb»", "«aaa\nbbb»",
+            delegate(TextDocument document, int start, int length) {
+                CommandResult part = MarkdownCommands.ToggleList(document, start, length, ListKind.Bullet);
+                if (part == null) return null;
+                var merged = new CommandResult();
+                merged.Edits.AddRange(part.Edits);
+                MarkdownCommands.FinishSelection(merged, start, start + length);
+                return merged;
+            });
+        Add(cases, "R6-17 list removal keeps the marker that hides a fence opener", "- «```code»\nbody", null, ListAs(ListKind.Bullet));
         Add(cases, "number add", "«a»", "1. «a»", ListAs(ListKind.Number));
         Add(cases, "number renumbers converted lines", "«1. a\n- b»", "«1. a\n2. b»", ListAs(ListKind.Number));
         Add(cases, "number indentation levels are independent", "«a\n  b\nc»", "1. «a\n  1. b\n2. c»", ListAs(ListKind.Number));
+        Add(cases, "R44-06 nested bullet list to numbered preserves nesting and resets sub-counters",
+            "«- a\n  - a1\n  - a2\n- b\n  - b1»", "«1. a\n   1. a1\n   2. a2\n2. b\n   1. b1»", ListAs(ListKind.Number));
+        Add(cases, "R44-01 bullet link labeled X is not a task box", "- ‸[X](https://x.com)", null, Task());
         Add(cases, "number converts to bullet", "1. «a»", "- «a»", ListAs(ListKind.Bullet));
         Add(cases, "task add", "«a»", "- [ ] «a»", ListAs(ListKind.Task));
         Add(cases, "task remove", "- [ ] «a»", "«a»", ListAs(ListKind.Task));
@@ -648,12 +749,61 @@ internal static class MarkdownCommandsProbe {
             "«>    hello»", "«>    1. hello»", ListAs(ListKind.Number));
         Add(cases, "number levels outside quotes stay independent",
             "«- a\n    - b\n- c»", "«1. a\n    1. b\n2. c»", ListAs(ListKind.Number));
+        Add(cases, "bullet skips blank lines in multi-paragraph selection", "«a\n\nb»", "- «a\n\n- b»", ListAs(ListKind.Bullet));
+        Add(cases, "number skips blank lines in multi-paragraph selection", "«a\n\nb»", "1. «a\n\n2. b»", ListAs(ListKind.Number));
+        Add(cases, "task skips blank lines in multi-paragraph selection", "«a\n\nb»", "- [ ] «a\n\n- [ ] b»", ListAs(ListKind.Task));
+        Add(cases, "bullet removes loose list across blank lines", "«- a\n\n- b»", "«a\n\nb»", ListAs(ListKind.Bullet));
+        Add(cases, "bullet skips quoted blank line in selection", "«> a\n>\n> b»", "«> - a\n>\n> - b»", ListAs(ListKind.Bullet));
+        Add(cases, "fb18r9-neon2 bullet skips spaced rule", "«- - -»", null, ListAs(ListKind.Bullet));
+        Add(cases, "fb18r9-neon2 bullet skips quoted spaced rule", "> «- - -»", null, ListAs(ListKind.Bullet));
+        Add(cases, "fb18r9-neon2 number skips spaced rule in selection", "«a\n- - -\nb»", "1. «a\n- - -\n2. b»", ListAs(ListKind.Number));
+        Add(cases, "fb18r9-neon2 bullet removes list across spaced rule", "«- a\n- - -\n- b»", "«a\n- - -\nb»", ListAs(ListKind.Bullet));
+        Add(cases, "fb18r10-1 bullet off across dash rule neutralizes rule", "«- a\n---\n- b»", "«a\n***\nb»", ListAs(ListKind.Bullet));
+        Add(cases, "fb18r10-1 single bullet off above dash rule neutralizes rule", "- «a»\n---", "«a»\n***", ListAs(ListKind.Bullet));
+        Add(cases, "fb18r10-1 number off across dash rule neutralizes rule", "«1. a\n---\n2. b»", "«a\n***\nb»", ListAs(ListKind.Number));
+        Add(cases, "fb18r10-1 quote off across quoted dash rule neutralizes rule", "«> a\n> ---»", "«a\n***»", QuoteCommand());
+        Add(cases, "fb18r10-1 quote off on quoted dash rule under paragraph neutralizes rule", "a\n> «---»", "a\n«***»", QuoteCommand());
+        Add(cases, "fb18r10-1 number off on ordered dash rule under paragraph neutralizes rule", "a\n1. «---»", "a\n«***»", ListAs(ListKind.Number));
+        Add(cases, "fb18r10-1 heading off exposing next dash rule neutralizes rule", "«a\n===\n---»", "«a\n***»", Heading(0));
+        Add(cases, "fb18r10-1 heading off above equals inserts blank line", "# «a»\n===", "«a»\n\n===", Heading(0));
+        Add(cases, "fb18r10-1 bullet off under lazy quote keeps dash rule", "> q\n- «a»\n---", "> q\n«a»\n---", ListAs(ListKind.Bullet));
+        Add(cases, "fb18r10-1 backspace list marker above dash rule neutralizes rule", "- ‸a\n---", "‸a\n***",
+            delegate(TextDocument document, int start, int length) { return MarkdownStructuralInput.Backspace(document, start, false); });
+        Add(cases, "fb18r10-1 backspace quote on dash rule under paragraph neutralizes rule", "a\n> ‸---", "a\n‸***",
+            delegate(TextDocument document, int start, int length) { return MarkdownStructuralInput.Backspace(document, start, false); });
+        Add(cases, "fb18r10-1 backspace quote on equals under paragraph inserts blank line", "a\n> ‸===", "a\n\n‸===",
+            delegate(TextDocument document, int start, int length) { return MarkdownStructuralInput.Backspace(document, start, false); });
+        Add(cases, "fb18r10-2 bullet on setext h1 converts to atx and drops underline", "«Title\n===»", "- # «Title»", ListAs(ListKind.Bullet));
+        Add(cases, "fb18r10-2 number on setext h2 converts to atx and drops underline", "«Title\n---»", "1. ## «Title»", ListAs(ListKind.Number));
+        Add(cases, "fb18r10-2 bullet on setext underline redirects to title", "Title\n«===»", "- # Title‸", ListAs(ListKind.Bullet));
+        Add(cases, "fb18r10-2 quote on setext h1 converts to atx and drops underline", "«Title\n===»", "> # «Title»", QuoteCommand());
+        Add(cases, "fb18r10-2 quote on deeply indented setext collapses indent", "«    Title\n===»", "> # «Title»", QuoteCommand());
+        Add(cases, "fb18r11-1 unquote above lazy quote neutralizes trailing dash rule", "> «a»\nb\n---", "«a»\nb\n***", QuoteCommand());
+        Add(cases, "fb18r11-1 unquote above multi-line lazy quote neutralizes trailing dash rule", "> «a»\nb\nc\n---", "«a»\nb\nc\n***", QuoteCommand());
+        Add(cases, "fb18r11-1 unquote above lazy quote inserts blank before equals", "> «a»\nb\n===", "«a»\nb\n\n===", QuoteCommand());
+        Add(cases, "fb18r11-1 backspace quote above lazy quote neutralizes trailing dash rule", "> ‸a\nb\n---", "‸a\nb\n***",
+            delegate(TextDocument document, int start, int length) { return MarkdownStructuralInput.Backspace(document, start, false); });
+        Add(cases, "fb18r11-1 bullet inside quote above lazy quote neutralizes trailing dash rule", "> «a»\nb\n---", "> - «a»\nb\n***", ListAs(ListKind.Bullet));
+        Add(cases, "fb18r11-1 heading inside quote above lazy quote neutralizes trailing dash rule", "> «a»\nb\n---", "> # «a»\nb\n***", Heading(1));
+        Add(cases, "fb18r11-1 unquote above lazy quote preserves dash inside closed math block", "> «a»\nb\n$$\nx\n---\n$$", "«a»\nb\n$$\nx\n---\n$$", QuoteCommand());
+        Add(cases, "fb18r11-7 mixed CR before LF equals preserves blank line", "a\r> «===»\n", "a\r\r«===»\n", QuoteCommand());
+        Add(cases, "fb18r11-2 setext h1 to atx h2 escapes trailing hashes", "«Title ###\n===»", "## «Title \\###»", Heading(2));
+        Add(cases, "fb18r11-2 setext h1 to bullet escapes trailing hashes", "«Title ###\n===»", "- # «Title \\###»", ListAs(ListKind.Bullet));
+        Add(cases, "fb18r11-2 setext h1 to quote escapes trailing hashes", "«Title ###\n===»", "> # «Title \\###»", QuoteCommand());
+        Add(cases, "fb18r11-2 setext all-hash title to atx h2 escapes leading hash", "«#######\n===»", "## \\«#######»", Heading(2));
+        Add(cases, "fb18r11-2 setext seven-hash title to bullet escapes leading hash", "«#######\n===»", "- # \\«#######»", ListAs(ListKind.Bullet));
+        Add(cases, "fb18r11-2 plain text trailing hashes to h1 escapes closing hashes", "«Title ###»", "# «Title \\###»", Heading(1));
+        Add(cases, "fb18r11-2 deeply indented seven hashes heading keeps freshStart before escape", "«    #######»", "# «\\#######»", Heading(1));
+        Add(cases, "fb18r12-neon4 front-matter formation still guards exposed setext underline",
+            "> «---»\n\n\n```\n---\nfoo\n===", "«---»\n\n\n```\n---\nfoo\n\n===", QuoteCommand());
 
         // ToggleTaskCheck.
         Add(cases, "task check flips unchecked", "- [ ] ‸task", "- [x] ‸task", Task());
         Add(cases, "task check flips checked", "- [x] ‸task", "- [ ] ‸task", Task());
         Add(cases, "task check flips uppercase", "- [X] ‸task", "- [ ] ‸task", Task());
         Add(cases, "task check ignores plain bullet", "- ‸item", null, Task());
+        Add(cases, "R5-13 task check preserves both separator runs", "- \t[ ]  ‸item", "- \t[x]  ‸item", Task());
+        Add(cases, "R5-13 task check ignores an ordered item's literal box", "1)  [x]  ‸item", null, Task());
         Add(cases, "task check ignores plain line", "‸text", null, Task());
         Add(cases, "task check inside fence returns null", "```\n- [ ] ‸x\n```", null, Task());
         Add(cases, "task check CRLF", "- [ ] ‸a\r\nb", "- [x] ‸a\r\nb", Task());
@@ -669,7 +819,12 @@ internal static class MarkdownCommandsProbe {
         Add(cases, "quote add multi-line", "«a\nb»", "> «a\n> b»", QuoteCommand());
         Add(cases, "quote adds marker on empty interior line", "«a\n\nb»", "> «a\n>\n> b»", QuoteCommand());
         Add(cases, "quote remove", "> «abc»", "«abc»", QuoteCommand());
+        Add(cases, "quote remove ignores blank interior line", "«> a\n\n> b»", "«a\n\nb»", QuoteCommand());
+        Add(cases, "table cell code to highlight keeps escaped pipe", "| h |\n| --- |\n| «`a\\|b`» |", "| h |\n| --- |\n| ==«a\\|b»== |", Inline("=="));
+        Add(cases, "table cell highlight back to code keeps escaped pipe", "| h |\n| --- |\n| «==a\\|b==» |", "| h |\n| --- |\n| `«a\\|b»` |", Inline("`"));
         Add(cases, "quote add when one line is unquoted", "«> a\nb»", "> «> a\n> b»", QuoteCommand());
+        Add(cases, "quote mixed selection respects depth limit", "«> > > > > > deep\nplain»", "«> > > > > > deep\n> plain»", QuoteCommand());
+        Add(cases, "quote mixed selection adds at five levels", "«> > > > > deep\nplain»", "> «> > > > > deep\n> plain»", QuoteCommand());
         Add(cases, "quote removes one nested level", "> > «a»", "> «a»", QuoteCommand());
         Add(cases, "quote inside fence returns null", "```\n«a»\n```", null, QuoteCommand());
         Add(cases, "quote CRLF multi-line", "«a\r\nb»", "> «a\r\n> b»", QuoteCommand());
@@ -700,25 +855,68 @@ internal static class MarkdownCommandsProbe {
         Add(cases, "code block before following text", "«a»\nb", "```\n«a»\n```\nb", CodeBlock(null));
         Add(cases, "code block inside fence removes the fences", "```\n«x»\n```", "«x»", CodeBlock(null));
 
+        AddHtmlInlineCases(cases);
+
         // InsertLink.
-        Add(cases, "link selection", "«text»", "[«text»](https://e)", Link("https://e"));
-        // 11-29 user: no selection writes the address itself as the link, the caret after it.
-        Add(cases, "link empty selection writes the address as an autolink", "a ‸b", "a <https://e.test/x>‸b", Link("https://e.test/x"));
-        Add(cases, "link empty selection without a scheme writes [address](address)", "‸", "[u](u)‸", Link("u"));
-        Add(cases, "link empty selection with a space escapes the target", "‸", "[a b](a%20b)‸", Link("a b"));
-        Add(cases, "link escapes url", "«x»", "[«x»](a%20b%29c)", Link("a b)c"));
-        Add(cases, "link multi-line selection becomes one link per line", "«a\nb»", "«[a](u)\n[b](u)»", Link("u"));
-        Add(cases, "link CRLF document", "«a»\r\nb", "[«a»](u)\r\nb", Link("u"));
+        Add(cases, "link selection", "«text»", "<ins>[«text»](https://e)</ins>", Link("https://e"));
+        Add(cases, "link empty selection shows the address and keeps the caret after it", "a ‸b",
+            "a <ins>[https://e.test/x](https://e.test/x)</ins>‸b", Link("https://e.test/x"));
+        Add(cases, "link empty selection without a scheme", "‸", "<ins>[u](u)</ins>‸", Link("u"));
+        Add(cases, "link empty selection with a space escapes the target", "‸", "<ins>[a b](a%20b)</ins>‸", Link("a b"));
+        Add(cases, "link empty selection preserves parentheses in the label only", "‸", "<ins>[https://e.test/(a)](https://e.test/%28a%29)</ins>‸", Link("https://e.test/(a)"));
+        Add(cases, "link escapes url", "«x»", "<ins>[«x»](a%20b%29c)</ins>", Link("a b)c"));
+        Add(cases, "R2-10 inserted bare destination encodes an unmatched angle and tab", "«x»",
+            "<ins>[«x»](https://e.test/?q=%3C1%09a)</ins>", Link("https://e.test/?q=<1\ta"));
+        Add(cases, "R2-10 insertion at a caret leaves label and target on one line", "‸",
+            "<ins>[a%0D%0Ab](a%0D%0Ab)</ins>‸", Link("a\r\nb"));
+        Add(cases, "R3-08 inserted drive path is recognized when the same link is edited again", "«folder» (note)",
+            "<ins>[«folder»](C:%5Cdocs%5C)</ins> (note)", Link(@"C:\docs\"), 2);
+        Add(cases, "R3-08 inserted address at caret escapes the target separately from the label", "‸",
+            @"<ins>[C:\docs\\](C:%5Cdocs%5C)</ins>‸", Link(@"C:\docs\"));
+        Add(cases, "R3-08 edited UNC destination closes before following text and is re-editable", "[a‸bc](old) (note)",
+            "[a‸bc](%5C%5Cserver%5Cshare%5C) (note)", Link(@"\\server\share\"), 2);
+        Add(cases, "link multi-line selection becomes one link per line", "«a\nb»", "«<ins>[a](u)</ins>\n<ins>[b](u)</ins>»", Link("u"));
+        Add(cases, "link CRLF document", "«a»\r\nb", "<ins>[«a»](u)</ins>\r\nb", Link("u"));
+        Add(cases, "link inside ins does not add another underline", "<ins>«text»</ins>", "<ins>[«text»](u)</ins>", Link("u"));
+        Add(cases, "link inside u does not add another underline", "<U>«text»</U>", "<U>[«text»](u)</U>", Link("u"));
+        Add(cases, "link at a caret inside u does not add another underline", "<u>a‸</u>", "<u>a[u](u)‸</u>", Link("u"));
+        Add(cases, "link outside a completed ins adds its own underline", "<ins>x</ins>‸", "<ins>x</ins><ins>[u](u)</ins>‸", Link("u"));
+        Add(cases, "link after bang does not form an image opener", "x!‸", "x!<ins>[https://e.test](https://e.test)</ins>‸", Link("https://e.test"));
+        Add(cases, "R2-07 selected link after bang inside ins", "<ins>!«text»</ins>", "<ins>\\![«text»](u)</ins>", Link("u"));
+        Add(cases, "R2-07 address link after bang at caret inside u", "<u>!‸</u>",
+            "<u>\\![https://e.test](https://e.test)‸</u>", Link("https://e.test"));
+        Add(cases, "R2-07 already escaped bang stays escaped once", "<ins>\\!«text»</ins>",
+            "<ins>\\![«text»](u)</ins>", Link("u"));
+        Add(cases, "R2-07 editing destination next to escaped bang does not rewrite it", "<ins>\\![a‸bc](u)</ins>",
+            "<ins>\\![a‸bc](new)</ins>", Link("new"));
+        Add(cases, "link beside hand-written link leaves its source alone", "[a](b) ‸", "[a](b) <ins>[u](u)</ins>‸", Link("u"));
+        Add(cases, "link edits destination from partial label selection", "[a«b»c](u)", "[a«b»c](new%20url)", Link("new url"));
+        Add(cases, "link edits destination from full label selection", "[«abc»](u)", "[«abc»](new)", Link("new"));
+        Add(cases, "link edits destination from caret in underlined label", "<ins>[a‸bc](u)</ins>", "<ins>[a‸bc](new)</ins>", Link("new"));
+        Add(cases, "link edits whole selected link without changing underline or title", "«<ins>[abc](<old url> \"keep ) me\")</ins>»", "«<ins>[abc](<new> \"keep ) me\")</ins>»", Link("new"));
+        Add(cases, "R2-10 edit writes one bare destination and preserves the title", "[a‸bc](old \"keep\")",
+            "[a‸bc](x%3Cy%3E%09z%0Ad \"keep\")", Link("x<y>\tz\nd"));
+        Add(cases, "R2-10 edit keeps angle delimiters and escapes the destination inside them", "[a‸bc](<old> \"keep\")",
+            "[a‸bc](<x%3Cy%3E%09z> \"keep\")", Link("x<y>\tz"));
+        Add(cases, "link edits single overlapping link without nesting selected prose", "pre «text [a»bc](u)", "pre «text [a»bc](new)", Link("new"));
+        Add(cases, "link replaces only the selected reference occurrence", "[a‸bc][id] [other][id]\n\n[id]: old", "[a‸bc](new) [other][id]\n\n[id]: old", Link("new"));
+        Add(cases, "R19-01 link next to undefined tag edits only its destination", "[TODO][See ‸docs](https://old.com)",
+            "[TODO][See ‸docs](https://new.com)", Link("https://new.com"));
+        Add(cases, "R19-01 link insertion preserves adjacent undefined tags", "[2026-12-06][«Meeting»] Notes",
+            "[2026-12-06][<ins>[«Meeting»](https://example.com)</ins>] Notes", Link("https://example.com"));
+        Add(cases, "link declines ambiguous selection across two links", "«[a](u) [b](v)»", null, Link("new"));
+        Add(cases, "link edits a cell destination without adding a pipe", "| h |\n|---|\n| [a‸bc](u) |", "| h |\n|---|\n| [a‸bc](x%7Cy) |", Link("x|y"));
+        Add(cases, "link crossing an underline boundary does not break the tag", "<ins>a«b</ins> c»", null, Link("u"));
         Add(cases, "link inside fence returns null", "```\n«text»\n```", null, Link("u"));
         Add(cases, "link on opening fence line returns null", "‸```\ntext\n```", null, Link("u"));
         Add(cases, "link selection ending at fence line returns null", "```\n«text\n»```", null, Link("u"));
         // A label's own brackets end it early and a trailing backslash escapes its closing "]", so
         // the selected text is escaped instead of dropped (bughunt2 insert 8; the live parser
         // reads "\x" as x and skips escaped brackets in a label).
-        Add(cases, "link escapes a closing bracket in the label", "«a]b»", "[«a\\]b»](u)", Link("u"));
-        Add(cases, "link escapes an opening bracket in the label", "«a[b»", "[«a\\[b»](u)", Link("u"));
-        Add(cases, "link escapes a trailing backslash in the label", "«a\\»", "[«a\\\\»](u)", Link("u"));
-        Add(cases, "link escapes brackets per line", "«a]b\nc[d»", "«[a\\]b](u)\n[c\\[d](u)»", Link("u"));
+        Add(cases, "link escapes a closing bracket in the label", "«a]b»", "<ins>[«a\\]b»](u)</ins>", Link("u"));
+        Add(cases, "link escapes an opening bracket in the label", "«a[b»", "<ins>[«a\\[b»](u)</ins>", Link("u"));
+        Add(cases, "link escapes a trailing backslash in the label", "«a\\»", "<ins>[«a\\\\»](u)</ins>", Link("u"));
+        Add(cases, "link escapes brackets per line", "«a]b\nc[d»", "«<ins>[a\\]b](u)</ins>\n<ins>[c\\[d](u)</ins>»", Link("u"));
 
         // InsertImage.
         Add(cases, "image", "‸", "![그림](img.png)‸", Image("img.png", "그림"));
@@ -759,21 +957,123 @@ internal static class MarkdownCommandsProbe {
         // (bughunt2 insert 5).
         Add(cases, "table above an existing table keeps a blank line", "para‸\n| a | b |\n|---|---|\n| 1 | 2 |",
             "para\n| «제목1» | 제목2 |\n|---|---|\n|  |  |\n\n| a | b |\n|---|---|\n| 1 | 2 |", Table(1, 2));
-        Add(cases, "table above a pipe paragraph does not add a gap", "para‸\nsee a | b",
-            "para\n| «제목1» | 제목2 |\n|---|---|\n|  |  |\nsee a | b", Table(1, 2));
+        Add(cases, "table above a pipe paragraph keeps a blank line", "para‸\nsee a | b",
+            "para\n| «제목1» | 제목2 |\n|---|---|\n|  |  |\n\nsee a | b", Table(1, 2));
         // Fenced code is literal text: the grid would draw as code, so the button declines the
         // same way the other block commands do (bughunt2 insert 6).
         Add(cases, "table inside a fence returns null", "```\n‸code\n```", null, Table(1, 2));
         Add(cases, "table on a fence line returns null", "‸```\ntext\n```", null, Table(1, 2));
+        Add(cases, "R6-06 removing a missing column leaves the short row unchanged",
+            "| a | b | ‸c |\n|---|---|---|\n| 1 | 2 |", "| a | ‸b |\n|---|---|\n| 1 | 2 |",
+            delegate(TextDocument document, int start, int length) { return MarkdownTableCommands.RemoveColumn(document, start); });
+        Add(cases, "R6-06 adding after a missing column fills the gap without shifting existing cells",
+            "| a | b | ‸c |\n|---|---|---|\n| 1 | 2 |\n3 | 4", "| a | b | c | ‸  |\n|---|---|---| --- |\n| 1 | 2 |   |   |\n3 | 4|   |   |",
+            delegate(TextDocument document, int start, int length) { return MarkdownTableCommands.AddColumnRight(document, start); });
+        Add(cases, "R6-10 adding below the header keeps the list indent and column",
+            "- item\r\n  | a | ‸b |\r\n  | --- | --- |\r\n  | 1 | 2 |",
+            "- item\r\n  | a | b |\r\n  | --- | --- |\r\n  |  | ‸ |\r\n  | 1 | 2 |",
+            delegate(TextDocument document, int start, int length) { return MarkdownTableCommands.AddRowBelow(document, start); });
+        Add(cases, "R6-10 tab appends an indented row and enters its first cell",
+            "- item\n  | a | b |\n  | --- | --- |\n  | 1 | ‸2 |",
+            "- item\n  | a | b |\n  | --- | --- |\n  | 1 | 2 |\n  | ‸ |  |",
+            delegate(TextDocument document, int start, int length) { return MarkdownStructuralInput.Tab(document, start, length, false); });
+
+        Add(cases, "R6-20 table indent follows a one-digit ordered marker",
+            "1. item\n| ‸a |\n|---|", "1. item\n   | ‸a |\n   |---|", MarkdownTableCommands.IndentTable);
+        Add(cases, "R6-20 table indent follows a two-digit ordered marker",
+            "10. item\n| a |\n|---|\n| ‸b |", "10. item\n    | a |\n    |---|\n    | ‸b |", MarkdownTableCommands.IndentTable);
+        Add(cases, "R6-20 table already at ordered content column cannot indent again",
+            "10. item\n    | ‸a |\n    |---|", null, MarkdownTableCommands.IndentTable);
+        Add(cases, "R6-20 nested table outdents to the ordered parent's content column",
+            "10. parent\n    - child\n      | ‸a |\n      |---|", "10. parent\n    - child\n    | ‸a |\n    |---|", MarkdownTableCommands.OutdentTable);
+        Add(cases, "R6-20 top-level ordered table outdents with its blank continuation",
+            "10. item\n    | ‸a |\n    |---|\n    \nnext", "10. item\n| ‸a |\n|---|\n\nnext", MarkdownTableCommands.OutdentTable);
 
         // SetSpanColor.
         Add(cases, "span wraps selection", "«text»", "<span style=\"color:#FF0000\">«text»</span>", Span("#FF0000"));
+        Add(cases, "S11-01 color across underline closing edge preserves unselected underline",
+            "<ins>밑«줄</ins> 뒤»", "<ins>밑</ins><span style=\"color:#FF0000\">«<ins>줄</ins> 뒤»</span>", Span("#FF0000"));
+        Add(cases, "S11-01 size across legacy underline opening edge preserves unselected underline",
+            "«앞 <u>밑»줄</u>", "<span style=\"font-size:24px\">«앞 <u>밑</u>»</span><u>줄</u>", SpanSize(24));
+        Add(cases, "S11-01 color across an adjacent emphasis and underline edge",
+            "**<ins>밑«줄</ins>** 뒤»", "**<ins>밑</ins>**<span style=\"color:#FF0000\">«**<ins>줄</ins>** 뒤»</span>", Span("#FF0000"));
+        Add(cases, "S11-01 color starts inside a bold closing delimiter",
+            "**ab*«* after»", "**ab**<span style=\"color:#FF0000\">« after»</span>", Span("#FF0000"));
+        Add(cases, "S12-02 color stops within underline",
+            "«red <ins>blue» green</ins> end", "<span style=\"color:#FF0000\">«red <ins>blue</ins>»</span><ins> green</ins> end", Span("#FF0000"));
+        Add(cases, "S12-02 size preserves flanking at a bold split",
+            "«red **blue» green** end", "<span style=\"font-size:24px\">«red **blue**»</span> **green** end", SpanSize(24));
+        Add(cases, "S12-02 selected whitespace stays selected but outside the bold closer",
+            "«red **blue »green** end", "<span style=\"color:#FF0000\">«red **blue** »</span>**green** end", Span("#FF0000"));
+        Add(cases, "S11-01 color wholly inside underline leaves the unselected text alone",
+            "<ins>밑«줄»</ins>", "<ins>밑<span style=\"color:#FF0000\">«줄»</span></ins>", Span("#FF0000"));
         Add(cases, "span replaces color from outside", "<span style=\"color:#FF0000\">«text»</span>",
             "<span style=\"color:#00FF00\">«text»</span>", Span("#00FF00"));
         Add(cases, "span replaces color from inside", "«<span style=\"color:#FF0000\">text</span>»",
             "«<span style=\"color:#0000FF\">text</span>»", Span("#0000FF"));
         Add(cases, "span removes from outside", "<span style=\"color:#FF0000\">«text»</span>", "«text»", Span(null));
         Add(cases, "span removes from inside", "«<span style=\"color:#FF0000\">text</span>»", "«text»", Span(null));
+        Add(cases, "R10-16 partial color clear splits both sides", "<span style='color:red'>ab«cd»ef</span>",
+            "<span style='color:red'>ab</span>«cd»<span style='color:red'>ef</span>", Span(null));
+        Add(cases, "R10-16 partial size clear preserves other properties and attributes", "<span class='x' style='color:red;font-size:20px'>a«b»c</span>",
+            "<span class='x' style='color:red;font-size:20px'>a</span><span class='x' style='color:red'>«b»</span><span class='x' style='color:red;font-size:20px'>c</span>", SpanSize(0));
+        Add(cases, "R10-16 partial color clear with a whole enclosed span", "<span style='color:red'>a«x <span style='color:blue'>y</span> z»b</span>",
+            "<span style='color:red'>a</span>«x y z»<span style='color:red'>b</span>", Span(null));
+        Add(cases, "R6-03 clearing sibling spans never pairs their outside tags",
+            "«<span style=\"color:#FF0000\">red</span> and <span style=\"color:#0000FF\">blue</span>»", "«red and blue»", Span(null));
+        Add(cases, "R9-05 color clear spans plain text and one colored span",
+            "«hello <span style=\"color:#E03131\">world</span>»", "«hello world»", Span(null));
+        Add(cases, "S10-09 color clear single quoted enclosed span",
+            "«before <span style='color:red'>red</span> after»", "«before red after»", Span(null));
+        Add(cases, "S10-09 color clear keeps preceding attribute",
+            "«<span class=\"x\" style=\"color:red\">a</span>»", "«<span class=\"x\">a</span>»", Span(null));
+        Add(cases, "S10-09 color clear keeps following attribute",
+            "<span style='color:red' id='x'>«a»</span>", "<span id='x'>«a»</span>", Span(null));
+        Add(cases, "S10-09 color clear keeps size",
+            "«<span style=\"color:red; font-size:20px\">a</span>»", "«<span style=\"font-size:20px\">a</span>»", Span(null));
+        Add(cases, "S10-09 color clear preserves semicolons inside other values",
+            "«<span style='color:red;background:url(data:x;y)'>a</span>»",
+            "«<span style='background:url(data:x;y)'>a</span>»", Span(null));
+        Add(cases, "S10-09 size reset keeps attribute and color",
+            "«before <span class='x' style='font-size:20px;color:red'>a</span> after»",
+            "«before <span class='x' style='color:red'>a</span> after»", SpanSize(0));
+        Add(cases, "S10-09 clear nested spans with attributes",
+            "«<span class='x' style='color:red'>a <span style='color:blue' id='y'>b</span></span>»",
+            "«<span class='x'>a <span id='y'>b</span></span>»", Span(null));
+        Add(cases, "S10-09 clear unquoted style",
+            "«before <SPAN data-x='z' STYLE=color:red>a</SPAN> after»",
+            "«before <SPAN data-x='z'>a</SPAN> after»", Span(null));
+        Add(cases, "S10-09 set color keeps other attributes",
+            "<span class='x' style='color:red'>«a»</span>", "<span class='x' style='color:#00FF00'>«a»</span>", Span("#00FF00"));
+        Add(cases, "S10-09 caret at single quoted color closing edge",
+            "<span class='x' style='color:red'>a‸</span>", "<span class='x' style='color:red'>a</span>‸", Span(null));
+        Add(cases, "R9-05 color clear preserves outer size and removes nested color",
+            "«<span style=\"font-size:24px\">a <span style=\"color:#E03131\">b</span></span>»",
+            "«<span style=\"font-size:24px\">a b</span>»", Span(null));
+        Add(cases, "R9-05 color clear unwraps both nested colors",
+            "«<span style=\"color:#E03131\">a <span style=\"color:#2F9E44\">b</span></span>»",
+            "«a b»", Span(null));
+        Add(cases, "R9-05 color clear keeps other properties in nested spans",
+            "«before <span style=\"color:#E03131;font-size:24px\">a <span style=\"color:#2F9E44;background:#EEE\">b</span></span> after»",
+            "«before <span style=\"font-size:24px\">a <span style=\"background:#EEE\">b</span></span> after»", Span(null));
+        Add(cases, "R9-05 color clear nested spans with content selected",
+            "<span style=\"font-size:24px\">«a <span style=\"color:#E03131\">b</span>»</span>",
+            "<span style=\"font-size:24px\">«a b»</span>", Span(null));
+        Add(cases, "R7-02 restyling across whole spans removes only the replaced property",
+            "«before <span style=\"color:#FF0000;font-size:12px\">red</span> and <span style=\"color:#0000FF\">blue</span> after»",
+            "<span style=\"color:#00FF00\">«before <span style=\"font-size:12px\">red</span> and blue after»</span>", Span("#00FF00"));
+        Add(cases, "R6-03 restyling across sibling content leaves the tags intact",
+            "<span style=\"color:#FF0000\">«red</span> and <span style=\"color:#0000FF\">blue»</span>", null, SpanSize(24));
+        Add(cases, "R6-17 emphasis after a balanced link ignores the target tail",
+            "[x](a(b)*tail) *«word»*", "[x](a(b)*tail) <span style=\"color:#FF0000\">«*word*»</span>", Span("#FF0000"));
+        Add(cases, "whole underline content wraps the pair outside",
+            "<ins>«word»</ins>", "<span style=\"color:#FF0000\">«<ins>word</ins>»</span>", Span("#FF0000"));
+        Add(cases, "whole nested pair content wraps both pairs outside",
+            "<ins>*«word»*</ins>", "<span style=\"font-size:24px\">«<ins>*word*</ins>»</span>", SpanSize(24));
+        Add(cases, "partial emphasis content stays inside the pair",
+            "*«wor»d*", "*<span style=\"color:#FF0000\">«wor»</span>d*", Span("#FF0000"));
+        Add(cases, "partial sibling style spans refuse color",
+            "<span style='color:red'>r«ed</span> and <span style='color:blue'>bl»ue</span>", null, Span("#FF0000"));
         Add(cases, "span null without span returns null", "«text»", null, Span(null));
         AddArm(cases, "span empty selection arms the style", "‸", "<span style=\"color:#FF0000\">", "</span>", Span("#FF0000"));
         AddArm(cases, "span empty selection wraps the first input", "‸", "<span style=\"color:#FF0000\">", "</span>", "한", "<span style=\"color:#FF0000\">한‸</span>", Span("#FF0000"));
@@ -803,6 +1103,22 @@ internal static class MarkdownCommandsProbe {
             "«text»", SpanSize(0));
         Add(cases, "span size removes from inside and unwraps", "«<span style=\"font-size:24px\">text</span>»",
             "«text»", SpanSize(0));
+        Add(cases, "R9-05 size reset spans plain text and one sized span",
+            "«hello <span style=\"font-size:24px\">world</span>»", "«hello world»", SpanSize(0));
+        Add(cases, "R9-05 size reset across sibling spans",
+            "«<span style=\"font-size:24px\">a</span> <span style=\"font-size:32px\">b</span>»", "«a b»", SpanSize(0));
+        Add(cases, "R9-05 size reset preserves outer color and removes nested size",
+            "«<span style=\"color:#E03131\">a <span style=\"font-size:24px\">b</span></span>»",
+            "«<span style=\"color:#E03131\">a b</span>»", SpanSize(0));
+        Add(cases, "R9-05 size reset unwraps both nested sizes",
+            "«<span style=\"font-size:24px\">a <span style=\"font-size:32px\">b</span></span>»",
+            "«a b»", SpanSize(0));
+        Add(cases, "R9-05 size reset keeps other properties in nested spans",
+            "«before <span style=\"color:#E03131;font-size:24px\">a <span style=\"font-size:32px;background:#EEE\">b</span></span> after»",
+            "«before <span style=\"color:#E03131\">a <span style=\"background:#EEE\">b</span></span> after»", SpanSize(0));
+        Add(cases, "R9-05 size reset nested spans with content selected",
+            "<span style=\"color:#E03131\">«a <span style=\"font-size:24px\">b</span>»</span>",
+            "<span style=\"color:#E03131\">«a b»</span>", SpanSize(0));
         Add(cases, "span size adds to color span", "<span style=\"color:#FF0000\">«text»</span>",
             "<span style=\"color:#FF0000;font-size:24px\">«text»</span>", SpanSize(24));
         Add(cases, "span color adds to size span", "<span style=\"font-size:24px\">«text»</span>",
@@ -876,7 +1192,11 @@ internal static class MarkdownCommandsProbe {
 
         // A link closes its label inside one line as well: one link per line body / cell.
         Add(cases, "link on table cells keeps pipes", "«| a | b |\n|---|---|»",
-            "«| [a](u) | [b](u) |\n|---|---|»", Link("u"));
+            "«| <ins>[a](u)</ins> | <ins>[b](u)</ins> |\n|---|---|»", Link("u"));
+        Add(cases, "link escapes a pipe in the target inside a table cell", "| h |\n|---|\n| «a» |",
+            "| h |\n|---|\n| <ins>[«a»](https://e.test/a%7Cb)</ins> |", Link("https://e.test/a|b"));
+        Add(cases, "link escapes a pipe in the visible address inside a table cell", "| h |\n|---|\n| ‸a |",
+            "| h |\n|---|\n| <ins>[https://e.test/a\\|b](https://e.test/a%7Cb)</ins>‸a |", Link("https://e.test/a|b"));
 
         // Inline code (bughunt 8): a marker inside the backticks stays literal, so an emphasis
         // takes the whole run and a caret or link inside one declines.
@@ -976,9 +1296,1372 @@ internal static class MarkdownCommandsProbe {
                 return MarkdownCommands.RemoveSelectionWithFences(document, start, length, false);
             });
 
+        Add(cases, "inline code removal permits a non-fence backtick tail", "`` «```a`» ``", "«```a`»", Inline("`"));
+        Add(cases, "link edit inserts before the separator of a title-only target", "[a‸bc]( \"keep\")", "[a‸bc](new \"keep\")", Link("new"));
+        Add(cases, "one-letter scheme does not protect a false autolink", "<a:‸b>", "<a:<ins>[new](new)</ins>‸b>", Link("new"));
+        Add(cases, "escaped bold opener is not removed as a pair", "\\**«x»**", "\\****«x»****", Inline("**"));
+        AddArm(cases, "escaped empty bold markers are not deleted", "x \\**‸** y", "**", "**", Inline("**"));
+        Add(cases, "seventh quote symbol is outside the shared prefix", ">>>>>>«> body»", ">>>>>>**«> body»**", Inline("**"));
+        Add(cases, "heading in a padded quote toggles off at the shared ATX level", ">  # «title»", ">  «title»", Heading(1));
+        Add(cases, "inline skips all ATX separator space", "«#   title»", "#   **«title»**", Inline("**"));
+        Add(cases, "heading toggle cuts the shared closing hash range", "## «title» ###", "«title»", Heading(2));
+        Add(cases, "HTML heading level edit preserves attributes and the body", "<H2 id='x'>«title»</H2>", "<H3 id='x'>«title»</H3>", Heading(3));
+        Add(cases, "a heading's stars are not a thematic break", "# «***»", "«***»", Heading(1));
+        Add(cases, "paste keeps the pasted list number and adds only the missing quote", "‸", "> a\n> 3. b\n> 2. c‸",
+            delegate(TextDocument document, int start, int length) {
+                string text = MainWindow.ContinuePastedLines("> a\n3. b\nc", "> 2. ", "\n");
+                var result = new CommandResult { SelectionStart=text.Length };
+                result.Add(0, 0, text);
+                return result;
+            });
+        Add(cases, "fb18r9-sol2 ordered paste terminates at standalone rule", "‸", "x\n- - -\ny‸",
+            delegate(TextDocument document, int start, int length) {
+                string text = MainWindow.ContinuePastedLines("x\n- - -\ny", "2. ", "\n", false, 2, 3);
+                var result = new CommandResult { SelectionStart=text.Length };
+                result.Add(0, 0, text);
+                return result;
+            });
+        Add(cases, "fb18r9-sol2 bullet paste terminates at spaced dash rule", "‸", "x\n- - -\ny‸",
+            delegate(TextDocument document, int start, int length) {
+                string text = MainWindow.ContinuePastedLines("x\n- - -\ny", "- ", "\n", false, 0, 2);
+                var result = new CommandResult { SelectionStart=text.Length };
+                result.Add(0, 0, text);
+                return result;
+            });
+        Add(cases, "fb18r9-sol2 3-space indented rule terminates ordered continuation", "‸", "x\n   - - -\ny‸",
+            delegate(TextDocument document, int start, int length) {
+                string text = MainWindow.ContinuePastedLines("x\n   - - -\ny", "2. ", "\n", false, 2, 3);
+                var result = new CommandResult { SelectionStart=text.Length };
+                result.Add(0, 0, text);
+                return result;
+            });
+        Add(cases, "fb18r9-sol2 4-space child-indented dash keeps list continuation", "‸", "x\n    - - -\n10. y‸",
+            delegate(TextDocument document, int start, int length) {
+                string text = MainWindow.ContinuePastedLines("x\n    - - -\ny", "10. ", "\n", false, 10, 4);
+                var result = new CommandResult { SelectionStart=text.Length };
+                result.Add(0, 0, text);
+                return result;
+            });
+        Add(cases, "fb18r9-sol2 last rule line with suffix stays in list", "‸", "x\n2. - - -‸",
+            delegate(TextDocument document, int start, int length) {
+                string text = MainWindow.ContinuePastedLines("x\n- - -", "2. ", "\n", true, 2, 3);
+                var result = new CommandResult { SelectionStart=text.Length };
+                result.Add(0, 0, text);
+                return result;
+            });
+        Add(cases, "fb18r9-sol2 quoted rule into unquoted list keeps list", "‸", "x\n2. > - - -\n3. y‸",
+            delegate(TextDocument document, int start, int length) {
+                string text = MainWindow.ContinuePastedLines("x\n> - - -\ny", "2. ", "\n", false, 2, 3);
+                var result = new CommandResult { SelectionStart=text.Length };
+                result.Add(0, 0, text);
+                return result;
+            });
+        Add(cases, "fb18r9-sol2 quoted ordered paste keeps quote on rule and tail", "‸", "x\n> - - -\n> y‸",
+            delegate(TextDocument document, int start, int length) {
+                string text = MainWindow.ContinuePastedLines("x\n- - -\ny", "> 2. ", "\n", false, 2, 5);
+                var result = new CommandResult { SelectionStart=text.Length };
+                result.Add(0, 0, text);
+                return result;
+            });
+        Add(cases, "fb18r9-sol2 container paste preserves rule after ordered item", "1. item‸", "1. itemx\n- - -‸",
+            delegate(TextDocument document, int start, int length) {
+                return MainWindow.PlanContainerPaste(document, null, start, length, "x\n- - -", "\n", false, true, false, false, false);
+            });
+        Add(cases, "fb18r13-sol2 indented child quote after pasted ordered item renumbers tail",
+            "1. x‸\n2. tail", "1. xa\n2. b\n   > child‸\n3. tail",
+            delegate(TextDocument document, int start, int length) {
+                return MainWindow.PlanContainerPaste(document, null, start, length, "a\n2. b\n   > child", "\n", false, true, false, false, false);
+            });
+        Add(cases, "fb18r13-sol2 indented child quote after rule and pasted ordered item keeps numbering",
+            "1. x‸y\n2. tail", "1. xa\n- - -\n2. b\n   > child\n3. ‸y\n4. tail",
+            delegate(TextDocument document, int start, int length) {
+                return MainWindow.PlanContainerPaste(document, null, start, length, "a\n- - -\n2. b\n   > child\n", "\n", false, true, false, false, false);
+            });
+        Add(cases, "fb18r13-sol2 quoted ordered paste preserves indented child quote and renumbers tail",
+            "> 1. x‸\n> 2. tail", "> 1. xa\n> 2. b\n>    > child‸\n> 3. tail",
+            delegate(TextDocument document, int start, int length) {
+                return MainWindow.PlanContainerPaste(document, null, start, length, "a\n2. b\n   > child", "\n", false, true, false, false, false);
+            });
+        Add(cases, "fb18r13-neon2 negative childDelta rejects 4-to-3 shallow block per item",
+            "1. ‸", "1. first\n    hello\n    ---\n2. second\n   world‸",
+            delegate(TextDocument document, int start, int length) {
+                return MainWindow.PlanContainerPaste(document, null, start, length, "10. first\n    hello\n    ---\n11. second\n    world", "\n", false, true, false, false, false);
+            });
+        Add(cases, "fb18r13-neon2 NumberInsertedListRun rejects 4-to-3 shallow block child shift",
+            "1. a\n2. b\n‸3. c", "1. a\n2. b\n3. x\n    ---\n‸4. c",
+            delegate(TextDocument document, int start, int length) {
+                var result = new CommandResult { SelectionStart = start + "10. x\n    ---\n".Length };
+                result.Add(start, 0, "10. x\n    ---\n");
+                MarkdownStructuralInput.RenumberAfterPaste(document, result, "3. ", -1, -1, true);
+                return result;
+            });
+        Add(cases, "fb18r13-neon2 StageChildIndents skips negative shift crossing 4-to-3 shallow block",
+            "1. a‸\n10. b\n    ---\n11. c", "1. a\n2. x‸\n3. b\n    ---\n4. c",
+            RawNumberedPaste("\n2. x", "1. "));
+        Add(cases, "paste escapes equals after an even backslash run", "‸", @"\\\=\= ‸",
+            delegate(TextDocument document, int start, int length) {
+                string text = MarkdownInlineSpans.EscapeEquals(@"\\== ");
+                var result = new CommandResult { SelectionStart=text.Length };
+                result.Add(0, 0, text);
+                return result;
+            });
         AddVerbatimCases(cases);
         AddLongTableCases(cases);
+        AddPasteSplitCases(cases);
+        AddRound12Cases(cases);
+        AddRound13Cases(cases);
+        AddRound14Cases(cases);
+        AddRound15Cases(cases);
+        AddRound16ListPasteCases(cases);
+        AddDeferredPasteCases(cases);
+        AddRound24PasteCases(cases);
+        AddRound24BoundaryCases(cases);
+        AddRound25BoundaryCases(cases);
+        AddRound25PasteCases(cases);
+        AddRound26Cases(cases);
+        AddRound27Cases(cases);
+        Add(cases, "S19-01 edits the following inline link, not its brackets",
+            "[NEW][D‸ocs](https://old.example)\n\n[Docs]: https://ref.example",
+            "[NEW][D‸ocs](https://new.example)\n\n[Docs]: https://ref.example",
+            Link("https://new.example"));
+        Add(cases, "R20-04 edits only this shortcut occurrence",
+            "[gu‸ide] [guide]\n\n[guide]: https://old.example",
+            "[gu‸ide](https://new.example) [guide]\n\n[guide]: https://old.example",
+            Link("https://new.example"));
+        Add(cases, "S18-03 removes strong", "<strong>«Word»</strong>", "«Word»", Inline("**"));
+        Add(cases, "S18-03 splits em", "<em>first «second»</em>", "<em>first</em> «second»", Inline("*"));
+        Add(cases, "R22-13 rejects partial math link", "Formula $«a» + b$ here", null, Link("https://example.com"));
+        Add(cases, "R22-13 rejects whole math link", "Formula «$a + b$» here", null, Link("https://example.com"));
+        AddRound24CopyClassCases(cases);
+        Add(cases, "S21-01 date from the middle of a sentence is not a copied list",
+            "Date: «2026. 12. 6.» today", null, CopiedListFlag(true, false, "2026. 12. 6."));
+        Add(cases, "S21-01 list copied from its line start includes the marker",
+            "intro\n\n«1. apples\n2. pears»", null, CopiedListFlag(false, true, "1. apples\n2. pears"));
+        Add(cases, "S21-01 hidden prefix includes a quoted list marker",
+            "> 1. «apples»", null, CopiedListFlag(true, true, "> 1. apples"));
+        Add(cases, "S21-01 unextended selection at content start omits the marker",
+            "1. «apples»", null, CopiedListFlag(false, false, "apples"));
+        Add(cases, "S21-01 list-body fragment that resembles a list is not flagged",
+            "1. Date: «2026. 12. 6.»", null, CopiedListFlag(true, false, "2026. 12. 6."));
+        Add(cases, "S21-01 partial marker is not flagged",
+            "«2026.» 12. 6.", null, CopiedListFlag(true, false, "2026."));
         return cases;
+    }
+
+    static void AddRound12Cases(List<CommandCase> cases) {
+        foreach (string marker in new[] { "_", "__", "___" }) {
+            string toggle = marker == "__" ? "**" : "*";
+            Add(cases, "R12-01 underscore closing edge " + marker, marker + "word‸" + marker,
+                marker + "word" + marker + "‸", Inline(toggle));
+            cases[cases.Count - 1].SteppedPast = toggle;
+        }
+        Add(cases, "R12-01 ended underscore pair is not reopened", "__word__ ‸", "__word__ next‸", ClosedSpaceTyping("**"));
+        Add(cases, "R12-02 pending combined emphasis keeps only bold", "***word*** ‸", "***word*** **next‸**", ClosedSpaceTyping("*"));
+        Add(cases, "R12-02 pending combined underscores keeps only italic", "___word___ ‸", "___word___ _next‸_", ClosedSpaceTyping("**"));
+        Add(cases, "R12-02 pending mixed closers keep only bold", "**<ins>word</ins>** ‸", "**<ins>word</ins>** **next‸**", ClosedSpaceTyping("</ins>"));
+        Add(cases, "R12-02 pending mixed closers keep only underline", "<ins>**word**</ins> ‸", "<ins>**word**</ins> <ins>next‸</ins>", ClosedSpaceTyping("**"));
+        Add(cases, "R12-03 color across a link preserves the destination",
+            "«See [the» guide](https://example.test) now", "<span style=\"color:#FF0000\">«See [the guide](https://example.test)»</span> now", Span("#FF0000"));
+        Add(cases, "R12-03 size over a link and following text wraps the whole link",
+            "See [the «guide](https://example.test) now»", "See <span style=\"font-size:20px\">«[the guide](https://example.test) now»</span>", SpanSize(20));
+        Add(cases, "R12-03 remove color without crossing a nested underline",
+            "<span style='color:red'>«hello <ins>big» world</ins></span>",
+            "«hello <ins>big</ins>»<span style='color:red'><ins> world</ins></span>", Span(null));
+        Add(cases, "R12-03 remove color without splitting a nested link",
+            "<span style='color:red'>«hello [big» world](url) tail</span>",
+            "«hello [big world](url)»<span style='color:red'> tail</span>", Span(null));
+        Add(cases, "R12-04 matched bold paste does not double the delimiters", "**hello ‸world**",
+            "**hello one**\n**two‸world**", InlinePasteSplit("**one**\n**two**", "\n", false, false));
+        Add(cases, "R12-04 a trailing newline leaves existing whitespace before the opener", "**hello‸ world**",
+            "**hellocopied**\n‸ **world**", InlinePasteSplit("copied\n", "\n", false, false));
+        Add(cases, "R12-08 base size requests disarm without editing the document", "plain ‸", "plain ‸", TypingSize(0));
+        cases[cases.Count - 1].DisarmedProperty = "font-size";
+        Add(cases, "R12 whole visible bold gets size outside the pair", "**«작성 팁»**",
+            "<span style=\"font-size:20px\">«**작성 팁**»</span>", SpanSize(20));
+        Add(cases, "R12 whole raw bold gets color outside the pair", "«**작성 팁**»",
+            "<span style=\"color:#0000FF\">«**작성 팁**»</span>", Span("#0000FF"));
+        Add(cases, "R12 whole visible code gets size outside the pair", "`«x»`",
+            "<span style=\"font-size:20px\">«`x`»</span>", SpanSize(20));
+        Add(cases, "R12 whole visible padded code gets color outside the pair", "`` «`x`» ``",
+            "<span style=\"color:#0000FF\">«`` `x` ``»</span>", Span("#0000FF"));
+        Add(cases, "R12 whole raw code gets size outside the pair", "«`x`»",
+            "<span style=\"font-size:20px\">«`x`»</span>", SpanSize(20));
+        Add(cases, "R12 whole visible table bold gets size outside the pair", "| a | b |\n| --- | --- |\n| **«굵은셀»** | 보통 |",
+            "| a | b |\n| --- | --- |\n| <span style=\"font-size:20px\">«**굵은셀**»</span> | 보통 |", SpanSize(20));
+    }
+
+    static void AddRound13Cases(List<CommandCase> cases) {
+        foreach (var pair in new[] { new[] { "**", "**" }, new[] { "<ins>", "</ins>" }, new[] { "<span style=\"color:#FF0000\">", "</span>" } }) {
+            string open = pair[0], close = pair[1];
+            foreach (bool plain in new[] { false, true }) {
+                Add(cases, "R13-01 multiline paste across the opener " + open + " plain=" + plain,
+                    "Start «from " + open + "dis»card keep" + close,
+                    "Start line1\nline2‸" + open + "card keep" + close,
+                    InlinePasteSplit("line1\nline2", "\n", plain, false));
+                Add(cases, "R13-01 multiline paste across the closer " + open + " plain=" + plain,
+                    "Start " + open + "important «keep" + close + " end»",
+                    "Start " + open + "important line1" + close + "\n" + open + "line2‸" + close,
+                    InlinePasteSplit("line1\nline2", "\n", plain, false));
+            }
+        }
+        Add(cases, "R13-01 Shift+End retains the start of a bold line", "**hello «world**»",
+            "**hello line1**\r\n**line2‸**", InlinePasteSplit("line1\r\nline2", "\r\n", false, false));
+        Add(cases, "R13-01 crossing italic inside bold retains both original runs", "**hello *wo«rld* today»**",
+            "**hello *woline1***\n***line2‸***", InlinePasteSplit("line1\nline2", "\n", false, false));
+
+        const string color = "<span style='color:red'>", size = "<span style='font-size:24px'>", closeSpan = "</span>";
+        foreach (var pair in new[] { new[] { "**", "**" }, new[] { "*", "*" }, new[] { "~~", "~~" },
+            new[] { "==", "==" }, new[] { "<ins>", "</ins>" } }) {
+            string open = pair[0], close = pair[1];
+            string left = open == "<ins>" ? open + "hello " + close : open + "hello" + close + " ";
+            Add(cases, "R13-02 clear color but retain " + open, color + open + "hello «world»" + close + closeSpan,
+                color + left + closeSpan + "«" + open + "world" + close + "»", Span(null));
+            Add(cases, "S13-03 reset size but retain " + open, size + open + "hello wo‸rld" + close + closeSpan,
+                size + left + closeSpan + open + "wo‸rld" + close, TypingSize(0));
+        }
+        Add(cases, "R13-04 clear color from Home through the first word", "«" + color + "**hello» world**" + closeSpan,
+            "«**hello**»" + color + " **world**" + closeSpan, Span(null));
+        Add(cases, "R13-04 reset size through Shift+End", size + "**hello «world**" + closeSpan + "»",
+            size + "**hello** " + closeSpan + "«**world**»", SpanSize(0));
+        Add(cases, "R13-02 clear color inside nested emphasis and underline", color + "**<ins>left «word» right</ins>**" + closeSpan,
+            color + "**<ins>left</ins>** " + closeSpan + "«**<ins>word</ins>**»" + color + " **<ins>right</ins>**" + closeSpan,
+            Span(null));
+        Add(cases, "R6-03 clear splits sibling styled runs without pairing their tags",
+            color + "r«ed</span> and <span style='color:blue'>bl»ue</span>",
+            color + "r</span>«ed and bl»<span style='color:blue'>ue</span>", Span(null));
+
+        foreach (var run in new[] { new[] { color, closeSpan, "color" }, new[] { size, closeSpan, "font-size" },
+            new[] { "<sup>", "</sup>", "</sup>" }, new[] { "<sub>", "</sub>", "</sub>" } }) {
+            string text = run[0] + "**word**" + run[1];
+            Add(cases, "R13-06 pending Space keeps bold when ending " + run[2], text + " ‸",
+                text + " **next‸**", ClosedSpaceTyping(run[2], true));
+        }
+
+        Add(cases, "R13-06 pending Space keeps outer bold when ending inner color", "**" + color + "word</span>** ‸",
+            "**" + color + "word</span>** **next‸**", ClosedSpaceTyping("color", true));
+
+        const string blocks = "- bullet\n1. numbered\n```cs\n**raw**\n```\n# heading\n> quote\n\n| first | second |\n| --- | --- |\n| A | B |";
+        Add(cases, "S13-01 isolate block lines from the bold prefix and suffix", "**hello ‸world**",
+            "**hello** \n" + blocks + "\n**‸world**", InlinePasteSplit(blocks, "\n", false, false));
+        Add(cases, "S13-01 prose around a fence still inherits bold", "**hello ‸world**",
+            "**hello one**\n```\n**raw**\n```\n**two‸world**", InlinePasteSplit("one\n```\n**raw**\n```\ntwo", "\n", false, false));
+    }
+
+    static void AddRound14Cases(List<CommandCase> cases) {
+        foreach (string[] block in new[] { new[] { "- ", "- " }, new[] { "1. ", "2. " },
+            new[] { "- [ ] ", "- [ ] " }, new[] { "> ", "> " } }) {
+            foreach (bool plain in new[] { false, true }) {
+                Add(cases, "R14-01 multiline replacement retains " + block[0] + " plain=" + plain,
+                    block[0] + "**hello «world**\n" + block[1] + "**second» line**",
+                    block[0] + "**hello AAA**\n" + block[1] + "**BBB‸ line**", ReplaceAcrossLines("AAA\nBBB", plain));
+            }
+        }
+        Add(cases, "R14-01 multiline replacement keeps list structure with visible markers",
+            "- **hello «world**\n- **second» line**", "- **hello AAA**\n- **BBB‸ line**",
+            ReplaceAcrossLines("AAA\nBBB", false, "\n", false));
+        Add(cases, "R14-01 plain paste escapes a highlight delimiter across lines",
+            "==hello «world==\r\n==second» line==", "==hello foo\\===\r\n==bar‸ line==",
+            ReplaceAcrossLines("foo=\r\nbar", true, "\r\n"));
+        Add(cases, "R14-02 clear a full span from its inner start into plain text",
+            "<span style='color:red'>«hello</span> world»", "«hello» world", Span(null));
+        Add(cases, "R14-02 reset full size at its inner end but keep color",
+            "«plain <span style='font-size:24px;color:red'>hello»</span>",
+            "plain <span style='color:red'>«hello»</span>", SpanSize(0));
+        Add(cases, "R14-02 clear only the overlapping word and keep its bold",
+            "<span style='color:red'>**hello «world**</span> plain»",
+            "<span style='color:red'>**hello** </span>«**world**» plain", Span(null));
+        Add(cases, "R14-02 reset only the overlapping part of a sized span from the left",
+            "«plain <span style='font-size:24px'>hel»lo</span>",
+            "plain «hel»<span style='font-size:24px'>lo</span>", SpanSize(0));
+        Add(cases, "R14-02 clears both styled edges across plain text",
+            "<span style='color:red'>r«ed</span> plain <span style='color:blue'>bl»ue</span>",
+            "<span style='color:red'>r</span>«ed plain bl»<span style='color:blue'>ue</span>", Span(null));
+    }
+
+    static void AddRound15Cases(List<CommandCase> cases) {
+        const string table = "| Name | Value |\r\n| --- | --- |\r\n| A | 1 |";
+        const string fence = "```cs\r\nvar x = 1;\r\n```\r\nAfter";
+        foreach (string block in new[] { table, fence }) {
+            foreach (bool hideMarkers in new[] { false, true }) {
+                foreach (bool plain in new[] { false, true }) {
+                    Add(cases, "R15-02 preserve block on the next unselected line " + block[0] + " plain=" + plain + " hidden=" + hideMarkers,
+                        "- «item 1\r\n»" + block, "- alpha\r\n- beta‸\r\n" + block,
+                        ReplaceAcrossLines("alpha\r\nbeta", plain, "\r\n", hideMarkers));
+                }
+            }
+        }
+        Add(cases, "R15-02 keep the delimiter in the general guarded replacement planner",
+            "before «item\r\n»" + fence, "before alpha\r\nbeta‸\r\n" + fence,
+            ReplaceAcrossLines("alpha\r\nbeta", false, "\r\n", true, true));
+        foreach (bool plain in new[] { false, true }) {
+            Add(cases, "S15-02 replacing both list bodies keeps two bullets plain=" + plain,
+                "- «alpha\n- beta»", "- first\n- second‸", ReplaceAcrossLines("first\nsecond", plain));
+            Add(cases, "S15-02 replacing both quote bodies keeps the quote prefix plain=" + plain,
+                "> «alpha\n> beta»", "> first\n> second‸", ReplaceAcrossLines("first\nsecond", plain));
+        }
+
+        const string red = "<span style='color:red'>", blue = "<span style='color:blue'>",
+            size = "<span style='font-size:24px'>", close = "</span>";
+        Add(cases, "R15-07 clear both full visible words",
+            "see " + red + "«red" + close + " and " + blue + "blue»" + close + " now", "see «red and blue» now", Span(null));
+        Add(cases, "R15-07 reset both sizes but preserve the foreground color",
+            size + "a«bc" + close + " and <span style='color:blue;font-size:24px'>de»f" + close,
+            size + "a" + close + "«bc and " + blue + "de»" + close + "<span style='color:blue;font-size:24px'>f" + close, SpanSize(0));
+        Add(cases, "R15-07 clear only the selected color inside a size span extending into plain text",
+            red + "hello " + size + "wo«rld" + close + close + " plain»",
+            red + "hello " + size + "wo" + close + close + "«" + size + "rld" + close + "» plain", Span(null));
+        Add(cases, "R15-07 reset only the selected size inside a color span extending into plain text",
+            red + "hello " + size + "wo«rld" + close + close + " plain»",
+            red + "hello " + size + "wo" + close + "«rld»" + close + " plain", SpanSize(0));
+        Add(cases, "R15-07 clear inherited and overriding color only in the selection",
+            red + "hello " + blue + "wo«rl»d" + close + close,
+            red + "hello " + blue + "wo" + close + close + "«rl»" + red + blue + "d" + close + close, Span(null));
+
+        const string backgroundAndSize = "<span style='background-color:#ff0;font-size:20px'>";
+        string nested = red + backgroundAndSize + "word" + close + close;
+        Add(cases, "R15-13 ending color keeps nested size on the next word", nested + " ‸",
+            nested + " " + backgroundAndSize + "next‸" + close, ClosedSpaceTyping("color"));
+    }
+
+    static void AddRound16ListPasteCases(List<CommandCase> cases) {
+        foreach (bool plain in new[] { false, true }) {
+            foreach (bool attached in new[] { false, true }) {
+                foreach (string prefix in new[] { "- ", "1. ", "- [ ] ", "> " }) {
+                    string second = prefix == "1. " ? "2. " : prefix;
+                    string third = prefix == "1. " ? "3. " : prefix;
+                    Add(cases, "R16-02/S16-03 empty prefix " + prefix + " plain=" + plain + " attached=" + attached,
+                        prefix + "‸", prefix + "a\n" + second + "b\n" + third + "c‸", MultilinePaste("a\nb\nc", plain, attached));
+                }
+                Add(cases, "R16-02 trailing newline keeps suffix in the list plain=" + plain + " attached=" + attached,
+                    "- x‸yz", "- xa\r\n- ‸yz", MultilinePaste("a\r\n", plain, attached, "\r\n"));
+                Add(cases, "R16-03 ordered paste renumbers its run plain=" + plain + " attached=" + attached,
+                    "1. first‸\n2. next\n\n1. unrelated", "1. firsta\n2. b\n3. c‸\n4. next\n\n5. unrelated",
+                    MultilinePaste("a\nb\nc", plain, attached));
+                Add(cases, "R19-05 selected bullet body is replaced plain=" + plain + " attached=" + attached,
+                    "- «old item»", "- new 1\n- new 2‸", SelectedListPaste("- new 1\n- new 2", plain, attached, false));
+                Add(cases, "R19-05 selected bullet bodies are replaced plain=" + plain + " attached=" + attached,
+                    "- «old 1\n- old 2»\n- next", "- new 1\n- new 2‸\n- next",
+                    SelectedListPaste("- new 1\n- new 2", plain, attached, false));
+                Add(cases, "R19-05 verbatim selection is not treated as a list plain=" + plain + " attached=" + attached,
+                    "```\n- «old»\n```", null, SelectedListPaste("- new 1\n- new 2", plain, attached, false));
+                Add(cases, "R19-05 selected ordered body renumbers next plain=" + plain + " attached=" + attached,
+                    "3. «old»\n4. next", "3. new 1\n4. new 2‸\n5. next",
+                    SelectedListPaste("1. new 1\n2. new 2", plain, attached, false));
+                Add(cases, "R19-05 selected ordered bodies renumber next plain=" + plain + " attached=" + attached,
+                    "1. «old 1\n2. old 2»\n3. next", "1. new 1\n2. new 2‸\n3. next",
+                    SelectedListPaste("1. new 1\n2. new 2", plain, attached, false));
+                Add(cases, "R19-05 quoted task list replaces selected item plain=" + plain + " attached=" + attached,
+                    "> - «old»", "> - [x] new\n> - [ ] next‸",
+                    SelectedListPaste("- [x] new\n- [ ] next", plain, attached, false));
+                Add(cases, "R19-05 partial selection keeps ordinary paste plain=" + plain + " attached=" + attached,
+                    "- o«ld»", null, SelectedListPaste("- new 1\n- new 2", plain, attached, false));
+                Add(cases, "R19-05 unstructured single line is not treated as list plain=" + plain + " attached=" + attached,
+                    "3. «old»", null, SelectedListPaste("2026. 12. 6.", plain, attached, false));
+                Add(cases, "R19-05 structured single item replaces marker plain=" + plain + " attached=" + attached,
+                    "3. «old»\n8. next", "3. new‸\n4. next", SelectedListPaste("1. new", plain, attached, true));
+                Add(cases, "S18-04 numbered list replaces empty numbered item plain=" + plain + " attached=" + attached,
+                    "1. ‸", "1. Apples\n2. Pears‸", MultilinePaste("1. Apples\n2. Pears", plain, attached));
+                Add(cases, "S18-04 numbered list continues destination run plain=" + plain + " attached=" + attached,
+                    "1. a\n2. b\n3. ‸\n4. x", "1. a\n2. b\n3. Apples\n4. Pears‸\n5. x", MultilinePaste("1. Apples\n2. Pears", plain, attached));
+                Add(cases, "S18-04 bullet list replaces empty item plain=" + plain + " attached=" + attached,
+                    "- ‸", "- a\n- b‸", MultilinePaste("- a\n- b", plain, attached));
+                Add(cases, "S18-04 quoted list keeps quote plain=" + plain + " attached=" + attached,
+                    "> 1. ‸", "> 1. Apples\n> 2. Pears‸", MultilinePaste("1. Apples\n2. Pears", plain, attached));
+                Add(cases, "S18-04 single list item replaces marker plain=" + plain + " attached=" + attached,
+                    "1. ‸", "1. Apples‸", MultilinePaste("1. Apples", plain, attached));
+                Add(cases, "S18-04 single list item renumbers next plain=" + plain + " attached=" + attached,
+                    "3. ‸\n8. x", "3. Apples‸\n4. x", MultilinePaste("1. Apples", plain, attached));
+                Add(cases, "S18-04 preserves pasted task kind plain=" + plain + " attached=" + attached,
+                    "1. ‸", "- [x] a\n- [ ] b‸", MultilinePaste("- [x] a\n- [ ] b", plain, attached));
+                Add(cases, "S18-04 preserves pasted bullet and nesting in quote plain=" + plain + " attached=" + attached,
+                    ">   * ‸", ">   - a\n>     - child\n>   - b‸", MultilinePaste("- a\n  - child\n- b", plain, attached));
+                Add(cases, "S18-04 ordered child keeps nesting and run plain=" + plain + " attached=" + attached,
+                    "3. ‸\n4. x", "3. a\n   - child\n4. b‸\n5. x", MultilinePaste("1. a\n   - child\n2. b", plain, attached));
+                Add(cases, "S18-04 last pasted child renumbers following item plain=" + plain + " attached=" + attached,
+                    "3. ‸\n4. x", "3. a\n   - child‸\n4. x", MultilinePaste("1. a\n   - child", plain, attached));
+                Add(cases, "S18-04 wider pasted number retains its child plain=" + plain + " attached=" + attached,
+                    "9. ‸\n10. x", "9. a\n10. b\n    - child‸\n11. x", MultilinePaste("1. a\n2. b\n   - child", plain, attached));
+                Add(cases, "S18-04 narrower pasted number retains its child plain=" + plain + " attached=" + attached,
+                    "3. ‸\n4. x", "3. a\n   - child‸\n4. x", MultilinePaste("10. a\n    - child", plain, attached));
+                Add(cases, "S19-02 plain-text single line keeps a date literal plain=" + plain + " attached=" + attached,
+                    "3. ‸", "3. 2026\\. 12. 6.‸", ClassifiedListPaste("2026. 12. 6.", plain, attached, false, false, MarkdownClipboard.PayloadKind.BlockMarkdown, false));
+                Add(cases, "S20-01 trailing newline plain date remains literal plain=" + plain + " attached=" + attached,
+                    "3. ‸", "3. 2026\\. 12. 6.\n‸", ClassifiedListPaste("2026. 12. 6.\n", plain, attached, false, false, MarkdownClipboard.PayloadKind.BlockMarkdown, false));
+                Add(cases, "S20-01 literal MDNote date remains literal plain=" + plain + " attached=" + attached,
+                    "3. ‸", "3. 2026\\. 12. 6.‸", ClassifiedListPaste("2026. 12. 6.", plain, attached, !plain, true, MarkdownClipboard.PayloadKind.Literal.WithPlainText("2026. 12. 6."), false));
+                Add(cases, "S20-01 literal MDNote date with newline remains literal plain=" + plain + " attached=" + attached,
+                    "3. ‸", "3. 2026\\. 12. 6.\n‸", ClassifiedListPaste("2026. 12. 6.\n", plain, attached, !plain, true, MarkdownClipboard.PayloadKind.Literal, false));
+                Add(cases, "S20-01 real two-line list still replaces marker plain=" + plain + " attached=" + attached,
+                    "3. ‸", "3. apples\n4. pears‸", ClassifiedListPaste("1. apples\n2. pears", plain, attached, false, false, MarkdownClipboard.PayloadKind.BlockMarkdown, false));
+                const string date = "2026. 12. 6.", dates = date + "\n2026. 12. 7.";
+                string variant = " plain=" + plain + " attached=" + attached;
+                Add(cases, "S21-01 own BlockMarkdown single date fragment keeps its year" + variant,
+                    "3. ‸", "3. " + (plain ? "2026\\. 12. 6." : date) + "‸", ClassifiedListPaste(date, plain, attached, !plain, true, MarkdownClipboard.PayloadKind.BlockMarkdown, false));
+                string literalDates = "2026\\. 12. 6.\n4. 2026\\. 12. 7.";
+                Add(cases, "S21-01 own BlockMarkdown date fragment does not replace the first marker or escape the second line" + variant,
+                    "3. ‸", "3. " + (plain ? literalDates : dates) + "‸", ClassifiedListPaste(dates, plain, attached, !plain, true, MarkdownClipboard.PayloadKind.BlockMarkdown, false));
+                Add(cases, "S21-01 own Literal two-line dates keep both years" + variant,
+                    "3. ‸", "3. " + literalDates + "‸", ClassifiedListPaste(dates, plain, attached, !plain, true, MarkdownClipboard.PayloadKind.Literal, false));
+                if (!plain) {
+                    Add(cases, "S22-01 own Literal dates keep their years and shift the next item by one" + variant,
+                        "1. ‸\n2. Next", "1. 2026\\. 12. 6.\n2. 2026\\. 12. 7.‸\n3. Next",
+                        ClassifiedListPaste(dates, false, attached, true, true, MarkdownClipboard.PayloadKind.Literal, false));
+                    Add(cases, "S22-01 own unflagged BlockMarkdown keeps the second ordered marker as Markdown" + variant,
+                        "1. ‸\n2. Next", "1. " + dates + "‸\n2027. Next",
+                        ClassifiedListPaste(dates, false, attached, true, true, MarkdownClipboard.PayloadKind.BlockMarkdown, false));
+                    Add(cases, "R23-01 own BlockMarkdown heading in an empty quote stays Markdown" + variant,
+                        "> ‸", "> ## Summary‸",
+                        ClassifiedListPaste("## Summary", false, attached, true, true, MarkdownClipboard.PayloadKind.BlockMarkdown, false));
+                    Add(cases, "R23-01 own BlockMarkdown bullet in an empty item stays Markdown" + variant,
+                        "- ‸", "- Todo:\n- Milk‸",
+                        ClassifiedListPaste("Todo:\n- Milk", false, attached, true, true, MarkdownClipboard.PayloadKind.BlockMarkdown, false));
+                    Add(cases, "R23-03 both literal dates in an empty quote stay text" + variant,
+                        "> ‸", "> 2026\\. 12. 7.\n> 2026\\. 12. 8.‸",
+                        ClassifiedListPaste("2026. 12. 7.\n2026. 12. 8.", false, attached, true, true, MarkdownClipboard.PayloadKind.Literal, false));
+                    Add(cases, "R23-03 an inline fragment in an empty quote does not start an ordered item" + variant,
+                        "> ‸", "> 2026\\) Notes‸",
+                        ClassifiedListPaste("2026) Notes", false, attached, true, true, MarkdownClipboard.PayloadKind.InlineMarkdown, false));
+                    Add(cases, "S22-01 external ordered list still shifts the following item" + variant,
+                        "1. ‸\n2. Next", "1. a\n2. b‸\n3. Next",
+                        ClassifiedListPaste("1. a\n2. b", false, attached, false, false, MarkdownClipboard.PayloadKind.BlockMarkdown, false));
+                    Add(cases, "S22-01 quoted literal lines keep heading markers as text" + variant,
+                        "> ‸", "> \\# a\n> \\# b‸",
+                        ClassifiedListPaste("# a\n# b", false, attached, true, true, MarkdownClipboard.PayloadKind.Literal, false));
+                    Add(cases, "S22-01 non-list block markers stay visible as continued items" + variant,
+                        "1. ‸\n2. Next", "1. \\# head\n2. \\- bullet\n3. \\> quote\n4. \\```text\n5. \\---‸\n6. Next",
+                        ClassifiedListPaste("# head\n- bullet\n> quote\n```text\n---", false, attached, true, true, MarkdownClipboard.PayloadKind.Literal, false));
+                }
+                if (plain) Add(cases, "R21-01 plain list paste escapes block markers in item bodies and lines" + variant,
+                    "- ‸", "- a\n- \\# b\n\\> c‸", ClassifiedListPaste("- a\n- # b\n> c", plain, attached, false, false, MarkdownClipboard.PayloadKind.BlockMarkdown, false));
+                Add(cases, "S21-01 own flagged list replaces marker and adopts its number" + variant,
+                    "3. ‸", "3. apples\n4. pears‸", ClassifiedListPaste("1. apples\n2. pears", plain, attached, !plain, true,
+                        MarkdownClipboard.PayloadKind.BlockMarkdown.WithStartsWithList(true), false));
+                Add(cases, "S20-01 selected item rejects plain single line with newline plain=" + plain + " attached=" + attached,
+                    "3. «old»", null, ClassifiedSelectedListPaste("2026. 12. 6.\n", plain, attached, false, false, MarkdownClipboard.PayloadKind.BlockMarkdown));
+                Add(cases, "S20-01 selected item rejects single-line literal with newline plain=" + plain + " attached=" + attached,
+                    "3. «old»", null, ClassifiedSelectedListPaste("2026. 12. 6.\n", plain, attached, !plain, true, MarkdownClipboard.PayloadKind.Literal));
+                Add(cases, "S18-04 CRLF list plain=" + plain + " attached=" + attached,
+                    "- [ ] ‸", "* a\r\n* b‸", MultilinePaste("* a\r\n* b", plain, attached, "\r\n"));
+                Add(cases, "S18-04 nonempty item retains its marker plain=" + plain + " attached=" + attached,
+                    "1. x‸", "1. x1. a\n2. b‸", MultilinePaste("1. a\n2. b", plain, attached));
+                Add(cases, "S17-01 numbered paste ending in a child bullet renumbers the rest plain=" + plain + " attached=" + attached,
+                    "1. a‸\n2. b\n   - child\n3. c", "1. a\n2. x\n   - sub‸\n3. b\n   - child\n4. c",
+                    MultilinePaste("\n2. x\n   - sub", plain, attached));
+                Add(cases, "S17-01 widened following marker keeps its child plain=" + plain + " attached=" + attached,
+                    "8. a‸\n9. b\n   - child", "8. a\n9. x\n   - sub‸\n10. b\n    - child",
+                    MultilinePaste("\n9. x\n   - sub", plain, attached));
+            }
+            Add(cases, "R16-03 ordered paste after a cross-line replacement plain=" + plain,
+                "1. «old\n2. gone»tail\n3. next", "1. a\n2. b\n3. c‸tail\n4. next",
+                ReplaceAcrossLines("a\nb\nc", plain, "\n", false));
+            foreach (bool hidden in new[] { false, true }) {
+                foreach (string newline in new[] { "\n", "\r\n" }) {
+                    string input = "1. «First" + newline + "2. Second»" + newline + "3. Third" + newline + "4. Fourth";
+                    string label = " plain=" + plain + " hidden=" + hidden + " crlf=" + (newline.Length == 2);
+                    Add(cases, "R18-03 single-line replacement renumbers following items" + label, input,
+                        "1. Updated‸" + newline + "2. Third" + newline + "3. Fourth",
+                        ReplaceAcrossLines("Updated", plain, newline, hidden));
+                    Add(cases, "R18-03 multiline replacement renumbers following items" + label, input,
+                        "1. Updated" + newline + "2. More‸" + newline + "3. Third" + newline + "4. Fourth",
+                        ReplaceAcrossLines("Updated" + newline + "More", plain, newline, hidden));
+                    if (!plain) Add(cases, "R18-03 replacement ending with child renumbers following items" + label, input,
+                        "1. Updated" + newline + "   - detail‸" + newline + "2. Third" + newline + "3. Fourth",
+                        ReplaceAcrossLines("Updated" + newline + "   - detail", plain, newline, hidden));
+                    else Add(cases, "R18-03 plain replacement keeps the child nested and renumbers" + label,
+                        "1. «First" + newline + "2. Second»" + newline + "7. Third",
+                        "1. Updated" + newline + "   - detail‸" + newline + "2. Third",
+                        ReplaceAcrossLines("Updated" + newline + "   - detail", plain, newline, hidden));
+                }
+            }
+        }
+        Add(cases, "S20-01 CRLF endings do not make a single line into a list", "3. ‸", "3. 2026\\. 12. 6.\r\n\r\n‸",
+            ClassifiedListPaste("2026. 12. 6.\r\n\r\n", false, false, false, false, MarkdownClipboard.PayloadKind.BlockMarkdown, false, "\r\n"));
+        Add(cases, "S20-01 literal insertion skips even a two-line list", "3. ‸", null,
+            delegate(TextDocument document, int start, int length) {
+                string payload = "1. apples\n2. pears";
+                bool allowed = MainWindow.ListPasteAllowed(payload, true, false, MarkdownClipboard.PayloadKind.BlockMarkdown, true);
+                return OnlyListReplacement(document, start, MainWindow.PlanContainerPaste(document, null, start, length, payload, "\n", false, allowed, false));
+            });
+        Add(cases, "S20-01 structured single item with newline replaces marker", "3. ‸", "3. apples\n‸",
+            ClassifiedListPaste("1. apples\n", false, false, true, false, MarkdownClipboard.PayloadKind.BlockMarkdown, false));
+        Add(cases, "R19-05 CRLF replacement and renumber undo and redo together",
+            "3. «old 1\r\n4. old 2»\r\n9. next", "3. new 1\r\n4. new 2‸\r\n5. next",
+            SelectedListPasteUndo("1. new 1\r\n2. new 2", false, false, "\r\n"));
+        Add(cases, "R19-05 selection and renumber undo and redo together",
+            "3. «old»\n4. next", "3. new 1\n4. new 2‸\n5. next",
+            SelectedListPasteUndo("1. new 1\n2. new 2", false, true, "\n"));
+        Add(cases, "R18-03 selection replacement and renumber undo and redo together",
+            "1. «First\n2. Second»\n3. Third", "1. Updated‸\n2. Third",
+            ReplaceAcrossLinesUndo("Updated", false));
+        Add(cases, "R18-03 child replacement and renumber undo and redo together",
+            "1. «First\n2. Second»\n3. Third", "1. Updated\n   - detail‸\n2. Third",
+            ReplaceAcrossLinesUndo("Updated\n   - detail", false));
+        Add(cases, "R18-03 quoted replacement ending with child renumbers the next item",
+            "> 1. «First\n> 2. Second»\n> 3. Third", "> 1. Updated\n>    - detail‸\n> 2. Third",
+            ReplaceAcrossLines("Updated\n   - detail", false));
+        Add(cases, "R16-02 newline at the end does not create an empty marker",
+            "- x‸", "- xa\n- b\n‸", MultilinePaste("a\nb\n", false, true));
+        Add(cases, "R16-03 quoted ordered paste balances formatting and renumbers",
+            "> 1. **x‸yz**\n> 2. next", "> 1. **xa**\n> 2. **b**\n> 3. **c‸yz**\n> 4. next",
+            MultilinePaste("a\nb\nc", false, true));
+        Add(cases, "R16-02 trailing newline keeps a styled suffix in the list",
+            "- **x‸yz**", "- **xa**\n- **‸yz**", MultilinePaste("a\n", false, true));
+        Add(cases, "fb18r10-3 trailing newline after rule keeps bullet suffix in list",
+            "- x‸yz", "- xa\n- - -\n- ‸yz", MultilinePaste("a\n- - -\n", false, true));
+        Add(cases, "fb18r10-3 trailing newline after rule keeps styled suffix in list",
+            "- **x‸yz**", "- **xa**\n- - -\n- **‸yz**", MultilinePaste("a\n- - -\n", false, true));
+        Add(cases, "fb18r10-3 padded rule before styled suffix keeps suffix in list",
+            "- **x‸yz**", "- **xa**\n- - -\n- **‸yz**", MultilinePaste("a\n- - -", false, true));
+        Add(cases, "fb18r10-3 quoted styled suffix after rule avoids double quote",
+            "> - **x‸yz**", "> - **xa**\n> - - -\n> - **‸yz**", MultilinePaste("a\n- - -\n", false, true));
+        Add(cases, "fb18r10-3 ordered suffix after rule starts at 1 and renumbers next",
+            "1. x‸yz\n2. next", "1. xa\n- - -\n1. ‸yz\n2. next", MultilinePaste("a\n- - -\n", false, true));
+        Add(cases, "fb18r10-3 ordered suffix after pasted new list continues numbering",
+            "1. x‸yz", "1. xa\n- - -\n1. b\n2. ‸yz", MultilinePaste("a\n- - -\n1. b\n", false, true));
+        Add(cases, "fb18r11-3 ordered suffix after rule preserves number across child item",
+            "1. x‸yz\n2. next", "1. xa\n- - -\n1. b\n   - child\n2. ‸yz\n3. next", MultilinePaste("a\n- - -\n1. b\n   - child\n", false, true));
+        Add(cases, "fb18r11-3 quoted ordered suffix after rule preserves number across child item",
+            "> 1. x‸yz", "> 1. xa\n> - - -\n> 1. b\n>    - child\n> 2. ‸yz", MultilinePaste("a\n- - -\n1. b\n   - child\n", false, true));
+        Add(cases, "fb18r11-3 ordered suffix after rule preserves number across indented continuation",
+            "1. x‸yz", "1. xa\n- - -\n1. b\n   continued\n2. ‸yz", MultilinePaste("a\n- - -\n1. b\n   continued\n", false, true));
+        Add(cases, "fb18r11-3 ordered suffix after rule resets on top-level paragraph",
+            "1. x‸yz", "1. xa\n- - -\n1. b\nplain\n1. ‸yz", MultilinePaste("a\n- - -\n1. b\nplain\n", false, true));
+        Add(cases, "fb18r12-sol2 second indented rule after resumed ordered item resets suffix",
+            "1. x‸yz", "1. xa\n- - -\n8. parent\n   * * *\n1. ‸yz", MultilinePaste("a\n- - -\n8. parent\n   * * *\n", false, true));
+        Add(cases, "fb18r12-neon2 column-0 quote after resumed ordered item resets suffix",
+            "1. x‸yz", "1. xa\n- - -\n1. b\n> quote\n1. ‸yz", MultilinePaste("a\n- - -\n1. b\n> quote\n", false, true));
+        Add(cases, "fb18r12-neon2 deeper quote after quoted resumed ordered item resets suffix",
+            "> 1. x‸yz", "> 1. xa\n> - - -\n> 1. b\n> >> deep\n> 1. ‸yz", MultilinePaste("a\n> - - -\n> 1. b\n>> deep\n", false, true));
+        Add(cases, "fb18r12-c2 indented child quote preserves quoted resumed ordered suffix",
+            "> 1. x‸yz", "> 1. xa\n> - - -\n> 1. b\n>    > child\n> 2. ‸yz", MultilinePaste("a\n- - -\n1. b\n   > child\n", false, true));
+        Add(cases, "fb18r12-c2 indented child quote preserves unquoted resumed ordered suffix",
+            "1. x‸yz", "1. xa\n- - -\n1. b\n   > child\n2. ‸yz", MultilinePaste("a\n- - -\n1. b\n   > child\n", false, true));
+        Add(cases, "fb18r12-neon3 indented 3-space rule breaks continuing ordered list",
+            "1. x‸yz", "1. xa\n   ---\nb‸yz", MultilinePaste("a\n   ---\nb", false, true));
+        Add(cases, "R16-03 existing pasted number is preserved and the next item follows it",
+            "1. x‸\n2. next", "1. xa\n2. b‸\n3. next", MultilinePaste("a\n2. b", false, false));
+        Add(cases, "R16-03 a widened numbered marker keeps its child",
+            "9) x‸\n   - child\n10) next", "9) xa\n10) b\n11) c‸\n    - child\n12) next",
+            MultilinePaste("a\nb\nc", false, false));
+        Add(cases, "S22-01 existing ordered marker alone cannot trigger paste renumbering",
+            "1. a‸\n9. Next", "1. ab‸\n9. Next", RawNumberedPaste("b", "2. "));
+        Add(cases, "S22-01 continuation and blank alone cannot trigger paste renumbering",
+            "1. a‸\n9. Next", "1. a\n   continuation\n‸\n9. Next", RawNumberedPaste("\n   continuation\n", "2. "));
+        Add(cases, "S23-02 literal lines over several numbered items renumber the rest",
+            "1. «a\n2. b\n3. c»\n4. d", "1. One\n2. Two‸\n3. d",
+            ReplaceAcrossLines("One\nTwo", false, literalPayload: true));
+        foreach (bool hidden in new[] { false, true }) {
+            Add(cases, "R23-02 deletion through the start of a numbered item renumbers the rest hidden=" + hidden,
+                "1. al«pha\n2. beta\n»3. gamma\n4. delta", "1. alX‸3. gamma\n2. delta",
+                ReplaceAcrossLines("X", false, hideMarkers: hidden));
+            Add(cases, "R23-02 deletion through a child bullet renumbers the rest hidden=" + hidden,
+                "1. al«pha\n2. beta\n   - child»\n3. gamma\n4. delta", "1. alX‸\n2. gamma\n3. delta",
+                ReplaceAcrossLines("X", false, hideMarkers: hidden));
+        }
+        Add(cases, "S17-01 pasted continuation and blank retain the list run",
+            "1. a‸\n2. b", "1. a\n2. x\n   continuation\n\n   - sub‸\n3. b",
+            RawNumberedPaste("\n2. x\n   continuation\n\n   - sub", "2. "));
+        Add(cases, "S17-01 item-level paragraph breaks the list run",
+            "1. a‸\n2. b", "1. a\n2. x\nparagraph‸\n2. b",
+            RawNumberedPaste("\n2. x\nparagraph", "2. "));
+        Add(cases, "S17-01 replacing through a child still finds the next sibling",
+            "1. a«old\n   - removed»\n2. b", "1. a\n2. x\n   - sub‸\n3. b",
+            RawNumberedPaste("\n2. x\n   - sub", "2. "));
+        Add(cases, "S17-01 CRLF child bullet renumbers the rest",
+            "1. a‸\r\n2. b", "1. a\r\n2. x\r\n   - sub‸\r\n3. b",
+            RawNumberedPaste("\r\n2. x\r\n   - sub", "2. "));
+        Add(cases, "S17-01 insufficient child indentation breaks the list run",
+            "1. a‸\n2. b", "1. a\n2. x\n  - sub‸\n2. b",
+            RawNumberedPaste("\n2. x\n  - sub", "2. "));
+        Add(cases, "S17-01 quoted child bullet renumbers the rest",
+            "> 1. a‸\n> 2. b", "> 1. a\n> 2. x\n>    - sub‸\n> 3. b",
+            MultilinePaste("\n2. x\n   - sub", false, false));
+    }
+
+    static void AddDeferredPasteCases(List<CommandCase> cases) {
+        foreach (bool attached in new[] { false, true }) foreach (bool plain in new[] { false, true }) {
+            string label = " plain=" + plain + " attached=" + attached;
+            Add(cases, "S18-01 existing children follow pasted parent width" + label,
+                "9. Existing‸\n   - old child\n10. Next", "9. Existing\n10. Added\n    - new child‸\n    - old child\n11. Next",
+                MultilinePaste("\n10. Added\n    - new child", plain, attached));
+            Add(cases, "S19-03 empty item replacement keeps existing child" + label,
+                "9. ‸\n   - old child\n10. Next", "9. First\n10. Second‸\n    - old child\n11. Next",
+                MultilinePaste("1. First\n2. Second", plain, attached));
+            Add(cases, "R21-06 loose list stays in one quote" + label, "> - ‸", "> - First\n>\n> - Second‸",
+                MultilinePaste("- First\n\n- Second", plain, attached));
+            Add(cases, "R22-05 quoted list uses destination depth" + label, "- ‸", "- alpha\n- beta‸",
+                MultilinePaste("> - alpha\n> - beta", plain, attached));
+            Add(cases, "R22-05 quoted list replaces selected body" + label, "> - «old»", "> - alpha\n> - beta‸",
+                MultilinePaste("> - alpha\n> - beta", plain, attached));
+            Add(cases, "R22-08 numbered prose stays text in quote" + label, "> ‸", "> 1\\. Note‸",
+                ClassifiedListPaste("1. Note", plain, attached, false, false, MarkdownClipboard.PayloadKind.BlockMarkdown, false));
+        }
+        Add(cases, "R22-08 numbered prose below an existing list", "1. First item\n‸", "1. First item\n5\\. Final note‸",
+            delegate(TextDocument d, int start, int length) {
+                string value = MainWindow.PlainPasteWithContext(d, start, length, "5. Final note");
+                var result = new CommandResult { SelectionStart = start + value.Length };
+                result.Add(start, length, value);
+                return result;
+            });
+        foreach (string payload in new[] { null, "a|b" }) {
+            const string table = "| A | B |\n| --- | --- |\n";
+            Add(cases, "R15-05 partial cell pair " + (payload ?? "Enter"), table + "| he«llo **wo»rld** | next |",
+                table + (payload == null ? "| he<br>‸**rld** | next |" : "| hea\\|b‸**rld** | next |"),
+                delegate(TextDocument d, int start, int length) {
+                    var cells = MarkdownTableCommands.CellsAt(d, start);
+                    return payload == null ? MarkdownTableCommands.EnterInCell(d, start, length, cells)
+                        : MarkdownTableCommands.PasteInCell(d, start, length, payload, cells);
+                });
+        }
+        Add(cases, "R24-03 armed cell pipe stays content",
+            "| A | B |\n| --- | --- |\n| he‸llo | world |", "| A | B |\n| --- | --- |\n| he**\\|‸**llo | world |",
+            delegate(TextDocument d, int start, int length) {
+                string text = MainWindow.ArmedCellTypingText(d, start, "**", "|", "**", MarkdownTableCommands.CellsAt(d, start));
+                return MarkdownCommands.WrapTyped(d, start, "**", "**", text);
+            });
+        Add(cases, "ordered Enter does not renumber a different delimiter run", "8. here‸\n7) separate", "8. here\n9. ‸\n7) separate",
+            (d, start, length) => MarkdownStructuralInput.Enter(d, start, length));
+        Add(cases, "S18-02 italic fragment stays italic against bold closer", "**abc‸**", null,
+            delegate(TextDocument d, int start, int length) {
+                string line = d.GetText(0, d.TextLength);
+                string text = MarkdownInlineSpans.RepairPastedEmphasis(line, start, start, "*x*", false);
+                string result = line.Insert(start, text);
+                return MarkdownLivePreview.InlineTokens(result).Exists(token =>
+                    (token.Kind == MarkdownLivePreview.InlineTokenKind.Emphasis ||
+                    (token.Kind == MarkdownLivePreview.InlineTokenKind.Html && token.Tag != null && token.Tag.Name == "em")) &&
+                    result.Substring(token.BodyStart, token.BodyEnd - token.BodyStart) == "x") ? null : new CommandResult();
+            });
+        Add(cases, "S18-06 pasted strong keeps punctuation bold at word edge", "release‸", "release<strong>(draft)</strong>‸",
+            delegate(TextDocument d, int start, int length) {
+                string text = MarkdownInlineSpans.RepairPastedEmphasis(d.GetText(0, d.TextLength), start, start, "**(draft)**", false);
+                var result = new CommandResult { SelectionStart = start + text.Length };
+                result.Add(start, 0, text);
+                return result;
+            });
+    }
+
+    static void AddRound24BoundaryCases(List<CommandCase> cases) {
+        foreach (string block in new[] {
+            "```js\nlet x = 1;\n```\nAfter",
+            "| A | B |\n| --- | --- |\n| 1 | 2 |",
+            "$$\nx = 1\n$$\nAfter",
+            "<table>\n<tr><td>A</td></tr>\n</table>\nAfter"
+        }) {
+            Add(cases, "R24-01 typed replacement " + block[0], "«Intro\n»" + block, "New‸\n" + block, ReplaceAcrossLines("New", false, guardOnly: true));
+            Add(cases, "R24-01 single-line paste " + block[0], "In«tro\n»" + block, "InNew‸\n" + block, ReplaceAcrossLines("New", false, guardOnly: true));
+            Add(cases, "R24-01 multiline paste " + block[0], "«Intro\n»" + block, "New\nMore‸\n" + block, ReplaceAcrossLines("New\nMore", false, guardOnly: true));
+            Add(cases, "R24-01 delete from mid-line " + block[0], "In«tro\n»" + block, "In‸\n" + block, ReplaceAcrossLines("", false, guardOnly: true));
+        }
+        Add(cases, "R24-01 CRLF delimiter-only selection is refused", "Intro«\r\n»```js\r\nx\r\n```", null, ReplaceAcrossLines("", false, "\r\n", guardOnly: true));
+        foreach (bool hideMarkers in new[] { false, true }) {
+            bool hidden = hideMarkers;
+            Add(cases, "R24-01 delete whole code row inside fence hidden=" + hidden,
+                "```\n«a\n»b\n```\n", "```\n‸b\n```\n",
+                delegate(TextDocument document, int start, int length) {
+                    string before = document.Text;
+                    var editor = new SourceEditor { Document = new TextDocument(before) };
+                    using (var session = MarkdownLivePreview.Attach(editor, new MarkdownLivePreview.Settings {
+                        FontSize = 16, Family = "Malgun Gothic", LinePercent = 150, HideMarkers = hidden })) {
+                        editor.Select(start, length);
+                        var outcome = session.TryGuardedReplace(start, length, string.Empty, MarkdownLivePreview.EditOrigin.Delete);
+                        if (outcome == MarkdownLivePreview.GuardOutcome.Refused) return null;
+                        if (outcome == MarkdownLivePreview.GuardOutcome.PassThrough)
+                            editor.TextArea.Selection.ReplaceSelectionWithText(string.Empty);
+                        if (editor.Document.Text != before.Remove(start, length)) return null;
+                        var result = new CommandResult { SelectionStart = editor.CaretOffset, SelectionLength = editor.SelectionLength };
+                        result.Add(start, length, string.Empty);
+                        return result;
+                    }
+                });
+        }
+    }
+    static void AddRound25BoundaryCases(List<CommandCase> cases) {
+        foreach (bool hidden in new[] { false, true }) {
+            foreach (string newline in new[] { "\n", "\r\n" }) {
+                foreach (string block in new[] {
+                    "```js\nx\n```", "| A |\n| --- |\n| 1 |", "$$\nx\n$$",
+                    "<table>\n<tr><td>A</td></tr>\n</table>", "<pre>\nx\n</pre>", "<details>\nx\n</details>"
+                }) {
+                    string tail = block.Replace("\n", newline);
+                    int caretInTail = hidden && block.StartsWith("```", StringComparison.Ordinal)
+                        ? tail.IndexOf(newline, StringComparison.Ordinal) + newline.Length
+                        : block.StartsWith("|", StringComparison.Ordinal) ? 2 : 0;
+                    string caretTail = tail.Insert(caretInTail, "‸");
+                    string label = " block=" + block.Substring(0, Math.Min(block.IndexOf('\n'), 12)) + " hidden=" + hidden + " crlf=" + (newline.Length == 2);
+                    Add(cases, "R25-02 blank typing" + label, "before" + newline + "«" + newline + "»" + tail,
+                        "before" + newline + "X‸" + newline + tail, Round25Edit(MarkdownLivePreview.EditOrigin.Typing, "X", hidden));
+                    Add(cases, "R25-02 blank delete" + label, "before" + newline + "«" + newline + "»" + tail,
+                        "before" + newline + caretTail, Round25Edit(MarkdownLivePreview.EditOrigin.Delete, "", hidden));
+                    Add(cases, "R25-02 whole-line delete" + label, "«Intro" + newline + "»" + tail,
+                        caretTail, Round25Edit(MarkdownLivePreview.EditOrigin.Delete, "", hidden));
+                    Add(cases, "R25-02 whole-line cut" + label, "«Intro" + newline + "»" + tail,
+                        caretTail, Round25Edit(MarkdownLivePreview.EditOrigin.Cut, "", hidden));
+                    Add(cases, "R25-02 IME clear and commit" + label, "before" + newline + "«" + newline + "»" + tail,
+                        "before" + newline + "한‸" + newline + tail, Round25Edit(MarkdownLivePreview.EditOrigin.ImeStartComposition, "한", hidden));
+                    Add(cases, "R25-02 IME whole-line clear and commit" + label, "«Intro" + newline + "»" + tail,
+                        "한‸" + newline + tail, Round25Edit(MarkdownLivePreview.EditOrigin.ImeStartComposition, "한", hidden));
+                    Add(cases, "R25-02 newline-only paste" + label, "Intro«" + newline + "»" + tail,
+                        "IntroX‸" + newline + tail, Round25Paste("X", hidden));
+                    Add(cases, "R25-02 newline-only delete is a no-op" + label, "Intro«" + newline + "»" + tail,
+                        "Intro‸" + newline + tail, Round25Edit(MarkdownLivePreview.EditOrigin.Delete, "", hidden));
+                    Add(cases, "R25-02 newline-only typing" + label, "Intro«" + newline + "»" + tail,
+                        "IntroX‸" + newline + tail, Round25Edit(MarkdownLivePreview.EditOrigin.Typing, "X", hidden));
+                    Add(cases, "R25-09 date replacement" + label, "«Intro" + newline + "»" + tail,
+                        "2026-12-06‸" + newline + tail, Round25Edit(MarkdownLivePreview.EditOrigin.DateTime, "2026-12-06", hidden));
+                }
+                foreach (string[] sample in new[] {
+                    new[] { "```js\nlet a = 1;\n", "let b = 2;", "```\nAfter" },
+                    new[] { "$$\na\n", "b", "$$\nAfter" },
+                    new[] { "before\n", "last", "<pre>\nx\n</pre>" },
+                    new[] { "<pre>\n", "old line", "</pre>\n\n## Next" },
+                    new[] { "<details>\n<summary>S</summary>\n", "body", "</details>\nAfter" },
+                    new[] { "---\n", "title: My Note", "---\n\nBody" },
+                    new[] { "메모: ", "이전", "<pre>a < b</pre>" }
+                }) {
+                    string before = sample[0].Replace("\n", newline), tail = sample[2].Replace("\n", newline);
+                    string label = " boundary=" + sample[2].Substring(0, 3) + " hidden=" + hidden + " crlf=" + (newline.Length == 2);
+                    Add(cases, "R25-01 typing before delimiter" + label,
+                        before + "«" + sample[1] + newline + "»" + tail, before + "new‸" + newline + tail,
+                        Round25Edit(MarkdownLivePreview.EditOrigin.Typing, "new", hidden));
+                    Add(cases, "R25-01 paste before delimiter" + label,
+                        before + "«" + sample[1] + newline + "»" + tail, before + "new‸" + newline + tail,
+                        Round25Paste("new", hidden));
+                }
+            }
+        }
+    }
+    static Func<TextDocument,int,int,CommandResult> Round25Edit(MarkdownLivePreview.EditOrigin origin, string text, bool hidden) {
+        return delegate(TextDocument document, int start, int length) {
+            var editor = new SourceEditor { Document = new TextDocument(document.Text) };
+            using (var session = MarkdownLivePreview.Attach(editor, new MarkdownLivePreview.Settings {
+                FontSize = 16, Family = "Malgun Gothic", LinePercent = 150, HideMarkers = hidden })) {
+                session.HostCutCopy = delegate { return true; };
+                editor.Select(start, length);
+                if (origin == MarkdownLivePreview.EditOrigin.ImeStartComposition) {
+                    if (editor.GuardedSelectionClear == null || editor.GuardedSelectionClear(start, length) != MarkdownLivePreview.GuardOutcome.Applied) return null;
+                    int at = editor.CaretOffset;
+                    editor.Document.Insert(at, text);
+                    editor.Select(at + text.Length, 0);
+                } else {
+                    var outcome = session.TryGuardedReplace(start, length, text, origin);
+                    if (outcome == MarkdownLivePreview.GuardOutcome.Refused) return null;
+                    if (outcome == MarkdownLivePreview.GuardOutcome.PassThrough) {
+                        if (editor.TextArea.Selection.IsEmpty) {
+                            if (origin == MarkdownLivePreview.EditOrigin.Typing || origin == MarkdownLivePreview.EditOrigin.DateTime)
+                                editor.TextArea.Selection.ReplaceSelectionWithText(text);
+                        } else editor.TextArea.Selection.ReplaceSelectionWithText(text);
+                    }
+                }
+                var result = new CommandResult { SelectionStart = editor.CaretOffset, SelectionLength = editor.SelectionLength };
+                result.Add(0, document.TextLength, editor.Document.Text);
+                return result;
+            }
+        };
+    }
+    static Func<TextDocument,int,int,CommandResult> Round25Paste(string text, bool hidden) {
+        return delegate(TextDocument document, int start, int length) {
+            var editor = new SourceEditor { Document = new TextDocument(document.Text) };
+            using (var session = MarkdownLivePreview.Attach(editor, new MarkdownLivePreview.Settings {
+                FontSize = 16, Family = "Malgun Gothic", LinePercent = 150, HideMarkers = hidden })) {
+                editor.Select(start, length);
+                if (session.PrepareGuardedPaste(start, length) == MarkdownLivePreview.GuardOutcome.Refused) return null;
+                editor.TextArea.Selection.ReplaceSelectionWithText(text);
+                var result = new CommandResult { SelectionStart = editor.CaretOffset, SelectionLength = editor.SelectionLength };
+                result.Add(0, document.TextLength, editor.Document.Text);
+                return result;
+            }
+        };
+    }
+    static void AddRound24CopyClassCases(List<CommandCase> cases) {
+        string[] r24Fragments = { "2026. 12. 7.", "# 1 priority", "> 50% faster", "- verbose" };
+        string[] r24Quote = { "2026\\. 12. 7.", "\\# 1 priority", "\\> 50% faster", "\\- verbose" };
+        string[] r24List = { "2026\\. 12. 7.", "\\# 1 priority", "\\> 50% faster", "\\- verbose" };
+        foreach (bool extend in new[] { false, true }) {
+            foreach (bool attached in new[] { false, true }) {
+                for (int i = 0; i < r24Fragments.Length; i++) {
+                    string fragment = r24Fragments[i];
+                    var source = new TextDocument("prefix: " + fragment);
+                    bool startsWithList;
+                    string copied = MarkdownClipboard.LiveSelection(source, 8, fragment.Length, extend, out startsWithList);
+                    var segments = MarkdownPlainText.ClassifySelection(source, 8, fragment.Length, extend);
+                    var kind = MarkdownPlainText.SelectionPayloadKind(segments, false, copied).WithStartsWithList(startsWithList);
+                    string label = " R24-02 fragment=" + i + " extend=" + extend + " attached=" + attached;
+                    Add(cases, "copy classifies inline" + label, "‸", null,
+                        delegate(TextDocument document, int start, int length) {
+                            return kind == MarkdownClipboard.PayloadKind.InlineMarkdown && !kind.StartsWithList ? null : new CommandResult();
+                        });
+                    Add(cases, "paste in quote" + label, "> ‸", "> " + r24Quote[i] + "‸", ClassifiedListPaste(copied, false, attached, true, true, kind, false));
+                    Add(cases, "paste in bullet" + label, "- ‸", "- " + r24List[i] + "‸", ClassifiedListPaste(copied, false, attached, true, true, kind, false));
+                    Add(cases, "paste in numbered item" + label, "1. ‸", "1. " + r24List[i] + "‸", ClassifiedListPaste(copied, false, attached, true, true, kind, false));
+                }
+                var whole = new TextDocument("# Title");
+                bool wholeList;
+                string wholeCopy = MarkdownClipboard.LiveSelection(whole, 0, whole.TextLength, extend, out wholeList);
+                var wholeSegments = MarkdownPlainText.ClassifySelection(whole, 0, whole.TextLength, extend);
+                var wholeKind = MarkdownPlainText.SelectionPayloadKind(wholeSegments, false, wholeCopy).WithStartsWithList(wholeList);
+                Add(cases, "R24-02 whole heading remains block extend=" + extend + " attached=" + attached, "> ‸", "> # Title‸", ClassifiedListPaste(wholeCopy, false, attached, true, true, wholeKind, false));
+            }
+        }
+    }
+    static void AddRound25PasteCases(List<CommandCase> cases) {
+        foreach (int mode in new[] { 0, 1, 2 }) {
+            bool attached = mode != 0, hidden = mode == 2;
+            string label = " mode=" + mode;
+            Add(cases, "R25 plain nested list bodies are literal" + label,
+                "- ‸", "- parent\n  - \\*\\*child\\*\\*‸",
+                ContainerPaste("- parent\n  - **child**", true, attached, "\n", true, false, hidden));
+            Add(cases, "R25 plain nested list after existing text" + label,
+                "- note ‸", "- note parent\n  - \\*\\*child\\*\\*‸",
+                ContainerPaste("parent\n  - **child**", true, attached, "\n", false, false, hidden));
+            Add(cases, "R25 quoted body with extra whitespace guards inline heading" + label,
+                ">  ‸", ">  \\# heading‸",
+                ContainerPaste("# heading", false, attached, "\n", false, true, hidden));
+            Add(cases, "R25 quoted body with extra whitespace guards plain heading" + label,
+                ">  ‸", ">  \\# heading‸",
+                ContainerPaste("# heading", true, attached, "\n", false, false, hidden));
+            Add(cases, "R25 different ordered delimiter keeps its own start" + label,
+                "1. Alpha\n2. ‸\n3. Gamma", "1. Alpha\n1) Beta\n2) Delta‸\n3. Gamma",
+                ContainerPaste("1) Beta\n2) Delta", false, attached, "\n", true, false, hidden));
+            Add(cases, "R25 ordered tail after mixed pasted list" + label,
+                "1. ‸\n2. next", "- intro\n1. step one\n2. step two‸\n3. next",
+                ContainerPaste("- intro\n1. step one\n2. step two", false, attached, "\n", true, false, hidden));
+            Add(cases, "R25 removed ordered item past different list kind" + label,
+                "1. «alpha\n- note\n2. beta»\n3. gamma", "1. Updated‸\n2. gamma",
+                ContainerPaste("Updated", false, attached, "\n", false, false, hidden));
+        }
+        Add(cases, "R25 task Enter preserves star", "* [x] ready‸", "* [x] ready\n* [ ] ‸",
+            (d, start, length) => MarkdownStructuralInput.Enter(d, start, length));
+        Add(cases, "R25 task Enter preserves plus", "+ [x] ready‸", "+ [x] ready\n+ [ ] ‸",
+            (d, start, length) => MarkdownStructuralInput.Enter(d, start, length));
+        foreach (bool hidden in new[] { false, true }) {
+            bool hide = hidden;
+            Add(cases, "R25 Enter selection preserves fence boundary hidden=" + hidden,
+                "1. «Old\n»```js\nconst x = 1;\n```", "1. \n2. ‸\n```js\nconst x = 1;\n```",
+                delegate(TextDocument document, int start, int length) {
+                    var editor = new SourceEditor { Document = document };
+                    using (var session = MarkdownLivePreview.Attach(editor, new MarkdownLivePreview.Settings {
+                        FontSize = 16, Family = "Malgun Gothic", LinePercent = 150, HideMarkers = hide })) {
+                        int end = session.ProtectedSelectionEnd(start, start + length);
+                        return MarkdownStructuralInput.Enter(document, start, end - start);
+                    }
+                });
+        }
+    }
+
+    static void AddRound26Cases(List<CommandCase> cases) {
+        foreach (string newline in new[] { "\n", "\r\n" }) {
+            foreach (int mode in new[] { 0, 1, 2 }) {
+                bool attached = mode != 0, hidden = mode == 2;
+                string label = " mode=" + mode + " crlf=" + (newline.Length == 2);
+                Add(cases, "R26-06 mixed list before ordered siblings" + label,
+                    "- ‸" + newline + "1. next", "- intro" + newline + "1. step one" + newline + "2. step two‸" + newline + "3. next",
+                    ContainerPaste("- intro\n1. step one\n2. step two", false, attached, newline, true, false, hidden));
+                Add(cases, "R26-06 changed ordered delimiter" + label,
+                    "1. ‸" + newline + "2) next", "1) alpha" + newline + "2) beta‸" + newline + "3) next",
+                    ContainerPaste("1) alpha\n2) beta", false, attached, newline, true, false, hidden));
+                Add(cases, "R26-03 whole-line front matter remains first" + label,
+                    "‸---" + newline + "title: Note" + newline + "---" + newline + "Body", null,
+                    Round27WholeLine("copied" + newline, attached, hidden));
+                Add(cases, "R26-03 whole-line numbering" + label,
+                    "1. first" + newline + "2. se‸cond" + newline + "3. third",
+                    "1. first" + newline + "2. second" + newline + "3. se‸cond" + newline + "4. third",
+                    Round27WholeLine("2. second" + newline, attached, hidden, startsWithList: true));
+            }
+            foreach (bool hidden in new[] { false, true }) {
+                bool hide = hidden;
+                Add(cases, "R26-08 Enter above fence hidden=" + hidden + " crlf=" + (newline.Length == 2),
+                    "before" + newline + "«" + newline + "»```js" + newline + "x" + newline + "```",
+                    "before" + newline + newline + "‸" + newline + "```js" + newline + "x" + newline + "```",
+                    delegate(TextDocument document, int start, int length) {
+                        var editor = new SourceEditor { Document = document };
+                        using (var session = MarkdownLivePreview.Attach(editor, new MarkdownLivePreview.Settings {
+                            FontSize = 16, Family = "Malgun Gothic", LinePercent = 150, HideMarkers = hide })) {
+                            int end = session.ProtectedSelectionEnd(start, start + length);
+                            return end == start ? MainWindow.EnterAtProtectedBoundary(document, start, true, newline) : null;
+                        }
+                    });
+            }
+        }
+        Add(cases, "R26-05 link at heading prefix", "‸# Title", "# <ins>[u](u)</ins>‸Title", Link("u"));
+        Add(cases, "R26-05 image inside task prefix", "- [‸ ] task", "- [ ] ![a](p.png)‸task", Image("p.png", "a"));
+        Add(cases, "R26-05 bold at list prefix arms at body", "‸- item", "- ‸item", Inline("**"));
+        Add(cases, "R26-05 underline at quote prefix arms at body", "‸> text", "> ‸text",
+            delegate(TextDocument document, int start, int length) { return MarkdownCommands.ToggleUnderline(document, start, length); });
+        Add(cases, "R26-05 color at task prefix arms at body", "- [‸ ] task", "- [ ] ‸task", Span("#FF0000"));
+    }
+
+    static void AddRound27Cases(List<CommandCase> cases) {
+        foreach (string newline in new[] { "\n", "\r\n" }) foreach (int mode in new[] { 0, 1, 2 }) {
+            bool attached = mode != 0, hidden = mode == 2;
+            string label = " mode=" + mode + " crlf=" + (newline.Length == 2);
+            Add(cases, "R27-02 copied preceding item joins its list" + label,
+                "1. 준비" + newline + "2. 실‸행" + newline + "3. 확인",
+                "1. 준비" + newline + "2. 준비" + newline + "3. 실‸행" + newline + "4. 확인",
+                Round27WholeLine("1. 준비" + newline, attached, hidden, startsWithList: true));
+            Add(cases, "R27-02 copied item widens and shifts following siblings" + label,
+                "9. first" + newline + "10. se‸cond" + newline + "11. third",
+                "9. first" + newline + "10. first" + newline + "11. se‸cond" + newline + "12. third",
+                Round27WholeLine("9. first" + newline, attached, hidden, startsWithList: true));
+            Add(cases, "R27-02 pasted children follow widened marker" + label,
+                "9. first" + newline + "10. se‸cond",
+                "9. first" + newline + "10. first" + newline + "    - child" + newline + "11. se‸cond",
+                Round27WholeLine("9. first" + newline + "   - child" + newline, attached, hidden, startsWithList: true));
+            Add(cases, "R27-02 different delimiter does not join" + label,
+                "1) first" + newline + "2. se‸cond" + newline + "3. third",
+                "1) first" + newline + "1) first" + newline + "2. se‸cond" + newline + "3. third",
+                Round27WholeLine("1) first" + newline, attached, hidden, startsWithList: true));
+            Add(cases, "R27-02 no previous sibling preserves pasted start" + label,
+                "2. se‸cond" + newline + "3. third",
+                "7. other" + newline + "8. se‸cond" + newline + "9. third",
+                Round27WholeLine("7. other" + newline, attached, hidden, startsWithList: true));
+            Add(cases, "N27-02 table row pasted into a table stays a separate table" + label,
+                "| A | B |" + newline + "| --- | --- |" + newline + "| 3 | 4‸ |",
+                "| 1 | 2 |" + newline + "| --- | --- |" + newline + newline + "| A | B |" + newline + "| --- | --- |" + newline + "| 3 | 4‸ |",
+                Round27WholeLine("| 1 | 2 |" + newline + "| --- | --- |" + newline, attached, hidden));
+            Add(cases, "N27-02 regular multiline paste at a table start is separated" + label,
+                "‸| A | B |" + newline + "| --- | --- |" + newline + "| 3 | 4 |",
+                "| 1 | 2 |" + newline + "| --- | --- |" + newline + newline + "‸| A | B |" + newline + "| --- | --- |" + newline + "| 3 | 4 |",
+                ContainerPaste("| 1 | 2 |\n| --- | --- |\n", false, attached, newline, false, false, hidden));
+            Add(cases, "N27-02 table row pasted below a table is separated" + label,
+                "| A | B |" + newline + "| --- | --- |" + newline + "# af‸ter",
+                "| A | B |" + newline + "| --- | --- |" + newline + newline + "| 1 | 2 |" + newline + "| --- | --- |" + newline + "# af‸ter",
+                Round27WholeLine("| 1 | 2 |" + newline + "| --- | --- |" + newline, attached, hidden));
+            Add(cases, "R29 pipe table pasted inside prose gets blank lines on both sides" + label,
+                "before‸after",
+                "before" + newline + newline + "| a |" + newline + "| --- |" + newline + "| b |‸" + newline + newline + "after",
+                ContainerPaste("| a |\n| --- |\n| b |", false, attached, newline, false, false, hidden));
+            Add(cases, "N27-04 literal whole line keeps raw text on normal paste" + label,
+                "bo‸dy" + newline + "end",
+                "# title" + newline + "bo‸dy" + newline + "end",
+                Round27WholeLine("# title" + newline, attached, hidden, kind: MarkdownClipboard.PayloadKind.Literal));
+            Add(cases, "N27-04 plain whole-line paste escapes markers" + label,
+                "bo‸dy" + newline + "end",
+                "\\# title" + newline + "bo‸dy" + newline + "end",
+                Round27WholeLine("# title" + newline, attached, hidden, true));
+            Add(cases, "R27-04 whole-line paste before thematic break" + label,
+                "copied" + newline + "***‸" + newline + "end",
+                "copied" + newline + "copied" + newline + "***‸" + newline + "end",
+                Round27WholeLine("copied" + newline, attached, hidden));
+            Add(cases, "R28-02 ordered-looking literal does not join or escape" + label,
+                "1. 준비" + newline + "2. 실‸행" + newline + "3. 확인",
+                "1. 준비" + newline + "1. 예제" + newline + "2. 실‸행" + newline + "3. 확인",
+                Round27WholeLine("1. 예제" + newline, attached, hidden, kind: MarkdownClipboard.PayloadKind.Literal));
+            Add(cases, "R28-02 plain paste escapes an ordered-looking literal" + label,
+                "1. 준비" + newline + "2. 실‸행" + newline + "3. 확인",
+                "1. 준비" + newline + "1\\. 예제" + newline + "2. 실‸행" + newline + "3. 확인",
+                Round27WholeLine("1. 예제", attached, hidden, plain: true, kind: MarkdownClipboard.PayloadKind.Literal));
+            Add(cases, "R28-03 raw whole line in a fenced code body" + label,
+                "```js" + newline + "const a = 1;" + newline + "const b ‸= 2;" + newline + "```",
+                "```js" + newline + "const a = 1;" + newline + "const a = 1;" + newline + "const b ‸= 2;" + newline + "```",
+                Round27WholeLine("const a = 1;" + newline, attached, hidden, kind: MarkdownClipboard.PayloadKind.Literal));
+            Add(cases, "R29-05 paste cut last body line before closing fence" + label,
+                "```js" + newline + "‸```",
+                "```js" + newline + "const a = 1;" + newline + "‸```",
+                Round27WholeLine("const a = 1;" + newline, attached, hidden, kind: MarkdownClipboard.PayloadKind.Literal));
+            Add(cases, "R28-04 whole-line ordered paste joins a loose list" + label,
+                "1. 준비" + newline + newline + "2. 실‸행" + newline + newline + "3. 확인",
+                "1. 준비" + newline + newline + "2. 준비" + newline + "3. 실‸행" + newline + newline + "4. 확인",
+                Round27WholeLine("1. 준비" + newline, attached, hidden, startsWithList: true));
+            Add(cases, "R29-06 whole-line paste crosses a continuation paragraph" + label,
+                "1. 준비" + newline + newline + "   설명 문단" + newline + newline + "2. 실‸행" + newline + newline + "3. 확인",
+                "1. 준비" + newline + newline + "   설명 문단" + newline + newline + "2. 준비" + newline + "3. 실‸행" + newline + newline + "4. 확인",
+                Round27WholeLine("1. 준비" + newline, attached, hidden, startsWithList: true));
+            Add(cases, "R29-06 whole-line paste stops at an outdented paragraph" + label,
+                "1. 준비" + newline + newline + "설명 문단" + newline + newline + "2. 실‸행" + newline + newline + "3. 확인",
+                "1. 준비" + newline + newline + "설명 문단" + newline + newline + "1. 준비" + newline + "2. 실‸행" + newline + newline + "3. 확인",
+                Round27WholeLine("1. 준비" + newline, attached, hidden, startsWithList: true));
+            Add(cases, "R28-04 regular multiline paste at line start joins a loose list" + label,
+                "1. 준비" + newline + newline + "‸2. 실행" + newline + newline + "3. 확인",
+                "1. 준비" + newline + newline + "2. 메모" + newline + "3. 점검" + newline + "‸4. 실행" + newline + newline + "5. 확인",
+                ContainerPaste("1. 메모\n2. 점검\n", false, attached, newline, true, false, hidden));
+            Add(cases, "R28-04 regular multiline paste within an item continues across a gap" + label,
+                "1. fir‸st" + newline + newline + "2. second" + newline + newline + "3. third",
+                "1. firx" + newline + "2. y‸st" + newline + newline + "3. second" + newline + newline + "4. third",
+                ContainerPaste("x\ny", false, attached, newline, false, false, hidden));
+            Add(cases, "R28-04 loose numbering stops at a different delimiter" + label,
+                "1. first" + newline + newline + "2. se‸cond" + newline + newline + "7) other" + newline + newline + "8. separate",
+                "1. first" + newline + newline + "2. copied" + newline + "3. se‸cond" + newline + newline + "7) other" + newline + newline + "8. separate",
+                Round27WholeLine("1. copied" + newline, attached, hidden, startsWithList: true));
+            foreach (string[] sample in new[] {
+                new[] { "$$", "a = b", "$$" }, new[] { "<pre>", "code", "</pre>" },
+                new[] { "<details>", "body", "</details>" }, new[] { "---", "title: Note", "---" }
+            }) {
+                string prefix = sample[0] + newline, suffix = sample[1] + newline + sample[2];
+                Add(cases, "N28-01 raw whole line in " + sample[0] + " body" + label,
+                    prefix + "‸" + suffix, prefix + "1. raw" + newline + "‸" + suffix,
+                    Round27WholeLine("1. raw" + newline, attached, hidden, startsWithList: true));
+            }
+            if (attached) Add(cases, "R27-04 still rejects a rendered HTML table interior" + label,
+                "<table>" + newline + "‸<tr><td>x</td></tr>" + newline + "</table>", null,
+                Round27WholeLine("copied" + newline, attached, hidden));
+            Add(cases, "N28-01 refuses a fence opener" + label,
+                "```j‸s" + newline + "code" + newline + "```", null, Round27WholeLine("copied" + newline, attached, hidden));
+            Add(cases, "N28-01 refuses a fence closer" + label,
+                "```js" + newline + "code" + newline + "``‸`", null, Round27WholeLine("copied" + newline, attached, hidden));
+        }
+    }
+
+    static Func<TextDocument,int,int,CommandResult> Round27WholeLine(string text, bool attached, bool hidden,
+        bool plain = false, MarkdownClipboard.PayloadKind? kind = null, bool startsWithList = false) {
+        var payloadKind = kind ?? MarkdownClipboard.PayloadKind.BlockMarkdown.WithStartsWithList(startsWithList);
+        return delegate(TextDocument document, int start, int length) {
+            if (!attached) return Round27WholeLinePlan(document, null, start, text, plain, payloadKind);
+            var editor = new SourceEditor { Document = document };
+            using (var session = MarkdownLivePreview.Attach(editor, new MarkdownLivePreview.Settings {
+                FontSize = 16, Family = "Malgun Gothic", LinePercent = 150, HideMarkers = hidden })) {
+                editor.Select(start, 0);
+                if (session.PrepareGuardedPaste(start, 0) == MarkdownLivePreview.GuardOutcome.Refused) return null;
+                return Round27WholeLinePlan(document, session, start, text, plain, payloadKind);
+            }
+        };
+    }
+
+    static CommandResult Round27WholeLinePlan(TextDocument document, MarkdownLivePreview.Session session, int caret,
+        string text, bool plain, MarkdownClipboard.PayloadKind kind) {
+        return MainWindow.PlanWholeLinePaste(document, session, caret, text, true, plain, true, kind, "\n");
+    }
+
+    static void AddRound24PasteCases(List<CommandCase> cases) {
+        var block = MarkdownClipboard.PayloadKind.BlockMarkdown;
+        foreach (int mode in new[] { 0, 1, 2 }) {
+            bool attached = mode != 0, hidden = mode == 2;
+            string label = " mode=" + mode;
+            foreach (bool own in new[] { false, true }) {
+                string payload = "Updated\n";
+                bool allowed = MainWindow.ListPasteAllowed(payload, own, own, block, false);
+                Add(cases, "S24-02 ordered boundary own BlockMarkdown=" + own + label,
+                    "1. «First\n2. Second\n»3. Third", "1. Updated\n‸2. Third",
+                    ContainerPaste(payload, false, attached, "\n", allowed, false, hidden));
+            }
+            Add(cases, "S24-02 paste without formatting" + label, "1. «First\n2. Second\n»3. Third", "1. Updated\n‸2. Third",
+                ContainerPaste("Updated\n", true, attached, "\n", false, false, hidden));
+            Add(cases, "S24-02 bullet boundary" + label, "- «a\n- b\n»- c", "- Updated\n‸- c",
+                ContainerPaste("Updated\n", false, attached, "\n", false, false, hidden));
+            Add(cases, "S24-02 quote boundary and CRLF" + label, "> «a\r\n> b\r\n»> c", "> Updated\r\n‸> c",
+                ContainerPaste("Updated\r\n", true, attached, "\r\n", false, false, hidden));
+            Add(cases, "S24-02 child boundary only renumbers child siblings" + label,
+                "1. parent\n   1. «a\n   2. b\n»   3. c\n2. next", "1. parent\n   1. Updated\n‸   2. c\n2. next",
+                ContainerPaste("Updated\n", false, attached, "\n", false, false, hidden));
+            Add(cases, "S24-02 structured list replaces empty body before surviving marker" + label,
+                "3. «First\n4. Second\n»5. Third", "3. Updated\n‸4. Third",
+                ContainerPaste("1. Updated\n", false, attached, "\n", true, false, hidden));
+            Add(cases, "S24-02 multiline without a terminal newline also keeps the next item" + label,
+                "1. «a\n2. b\n»3. c", "1. x\n2. y‸\n3. c",
+                ContainerPaste("x\ny", false, attached, "\n", false, false, hidden));
+            Add(cases, "ordered item merged at column zero" + label, "1. «alpha\n»2. beta\n3. gamma",
+                "1. new ‸2. beta\n2. gamma", ContainerPaste("new ", false, attached, "\n", false, false, hidden));
+            Add(cases, "ordered item merged inside its marker" + label, "1. «alpha\n2». beta\n3. gamma",
+                hidden ? "1. new ‸beta\n2. gamma" : "1. new ‸. beta\n2. gamma",
+                ContainerPaste("new ", false, attached, "\n", false, false, hidden));
+            foreach (var sample in new[] {
+                new[] { "- ", "2026. 12. 7.", @"2026\. 12. 7." },
+                new[] { "1. ", "# 1 priority", @"\# 1 priority" },
+                new[] { "- ", "> 50% faster", @"\> 50% faster" },
+                new[] { "> ", "- verbose", @"\- verbose" }
+            }) {
+                Add(cases, "inline payload guards block starter after " + sample[0] + sample[1] + label,
+                    sample[0] + "‸", sample[0] + sample[2] + "‸", CopiedInlinePaste(sample[1], attached, hidden));
+                Add(cases, "literal payload guards the same block starter after deletion " + sample[0] + sample[1] + label,
+                    sample[0] + "«old»", sample[0] + sample[2] + "‸",
+                    ContainerPaste(sample[1], false, attached, "\n", false,
+                        MainWindow.IsLiteralPastePayload(true, MarkdownClipboard.PayloadKind.Literal), hidden));
+            }
+            Add(cases, "own BlockMarkdown keeps heading under an empty item" + label, "- ‸", "- # Title‸",
+                ContainerPaste("# Title", false, attached, "\n", false, MainWindow.IsLiteralPastePayload(true, block), hidden));
+        }
+        Add(cases, "S24-02 uses the pasted newline convention at a mixed boundary", "1. «First\n2. Second\n»3. Third",
+            "1. Updated\r\n‸2. Third", ContainerPaste("Updated\n", false, false, "\r\n", false, false));
+        Add(cases, "Source View replacement renumbers without a session", "1. «first\n2. second»\n3. third",
+            "1. replaced‸\n2. third", ContainerPaste("replaced", false, false, "\n", false, false));
+        Add(cases, "Source View Delete joins and renumbers without a session", "1. first‸\n2. second\n3. third",
+            "1. first‸2. second\n2. third", (document, start, length) => MainWindow.PlanSourceDelete(document, start, null));
+    }
+
+    static Func<TextDocument,int,int,CommandResult> CopiedInlinePaste(string fragment, bool attached, bool hideMarkers) {
+        return delegate(TextDocument document, int start, int length) {
+            const string before = "before ";
+            var copied = new TextDocument(before + fragment + " after");
+            var segments = MarkdownPlainText.ClassifySelection(copied, before.Length, fragment.Length, true);
+            string markdown = MarkdownClipboard.LiveSelection(copied, before.Length, fragment.Length, true);
+            var kind = MarkdownPlainText.SelectionPayloadKind(segments, false, markdown);
+            if (kind != MarkdownClipboard.PayloadKind.InlineMarkdown || markdown != fragment) return null;
+            return ContainerPaste(markdown, false, attached, "\n", MainWindow.ListPasteAllowed(markdown, true, true, kind, false),
+                MainWindow.IsLiteralPastePayload(true, kind), hideMarkers)(document, start, length);
+        };
+    }
+
+    static Func<TextDocument,int,int,CommandResult> CopiedListFlag(bool extendPrefix, bool expectedFlag, string expectedText) {
+        return delegate(TextDocument document, int start, int length) {
+            bool startsWithList;
+            string markdown = MarkdownClipboard.LiveSelection(document, start, length, extendPrefix, out startsWithList);
+            var data = new System.Windows.DataObject();
+            var block = MarkdownClipboard.PayloadKind.BlockMarkdown;
+            MarkdownClipboard.Set(data, markdown, block.WithStartsWithList(startsWithList).WithPlainText("readable"));
+            var kind = MarkdownClipboard.GetKind(data);
+            return markdown == expectedText && startsWithList == expectedFlag && kind.StartsWithList == expectedFlag &&
+                kind == block && kind.PlainText == "readable" ? null : new CommandResult();
+        };
+    }
+
+    static Func<TextDocument,int,int,CommandResult> ClassifiedListPaste(string payload, bool plain, bool attached,
+        bool structured, bool own, MarkdownClipboard.PayloadKind kind, bool literalInsert, string newline = "\n") {
+        bool allowed = MainWindow.ListPasteAllowed(payload, structured, own, kind, literalInsert);
+        bool literalPayload = !literalInsert && MainWindow.IsLiteralPastePayload(own, kind, !structured && !allowed);
+        return ContainerPaste(payload, plain, attached, newline, allowed, literalPayload);
+    }
+
+    static Func<TextDocument,int,int,CommandResult> ClassifiedSelectedListPaste(string payload, bool plain, bool attached,
+        bool structured, bool own, MarkdownClipboard.PayloadKind kind) {
+        var paste = ClassifiedListPaste(payload, plain, attached, structured, own, kind, false);
+        return (document, start, length) => OnlyListReplacement(document, start, paste(document, start, length));
+    }
+
+    static Func<TextDocument,int,int,CommandResult> SelectedListPaste(string payload, bool plain, bool attached, bool singleLineList, string newline = "\n") {
+        bool allowed = MainWindow.ListPasteAllowed(payload, singleLineList, false, MarkdownClipboard.PayloadKind.BlockMarkdown, false);
+        var paste = ContainerPaste(payload, plain, attached, newline, allowed, false);
+        return (document, start, length) => OnlyListReplacement(document, start, paste(document, start, length));
+    }
+
+    static CommandResult OnlyListReplacement(TextDocument document, int start, CommandResult result) {
+        if (result == null) return null;
+        int lineStart = document.GetLineByOffset(start).Offset;
+        return result.Edits.Exists(edit => edit.Offset == lineStart && edit.Length > 0) ? result : null;
+    }
+
+    static Func<TextDocument,int,int,CommandResult> ContainerPaste(string payload, bool plain, bool attached,
+        string newline, bool allowed, bool literalPayload, bool hideMarkers = true) {
+        return delegate(TextDocument document, int start, int length) {
+            if (!attached) return MainWindow.PlanContainerPaste(document, null, start, length, payload, newline, plain, allowed, literalPayload);
+            var editor = new SourceEditor { Document = document };
+            using (var session = MarkdownLivePreview.Attach(editor, new MarkdownLivePreview.Settings {
+                FontSize = 16, Family = "Malgun Gothic", LinePercent = 150, HideMarkers = hideMarkers })) {
+                return MainWindow.PlanContainerPaste(document, session, start, length, payload, newline, plain, allowed, literalPayload);
+            }
+        };
+    }
+
+    static Func<TextDocument,int,int,CommandResult> SelectedListPasteUndo(string payload, bool plain, bool attached, string newline) {
+        return delegate(TextDocument document, int start, int length) {
+            CommandResult result = SelectedListPaste(payload, plain, attached, false, newline)(document, start, length);
+            if (result == null || result.Edits.Count < 2 || ValidateEdits(document.TextLength, result) != null) return null;
+            string original = document.Text;
+            var copy = new TextDocument(original);
+            var parts = new List<DocumentHistory.Edit>();
+            foreach (SourceEdit edit in result.Edits)
+                parts.Add(new DocumentHistory.Edit { At=edit.Offset, Removed=document.GetText(edit.Offset, edit.Length), Inserted=edit.Text });
+            foreach (SourceEdit edit in result.Edits) copy.Replace(edit.Offset, edit.Length, edit.Text);
+            var history = new DocumentHistory();
+            history.RecordChanges(parts);
+            string updated = copy.Text;
+            if (history.UndoDepth != 1 || history.Undo(updated) != original || history.CanUndo || history.Redo(original) != updated) return null;
+            return result;
+        };
+    }
+
+    static Func<TextDocument,int,int,CommandResult> ReplaceAcrossLinesUndo(string payload, bool plain) {
+        return delegate(TextDocument document, int start, int length) {
+            CommandResult result = ReplaceAcrossLines(payload, plain)(document, start, length);
+            if (result == null || result.Edits.Count < 2 || ValidateEdits(document.TextLength, result) != null) return null;
+            string original = document.Text;
+            var copy = new TextDocument(original);
+            var parts = new List<DocumentHistory.Edit>();
+            foreach (SourceEdit edit in result.Edits)
+                parts.Add(new DocumentHistory.Edit { At=edit.Offset, Removed=document.GetText(edit.Offset, edit.Length), Inserted=edit.Text });
+            foreach (SourceEdit edit in result.Edits) copy.Replace(edit.Offset, edit.Length, edit.Text);
+            var history = new DocumentHistory();
+            history.RecordChanges(parts);
+            string updated = copy.Text;
+            if (history.UndoDepth != 1 || history.Undo(updated) != original || history.CanUndo || history.Redo(original) != updated) return null;
+            return result;
+        };
+    }
+
+    static Func<TextDocument,int,int,CommandResult> RawNumberedPaste(string payload, string prefix) {
+        return delegate(TextDocument document, int start, int length) {
+            var result = new CommandResult { SelectionStart=start + payload.Length };
+            result.Add(start, length, payload);
+            MarkdownStructuralInput.RenumberAfterPaste(document, result, prefix);
+            return result;
+        };
+    }
+
+    static Func<TextDocument,int,int,CommandResult> MultilinePaste(string payload, bool plain, bool attached, string newline = "\n") {
+        return ClassifiedListPaste(payload, plain, attached, true, false, MarkdownClipboard.PayloadKind.BlockMarkdown, false, newline);
+    }
+
+    static Func<TextDocument,int,int,CommandResult> ReplaceAcrossLines(string payload, bool plain, string newline = "\n", bool hideMarkers = true, bool guardOnly = false, bool literalPayload = false) {
+        if (!guardOnly) return ContainerPaste(payload, plain, true, newline, false, literalPayload, hideMarkers);
+        return delegate(TextDocument document, int start, int length) {
+            var editor = new SourceEditor { Document = document };
+            using (var session = MarkdownLivePreview.Attach(editor, new MarkdownLivePreview.Settings {
+                FontSize = 16, Family = "Malgun Gothic", LinePercent = 150, HideMarkers = hideMarkers })) {
+                int editStart, editLength, caret;
+                string editText;
+                if (!session.PlanGuardedReplace(start, length, payload, out editStart, out editLength, out editText, out caret)) return null;
+                var result = new CommandResult { SelectionStart=caret };
+                result.Add(editStart, editLength, editText);
+                return result;
+            }
+        };
+    }
+
+    static Func<TextDocument,int,int,CommandResult> ClosedSpaceTyping(string ended, bool checkMixedRun = false) {
+        return delegate(TextDocument document, int start, int length) {
+            string text = document.GetText(0, start);
+            var info = MarkdownLivePreview.ParseInlineText(text, false);
+            var spans = MarkdownInlineSpans.Build(info, text);
+            if (checkMixedRun) {
+                int word = text.IndexOf("word", StringComparison.Ordinal);
+                int first, last;
+                if (word < 0 || !MarkdownLivePreview.Session.HiddenCloseRun(info, word + 4, out first, out last) || last != start - 1 ||
+                    !MarkdownLivePreview.Session.IncludesMixedSpaceClosers(info, first, last)) return null;
+            }
+            string open, close;
+            MarkdownLivePreview.Session.PendingCloseMarkers(spans, new List<string> { ended }, out open, out close);
+            var result = new CommandResult { SelectionStart=start + open.Length + 4 };
+            result.Add(start, 0, open + "next" + close);
+            return result;
+        };
+    }
+
+    static void AddPasteSplitCases(List<CommandCase> cases) {
+        string[][] pairs = {
+            new[] { "<ins>", "</ins>" }, new[] { "<u>", "</u>" },
+            new[] { "**", "**" }, new[] { "*", "*" }, new[] { "~~", "~~" },
+            new[] { "<sup>", "</sup>" }, new[] { "<sub>", "</sub>" },
+            new[] { "**<ins>", "</ins>**" }, new[] { "<ins>**", "**</ins>" },
+            new[] { "==<span style='color:red'>", "</span>==" }
+        };
+        foreach (string[] pair in pairs) {
+            string open = pair[0], close = pair[1];
+            Add(cases, "R11-03 multiline paste inside " + open,
+                open + "important ‸note" + close,
+                open + "important line1" + close + "\n" + open + "line2‸note" + close,
+                InlinePasteSplit("line1\nline2", "\n", false, false));
+        }
+        const string highlightedColor = "==<span style=\"color:#B91C1C\">";
+        const string fragments = "테스트</span>\n==테스트입력";
+        const string firstLine = "==a<span style=\"color:#B91C1C\">b테스트</span>==\n";
+        Add(cases, "multiline paste inside nested highlight and color repairs clipboard fragments",
+            "==a<span style=\"color:#B91C1C\">b‸c</span>==",
+            firstLine + highlightedColor + "\\=\\=테스트입력‸c</span>==", InlinePasteSplit(fragments, "\n", false, false));
+        Add(cases, "multiline paste over the last colored character repairs clipboard fragments",
+            "==a<span style=\"color:#B91C1C\">b«c»</span>==",
+            firstLine + highlightedColor + "\\=\\=테스트입력‸</span>==", InlinePasteSplit(fragments, "\n", false, false));
+        Add(cases, "normal paste inside highlight and color preserves paired HTML and literal code and link targets",
+            "==a<span style=\"color:#B91C1C\">b‸c</span>==",
+            "==a<span style=\"color:#B91C1C\">b<span style='color:blue'>one</span></span>==\n" +
+            highlightedColor + "`==` [link](https://e.test/?x=1)‸c</span>==",
+            InlinePasteSplit("<span style='color:blue'>one</span>\n`==` [link](https://e.test/?x=1)", "\n", false, false));
+        Add(cases, "R11-03 selection, CRLF, blank line and delimiter escaping",
+            "**a«b»c**", "**aX** \r\n \r\n **\\*\\*Y‸c**",
+            InlinePasteSplit("X \r\n \r\n **Y", "\r\n", true, false));
+        Add(cases, "R11-03 code retains its literal clipboard payload",
+            "`a‸b`", "`aX*`\n`Y~‸b`", InlinePasteSplit("X*\nY~", "\n", false, true));
+        Add(cases, "S12-01 normal paste preserves Markdown inside bold",
+            "**important ‸note**", "**important [name](https://example.test)**\n**`code` and *italic* ‸note**",
+            InlinePasteSplit("[name](https://example.test)\n`code` and *italic* ", "\n", false, false));
+        Add(cases, "S12-03 trailing newline at bold line end drops the empty ending pair",
+            "**bold‸**", "**bold text**\n‸", InlinePasteSplit(" text\n", "\n", false, false));
+        Add(cases, "S12-03 trailing CRLF in the middle still reopens for original content",
+            "**bold ‸tail**", "**bold text**\r\n**‸tail**", InlinePasteSplit("text\r\n", "\r\n", false, false));
+        Add(cases, "S12-03 leading newline at the opener drops the empty starting pair",
+            "**‸bold**", "\n**text ‸bold**", InlinePasteSplit("\ntext ", "\n", false, false));
+        Add(cases, "S12-03 empty first paste line keeps original edge whitespace outside the closer",
+            "**bold ‸tail**", "**bold** \n**text ‸tail**", InlinePasteSplit("\ntext ", "\n", false, false));
+        Add(cases, "S12-03 nested ending splits only spans with remaining content",
+            "**<ins>bold‸</ins> tail**", "**<ins>bold text</ins>**\n‸ **tail**",
+            InlinePasteSplit(" text\n", "\n", false, false));
+    }
+
+    static Func<TextDocument,int,int,CommandResult> InlinePasteSplit(string payload, string newline, bool plain, bool code) {
+        return delegate(TextDocument document, int start, int length) {
+            string text = document.GetText(0, document.TextLength);
+            return MainWindow.PlanSpanBalancedPaste(MarkdownLivePreview.ParseInlineText(text, false), 0,
+                start, length, payload, newline, plain, code, null);
+        };
+    }
+
+    static void AddHtmlInlineCases(List<CommandCase> cases) {
+        Func<TextDocument, int, int, CommandResult> underline = MarkdownCommands.ToggleUnderline;
+        Add(cases, "underline selection round trip", "«abc»", "«abc»", underline, 2);
+        Add(cases, "underline keeps spaces outside", "« abc »", " <ins>«abc»</ins> ", underline);
+        Add(cases, "underline inside word keeps a collapsed caret", "가‸나다", "<ins>가‸나다</ins>", underline);
+        Add(cases, "underline removes from caret word", "<ins>가‸나다</ins>", "가‸나다", underline);
+        Add(cases, "underline removes legacy u tags", "«<U>abc</U >»", "«abc»", underline);
+        Add(cases, "underline removes from part of legacy u only", "<U class=\"c\">a«b»c</U>", "<U class=\"c\">a</U>«b»<U class=\"c\">c</U>", underline);
+        Add(cases, "underline removes nested aliases without empty fragments", "<ins><u>«abc»</u></ins>", "«abc»", underline);
+        Add(cases, "underline caret removes an empty pair", "x <u>‸</u>", "x ‸", underline);
+        Add(cases, "underline caret steps past an ins closer", "<ins>abc‸</ins>", "<ins>abc</ins>‸", underline);
+        cases[cases.Count - 1].SteppedPast = "</ins>";
+        Add(cases, "underline caret steps past a u closer", "<u>abc‸</u>", "<u>abc</u>‸", underline);
+        cases[cases.Count - 1].SteppedPast = "</u>";
+        Add(cases, "underline caret steps past adjacent alias closers", "<ins><u>abc‸</u></ins>", "<ins><u>abc</u></ins>‸", underline);
+        cases[cases.Count - 1].SteppedPast = "</ins>";
+        Add(cases, "R11-01 end outer bold across underline", "**<ins>hello‸</ins>**", "**<ins>hello</ins>**‸", Inline("**"));
+        cases[cases.Count - 1].SteppedPast = "**";
+        Add(cases, "R11-01 end inner underline without ending outer bold", "**<ins>hello‸</ins>**", "**<ins>hello</ins>**‸", underline);
+        cases[cases.Count - 1].SteppedPast = "</ins>";
+        Add(cases, "R11-01 end bold from between the two closers", "**<ins>hello</ins>‸**", "**<ins>hello</ins>**‸", Inline("**"));
+        cases[cases.Count - 1].SteppedPast = "**";
+        Add(cases, "R11-01 end outer underline across bold", "<ins>**hello‸**</ins>", "<ins>**hello**</ins>‸", underline);
+        cases[cases.Count - 1].SteppedPast = "</ins>";
+        Add(cases, "R11-01 end inner bold without ending outer underline", "<ins>**hello‸**</ins>", "<ins>**hello**</ins>‸", Inline("**"));
+        cases[cases.Count - 1].SteppedPast = "**";
+        Add(cases, "R11-01 end underline after the whole mixed run", "<ins>**hello**</ins>‸", "<ins>**hello**</ins>‸", underline);
+        cases[cases.Count - 1].SteppedPast = "</ins>";
+        Add(cases, "R11-01 end outer bold across color", "**<span style='color:red'>hello‸</span>**", "**<span style='color:red'>hello</span>**‸", Inline("**"));
+        cases[cases.Count - 1].SteppedPast = "**";
+        Add(cases, "R11-01 end inner bold without ending outer size", "<span style='font-size:24px'>**hello‸**</span>", "<span style='font-size:24px'>**hello**</span>‸", Inline("**"));
+        cases[cases.Count - 1].SteppedPast = "**";
+        Add(cases, "R11-01 end color without ending outer bold", "**<span style='color:red'>hello‸</span>**", "**<span style='color:red'>hello</span>**‸", Span(null));
+        cases[cases.Count - 1].SteppedPast = "color";
+        Add(cases, "underline caret steps before the opener", "<ins>‸abc</ins>", "‸<ins>abc</ins>", underline);
+        AddArm(cases, "underline non-word caret wraps the first input", "x ‸", "<ins>", "</ins>", "한", "x <ins>한‸</ins>", underline);
+        Add(cases, "underline keeps bold and strike", "«**abc** ~~def~~»", "<ins>«**abc** ~~def~~»</ins>", underline);
+        Add(cases, "R2-08 underline at the inner opening edge stays on the first word",
+            "**«bold» text**", "**<ins>«bold»</ins> text**", underline);
+        Add(cases, "R2-08 underline at the inner closing edge stays on the last word",
+            "**bold «text»**", "**bold <ins>«text»</ins>**", underline);
+        Add(cases, "R2-08 removing underline inside bold retains unselected underline",
+            "<ins>**bold «text»**</ins>", "**<ins>bold </ins>«text»**", underline);
+        Add(cases, "R2-08 removing underline inside a span keeps both outside fragments",
+            "<ins><span style=\"color:red\">red «and» blue</span></ins>",
+            "<span style=\"color:red\"><ins>red </ins>«and»<ins> blue</ins></span>", underline);
+        Add(cases, "R2-08 superscript at an emphasis edge affects only the selected digit",
+            "**E = mc«2»**", "**E = mc<sup>«2»</sup>**",
+            delegate(TextDocument document, int start, int length) { return MarkdownCommands.ToggleScript(document, start, length, true); });
+        Add(cases, "R2-08 subscript at a span edge affects only the selected digit",
+            "<span style=\"color:red\">«2» atoms</span>", "<span style=\"color:red\"><sub>«2»</sub> atoms</span>",
+            delegate(TextDocument document, int start, int length) { return MarkdownCommands.ToggleScript(document, start, length, false); });
+        Add(cases, "underline adds a pair per table cell",
+            "| «abc | def» |\n|---|---|", "| <ins>«abc</ins> | <ins>def»</ins> |\n|---|---|", underline);
+        Add(cases, "underline can remove in one table cell without touching the next",
+            "| <ins>«abc»</ins> | <u>def</u> |\n|---|---|", "| «abc» | <u>def</u> |\n|---|---|", underline);
+        Add(cases, "underline of a hand-written link wraps the whole link on request",
+            "[«abc»](u)", "<ins>«[abc](u)»</ins>", underline);
+        Add(cases, "underline removal keeps the generated link and target",
+            "<ins>[«abc»](u)</ins>", "«[abc](u)»", underline);
+        Add(cases, "underline inside a fence returns null", "```\n«abc»\n```", null, underline);
+        Add(cases, "underline does not split a code span", "`a«b»c`", "<ins>«`abc`»</ins>", underline);
+        Add(cases, "superscript toggle still round trips", "«abc»", "«abc»",
+            delegate(TextDocument document, int start, int length) { return MarkdownCommands.ToggleScript(document, start, length, true); }, 2);
+        Add(cases, "subscript unwraps without removing the enclosing superscript", "<sup><sub>«abc»</sub></sup>", "<sup>«abc»</sup>",
+            delegate(TextDocument document, int start, int length) { return MarkdownCommands.ToggleScript(document, start, length, false); });
+        Add(cases, "deleting the label empties the link and its underline pairs",
+            "<U><ins>[«abc»](u)</ins></U >", "‸", DeleteAndRebalanceInline);
+        Add(cases, "deleting part of the label preserves its link and underline pairs",
+            "<u><ins>[a«b»c](u)</ins></u>", "<u><ins>[a‸c](u)</ins></u>", DeleteAndRebalanceInline);
+    }
+
+    static CommandResult DeleteAndRebalanceInline(TextDocument document, int start, int length) {
+        string text = document.GetText(0, document.TextLength);
+        var spans = MarkdownInlineSpans.Build(MarkdownLivePreview.ParseInlineText(text, false), text);
+        int caret;
+        string edited = MarkdownInlineSpans.Rebalance(spans, text, start, start + length, string.Empty, out caret);
+        var result = new CommandResult { SelectionStart=caret };
+        result.Add(0, text.Length, edited);
+        return result;
     }
 
     // 2.6.0 leftover 1: every verbatim block (LineBlockInfo.IsVerbatim: front matter, fence, <pre>,
@@ -1016,6 +2699,64 @@ internal static class MarkdownCommandsProbe {
             "---\ntitle: x\n--‸-\n\nbody", null, RuleToggle(true));
         Add(cases, "rule toggle removes a real rule with its blank line",
             "a\n\n-‸--\n\nb", "a\n‸\nb", RuleToggle(true));
+        Add(cases, "R7-08 source rule toggle leaves a Setext underline intact",
+            "Heading\n-‸--", "Heading\n---\n\n---\n‸",
+            delegate(TextDocument document, int start, int length) {
+                DocumentLine line = document.GetLineByOffset(start);
+                return MarkdownCommands.ToggleRule(document, line, start, MarkdownCommands.IsDrawnRuleLine(document, line), "\n");
+            });
+        Add(cases, "fb18r15 rule toggle guards exposed dash rule below paragraph",
+            "Title\n\n*‸**\n---", "Title\n‸***", RuleToggle(true));
+        Add(cases, "fb18r15 remove code block guards exposed dash rule below paragraph",
+            "Title\n```‸\ncode\n```\n---", "Title\n«code\n»***",
+            delegate(TextDocument document, int start, int length) {
+                return MarkdownCommands.InsertCodeBlock(document, start, length, string.Empty, "\n");
+            });
+        Add(cases, "fb18r16 fence selection merge does not invent setext or overlapping guard",
+            "Title«\n```\nX»=\n```\nEnd", "Title‸=\nEnd",
+            delegate(TextDocument document, int start, int length) {
+                return MarkdownCommands.RemoveSelectionWithFences(document, start, length, false);
+            });
+        Add(cases, "fb18r16 fence selection keeps line break and guards exposed equals without overlap",
+            "Title\n«```\nX»===\n```", "Title\n‸\n===",
+            delegate(TextDocument document, int start, int length) {
+                return MarkdownCommands.RemoveSelectionWithFences(document, start, length, false);
+            });
+        Add(cases, "fb18r16 fence selection neutralizes exposed dashes after partial line delete",
+            "Title\n«```\nX»---\n```", "Title\n‸***",
+            delegate(TextDocument document, int start, int length) {
+                return MarkdownCommands.RemoveSelectionWithFences(document, start, length, false);
+            });
+        Add(cases, "fb18r16 fence selection merge onto title does not guard merged equals",
+            "Title«\n```\nX»===\n```\nEnd", "Title‸===\nEnd",
+            delegate(TextDocument document, int start, int length) {
+                return MarkdownCommands.RemoveSelectionWithFences(document, start, length, false);
+            });
+        Add(cases, "fb18r17 front matter collapse guards exposed setext equals inside former front matter",
+            "---\ntitle: a\n===\n«---\n```»\nx\n```", "---\ntitle: a\n\n===\n‸x",
+            delegate(TextDocument document, int start, int length) {
+                return MarkdownCommands.RemoveSelectionWithFences(document, start, length, false);
+            });
+        Add(cases, "fb18r17 mixed lf and cr preserves blank line after fence selection delete",
+            "Title«\n```\nX»\r```\n===", "Title‸\r\r===",
+            delegate(TextDocument document, int start, int length) {
+                return MarkdownCommands.RemoveSelectionWithFences(document, start, length, false);
+            });
+        StringBuilder manyQuoteIn = new StringBuilder();
+        StringBuilder manyQuoteOut = new StringBuilder();
+        manyQuoteIn.Append("«");
+        manyQuoteOut.Append("«");
+        for (int mq = 0; mq < 2000; mq++) {
+            manyQuoteIn.Append("> a\n> ===\n");
+            manyQuoteOut.Append("a\n\n===\n");
+        }
+        manyQuoteIn.Append("> a»");
+        manyQuoteOut.Append("a»");
+        Add(cases, "fb18r17 large quote toggle off stays linear",
+            manyQuoteIn.ToString(), manyQuoteOut.ToString(),
+            delegate(TextDocument document, int start, int length) {
+                return MarkdownCommands.ToggleQuote(document, start, length);
+            });
     }
 
     // The host's rule button: drawnRule is what the view (or the raw grammar in 원문 view) says.

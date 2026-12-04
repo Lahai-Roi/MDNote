@@ -1,7 +1,3 @@
-// FormatMatrixKit: generated fixtures for the format-matrix probe. A fixture is one container
-// line that holds one inline arrangement; the kit records the focus pair's marker offsets, the
-// visible text and the source offset of every visible character, so a case can place its caret
-// and compare what the surface draws. Nothing here reads a user file.
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -11,7 +7,6 @@ using ICSharpCode.AvalonEdit.Document;
 
 namespace MDNote {
 internal static class FormatMatrixKit {
-    // ---------------------------------------------------------------- fixture model
     internal sealed class Segment {
         internal bool Markup;
         internal string Text;
@@ -20,8 +15,6 @@ internal static class FormatMatrixKit {
         internal string Name;
         internal readonly List<Segment> Segments = new List<Segment>();
         internal int FocusOpen, FocusText, FocusClose;
-        // The same marker character in two runs ("***ab***") is one caret stop, so the focus
-        // offsets widen over the neighbouring marker text.
         internal int OpenRunBefore, CloseRunAfter;
     }
     internal sealed class Fixture {
@@ -47,15 +40,12 @@ internal static class FormatMatrixKit {
                 Visible.Append(text[i]);
             }
         }
-        // A drawn table-cell gap: the eye sees one space where the source holds the pipe and its
-        // padding between two cells.
         internal void Gap() {
             Offsets.Add(Source.Length);
             Visible.Append(' ');
         }
     }
 
-    // ---------------------------------------------------------------- styles
     internal sealed class StyleDef {
         internal string Short;
         internal string Open;
@@ -70,9 +60,6 @@ internal static class FormatMatrixKit {
         new StyleDef { Short = "italicUnder", Open = "_", Close = "_" },
         new StyleDef { Short = "strike", Open = "~~", Close = "~~" },
         new StyleDef { Short = "code", Open = "`", Close = "`" },
-        // The link target is an in-document anchor: Markdown.OpenLink drops a "#" target before it
-        // can reach its Process.Start branch, so not even a stray link activation in a self-test
-        // run can start the user's browser.
         new StyleDef { Short = "link", Open = "[", Close = "](#x)" },
         new StyleDef { Short = "color", Open = ColorOpen, Close = SpanClose },
         new StyleDef { Short = "size", Open = SizeOpen, Close = SpanClose }
@@ -81,16 +68,12 @@ internal static class FormatMatrixKit {
         "paragraph", "bullet", "number", "task", "quote", "heading2", "quote-bullet", "table"
     };
 
-    // ---------------------------------------------------------------- arrangements
-    // single: the style alone. pair: one style writes its markers around another. triple: the
-    // focus pair sits inside two more runs (twelve curated shapes). nested: the focus sits inside
-    // one run with visible text on both sides. adjacent: a finished run touches the focus run.
     internal static List<Arrangement> Arrangements() {
         var list = new List<Arrangement>();
         for (int s = 0; s < Styles.Length; s++) list.Add(Single(Styles[s]));
         var seen = new HashSet<string>();
         for (int o = 0; o < Styles.Length; o++) {
-            if (Styles[o].Short == "code") continue;   /* a code span is literal: it can only sit inside */
+            if (Styles[o].Short == "code") continue;
             for (int i = 0; i < Styles.Length; i++) {
                 if (i == o) continue;
                 Arrangement pair = Pair(Styles[o], Styles[i]);
@@ -133,7 +116,6 @@ internal static class FormatMatrixKit {
         if (AllStars(inner.Close + outer.Close)) a.CloseRunAfter = outer.Close.Length;
         return a;
     }
-    // o1/c1 outermost, o3/c3 around the focus itself.
     static Arrangement Triple(string name, string o1, string c1, string o2, string c2, string o3, string c3) {
         var a = new Arrangement { Name = name };
         a.Segments.Add(Mk(o1));
@@ -214,7 +196,6 @@ internal static class FormatMatrixKit {
         return text.ToString();
     }
 
-    // ---------------------------------------------------------------- fixture build
     static string Prefix(string container) {
         switch (container) {
             case "bullet": return "- ";
@@ -230,8 +211,6 @@ internal static class FormatMatrixKit {
         var f = new Fixture();
         var b = new LineBuilder();
         if (container == "table") {
-            // A three-column table; the arrangement sits in the middle cell of the data row, with
-            // the same plain visible text before and after it inside that cell.
             f.LineNumber = 3;
             b.Markup("| ");
             b.Text("l");
@@ -280,10 +259,6 @@ internal static class FormatMatrixKit {
         }
     }
 
-    // ---------------------------------------------------------------- surface reading
-    // One line's visible text from the line's own parse, the rule the drawing uses: replacement
-    // runs are skipped, a cell gap and a <br> still separate what the eye sees. Offsets holds the
-    // line-relative source offset of each visible character (a drawn gap points at its run).
     internal static string VisibleParts(MarkdownLivePreview.Session session, DocumentLine line, List<int> offsets) {
         if (offsets != null) offsets.Clear();
         MarkdownLivePreview.LineInfo info = session.Info(line);
@@ -307,23 +282,18 @@ internal static class FormatMatrixKit {
         for (int i = at; i < value.Length; i++) { text.Append(value[i]); if (offsets != null) offsets.Add(i); }
         return text.ToString();
     }
-    // The toolbar's own answer for the format the next character takes (FormatAt already moves a
-    // caret on the inner edge of a hidden closing run to the pair's inside).
     internal static string Flags(MarkdownLivePreview.Session session, int offset) {
         bool bold, italic, strike, code;
         int heading;
         session.FormatAt(offset, out bold, out italic, out strike, out code, out heading);
         return (bold ? "B" : "-") + (italic ? "I" : "-") + (strike ? "S" : "-") + (code ? "C" : "-");
     }
-    // The colour and size the surface draws at one offset, as one comparable string.
     internal static string SpanSignature(MarkdownLivePreview.Session session, DocumentLine line, int relative) {
         int red, green, blue;
         double size;
         if (!DrawnSpan(session, line, relative, out red, out green, out blue, out size)) return "-";
         return red + "," + green + "," + blue + "/" + N(size);
     }
-    // True when the source character at [relative] is part of a hidden marker run, so it is not
-    // a visible character a typed character could join.
     internal static bool HiddenAt(MarkdownLivePreview.LineInfo info, int relative) {
         foreach (MarkdownLivePreview.Replacement replacement in info.Replacements) {
             if (replacement.Kind != MarkdownLivePreview.ReplacementKind.Hidden || replacement.Length <= 0) continue;
@@ -357,7 +327,6 @@ internal static class FormatMatrixKit {
         }
         return found;
     }
-    // Orphan tags and half markers in the source itself: the same rules the parser needs.
     internal static string SourceFault(string text) {
         if (text == null) return "null";
         string[] lines = text.Replace("\r", "").Split('\n');
@@ -382,7 +351,6 @@ internal static class FormatMatrixKit {
         }
         return null;
     }
-    // A piece of markup the surface still draws as text, or null when the line is clean.
     internal static string MarkupFault(string visible) {
         if (visible == null) return "null";
         if (visible.IndexOf('*') >= 0) return "'*'";
@@ -396,7 +364,6 @@ internal static class FormatMatrixKit {
         return null;
     }
 
-    // ---------------------------------------------------------------- report
     internal sealed class FailureGroup {
         internal string Signature;
         internal int Count;
@@ -412,7 +379,6 @@ internal static class FormatMatrixKit {
         if (group.Examples.Count < 3) group.Examples.Add(example);
     }
 
-    // ---------------------------------------------------------------- text helpers
     internal static int Count(string text, char value) {
         int count = 0;
         for (int i = 0; i < text.Length; i++) if (text[i] == value) count++;

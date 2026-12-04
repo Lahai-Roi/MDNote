@@ -1,13 +1,7 @@
 using System;
 using System.Collections.Generic;
 namespace MDNote {
-/* GitHub :shortcode: names -> emoji for the editor's emoji entry. The table is built on the first
-   Lookup (a document that never types a ':' run never pays for it) and is only read after that, so
-   two windows share it safely. Every value is an ASCII \U escape on purpose: C# reads a BOM-less
-   source with the system code page, so raw emoji would not survive the build. Entries are packed
-   several per line to keep the table compact. */
 internal static class EmojiShortcodes {
-    /* The characters a shortcode body may contain: a-z, 0-9, '_', '+', '-'. */
     internal static bool IsNameChar(char c){
         return (c>='a'&&c<='z')||(c>='0'&&c<='9')||c=='_'||c=='+'||c=='-';
     }
@@ -20,12 +14,10 @@ internal static class EmojiShortcodes {
         return map.TryGetValue(name,out value)?value:null;
     }
     static void Add(Dictionary<string,string> map,string name,string value){
-        /* A name is listed once; the guard keeps an accidental second spelling from overwriting it. */
         if(!map.ContainsKey(name))map[name]=value;
     }
     static Dictionary<string,string> Build(){
         var map=new Dictionary<string,string>(520,StringComparer.Ordinal);
-        /* faces and smileys */
         Add(map,"grinning","\U0001F600");Add(map,"grin","\U0001F601");Add(map,"joy","\U0001F602");Add(map,"smiley","\U0001F603");
         Add(map,"smile","\U0001F604");Add(map,"sweat_smile","\U0001F605");Add(map,"laughing","\U0001F606");Add(map,"satisfied","\U0001F606");
         Add(map,"innocent","\U0001F607");Add(map,"wink","\U0001F609");Add(map,"blush","\U0001F60A");Add(map,"slightly_smiling_face","\U0001F642");
@@ -51,7 +43,6 @@ internal static class EmojiShortcodes {
         Add(map,"heart_eyes_cat","\U0001F63B");Add(map,"smirk_cat","\U0001F63C");Add(map,"kissing_cat","\U0001F63D");Add(map,"scream_cat","\U0001F640");
         Add(map,"crying_cat_face","\U0001F63F");Add(map,"pouting_cat","\U0001F63E");Add(map,"see_no_evil","\U0001F648");Add(map,"hear_no_evil","\U0001F649");
         Add(map,"speak_no_evil","\U0001F64A");
-        /* gestures and hands */
         Add(map,"wave","\U0001F44B");Add(map,"raised_back_of_hand","\U0001F91A");Add(map,"raised_hand","\U0000270B");Add(map,"hand","\U0000270B");
         Add(map,"vulcan_salute","\U0001F596");Add(map,"ok_hand","\U0001F44C");Add(map,"v","\U0000270C\U0000FE0F");Add(map,"crossed_fingers","\U0001F91E");
         Add(map,"metal","\U0001F918");Add(map,"call_me_hand","\U0001F919");Add(map,"point_left","\U0001F448");Add(map,"point_right","\U0001F449");
@@ -62,7 +53,6 @@ internal static class EmojiShortcodes {
         Add(map,"nail_care","\U0001F485");Add(map,"selfie","\U0001F933");Add(map,"muscle","\U0001F4AA");Add(map,"leg","\U0001F9B5");
         Add(map,"eyes","\U0001F440");Add(map,"eye","\U0001F441\U0000FE0F");Add(map,"ear","\U0001F442");Add(map,"nose","\U0001F443");
         Add(map,"tongue","\U0001F445");Add(map,"lips","\U0001F444");Add(map,"brain","\U0001F9E0");
-        /* animals */
         Add(map,"dog","\U0001F436");Add(map,"cat","\U0001F431");Add(map,"mouse","\U0001F42D");Add(map,"hamster","\U0001F439");
         Add(map,"rabbit","\U0001F430");Add(map,"fox_face","\U0001F98A");Add(map,"bear","\U0001F43B");Add(map,"panda_face","\U0001F43C");
         Add(map,"koala","\U0001F428");Add(map,"tiger","\U0001F42F");Add(map,"lion","\U0001F981");Add(map,"cow","\U0001F42E");
@@ -73,7 +63,6 @@ internal static class EmojiShortcodes {
         Add(map,"bug","\U0001F41B");Add(map,"butterfly","\U0001F98B");Add(map,"snail","\U0001F40C");Add(map,"snake","\U0001F40D");
         Add(map,"turtle","\U0001F422");Add(map,"octopus","\U0001F419");Add(map,"fish","\U0001F41F");Add(map,"tropical_fish","\U0001F420");
         Add(map,"whale","\U0001F433");Add(map,"dolphin","\U0001F42C");Add(map,"shark","\U0001F988");Add(map,"crocodile","\U0001F40A");
-        /* hearts and love */
         Add(map,"heart","\U00002764\U0000FE0F");Add(map,"orange_heart","\U0001F9E1");Add(map,"yellow_heart","\U0001F49B");Add(map,"green_heart","\U0001F49A");
         Add(map,"blue_heart","\U0001F499");Add(map,"purple_heart","\U0001F49C");Add(map,"black_heart","\U0001F5A4");Add(map,"brown_heart","\U0001F90E");
         Add(map,"white_heart","\U0001F90D");Add(map,"broken_heart","\U0001F494");Add(map,"heavy_heart_exclamation","\U00002763\U0000FE0F");Add(map,"two_hearts","\U0001F495");
@@ -81,7 +70,6 @@ internal static class EmojiShortcodes {
         Add(map,"cupid","\U0001F498");Add(map,"gift_heart","\U0001F49D");Add(map,"heart_decoration","\U0001F49F");Add(map,"100","\U0001F4AF");
         Add(map,"anger","\U0001F4A2");Add(map,"boom","\U0001F4A5");Add(map,"collision","\U0001F4A5");Add(map,"dizzy","\U0001F4AB");
         Add(map,"sweat_drops","\U0001F4A6");Add(map,"dash","\U0001F4A8");
-        /* marks, stars and symbols */
         Add(map,"white_check_mark","\U00002705");Add(map,"heavy_check_mark","\U00002714\U0000FE0F");Add(map,"ballot_box_with_check","\U00002611\U0000FE0F");Add(map,"x","\U0000274C");
         Add(map,"heavy_multiplication_x","\U00002716\U0000FE0F");Add(map,"negative_squared_cross_mark","\U0000274E");Add(map,"warning","\U000026A0\U0000FE0F");Add(map,"no_entry","\U000026D4");
         Add(map,"no_entry_sign","\U0001F6AB");Add(map,"exclamation","\U00002757");Add(map,"heavy_exclamation_mark","\U00002757");Add(map,"question","\U00002753");
@@ -92,21 +80,18 @@ internal static class EmojiShortcodes {
         Add(map,"eight_spoked_asterisk","\U00002733\U0000FE0F");Add(map,"eight_pointed_black_star","\U00002734\U0000FE0F");Add(map,"diamond_shape_with_a_dot_inside","\U0001F4A0");Add(map,"small_blue_diamond","\U0001F539");
         Add(map,"small_orange_diamond","\U0001F538");Add(map,"large_blue_diamond","\U0001F537");Add(map,"large_orange_diamond","\U0001F536");Add(map,"red_circle","\U0001F534");
         Add(map,"large_blue_circle","\U0001F535");Add(map,"black_circle","\U000026AB");Add(map,"white_circle","\U000026AA");
-        /* weather */
         Add(map,"sunny","\U00002600\U0000FE0F");Add(map,"sun_with_face","\U0001F31E");Add(map,"cloud","\U00002601\U0000FE0F");Add(map,"partly_sunny","\U000026C5");
         Add(map,"thunder_cloud_and_rain","\U000026C8\U0000FE0F");Add(map,"umbrella","\U00002614");Add(map,"closed_umbrella","\U0001F302");Add(map,"snowflake","\U00002744\U0000FE0F");
         Add(map,"snowman","\U000026C4");Add(map,"zap","\U000026A1");Add(map,"cloud_with_rain","\U0001F327");Add(map,"cloud_with_snow","\U0001F328");
         Add(map,"cloud_with_lightning","\U0001F329");Add(map,"cloud_with_tornado","\U0001F32A");Add(map,"fog","\U0001F32B");Add(map,"wind_face","\U0001F32C");
         Add(map,"rainbow","\U0001F308");Add(map,"droplet","\U0001F4A7");Add(map,"ocean","\U0001F30A");Add(map,"comet","\U00002604\U0000FE0F");
         Add(map,"fire","\U0001F525");Add(map,"volcano","\U0001F30B");
-        /* arrows and clocks */
         Add(map,"arrow_up","\U00002B06\U0000FE0F");Add(map,"arrow_down","\U00002B07\U0000FE0F");Add(map,"arrow_left","\U00002B05\U0000FE0F");Add(map,"arrow_right","\U000027A1\U0000FE0F");
         Add(map,"arrow_upper_right","\U00002197\U0000FE0F");Add(map,"arrow_lower_right","\U00002198\U0000FE0F");Add(map,"arrow_lower_left","\U00002199\U0000FE0F");Add(map,"arrow_upper_left","\U00002196\U0000FE0F");
         Add(map,"arrows_clockwise","\U0001F503");Add(map,"arrows_counterclockwise","\U0001F504");Add(map,"repeat","\U0001F501");Add(map,"repeat_one","\U0001F502");
         Add(map,"clock1","\U0001F550");Add(map,"clock2","\U0001F551");Add(map,"clock3","\U0001F552");Add(map,"clock4","\U0001F553");
         Add(map,"clock5","\U0001F554");Add(map,"clock6","\U0001F555");Add(map,"clock7","\U0001F556");Add(map,"clock8","\U0001F557");
         Add(map,"clock9","\U0001F558");Add(map,"clock10","\U0001F559");Add(map,"clock11","\U0001F55A");Add(map,"clock12","\U0001F55B");
-        /* objects and tech */
         Add(map,"rocket","\U0001F680");Add(map,"tada","\U0001F389");Add(map,"confetti_ball","\U0001F38A");Add(map,"balloon","\U0001F388");
         Add(map,"gift","\U0001F381");Add(map,"bulb","\U0001F4A1");Add(map,"memo","\U0001F4DD");Add(map,"pencil","\U0000270F\U0000FE0F");
         Add(map,"pencil2","\U0000270F\U0000FE0F");Add(map,"book","\U0001F4D6");Add(map,"green_book","\U0001F4D7");Add(map,"blue_book","\U0001F4D8");
@@ -139,13 +124,11 @@ internal static class EmojiShortcodes {
         Add(map,"trumpet","\U0001F3BA");Add(map,"drum","\U0001F941");Add(map,"art","\U0001F3A8");Add(map,"clapper","\U0001F3AC");
         Add(map,"movie_camera","\U0001F3A5");Add(map,"camera","\U0001F4F7");Add(map,"video_camera","\U0001F4F9");Add(map,"tv","\U0001F4FA");
         Add(map,"radio","\U0001F4FB");Add(map,"loud_sound","\U0001F50A");Add(map,"mute","\U0001F507");
-        /* food and drink */
         Add(map,"coffee","\U00002615");Add(map,"tea","\U0001F375");Add(map,"beer","\U0001F37A");Add(map,"beers","\U0001F37B");
         Add(map,"wine_glass","\U0001F377");Add(map,"cocktail","\U0001F378");Add(map,"tropical_drink","\U0001F379");Add(map,"pizza","\U0001F355");
         Add(map,"hamburger","\U0001F354");Add(map,"fries","\U0001F35F");Add(map,"cake","\U0001F370");Add(map,"birthday","\U0001F382");
         Add(map,"apple","\U0001F34E");Add(map,"green_apple","\U0001F34F");Add(map,"cookie","\U0001F36A");Add(map,"chocolate_bar","\U0001F36B");
         Add(map,"candy","\U0001F36C");Add(map,"lollipop","\U0001F36D");Add(map,"icecream","\U0001F366");Add(map,"ice_cream","\U0001F368");
-        /* places and travel */
         Add(map,"earth_africa","\U0001F30D");Add(map,"earth_americas","\U0001F30E");Add(map,"earth_asia","\U0001F30F");Add(map,"globe_with_meridians","\U0001F310");
         Add(map,"world_map","\U0001F5FA");Add(map,"house","\U0001F3E0");Add(map,"office","\U0001F3E2");Add(map,"hospital","\U0001F3E5");
         Add(map,"bank","\U0001F3E6");Add(map,"hotel","\U0001F3E8");Add(map,"school","\U0001F3EB");Add(map,"church","\U000026EA");
@@ -156,7 +139,6 @@ internal static class EmojiShortcodes {
         Add(map,"flying_saucer","\U0001F6F8");Add(map,"bicycle","\U0001F6B2");Add(map,"motorcycle","\U0001F3CD\U0000FE0F");Add(map,"traffic_light","\U0001F6A6");
         Add(map,"vertical_traffic_light","\U0001F6A5");Add(map,"fuelpump","\U000026FD");Add(map,"anchor","\U00002693");Add(map,"construction","\U0001F6A7");
         Add(map,"construction_worker","\U0001F477");Add(map,"recycle","\U0000267B\U0000FE0F");
-        /* charts and flags */
         Add(map,"chart_with_upwards_trend","\U0001F4C8");Add(map,"chart_with_downwards_trend","\U0001F4C9");Add(map,"bar_chart","\U0001F4CA");Add(map,"checkered_flag","\U0001F3C1");
         Add(map,"white_flag","\U0001F3F3\U0000FE0F");Add(map,"black_flag","\U0001F3F4");Add(map,"triangular_flag_on_post","\U0001F6A9");
         return map;
