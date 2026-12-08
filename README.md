@@ -56,13 +56,13 @@ See **Writing Markdown** and **Using MDNote** under the **Help** menu.
 
 ## FAQ
 
-**Can other apps open saved files?**
+**Can other apps open saved files?**<br>
 Yes. Files are saved as standard Markdown or TXT. Formatting not native to Markdown (like text color) is saved as HTML tags.
 
-**I want to see Markdown symbols while typing.**
+**I want to see Markdown symbols while typing.**<br>
 Enable **View → Markdown Live Preview** or click the **Source** button at the top right.
 
-**I want to uninstall the app.**
+**I want to uninstall the app.**<br>
 For the installer version, uninstall from Windows Settings → Apps. For the portable version, just delete the folder.
 
 ## Privacy
