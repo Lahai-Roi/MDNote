@@ -112,11 +112,19 @@ internal static class TabTransfer {
             var created=MoveToNewWindow(origin,item,screen,origin.OpensInTabs);
             return created!=null;
         }
+        [DllImport("user32.dll")]static extern int GetWindowLongW(IntPtr window,int index);
+        [DllImport("user32.dll")]static extern int SetWindowLongW(IntPtr window,int index,int value);
+        void PopupOpened(object sender,EventArgs e){
+            var source=PresentationSource.FromVisual(visual) as HwndSource;
+            if(source==null||source.Handle==IntPtr.Zero)return;
+            SetWindowLongW(source.Handle,-20,GetWindowLongW(source.Handle,-20)|0x20);
+        }
         void Prepare(TabControl anchor){
             if(popup==null){
                 label=new TextBlock {MaxWidth=200,TextTrimming=TextTrimming.CharacterEllipsis};
                 visual=new Border {IsHitTestVisible=false,Focusable=false};
                 popup=new Popup {AllowsTransparency=true,IsHitTestVisible=false,Focusable=false,StaysOpen=true,Placement=PlacementMode.Relative,Child=visual};
+                popup.Opened+=PopupOpened;
             }
             if(popup.PlacementTarget!=anchor){Hide();popup.PlacementTarget=anchor;}
         }

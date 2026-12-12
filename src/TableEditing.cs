@@ -144,11 +144,13 @@ bool LiveTableExtent(out int first,out int last){
 int LiveColumnAlignment(bool table,int first){var document=source.Document;int column=MarkdownTableCommands.CellIndexAt(document,source.CaretIndex);if(table){if(liveAlignDirty||!Object.ReferenceEquals(document,liveAlignDocument)||first!=liveTableFirst||liveAlignColumns==null){liveAlignColumns=DelimiterAlignments(document.GetText(document.GetLineByNumber(first+1)));liveAlignDocument=document;liveAlignDirty=false;liveTableFirst=first;}return column<liveAlignColumns.Length?liveAlignColumns[column]:0;}liveAlignDocument=null;liveAlignDirty=false;liveAlignColumns=null;liveTableFirst=0;return 0;}
 internal static int DelimiterAlignment(string line,int column){int[] values=DelimiterAlignments(line);return column>=0&&column<values.Length?values[column]:0;}
 static int[] DelimiterAlignments(string line){if(line==null)return new int[0];string value=line.Trim();if(value.StartsWith("|",StringComparison.Ordinal))value=value.Substring(1);if(value.EndsWith("|",StringComparison.Ordinal))value=value.Substring(0,value.Length-1);string[] cells=value.Split('|');var result=new int[cells.Length];for(int i=0;i<cells.Length;i++){string cell=cells[i].Trim();result[i]=cell.StartsWith(":",StringComparison.Ordinal)&&cell.EndsWith(":",StringComparison.Ordinal)?1:cell.EndsWith(":",StringComparison.Ordinal)?2:0;}return result;}
-void LiveEditTable(int action){if(!LiveTableCaret)return;RunLiveCommand(delegate(ICSharpCode.AvalonEdit.Document.TextDocument d,int s,int l){switch(action){case 0:return MarkdownTableCommands.AddRowBelow(d,s);case 1:return MarkdownTableCommands.RemoveRow(d,s);case 2:return MarkdownTableCommands.AddColumnRight(d,s);case 3:return MarkdownTableCommands.RemoveColumn(d,s);case 4:return MarkdownTableCommands.DeleteTable(d,s);case 5:return MarkdownTableCommands.ParagraphAfterGap(d,s);default:return MarkdownTableCommands.AlignColumn(d,s,action-6);}});UpdateTableTools();}
+int LiveTableTargetOffset(ICSharpCode.AvalonEdit.Document.TextDocument d){return Math.Max(0,Math.Min(source.CaretIndex,d.TextLength));}
+void LiveEditTable(int action){if(!LiveTableCaret)return;RunLiveCommand(delegate(ICSharpCode.AvalonEdit.Document.TextDocument d,int s,int l){int t=LiveTableTargetOffset(d);switch(action){case 0:return MarkdownTableCommands.AddRowBelow(d,t);case 1:return MarkdownTableCommands.RemoveRow(d,t);case 2:return MarkdownTableCommands.AddColumnRight(d,t);case 3:return MarkdownTableCommands.RemoveColumn(d,t);case 4:return MarkdownTableCommands.DeleteTable(d,t);case 5:return MarkdownTableCommands.ParagraphAfterGap(d,t);default:return MarkdownTableCommands.AlignColumn(d,t,action-6);}});UpdateTableTools();}
 internal bool TableLevel(bool indent){
     if(!LiveTableCaret)return false;
     bool moved=RunLiveCommand(delegate(ICSharpCode.AvalonEdit.Document.TextDocument d,int s,int l){
-        return indent?MarkdownTableCommands.IndentTable(d,s,l):MarkdownTableCommands.OutdentTable(d,s,l);
+        int t=LiveTableTargetOffset(d);
+        return indent?MarkdownTableCommands.IndentTable(d,t,s,l):MarkdownTableCommands.OutdentTable(d,t,s,l);
     });
     UpdateTableTools();
     return moved;

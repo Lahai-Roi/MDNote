@@ -1214,7 +1214,7 @@ internal static class InputFormatProbeRunner {
             BasicLineJoinCase(window,check,"Backspace after fence removes both fences",fence+"\n**‸hello**",Key.Back,false,"let x = 1;\n**hello**",11);
             BasicLineJoinCase(window,check,"Backspace refuses front matter join",front+"\n**‸hello**",Key.Back,false,front+"\n**hello**",-1);
             BasicLineJoinCase(window,check,"Ctrl+Backspace refuses front matter join",front+"\n**‸hello**",Key.Back,true,front+"\n**hello**",-1);
-            BasicLineJoinCase(window,check,"Backspace refuses table delimiter join",table+"\n**‸hello**",Key.Back,false,table+"\n**hello**",-1);
+            BasicLineJoinCase(window,check,"Backspace moves to header cell on header-only table",table+"\n**‸hello**",Key.Back,false,table+"\n**hello**",7);
             BasicLineJoinCase(window,check,"Delete moves to first table cell","**hello‸**\n"+table,Key.Delete,false,"**hello**\n"+table,12);
             BasicLineJoinCase(window,check,"Ctrl+Delete moves to first table cell","hello‸\n"+table,Key.Delete,true,"hello\n"+table,8);
             string rows=table+"\n| 1 | 2 |";
@@ -1849,7 +1849,7 @@ internal static class InputFormatProbeRunner {
         var enterOps=new[]{EditingCommands.EnterParagraphBreak,EditingCommands.EnterLineBreak};
         foreach(string marked in new[]{"bef«ore\n$$\nx»^2\n$$", "---\ntitle: «a\n---\n\nbo»dy",
             "bef«ore\n```js\nlet» a = 1;\n```\nafter", "bef«ore\n<pre>\nco»de\n</pre>\nafter",
-            "bef«ore\n<table>\n<tr»><td>a</td></tr>\n</table>\nafter",table.Replace("2 |","«2 |")+"\n\n»foo | bar"}){
+            "bef«ore\n<table>\n<tr»><td>a</td></tr>\n</table>\nafter"}){
             foreach(var command in enterOps){
                 string seed=R30Select(window,editor,marked);command.Execute(null,editor.TextArea);Pump();
                 check(mode+"Enter command "+command.Name+" "+Flat(marked),editor.Document.Text==seed,Flat(editor.Document.Text));
@@ -1857,6 +1857,14 @@ internal static class InputFormatProbeRunner {
             string before=R30Select(window,editor,marked);RaiseProbeKey(editor,Key.Enter);
             check(mode+"Enter key "+Flat(marked),editor.Document.Text==before,Flat(editor.Document.Text));
         }
+        string tableTailMarked=table.Replace("2 |","«2 |")+"\n\n»foo | bar";
+        string tableTailExpected=table.Replace("2 |","<br> |")+"\n\nfoo | bar";
+        foreach(var command in enterOps){
+            R30Select(window,editor,tableTailMarked);command.Execute(null,editor.TextArea);Pump();
+            check(mode+"Enter command "+command.Name+" table-tail keeps blank gap",editor.Document.Text.Replace("\r\n","\n")==tableTailExpected,Flat(editor.Document.Text));
+        }
+        R30Select(window,editor,tableTailMarked);RaiseProbeKey(editor,Key.Enter);
+        check(mode+"Enter key table-tail keeps blank gap",editor.Document.Text.Replace("\r\n","\n")==tableTailExpected,Flat(editor.Document.Text));
         R30Select(window,editor,"ab«cd»ef");RaiseProbeKey(editor,Key.Enter);
         check(mode+"ordinary selection Enter",editor.Document.Text.Replace("\r\n","\n")=="ab\nef",Flat(editor.Document.Text));
         foreach(string marked in new[]{"$$\n«x^2\n$$»","---\n«title: a\n---»","```js\n«let a = 1;\n```»","<pre>\n«x\n</pre>»",

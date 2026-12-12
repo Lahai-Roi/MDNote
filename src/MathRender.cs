@@ -243,6 +243,12 @@ internal sealed class MathRun : TextEmbeddedObject {
                 properties.Typeface, properties.FontRenderingEmSize, properties.ForegroundBrush);
         }
     }
+    internal static double FiniteNonNegative(double v) { return double.IsNaN(v) || double.IsInfinity(v) || v < 0 ? 0 : v; }
+    internal static double AvailableRoom(double remainingParagraphWidth, double view) {
+        if (double.IsNaN(remainingParagraphWidth) || double.IsPositiveInfinity(remainingParagraphWidth)) return view;
+        if (remainingParagraphWidth <= 2) return 0;
+        return Math.Min(remainingParagraphWidth - 2, view);
+    }
     internal MathVisual Visual { get { return visual; } }
     internal double Slot { get { return slot; } }
     internal double Scale { get { return scale; } }
@@ -258,18 +264,18 @@ internal sealed class MathRun : TextEmbeddedObject {
             slot = fallback.WidthIncludingTrailingWhitespace;
             return new TextEmbeddedObjectMetrics(slot, fallback.Height, fallback.Baseline);
         }
-        double view = available == null ? 0 : available();
-        double room = display
-            ? Math.Min(Math.Max(0, remainingParagraphWidth - 2), Math.Max(0, view))
-            : Math.Max(0, view);
-        scale = visual.Width > room && room > 8 ? room / visual.Width : 1;
-        double drawnWidth = visual.Width * scale;
-        slot = display && room > drawnWidth ? room : drawnWidth;
-        return new TextEmbeddedObjectMetrics(slot, visual.Height * scale, visual.Ascent * scale);
+        double view = FiniteNonNegative(available == null ? 0 : available());
+        double room = display ? AvailableRoom(remainingParagraphWidth, view) : view;
+        double vw = FiniteNonNegative(visual.Width);
+        double s = vw > room && room > 8 ? room / vw : 1;
+        scale = s > 0 && !double.IsNaN(s) && !double.IsInfinity(s) ? s : 1;
+        double drawnWidth = FiniteNonNegative(vw * scale);
+        slot = FiniteNonNegative(display && room > drawnWidth ? room : drawnWidth);
+        return new TextEmbeddedObjectMetrics(slot, FiniteNonNegative(visual.Height * scale), FiniteNonNegative(visual.Ascent * scale));
     }
     public override Rect ComputeBoundingBox(bool rightToLeft, bool sideways) {
-        if (fallback != null) return new Rect(0, 0, slot, fallback.Height);
-        return new Rect(0, 0, slot, visual.Height * scale);
+        if (fallback != null) return new Rect(0, 0, FiniteNonNegative(slot), FiniteNonNegative(fallback.Height));
+        return new Rect(0, 0, FiniteNonNegative(slot), FiniteNonNegative(visual.Height * scale));
     }
     public override void Draw(DrawingContext drawingContext, Point origin, bool rightToLeft, bool sideways) {
         if (fallback != null) { drawingContext.DrawText(fallback, new Point(origin.X, origin.Y - fallback.Baseline)); return; }
@@ -323,10 +329,12 @@ static class MathEngine {
             else descent = Math.Max(descent, bounds.Bottom - ascent);
             width = Math.Max(width, bounds.Right);
         }
+        offsetX = MathRun.FiniteNonNegative(offsetX);
+        offsetY = MathRun.FiniteNonNegative(offsetY);
         visual.OffsetX = offsetX;
-        visual.Width = width + offsetX;
-        visual.Ascent = ascent + offsetY;
-        visual.Descent = descent;
+        visual.Width = MathRun.FiniteNonNegative(width + offsetX);
+        visual.Ascent = MathRun.FiniteNonNegative(ascent + offsetY);
+        visual.Descent = MathRun.FiniteNonNegative(descent);
         DrawingGroup group = drawing.Drawing;
         if (offsetY > 0 && group != null) {
             var shifted = new DrawingGroup();

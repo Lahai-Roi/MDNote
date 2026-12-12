@@ -39,6 +39,7 @@ public partial class MainWindow {
     }
     void ColorPopupEscape(object sender,KeyEventArgs e){
         if(e.Handled||!colorPopup.IsOpen)return;
+        if(!LiveFormat){colorPopup.IsOpen=false;return;}
         Key key=SearchKey(e.Key,e.ImeProcessedKey);
         if(key==Key.Escape){bool keyboard=colorKeyboardMode;colorPopup.IsOpen=false;e.Handled=true;if(keyboard&&searchHost.Visibility!=Visibility.Visible&&source!=null)source.Focus();return;}
         if(!colorKeyboardMode||FieldOwnsFunctionKey(Keyboard.FocusedElement))return;
@@ -80,8 +81,8 @@ public partial class MainWindow {
         if(source!=null)source.Focus();
     }
     void RecordTextColorChoice(Color color){lastTextColor=color;lastColorNone=false;colorSwatch.Background=new SolidColorBrush(color);colorPopup.IsOpen=false;}
-    void ChooseTextColor(Color color){RecordTextColorChoice(color);SetTextColor(color);}
-    void ChooseNoColor(){lastColorNone=true;lastTextColor=Colors.Black;colorSwatch.SetResourceReference(Border.BackgroundProperty,"Ink");colorPopup.IsOpen=false;ClearTextColor();}
+    void ChooseTextColor(Color color){if(!LiveFormat){colorPopup.IsOpen=false;return;}RecordTextColorChoice(color);SetTextColor(color);}
+    void ChooseNoColor(){if(!LiveFormat){colorPopup.IsOpen=false;return;}lastColorNone=true;lastTextColor=Colors.Black;colorSwatch.SetResourceReference(Border.BackgroundProperty,"Ink");colorPopup.IsOpen=false;ClearTextColor();}
     internal void ChooseCustomTextColor(){
         CommitCompositionForKeyboardCommand();
         if(!LiveFormat)return;

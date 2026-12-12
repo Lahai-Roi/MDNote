@@ -96,6 +96,7 @@ public partial class MainWindow {
     ICSharpCode.AvalonEdit.Document.ITextSourceVersion typingVersion;
     ICSharpCode.AvalonEdit.Editing.TextArea typingCaretArea;
     EventHandler typingCaretHandler,typingTextHandler;
+    SourceEditor typingTextSource;
     bool TypingStyleArmed{
         get{
             if(typingOpen==null||!LiveFormat||source==null||typingDocument==null)return false;
@@ -214,13 +215,14 @@ public partial class MainWindow {
         typingCaretHandler=new EventHandler(TypingStyleCaretMoved);
         typingCaretArea.Caret.PositionChanged+=typingCaretHandler;
         typingTextHandler=new EventHandler(TypingStyleTextChanged);
-        source.TextChanged+=typingTextHandler;
+        typingTextSource=source;
+        typingTextSource.TextChanged+=typingTextHandler;
     }
     void UnhookTypingStyleCaret(){
         if(typingCaretHandler==null)return;
         if(typingCaretArea!=null)typingCaretArea.Caret.PositionChanged-=typingCaretHandler;
-        if(typingTextHandler!=null&&source!=null)source.TextChanged-=typingTextHandler;
-        typingCaretArea=null;typingCaretHandler=null;typingTextHandler=null;
+        if(typingTextHandler!=null&&typingTextSource!=null)typingTextSource.TextChanged-=typingTextHandler;
+        typingTextSource=null;typingCaretArea=null;typingCaretHandler=null;typingTextHandler=null;
     }
     void TypingStyleCaretMoved(object sender,EventArgs e){
         if(typingOpen==null){UnhookTypingStyleCaret();return;}
@@ -247,12 +249,20 @@ public partial class MainWindow {
         return 0;
     }
     static bool EndsTypingStyle(string text){return String.IsNullOrEmpty(text)||Char.IsWhiteSpace(text[0]);}
-    internal static string ArmedCellTypingText(TextDocument document,int at,string open,string text,string close,List<MarkdownLivePreview.Cell> cells){
-        if(cells==null||cells.Count==0||(text.IndexOf('|')<0&&!text.EndsWith("\\",StringComparison.Ordinal)))return text;
+    internal static string ArmedCellTypingText(TextDocument document,int at,string open,string text,string close,List<MarkdownLivePreview.Cell> cells,out string tail){
+        tail=string.Empty;
+        if(cells==null||cells.Count==0||!MarkdownTableCommands.NeedsCellInsertGuard(document,at,0,open+text+close))return text;
         string safe=MarkdownTableCommands.CellInsertText(document,at,0,open+text+close,cells);
-        return safe.Substring(open.Length,safe.Length-open.Length-close.Length);
+        if(close.Length>0&&safe.EndsWith(close+"\\",StringComparison.Ordinal)&&safe.Length>=open.Length+close.Length+1){
+            tail="\\";
+            return safe.Substring(open.Length,safe.Length-open.Length-close.Length-1);
+        }
+        if(safe.Length>=open.Length+close.Length&&safe.StartsWith(open,StringComparison.Ordinal)&&safe.EndsWith(close,StringComparison.Ordinal))
+            return safe.Substring(open.Length,safe.Length-open.Length-close.Length);
+        return safe;
     }
     bool WrapTypingStyle(string text){
+        string cellTail=string.Empty;
         if(LivePreviewAttached&&livePreview!=null){
             string gapNewline;
             if(livePreview.TableGapMode(typingAt,out gapNewline)!=0){
@@ -269,9 +279,9 @@ public partial class MainWindow {
             }
             var cells=SourceRowCells(typingAt);
             if(cells==null&&DelimiterLineAtCaret())return false;
-            text=ArmedCellTypingText(source.Document,typingAt,typingOpen,text,typingClose,cells);
+            text=ArmedCellTypingText(source.Document,typingAt,typingOpen,text,typingClose,cells,out cellTail);
             int placedCaret;
-            if(livePreview.CommitArmedWithCloseSpace(typingAt,typingOpen,text,typingClose,out placedCaret)){
+            if(livePreview.CommitArmedWithCloseSpace(typingAt,typingOpen,text,typingClose,out placedCaret,cellTail)){
                 ClearTypingStyle();
                 source.EndTypingRun();
                 ApplyPendingImeStyle();
@@ -282,7 +292,7 @@ public partial class MainWindow {
         }
         string exclusive=null;
         if(typingArmed!=null)foreach(ArmedPair pair in typingArmed)if(pair.Marker=="=="||pair.Marker=="`")exclusive=pair.Marker;
-        CommandResult wrapped=MarkdownCommands.WrapTyped(source.Document,typingAt,typingOpen,typingClose,text,exclusive);
+        CommandResult wrapped=MarkdownCommands.WrapTyped(source.Document,typingAt,typingOpen,typingClose+cellTail,text,exclusive);
         ClearTypingStyle();
         if(wrapped==null)return false;
         applyingTypedRun=true;
@@ -565,8 +575,19 @@ public partial class MainWindow {
         var body=AnalyzePasteBody(document,first,document.GetText(first.Offset,first.Length),offset-first.Offset);
         var block=body.Block;
         string minimal=PlainPasteLiteralAt(body,value);
-        if(block.InTable)return minimal;
         string removed=first==last?document.GetText(offset,length):"";
+        if(block.InTable){
+            var cells=MarkdownLivePreview.SplitCells(document.GetText(first.Offset,first.Length));
+            int relStart=offset-first.Offset,relEnd=end-first.Offset,owner=MarkdownLivePreview.OwningCellAt(cells,relStart);
+            string cellPrefix="",cellSuffix="";
+            if(owner>=0){
+                int cellStart,cellEnd;
+                MarkdownLivePreview.CellBounds(cells,owner,out cellStart,out cellEnd);
+                cellPrefix=document.GetText(first.Offset+cellStart,relStart-cellStart);
+                if(first==last&&MarkdownLivePreview.OwningCellAt(cells,relEnd)==owner)cellSuffix=document.GetText(end,cellEnd-relEnd);
+            }
+            return CheckedPlainPasteLiteral(value,minimal,cellPrefix,cellSuffix,true,false,removed);
+        }
         string literal=CheckedPlainPasteLiteral(value,minimal,prefix,suffix,block.InTable,!block.InTable,removed);
         return GuardContainerPasteMarkers(prefix,prefix.Length,literal,false,block.InTable,
             inlineSource&&block.StateKnown&&block.Before.List==null);
@@ -796,7 +817,7 @@ public partial class MainWindow {
         if(payload.IndexOfAny(new[]{'\r','\n'})>=0){
             CommandResult split=PlanInlineMultilinePaste(info,0,line.Length,column,0,payload,newline,plain,false,prefix,nextNumber);
             if(split!=null)return split;
-            payload=ContinuePastedLines(payload,prefix,newline,column<line.Length,nextNumber,PastedListContent(line));
+            payload=ContinuePastedLines(payload,prefix,newline,column<line.Length,nextNumber,PastedListContent(line),false,line.Substring(0,column));
         }else if(!plain)payload=PlanInlinePastePayload(line,column,0,info,payload,structuredPayload,false);
         if(hideMarkers&&CanBalancePaste(info,line.Length,false)&&payload.IndexOfAny(new[]{'\r','\n'})<0){
             var repair=MarkdownInlineSpans.PlanUnderscoreInsertion(MarkdownInlineSpans.Build(info,line),line,column,payload);
@@ -852,20 +873,65 @@ public partial class MainWindow {
         int number=target.Ordered&&first.Ordered&&sameList?Int32.Parse(target.RawNumber,System.Globalization.CultureInfo.InvariantCulture):first.Ordered?Int32.Parse(first.RawNumber,System.Globalization.CultureInfo.InvariantCulture):0;
         int childDelta=0,childColumn=0;
         int targetOrigin=quote.Depth==0?0:quote.BodyStart;
+        int headColumns=quote.Depth==0?MarkdownStructuralInput.IndentColumns(head,0,head.Length):0;
+        string[] rawVerbatimLines=!plain?BuildPastedVerbatimLines(lines,sourceQuote):null;
+        var state=new MarkdownLivePreview.BlockState();
+        int verbatimShift=0,verbatimProtectAbove=3,mathMarkerLength=0;
+        char mathMarker='\0';
+        bool verbatimUseNormalStrip=false,verbatimListOwned=false;
         for(int i=0;i<lines.Length;i++){
             if(i>0)built.Append(breakText);
+            int lineStart=built.Length;
+            bool unusedOpened;
+            if(!plain&&MarkdownLivePreview.IsVerbatimOpen(state)){
+                string rawLine=TransformVerbatimLine(lines,rawVerbatimLines,i,sourceQuote,baseIndent,head,quote,verbatimShift,verbatimProtectAbove,verbatimUseNormalStrip,verbatimListOwned,state,mathMarker,mathMarkerLength);
+                built.Append(rawLine);
+                state=MarkdownLivePreview.StepPastedBlock(rawVerbatimLines,i,rawLine,-1,state,out unusedOpened);
+                continue;
+            }
             string part=StripPastedListLine(lines[i],sourceQuote,baseIndent);
             if(part.Length==0){
                 if(i+1<lines.Length||sourceQuote.Depth>0&&lines[i].Length>0)AppendPasteQuoteBlank(built,head,quote);
+                if(!plain)state=MarkdownLivePreview.StepPastedBlock(rawVerbatimLines,i,built.ToString(lineStart,built.Length-lineStart),-1,state,out unusedOpened);
                 continue;
+            }
+            if(!plain){
+                string candidate=head+part;
+                bool openedVerbatim,candUseNormal,candListOwned;
+                int candShift,candProtect,candMathLen;
+                char candMathMarker;
+                var nextState=StepPastedCandidate(lines,rawVerbatimLines,i,sourceQuote,baseIndent,head,quote,candidate,state,
+                    out openedVerbatim,out candShift,out candProtect,out candUseNormal,out candListOwned,out candMathMarker,out candMathLen);
+                if(openedVerbatim){
+                    bool owned=quote.Depth==0&&childColumn>0&&MarkdownLivePreview.HasListAtIndent(nextState.List,headColumns);
+                    built.Append(candidate);
+                    state=nextState;
+                    verbatimShift=candShift;
+                    verbatimProtectAbove=candProtect;
+                    verbatimUseNormalStrip=candUseNormal;
+                    verbatimListOwned=candListOwned;
+                    mathMarker=candMathMarker;
+                    mathMarkerLength=candMathLen;
+                    if(!owned){
+                        number=0;childColumn=0;childDelta=0;orderedPrefix=null;
+                    }
+                    continue;
+                }
             }
             MarkdownLivePreview.ListPrefix item;
             bool isList;
             bool child=ReadPastedListLine(part,0,childColumn,out item,out isList,!plain);
             if(child){
+                if(!plain&&childDelta>0&&MarkdownStructuralInput.ChildShiftCrosses(head+part,targetOrigin,head.Length+item.Start,childDelta)){
+                    childDelta=0;
+                    number=0;childColumn=0;orderedPrefix=null;
+                }
                 built.Append(head).Append(MarkdownStructuralInput.ShiftIndent(part.Substring(0,item.Start),childDelta));
                 if(plain)AppendLiteralPastedBody(built,part,item,isList);
-                else built.Append(part,item.Start,part.Length-item.Start);
+                else{
+                    built.Append(part,item.Start,part.Length-item.Start);
+                    state=MarkdownLivePreview.StepPastedBlock(rawVerbatimLines,i,built.ToString(lineStart,built.Length-lineStart),-1,state,out unusedOpened);
+                }
                 continue;
             }
             bool ruleBreak=!plain&&!isList&&MarkdownLivePreview.IsRule(part);
@@ -879,21 +945,159 @@ public partial class MainWindow {
                 string digits=number.ToString(System.Globalization.CultureInfo.InvariantCulture);
                 childDelta=digits.Length-item.RawNumber.Length;
                 childColumn=item.Content;
-                if(!plain&&childDelta<0&&PastedItemChildrenCross(lines,i+1,sourceQuote,baseIndent,head,targetOrigin,childColumn,childDelta,true))childDelta=0;
                 built.Append(digits);
                 int bodyAt=item.Body-(item.MarkerEnd-1);
                 part=part.Substring(item.MarkerEnd-1);
                 number=MarkdownStructuralInput.NextListNumber(number);
                 isList=MarkdownLivePreview.ReadList(part,0,out item);
                 if(plain&&bodyAt>0&&bodyAt<=part.Length){built.Append(part.Substring(0,bodyAt));built.Append(LiteralPasteBlockBody(part.Substring(bodyAt)));continue;}
+                if(!plain){
+                    built.Append(part);
+                    state=MarkdownLivePreview.StepPastedBlock(rawVerbatimLines,i,built.ToString(lineStart,built.Length-lineStart),-1,state,out unusedOpened);
+                    if(childDelta<0&&PastedItemChildrenCross(lines,rawVerbatimLines,i+1,sourceQuote,baseIndent,head,quote,headColumns,targetOrigin,childColumn,childDelta,state,true))childDelta=0;
+                    continue;
+                }
             }
             if(plain){built.Append(part,0,item.Start);AppendLiteralPastedBody(built,part,item,isList);}
-            else built.Append(part);
+            else{
+                built.Append(part);
+                state=MarkdownLivePreview.StepPastedBlock(rawVerbatimLines,i,built.ToString(lineStart,built.Length-lineStart),-1,state,out unusedOpened);
+            }
         }
+        if(!plain&&MarkdownLivePreview.IsVerbatimOpen(state))orderedPrefix=null;
         string inserted=built.ToString();
         var result=new CommandResult {SelectionStart=inserted.Length};
         result.Add(0,text.Length,inserted);
         return result;
+    }
+    static string[] BuildPastedVerbatimLines(string[] lines,MarkdownLivePreview.QuotePrefix sourceQuote){
+        if(sourceQuote.Depth==0)return lines;
+        var result=new string[lines.Length];
+        for(int i=0;i<lines.Length;i++){
+            string line=lines[i];
+            var partQuote=MarkdownLivePreview.QuoteMarkers(line);
+            if(partQuote.Depth>=sourceQuote.Depth)line=line.Substring(partQuote.MarkerEnd(sourceQuote.Depth-1));
+            result[i]=line;
+        }
+        return result;
+    }
+    static int LeadingIndentColumns(string line){
+        int ws=0;
+        while(ws<line.Length&&(line[ws]==' '||line[ws]=='\t'))ws++;
+        return MarkdownStructuralInput.IndentColumns(line,0,ws);
+    }
+    static string StripLeadingCols(string line,int excess){
+        if(excess<=0)return line;
+        int ws=0;
+        while(ws<line.Length&&(line[ws]==' '||line[ws]=='\t'))ws++;
+        if(ws==0)return line;
+        int strip=Math.Min(MarkdownStructuralInput.IndentColumns(line,0,ws),excess);
+        return strip>0?MarkdownStructuralInput.ShiftIndent(line.Substring(0,ws),-strip)+line.Substring(ws):line;
+    }
+    static int QuoteContainerEnd(MarkdownLivePreview.QuotePrefix quote){
+        return quote.Depth>0?quote.MarkerEnd(quote.Depth-1):0;
+    }
+    static string QuoteVerbatimLine(string container,MarkdownLivePreview.QuotePrefix quote,string body,bool keepBlank){
+        if(quote.Depth==0)return body;
+        if(body.Trim(' ','\t').Length==0)return keepBlank?container.Substring(0,quote.MarkerStart(quote.Depth-1)+1):"";
+        return container.Substring(0,QuoteContainerEnd(quote))+body;
+    }
+    static bool IsMathCandidate(string candidate,MarkdownLivePreview.QuotePrefix targetQuote){
+        int start=Math.Min(candidate.Length,QuoteContainerEnd(targetQuote));
+        int p=start;
+        while(p<candidate.Length&&p-start<4&&candidate[p]==' ')p++;
+        if(p-start>3||p>=candidate.Length)return false;
+        char ch=candidate[p];
+        if(ch!='$'&&ch!='`'&&ch!='~')return false;
+        int run=0;
+        while(p+run<candidate.Length&&candidate[p+run]==ch)run++;
+        return run>=(ch=='$'?2:3);
+    }
+    static string[] BuildMathLookahead(string[] rawLines,int index,int excess,int protectAbove,bool useBaseIndent,
+        string[] origLines,MarkdownLivePreview.QuotePrefix sourceQuote,string baseIndent,string head){
+        int end=Math.Min(rawLines.Length,index+1+MathRender.BlockLines+1);
+        var lookahead=new string[end-index];
+        lookahead[0]=rawLines[index];
+        for(int k=index+1;k<end;k++){
+            if(useBaseIndent){
+                string p=StripPastedListLine(origLines[k],sourceQuote,baseIndent);
+                lookahead[k-index]=p.Length==0?"":head+p;
+            }else{
+                string s=rawLines[k];
+                int cols=LeadingIndentColumns(s);
+                lookahead[k-index]=cols>0&&cols<=protectAbove?StripLeadingCols(s,excess):s;
+            }
+        }
+        return lookahead;
+    }
+    static bool VerbatimOwnedByList(MarkdownLivePreview.ListState list,int quoteDepth,int openerColumns){
+        for(var item=list;item!=null;item=item.Parent)
+            if(item.QuoteDepth==quoteDepth&&openerColumns>=item.Content)return true;
+        return false;
+    }
+    static MarkdownLivePreview.BlockState StepPastedCandidate(string[] lines,string[] rawVerbatimLines,int index,
+        MarkdownLivePreview.QuotePrefix sourceQuote,string baseIndent,string head,MarkdownLivePreview.QuotePrefix targetQuote,
+        string candidate,MarkdownLivePreview.BlockState state,out bool openedVerbatim,out int shiftCols,out int protectAbove,
+        out bool useNormalStrip,out bool listOwned,out char mathMarker,out int mathMarkerLength){
+        int rawCols=LeadingIndentColumns(rawVerbatimLines[index]);
+        int quoteEnd=Math.Min(candidate.Length,QuoteContainerEnd(targetQuote));
+        int candCols=LeadingIndentColumns(quoteEnd>0?candidate.Substring(quoteEnd):candidate);
+        shiftCols=candCols-rawCols;
+        protectAbove=Math.Max(3,rawCols);
+        useNormalStrip=false;
+        listOwned=false;
+        mathMarker='\0';
+        mathMarkerLength=0;
+        bool mathCandidate=IsMathCandidate(candidate,targetQuote);
+        MarkdownLivePreview.BlockState nextState;
+        if(shiftCols<0&&rawCols>3&&mathCandidate){
+            var slice=BuildMathLookahead(rawVerbatimLines,index,-shiftCols,protectAbove,false,null,sourceQuote,null,null);
+            nextState=MarkdownLivePreview.StepPastedBlock(slice,0,candidate,-1,state,out openedVerbatim,baseLineNumber:index+1);
+        }else nextState=MarkdownLivePreview.StepPastedBlock(rawVerbatimLines,index,candidate,-1,state,out openedVerbatim);
+        if(!openedVerbatim&&targetQuote.Depth==0&&mathCandidate){
+            var fbLookahead=BuildMathLookahead(rawVerbatimLines,index,0,Int32.MaxValue,true,lines,sourceQuote,baseIndent,head);
+            var fbState=MarkdownLivePreview.StepPastedBlock(fbLookahead,0,candidate,-1,state,out openedVerbatim,baseLineNumber:index+1);
+            if(openedVerbatim){
+                nextState=fbState;
+                protectAbove=Int32.MaxValue;
+                useNormalStrip=true;
+            }
+        }
+        if(openedVerbatim){
+            listOwned=VerbatimOwnedByList(nextState.List,targetQuote.Depth,candCols);
+            if(nextState.Math>0)MathRender.IsMathFence(candidate,out mathMarker,out mathMarkerLength);
+        }
+        return nextState;
+    }
+    static string TransformVerbatimLine(string[] lines,string[] rawVerbatimLines,int index,MarkdownLivePreview.QuotePrefix sourceQuote,
+        string baseIndent,string head,MarkdownLivePreview.QuotePrefix targetQuote,int shiftCols,int protectAbove,bool useNormalStrip,bool listOwned,
+        MarkdownLivePreview.BlockState openState,char mathMarker,int mathMarkerLength){
+        string body;
+        if(useNormalStrip){
+            string p=StripPastedListLine(lines[index],sourceQuote,baseIndent);
+            if(p.Length>0)return head+p;
+            body="";
+        }else body=ShiftVerbatimLine(rawVerbatimLines,index,shiftCols,protectAbove,listOwned,openState,mathMarker,mathMarkerLength);
+        return QuoteVerbatimLine(head,targetQuote,body,index+1<lines.Length||sourceQuote.Depth>0&&lines[index].Length>0);
+    }
+    static string ShiftVerbatimLine(string[] rawVerbatimLines,int index,int shiftCols,int protectAbove,bool listOwned,MarkdownLivePreview.BlockState openState,
+        char mathMarker,int mathMarkerLength){
+        string rawLine=rawVerbatimLines[index];
+        if(shiftCols==0||rawLine.Trim(' ','\t').Length==0)return rawLine;
+        if(shiftCols>0){
+            int add=shiftCols;
+            if(!listOwned&&MarkdownLivePreview.IsVerbatimCloserLine(rawVerbatimLines,index,rawLine,openState,mathMarker,mathMarkerLength))
+                add=Math.Min(shiftCols,Math.Max(0,3-LeadingIndentColumns(rawLine)));
+            return add>0?new string(' ',add)+rawLine:rawLine;
+        }
+        int excess=-shiftCols;
+        int cols=LeadingIndentColumns(rawLine);
+        string shifted=StripLeadingCols(rawLine,excess);
+        if(cols>protectAbove&&MarkdownLivePreview.IsVerbatimCloserLine(rawVerbatimLines,index,shifted,openState,mathMarker,mathMarkerLength)){
+            int safeStrip=Math.Min(Math.Min(cols,excess),Math.Max(0,cols-4));
+            shifted=StripLeadingCols(rawLine,safeStrip);
+        }
+        return shifted;
     }
     static string StripPastedListLine(string raw,MarkdownLivePreview.QuotePrefix sourceQuote,string baseIndent){
         string part=raw;
@@ -905,16 +1109,55 @@ public partial class MainWindow {
         if(part.StartsWith(baseIndent,StringComparison.Ordinal))part=part.Substring(baseIndent.Length);
         return part;
     }
-    static bool PastedItemChildrenCross(string[] lines,int nextIndex,MarkdownLivePreview.QuotePrefix sourceQuote,
-        string baseIndent,string head,int targetOrigin,int childColumn,int childDelta,bool live){
+    static bool PastedItemChildrenCross(string[] lines,string[] rawVerbatimLines,int nextIndex,MarkdownLivePreview.QuotePrefix sourceQuote,
+        string baseIndent,string head,MarkdownLivePreview.QuotePrefix targetQuote,int headColumns,int targetOrigin,int childColumn,int childDelta,
+        MarkdownLivePreview.BlockState state,bool live){
         if(childDelta>=0||childColumn<=0)return false;
+        string blankQuote=targetQuote.Depth>0?head.Substring(0,targetQuote.MarkerStart(targetQuote.Depth-1)+1):"";
+        int verbatimShift=0,verbatimProtectAbove=3,mathMarkerLength=0;
+        char mathMarker='\0';
+        bool verbatimUseNormalStrip=false,verbatimListOwned=false;
         for(int j=nextIndex;j<lines.Length;j++){
+            bool unusedOpened;
+            if(live&&MarkdownLivePreview.IsVerbatimOpen(state)){
+                string rawLine=TransformVerbatimLine(lines,rawVerbatimLines,j,sourceQuote,baseIndent,head,targetQuote,verbatimShift,verbatimProtectAbove,verbatimUseNormalStrip,verbatimListOwned,state,mathMarker,mathMarkerLength);
+                state=MarkdownLivePreview.StepPastedBlock(rawVerbatimLines,j,rawLine,-1,state,out unusedOpened);
+                continue;
+            }
             string next=StripPastedListLine(lines[j],sourceQuote,baseIndent);
-            if(next.Length==0)continue;
+            if(next.Length==0){
+                if(live){
+                    string emittedBlank=j+1<lines.Length||sourceQuote.Depth>0&&lines[j].Length>0?blankQuote:"";
+                    state=MarkdownLivePreview.StepPastedBlock(rawVerbatimLines,j,emittedBlank,-1,state,out unusedOpened);
+                }
+                continue;
+            }
+            if(live){
+                bool openedVerbatim,candUseNormal,candListOwned;
+                int candShift,candProtect,candMathLen;
+                char candMathMarker;
+                var nextState=StepPastedCandidate(lines,rawVerbatimLines,j,sourceQuote,baseIndent,head,targetQuote,head+next,state,
+                    out openedVerbatim,out candShift,out candProtect,out candUseNormal,out candListOwned,out candMathMarker,out candMathLen);
+                if(openedVerbatim){
+                    if(!(targetQuote.Depth==0&&MarkdownLivePreview.HasListAtIndent(nextState.List,headColumns)))break;
+                    state=nextState;
+                    verbatimShift=candShift;
+                    verbatimProtectAbove=candProtect;
+                    verbatimUseNormalStrip=candUseNormal;
+                    verbatimListOwned=candListOwned;
+                    mathMarker=candMathMarker;
+                    mathMarkerLength=candMathLen;
+                    continue;
+                }
+            }
             MarkdownLivePreview.ListPrefix nextItem;
             bool nextIsList;
             if(!ReadPastedListLine(next,0,childColumn,out nextItem,out nextIsList,live))break;
             if(MarkdownStructuralInput.ChildShiftCrosses(head+next,targetOrigin,head.Length+nextItem.Start,childDelta))return true;
+            if(live){
+                string shifted=head+MarkdownStructuralInput.ShiftIndent(next.Substring(0,nextItem.Start),childDelta)+next.Substring(nextItem.Start);
+                state=MarkdownLivePreview.StepPastedBlock(rawVerbatimLines,j,shifted,-1,state,out unusedOpened);
+            }
         }
         return false;
     }
@@ -990,7 +1233,7 @@ public partial class MainWindow {
         return escaped==null?markdown:escaped.Append(markdown,copied,markdown.Length-copied).ToString();
     }
     static bool CanBalancePaste(MarkdownLivePreview.LineInfo info,int lineLength,bool allowTable){
-        return info!=null&&info.Text!=null&&info.Text.Length==lineLength&&!info.Code&&(allowTable||!info.Table)&&
+        return info!=null&&info.StateKnown&&info.Text!=null&&info.Text.Length==lineLength&&!info.Code&&(allowTable||!info.Table)&&
             !info.Delimiter&&info.SetextUnderline==0&&!info.FenceLine;
     }
     static CommandResult PlanInlineMultilinePaste(MarkdownLivePreview.LineInfo info,int lineOffset,int lineLength,int column,int length,
@@ -1019,7 +1262,7 @@ public partial class MainWindow {
         string balanced=MarkdownInlineSpans.BalancePastedLines(spans,enclosing,text,from,to,lines,blocks,newline,code,
             out editStart,out editEnd,out before,out after,out trailingEmptyLine);
         bool hasSuffix=after.Length>0||editEnd<text.Length;
-        if(prefix!=null)balanced=ContinuePastedLines(balanced,prefix,newline,hasSuffix,nextNumber,PastedListContent(original),hasSuffix&&trailingEmptyLine);
+        if(prefix!=null)balanced=ContinuePastedLines(balanced,prefix,newline,hasSuffix,nextNumber,PastedListContent(original),hasSuffix&&trailingEmptyLine,text.Substring(0,editStart)+before);
         var result=new CommandResult {SelectionStart=lineOffset+editStart+before.Length+balanced.Length};
         string replacement=before+balanced+after;
         if(project){
@@ -1152,7 +1395,7 @@ public partial class MainWindow {
     CommandResult PlanCellPaste(int start,int length,string markdown,List<MarkdownLivePreview.Cell> cells){
         return MarkdownTableCommands.PasteInCell(source.Document,start,length,markdown,cells,livePreview);
     }
-    internal static string ContinuePastedLines(string markdown,string prefix,string newline,bool hasSuffix=false,int nextNumber=0,int initialContent=-1,bool trailingSuffixLine=false){
+    internal static string ContinuePastedLines(string markdown,string prefix,string newline,bool hasSuffix=false,int nextNumber=0,int initialContent=-1,bool trailingSuffixLine=false,string firstLineLead=null){
         if(String.IsNullOrEmpty(markdown)||String.IsNullOrEmpty(prefix))return markdown;
         string breakText=String.IsNullOrEmpty(newline)?"\n":newline;
         if(markdown.IndexOf(breakText,StringComparison.Ordinal)<0)return markdown;
@@ -1169,20 +1412,86 @@ public partial class MainWindow {
         bool endedByRule=false;
         int resumeNumber=1;
         int resumeContent=0;
-        int at=0;
-        while(true){
-            int stop=markdown.IndexOf(breakText,at,StringComparison.Ordinal);
-            int end=stop<0?markdown.Length:stop;
-            string segment=markdown.Substring(at,end-at);
-            if(at>0&&segment.Trim(' ','\t').Length==0&&stop>=0){
+        string[] segments=markdown.Split(new string[]{breakText},StringSplitOptions.None);
+        int verbatimCount=hasSuffix?segments.Length-1:segments.Length;
+        int listIndent=continuingList&&quote.Depth==0?list.Indent:-1;
+        var state=new MarkdownLivePreview.BlockState();
+        for(int i=0;i<segments.Length;i++){
+            if(i>0)built.Append(breakText);
+            string segment=segments[i];
+            bool isLast=i==segments.Length-1;
+            int lineStart=built.Length;
+            bool unusedOpened;
+            if(i==0){
+                built.Append(segment);
+                string line0;
+                if(firstLineLead!=null&&firstLineLead.Length+segment.Length<=MarkdownLivePreview.ParseLimit){
+                    line0=firstLineLead+segment;
+                }else if(continuingList){
+                    string pad=quote.Depth==0&&content>list.Content?new string(' ',content-list.Content):"";
+                    line0=prefix+pad+"x";
+                }else if(quote.Depth>0){
+                    line0=prefix+"x";
+                }else line0=segment;
+                state=MarkdownLivePreview.StepPastedBlock(segments,0,line0,verbatimCount,state,out unusedOpened);
+                continue;
+            }
+            bool quoted=quote.Depth==0||PastedListOrigin(segment,MarkdownLivePreview.QuoteMarkers(segment),quote.Depth)>0;
+            if(MarkdownLivePreview.IsVerbatimOpen(state)){
+                built.Append(quoted?segment:hasSuffix&&isLast?originalPrefix.Substring(0,QuoteContainerEnd(quote))+segment
+                    :QuoteVerbatimLine(originalPrefix,quote,segment,!isLast));
+                state=MarkdownLivePreview.StepPastedBlock(segments,i,built.ToString(lineStart,built.Length-lineStart),verbatimCount,state,out unusedOpened);
+                continue;
+            }
+            if(segment.Trim(' ','\t').Length==0&&!isLast){
                 AppendPasteQuoteBlank(built,prefix,quote);
-                segment="";
-            }else if(at>0&&(segment.Length>0||hasSuffix&&stop<0)){
-                if(endedByRule&&hasSuffix&&stop<0&&(segment.Length==0||trailingSuffixLine)){
+                state=MarkdownLivePreview.StepPastedBlock(segments,i,built.ToString(lineStart,built.Length-lineStart),verbatimCount,state,out unusedOpened);
+                continue;
+            }
+            if(!(hasSuffix&&isLast)){
+                bool openedVerbatim;
+                string opener=quoted?segment:originalPrefix.Substring(0,QuoteContainerEnd(quote))+segment;
+                var nextState=MarkdownLivePreview.StepPastedBlock(segments,i,opener,verbatimCount,state,out openedVerbatim);
+                if(openedVerbatim){
+                    if(continuingList){
+                        bool owned=MarkdownLivePreview.HasListAtIndent(nextState.List,listIndent);
+                        MarkdownLivePreview.ListPrefix openerList;
+                        var openerQuote=MarkdownLivePreview.QuoteMarkers(opener);
+                        if(owned||!MarkdownLivePreview.ReadList(opener,openerQuote.Depth>0?openerQuote.BodyStart:0,out openerList)){
+                            built.Append(opener);
+                            state=nextState;
+                            if(!owned){
+                                continuingList=false;
+                                nextNumber=0;
+                                content=0;
+                                listIndent=-1;
+                                endedByRule=true;
+                                resumeNumber=1;
+                                resumeContent=0;
+                                prefix=quote.Depth>0?originalPrefix.Substring(0,quote.BodyStart):"";
+                                trimmedPrefix=prefix.TrimStart();
+                            }
+                            continue;
+                        }
+                    }else{
+                        built.Append(opener);
+                        state=nextState;
+                        bool ownedResumed=endedByRule&&resumeContent>0&&MarkdownLivePreview.HasListAtIndent(nextState.List,list.Indent);
+                        if(!ownedResumed){
+                            resumeNumber=1;
+                            resumeContent=0;
+                        }
+                        continue;
+                    }
+                }
+            }
+            if(segment.Length>0||hasSuffix&&isLast){
+                if(endedByRule&&hasSuffix&&isLast&&(segment.Length==0||trailingSuffixLine)){
                     prefix=originalOrdered?MarkdownStructuralInput.OrderedListPrefix(listHead,resumeNumber,list.Delimiter):originalPrefix;
                     trimmedPrefix=prefix.TrimStart();
                     continuingList=true;
                     nextNumber=originalOrdered?resumeNumber:0;
+                    listIndent=quote.Depth==0?list.Indent:-1;
                     endedByRule=false;
                 }
                 bool prefixed=prefix.Length>0&&(segment.StartsWith(prefix,StringComparison.Ordinal)||segment.StartsWith(trimmedPrefix,StringComparison.Ordinal));
@@ -1191,7 +1500,7 @@ public partial class MainWindow {
                 MarkdownLivePreview.ListPrefix pastedList;
                 bool isList;
                 bool child=ReadPastedListLine(segment,segmentOrigin,content,out pastedList,out isList,true);
-                bool isRule=continuingList&&!child&&!isList&&!(hasSuffix&&stop<0)&&
+                bool isRule=continuingList&&!child&&!isList&&!(hasSuffix&&isLast)&&
                     (segmentQuote.Depth==0||segmentOrigin>0&&segmentQuote.Depth==quote.Depth)&&
                     MarkdownLivePreview.IsRule(segmentOrigin>0?segment.Substring(segmentOrigin):segment);
                 if(continuingList&&(child||isList)){
@@ -1199,6 +1508,7 @@ public partial class MainWindow {
                     if(quoteLength>0)built.Append(prefix,0,quoteLength);
                     if(!child){
                         content=pastedList.Content;
+                        if(quote.Depth==0)listIndent=pastedList.Indent;
                         if(nextNumber>0&&pastedList.Start+quoteLength==listHead.Length&&
                             String.CompareOrdinal(segment,0,listHead,quoteLength,pastedList.Start)==0){
                             bool same=MarkdownLivePreview.SameListKind(list.Ordered,list.Task,list.Delimiter,
@@ -1211,6 +1521,7 @@ public partial class MainWindow {
                     continuingList=false;
                     nextNumber=0;
                     content=0;
+                    listIndent=-1;
                     endedByRule=true;
                     resumeNumber=1;
                     resumeContent=0;
@@ -1244,13 +1555,15 @@ public partial class MainWindow {
                             built.Append(prefix);
                             content=continuingList?list.Content:0;
                         }
+                        if(continuingList&&quote.Depth==0)listIndent=list.Indent;
                     }
                 }
             }
             built.Append(segment);
-            if(stop<0)break;
-            built.Append(breakText);
-            at=stop+breakText.Length;
+            if(!(hasSuffix&&isLast)){
+                string emitted=built.ToString(lineStart,built.Length-lineStart);
+                state=MarkdownLivePreview.StepPastedBlock(segments,i,emitted,verbatimCount,state,out unusedOpened);
+            }
         }
         return built.ToString();
     }
@@ -1258,8 +1571,10 @@ public partial class MainWindow {
         if(source==null||source.Document==null||source.SelectionLength<=0)return "";
         if(MultiRowRectangle())return ReadableRectangleText();
         int start=source.SelectionStart,length=source.SelectionLength;
-        if(PlainText||length>MarkdownClipboard.MaxCopyChars)return source.Document.GetText(start,length);
-        bool extendPrefix=LivePreviewAttached&&!MarkdownPlainText.IsBlockCodeAt(source.Document,start);
+        if(PlainText||!LivePreviewAttached||length>MarkdownClipboard.MaxCopyChars)return source.Document.GetText(start,length);
+        return ReadableRangeText(start,length,!MarkdownPlainText.IsBlockCodeAt(source.Document,start));
+    }
+    string ReadableRangeText(int start,int length,bool extendPrefix){
         return MarkdownPlainText.ConvertSelection(source.Document,start,length,extendPrefix,T("[이미지: "));
     }
     internal bool MultiRowRectangle(){
@@ -1294,7 +1609,11 @@ public partial class MainWindow {
     void SourceStructuralKeys(object sender,System.Windows.Input.KeyEventArgs e){
         if(e.Handled||source==null||source.ImeComposing||!Object.ReferenceEquals(sender,source.TextArea))return;
         var modifiers=CommandModifiers();CommandResult result=null;
-        if(e.Key==System.Windows.Input.Key.Tab&&(modifiers==System.Windows.Input.ModifierKeys.None||modifiers==System.Windows.Input.ModifierKeys.Shift)&&TabRectangle(modifiers==System.Windows.Input.ModifierKeys.Shift)){e.Handled=true;return;}
+        bool tabKey=e.Key==System.Windows.Input.Key.Tab&&(modifiers==System.Windows.Input.ModifierKeys.None||modifiers==System.Windows.Input.ModifierKeys.Shift);
+        if(tabKey){
+            source.BreakTypingRun();
+            if(TabRectangle(modifiers==System.Windows.Input.ModifierKeys.Shift)){e.Handled=true;return;}
+        }
         if(!LiveFormat)return;
         bool back=e.Key==System.Windows.Input.Key.Back&&(modifiers==System.Windows.Input.ModifierKeys.None||modifiers==System.Windows.Input.ModifierKeys.Shift);
         bool delete=e.Key==System.Windows.Input.Key.Delete&&modifiers==System.Windows.Input.ModifierKeys.None;
@@ -1302,7 +1621,7 @@ public partial class MainWindow {
         bool wordBack=e.Key==System.Windows.Input.Key.Back&&modifiers==System.Windows.Input.ModifierKeys.Control;
         bool wordDelete=e.Key==System.Windows.Input.Key.Delete&&modifiers==System.Windows.Input.ModifierKeys.Control;
         if((enter||back||delete||wordBack||wordDelete)&&MultiRowRectangle()){
-            if(source.RefusesRectangleEdit()){e.Handled=true;return;}
+            if(source.RefusesRectangleEdit()){source.BreakTypingRun();e.Handled=true;return;}
             if(enter||!LivePreviewAttached)return;
         }
         if(enter||back||delete||wordBack||wordDelete)RectangleSelectionHelper.LinearizeSingleRow(source.TextArea);
@@ -1314,7 +1633,7 @@ public partial class MainWindow {
             return;
         }
         if(enter)result=SourceEnter();
-        else if(e.Key==System.Windows.Input.Key.Tab&&(modifiers==System.Windows.Input.ModifierKeys.None||modifiers==System.Windows.Input.ModifierKeys.Shift))result=SourceTab(modifiers==System.Windows.Input.ModifierKeys.Shift);
+        else if(tabKey)result=SourceTab(modifiers==System.Windows.Input.ModifierKeys.Shift);
         else if(back&&source.SelectionLength==0)result=SourceBackspace();
         else if(delete&&source.SelectionLength==0)result=PlanSourceDelete(source.Document,source.CaretIndex,null);
         if(result==null)return;
@@ -1325,6 +1644,7 @@ public partial class MainWindow {
     // AvalonEdit Select flattens rectangles and moves a backward selection's caret to its end.
     void CommitKeyResult(CommandResult result,bool caretTyping){
         if(result.Edits.Count>0){ApplyCommandResultCore(result,-1,0,caretTyping:caretTyping);return;}
+        source.BreakTypingRun();
         if(result.SelectionStart==source.SelectionStart&&result.SelectionLength==source.SelectionLength)return;
         source.Select(result.SelectionStart,result.SelectionLength);
     }
@@ -1338,6 +1658,7 @@ public partial class MainWindow {
         var document=source.Document;
         int start=source.SelectionStart,end=start+source.SelectionLength;
         if(LivePreviewAttached){
+            if(!livePreview.ResolveEditThrough(end))return KeepSelection();
             CommandResult delimiter=DelimiterRowSelectionEnter();
             if(delimiter!=null)return delimiter;
             if(end>start){
@@ -1364,7 +1685,9 @@ public partial class MainWindow {
                 if(inline!=null)return inline;
             }
         }
-        return MarkdownStructuralInput.Enter(document,start,end-start,keyEnter,true,documentNewline);
+        CommandResult structural=MarkdownStructuralInput.Enter(document,start,end-start,keyEnter,true,documentNewline);
+        if(!LivePreviewAttached||end<=start||structural==null)return structural;
+        return livePreview.BalanceStructuralSelection(structural,start,end,true);
     }
     internal static CommandResult EnterAtProtectedBoundary(TextDocument document,int start,bool keyEnter,string selectedNewline){
         CommandResult result=MarkdownStructuralInput.Enter(document,start,0,keyEnter,true,selectedNewline);
@@ -1395,7 +1718,7 @@ public partial class MainWindow {
         int offset=Math.Max(0,Math.Min(source.CaretIndex,document.TextLength));
         var line=document.GetLineByOffset(offset);
         var info=livePreview.Info(line);
-        if(info==null||info.Code||info.Table||info.Delimiter||info.SetextUnderline>0)return null;
+        if(info==null||!info.StateKnown||info.Code||info.Table||info.Delimiter||info.SetextUnderline>0)return null;
         if(info.Text==null||info.Text.Length!=line.Length)return null;
         int relative=offset-line.Offset;
         if(livePreview.Options!=null&&!livePreview.Options.HideMarkers&&InsideMarkerRun(info,relative))return null;
@@ -1416,7 +1739,7 @@ public partial class MainWindow {
         }
         string leftSpace=info.Text.Substring(left,relative-left),rightSpace="";
         int editOffset=line.Offset+left,editLength=right-left;
-        CommandResult inherited=MarkdownStructuralInput.Enter(document,offset,0,keyEnter,false,documentNewline);
+        CommandResult inherited=MarkdownStructuralInput.Enter(document,offset,0,keyEnter,false,documentNewline,line.Offset+right);
         if(!splitPairs&&inherited!=null){
             bool insertion=false;
             for(int i=0;i<inherited.Edits.Count;i++)if(inherited.Edits[i].Offset==offset&&inherited.Edits[i].Length==0)insertion=true;
@@ -1532,26 +1855,40 @@ public partial class MainWindow {
         var edits=RectangleSelectionHelper.PlanTabEdits(area,slices,shift,out zeroWidth);
         if(edits.Count==0)return true;
         var start=box.StartPosition;var end=box.EndPosition;
+        double leftX=zeroWidth?RectangleSelectionHelper.RectangleLeftX(area,box):Double.NaN;
         int first=RectangleSelectionHelper.MapTabCorner(edits,document.GetOffset(start.Location));
         int last=RectangleSelectionHelper.MapTabCorner(edits,document.GetOffset(end.Location));
-        int firstPad=zeroWidth&&!shift?0:TabCornerVirtualSpace(area,start);
-        int lastPad=zeroWidth&&!shift?0:TabCornerVirtualSpace(area,end);
+        double firstPad=zeroWidth&&!shift?0:TabCornerVirtualSpace(area,start);
+        double lastPad=zeroWidth&&!shift?0:TabCornerVirtualSpace(area,end);
+        var references=RectangleSelectionHelper.CaptureRowReferences(area,box);
         if(!RectangleSelectionHelper.ApplyEdits(owner,edits,delegate{
+            if(zeroWidth){
+                var rebuilt=RectangleSelectionHelper.BuildZeroWidthAfterTab(area,edits,slices,references,start.Line,end.Line,leftX);
+                RectangleSelectionHelper.AssignBox(area,rebuilt);
+                area.Caret.Position=rebuilt.EndPosition;
+                return;
+            }
             var newStart=TabCornerPosition(area,first,firstPad);
             var newEnd=TabCornerPosition(area,last,lastPad);
-            area.Selection=new RectangleSelection(area,newStart,newEnd);
-            area.Caret.Position=newEnd;
+            var mapped=RectangleSelectionHelper.MapRowReferences(area,edits,slices,references);
+            var box2=RectangleSelectionHelper.BuildAnchoredRectangle(area,newStart.Line,newEnd.Line,
+                RectangleSelectionHelper.CornerX(area.TextView,newStart),RectangleSelectionHelper.CornerX(area.TextView,newEnd),mapped);
+            RectangleSelectionHelper.AssignBox(area,box2);
+            area.Caret.Position=box2.EndPosition;
         },gate:LivePreviewAttached))ShowRectangleRefusalNotice();
         return true;
     }
-    static int TabCornerVirtualSpace(TextArea area,TextViewPosition corner){
-        return RectangleSelectionHelper.VirtualSpacePadding(area,area.Document.GetOffset(corner.Location),corner.VisualColumn);
+    static double TabCornerVirtualSpace(TextArea area,TextViewPosition corner){
+        var line=area.Document.GetLineByNumber(corner.Line);
+        if(area.Document.GetOffset(corner.Location)!=line.EndOffset)return 0;
+        var edge=new TextViewPosition(area.Document.GetLocation(line.EndOffset));
+        return Math.Max(0,RectangleSelectionHelper.CornerX(area.TextView,corner)-RectangleSelectionHelper.CornerX(area.TextView,edge));
     }
-    static TextViewPosition TabCornerPosition(TextArea area,int at,int padding){
-        var location=area.Document.GetLocation(at);
-        if(padding<=0)return new TextViewPosition(location);
-        var visual=area.TextView.GetOrConstructVisualLine(area.Document.GetLineByNumber(location.Line));
-        return new TextViewPosition(location,RectangleSelectionHelper.ContentVisualLength(visual)+padding);
+    static TextViewPosition TabCornerPosition(TextArea area,int at,double padding){
+        var position=new TextViewPosition(area.Document.GetLocation(at));
+        if(padding<=0)return position;
+        double x=RectangleSelectionHelper.CornerX(area.TextView,position)+padding;
+        return RectangleSelectionHelper.CornerPositionAtX(area.TextView,area.Document.GetLineByOffset(at),x);
     }
     void SourceTabExecuted(object sender,System.Windows.Input.ExecutedRoutedEventArgs e){
         if(e.Handled||source==null||!Object.ReferenceEquals(sender,source.TextArea))return;
@@ -1571,10 +1908,10 @@ public partial class MainWindow {
 #endif
     CommandResult SourceBackspace(){
         return MarkdownStructuralInput.Backspace(source.Document,source.CaretIndex,false)
-            ?? MarkdownStructuralInput.JoinOrdered(source.Document,source.CaretIndex,true);
+            ?? MarkdownStructuralInput.JoinOrdered(source.Document,source.CaretIndex,true,LivePreviewAttached&&hideMarkers);
     }
     internal static CommandResult PlanSourceDelete(TextDocument document,int caret,MarkdownLivePreview.Session session){
-        return MarkdownStructuralInput.JoinOrdered(document,caret,false);
+        return MarkdownStructuralInput.JoinOrdered(document,caret,false,session!=null&&session.Options.HideMarkers);
     }
     CommandResult KeepSelection(){
         CommandResult kept=new CommandResult();
@@ -1586,13 +1923,21 @@ public partial class MainWindow {
         // AvalonEdit can omit the first rectangle row from HTML and builds it before exposing drag status.
         if(e.Format==System.Windows.DataFormats.Html&&(LivePreviewAttached||MultiRowRectangle()))e.CancelCommand();
     }
-    void CopyRectanglePayload(System.Windows.IDataObject data,RectangleSelection rectangle,bool drag,int length){
+    bool CopyRectanglePayload(System.Windows.IDataObject data,RectangleSelection rectangle,bool drag,int length){
         string markdown=RectangleSelectionHelper.BuildRectangleText(rectangle,source.Document);
         RectangleSelectionHelper.WriteRectangleDataObject(data,markdown,true);
-        if(drag||length>MarkdownClipboard.MaxCopyChars)return;
+        if(drag||length>MarkdownClipboard.MaxCopyChars)return true;
         string readable=MarkdownClipboard.CanonicalNewlines(ReadableRectangleText());
         MarkdownClipboard.PayloadKind kind=PlainText?MarkdownClipboard.PayloadKind.Literal:MarkdownClipboard.PayloadKind.InlineMarkdown;
-        MarkdownClipboard.Set(data,markdown,kind.WithPlainText(readable));
+        return MarkdownClipboard.Set(data,markdown,kind.WithPlainText(readable));
+    }
+    void SourceCopyToClipboard(object sender,System.Windows.DataObjectCopyingEventArgs e){
+        if(e.CommandCancelled||source==null||!Object.ReferenceEquals(sender,source.TextArea))return;
+        SourceCopying(sender,e);
+        if(e.IsDragDrop||e.CommandCancelled)return;
+        e.CancelCommand();
+        var data=e.DataObject as System.Windows.DataObject;
+        if(data==null||!ClipboardRetry.TrySetDataObject(data))ShowStatusNotice(T("클립보드를 열 수 없습니다. 잠시 후 다시 복사하세요."));
     }
     void SourceCopying(object sender,System.Windows.DataObjectCopyingEventArgs e){
         if(source==null||source.Document==null||!Object.ReferenceEquals(sender,source.TextArea))return;
@@ -1600,7 +1945,7 @@ public partial class MainWindow {
         if(rectangle){
             var box=(RectangleSelection)source.TextArea.Selection;
             int size=box.Length;
-            if(size>0){CopyRectanglePayload(e.DataObject,box,e.IsDragDrop,size);return;}
+            if(size>0){if(!CopyRectanglePayload(e.DataObject,box,e.IsDragDrop,size))e.CancelCommand();return;}
         }
         if(e.IsDragDrop)return;
         int start=source.SelectionStart,length=rectangle?0:source.SelectionLength;
@@ -1617,15 +1962,14 @@ public partial class MainWindow {
         markdown=MarkdownClipboard.CanonicalNewlines(markdown);
         List<MarkdownPlainText.SelectionSegment> segments=PlainText?null:MarkdownPlainText.ClassifySelection(source.Document,start,length,extendPrefix);
         string imageLabel=T("[이미지: ");
-        var documentLinks=PlainText?null:MarkdownLivePreview.CopyReferenceDestinations(source.Document,segments);
-        string plainRendered=PlainText?markdown:MarkdownPlainText.ConvertSegments(segments,imageLabel,documentLinks);
-        MarkdownClipboard.PayloadKind payloadKind=MarkdownPlainText.SelectionPayloadKind(segments,PlainText,markdown)
-            .WithStartsWithList(startsWithList).WithPlainText(plainRendered);
-        MarkdownClipboard.Set(e.DataObject,markdown,payloadKind);
+        MarkdownClipboard.PayloadKind payloadKind=MarkdownPlainText.SelectionPayloadKind(segments,PlainText,markdown);
+        string plainRendered=!LivePreviewAttached||PlainText||payloadKind==MarkdownClipboard.PayloadKind.Literal
+            ?markdown:ReadableRangeText(start,length,extendPrefix);
+        if(!MarkdownClipboard.Set(e.DataObject,markdown,payloadKind.WithStartsWithList(startsWithList).WithPlainText(plainRendered))){e.CancelCommand();return;}
         string unicode=markdown.Replace("\n","\r\n");
-        e.DataObject.SetData(System.Windows.DataFormats.UnicodeText,unicode);
-        e.DataObject.SetData(System.Windows.DataFormats.Text,unicode);
+        MarkdownClipboard.SetTextFormats(e.DataObject,unicode);
         if(!LivePreviewAttached)return;
+        var documentLinks=MarkdownLivePreview.CopyReferenceDestinations(source.Document,segments);
         try{
             System.Windows.Documents.FlowDocument document=Markdown.ParseSegmentsForRichCopy(
                 segments,fontSize,family,Brushes.Black,false,DocumentAssetBasePath(),imageLabel,documentLinks);
@@ -1645,6 +1989,9 @@ public partial class MainWindow {
             return;
         }
         RectangleSelectionHelper.LinearizeSingleRow(source.TextArea);
+        if(LivePreviewAttached&&!livePreview.ResolveEditThrough(source.SelectionStart+source.SelectionLength)){
+            e.Handled=true;source.EndTypingRun();return;
+        }
         if(TypingStyleArmed){
             if(!EndsTypingStyle(e.Text)){if(WrapTypingStyle(e.Text)){e.Handled=true;return;}}
             else ClearTypingStyle();
@@ -1679,22 +2026,22 @@ public partial class MainWindow {
         int moveAt;
         bool boxDrop=dropped!=null&&dropped.GetDataPresent(RectangleSelection.RectangularSelectionDataType,false);
         if(InternalMoveTarget(e,out moveAt)){
-            var box=boxDrop?source.TextArea.Selection as RectangleSelection:null;
-            if(box!=null&&MultiRowRectangle()){
-                bool moved=MoveRectangleTo(box,moveAt);
+            e.Effects=System.Windows.DragDropEffects.None;e.Handled=true;
+            try{
+                if(moveAt<0)return;
+                RectangleSelectionHelper.LinearizeSingleRow(source.TextArea);
+                var box=source.TextArea.Selection as RectangleSelection;
+                bool moved;
+                if(box!=null)moved=boxDrop&&MoveRectangleTo(box,moveAt);
+                else{
+                    if(LivePreviewAttached&&livePreview!=null)moveAt=livePreview.SnapInsertOffset(moveAt);
+                    moved=MoveSelectionTo(moveAt);
+                }
+                if(moved)e.Effects=System.Windows.DragDropEffects.Copy;
+            }finally{
                 source.ClearDragSource();
-                e.Effects=moved?System.Windows.DragDropEffects.Copy:System.Windows.DragDropEffects.None;
-                e.Handled=true;return;
             }
-            int dragStart=source.DragSourceStart,dragLength=source.DragSourceLength;
-            if(LivePreviewAttached&&livePreview!=null){
-                int widenedStart,widenedEnd;
-                if(livePreview.WidenMoveRange(dragStart,dragLength,out widenedStart,out widenedEnd)){dragStart=widenedStart;dragLength=widenedEnd-widenedStart;}
-                moveAt=livePreview.SnapInsertOffset(moveAt);
-            }
-            if(moveAt>=dragStart&&moveAt<=dragStart+dragLength){source.ClearDragSource();e.Effects=System.Windows.DragDropEffects.None;e.Handled=true;return;}
-            if(MoveSelectionTo(moveAt)){e.Effects=System.Windows.DragDropEffects.Copy;e.Handled=true;return;}
-            if(DropOnTableRow(moveAt)){source.ClearDragSource();e.Effects=System.Windows.DragDropEffects.None;e.Handled=true;return;}
+            return;
         }
         if(!LiveFormat||!LivePreviewAttached)return;
         var data=e.Data;
@@ -1736,24 +2083,17 @@ public partial class MainWindow {
         });
         return true;
     }
-    bool DropOnTableRow(int at){
-        if(!LivePreviewAttached||livePreview==null||source==null||source.Document==null)return false;
-        var document=source.Document;
-        at=Math.Max(0,Math.Min(at,document.TextLength));
-        var info=livePreview.Info(document.GetLineByOffset(at));
-        return info!=null&&info.Table;
-    }
     bool InternalMoveTarget(System.Windows.DragEventArgs e,out int at){
         at=-1;
-        if(source==null||!CodeMode||!editing||documentOperationBusy)return false;
-        if(!source.DragSourceActive())return false;
+        if(source==null||String.IsNullOrEmpty(source.DragSourceToken))return false;
         System.Windows.IDataObject data=e.Data;
-        if(data==null||!data.GetDataPresent(System.Windows.DataFormats.UnicodeText))return false;
+        if(data==null)return false;
         if((e.AllowedEffects&System.Windows.DragDropEffects.Move)!=System.Windows.DragDropEffects.Move)return false;
         if((e.KeyStates&System.Windows.DragDropKeyStates.ControlKey)!=0)return false;
         string token=data.GetData(SourceEditor.DragTokenFormat) as string;
         if(String.IsNullOrEmpty(token)||!String.Equals(token,source.DragSourceToken,StringComparison.Ordinal))return false;
-        if(!DragTextMatches(data))return false;
+        if(!CodeMode||!editing||documentOperationBusy||!source.DragSourceActive()||
+            !data.GetDataPresent(System.Windows.DataFormats.UnicodeText)||!DragTextMatches(data))return true;
         var view=source.TextArea.TextView;
         var hit=view.GetPositionFloor(e.GetPosition(view)+view.ScrollOffset);
         if(!hit.HasValue){
@@ -1796,20 +2136,23 @@ public partial class MainWindow {
     }
     internal bool MoveSelectionTo(int at){
         if(source==null||!CodeMode||!editing||documentOperationBusy)return false;
-        if(source.TextArea.Selection is ICSharpCode.AvalonEdit.Editing.RectangleSelection)return false;
         if(!source.DragSourceActive())return false;
         var document=source.Document;
         int start=source.DragSourceStart,length=source.DragSourceLength;
         if(start<0||length<=0||start+length>document.TextLength)return false;
         if(at<0||at>document.TextLength)return false;
+        RectangleSelectionHelper.LinearizeSingleRow(source.TextArea);
+        if(source.TextArea.Selection is RectangleSelection)return false;
         if(LivePreviewAttached&&livePreview!=null){
+            if(!livePreview.ResolveEditThrough(Math.Max(at,start+length)))return false;
+            int widenedStart,widenedEnd;
+            if(livePreview.WidenMoveRange(start,length,out widenedStart,out widenedEnd)){start=widenedStart;length=widenedEnd-widenedStart;}
+            if(at>=start&&at<=start+length)return false;
             int cellDrop;List<MarkdownLivePreview.Cell> destinationCells;
             if(TableDropCells(at,out cellDrop,out destinationCells)){
                 if(destinationCells==null||destinationCells.Count==0){source.ClearDragSource();return true;}
                 at=cellDrop;
             }
-            int widenedStart,widenedEnd;
-            if(livePreview.WidenMoveRange(start,length,out widenedStart,out widenedEnd)){start=widenedStart;length=widenedEnd-widenedStart;}
             return MoveSelectionThroughOwners(start,length,at);
         }
         if(at>=start&&at<=start+length)return false;
@@ -1852,8 +2195,7 @@ public partial class MainWindow {
             string raw=MarkdownClipboard.CanonicalNewlines(document.GetText(from,count));
             if(data.GetDataPresent(MarkdownClipboard.Format))data.SetData(MarkdownClipboard.Format,raw);
             string value=raw.Replace("\n","\r\n");
-            data.SetData(System.Windows.DataFormats.UnicodeText,value);
-            data.SetData(System.Windows.DataFormats.Text,value);
+            MarkdownClipboard.SetTextFormats(data,value);
             payload=data;return true;
         };
         Func<bool> previousCopy=session.HostCutCopy;
@@ -1888,7 +2230,10 @@ public partial class MainWindow {
                     source.Select(beforeStart,beforeLength);source.CaretIndex=beforeCaret;
                 }
                 else if(movedEnd>movedStart&&movedEnd<=document.TextLength)source.Select(movedStart,movedEnd-movedStart);
-            }finally{document.EndUpdate();source.ClearDragSource();}
+            }finally{
+                document.EndUpdate();source.ClearDragSource();
+                if(!committed){SyncCleanFromSource();UpdateUndoRedoTools();}
+            }
         }
         return true;
     }
@@ -1942,7 +2287,12 @@ public partial class MainWindow {
         var ruleLine=source.Document.GetLineByOffset(source.CaretIndex);
         var ruleInfo=LivePreviewAttached&&livePreview!=null?livePreview.Info(ruleLine):null;
         Active(ruleButton,ruleInfo!=null?ruleInfo.Rule:MarkdownCommands.IsDrawnRuleLine(source.Document,ruleLine,MarkdownLivePreview.KeystrokeBlockScanLimit));
-        if(!LivePreviewAttached){UpdateTableTools();return true;}
+        if(!LivePreviewAttached){
+            Active(listButton,false);Active(taskButton,false);Active(quoteButton,false);Active(blockButton,false);
+            boldButton.Tag=italicButton.Tag=strikeButton.Tag=markButton.Tag=codeButton.Tag=headingButton.Tag=null;
+            if(liveHeadingLevel!=0){liveHeadingLevel=0;UpdateHeadingCaption();}
+            UpdateTableTools();return true;
+        }
         bool listed=ruleInfo!=null&&ruleInfo.ListEnd>ruleInfo.ListStart;
         bool tasked=listed&&ruleInfo.List!=null&&ruleInfo.List.Task;
         Active(listButton,listed&&!tasked);
@@ -1985,7 +2335,7 @@ public partial class MainWindow {
     bool tableBlockGated;
     Button[] tableBlockButtons;
     Button[] TableBlockButtons(){
-        if(tableBlockButtons==null)tableBlockButtons=new Button[]{headingButton,listButton,taskButton,quoteButton,ruleButton,blockButton};
+        if(tableBlockButtons==null)tableBlockButtons=new Button[]{headingButton,headingChevron,listButton,listChevron,taskButton,quoteButton,ruleButton,blockButton};
         return tableBlockButtons;
     }
     void UpdateTableCommandAvailability(){
@@ -2049,6 +2399,9 @@ public partial class MainWindow {
         int first,last;
         return MarkdownTableCommands.FindTable(document,offset,out first,out last);
     }
+    static bool CaretInCodeSpan(string text,int caret){
+        return MarkdownLivePreview.IsInCodeSpan(text,caret)||(caret>0&&MarkdownLivePreview.IsInCodeSpan(text,caret-1));
+    }
     CommandResult InlineCodeInCell(TextDocument document,int selectionStart,int selectionLength){
         List<MarkdownLivePreview.Cell> cells=SourceRowCells(selectionStart);
         if(cells==null||cells.Count==0)return null;
@@ -2056,6 +2409,8 @@ public partial class MainWindow {
         int from=selectionStart-line.Offset;
         if(selectionLength==0){
             foreach(MarkdownLivePreview.Cell cell in cells)if(from>=cell.Start&&from<=cell.End){
+                if(CaretInCodeSpan(document.GetText(line.Offset+cell.Start,cell.End-cell.Start),from-cell.Start))
+                    return MarkdownCommands.ToggleInline(document,selectionStart,0,"`");
                 return new CommandResult {TypingOpen="`",TypingClose="`",TypingMarker="`",SelectionStart=selectionStart,SelectionLength=0};
             }
             return null;
@@ -2151,6 +2506,7 @@ public partial class MainWindow {
     bool LiveLink(){
         if(!LiveFormat)return false;
         if(LinkRejectsSelection())return true;
+        CommitCompositionForKeyboardCommand();
         LivePromptTarget initial=CaptureLivePromptTarget();
         RunAfterCompositionOrNow(delegate{
             if(!IsLivePromptTargetCurrent(initial,false))return;
@@ -2171,6 +2527,7 @@ public partial class MainWindow {
     }
     bool LiveImage(){
         if(!LiveFormat)return false;
+        CommitCompositionForKeyboardCommand();
         LivePromptTarget initial=CaptureLivePromptTarget();
         RunAfterCompositionOrNow(delegate{
             if(!IsLivePromptTargetCurrent(initial,false))return;
@@ -2199,32 +2556,19 @@ public partial class MainWindow {
             string[] present=MarkdownCommands.ExistingImageFiles(files);
             if(present.Length==0)return false;
             if(PlainText){ShowImageTxtNotice();return true;}
+            if(DocumentActionBlocked){ShowImageBusyNotice();return true;}
             if(source==null||source.Visibility!=System.Windows.Visibility.Visible){ShowImageTxtNotice();return true;}
-            if(documentOperationBusy){ShowImageBusyNotice();return true;}
             var view=source.TextArea.TextView;
-            var hit=view.GetPositionFloor(point+view.ScrollOffset);
-            int at=hit.HasValue?source.Document.GetOffset(hit.Value.Location):source.Document.TextLength;
-            if(!editing){
-                Toggle();
-                if(!editing){ShowImageTxtNotice();return true;}
+            var document=source.Document;
+            int at=document.TextLength;
+            if(view.VisualLinesValid){
+                var hit=view.GetPositionFloor(point+view.ScrollOffset);
+                if(hit.HasValue)at=document.GetOffset(hit.Value.Location);
             }
-            if(documentOperationBusy){ShowImageBusyNotice();return true;}
-            present=ImageFilesForInsert(present);
-            var references=new List<string>();
-            var alts=new List<string>();
-            foreach(string file in present){references.Add(ImageLinkReference(file));alts.Add(Path.GetFileNameWithoutExtension(file));}
-            var owner=source;var document=owner.Document;
-            try{
-                owner.RunAfterComposition(delegate{
-                    if(!Object.ReferenceEquals(owner,source)||!Object.ReferenceEquals(document,source.Document))return;
-                    try{
-                        FlushDocumentChanges();
-                        int offset=Math.Max(0,Math.Min(at,source.Document.TextLength));
-                        CommandResult result=MarkdownCommands.InsertImages(source.Document,offset,references,alts,documentNewline);
-                        if(result!=null){ApplyCommandResult(result);source.Focus();}
-                    }catch(Exception ex){ReportCommandFailure(ex);}
-                });
-            }catch(Exception ex){ReportCommandFailure(ex);return false;}
+            TextAnchor anchor=document.CreateAnchor(Math.Max(0,Math.Min(at,document.TextLength)));
+            anchor.MovementType=AnchorMovementType.AfterInsertion;
+            anchor.SurviveDeletion=true;
+            AcceptDroppedImageFiles(present,anchor);
             return true;
         }catch(Exception ex){ReportCommandFailure(ex);return false;}
     }
@@ -2264,11 +2608,10 @@ public partial class MainWindow {
         }
         var copyArgs=new System.Windows.DataObjectCopyingEventArgs(data,false);
         SourceCopying(area,copyArgs);
-        if(copyArgs.CommandCancelled)return true;
-        if(!data.GetDataPresent(System.Windows.DataFormats.UnicodeText)){
+        if(copyArgs.CommandCancelled)return false;
+        if(!data.GetDataPresent(System.Windows.DataFormats.UnicodeText,false)){
             string whole=MarkdownClipboard.CanonicalNewlines(source.Document.GetText(start,length)).Replace("\n","\r\n");
-            data.SetData(System.Windows.DataFormats.UnicodeText,whole);
-            data.SetData(System.Windows.DataFormats.Text,whole);
+            MarkdownClipboard.SetTextFormats(data,whole);
         }
 #if PROBES
         Func<System.Windows.DataObject,bool> writer=CutClipboardWriterHook;
@@ -2279,8 +2622,7 @@ public partial class MainWindow {
         Action<System.Windows.DataObject> hook=LiveTableCutHook;
         if(hook!=null){hook(data);return true;}
 #endif
-        System.Windows.DataObject cut=data;
-        if(!ClipboardRetry.Try(delegate{System.Windows.Clipboard.SetDataObject(cut,true);})){
+        if(!ClipboardRetry.TrySetDataObject(data)){
             ShowStatusNotice(T("클립보드를 열 수 없습니다. 잠시 후 다시 복사하세요."));
             return false;
         }
@@ -2314,21 +2656,12 @@ public partial class MainWindow {
         CutSelectionText();
     }
     void CutRectangle(){
-        if(source.TextArea.Selection.Length<=0)return;
+        var box=source.TextArea.Selection as RectangleSelection;
+        if(box==null||box.Length<=0)return;
         if(LiveFormat&&source.RefusesRectangleEdit())return;
-        var session=source.RectangleEditSession;
-        if(session!=null){
-            var edits=new List<SourceEdit>();
-            var area=source.TextArea;
-            foreach(var row in area.Selection.Segments)
-                foreach(var part in area.ReadOnlySectionProvider.GetDeletableSegments(row))
-                    if(part.Length>0)edits.Add(new SourceEdit(part.Offset,part.Length,string.Empty));
-            if(session.StructureGate(edits))return;
-        }
+        if(!RectangleSelectionHelper.ApplyTextEdit(source,box,string.Empty,false,false,selectionOnly:true,dryRun:true)){ShowRectangleRefusalNotice();return;}
         if(!TryCopySelectionForCut())return;
-        source.EndTypingRun();
-        source.TextArea.Selection.ReplaceSelectionWithText(string.Empty);
-        source.TextArea.Caret.BringCaretToView();
+        if(!RectangleSelectionHelper.ApplyTextEdit(source,box,string.Empty,false,false,selectionOnly:true))ShowRectangleRefusalNotice();
     }
     void CutSelectionText(){
         var area=source.TextArea;

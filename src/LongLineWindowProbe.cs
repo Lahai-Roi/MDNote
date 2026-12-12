@@ -581,12 +581,12 @@ internal static class LongLineWindowProbe {
             int at = first.Offset + 1000;
             SetCaret(editor, at);
             Pump(editor);
-            // Scroll far right so both windows have to move away from their initial placement.
+            // Scroll within both lines' shared span (up to 35% of 40K = 14K < 20K) so both windows move and show real text.
             VisualLine full = view.GetOrConstructVisualLine(first);
             double width = full.TextLines.Count == 0 ? 1000 : full.TextLines[0].WidthIncludingTrailingWhitespace;
             int before = session.HorizontalRebuilds;
             for (int pass = 0; pass < 3; pass++) {
-                editor.ScrollToHorizontalOffset(width * (0.45 + 0.15 * pass));
+                editor.ScrollToHorizontalOffset(width * (0.15 + 0.10 * pass));
                 Pump(editor);
             }
             int settled = session.HorizontalRebuilds;
@@ -602,11 +602,20 @@ internal static class LongLineWindowProbe {
             // Both long lines must show real text where the viewport actually is, not a fold.
             bool firstShown = LineShowsRealTextAtViewport(editor, first);
             bool secondShown = LineShowsRealTextAtViewport(editor, second);
+            // Scrolling past the shorter 20K line (to 75% of 40K = 30K) must keep the longer line real without hijacking HorizontalOffset back.
+            double farTarget = width * 0.75;
+            editor.ScrollToHorizontalOffset(farTarget);
+            Pump(editor);
+            for (int pass = 0; pass < 3; pass++) Pump(editor);
+            double farActual = ((System.Windows.Controls.Primitives.IScrollInfo)view).HorizontalOffset;
+            bool farFirstShown = LineShowsRealTextAtViewport(editor, first);
+            bool noScrollHijack = farActual >= farTarget * 0.85 && farFirstShown;
             Check(report, ref failures, "h two long lines settle",
-                visible && bothWindows && firstShown && secondShown && afterSettle == 0 && rebuilds <= 24,
+                visible && bothWindows && firstShown && secondShown && noScrollHijack && afterSettle == 0 && rebuilds <= 24,
                 "rebuilds=" + rebuilds + "/24, after_settle=" + afterSettle + ", visible=" + visible
                 + ", windows=" + firstStart + ".." + firstEnd + " / " + secondStart + ".." + secondEnd
-                + ", first_shows_real=" + firstShown + ", second_shows_real=" + secondShown);
+                + ", first_shows_real=" + firstShown + ", second_shows_real=" + secondShown
+                + ", far_offset=" + farActual.ToString("F0") + "/" + farTarget.ToString("F0") + ", far_first=" + farFirstShown);
         } catch (Exception ex) {
             failures++;
             report.AppendLine("FAIL exception horizontal two lines " + ex);

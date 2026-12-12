@@ -14,6 +14,7 @@ internal sealed class SvgTheme {
 }
 static class SvgToWpf {
     internal const int MaxElements = 5000;
+    const int MaxDepth = 64;
 #if PROBES
     internal static int DiagLastElements, DiagLastSkipped;
 #endif
@@ -49,15 +50,18 @@ static class SvgToWpf {
             bool hasViewBox = ParseViewBox(Attr(root, "viewBox"), out vbX, out vbY, out vbW, out vbH);
             double rootW = Num(Attr(root, "width"), double.NaN);
             double rootH = Num(Attr(root, "height"), double.NaN);
-            if (double.IsNaN(rootW) || rootW <= 0) rootW = hasViewBox ? vbW : 0;
-            if (double.IsNaN(rootH) || rootH <= 0) rootH = hasViewBox ? vbH : 0;
-            if (rootW <= 0 || rootH <= 0) { error = "no size"; return null; }
+            if (!IsFinitePositive(rootW)) rootW = hasViewBox && IsFinitePositive(vbW) ? vbW : 0;
+            if (!IsFinitePositive(rootH)) rootH = hasViewBox && IsFinitePositive(vbH) ? vbH : 0;
+            if (!IsFinitePositive(rootW) || !IsFinitePositive(rootH)) { error = "no size"; return null; }
             DrawingGroup drawing = new DrawingGroup();
             drawing.Opacity = ElementOpacity(root, ctx);
-            double scaleX = vbW > 0 ? rootW / vbW : 1;
-            double scaleY = vbH > 0 ? rootH / vbH : 1;
+            double scaleX = IsFinitePositive(vbW) ? rootW / vbW : 1;
+            double scaleY = IsFinitePositive(vbH) ? rootH / vbH : 1;
+            if (!IsFinitePositive(scaleX)) scaleX = 1;
+            if (!IsFinitePositive(scaleY)) scaleY = 1;
             if (hasViewBox && (vbX != 0 || vbY != 0 || scaleX != 1 || scaleY != 1)) {
                 Matrix fit = new Matrix(scaleX, 0, 0, scaleY, -vbX * scaleX, -vbY * scaleY);
+                if (!IsFinite(fit.OffsetX) || !IsFinite(fit.OffsetY)) { error = "bad viewBox"; return null; }
                 drawing.Transform = Frozen(new MatrixTransform(fit));
             }
             WalkChildren(root, rootStyle, drawing, ctx, 0);
@@ -90,7 +94,7 @@ static class SvgToWpf {
         settings.XmlResolver = null;
         settings.CheckCharacters = false;
         XmlDocument doc = new XmlDocument();
-        doc.PreserveWhitespace = false;
+        doc.PreserveWhitespace = true;
         using (XmlReader reader = XmlReader.Create(new StringReader(svg), settings)) doc.Load(reader);
         return doc;
     }
@@ -110,9 +114,12 @@ static class SvgToWpf {
         if (value.EndsWith("px", StringComparison.OrdinalIgnoreCase)) value = value.Substring(0, value.Length - 2).Trim();
         if (value.Length == 0 || value.EndsWith("%", StringComparison.OrdinalIgnoreCase)) return fallback;
         double result;
-        if (double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out result)) return result;
+        if (double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out result) && IsFinite(result)) return result;
         return fallback;
     }
+
+    internal static bool IsFinite(double v) { return !double.IsNaN(v) && !double.IsInfinity(v); }
+    internal static bool IsFinitePositive(double v) { return IsFinite(v) && v > 0; }
 
     static List<double> ParseNumbers(string text) {
         List<double> list = new List<double>();
@@ -130,7 +137,7 @@ static class SvgToWpf {
             }
             if (i == start) { i++; continue; }
             double value;
-            if (double.TryParse(text.Substring(start, i - start), NumberStyles.Float, CultureInfo.InvariantCulture, out value)) list.Add(value);
+            if (double.TryParse(text.Substring(start, i - start), NumberStyles.Float, CultureInfo.InvariantCulture, out value) && IsFinite(value)) list.Add(value);
         }
         return list;
     }
@@ -200,10 +207,13 @@ static class SvgToWpf {
         if (!ParseViewBox(Attr(el, "viewBox"), out vbX, out vbY, out vbWidth, out vbHeight)) return Matrix.Identity;
         double width = AttrNum(el, "width", 0);
         double height = AttrNum(el, "height", 0);
-        if (width <= 0 || height <= 0) return Matrix.Identity;
+        if (!IsFinitePositive(width) || !IsFinitePositive(height)) return Matrix.Identity;
         double scaleX = width / vbWidth;
         double scaleY = height / vbHeight;
-        return new Matrix(scaleX, 0, 0, scaleY, AttrNum(el, "x", 0) - vbX * scaleX, AttrNum(el, "y", 0) - vbY * scaleY);
+        double offsetX = AttrNum(el, "x", 0) - vbX * scaleX;
+        double offsetY = AttrNum(el, "y", 0) - vbY * scaleY;
+        if (!IsFinitePositive(scaleX) || !IsFinitePositive(scaleY) || !IsFinite(offsetX) || !IsFinite(offsetY)) return Matrix.Identity;
+        return new Matrix(scaleX, 0, 0, scaleY, offsetX, offsetY);
     }
 
     static string ResolveValue(string raw, Ctx ctx, int depth) {
@@ -287,7 +297,7 @@ static class SvgToWpf {
                 bool percent = part.EndsWith("%", StringComparison.Ordinal);
                 string token = percent ? part.Substring(0, part.Length - 1) : part;
                 double number;
-                if (!double.TryParse(token, NumberStyles.Float, CultureInfo.InvariantCulture, out number)) return false;
+                if (!double.TryParse(token, NumberStyles.Float, CultureInfo.InvariantCulture, out number) || !IsFinite(number)) return false;
                 values.Add(percent ? number * 2.55 : number);
             }
             if (values.Count < 3) return false;
@@ -455,18 +465,15 @@ static class SvgToWpf {
         int sizeIndex = -1;
         double size = double.NaN;
         for (int i = 0; i < tokens.Length; i++) {
-            string token = tokens[i];
-            int slash = token.IndexOf('/');
-            if (slash >= 0) token = token.Substring(0, slash);
-            if (token.EndsWith("px", StringComparison.OrdinalIgnoreCase)) token = token.Substring(0, token.Length - 2);
             double parsed;
-            if (token.Length > 0 && double.TryParse(token, NumberStyles.Float, CultureInfo.InvariantCulture, out parsed)) {
-                sizeIndex = i;
-                size = parsed;
-                break;
-            }
+            bool unit;
+            if (!TryFontSizeToken(tokens[i], out parsed, out unit)) continue;
+            if (!unit && parsed >= 100 && parsed <= 900 && parsed % 100 == 0 && HasFontSizeToken(tokens, i + 1)) continue;
+            sizeIndex = i;
+            size = parsed;
+            break;
         }
-        if (sizeIndex < 0) return;
+        if (sizeIndex < 0 || !IsFinitePositive(size)) return;
         style.FontSize = size;
         StringBuilder family = new StringBuilder();
         for (int i = sizeIndex + 1; i < tokens.Length; i++) {
@@ -479,7 +486,29 @@ static class SvgToWpf {
             if (token == "italic" || token == "oblique") style.Italic = true;
             else if (token == "bold" || token == "bolder") style.Bold = true;
             else if (token == "normal") { style.Bold = false; style.Italic = false; }
+            else {
+                double weight;
+                if (double.TryParse(token, NumberStyles.Float, CultureInfo.InvariantCulture, out weight) && IsFinite(weight)) style.Bold = weight >= 600;
+            }
         }
+    }
+
+    static bool TryFontSizeToken(string token, out double size, out bool unit) {
+        size = 0;
+        unit = false;
+        int slash = token.IndexOf('/');
+        if (slash >= 0) { token = token.Substring(0, slash); unit = true; }
+        if (token.EndsWith("px", StringComparison.OrdinalIgnoreCase)) { token = token.Substring(0, token.Length - 2); unit = true; }
+        return token.Length > 0 && double.TryParse(token, NumberStyles.Float, CultureInfo.InvariantCulture, out size);
+    }
+
+    static bool HasFontSizeToken(string[] tokens, int from) {
+        for (int i = from; i < tokens.Length; i++) {
+            double size;
+            bool unit;
+            if (TryFontSizeToken(tokens[i], out size, out unit)) return true;
+        }
+        return false;
     }
 
     static readonly string[] BadFamilyNames = new string[] { "system-ui", "-apple-system", "ui-sans-serif", "ui-serif", "ui-monospace", "sans-serif", "serif", "monospace", "cursive", "fantasy" };
@@ -504,7 +533,7 @@ static class SvgToWpf {
         Color color;
         if (!ResolveColor(style.Stroke, style, ctx, out none, out color) || none) return null;
         double thickness = style.StrokeWidth;
-        if (!(thickness > 0)) return null;
+        if (!IsFinitePositive(thickness)) return null;
         double alpha = color.A;
         if (style.StrokeOpacity < 1) alpha *= Clamp(style.StrokeOpacity, 0, 1);
         if (alpha <= 0) return null;
@@ -527,7 +556,11 @@ static class SvgToWpf {
             if (dash != "none" && dash.Length > 0) {
                 List<double> numbers = ParseNumbers(dash);
                 List<double> dashes = new List<double>();
-                for (int i = 0; i < numbers.Count; i++) dashes.Add(numbers[i] / thickness);
+                for (int i = 0; i < numbers.Count; i++) {
+                    double part = numbers[i] / thickness;
+                    if (!IsFinite(part) || part < 0) { dashes.Clear(); break; }
+                    dashes.Add(part);
+                }
                 if (dashes.Count == 1) dashes.Add(dashes[0]);
                 if (dashes.Count > 0) {
                     bool allZero = true;
@@ -567,6 +600,7 @@ static class SvgToWpf {
     }
 
     static void WalkChildren(XmlElement parent, SvgStyle inherited, DrawingGroup target, Ctx ctx, int depth) {
+        if (depth > MaxDepth) return;
         foreach (XmlNode node in parent.ChildNodes) {
             XmlElement el = node as XmlElement;
             if (el == null) continue;
@@ -585,6 +619,7 @@ static class SvgToWpf {
     }
 
     static void WalkElement(XmlElement el, SvgStyle inherited, DrawingGroup target, Ctx ctx, int depth) {
+        if (depth > MaxDepth) return;
         string name = el.LocalName;
         if (name == "defs" || name == "style" || name == "script") {
 #if PROBES
@@ -730,35 +765,63 @@ static class SvgToWpf {
         double dx = AttrNum(el, "dx", 0);
         double dy = AttrNum(el, "dy", double.NaN);
         List<TextRun> runs = new List<TextRun>();
-        StringBuilder plain = new StringBuilder();
-        foreach (XmlNode node in el.ChildNodes) {
-            XmlElement child = node as XmlElement;
-            if (child == null) {
-                if (node.NodeType == XmlNodeType.Text || node.NodeType == XmlNodeType.CDATA || node.NodeType == XmlNodeType.SignificantWhitespace) plain.Append(node.Value);
-                continue;
-            }
-            ctx.Elements++;
-            if (ctx.Elements > MaxElements) throw new TooManyException();
-            if (child.LocalName == "tspan") {
-                AddRun(runs, plain.ToString(), anchorX, anchorY, 0, 0, style, 1);
-                plain.Length = 0;
-                SvgStyle runStyle = style.Copy();
-                ApplyAttributes(child, runStyle, ctx);
-                AddRun(runs, child.InnerText, AttrNum(child, "x", double.NaN), AttrNum(child, "y", double.NaN), AttrNum(child, "dx", 0), AttrNum(child, "dy", 0), runStyle, ElementOpacity(child, ctx));
-                continue;
-            }
-            if (child.LocalName == "title" || child.LocalName == "desc") continue;
-        }
-        AddRun(runs, plain.ToString(), anchorX, anchorY, 0, 0, style, 1);
+        TextCollector collector = new TextCollector();
+        CollectTextRuns(el, style, 1, runs, collector, ctx, 0);
+        PruneWhitespaceRuns(runs);
         if (runs.Count == 0) return false;
         DrawTextRuns(runs, anchorX, anchorY, dx, dy, target, ctx);
         return true;
     }
 
-    static void AddRun(List<TextRun> runs, string text, double x, double y, double dx, double dy, SvgStyle style, double opacity) {
-        if (text == null || text.Length == 0) return;
-        if (text.Trim().Length == 0) return;
-        runs.Add(new TextRun(text, x, y, dx, dy, style, opacity));
+    sealed class TextCollector {
+        internal StringBuilder Plain = new StringBuilder();
+        internal double X = double.NaN, Y = double.NaN, Dx, Dy;
+        internal void Move(double x, double y, double dx, double dy) {
+            if (!double.IsNaN(x)) X = x;
+            if (!double.IsNaN(y)) Y = y;
+            Dx += dx;
+            Dy += dy;
+        }
+    }
+
+    static void CollectTextRuns(XmlElement el, SvgStyle style, double opacity, List<TextRun> runs, TextCollector collector, Ctx ctx, int depth) {
+        foreach (XmlNode node in el.ChildNodes) {
+            XmlElement child = node as XmlElement;
+            if (child == null) {
+                if (node.NodeType == XmlNodeType.Text || node.NodeType == XmlNodeType.CDATA || node.NodeType == XmlNodeType.Whitespace || node.NodeType == XmlNodeType.SignificantWhitespace) collector.Plain.Append(node.Value);
+                continue;
+            }
+            ctx.Elements++;
+            if (ctx.Elements > MaxElements) throw new TooManyException();
+            if (child.LocalName != "tspan" || depth >= MaxDepth) continue;
+            FlushTextRun(runs, collector, style, opacity);
+            SvgStyle runStyle = style.Copy();
+            ApplyAttributes(child, runStyle, ctx);
+            collector.Move(AttrNum(child, "x", double.NaN), AttrNum(child, "y", double.NaN), AttrNum(child, "dx", 0), AttrNum(child, "dy", 0));
+            CollectTextRuns(child, runStyle, opacity * ElementOpacity(child, ctx), runs, collector, ctx, depth + 1);
+        }
+        FlushTextRun(runs, collector, style, opacity);
+    }
+
+    static void FlushTextRun(List<TextRun> runs, TextCollector collector, SvgStyle style, double opacity) {
+        if (collector.Plain.Length == 0) return;
+        runs.Add(new TextRun(collector.Plain.ToString(), collector.X, collector.Y, collector.Dx, collector.Dy, style, opacity));
+        collector.Plain.Length = 0;
+        collector.X = double.NaN;
+        collector.Y = double.NaN;
+        collector.Dx = 0;
+        collector.Dy = 0;
+    }
+
+    static void PruneWhitespaceRuns(List<TextRun> runs) {
+        for (int i = runs.Count - 1; i >= 0; i--) {
+            TextRun run = runs[i];
+            if (run.Text.Trim().Length != 0) continue;
+            TextRun next = i + 1 < runs.Count ? runs[i + 1] : null;
+            if (next == null || next.HasX || next.HasY || next.Dy != 0) { runs.RemoveAt(i); continue; }
+            run.Text = " ";
+        }
+        while (runs.Count > 0 && runs[0].Text.Trim().Length == 0) runs.RemoveAt(0);
     }
 
     static void ApplyAnchor(List<TextRun> runs, int first, int last) {
@@ -767,14 +830,14 @@ static class SvgToWpf {
         if (anchor != "middle" && anchor != "end") return;
         TextRun start = runs[first];
         TextRun end = runs[last];
-        double total = end.X + (end.Formatted == null ? 0 : end.Formatted.WidthIncludingTrailingWhitespace) - start.X;
+        double total = end.X + end.Width - start.X;
         double shift = anchor == "middle" ? -total / 2 : -total;
         for (int i = first; i <= last; i++) runs[i].X += shift;
     }
 
     sealed class TextRun {
         internal string Text;
-        internal double X, Y, Dx, Dy, Opacity;
+        internal double X, Y, Dx, Dy, Opacity, Width;
         internal bool HasX, HasY;
         internal SvgStyle Style;
         internal FormattedText Formatted;
@@ -785,11 +848,11 @@ static class SvgToWpf {
     }
 
     static FormattedText Format(string text, SvgStyle style, Ctx ctx) {
-        double size = style.FontSize > 0 ? style.FontSize : 16;
+        double size = IsFinitePositive(style.FontSize) ? style.FontSize : 16;
         FontStyle fontStyle = style.Italic ? FontStyles.Italic : FontStyles.Normal;
         FontWeight weight = style.Bold ? FontWeights.Bold : FontWeights.Normal;
         double pixelsPerDip = ctx.Theme.PixelsPerDip;
-        if (!(pixelsPerDip > 0)) pixelsPerDip = 1.0;
+        if (!IsFinitePositive(pixelsPerDip)) pixelsPerDip = 1.0;
         try {
             return new FormattedText(text, CultureInfo.InvariantCulture, FlowDirection.LeftToRight,
                 new Typeface(new FontFamily(PickFontFamily(style)), fontStyle, weight, FontStretches.Normal),
@@ -841,11 +904,11 @@ static class SvgToWpf {
         double cursorY = double.IsNaN(textY) ? 0 : textY;
         for (int i = 0; i < runs.Count; i++) {
             TextRun run = runs[i];
-            if (run.HasX) {
+            if (run.HasX || run.HasY) {
                 if (i > 0) ApplyAnchor(runs, chunkFirst, i - 1);
                 chunkFirst = i;
-                cursorX = run.X;
             }
+            if (run.HasX) cursorX = run.X;
             cursorX += run.Dx;
             if (run.HasY) cursorY = run.Y;
             cursorY += run.Dy;
@@ -857,18 +920,19 @@ static class SvgToWpf {
                 cursorX = run.X;
                 cursorY = run.Y;
             }
+            FormattedText formatted = Format(run.Text, run.Style, ctx);
+            if (formatted == null) continue;
+            run.Width = formatted.WidthIncludingTrailingWhitespace;
+            cursorX += run.Width;
             if (IsTextPaintable(run.Style, ctx)) {
-                run.Formatted = Format(run.Text, run.Style, ctx);
-                if (run.Formatted != null) {
-                    PaintText(run.Formatted, run.Style, ctx);
-                    cursorX += run.Formatted.WidthIncludingTrailingWhitespace;
-                }
+                PaintText(formatted, run.Style, ctx);
+                run.Formatted = formatted;
             }
         }
         ApplyAnchor(runs, chunkFirst, runs.Count - 1);
         for (int i = 0; i < runs.Count; i++) {
             TextRun run = runs[i];
-            if (run.Formatted == null) continue;
+            if (run.Formatted == null || !IsFinite(run.X) || !IsFinite(run.Y)) continue;
             DrawFormatted(run.Formatted, run.X, run.Y - run.Formatted.Baseline, target, run.Opacity);
         }
     }

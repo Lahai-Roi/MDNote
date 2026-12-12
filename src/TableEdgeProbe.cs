@@ -147,6 +147,8 @@ internal static class TableEdgeProbeRunner {
             RunReviewFindingsChecks(window, mode);
             RunEmptyCellBackspaceChecks(window, mode);
             RunGfmPipeChecks(window, mode);
+            RunOpenCellDeletes(window, mode);
+            RunPipeDeleteParity(window, mode);
             RunHuntChecks(window, mode);
         } finally {
             CloseWindow(window);
@@ -562,7 +564,7 @@ internal static class TableEdgeProbeRunner {
         int commitAt = row.Offset + info.Cells[0].End;
         window.source.Select(commitAt, 0);
         LongLineBench.Idle();
-        bool inserted = insertCommit != null && (bool)insertCommit.Invoke(window.source, new object[] { commitAt, "가", 0, null, null });
+        bool inserted = insertCommit != null && (bool)insertCommit.Invoke(window.source, new object[] { commitAt, "가", 0, null, null, null });
         LongLineBench.Idle();
         string afterImeCommit = window.source.Document.GetText(window.source.Document.GetLineByNumber(3));
         Check(mode + " Task1 TryInsertCommittedText 가 at **bold** cell end -> | **bold가** |",
@@ -1821,6 +1823,99 @@ internal static class TableEdgeProbeRunner {
         return false;
     }
 
+    static void RunOpenCellDeletes(MainWindow window, string mode) {
+        const string header = "H|I\n---|---\n";
+        foreach (string action in new[] { "delete", "selection", "backspace", "word" }) {
+            window.SetText(header + "A|B");
+            LongLineBench.Idle();
+            int at = window.source.Document.GetLineByNumber(3).Offset + 2;
+            PutCaret(window, action == "backspace" || action == "word" ? at + 1 : at);
+            if (action == "selection") window.source.Select(at, 1);
+            if (action == "word") RunCmd(window, EditingCommands.DeletePreviousWord);
+            else if (action == "backspace") PressBackspace(window);
+            else PressDelete(window);
+            Check(mode + " open last cell " + action, LineText(window, 3) == "A||" && window.source.CaretOffset == at,
+                "row=[" + LineText(window, 3) + "] caret=" + window.source.CaretOffset);
+        }
+        window.SetText(header + "c|d");
+        LongLineBench.Idle();
+        int rowStart = window.source.Document.GetLineByNumber(3).Offset;
+        window.source.Select(rowStart, 3);
+        PressDelete(window);
+        Check(mode + " clear both open cells", LineText(window, 3) == "|||" && window.source.CaretOffset == rowStart + 1,
+            "row=[" + LineText(window, 3) + "] caret=" + window.source.CaretOffset);
+    }
+
+    static void RunPipeDeleteParity(MainWindow window, string mode) {
+        const string header = "H|I\n---|---\n";
+        if (mode == "live") {
+            foreach (string suffix in new[] { ".git", "*" }) {
+                string prefix = suffix == "*" ? @"a\" : @"C:\project\";
+                window.SetText(header + prefix + suffix + "|B");
+                LongLineBench.Idle();
+                window.source.Select(header.Length + prefix.Length, suffix.Length);
+                LongLineBench.Idle();
+                PressDelete(window);
+                Check(mode + " raw Delete " + suffix + " preserves displayed backslash",
+                    LineText(window, 3) == prefix + @"\|B", "row=[" + LineText(window, 3) + "]");
+            }
+        }
+        window.SetText(header + @"C:\Temp\|name|B");
+        LongLineBench.Idle();
+        int rowStart = window.source.Document.GetLineByNumber(3).Offset;
+        window.source.Select(rowStart + 3, 4);
+        PressDelete(window);
+        string row = LineText(window, 3);
+        int[] offsets;
+        string visible = window.livePreview.VisibleText(out offsets);
+        Check(mode + " Delete Temp keeps path slash and literal pipe",
+            row == @"C:\\\|name|B" && MarkdownLivePreview.SplitCells(row).Count == 2 && visible.Contains(@"C:\|name"),
+            "row=[" + row + "] visible=[" + FlatText(visible) + "]");
+
+        const string code = @"`C:\Temp\|name`|B";
+        window.SetText(header + @"a\|b|B" + "\n" + code);
+        LongLineBench.Idle();
+        rowStart = window.source.Document.GetLineByNumber(3).Offset;
+        PutCaret(window, rowStart);
+        var session = window.livePreview;
+        var previous = session.HostCutCopy;
+        string copied = null;
+        try {
+            session.HostCutCopy = delegate { copied = window.source.SelectedText; return true; };
+            var area = window.source.TextArea;
+            area.Selection = ICSharpCode.AvalonEdit.Editing.Selection.Create(area, rowStart + 2, rowStart);
+            var cut = session.TryGuardedReplace(rowStart, 2, string.Empty, MarkdownLivePreview.EditOrigin.Cut);
+            Check(mode + " Cut through hidden escape keeps unselected pipe",
+                cut == MarkdownLivePreview.GuardOutcome.Applied && copied == "a" && LineText(window, 3) == @"\|b|B",
+                "row=[" + LineText(window, 3) + "] outcome=" + cut);
+            PutCaret(window, rowStart);
+            area.Selection = ICSharpCode.AvalonEdit.Editing.Selection.Create(area, rowStart + 1, rowStart);
+            copied = "unchanged";
+            cut = session.TryGuardedReplace(rowStart, 1, string.Empty, MarkdownLivePreview.EditOrigin.Cut);
+            Check(mode + " Cut only hidden escape is consumed",
+                cut != MarkdownLivePreview.GuardOutcome.PassThrough && copied == "unchanged" && LineText(window, 3) == @"\|b|B",
+                "row=[" + LineText(window, 3) + "] outcome=" + cut);
+
+            int temp = window.source.Document.GetLineByNumber(4).Offset + 4;
+            window.source.Select(temp, 4);
+            copied = "unchanged";
+            cut = session.TryGuardedReplace(temp, 4, string.Empty, MarkdownLivePreview.EditOrigin.Cut);
+            Check(mode + " unsafe code Cut refuses before clipboard write",
+                cut == MarkdownLivePreview.GuardOutcome.Refused && copied == "unchanged" && LineText(window, 4) == code,
+                "row=[" + LineText(window, 4) + "] outcome=" + cut);
+        } finally { session.HostCutCopy = previous; }
+
+        const string run = @"`x\\\|y`|B";
+        window.SetText(header + run);
+        LongLineBench.Idle();
+        int slash = window.source.Document.GetLineByNumber(3).Offset + 2;
+        PutCaret(window, slash);
+        var deletion = window.livePreview.TryGuardedReplace(slash, 0, string.Empty, MarkdownLivePreview.EditOrigin.Delete);
+        Check(mode + " code Delete refuses visible backslash pair shortcut",
+            deletion == MarkdownLivePreview.GuardOutcome.Refused && LineText(window, 3) == run,
+            "row=[" + LineText(window, 3) + "] outcome=" + deletion);
+    }
+
     static void RunGfmPipeChecks(MainWindow window, string mode) {
         // (a) Type '|' inside a code span in a cell -> '\|' saved, '|' shown (off-caret/Basic), cell count same, 1 undo step.
         window.SetText("| `ab` | c |\n| --- | --- |\n| 1 | 2 |\n");
@@ -1906,7 +2001,7 @@ internal static class TableEdgeProbeRunner {
         LongLineBench.Idle();
         DocumentLine row3 = window.source.Document.GetLineByNumber(3);
         PutCaret(window, row3.Offset + 2);
-        window.LivePaste(new DataObject(), true, "`a | b`");
+        window.LivePaste(new DataObject(), false, "`a | b`");
         LongLineBench.Idle();
         string cRow3 = window.source.Document.GetText(window.source.Document.GetLineByNumber(3));
         Check(mode + " GFM pipe paste code with pipe into cell -> `a \\| b`",

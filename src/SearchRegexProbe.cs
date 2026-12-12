@@ -119,6 +119,58 @@ static class SearchRegexProbe {
             Query(window,"only",false,true);Replacement(window," ");
             Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
             Check("r5-16-blanks-only",DocText(window)=="P   Q","got=["+DocText(window)+"]");
+
+            CheckPartialReplace(window,"link","See [MDNote docs](https://example.org)","See MDNote","Read","Read[ docs](https://example.org)");
+            CheckPartialReplace(window,"bold","See **MDNote docs**","See MDNote","Read","Read **docs**");
+            CheckPartialReplace(window,"code-pad","See ` aX `","See a","Read","Read` X `");
+            CheckPartialReplace(window,"code-tick","See ``a`X``","See a","Read","Read`` `X ``");
+            CheckPartialReplace(window,"code-spaces","See `a X `","See a","Read","Read`  X  `");
+            CheckPartialReplace(window,"underscore","See _ab_","See a","Read","Read*b*");
+            CheckPartialReplace(window,"shortcut","See [abc]\n\n[abc]: /target","See a","Read","Read[bc][abc]\n\n[abc]: /target");
+            CheckPartialReplace(window,"collapsed","See [abc][]\n\n[abc]: /target","See a","Read","Read[bc][abc]\n\n[abc]: /target");
+            CheckPartialReplace(window,"atomic","See <https://example.org>","See https","Read","See <https://example.org>");
+            const string angle="See <https://example.org> now";
+            CheckPartialReplace(window,"angle-body",angle,"example.org","example.com","See <https://example.com> now");
+            CheckPartialReplace(window,"angle-close",angle,"example.org now","later",angle);
+            CheckPartialReplace(window,"angle-whole",angle,"See https://example.org now","Read","Read");
+            CheckPartialReplace(window,"footnote","See [^note] now","not","ref","See [^note] now");
+            CheckPartialReplace(window,"invalid-label","[abc](target)","b","]","[abc](target)");
+            CheckPartialReplace(window,"open-cell","H|I\n---|---\nA|B","B","","H|I\n---|---\nA||");
+        }
+    }
+
+    static void CheckPartialReplace(MainWindow window,string name,string seed,string query,string replacement,string expected){
+        Open(window,seed,true);
+        Query(window,query,false,true);Replacement(window,replacement);
+        Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
+        Check("visible-partial-"+name,DocText(window)==expected,"got=["+DocText(window)+"]");
+    }
+
+    static void CheckCellSearch(MainWindow window,string name,string row,string query,string replacement,string expected,bool allMatches,bool detached,bool regex=false,int skipped=0,int expectedCaret=-1){
+        const string header="SKU|Qty\n---|---\n";
+        Open(window,header+row,true);
+        var toggle=Field<CheckBox>(window,"preview");
+        try{
+            if(detached){
+                RequireField("loading").SetValue(window,true);toggle.IsChecked=true;RequireField("loading").SetValue(window,false);
+                Invoke(window,"SwitchSurface");Pump();
+            }
+            Query(window,query,regex,true);Replacement(window,replacement);
+            bool attached=(bool)typeof(MainWindow).GetProperty("LivePreviewAttached",Members).GetValue(window,null);
+            if(expectedCaret>=0)Source(window).Select(header.Length+row.Length,0);
+            Invoke(window,allMatches?"ReplaceAll":"ReplaceOne");
+            string notice=Field<string>(window,"statusNotice");
+            Pump();Invoke(window,"FlushDocumentChanges");
+            bool refused=skipped==0||notice==(allMatches?"0"+Invoke(window,"T","개를 바꿨습니다.")+" "+skipped+Invoke(window,"T","개는 구조에 걸려 건너뛰었습니다."):
+                (string)Invoke(window,"T","이 항목은 구조에 걸려 바꿀 수 없습니다"));
+            int caret=Source(window).CaretOffset-header.Length;
+            Check("cell-search-"+name+(detached?"-detached":""),attached!=detached&&DocText(window)==header+expected&&refused&&(expectedCaret<0||caret==expectedCaret),
+                "got=["+DocText(window)+"] notice="+notice+" caret="+caret);
+        }finally{
+            if(detached){
+                RequireField("loading").SetValue(window,true);toggle.IsChecked=false;RequireField("loading").SetValue(window,false);
+                Invoke(window,"SwitchSurface");Pump();
+            }
         }
     }
 
@@ -779,6 +831,33 @@ static class SearchRegexProbe {
             Check("s7-shrinking-regex-overflow",DocText(window).Length==0,"len="+DocText(window).Length);
             Invoke(window,"Undo");Pump();Invoke(window,"FlushDocumentChanges");
             Check("s7-shrinking-regex-undo",DocText(window).Length==250000,"len="+DocText(window).Length);
+            // Regression: CRLF interior insert on >20000-char line must not bypass StructureGate
+            string crlfDoc=new String('a',21000)+"\r\ncode\r\n```";
+            Open(window,crlfDoc,true);
+            bool crlfBlocked=session!=null&&session.StructureGate(21001,0,"```");
+            Check("s7-long-crlf-gate",crlfBlocked,"blocked="+crlfBlocked);
+            // Regression: mixed table row + standalone long line coalesces fast while escaping pipes in cell
+            string mixedHead="| a | b |\n| --- | --- |\n| c | d |\n\n";
+            string mixedExpectedHead="| x\\|y | b |\n| --- | --- |\n| c | d |\n\n";
+            string mixedDoc=mixedHead+new String('a',30000);
+            Open(window,mixedDoc,true);
+            Query(window,"a",false,true);WaitForCount(window);
+            Replacement(window,"x|y");
+            Invoke(window,"ReplaceAll");Pump();Invoke(window,"FlushDocumentChanges");
+            string mixedAfter=DocText(window);
+            bool mixedOk=mixedAfter.StartsWith(mixedExpectedHead,StringComparison.Ordinal)&&mixedAfter.EndsWith("x|yx|y",StringComparison.Ordinal)&&mixedAfter.Length==mixedExpectedHead.Length+90000;
+            Check("s7-mixed-table-and-long-line",mixedOk,"len="+mixedAfter.Length+" head=["+Short(mixedAfter).Replace("\n","\\n")+"]");
+            // Regression: replacing ',' with '\n' on a scrolled long line preserves top visible line anchor
+            var scrollDoc=new StringBuilder();
+            for(int li=0;li<40;li++)scrollDoc.Append("head ").Append(li).Append('\n');
+            for(int ci=0;ci<2000;ci++)scrollDoc.Append(ci==0?"z":",z");
+            Open(window,scrollDoc.ToString(),true);
+            ed.ScrollToLine(41);Pump();
+            Query(window,",",false,true);
+            Replacement(window,"\n");
+            Invoke(window,"ReplaceAll");Pump();Invoke(window,"FlushDocumentChanges");
+            int firstVisAfter=ed.GetFirstVisibleLineIndex()+1;
+            Check("s7-long-line-newline-view",ed.Document.LineCount==2040&&firstVisAfter<=45,"lines="+ed.Document.LineCount+" topLine="+firstVisAfter);
         }
         // S#12: zero-width replace must not touch structural rows (fence, front-matter delimiter, folded math)
         string s12Doc="---\ntitle: t\n---\n```md\ncode\n```\n$$\nx+1\n$$\nbody\n";
@@ -972,6 +1051,19 @@ static class SearchRegexProbe {
         string r6s5End=DocText(window);
         bool s5EndOk=!r6s5End.Contains("[!NOTE]Y")&&!r6s5End.Contains("[TOC]Y")&&!r6s5End.Contains("![alt](img.png)Y")&&r6s5End.Contains("alert bodyY")&&r6s5End.Contains("![icon](a.png) textY");
         Check("r6-5-zero-width-end",s5EndOk,"text=["+r6s5End.Replace("\n","|")+"]");
+
+        const string codePath=@"`C:\Temp\|name`|B";
+        const string codeSlash=@"`x\a`|B";
+        foreach(bool detachedSource in mode=="live"?new[]{false,true}:new[]{false}){
+            if(mode=="live"){
+                CheckCellSearch(window,"first-open","SKUA|23","SKUA","","||23",false,detachedSource);
+                CheckCellSearch(window,"last-open","SKUA|23","23","","SKUA||",true,detachedSource,expectedCaret:5);
+                CheckCellSearch(window,"both-open","XX|YY","[XY]","","|||",true,detachedSource,true,expectedCaret:2);
+                CheckCellSearch(window,"code-coalesced",codePath,"Te|mp","",codePath,true,detachedSource,true,2);
+            }
+            CheckCellSearch(window,"code-remove",codePath,"Temp","",codePath,true,detachedSource,false,1);
+            CheckCellSearch(window,"code-reuse",codeSlash,"a","|",codeSlash,false,detachedSource,skipped:1);
+        }
 
         // R7-#5: empty/any replacement inside a compact pipe-table cell keeps backslash parity before '|' (ReplaceOne & ReplaceAll, live & basic)
         const string r7TblCompact="| h | i |\n| --- | --- |\n| a\\b| c |";

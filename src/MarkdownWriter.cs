@@ -43,7 +43,7 @@ internal static class MarkdownWriter {
         string result=Block(block,preserve,ordered?delimiter:'.');
         previousDelimiter=ordered?delimiter:'\0';return result;
     }
-    static string JoinBlocks(BlockCollection blocks,bool preserve){var parts=new List<string>();Block previous=null;char delimiter='\0';foreach(Block block in blocks){if(IsAutoTableGap(block))continue;string raw=AdjacentBlock(block,preserve,ref delimiter);if(TableSeparator(previous,raw))parts.Add("");parts.Add(raw);previous=block;}return String.Join("\n",parts);}
+    static string JoinBlocks(BlockCollection blocks,bool preserve){var parts=new List<string>();Block previous=null;char delimiter='\0';foreach(Block block in blocks){if(IsAutoTableGap(block))continue;string raw=AdjacentBlock(block,preserve,ref delimiter);if(raw==null)return null;if(TableSeparator(previous,raw))parts.Add("");parts.Add(raw);previous=block;}return String.Join("\n",parts);}
     internal static string Block(Block block,bool preserve){return Block(block,preserve,'.');}
     static string Block(Block block,bool preserve,char delimiter){
         var meta=block.Tag as BlockMeta;string kind=meta==null?"":meta.Kind;string result="";
@@ -58,22 +58,30 @@ internal static class MarkdownWriter {
             }
             if(kind.StartsWith("code:")){string code=ParagraphText(p);int longest=2;foreach(System.Text.RegularExpressions.Match marker in System.Text.RegularExpressions.Regex.Matches(code,"`+"))longest=Math.Max(longest,marker.Length);string fence=new string('`',longest+1);result=fence+kind.Substring(5)+"\n"+code+"\n"+fence;}
             else {bool inCell=InTableCell(p);result=Inlines(p.Inlines,p,null,!inCell);if(!inCell&&(kind==""||kind=="blank"||kind.StartsWith("unlisted-indent:")))result=System.Text.RegularExpressions.Regex.Replace(result,@"(?m)^(\s*\d+)([.)])(?=\s|$)",m=>m.Groups[1].Value+(m.Groups[2].Value=="."?"&#46;":"&#41;"));if(kind.StartsWith("unlisted-indent:")){int indent;if(Int32.TryParse(kind.Substring(16),out indent))result=new string(' ',Math.Max(0,Math.Min(256,indent)))+result;}if(kind.StartsWith("h:")){int level=Int32.Parse(kind.Substring(2));result=new string('#',level)+" "+result;}else if(kind.StartsWith("footnote:"))result="[^"+kind.Substring(9)+"]: "+result.Replace("\n","\n    ");else if(kind=="quote")result="> "+result.Replace("\n", "\n> ");else if(kind.StartsWith("list:"))result=kind.Substring(5)+result;}
-        } else if(block is Table)result=TableBlock((Table)block);
-        else if(block is System.Windows.Documents.List){var list=(System.Windows.Documents.List)block;var lines=new List<string>();int index=list.StartIndex;bool number=list.MarkerStyle==TextMarkerStyle.Decimal;foreach(ListItem item in list.ListItems){bool first=true;bool task=TaskItem(item);string marker=number?OrderedMarker(index,delimiter):"- ";string continuation=new string(' ',marker.Length);char childDelimiter='\0';foreach(Block b in item.Blocks){string s=AdjacentBlock(b,preserve,ref childDelimiter);string prefix=first?marker:continuation;if(task&&first)prefix+="["+((string)item.Tag).Substring(5)+"] ";lines.Add(prefix+s.Replace("\n","\n"+continuation));first=false;}index++;}result=String.Join("\n",lines);}
-        else if(block is Section){result=JoinBlocks(((Section)block).Blocks,preserve);if(kind=="quote")result="> "+result.Replace("\n","\n> ");}
+        } else if(block is Table){result=TableBlock((Table)block);if(result==null)return null;}
+        else if(block is System.Windows.Documents.List){var list=(System.Windows.Documents.List)block;var lines=new List<string>();int index=list.StartIndex;bool number=list.MarkerStyle==TextMarkerStyle.Decimal;foreach(ListItem item in list.ListItems){bool first=true;bool task=TaskItem(item);string marker=number?OrderedMarker(index,delimiter):"- ";string continuation=new string(' ',marker.Length);char childDelimiter='\0';foreach(Block b in item.Blocks){string s=AdjacentBlock(b,preserve,ref childDelimiter);if(s==null)return null;string prefix=first?marker:continuation;if(task&&first)prefix+="["+((string)item.Tag).Substring(5)+"] ";lines.Add(prefix+s.Replace("\n","\n"+continuation));first=false;}index++;}result=String.Join("\n",lines);}
+        else if(block is Section){result=JoinBlocks(((Section)block).Blocks,preserve);if(result==null)return null;if(kind=="quote")result="> "+result.Replace("\n","\n> ");}
         else if(block is BlockUIContainer)result="---";
         if(preserve&&meta!=null&&meta.Signature==result)return meta.Original;
         return result;
     }
+    const int MaxPasteTableCells=200000,MaxPasteTableColumns=256;
+    internal static bool PasteTableFits(long rows,int columns){
+        return columns<=MaxPasteTableColumns&&rows*columns<=MaxPasteTableCells;
+    }
     static string TableBlock(Table table){
+        long rowCount=0;
+        foreach(TableRowGroup group in table.RowGroups)rowCount+=group.Rows.Count;
+        if(!PasteTableFits(rowCount,1))return null;
         var grids=new List<Dictionary<int,string>>();var carry=new Dictionary<int,int>();var headerCells=new List<TableCell>();int columns=0;
         foreach(TableRowGroup g in table.RowGroups)foreach(TableRow row in g.Rows){
             var placed=new Dictionary<int,string>();int column=0;
             foreach(TableCell cell in row.Cells){
                 int held;while(carry.TryGetValue(column,out held)&&held>0){placed[column]="";if(held>1)carry[column]=held-1;else carry.Remove(column);column++;}
+                int colspan=cell.ColumnSpan>1?Math.Min(64,cell.ColumnSpan):1;
+                if(!PasteTableFits(rowCount,column+colspan))return null;
                 var content=new List<string>();AppendTableCellBlocks(cell.Blocks,content);
                 string text=MarkdownTableCommands.SerializeTableCell(String.Join("\n",content),false);
-                int colspan=cell.ColumnSpan>1?Math.Min(64,cell.ColumnSpan):1;
                 int rowspan=cell.RowSpan>1?Math.Min(64,cell.RowSpan):1;
                 for(int k=0;k<colspan;k++){placed[column+k]=k==0?text:"";if(rowspan>1)carry[column+k]=rowspan-1;}
                 if(grids.Count==0)for(int k=0;k<colspan;k++)headerCells.Add(cell);
@@ -147,17 +155,17 @@ internal static class MarkdownWriter {
     internal static string InlineRange(Paragraph paragraph,TextPointer from,TextPointer to){var fragments=new List<Fragment>();Collect(paragraph.Inlines,paragraph,null,fragments,from,to);return Render(fragments).TrimEnd('\r','\n');}
     static string Render(List<Fragment> fragments){return Render(fragments,true);}
     static string Render(List<Fragment> fragments,bool lineMarkers){
-        var merged=MergeFragments(fragments);var output=new StringBuilder();var open=new List<Wrap>();var closed=new List<Wrap>();var trail=new StringBuilder();var lead=new StringBuilder();int lineStart=0;
+        var merged=MergeFragments(fragments);var output=new StringBuilder();var open=new List<Wrap>();var closed=new List<Wrap>();var trail=new StringBuilder();var lead=new StringBuilder();int lineStart=0;bool dollar=LineHasDollarPair(merged,0,0);
         for(int i=0;i<merged.Count;i++){
             var f=merged[i];
             if(f.Style=="break"||f.Style=="raw"){
                 FlushPending(output,open,trail,lead,closed);
-                if(f.Style=="break"){CheckEmphasis(output,lineStart,closed);output.Append('\n');lineStart=output.Length;}
+                if(f.Style=="break"){CheckEmphasis(output,lineStart,closed);output.Append('\n');lineStart=output.Length;dollar=LineHasDollarPair(merged,i+1,0);}
                 else output.Append(f.Text);
                 continue;
             }
             string[] style=f.Style.Split('|');string normalized=f.Text.Replace("\r\n","\n").Replace('\r','\n');int start=0;
-            while(true){int newline=normalized.IndexOf('\n',start);string piece=newline<0?normalized.Substring(start):normalized.Substring(start,newline-start);EmitPiece(piece,style,f.Link,output,open,trail,lead,closed,lineMarkers);if(newline<0)break;FlushPending(output,open,trail,lead,closed);CheckEmphasis(output,lineStart,closed);output.Append('\n');lineStart=output.Length;start=newline+1;}
+            while(true){int newline=normalized.IndexOf('\n',start);string piece=newline<0?normalized.Substring(start):normalized.Substring(start,newline-start);EmitPiece(piece,style,f.Link,output,open,trail,lead,closed,lineMarkers,dollar);if(newline<0)break;FlushPending(output,open,trail,lead,closed);CheckEmphasis(output,lineStart,closed);output.Append('\n');lineStart=output.Length;start=newline+1;dollar=LineHasDollarPair(merged,i,start);}
         }
         FlushPending(output,open,trail,lead,closed);CheckEmphasis(output,lineStart,closed);return output.ToString();
     }
@@ -190,13 +198,28 @@ internal static class MarkdownWriter {
         for(int i=0;i<lines.Length;i++)if(lines[i].Length>0)lines[i]=InlineCode(lines[i],true);
         return String.Join("\n",lines);
     }
-    static void EmitPiece(string piece,string[] style,string link,StringBuilder output,List<Wrap> open,StringBuilder trail,StringBuilder lead,List<Wrap> closed,bool lineMarkers){
+    static bool LineHasDollarPair(List<Fragment> merged,int index,int start){
+        int count=0;
+        for(int i=index;i<merged.Count;i++,start=0){
+            var f=merged[i];
+            if(f.Style=="break")return count>=2;
+            if(f.Style=="raw")continue;
+            bool code=f.Style.Split('|')[3]=="1";
+            for(int k=start;k<f.Text.Length;k++){
+                char c=f.Text[k];
+                if(c=='\n'||c=='\r')return count>=2;
+                if(!code&&c=='$')count++;
+            }
+        }
+        return count>=2;
+    }
+    static void EmitPiece(string piece,string[] style,string link,StringBuilder output,List<Wrap> open,StringBuilder trail,StringBuilder lead,List<Wrap> closed,bool lineMarkers,bool escapeDollar){
         if(piece.Length==0)return;
         var wrappers=Wrappers(style,link);
         if(style[3]=="1"){Transition(output,open,wrappers,trail,lead,closed);output.Append(InlineCode(piece,!lineMarkers));return;}
         if(String.IsNullOrWhiteSpace(piece)){EmitWhitespace(piece,wrappers,output,open,trail,closed);return;}
         int at=0;bool staged=false;
-        while(at<piece.Length){char c=piece[at];if(Char.IsWhiteSpace(c)){(staged?trail:lead).Append(c);at++;continue;}int end=at+1;while(end<piece.Length&&!Char.IsWhiteSpace(piece[end]))end++;Transition(output,open,wrappers,trail,lead,closed);output.Append(Escape(piece.Substring(at,end-at),lineMarkers&&OnlySpacesSinceNewline(output)));staged=true;at=end;}
+        while(at<piece.Length){char c=piece[at];if(Char.IsWhiteSpace(c)){(staged?trail:lead).Append(c);at++;continue;}int end=at+1;while(end<piece.Length&&!Char.IsWhiteSpace(piece[end]))end++;Transition(output,open,wrappers,trail,lead,closed);output.Append(Escape(piece.Substring(at,end-at),lineMarkers&&OnlySpacesSinceNewline(output),escapeDollar));staged=true;at=end;}
     }
     static void EmitWhitespace(string piece,List<Wrap> wrappers,StringBuilder output,List<Wrap> open,StringBuilder trail,List<Wrap> closed){
         int keep=CommonPrefix(open,wrappers),outer=OuterCount(open);
@@ -352,6 +375,33 @@ internal static class MarkdownWriter {
     internal static string ParagraphText(Paragraph paragraph){return new TextRange(paragraph.ContentStart,paragraph.ContentEnd).Text;}
     internal static bool OnlySpacesSinceNewline(StringBuilder output){for(int i=output.Length-1;i>=0;i--){char c=output[i];if(c=='\n')return true;if(c!=' '&&c!='\t')return false;}return true;}
     internal static bool InTableCell(Paragraph paragraph){for(FrameworkContentElement element=paragraph;element!=null;element=element.Parent as FrameworkContentElement)if(element is TableCell)return true;return false;}
-    static string Escape(string s,bool lineStart){s=s.Replace("\\","\\\\").Replace("&","&amp;").Replace("<","&lt;").Replace(">","&gt;").Replace("*","&#42;").Replace("_","&#95;").Replace("[","&#91;").Replace("]","&#93;").Replace("`","&#96;");if(s.Contains("~~"))s=s.Replace("~","&#126;");if(s.Contains("=="))s=s.Replace("=","&#61;");if(lineStart&&s.Length>0&&(s[0]=='#'||s[0]=='-'||s[0]=='+'))s=(s[0]=='#'?"&#35;":s[0]=='-'?"&#45;":"&#43;")+s.Substring(1);return s.Replace("\r\n","<br>").Replace("\n","<br>");}
+    static string Escape(string s,bool lineStart,bool escapeDollar){
+        bool tildes=s.Contains("~~"),equals=s.Contains("==");
+        var escaped=new StringBuilder(s.Length+8);
+        for(int i=0;i<s.Length;i++){
+            char c=s[i];
+            switch(c){
+                case '\\':escaped.Append("\\\\");break;
+                case '&':escaped.Append("&amp;");break;
+                case '<':escaped.Append("&lt;");break;
+                case '>':escaped.Append("&gt;");break;
+                case '*':escaped.Append("&#42;");break;
+                case '_':escaped.Append("&#95;");break;
+                case '[':escaped.Append("&#91;");break;
+                case ']':escaped.Append("&#93;");break;
+                case '`':escaped.Append("&#96;");break;
+                case '~':escaped.Append(tildes?"&#126;":"~");break;
+                case '=':escaped.Append(equals?"&#61;":"=");break;
+                case '$':escaped.Append(escapeDollar?"&#36;":"$");break;
+                case ':':escaped.Append(MarkdownPlainText.NeedsEmojiColonEscape(s,i)?"&#58;":":");break;
+                default:escaped.Append(c);break;
+            }
+        }
+        s=escaped.ToString();
+        if(lineStart&&s.Length>0){
+            string marker=s[0]=='#'?"&#35;":s[0]=='-'?"&#45;":s[0]=='+'?"&#43;":s[0]=='='?"&#61;":s[0]=='|'?"&#124;":s[0]==':'?"&#58;":null;
+            if(marker!=null)s=marker+s.Substring(1);
+        }
+        return s.Replace("\r\n","<br>").Replace("\n","<br>");}
 }
 }

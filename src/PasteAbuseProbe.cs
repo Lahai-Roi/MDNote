@@ -752,19 +752,38 @@ internal static class PasteAbuseProbe {
         var data = new DataObject();
         data.SetData(DataFormats.UnicodeText, "Title");
         Invoke(window, "PasteData", data, true); Pump();
+        string refused = CanonicalNewlines(DocText(window));
+
+        window.SetText("hello\n+"); Pump(); window.UpdateLayout();
+        end = new ICSharpCode.AvalonEdit.TextViewPosition(2, 2);
+        end.VisualColumn = 4;
+        area.Selection = new ICSharpCode.AvalonEdit.Editing.RectangleSelection(area,
+            new ICSharpCode.AvalonEdit.TextViewPosition(1, 5), end);
+        data = new DataObject();
+        data.SetData(DataFormats.UnicodeText, "Title");
+        Invoke(window, "PasteData", data, true); Pump();
         string got = CanonicalNewlines(DocText(window));
-        MarkdownLivePreview.HeadingRange heading;
-        Focused("rectangle-plain-virtual-padding", got.Contains("#&#32;") &&
-            !MarkdownLivePreview.TryHeadingLine(got.Substring(got.IndexOf('\n') + 1), out heading), "text=[" + got + "]", report);
+        MarkdownLivePreview.ListPrefix list;
+        Focused("rectangle-plain-virtual-padding", refused == "hello\n#" && got.Contains("+&#32;") &&
+            !MarkdownLivePreview.ReadList(got.Substring(got.IndexOf('\n') + 1), 0, out list),
+            "refused=[" + refused + "] text=[" + got + "]", report);
 
         window.SetText("hello\n#"); Pump(); window.UpdateLayout();
         source.Select(4, 0); Pump();
         data = new DataObject();
         RectangleSelectionHelper.WriteRectangleDataObject(data, "Title\nTitle", true);
         Invoke(window, "PasteData", data, true); Pump();
+        refused = CanonicalNewlines(DocText(window));
+
+        window.SetText("hello\n+"); Pump(); window.UpdateLayout();
+        source.Select(4, 0); Pump();
+        data = new DataObject();
+        RectangleSelectionHelper.WriteRectangleDataObject(data, "Title\nTitle", true);
+        Invoke(window, "PasteData", data, true); Pump();
         got = CanonicalNewlines(DocText(window));
-        Focused("rectangle-caret-plain-virtual-padding", got.Contains("#&#32;") &&
-            !MarkdownLivePreview.TryHeadingLine(got.Substring(got.IndexOf('\n') + 1), out heading), "text=[" + got + "]", report);
+        Focused("rectangle-caret-plain-virtual-padding", refused == "hello\n#" && got.Contains("+&#32;") &&
+            !MarkdownLivePreview.ReadList(got.Substring(got.IndexOf('\n') + 1), 0, out list),
+            "refused=[" + refused + "] text=[" + got + "]", report);
     }
     static string Excerpt(DocView doc, int line) {
         if (doc == null) return "(none)";
@@ -1259,6 +1278,18 @@ internal static class PasteAbuseProbe {
         }
         int start = Math.Min(ctx.SelectionStart, pre.Length);
         int end = Math.Min(start + ctx.SelectionLength, pre.Length);
+        int spanLineOffset;
+        List<MarkdownInlineSpans.Span> enclosing = EnclosingInlineSpans(ctx.PreDoc, start, end, out spanLineOffset);
+        if (enclosing != null && enclosing.Count > 0) {
+            int keepFrom = start, keepTo = end;
+            for (int i = 0; i < enclosing.Count; i++) {
+                int openAt = spanLineOffset + enclosing[i].OpenStart;
+                int closeEnd = spanLineOffset + enclosing[i].CloseStart + enclosing[i].CloseLen;
+                if (openAt < keepFrom) keepFrom = openAt;
+                if (closeEnd > keepTo) keepTo = closeEnd;
+            }
+            return CheckOutside(ctx, keepFrom, keepTo);
+        }
         string prefix = pre.Substring(0, start);
         string suffix = pre.Substring(end);
         bool ok = true;
@@ -1438,12 +1469,39 @@ internal static class PasteAbuseProbe {
         if (length < 0) return true;
         string inserted = ctx.PostText.Substring(start, length);
         string payloadText = CanonicalNewlines(ctx.Payload.Text), insertedText = CanonicalNewlines(inserted);
+        string unwrappedText = UnwrapBalancedSpanEdges(ctx.PreDoc, start, end, insertedText);
         int want = CountNewlines(payloadText);
-        int got = CountNewlines(insertedText) - PlacementSeparators(payloadText, insertedText);
+        int got = CountNewlines(insertedText) - PlacementSeparators(payloadText, unwrappedText);
         if (want != got) {
             return Fail(ctx, "b:lines", "a plain-text paste of " + want + " line break(s) inserted " + got + ": [" + Short(inserted, 240) + "]");
         }
         return true;
+    }
+    static List<MarkdownInlineSpans.Span> EnclosingInlineSpans(DocView doc, int start, int end, out int lineOffset) {
+        lineOffset = 0;
+        if (doc == null || doc.Count == 0 || start < 0 || end < start) return null;
+        int line = LineOf(doc, Math.Min(start, doc.Text.Length));
+        if (line < 0 || line >= doc.Count || end > doc.Ends[line]) return null;
+        lineOffset = doc.Starts[line];
+        string text = doc.Lines[line];
+        MarkdownLivePreview.LineInfo info = MarkdownLivePreview.ParseInlineText(text, false);
+        return MarkdownInlineSpans.PasteSplitSpans(MarkdownInlineSpans.Build(info, text), start - lineOffset, end - lineOffset);
+    }
+    static string UnwrapBalancedSpanEdges(DocView doc, int start, int end, string inserted) {
+        int lineOffset;
+        List<MarkdownInlineSpans.Span> enclosing = EnclosingInlineSpans(doc, start, end, out lineOffset);
+        if (enclosing == null || enclosing.Count == 0 || String.IsNullOrEmpty(inserted)) return inserted;
+        string closing, opening;
+        MarkdownInlineSpans.SplitMarkers(enclosing, out closing, out opening);
+        int from = 0, length = inserted.Length;
+        if (!String.IsNullOrEmpty(closing) && inserted.StartsWith(closing, StringComparison.Ordinal)) {
+            from = closing.Length;
+            length -= closing.Length;
+        }
+        if (!String.IsNullOrEmpty(opening) && length >= opening.Length && inserted.EndsWith(opening, StringComparison.Ordinal)) {
+            length -= opening.Length;
+        }
+        return from == 0 && length == inserted.Length ? inserted : inserted.Substring(from, length);
     }
     static int PlacementSeparators(string payload, string inserted) {
         int lead = EdgeNewlines(inserted, true) - EdgeNewlines(payload, true);

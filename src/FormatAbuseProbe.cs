@@ -1006,7 +1006,7 @@ internal static class FormatAbuseProbe {
         internal char BulletChar, Separator;
     }
     internal sealed class ScanList {
-        internal int Indent, Content, Number;
+        internal int Indent, Content, Number, QuoteDepth;
         internal bool Ordered, Task;
         internal ScanList Parent;
     }
@@ -1182,21 +1182,22 @@ internal static class FormatAbuseProbe {
             // A line with no content of its own does not end a list (the live block cache keeps
             // it open; the block after a blank line, a table row included, ends it there), and a
             // line of just U+3000 is content, so it is not blank and does not keep a list.
-            bool blank = (quote <= 0 && BlankLine(text)) ||
+            bool plainBlank = BlankLine(text);
+            bool blank = (quote <= 0 && plainBlank) ||
                 (quoteLevels > 0 && quoteLevels == quote && BlankLine(text, quoteBody));
-            ScanList scanned = NextList(text, ListScanStart(text), previous);
-            ScanList list = blank ? previous : scanned;
+            // A quote line indented to an open item's content column is a quote inside that item
+            // (MarkdownLivePreview.QuoteContinuationList): the list stays open and the block's quote stays 0.
+            ScanList quoteItem = quoteLevels > 0 && quote <= 0 && !blank && previous != null ? QuoteContinuationList(text, previous) : null;
+            bool itemQuote = quoteItem != null;
+            // Lists belong to the quote depth they were opened at (MarkdownLivePreview.PreviousListForQuote);
+            // a fully blank line after a quote line keeps only the enclosing list of the quote it leaves.
+            ScanList prevList = itemQuote ? null : PreviousListForQuote(previous, quote, quoteLevels, text);
+            ScanList scanned = NextList(text, ListScanStart(text), prevList, quoteLevels);
+            ScanList list = itemQuote ? quoteItem : (blank || plainBlank && quote > 0) ? prevList : scanned;
             // A marker-less line indented to an open item's content column continues that item
             // (MarkdownLivePreview.ContinuationList); a lazy line after a quote paragraph does not.
             if (list == null && !blank && previous != null && (quote <= 0 || quoteLevels > 0))
-                list = ContinuationList(text, ListScanStart(text), previous, beforeSetext && quoteLevels == 0 && SetextUnderlineLevel(text) > 0);
-            // A quote line indented to an open item's content column is a quote inside that item
-            // (MarkdownLivePreview.QuoteContinuationList): the list stays open and the block's quote stays 0.
-            bool itemQuote = false;
-            if (list == null && !blank && quoteLevels > 0 && quote <= 0) {
-                list = QuoteContinuationList(text, previous);
-                itemQuote = list != null;
-            }
+                list = ContinuationList(text, ListScanStart(text), prevList, beforeSetext && quoteLevels == 0 && SetextUnderlineLevel(text) > 0);
             // The quote the next line reads: this line's own markers, or a lazy continuation of
             // the open paragraph that cannot start a block of its own.
             if (itemQuote) {
@@ -1340,18 +1341,40 @@ internal static class FormatAbuseProbe {
         }
         return levels > 0 ? p : 0;
     }
-    static ScanList NextList(string text, int start, ScanList previous) {
+    static int ColumnsToNextQuoteMarker(string text, int skipQuotes) {
+        int p = 0, columns = 0;
+        for (int q = 0; q < skipQuotes; q++) {
+            if (q == 0) while (p < text.Length && (text[p] == ' ' || text[p] == '\t')) p++;
+            if (p >= text.Length || text[p] != '>') break;
+            p++;
+            if (p < text.Length && (text[p] == ' ' || text[p] == '\t')) p++;
+        }
+        while (p < text.Length && (text[p] == ' ' || text[p] == '\t')) { columns += text[p] == '\t' ? 4 : 1; p++; }
+        return columns;
+    }
+    static ScanList PreviousListForQuote(ScanList beforeList, int beforeQuote, int quote, string text) {
+        if (beforeList == null || quote == beforeQuote) return beforeList;
+        if (quote > beforeQuote) {
+            int columns = ColumnsToNextQuoteMarker(text, beforeQuote);
+            for (ScanList state = beforeList; state != null; state = state.Parent) if (state.QuoteDepth <= beforeQuote && state.Content <= columns) return state;
+            return null;
+        }
+        for (ScanList state = beforeList; state != null; state = state.Parent) if (state.QuoteDepth == quote) return state;
+        return null;
+    }
+    static ScanList NextList(string text, int start, ScanList previous, int quoteDepth) {
         ListPrefix prefix;
         if (!ReadList(text, start, out prefix)) return null;
         // A marker more indented than its predecessor is a child only when it reaches that
         // item's content column (CommonMark: "1. " content starts at column 3, so a two-space
         // bullet closes the item and opens a sibling list). A marker at the item's own column is
         // a sibling of it, and one to its left is already handled by the Indent test below.
-        while (previous != null && (previous.Indent > prefix.Indent ||
+        while (previous != null && previous.QuoteDepth == quoteDepth && (previous.Indent > prefix.Indent ||
             previous.Indent == prefix.Indent && (previous.Ordered != prefix.Ordered || previous.Task != prefix.Task) ||
             previous.Indent < prefix.Indent && prefix.Indent < previous.Content)) previous = previous.Parent;
-        bool same = previous != null && previous.Indent == prefix.Indent;
+        bool same = previous != null && previous.QuoteDepth == quoteDepth && previous.Indent == prefix.Indent;
         var state = new ScanList();
+        state.QuoteDepth = quoteDepth;
         state.Indent = prefix.Indent;
         state.Content = prefix.Content;
         state.Ordered = prefix.Ordered;

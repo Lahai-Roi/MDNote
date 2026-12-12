@@ -229,6 +229,8 @@ public partial class MainWindow {
         UserFixWatch.Mark("composition-close"); VerifyCompositionClose(outDir, check);
         UserFixWatch.Mark("close-open-cancel"); VerifyCloseOpenCancel(check);
         UserFixWatch.Mark("composition-settle"); VerifyCompositionSettle(check);
+        UserFixWatch.Mark("deferred-tab"); VerifyDeferredTab(outDir,check);
+        UserFixWatch.Mark("deferred-toggle"); VerifyDeferredToggle(check);
         UserFixWatch.Mark("unrelated-prompt"); VerifyUnrelatedPromptClose(check);
         UserFixWatch.Mark("search-live"); VerifySearchLiveUpdate(check);
         UserFixWatch.Mark("standin"); VerifyStandInBar(check);
@@ -613,6 +615,45 @@ public partial class MainWindow {
             check("W2 close waits one retry turn after the composition ends",first&&settle&&!ready,"first="+first+", settle="+settle+", ready="+ready);
         }catch(Exception ex){check("W2 composition settle exception",false,ex.ToString());}
         finally{if(window!=null){window.ResetCloseDeferral();window.saved=window.text;window.savedTextMode=window.PlainText;window.Close();}}
+    }
+    static void VerifyDeferredTab(string outDir,Action<string,bool,string> check){
+        var window=new MainWindow {ShowInTaskbar=false,ShowActivated=false,Left=-20000};
+        try{
+            window.Show();
+            string external=Path.Combine(outDir,"external.md"),queued=Path.Combine(outDir,"queued.md");
+            window.path=external;var target=window.activeDocument;
+            window.CreateTab();window.path=queued;var internalTab=window.activeDocument;
+            window.CreateTab();var start=window.activeDocument;
+            window.QueueFileOpen(queued);
+            bool deferred=window.ActivateOpenFile(external)&&window.activeDocument==start&&window.pendingActivateTab==target;
+            window.Dispatcher.Invoke(System.Windows.Threading.DispatcherPriority.Background,new Action(delegate{}));
+            bool drained=window.activeDocument==internalTab&&window.pendingActivateTab==target;
+            window.Dispatcher.Invoke(System.Windows.Threading.DispatcherPriority.Background,new Action(delegate{}));
+            check("P2-13 drain preserves external activation",deferred&&drained&&window.activeDocument==target,"deferred="+deferred+", drained="+drained);
+            window.documentOperationBusy=true;
+            deferred=window.ActivateOpenFile(queued)&&window.activeDocument==target&&window.pendingActivateTab==internalTab;
+            window.CancelFileOpen();
+            window.Dispatcher.Invoke(System.Windows.Threading.DispatcherPriority.Background,new Action(delegate{}));
+            check("P2-13 busy activation resumes on unlock",deferred&&window.activeDocument==internalTab,"deferred="+deferred);
+        }catch(Exception ex){check("P2-13 deferred tab exception",false,ex.ToString());}
+        finally{window.documentOperationBusy=false;window.Close();}
+    }
+    static void VerifyDeferredToggle(Action<string,bool,string> check){
+        var window=new MainWindow {ShowInTaskbar=false,ShowActivated=false,Left=-20000};
+        try{
+            window.Show();window.SetMode(false);var reader=window.activeDocument;
+            window.CreateTab();var editor=window.source;
+            editor.SimulateImeComposition();window.imeComposing=true;
+            window.Toggle();
+            bool released=false;
+            editor.RunAfterComposition(delegate{released=true;});
+            window.imeComposing=false;
+            editor.SimulateCapturedImeResult("가");editor.SimulateImeCommit(1);editor.TextArea.PerformTextInput("가");
+            window.SelectTabForSwitch(reader);
+            window.Dispatcher.Invoke(System.Windows.Threading.DispatcherPriority.Background,new Action(delegate{}));
+            check("P2-16 delayed IME toggle leaves reader unchanged",released&&window.activeDocument==reader&&!window.editing,"released="+released+", editing="+window.editing);
+        }catch(Exception ex){check("P2-16 deferred toggle exception",false,ex.ToString());}
+        finally{window.imeComposing=false;window.Close();}
     }
     // W1: a close that lands while a save prompt opened outside a close batch (Ctrl+W asks the same
     // way) is up must wait for that prompt. Running the batch underneath it stacked a second prompt

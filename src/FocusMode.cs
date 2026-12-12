@@ -40,7 +40,7 @@ public partial class MainWindow {
         item.Header=FocusChoiceText(choice.Level);return true;
     }
     SourceEditor focusEditor;
-    bool focusLayoutHooked;
+    bool focusLayoutHooked,focusCloseHooked;
     void SetFocusLevel(int level){SetFocusModes(level,typewriterMode,true);}
     void SetTypewriterMode(bool value){SetFocusModes(focusMode,value,true);}
     void ToggleFocusFromHeader(){SetFocusLevel(focusMode!=0?0:focusLastLevel);}
@@ -86,12 +86,13 @@ public partial class MainWindow {
         });
     }
     void SyncFocusModes(){
-        if(!focusLayoutHooked&&(focusMode!=0||typewriterMode)){focusLayoutHooked=true;LayoutUpdated+=FocusLayoutUpdated;}
+        if(!focusLayoutHooked&&!focusCloseHooked&&(focusMode!=0||typewriterMode)){focusLayoutHooked=true;focusCloseHooked=true;LayoutUpdated+=FocusLayoutUpdated;Closed+=FocusWindowClosed;}
         var editor=source;focusEditor=editor;if(editor==null)return;
         FocusSurface surface=FocusSurface.Of(editor);
         if(surface==null){if(focusMode==0&&!typewriterMode)return;surface=FocusSurface.Create(editor,this);}
         surface.Sync(focusMode,typewriterMode);
     }
+    void FocusWindowClosed(object sender,EventArgs e){Closed-=FocusWindowClosed;if(focusLayoutHooked){focusLayoutHooked=false;LayoutUpdated-=FocusLayoutUpdated;}}
     void FocusLayoutUpdated(object sender,EventArgs e){if(!Object.ReferenceEquals(source,focusEditor))SyncFocusModes();}
 #if PROBES
     internal SourceEditor FocusProbeEditor{get{return source;}}
@@ -261,7 +262,7 @@ public partial class MainWindow {
             centreWork=null;if(!typeOn||!centrePending)return;
             if(document==null||!editor.IsLoaded||editor.ViewportHeight<=0||editor.TextArea.ActualHeight<=0){CancelCentre();return;}
             var caret=editor.TextArea.Caret;int line=caret.Line;bool verify=centrePasses>0;
-            if(!verify&&line==centredLine&&!Double.IsNaN(centredRowTop)&&(editor.ImeBusy||editor.ImeCompositionActive())){CancelCentre();return;}
+            if(!verify&&line==centredLine&&!Double.IsNaN(centredRowTop)&&editor.OwnsActiveComposition){CancelCentre();return;}
             double top=view.GetVisualPosition(caret.Position,VisualYPosition.LineTop).Y,bottom=view.GetVisualPosition(caret.Position,VisualYPosition.LineBottom).Y;
             if(!verify&&line==centredLine&&!Double.IsNaN(centredRowTop)&&Math.Abs(top-centredRowTop)<0.5){CancelCentre();return;}
             centredRowTop=top;centredLine=line;

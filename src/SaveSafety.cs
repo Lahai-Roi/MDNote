@@ -62,7 +62,16 @@ internal sealed class SavedBaseline {
         return true;
     }
 }
-internal class SaveConflictException:IOException {internal readonly string ObservedVersion;internal readonly DiskFile.Target ObservedTarget;internal SaveConflictException():base(MainWindow.TranslatedText(MainWindow.SavedLanguage(),"파일을 연 뒤 다른 창이나 프로그램에서 내용이 변경되었습니다. 다른 이름으로 저장하여 두 버전을 보존해 주세요.")) {}internal SaveConflictException(string message):base(message) {}internal SaveConflictException(string message,string observedVersion,DiskFile.Target observedTarget=null):base(message){ObservedVersion=observedVersion;ObservedTarget=observedTarget;}}
+internal class SaveConflictException:IOException {
+    internal readonly string ObservedVersion;
+    internal readonly DiskFile.Target ObservedTarget;
+    internal readonly bool Published;
+    internal static string ConflictMessage(){return MainWindow.TranslatedText(MainWindow.SavedLanguage(),"파일을 연 뒤 다른 창이나 프로그램에서 내용이 변경되었습니다. 다른 이름으로 저장하여 두 버전을 보존해 주세요.");}
+    internal SaveConflictException():this(ConflictMessage()){}
+    internal SaveConflictException(string message,string observedVersion=null,DiskFile.Target observedTarget=null,bool published=false,Exception cause=null):base(message,cause){
+        ObservedVersion=observedVersion;ObservedTarget=observedTarget;Published=published;
+    }
+}
 internal sealed class SaveTargetInUseException:SaveConflictException {internal SaveTargetInUseException():base(MainWindow.TranslatedText(MainWindow.SavedLanguage(),"이 파일은 다른 탭이나 창에서 이미 열려 있습니다. 그 탭이나 창에서 저장해 주세요.")) {}}
 internal static class FileVersion {
 internal static string Of(byte[] bytes){using(var hash=SHA256.Create())return Convert.ToBase64String(hash.ComputeHash(bytes));}
@@ -79,6 +88,26 @@ internal static class DiskFile {
     static extern SafeFileHandle CreateFileW(string path,uint access,uint share,IntPtr security,uint disposition,uint flags,IntPtr template);
     [DllImport("kernel32.dll",SetLastError=true)]
     static extern bool GetFileInformationByHandle(SafeFileHandle handle,out HandleInfo info);
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true,ExactSpelling=true)]
+    static extern bool GetVolumeInformationByHandleW(SafeFileHandle handle,StringBuilder volumeName,uint volumeNameSize,out uint serial,out uint maxComponent,out uint flags,StringBuilder fileSystemName,uint fileSystemNameSize);
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,ExactSpelling=true)]
+    static extern uint GetDriveTypeW(string root);
+#if PROBES
+    internal static Func<string,bool> StableIdsOverride;
+#endif
+    static bool StableFileIds(string path,SafeFileHandle handle){
+#if PROBES
+        if(StableIdsOverride!=null)return StableIdsOverride(path);
+#endif
+        var fileSystem=new StringBuilder(64);uint serial,maxComponent,flags;
+        if(!GetVolumeInformationByHandleW(handle,null,0,out serial,out maxComponent,out flags,fileSystem,(uint)fileSystem.Capacity))return false;
+        if(!String.Equals(fileSystem.ToString(),"NTFS",StringComparison.OrdinalIgnoreCase))return false;
+        string root;
+        try{root=Path.GetPathRoot(path);}catch(ArgumentException){return false;}
+        if(String.IsNullOrEmpty(root))return false;
+        if(!root.EndsWith("\\",StringComparison.Ordinal))root+="\\";
+        return GetDriveTypeW(root)!=4;
+    }
     [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true,ExactSpelling=true)]
     static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle,StringBuilder path,uint capacity,uint flags);
     [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true,ExactSpelling=true)]
@@ -121,7 +150,8 @@ internal static class DiskFile {
         readonly uint volume;
         readonly ulong index;
         internal Target(string name,string path,bool exists,uint volume,ulong index){Name=name;Path=path;Exists=exists;this.volume=volume;this.index=index;}
-        internal bool SameIdentity(Target other){return other!=null&&Exists&&other.Exists&&index!=0&&volume==other.volume&&index==other.index;}
+        internal bool HasFileIdentity {get{return Exists&&index!=0;}}
+        internal bool SameIdentity(Target other){return other!=null&&HasFileIdentity&&other.HasFileIdentity&&volume==other.volume&&index==other.index;}
         internal bool Matches(string otherName,Target other){
             return other!=null&&(SameIdentity(other)||SamePath(Path,other.Path))
                 ||!String.IsNullOrEmpty(otherName)&&(SamePath(Name,otherName)||SamePath(Path,otherName));
@@ -134,7 +164,12 @@ internal static class DiskFile {
             return expected!=null&&String.Equals(expected,actual,StringComparison.Ordinal)&&Matches(Name,this,name,observed)
                 &&(observed==null||observed.Exists==Exists&&SamePathOrIdentity(observed));
         }
-        bool SamePathOrIdentity(Target other){return Exists&&index!=0&&other.index!=0?SameIdentity(other):SamePath(Path,other.Path);}
+        internal bool SamePathOrIdentity(Target other){
+            if(other==null||Exists!=other.Exists)return false;
+            if(HasFileIdentity&&other.HasFileIdentity)return SameIdentity(other);
+            if(Exists)return volume==other.volume&&index==other.index&&SamePath(Path,other.Path);
+            return SamePath(Path,other.Path);
+        }
         internal void VerifyCurrent(){
             Target now=Resolve(Name);
             if(!SamePath(Path,now.Path)||Exists!=now.Exists||Exists&&(volume!=now.volume||index!=now.index))
@@ -153,7 +188,7 @@ internal static class DiskFile {
             if(!Exists||volume!=info.Volume||index!=FileIndex(info))throw new SaveConflictException();
             return info.Links;
         }
-        internal string LeaseKey {get{return Exists?"file-id:"+volume+":"+index:Path;}}
+        internal string LeaseKey {get{return HasFileIdentity?"file-id:"+volume+":"+index:Path;}}
     }
     static string FinalPath(SafeFileHandle handle){
         var path=new StringBuilder(512);
@@ -211,12 +246,39 @@ internal static class DiskFile {
             }
         }
     }
-    internal static SaveConflictException Changed(string actual,Target observed=null){return new SaveConflictException(MainWindow.TranslatedText(MainWindow.SavedLanguage(),"파일을 연 뒤 다른 창이나 프로그램에서 내용이 변경되었습니다. 다른 이름으로 저장하여 두 버전을 보존해 주세요."),actual,observed);}
+    internal static SaveConflictException Changed(string actual,Target observed=null){return new SaveConflictException(SaveConflictException.ConflictMessage(),actual,observed);}
+    static DiskStamp ReadVersionStamp(FileStream stream,string name,string resolvedPath){
+        return StampFromHandle(name,stream.SafeFileHandle,FileVersion.Read(stream),resolvedPath);
+    }
+    static DiskStamp VerifyVersion(string path,string name,DiskStamp expected,bool compareIdentity){
+        using(var stream=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read)){
+            var stamp=ReadVersionStamp(stream,name,path);
+            if(compareIdentity&&(expected.Target==null||!expected.Target.SameIdentity(stamp.Target))||stamp.Fingerprint!=expected.Fingerprint)throw new SaveConflictException();
+            return stamp;
+        }
+    }
+    static DiskStamp VerifyPublication(Target target,DiskStamp stagedVersion,string displaced,DiskStamp expectedDisplacedVersion,bool compareIdentity){
+        bool verified=false;
+        try{
+            VerifyVersion(displaced,displaced,expectedDisplacedVersion,compareIdentity);
+            var stamp=VerifyVersion(target.Path,target.Name,stagedVersion,compareIdentity);
+            verified=true;
+            return stamp;
+        }catch(Exception error){
+            string backup=displaced;
+            try{
+                string conflict=Path.ChangeExtension(displaced,"conflict.bak");
+                File.Move(displaced,conflict);backup=conflict;
+            }catch(IOException){}catch(UnauthorizedAccessException){}catch(System.Security.SecurityException){}
+            throw new SaveConflictException(SaveConflictException.ConflictMessage()+Environment.NewLine+target.Path+Environment.NewLine+backup,published:true,cause:error);
+        }finally{if(verified)DiscardTemp(displaced);}
+    }
     internal static DiskStamp Write(Target target,byte[] bytes,string expectedVersion,Action<string> observe=null,Action beforeCommit=null,bool captureStamp=false){
-        string temp=TempPath(target,".tmp");DiskStamp stamp=null;
+        string temp=TempPath(target,".tmp");DiskStamp stamp=null,stagedVersion;
+        bool tempCreated=false;
         try{
             FileStream staged;
-            try{staged=new FileStream(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None,65536,FileOptions.SequentialScan);}
+            try{staged=new FileStream(temp,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None,65536,FileOptions.SequentialScan);tempCreated=true;}
             catch(UnauthorizedAccessException){
                 if(!target.Exists)throw;
                 if(beforeCommit!=null)beforeCommit();
@@ -234,6 +296,8 @@ internal static class DiskFile {
                 if(observe!=null)observe("writing-temp");
                 if(split<bytes.Length)stream.Write(bytes,split,bytes.Length-split);
                 stream.Flush(true);
+                stream.Position=0;
+                stagedVersion=ReadVersionStamp(stream,temp,temp);
             }
             if(observe!=null)observe("durable-temp");
             if(beforeCommit!=null)beforeCommit();
@@ -244,28 +308,58 @@ internal static class DiskFile {
                     RequireVersion(target,"missing",expectedVersion);
                     if(observe!=null)observe("before-move");
                     target.VerifyCurrent();
-                    try{File.Move(temp,target.Path);}catch(IOException){target.VerifyCurrent();throw;}
+                    try{File.Move(temp,target.Path);tempCreated=false;}catch(IOException){target.VerifyCurrent();throw;}
+                    if(captureStamp)stamp=ReadStamp(target.Name,stagedVersion.Fingerprint);
                 }else{
                     using(var current=new FileStream(target.Path,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete)){
                         overwrite=target.VerifyHandle(current.SafeFileHandle)>1;
-                        RequireVersion(target,FileVersion.Read(current),expectedVersion);
+                        var expectedDisplacedVersion=ReadVersionStamp(current,target.Name,target.Path);
+                        RequireVersion(target,expectedDisplacedVersion.Fingerprint,expectedVersion);
                         target.VerifyCurrent();
                         if(!overwrite){
-                            try{File.Replace(temp,target.Path,null);}
-                            catch(UnauthorizedAccessException){overwrite=true;}
-                            catch(IOException error){if(!IsReplaceUnsupported(error))throw;overwrite=true;}
+                            bool stableIds=StableFileIds(target.Path,current.SafeFileHandle);
+                            if(stableIds&&(stagedVersion.Target==null||!stagedVersion.Target.HasFileIdentity||!target.SameIdentity(expectedDisplacedVersion.Target)))
+                                throw new SaveConflictException();
+                            string displaced=TempPath(target,".old");
+                            try{ReplaceTarget(temp,target.Path,displaced);tempCreated=false;}
+                            catch(Exception error){
+                                if(File.Exists(displaced))throw RestoreDisplaced(target,displaced,error);
+                                if(!File.Exists(target.Path))throw new IOException(error.Message+Environment.NewLine+displaced,error);
+                                var io=error as IOException;
+                                if(error is UnauthorizedAccessException||(io!=null&&IsReplaceUnsupported(io)))overwrite=true;
+                                else throw;
+                            }
+                            if(!overwrite){
+                                var published=VerifyPublication(target,stagedVersion,displaced,expectedDisplacedVersion,stableIds);
+                                if(captureStamp)stamp=published;
+                            }
                         }
                     }
                     if(overwrite)using(var content=new FileStream(temp,FileMode.Open,FileAccess.Read,FileShare.Read))
                         stamp=WriteLinked(target,content,expectedVersion,captureStamp,TempPath(target,".bak"));
                 }
-                if(captureStamp&&!overwrite)stamp=ReadStamp(target.Name,null);
             }
             if(observe!=null)observe("committed");
             return stamp;
-        }finally{DiscardTemp(temp);}
+        }finally{if(tempCreated)DiscardTemp(temp);}
     }
     static void RequireVersion(Target target,string actual,string expected){if(expected!=null&&!String.Equals(actual,expected,StringComparison.Ordinal))throw Changed(actual,target);}
+#if PROBES
+    internal static Action<string,string,string> ReplaceOverride;
+#endif
+    static void ReplaceTarget(string temp,string target,string displaced){
+#if PROBES
+        if(ReplaceOverride!=null){ReplaceOverride(temp,target,displaced);return;}
+#endif
+        File.Replace(temp,target,displaced);
+    }
+    static Exception RestoreDisplaced(Target target,string displaced,Exception error){
+        if(!File.Exists(target.Path)){
+            try{File.Move(displaced,target.Path);return error;}
+            catch(IOException){}catch(UnauthorizedAccessException){}
+        }
+        return new IOException(error.Message+Environment.NewLine+displaced,error);
+    }
     static string TempPath(Target target,string suffix){return Path.Combine(Path.GetDirectoryName(target.Path),".mdnote-"+Guid.NewGuid().ToString("N")+suffix);}
     static void DiscardTemp(string path){
         try{File.Delete(path);}catch(IOException){}catch(UnauthorizedAccessException){}
@@ -275,27 +369,40 @@ internal static class DiskFile {
         return code==unchecked((int)0x80070001)||code==unchecked((int)0x80070032)||code==unchecked((int)0x80070078);
     }
     static DiskStamp WriteLinked(Target target,Stream staged,string expectedVersion,bool captureStamp,string backup){
-        bool keepBackup=false;
+        string metadata=backup+".meta";
+        bool backupCreated=false,metadataCreated=false,keepBackup=false;
         try{
             using(var current=new FileStream(target.Path,FileMode.Open,FileAccess.ReadWrite,FileShare.None)){
                 target.VerifyHandle(current.SafeFileHandle);
-                if(expectedVersion!=null)RequireVersion(target,FileVersion.Read(current),expectedVersion);
+                string original=FileVersion.Read(current);
+                RequireVersion(target,original,expectedVersion);
                 target.VerifyCurrent();
                 current.Position=0;
                 using(var old=new FileStream(backup,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None)){
+                    backupCreated=true;
                     current.CopyTo(old);old.Flush(true);
+                    using(var sidecar=new FileStream(metadata,FileMode.CreateNew,FileAccess.Write,FileShare.None)){
+                        metadataCreated=true;
+                        byte[] record=new UTF8Encoding(false,true).GetBytes("target="+target.Path+"\nidentity="+target.LeaseKey+"\nsha256="+original+"\nbackup="+backup+"\n");
+                        sidecar.Write(record,0,record.Length);sidecar.Flush(true);
+                    }
+                    keepBackup=true;
                     try{
-                        current.Position=0;staged.CopyTo(current);current.SetLength(staged.Length);current.Flush(true);
+                        current.Position=0;staged.CopyTo(current);current.SetLength(staged.Length);current.Flush(true);keepBackup=false;
                     }catch(Exception writeError){
-                        keepBackup=true;
                         try{old.Position=0;current.Position=0;old.CopyTo(current);current.SetLength(old.Length);current.Flush(true);keepBackup=false;}
-                        catch(IOException){throw new IOException(writeError.Message+Environment.NewLine+backup,writeError);}
+                        catch(Exception){throw new IOException(writeError.Message+Environment.NewLine+backup,writeError);}
                         throw;
                     }
                 }
                 return captureStamp?StampFromHandle(target.Name,current.SafeFileHandle,null,target.Path):null;
             }
-        }finally{if(!keepBackup)DiscardTemp(backup);}
+        }finally{
+            if(!keepBackup){
+                if(backupCreated)DiscardTemp(backup);
+                if(metadataCreated)DiscardTemp(metadata);
+            }
+        }
     }
 }
 internal sealed class SaveLease:IDisposable {readonly Mutex gate;bool owned;internal static string BusyMessage(){return MainWindow.TranslatedText(MainWindow.SavedLanguage(),"다른 창에서 이 파일을 저장하고 있습니다. 잠시 후 다시 저장해 주세요.");}internal SaveLease(string path){string id=FileVersion.Of(Encoding.UTF8.GetBytes(path.ToUpperInvariant())).Replace('/','_').Replace('+','-');try{gate=new Mutex(false,"Local\\MDNote-save-"+id);}catch(UnauthorizedAccessException){throw new IOException(BusyMessage());}try{owned=gate.WaitOne(5000);}catch(AbandonedMutexException){owned=true;}if(!owned){gate.Dispose();throw new IOException(BusyMessage());}}public void Dispose(){if(owned){owned=false;gate.ReleaseMutex();}gate.Dispose();}}

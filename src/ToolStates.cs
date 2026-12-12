@@ -22,7 +22,8 @@ public partial class MainWindow {
     Button outlineTabButton,filesTabButton;
     Button outlineButton;MenuItem outlineMenuToggle;TextBlock outlineButtonLabel;
     readonly System.Windows.Controls.Primitives.Thumb outlineGrip=new System.Windows.Controls.Primitives.Thumb {Width=5,Cursor=System.Windows.Input.Cursors.SizeWE,Visibility=Visibility.Collapsed};
-    string outlineSignature;double outlineDragWidth;Style outlineRowStyle,outlineHeadingRowStyle;
+    string outlineSignature;double outlineDragOrigin,outlineDragWidth;bool outlineDragMoved;Style outlineRowStyle,outlineHeadingRowStyle;
+    void BeginOutlineDrag(){outlineDragOrigin=outlineDragWidth=ClampedPanelWidth();outlineDragMoved=false;}
     void BuildOutline(DockPanel top){
         outlineButton=CommandIcon("find","목차 열기/닫기",delegate{SetOutlinePanel(outline.Visibility!=Visibility.Visible);});
         outlineButton.Style=(Style)Resources["FormatViewButton"];
@@ -36,14 +37,25 @@ public partial class MainWindow {
         var tabFrame=new Border {Child=tabHeader,BorderThickness=new Thickness(0,0,0,1)};tabFrame.SetResourceReference(Border.BorderBrushProperty,"Line");
         var hostGrid=new Grid();hostGrid.RowDefinitions.Add(new RowDefinition {Height=GridLength.Auto});hostGrid.RowDefinitions.Add(new RowDefinition {Height=new GridLength(1,GridUnitType.Star)});hostGrid.Children.Add(tabFrame);Grid.SetRow(outlineBody,1);outlineBody.Children.Add(outline);hostGrid.Children.Add(outlineBody);
         outlineHost.Child=hostGrid;outlineHost.SetResourceReference(Border.BackgroundProperty,"Ribbon");outlineHost.SetResourceReference(Border.BorderBrushProperty,"Line");outlineHost.BorderThickness=new Thickness(1,0,0,0);DockPanel.SetDock(outlineHost,Dock.Right);root.Children.Add(outlineHost);UpdateOutlineTabChrome();
-        outlineGrip.Template=(ControlTemplate)System.Windows.Markup.XamlReader.Parse("<ControlTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' TargetType='Thumb'><Border Background='{TemplateBinding Background}'/></ControlTemplate>");outlineGrip.SetResourceReference(Control.BackgroundProperty,"Line");DockPanel.SetDock(outlineGrip,Dock.Right);root.Children.Add(outlineGrip);outline.IsVisibleChanged+=delegate{bool shown=outline.Visibility==Visibility.Visible;outlinePanelOpen=shown;outlineHost.Width=shown?PanelWidth():0;outlineGrip.Visibility=outline.Visibility;if(folderPanel!=null)folderPanel.Visibility=shown&&outlineFilesTab?Visibility.Visible:Visibility.Collapsed;Active(outlineButton,shown);outlineButton.ToolTip=OutlineToggleTip();if(outlineMenuToggle!=null)outlineMenuToggle.IsChecked=shown;System.Windows.Input.KeyboardNavigation.SetTabNavigation(outlineHost,shown?System.Windows.Input.KeyboardNavigationMode.Continue:System.Windows.Input.KeyboardNavigationMode.None);if(!shown&&outlineHost.IsKeyboardFocusWithin&&source!=null&&IsActive)source.Focus();HideImmersionChrome();};outline.SizeChanged+=delegate{if(outline.Visibility==Visibility.Visible&&outlineHost.Width>0&&!Double.IsNaN(outline.Width)&&Math.Abs(outlineHost.Width-outline.Width)>0.1)outlineHost.Width=PanelWidth();};outlineGrip.DragStarted+=delegate{outlineDragWidth=outline.Width;};outlineGrip.DragDelta+=delegate(object sender,System.Windows.Controls.Primitives.DragDeltaEventArgs args){if(outlineDragWidth<=0)outlineDragWidth=outline.Width;outlineDragWidth=Math.Max(180,Math.Min(Math.Max(180,ActualWidth-340),outlineDragWidth-args.HorizontalChange));outlineGrip.RenderTransform=new TranslateTransform(outline.Width-outlineDragWidth,0);};outlineGrip.DragCompleted+=delegate{if(outlineDragWidth>0){outline.Width=outlineDragWidth;if(outlinePanelOpen)outlineHost.Width=outlineDragWidth;}outlineGrip.RenderTransform=Transform.Identity;outlineDragWidth=0;outlineSignature=null;RefreshOutline();};
+        outlineGrip.Template=(ControlTemplate)System.Windows.Markup.XamlReader.Parse("<ControlTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' TargetType='Thumb'><Border Background='{TemplateBinding Background}'/></ControlTemplate>");outlineGrip.SetResourceReference(Control.BackgroundProperty,"Line");DockPanel.SetDock(outlineGrip,Dock.Right);root.Children.Add(outlineGrip);outline.IsVisibleChanged+=delegate{bool shown=outline.Visibility==Visibility.Visible;outlinePanelOpen=shown;if(shown)ApplyOutlinePanelWidth();else outlineHost.Width=0;outlineGrip.Visibility=outline.Visibility;if(folderPanel!=null)folderPanel.Visibility=shown&&outlineFilesTab?Visibility.Visible:Visibility.Collapsed;Active(outlineButton,shown);outlineButton.ToolTip=OutlineToggleTip();if(outlineMenuToggle!=null)outlineMenuToggle.IsChecked=shown;System.Windows.Input.KeyboardNavigation.SetTabNavigation(outlineHost,shown?System.Windows.Input.KeyboardNavigationMode.Continue:System.Windows.Input.KeyboardNavigationMode.None);if(!shown&&outlineHost.IsKeyboardFocusWithin&&source!=null&&IsActive)source.Focus();HideImmersionChrome();};outline.SizeChanged+=delegate{if(outline.Visibility==Visibility.Visible&&outlineHost.Width>0&&!Double.IsNaN(outline.Width)&&Math.Abs(outlineHost.Width-outline.Width)>0.1)ApplyOutlinePanelWidth();};
+        outlineGrip.DragStarted+=delegate{BeginOutlineDrag();};
+        outlineGrip.DragDelta+=delegate(object sender,System.Windows.Controls.Primitives.DragDeltaEventArgs args){
+            if(outlineDragWidth<=0)BeginOutlineDrag();
+            outlineDragWidth=Math.Max(180,Math.Min(Math.Max(180,ActualWidth-340),outlineDragWidth-args.HorizontalChange));
+            outlineDragMoved=outlineDragWidth!=outlineDragOrigin;
+            outlineGrip.RenderTransform=new TranslateTransform(outlineDragOrigin-outlineDragWidth,0);
+        };
+        outlineGrip.DragCompleted+=delegate{
+            if(outlineDragMoved){outline.Width=outlineDragWidth;if(outlinePanelOpen)ApplyOutlinePanelWidth();}
+            outlineGrip.RenderTransform=Transform.Identity;outlineDragWidth=0;outlineDragMoved=false;outlineSignature=null;RefreshOutline();
+        };
         ScrollViewer.SetHorizontalScrollBarVisibility(outline,ScrollBarVisibility.Auto);outline.Padding=new Thickness(5,7,5,7);
         documentTabs.SelectionChanged+=delegate{if(switchingTabs)return;if(outlinePanelOpen&&outlineFilesTab)Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background,new Action(FolderTabPathChanged));};
     }
     void SetOutlinePanel(bool show){
         if(show&&PlainText)ForceFilesTabForText();
         outlinePanelOpen=show;
-        outlineHost.Width=show?PanelWidth():0;
+        if(show)ApplyOutlinePanelWidth();else outlineHost.Width=0;
         bool closeWhileHidden=!show&&!outline.IsVisible&&outline.Visibility==Visibility.Visible;
         outline.Visibility=show?Visibility.Visible:Visibility.Collapsed;
         if(closeWhileHidden)ClearClosedOutline();
@@ -57,6 +69,8 @@ public partial class MainWindow {
         HideImmersionChrome();
     }
     double PanelWidth(){double width=outline.Width;return Double.IsNaN(width)||width<=0?220:width;}
+    double ClampedPanelWidth(){double width=PanelWidth();if(ActualWidth>0)width=Math.Min(width,Math.Max(180,ActualWidth-340));return width;}
+    void ApplyOutlinePanelWidth(){if(!outlinePanelOpen)return;double width=ClampedPanelWidth();outlineHost.Width=width;outline.MaxWidth=width;}
     Button PanelTabButton(string text,bool files){
         var label=new TextBlock {Text=T(text),FontFamily=new FontFamily(family),FontSize=Math.Max(12,Math.Min(14,fontSize)),HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,5,0,5)};
         label.SetResourceReference(TextBlock.ForegroundProperty,"Muted");

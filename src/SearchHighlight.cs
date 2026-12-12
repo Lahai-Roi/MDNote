@@ -16,7 +16,8 @@ internal sealed class SearchHighlight : Adorner {
 #if PROBES
     internal int MeasuredCharacters;
 #endif
-    readonly List<int> extraStarts=new List<int>(),extraLengths=new List<int>();
+    static readonly List<int> EmptyExtras=new List<int>();
+    List<int> extraStarts=EmptyExtras,extraLengths=EmptyExtras;
     const int IndexedThreshold=4000;
     MatchRanges indexedExtras;
     List<int> extraMatchList;
@@ -27,50 +28,66 @@ internal sealed class SearchHighlight : Adorner {
 #endif
     internal SearchHighlight(UIElement element):base(element){IsHitTestVisible=false;}
     internal void Clear(){SourceStart=-1;SourceLength=0;ClearExtras();Reposition();}
-    internal void ClearExtras(){extraStarts.Clear();extraLengths.Clear();indexedExtras=null;extraMatchList=null;extrasDocument=null;extrasVersion=null;}
+    internal void ClearExtras(){extraStarts=extraLengths=EmptyExtras;indexedExtras=null;extraMatchList=null;extrasDocument=null;extrasVersion=null;}
     internal void SetMatches(MainWindow.SearchMap map,List<int> matches,int plainLength){
         if(Object.ReferenceEquals(extraMatchList,matches)){Reposition();return;}
         SourceStart=-1;SourceLength=0;ClearExtras();
         var source=(SourceEditor)AdornedElement;
         extrasDocument=source.Document;extrasVersion=extrasDocument.Version;extraMatchList=matches;
+        PrepareMatches(map,matches,plainLength,extrasDocument.TextLength);
         if(matches.Count>IndexedThreshold){
             indexedExtras=map.HighlightRanges;
         }else{
-            for(int i=0;i<matches.Count;i++){
-                int at,length;bool isProtected;
-                MainWindow.MapMatchSourceRange(map,matches[i],map.Lengths==null?plainLength:map.Lengths[i],extrasDocument.TextLength,out at,out length,out isProtected);
-                if(length>0){extraStarts.Add(at);extraLengths.Add(length);}
-            }
+            extraStarts=map.HighlightRanges.ExtraStarts;extraLengths=map.HighlightRanges.ExtraLengths;
         }
         Reposition();
     }
     internal static void PrepareMatches(MainWindow.SearchMap map,List<int> matches,int plainLength,int documentLength){
-        if(matches.Count>IndexedThreshold&&map.HighlightRanges==null)map.HighlightRanges=new MatchRanges(map,matches,plainLength,documentLength);
+        if(map.HighlightRanges==null)map.HighlightRanges=new MatchRanges(map,matches,plainLength,documentLength);
     }
     internal sealed class MatchRanges {
         readonly MainWindow.SearchMap map;
         readonly List<int> matches;
         readonly int plainLength;
-        readonly int[] starts,ends,maxEnds;
+        readonly int[] starts,ends,maxEnds,order;
+        readonly bool[] protectedMatches;
+        internal readonly List<int> ExtraStarts,ExtraLengths;
         internal MatchRanges(MainWindow.SearchMap map,List<int> matches,int plainLength,int documentLength){
             this.map=map;this.matches=matches;this.plainLength=plainLength;
-            if(map.SourceOffsets==null)return;
-            starts=new int[matches.Count];ends=new int[matches.Count];maxEnds=new int[matches.Count];
+            if(matches.Count<=IndexedThreshold){
+                ExtraStarts=new List<int>(matches.Count);ExtraLengths=new List<int>(matches.Count);
+            }
+            if(map.SourceOffsets!=null){
+                starts=new int[matches.Count];ends=new int[matches.Count];
+                if(map.Protected!=null)protectedMatches=new bool[matches.Count];
+            }else if(ExtraStarts==null)return;
             bool sorted=true;
             for(int i=0;i<matches.Count;i++){
                 int at,length;bool isProtected;
                 MainWindow.MapMatchSourceRange(map,matches[i],Length(i),documentLength,out at,out length,out isProtected);
+                if(ExtraStarts!=null&&length>0){ExtraStarts.Add(at);ExtraLengths.Add(length);}
+                if(starts==null)continue;
                 starts[i]=at;ends[i]=at+length;
+                if(protectedMatches!=null)protectedMatches[i]=isProtected;
                 if(i>0&&at<starts[i-1])sorted=false;
             }
-            if(!sorted)Array.Sort(starts,ends);
+            if(ExtraStarts!=null)return;
+            if(!sorted){
+                order=new int[matches.Count];
+                for(int i=0;i<order.Length;i++)order[i]=i;
+                Array.Sort(order,delegate(int a,int b){return starts[a].CompareTo(starts[b]);});
+            }
+            maxEnds=new int[matches.Count];
             int end=0;
-            for(int i=0;i<ends.Length;i++){end=Math.Max(end,ends[i]);maxEnds[i]=end;}
+            for(int i=0;i<ends.Length;i++){end=Math.Max(end,End(i));maxEnds[i]=end;}
+        }
+        internal void GetSourceRange(int index,out int start,out int length,out bool isProtected){
+            start=starts[index];length=ends[index]-start;isProtected=protectedMatches!=null&&protectedMatches[index];
         }
         internal int Count{get{return matches.Count;}}
         int Length(int index){return map.Lengths==null?plainLength:map.Lengths[index];}
-        internal int Start(int index){return starts!=null?starts[index]:map.DocumentOffset(matches[index]);}
-        internal int End(int index){return ends!=null?ends[index]:map.DocumentOffset(matches[index]+Length(index));}
+        internal int Start(int index){return starts!=null?starts[order==null?index:order[index]]:map.DocumentOffset(matches[index]);}
+        internal int End(int index){return ends!=null?ends[order==null?index:order[index]]:map.DocumentOffset(matches[index]+Length(index));}
         internal int FirstOverlapping(int offset){
             int lo=0,hi=Count;
             while(lo<hi){int mid=lo+(hi-lo)/2;if((maxEnds!=null?maxEnds[mid]:End(mid))<=offset)lo=mid+1;else hi=mid;}

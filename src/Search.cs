@@ -19,31 +19,35 @@ public partial class MainWindow {
     Button replaceOneButton,replaceAllButton;
     bool searchBusy,searchBuilt;
     /* WPF TextBox.Text excludes the live Korean IME syllable until commit. */
-    string searchComposing="";int searchComposingStart=-1;
+    string searchComposing="";int searchComposingStart=-1,searchComposingBase=-1,searchComposingReplace=0;
     /* Clicking a non-focusable WPF replace button does not force the replacement field's IME composition to commit. */
-    string replaceComposing="";int replaceComposingStart=-1;
+    string replaceComposing="";int replaceComposingStart=-1,replaceComposingBase=-1,replaceComposingReplace=0;
     TextBlock searchHint,replaceHint;
     string QueryText(){
         if(query==null)return "";
-        string text=query.Text;
         string composing=searchComposing;
-        if(composing==null||composing.Length==0)return text;
-        int at=searchComposingStart;
+        if(composing==null||composing.Length==0)return query.Text;
+        return ComposeSearchFieldText(query,composing,searchComposingStart,searchComposingBase,searchComposingReplace);
+    }
+    static string ComposeSearchFieldText(TextBox field,string composing,int start,int baseLen,int replaceLen){
+        string text=field.Text;
+        int at=start;
         if(at<0)at=0;
         if(at>text.Length)at=text.Length;
-        if(at+composing.Length<=text.Length&&String.CompareOrdinal(text,at,composing,0,composing.Length)==0)return text;
-        return text.Substring(0,at)+composing+text.Substring(at);
+        bool fits=at+composing.Length<=text.Length&&String.CompareOrdinal(text,at,composing,0,composing.Length)==0;
+        if(baseLen<0){
+            if(fits)return text;
+            return text.Substring(0,at)+composing+text.Substring(at);
+        }
+        if(fits&&text.Length==baseLen-replaceLen+composing.Length)return text;
+        int skip=text.Length>=baseLen?replaceLen:0;
+        return text.Substring(0,at)+composing+text.Substring(Math.Min(text.Length,at+skip));
     }
     string ReplacementText(){
         if(replacement==null)return "";
-        string text=replacement.Text;
         string composing=replaceComposing;
-        if(composing==null||composing.Length==0)return text;
-        int at=replaceComposingStart;
-        if(at<0)at=0;
-        if(at>text.Length)at=text.Length;
-        if(at+composing.Length<=text.Length&&String.CompareOrdinal(text,at,composing,0,composing.Length)==0)return text;
-        return text.Substring(0,at)+composing+text.Substring(at);
+        if(composing==null||composing.Length==0)return replacement.Text;
+        return ComposeSearchFieldText(replacement,composing,replaceComposingStart,replaceComposingBase,replaceComposingReplace);
     }
     StringComparison Comparison {get{return matchCase!=null&&matchCase.IsChecked==true?StringComparison.Ordinal:StringComparison.OrdinalIgnoreCase;}}
     Button SearchButton(Panel panel,string caption,Action action){var button=ActionButton(panel,caption,action);button.SetResourceReference(Control.BorderBrushProperty,"Line");button.Margin=new Thickness(6,0,0,0);CompactSearchButton(button);string key=OriginalKey(caption);button.ToolTip=T(key=="이전"?"이전 검색 결과":key=="다음"?"다음 검색 결과":key=="바꾸기"?"현재 항목 바꾸기":key=="모두 바꾸기"?"모든 일치 항목 바꾸기":key=="닫기"?"찾기/바꾸기 닫기 (Esc)":key);return button;}
@@ -141,7 +145,7 @@ public partial class MainWindow {
         bool korean=FindEscapeKorean();
         if(korean)return false;
         if(key==System.Windows.Input.Key.ImeProcessed)return true;
-        return source.ImeBusy||source.ImeCompositionActive();
+        return source.OwnsActiveComposition;
     }
     internal bool FindFieldOwnsEscape(System.Windows.Input.Key key,System.Windows.IInputElement focused){
         if(!searchBuilt||search.Visibility!=Visibility.Visible)return false;
@@ -164,13 +168,13 @@ public partial class MainWindow {
     static string SearchCompositionText(System.Windows.Input.TextCompositionEventArgs args){string composing=args.TextComposition==null?null:args.TextComposition.CompositionText;return String.IsNullOrEmpty(composing)?args.Text:composing;}
     void ChangeSearchComposition(TextBox field,string value,bool start){
         if(field==null)return;
-        if(field==query)SetSearchComposition(field,value,start,ref searchComposing,ref searchComposingStart);
-        else SetSearchComposition(field,value,start,ref replaceComposing,ref replaceComposingStart);
+        if(field==query)SetSearchComposition(field,value,start,ref searchComposing,ref searchComposingStart,ref searchComposingBase,ref searchComposingReplace);
+        else SetSearchComposition(field,value,start,ref replaceComposing,ref replaceComposingStart,ref replaceComposingBase,ref replaceComposingReplace);
         UpdateSearchFieldHint(field);
     }
-    static void SetSearchComposition(TextBox field,string value,bool start,ref string composing,ref int at){
-        if(String.IsNullOrEmpty(value)){composing="";at=-1;return;}
-        if(start||at<0)at=Math.Max(0,field.SelectionStart);
+    static void SetSearchComposition(TextBox field,string value,bool start,ref string composing,ref int at,ref int baseLen,ref int replaceLen){
+        if(String.IsNullOrEmpty(value)){composing="";at=-1;baseLen=-1;replaceLen=0;return;}
+        if(start||at<0){at=Math.Max(0,field.SelectionStart);baseLen=field.Text.Length;replaceLen=field.SelectionLength;}
         composing=value;
     }
     void UpdateSearchFieldHint(TextBox field){
@@ -242,7 +246,7 @@ public partial class MainWindow {
             ArmSearchSelectionCollapse(keepStart,keepLength);
         }else DisarmSearchSelectionCollapse();
         /* The window-level IME hook counts find-field results that never reach AvalonEdit's TextArea. */
-        if(source!=null&&source.ImeBusy&&!source.ImeCompositionActive())source.AbandonComposition("find closed");
+        if(source!=null&&source.ImeBusy&&!source.NativeEditorCompositionActive())source.AbandonComposition("find closed");
     }
     bool SearchMatchOnClose(out int start,out int length){
         start=-1;length=0;
@@ -274,7 +278,7 @@ public partial class MainWindow {
         if(key!=System.Windows.Input.Key.Left&&key!=System.Windows.Input.Key.Right)return;
         System.Windows.Input.ModifierKeys modifiers=CommandModifiers();
         if((modifiers&(System.Windows.Input.ModifierKeys.Shift|System.Windows.Input.ModifierKeys.Control|System.Windows.Input.ModifierKeys.Alt))!=0)return;
-        if(source.ImeBusy||source.ImeCompositionActive())return;
+        if(source.OwnsActiveComposition)return;
         int start=searchCollapseStart,length=searchCollapseLength;
         DisarmSearchSelectionCollapse();
         if(source.SelectionStart!=start||source.SelectionLength!=length)return;
@@ -323,7 +327,7 @@ public partial class MainWindow {
         internal int[] SourceOrder;
         internal List<HtmlTableVisibleMap> HtmlMaps;
         internal int[] LineViewStarts,LineDocStarts;
-        internal List<int> Starts,Lengths;
+        internal List<int> Lengths;
         internal bool TimedOut;
         internal SearchHighlight.MatchRanges HighlightRanges;
         static bool IsReorderedCaptionSeparator(int tok,HtmlTableVisibleMap hm){
@@ -689,11 +693,6 @@ public partial class MainWindow {
         if(map.Lengths==null){if(end-start!=QueryText().Length)return -1;int plain=matches.BinarySearch(start);return plain>=0?plain:-1;}
         int found=matches.BinarySearch(start);if(found<0||found>=map.Lengths.Count)return -1;return map.Lengths[found]==end-start?found:-1;
     }
-    int MatchLength(SearchMap map,int start){
-        if(map==null||map.Lengths==null||map.Starts==null)return QueryText().Length;
-        int at=map.Starts.BinarySearch(start);
-        return at>=0&&at<map.Lengths.Count?map.Lengths[at]:0;
-    }
     bool RegexOn {get{return matchRegex!=null&&matchRegex.IsChecked==true;}}
     Rx.Regex searchRegexCache;string searchRegexPattern;Rx.RegexOptions searchRegexOptions;bool searchRegexInvalid,searchRegexBackground;
     Rx.RegexOptions SearchRegexOptionsNow(){return Rx.RegexOptions.Multiline|Rx.RegexOptions.CultureInvariant|(matchCase!=null&&matchCase.IsChecked==true?Rx.RegexOptions.None:Rx.RegexOptions.IgnoreCase);}
@@ -705,6 +704,25 @@ public partial class MainWindow {
             catch(ArgumentException){searchRegexInvalid=true;}
         }
         return searchRegexCache;
+    }
+    static bool ValidSurrogateSpan(string text,int start,int length){
+        return start>=0&&length>=0&&start<=text.Length-length&&
+            (start==0||!Char.IsSurrogatePair(text,start-1))&&
+            (start+length==0||!Char.IsSurrogatePair(text,start+length-1));
+    }
+    static bool SplitsSourcePair(ITextSource text,int offset){
+        return offset>0&&offset<text.TextLength&&Char.IsLowSurrogate(text.GetCharAt(offset))&&Char.IsHighSurrogate(text.GetCharAt(offset-1));
+    }
+    static bool HasUnpairedSurrogate(string text){
+        for(int i=0;i<text.Length;i++){
+            if(!Char.IsSurrogate(text[i]))continue;
+            if(!Char.IsSurrogatePair(text,i))return true;
+            i++;
+        }
+        return false;
+    }
+    static bool ValidMatchSpan(SearchMap map,int start,int length){
+        return map.Lengths==null&&map.SourceOffsets==null||ValidSurrogateSpan(map.Text,start,length);
     }
     static void ScanRegex(Rx.Regex regex,string text,List<int> starts,List<int> lengths,System.Threading.CancellationToken token,int budgetMilliseconds){
         foreach(Rx.Match found in EnumerateRegex(regex,text,token,budgetMilliseconds)){
@@ -719,7 +737,7 @@ public partial class MainWindow {
             found=found==null?regex.Match(text):found.NextMatch();
             CheckRegexBudget(regex,text,token,budgetMilliseconds,clock);
             if(!found.Success)yield break;
-            yield return found;
+            if(found.Length==0||ValidSurrogateSpan(text,found.Index,found.Length))yield return found;
         }
     }
     static void CheckRegexBudget(Rx.Regex regex,string text,System.Threading.CancellationToken token,int budgetMilliseconds,System.Diagnostics.Stopwatch clock){
@@ -732,7 +750,7 @@ public partial class MainWindow {
             try{ScanRegex(regex,map.Text,starts,lengths,token,budgetMilliseconds);}
             catch(Rx.RegexMatchTimeoutException){starts.Clear();lengths.Clear();map.TimedOut=true;}
         }
-        map.Starts=starts;map.Lengths=lengths;return starts;
+        map.Lengths=lengths;return starts;
     }
     List<int> RegexMatches(SearchMap map,string pattern){
         return CollectRegexMatches(map,SearchRegex(pattern,SearchRegexOptionsNow()),System.Threading.CancellationToken.None,200);
@@ -820,7 +838,7 @@ public partial class MainWindow {
     }
     sealed class RegexReplacementValues {
         internal string[] Values;
-        internal bool TooLarge,TimedOut;
+        internal bool TooLarge,TimedOut,InvalidSurrogate;
     }
     static RegexReplacementValues ResolveRegexValues(SearchMap map,List<int> matches,Rx.Regex regex,ICSharpCode.AvalonEdit.Document.ITextSource raw,string replaceWith,int singleTargetIndex,System.Threading.CancellationToken token,int budget){
         var result=new RegexReplacementValues();
@@ -834,7 +852,11 @@ public partial class MainWindow {
                 if(singleTargetIndex<0||index==singleTargetIndex){
                     string expanded=ExpandMatchReplacement(found,regex,map,replaceWith,raw);
                     int at,len;bool prot;
-                    MapMatchSourceRange(map,found.Index,found.Length,raw.TextLength,out at,out len,out prot);
+                    MapMatchSourceRange(map,found.Index,found.Length,raw.TextLength,out at,out len,out prot,index);
+                    bool noOp=singleTargetIndex>=0&&found.Length==0&&expanded.Length==0;
+                    if(!noOp&&(!ValidMatchSpan(map,found.Index,found.Length)||HasUnpairedSurrogate(expanded))){
+                        result.InvalidSurrogate=true;return result;
+                    }
                     CheckRegexBudget(regex,map.Text,token,budget,clock);
                     removed+=len;inserted+=expanded.Length;
                     if(ReplaceProjectionTooLarge(raw.TextLength,removed,inserted)){result.TooLarge=true;return result;}
@@ -874,6 +896,7 @@ public partial class MainWindow {
         }else result=ResolveRegexValues(map,matches,regex,raw,replaceWith,singleTargetIndex,System.Threading.CancellationToken.None,200);
         if(result.TooLarge)ShowStatusNotice(T("결과가 너무 커서 바꾸지 않았습니다."));
         else if(result.TimedOut)ShowStatusNotice(T("시간 초과"));
+        else if(result.InvalidSurrogate)ShowPasteStructureRefusal();
         else if(result.Values!=null)apply(result.Values);
     }
     SearchMap searchCacheMap;List<int> searchCacheMatches;string searchCacheQuery;StringComparison searchCacheComparison;
@@ -955,6 +978,7 @@ public partial class MainWindow {
     SearchMap SearchMapCached(bool retryTimeout=false){
         if(SearchCacheDescribesQuery()&&(!retryTimeout||!searchCacheMap.TimedOut))return searchCacheMap;
         var map=Map();searchCacheMap=map;searchCacheMatches=Matches(map);searchCacheQuery=QueryText();searchCacheComparison=Comparison;
+        SearchHighlight.PrepareMatches(map,searchCacheMatches,searchCacheQuery.Length,source.Document.TextLength);
         searchCacheSource=source.Document;searchCacheVersion=source.Document.Version;
         searchCacheKey=CurrentSearchProjectionKey();
         searchTextStale=false;searchTextPending=false;
@@ -963,8 +987,8 @@ public partial class MainWindow {
     }
     List<int> SearchMatchesCached(SearchMap map){return Object.ReferenceEquals(map,searchCacheMap)&&searchCacheMatches!=null?searchCacheMatches:Matches(map);}
     int SearchCurrentCached(SearchMap map,List<int> matches){return Current(map,matches);}
-    bool SelectMatch(SearchMap map,int start){
-        int at,length;bool isProtected;MatchSourceRange(map,-1,start,QueryText().Length,out at,out length,out isProtected);
+    bool SelectMatch(SearchMap map,int matchIndex,int start){
+        int at,length;bool isProtected;MatchSourceRange(map,matchIndex,start,QueryText().Length,out at,out length,out isProtected);
         if(length<0||(length==0&&map.Lengths==null)||at<0||at>source.Document.TextLength||at+length>source.Document.TextLength)return false;
         if(isProtected){
             source.Select(at,0);
@@ -1034,9 +1058,7 @@ public partial class MainWindow {
         matchCount.Text=map.TimedOut?T("시간 초과"):(current+1)+" / "+matches.Count;
         matchCount.ToolTip=map.TimedOut?matchCount.Text:null;
         if(map.TimedOut){UpdateSearchHighlight(null,-1);RefreshReplaceButtonState();return;}
-        if(sourceHighlight!=null||searchHost.Visibility==Visibility.Visible)
-            SearchHighlight.PrepareMatches(map,matches,QueryText().Length,source.Document.TextLength);
-        if(current>=0)ShowSearchHighlight(map,matches[current]);else UpdateSearchHighlightAll(map,matches);
+        if(current>=0)ShowSearchHighlight(map,current,matches[current]);else UpdateSearchHighlightAll(map,matches);
         RefreshReplaceButtonState();
     }
     bool TryGetCurrentSearch(out SearchMap map,out List<int> matches){
@@ -1095,17 +1117,16 @@ public partial class MainWindow {
         SearchMap map;List<int> matches;
         replaceOneButton.IsEnabled=replaceAllButton.IsEnabled=TryGetReplaceResult(false,out map,out matches);
     }
-    void ShowSearchHighlight(SearchMap map,int index){
+    void ShowSearchHighlight(SearchMap map,int matchIndex,int index){
         if(index<0||map==null||(map.SourceOffsets==null&&map.Lengths==null)){UpdateSearchHighlight(map,index);return;}
-        int start,length;bool isProtected;MatchSourceRange(map,-1,index,QueryText().Length,out start,out length,out isProtected);
+        int start,length;bool isProtected;MatchSourceRange(map,matchIndex,index,QueryText().Length,out start,out length,out isProtected);
         UpdateSearchHighlight(null,-1);
         if(searchHost.Visibility==Visibility.Visible&&sourceHighlight!=null){sourceHighlight.SourceStart=start;sourceHighlight.SourceLength=length;sourceHighlight.Reposition();}
     }
     void MatchSourceRange(SearchMap map,int matchIndex,int matchPos,int plainLength,out int start,out int length,out bool isProtected){
-        int visLen=matchIndex>=0&&map!=null?LenAt(map,matchIndex,plainLength):MatchLength(map,matchPos);
-        MapMatchSourceRange(map,matchPos,visLen,source==null||source.Document==null?0:source.Document.TextLength,out start,out length,out isProtected);
+        MapMatchSourceRange(map,matchPos,LenAt(map,matchIndex,plainLength),source.Document.TextLength,out start,out length,out isProtected,matchIndex);
     }
-    internal static void MapMatchSourceRange(SearchMap map,int matchPos,int visLen,int documentLength,out int start,out int length,out bool isProtected){
+    internal static void MapMatchSourceRange(SearchMap map,int matchPos,int visLen,int documentLength,out int start,out int length,out bool isProtected,int matchIndex=-1){
         isProtected=false;
         start=matchPos;
         length=visLen;
@@ -1122,6 +1143,10 @@ public partial class MainWindow {
         }
         int[] offsets=map.SourceOffsets;
         if(offsets==null)return;
+        if(matchIndex>=0&&map.HighlightRanges!=null){
+            map.HighlightRanges.GetSourceRange(matchIndex,out start,out length,out isProtected);
+            return;
+        }
         bool[] prot=map.Protected;
         if(visLen==0&&map.Lengths!=null){
             start=matchPos<offsets.Length?offsets[matchPos]:(map.SourceEndOffset>=0?map.SourceEndOffset:documentLength);
@@ -1149,44 +1174,34 @@ public partial class MainWindow {
         start=minStart;
         length=maxEnd-minStart;
     }
-    string ReplacementForMatch(int sourceOffset,int sourceEnd,string value){
-        return ReplacementForMatch(sourceOffset,sourceEnd,value,-1,false,false);
-    }
-    string ReplacementForMatch(int sourceOffset,int sourceEnd,string value,int precedingBackslashes){
-        return ReplacementForMatch(sourceOffset,sourceEnd,value,precedingBackslashes,false,false);
-    }
     static bool ReplacementMayEscapePipe(ICSharpCode.AvalonEdit.Document.TextDocument document,int sourceOffset,int sourceEnd,string value){
         int clampedEnd=document!=null?Math.Min(Math.Max(sourceOffset,sourceEnd),document.TextLength):0;
         bool nearTrailingPipe=document!=null&&clampedEnd<document.TextLength&&(document.GetCharAt(clampedEnd)=='\\'||document.GetCharAt(clampedEnd)=='|');
         return nearTrailingPipe||(value.Length>0&&(value.IndexOfAny(new[]{'|','\r','\n'})>=0||value[value.Length-1]=='\\'));
     }
-    string ReplacementForMatch(int sourceOffset,int sourceEnd,string value,int precedingBackslashes,bool hasPreclassified,bool knownInTableRow){
-        ICSharpCode.AvalonEdit.Document.TextDocument document=source!=null?source.Document:null;
-        if(PlainText||document==null||!ReplacementMayEscapePipe(document,sourceOffset,sourceEnd,value))return value;
-        if(!hasPreclassified){
-            DocumentLine cellLine=null;List<MarkdownLivePreview.Cell> cells=null;
-            knownInTableRow=SourceInTableRow(sourceOffset)&&ReplacementStaysInTableCell(document,sourceOffset,sourceEnd,ref cellLine,ref cells);
-        }
-        if(!knownInTableRow)return value;
-        value=value.Replace("\r\n","\n").Replace('\r','\n');
-        int clampedEnd=Math.Min(Math.Max(sourceOffset,sourceEnd),document.TextLength);
-        var escaped=new StringBuilder(value.Length+4);
-        int backslashes;
-        if(precedingBackslashes>=0){
-            backslashes=precedingBackslashes;
-        }else{
-            int clampedStart=Math.Min(Math.Max(0,sourceOffset),document.TextLength);
-            var startLine=document.GetLineByOffset(clampedStart);
+    static string ReplacementForMatch(TextDocument document,SearchCell cell,int start,int end,string value,int backslashes=-1){
+        if(cell.Row==null||!ReplacementMayEscapePipe(document,start,end,value))return value;
+        if(backslashes<0){
             backslashes=0;
-            for(int p=clampedStart-1;p>=startLine.Offset;p--){
-                if(document.GetCharAt(p)!='\\')break;
-                backslashes++;
-            }
+            for(int p=start-1;p>=cell.Left&&document.GetCharAt(p)=='\\';p--)backslashes++;
         }
+        string escaped=EscapeCellMatchBody(cell,start,value,ref backslashes);
+        if(escaped==null)return null;
+        return FinishCellMatch(document,cell,end,escaped,backslashes);
+    }
+    static string FinishCellMatch(TextDocument document,SearchCell cell,int end,string escaped,int backslashes){
+        if(!MarkdownTableCommands.NeedsTrailingBackslashBeforePipe(document,cell.Offset,cell.Offset+cell.Row.Length,end,backslashes))return escaped;
+        return MarkdownTableCommands.CellParityChangesCode(cell.Row,end-cell.Offset)?null:escaped+"\\";
+    }
+    static string EscapeCellMatchBody(SearchCell cell,int start,string value,ref int backslashes){
+        value=value.Replace("\r\n","\n").Replace('\r','\n');
+        var escaped=new StringBuilder(value.Length+4);
         for(int i=0;i<value.Length;i++){
             char c=value[i];
             if(c=='|'){
                 if((backslashes&1)==0)escaped.Append('\\');
+                else if((i!=0||start==cell.Right||cell.Row[start-cell.Offset]!='|')&&
+                    MarkdownTableCommands.CellParityChangesCode(cell.Row,start-cell.Offset))return null;
                 escaped.Append(c);
                 backslashes=0;
             }else{
@@ -1194,22 +1209,71 @@ public partial class MainWindow {
                 if(c=='\\')backslashes++;else backslashes=0;
             }
         }
-        var endLine = document.GetLineByOffset(clampedEnd);
-        if (MarkdownTableCommands.NeedsTrailingBackslashBeforePipe(document, endLine.Offset, endLine.Offset + endLine.Length, clampedEnd, backslashes)) escaped.Append('\\');
         return escaped.ToString();
     }
-    bool ReplacementStaysInTableCell(TextDocument document,int start,int end,ref DocumentLine cachedLine,ref List<MarkdownLivePreview.Cell> cells){
+    static bool AllBackslashes(TextDocument document,int from,int to){
+        for(int p=from;p<to;p++)if(document.GetCharAt(p)!='\\')return false;
+        return true;
+    }
+    sealed class BackslashTail {internal int Length=-1,Count;}
+    static int PrecedingBackslashes(StringBuilder buffer,TextDocument document,int bufferStart,BackslashTail tail){
+        int length=buffer.Length,count;
+        if(tail.Length<0)count=PrecedingBackslashes(buffer,document,bufferStart);
+        else{
+            int q=length-1;
+            while(q>=tail.Length&&buffer[q]=='\\')q--;
+            count=q>=tail.Length?length-1-q:length-tail.Length+tail.Count;
+        }
+        tail.Length=length;tail.Count=count;
+        return count;
+    }
+    static int PrecedingBackslashes(StringBuilder buffer,TextDocument document,int bufferStart){
+        int count=0,q=buffer.Length-1;
+        while(q>=0&&buffer[q]=='\\'){count++;q--;}
+        if(q<0){var line=document.GetLineByOffset(bufferStart);for(int p=bufferStart-1;p>=line.Offset&&document.GetCharAt(p)=='\\';p--)count++;}
+        return count;
+    }
+    static bool RewriteTableBackslashChain(TextDocument document,SearchCell cell,List<int> starts,List<int> ends,List<string> rawVals,int leadingBackslashes,out string rewritten,out bool unchangedByProtection){
+        int chainStart=starts[0],chainEnd=ends[ends.Count-1];
+        string original=document.GetText(chainStart,chainEnd-chainStart);
+        rewritten=original;unchangedByProtection=true;
+        var escaped=new StringBuilder();var plain=new StringBuilder();
+        int backslashes=leadingBackslashes,copied=chainStart;
+        for(int k=0;k<starts.Count;k++){
+            string gap=document.GetText(copied,starts[k]-copied);
+            escaped.Append(gap);plain.Append(gap);backslashes+=gap.Length;
+            string body=EscapeCellMatchBody(cell,starts[k],rawVals[k],ref backslashes);
+            if(body==null)return false;
+            escaped.Append(body);plain.Append(rawVals[k]);
+            copied=ends[k];
+        }
+        string result=FinishCellMatch(document,cell,chainEnd,escaped.ToString(),backslashes);
+        if(result==null)return false;
+        rewritten=result;
+        unchangedByProtection=rewritten!=plain.ToString()&&rewritten==original;
+        return rewritten!=original;
+    }
+    sealed class SearchCellRow {
+        internal DocumentLine Line;
+        internal string Text;
+        internal List<MarkdownLivePreview.Cell> Cells;
+    }
+    struct SearchCell {
+        internal string Row;
+        internal int Offset,Left,Right;
+    }
+    static SearchCell SearchCellAt(TextDocument document,int start,int end,ref SearchCellRow cached){
         var line=document.GetLineByOffset(start);
-        if(end>line.EndOffset)return false;
-        if(cachedLine!=line){
-            cachedLine=line;
+        if(end>line.EndOffset)return default(SearchCell);
+        if(cached==null||cached.Line!=line){
             string text=document.GetText(line);
-            cells=MarkdownLivePreview.SplitCells(text);
+            cached=new SearchCellRow { Line=line,Text=text,Cells=MarkdownLivePreview.SplitCells(text) };
             if(MarkdownLivePreview.IsTableDelimiter(text)){
                 var block=MarkdownLivePreview.BlockAt(document,line,false,Int32.MaxValue);
-                if(!block.StateKnown||(block.Before.Table&&block.Before.TableStart==line.PreviousLine))cells.Clear();
+                if(!block.StateKnown||(block.Before.Table&&block.Before.TableStart==line.PreviousLine))cached.Cells.Clear();
             }
         }
+        var cells=cached.Cells;
         start-=line.Offset;end-=line.Offset;
         int left=0,right=cells.Count;
         while(left<right){
@@ -1217,9 +1281,62 @@ public partial class MainWindow {
             int a,b;MarkdownLivePreview.CellBounds(cells,mid,out a,out b);
             if(start<a)right=mid;
             else if(start>b)left=mid+1;
-            else return end<=b;
+            else if(end<=b)return new SearchCell { Row=cached.Text,Offset=line.Offset,Left=line.Offset+a,Right=line.Offset+b };
+            else break;
         }
-        return false;
+        return default(SearchCell);
+    }
+    sealed class SearchCellChange {
+        internal SearchCell Cell;
+        internal int First,Last,WrittenStart,WrittenEnd;
+    }
+    sealed class SearchCellPlan {
+        readonly List<SearchCellChange> changes=new List<SearchCellChange>();
+        int structuralEnd;
+        internal void Add(SearchCell cell,int start,int end,int writtenStart,int length){
+            var previous=changes.Count==0?null:changes[changes.Count-1];
+            if(cell.Row==null){
+                if(previous!=null&&start<previous.Cell.Right)changes.RemoveAt(changes.Count-1);
+                structuralEnd=end;
+                return;
+            }
+            if(cell.Left<structuralEnd)return;
+            if(previous==null||previous.Cell.Left!=cell.Left){
+                previous=new SearchCellChange { Cell=cell,First=start,WrittenStart=writtenStart };
+                changes.Add(previous);
+            }
+            previous.Last=end;previous.WrittenEnd=writtenStart+length;
+        }
+        internal void Normalize(ref int start,ref int end,ref string value,ref int caret,ref int view){
+            int origin=start,copied=start,delta=0,mappedCaret=caret,mappedView=view;
+            StringBuilder result=null;
+            foreach(var change in changes){
+                SearchCell cell=change.Cell;
+                int before=change.First-cell.Left,after=cell.Right-change.Last;
+                int left=change.WrittenStart-before,right=change.WrittenEnd+after;
+                string updated=cell.Row.Substring(cell.Left-cell.Offset,before)+
+                    value.Substring(change.WrittenStart-origin,change.WrittenEnd-change.WrittenStart)+
+                    cell.Row.Substring(change.Last-cell.Offset,after);
+                int local=change.WrittenEnd-left;
+                string normalized=MarkdownTableCommands.NormalizeCellResult(cell.Row,cell.Left-cell.Offset,cell.Right-cell.Offset,updated,ref local,
+                    delegate(int from){
+                        int threshold=left+delta+from;
+                        if(mappedCaret>=threshold)mappedCaret++;
+                        if(mappedView>=threshold)mappedView++;
+                    });
+                if(updated==normalized)continue;
+                if(result==null)result=new StringBuilder();
+                if(left<origin)start=cell.Left;
+                if(left>copied)result.Append(value,copied-origin,left-copied);
+                result.Append(normalized);
+                copied=right;
+                if(cell.Right>end)end=cell.Right;
+                delta+=normalized.Length-updated.Length;
+            }
+            if(result==null)return;
+            if(copied<origin+value.Length)result.Append(value,copied-origin,origin+value.Length-copied);
+            value=result.ToString();caret=mappedCaret;view=mappedView;
+        }
     }
     bool SourceInTableRow(int offset){
         ICSharpCode.AvalonEdit.Document.TextDocument document=source!=null?source.Document:null;
@@ -1265,7 +1382,7 @@ public partial class MainWindow {
         SearchProjectionKey destKey;
         int resolvedAfterVis=(afterVis>=0&&TryGetSearchMapKey(map,out destKey)&&destKey.Equals(afterVisKey))?afterVis:-1;
         int chosen=NextMatchIndex(map,matches,Current(map,matches),previous,strictAfter,afterAnchor,afterAnchorDocument,afterInCaption,resolvedAfterVis);
-        searchBusy=true;try{SelectMatch(map,matches[chosen]);}finally{searchBusy=false;}
+        searchBusy=true;try{SelectMatch(map,chosen,matches[chosen]);}finally{searchBusy=false;}
         RefreshSearchNow();
     }
     bool PrepareReplace(out SearchMap map,out List<int> matches){
@@ -1280,7 +1397,7 @@ public partial class MainWindow {
         int current=Current(map,matches);
         if(current<0){
             int chosen=NextMatchIndex(map,matches,current,false);
-            searchBusy=true;try{if(!SelectMatch(map,matches[chosen]))return;}finally{searchBusy=false;}
+            searchBusy=true;try{if(!SelectMatch(map,chosen,matches[chosen]))return;}finally{searchBusy=false;}
             if(!TryGetReplaceResult(true,out map,out matches))return;
             current=Current(map,matches);if(current<0)return;
             ApplySearchDisplay(map,matches,current);
@@ -1288,25 +1405,111 @@ public partial class MainWindow {
         WithReplacementValues(map,matches,replaceWith,current,delegate(string[] values){ApplyReplaceOne(map,matches,current,queryLength,values==null?replaceWith:values[0]);});
     }
     bool ApplySearchMatch(bool visible,int at,int end,string replacement,bool? inTable=null,bool selectReplacement=false){
+        if(visible&&(livePreview==null||!LivePreviewAttached))return false;
+        int start=visible?livePreview.VisibleReplaceStart(at,end):at,stop=at==end?start:end;
+        SearchCellRow row=null;
+        SearchCell cell=default(SearchCell);
+        if(!PlainText&&(!visible||ReplacementMayEscapePipe(source.Document,start,stop,replacement))&&(inTable??SourceInTableRow(start)))
+            cell=SearchCellAt(source.Document,start,stop,ref row);
+        string value=ReplacementForMatch(source.Document,cell,start,stop,replacement);
+        return value!=null&&ApplySearchMatchPrepared(visible,at,end,value,cell,selectReplacement);
+    }
+    bool ApplySearchMatchPrepared(bool visible,int at,int end,string value,SearchCell cell,bool selectReplacement=false){
+        if(HasUnpairedSurrogate(value)||((at!=end||value.Length!=0)&&(SplitsSourcePair(source.Document,at)||SplitsSourcePair(source.Document,end))))return false;
         if(visible){
             if(livePreview==null||!LivePreviewAttached)return false;
-            int start=livePreview.VisibleReplaceStart(at,end);
-            return livePreview.ReplaceVisible(at,end,ReplacementForMatch(start,at==end?start:end,replacement,-1,inTable.HasValue,inTable.GetValueOrDefault()));
+            return livePreview.ReplaceVisible(at,end,value);
         }
-        string value=ReplacementForMatch(at,end,replacement,-1,inTable.HasValue,inTable.GetValueOrDefault());
-        if(LivePreviewAttached&&livePreview!=null){
-            if(at==end&&value.Length>0&&!livePreview.CanInsertZeroWidthAt(at))return false;
-            if(livePreview.StructureGate(at,end-at,value))return false;
+        bool live=LivePreviewAttached&&livePreview!=null;
+        if(live&&at==end&&value.Length>0&&!livePreview.CanInsertZeroWidthAt(at))return false;
+        int selectionStart=at,selectionEnd=at+value.Length;
+        if(cell.Row!=null){
+            var plan=new SearchCellPlan();
+            plan.Add(cell,at,end,at,value.Length);
+            plan.Normalize(ref at,ref end,ref value,ref selectionStart,ref selectionEnd);
         }
+        if(live&&livePreview.StructureGate(at,end-at,value))return false;
         if(selectReplacement){
             source.BeginChange();try{
                 if(at!=end||value.Length>0)source.Document.Replace(at,end-at,value);
-                source.Select(at,value.Length);
+                source.Select(selectionStart,selectionEnd-selectionStart);
             }finally{source.EndChange();}
         }else if(at!=end||value.Length>0)source.Document.Replace(at,end-at,value);
         return true;
     }
+    static bool HasPipeInRange(TextDocument document,int from,int to){
+        for(int p=from;p<to;p++)if(document.GetCharAt(p)=='|')return true;
+        return false;
+    }
+    string RawBackslashChain(SearchMap map,List<int> matches,int queryLength,string replaceWith,string[] values,int first,int groupLast,int at,int len,StringBuilder rewritten,BackslashTail tail,int groupStart,SearchCell cell,out int lastIdx,out int chainEnd,out bool unchanged,out int skipThrough){
+        lastIdx=first;chainEnd=at+len;unchanged=false;skipThrough=-1;
+        TextDocument document=source.Document;
+        DocumentLine line=document.GetLineByOffset(at);
+        if(at+len>line.EndOffset||HasPipeInRange(document,at,at+len))return null;
+        int cj=first,cEnd=at+len;
+        while(cj<groupLast){
+            int nAt,nLen;bool nProt;
+            MatchSourceRange(map,cj+1,matches[cj+1],queryLength,out nAt,out nLen,out nProt);
+            if(nProt||nAt<cEnd||nAt+nLen>cell.Right||!AllBackslashes(document,cEnd,nAt)||HasPipeInRange(document,nAt,nAt+nLen))break;
+            cj++;cEnd=nAt+nLen;
+        }
+        if(!MarkdownTableCommands.HasPipeAfterBackslashes(document,line.EndOffset,cEnd)){skipThrough=cj;return null;}
+        var cs=new List<int>();var ce=new List<int>();var cv=new List<string>();
+        for(int k=first;k<=cj;k++){
+            int a,l;bool p;
+            MatchSourceRange(map,k,matches[k],queryLength,out a,out l,out p);
+            cs.Add(a);ce.Add(a+l);cv.Add(values==null?replaceWith:values[k]);
+        }
+        string text;
+        RewriteTableBackslashChain(document,cell,cs,ce,cv,PrecedingBackslashes(rewritten,document,groupStart,tail),out text,out unchanged);
+        lastIdx=cj;chainEnd=cEnd;
+        return text;
+    }
+    int ReplaceBackslashChain(bool visible,int oi,int count,int[] order,int[] visStarts,int[] visEnds,bool[] visProtected,bool?[] visInTable,MarkdownLivePreview.TableRowSnapshot snapshot,string replaceWith,string[] values,TextAnchor[] rowStarts,TextAnchor[] rowEnds,int rowStart,int at0,int end0,out int failed){
+        failed=0;
+        TextDocument document=source.Document;
+        if(PlainText||visInTable==null||snapshot==null||!visInTable[order[oi]].GetValueOrDefault())return -1;
+        int effAt0=visible?livePreview.VisibleReplaceStart(at0,end0):at0;
+        int effEnd0=at0==end0?effAt0:end0;
+        DocumentLine line=document.GetLineByOffset(effEnd0);
+        if(effEnd0>line.EndOffset||!MarkdownTableCommands.HasPipeAfterBackslashes(document,line.EndOffset,effEnd0))return -1;
+        SearchCellRow row=null;
+        SearchCell cell=SearchCellAt(document,effAt0,effEnd0,ref row);
+        if(cell.Row==null)return -1;
+        var cs=new List<int>();var ce=new List<int>();var cv=new List<string>();
+        cs.Add(effAt0);ce.Add(effEnd0);cv.Add(values==null?replaceWith:values[order[oi]]);
+        int oj=oi,curStart=effAt0;
+        while(oj+1<count){
+            int k=oj+1,m=order[k];
+            if(visProtected[m])break;
+            int a=visStarts[m],b=visEnds[m],ri=k-rowStart;
+            if(rowStarts!=null&&ri>=0&&ri<rowStarts.Length&&rowStarts[ri]!=null){a=rowStarts[ri].Offset;b=rowEnds[ri].Offset;}
+            if(visible){bool empty=a==b;a=livePreview.VisibleReplaceStart(a,b);if(empty)b=a;}
+            if(b<a||b>curStart||a<cell.Left||!AllBackslashes(document,b,curStart))break;
+            bool? known=visInTable[m];
+            if(!known.HasValue)known=snapshot.IsTableRow(a);
+            if(!known.Value)break;
+            oj=k;curStart=a;
+            cs.Add(a);ce.Add(b);cv.Add(values==null?replaceWith:values[m]);
+        }
+        cs.Reverse();ce.Reverse();cv.Reverse();
+        int leftAt=cs[0];
+        if(leftAt<line.Offset)return -1;
+        int leading=0;
+        for(int p=leftAt-1;p>=line.Offset&&document.GetCharAt(p)=='\\';p--)leading++;
+        string rewritten;bool unchanged;
+        bool needsEdit=RewriteTableBackslashChain(document,cell,cs,ce,cv,leading,out rewritten,out unchanged);
+        if(rowStarts!=null)for(int k=oi+1;k<=oj;k++){int ri=k-rowStart;if(ri>=0&&ri<rowStarts.Length){rowStarts[ri]=null;rowEnds[ri]=null;}}
+        int n=oj-oi+1;
+        int callStart=n==1&&at0==end0?at0:leftAt;
+        int callEnd=n==1&&at0==end0?end0:effEnd0;
+        if(unchanged)failed=n;
+        else if(needsEdit&&!ApplySearchMatchPrepared(visible,callStart,callEnd,rewritten,cell))failed=n;
+        return oj;
+    }
     void ApplyReplaceOne(SearchMap map,List<int> matches,int current,int queryLength,string replaceWith){
+        int matchedLength=LenAt(map,current,queryLength);
+        if((matchedLength!=0||replaceWith.Length!=0)&&!ValidMatchSpan(map,matches[current],matchedLength)){ShowPasteStructureRefusal();return;}
         SearchProjectionKey beforeKey;bool hasBeforeKey=TryGetSearchMapKey(map,out beforeKey);
         int at,length;bool isProtected;MatchSourceRange(map,current,matches[current],queryLength,out at,out length,out isProtected);
         bool afterInCaption=!isProtected&&map.IsCaptionMatch(matches[current],at);
@@ -1325,10 +1528,16 @@ public partial class MainWindow {
         FlushDocumentChanges();FindNextStep(false,length==0,anchor,anchorDocument,afterInCaption,afterVis,beforeKey);RefreshSearchNow();}
     const long ReplaceAllLimit=64000000L;
     internal static bool ReplaceProjectionTooLarge(long documentLength,long removedChars,long insertedChars){return insertedChars>removedChars&&documentLength-removedChars+insertedChars>ReplaceAllLimit;}
-    bool ReplaceAllTooLarge(SearchMap map,List<int> matches,int queryLength,string replaceWith,string[] values){
+    bool ValidateReplaceAll(SearchMap map,List<int> matches,int queryLength,string replaceWith,string[] values){
+        if(values==null&&HasUnpairedSurrogate(replaceWith)||map.Lengths==null&&HasUnpairedSurrogate(QueryText())){ShowPasteStructureRefusal();return false;}
         long removed=0,inserted=0;
-        for(int i=0;i<matches.Count;i++){int at,len;bool prot;MatchSourceRange(map,i,matches[i],queryLength,out at,out len,out prot);removed+=len;inserted+=values==null?replaceWith.Length:values[i].Length;}
-        return ReplaceProjectionTooLarge(source.Document.TextLength,removed,inserted);
+        for(int i=0;i<matches.Count;i++){
+            if(!ValidMatchSpan(map,matches[i],LenAt(map,i,queryLength))||values!=null&&HasUnpairedSurrogate(values[i])){ShowPasteStructureRefusal();return false;}
+            int at,len;bool prot;MatchSourceRange(map,i,matches[i],queryLength,out at,out len,out prot);
+            removed+=len;inserted+=values==null?replaceWith.Length:values[i].Length;
+        }
+        if(ReplaceProjectionTooLarge(source.Document.TextLength,removed,inserted)){ShowStatusNotice(T("결과가 너무 커서 바꾸지 않았습니다."));return false;}
+        return true;
     }
     void ReplaceAll(){
         SearchMap map;List<int> matches;if(!PrepareReplace(out map,out matches))return;
@@ -1362,7 +1571,160 @@ public partial class MainWindow {
         }
         return true;
     }
-    void ApplyReplaceAll(SearchMap map,List<int> matches,int queryLength,string replaceWith,string[] values){if(values==null&&ReplaceAllTooLarge(map,matches,queryLength,replaceWith,null)){ShowStatusNotice(T("결과가 너무 커서 바꾸지 않았습니다."));return;}int replaced=matches.Count;string skipped=null;bool tooLarge=false;int caretAtStart=source.CaretIndex,caretAfter=caretAtStart;double scrollAtStart=source.VerticalOffset;ReplaceViewAnchor keepView=CaptureReplaceView(caretAtStart);searchBusy=true;try{
+    string ResolveBulkMatchValue(SearchMap map,List<int> matches,int queryLength,string replaceWith,string[] values,int idx,int gLastIdx,int at,int len,SearchCell cell,StringBuilder rewritten,BackslashTail tail,int gFirstAt,ref int chainSkipThrough,out int consumedLastIdx,out int afterEnd,out bool chained,out bool chainUnchanged){
+        consumedLastIdx=idx;afterEnd=at+len;chained=false;chainUnchanged=false;
+        string rawVal=values==null?replaceWith:values[idx];
+        if(cell.Row==null)return rawVal;
+        if(idx>chainSkipThrough){
+            int chainLast,chainEnd,skipThrough;
+            string chainedVal=RawBackslashChain(map,matches,queryLength,replaceWith,values,idx,gLastIdx,at,len,rewritten,tail,gFirstAt,cell,out chainLast,out chainEnd,out chainUnchanged,out skipThrough);
+            if(skipThrough>chainSkipThrough)chainSkipThrough=skipThrough;
+            if(chainedVal!=null){
+                chained=true;
+                consumedLastIdx=chainLast;
+                afterEnd=chainEnd;
+                return chainedVal;
+            }
+        }
+        int prevSlash=PrecedingBackslashes(rewritten,source.Document,gFirstAt,tail);
+        string value=ReplacementForMatch(source.Document,cell,at,afterEnd,rawVal,prevSlash);
+        if(value!=null)return value;
+        chainUnchanged=true;
+        return source.Document.GetText(at,len);
+    }
+    static bool SpanHasLineBreak(string span,int start,int length){
+        for(int p=start,end=start+length;p<end;p++){char c=span[p];if(c=='\r'||c=='\n')return true;}
+        return false;
+    }
+    static void MapAnchorStep(int origAnchor,int at,int len,int valLen,int beforeValPos,bool afterInsertion,ref int mapped,ref bool locked){
+        if(locked)return;
+        if(len==0){
+            if(origAnchor<at){mapped=beforeValPos-(at-origAnchor);locked=true;}
+            else if(origAnchor==at){mapped=beforeValPos+(afterInsertion?valLen:0);locked=true;}
+        }else{
+            if(origAnchor<=at){mapped=beforeValPos-(at-origAnchor);locked=true;}
+            else if(origAnchor<at+len){mapped=beforeValPos+(afterInsertion?valLen:0);locked=true;}
+        }
+    }
+    int[] PrecomputeLiveGroups(int count,int[] visStarts,int[] visEnds,bool?[] inTable){
+        TextDocument document=source.Document;
+        var endOi=new int[count];
+        for(int i=0;i<count;i++)endOi[i]=-1;
+        int gStart=0;
+        while(gStart<count){
+            int gFirst=visStarts[gStart],gEnd=visEnds[gStart];
+            DocumentLine line0=document.GetLineByOffset(gFirst);
+            int gLast=gStart;
+            if(gFirst<=line0.EndOffset){
+                int gLineEnd=document.GetLineByOffset(gEnd).EndOffset;
+                while(gLast+1<count){
+                    int nStart=visStarts[gLast+1];
+                    if(nStart>gLineEnd)break;
+                    gLast++;
+                    int nEnd=visEnds[gLast];
+                    if(nEnd>gEnd){gEnd=nEnd;gLineEnd=document.GetLineByOffset(gEnd).EndOffset;}
+                }
+            }
+            if(gLast>gStart||(inTable!=null&&inTable[gStart].GetValueOrDefault())){
+                int headOi=count-1-gLast,tailOi=count-1-gStart;
+                endOi[headOi]=tailOi;
+            }
+            gStart=gLast+1;
+        }
+        return endOi;
+    }
+    bool TryCoalesceLiveGroup(SearchMap map,List<int> matches,int queryLength,string replaceWith,string[] values,int[] visStarts,int[] visEnds,bool[] visProtected,bool?[] visInTable,int gStart,int gLast,bool caretInsideMatch,ref TextAnchor caretAnchor,ref TextAnchor rawViewAnchor,out int groupSkipped){
+        groupSkipped=0;
+        if(livePreview==null||!LivePreviewAttached)return false;
+        TextDocument document=source.Document;
+        int gFirstAt=visStarts[gStart],gEnd=visEnds[gStart];
+        for(int k=gStart+1;k<=gLast;k++)if(visEnds[k]>gEnd)gEnd=visEnds[k];
+        DocumentLine firstLine=document.GetLineByOffset(gFirstAt);
+        DocumentLine lastLine=document.GetLineByOffset(gEnd);
+        if(gEnd>lastLine.EndOffset)return false;
+        bool isTableRow;
+        if(!livePreview.CanCoalesceReplaceGroup(firstLine,lastLine,out isTableRow))return false;
+        SearchCellRow row=null;
+        var cellPlan=isTableRow?new SearchCellPlan():null;
+        if(!isTableRow&&visInTable!=null){
+            for(int k=gStart;k<=gLast;k++)if(visInTable[k].GetValueOrDefault())return false;
+        }
+        string span=document.GetText(gFirstAt,gEnd-gFirstAt);
+        long delta=0;
+        for(int k=gStart;k<=gLast;k++){
+            if(visProtected[k])continue;
+            int valLen=values==null?replaceWith.Length:values[k].Length;
+            if(isTableRow&&visStarts[k]==visEnds[k]&&valLen>0&&!livePreview.CanInsertZeroWidthAt(visStarts[k]))return false;
+            delta+=(long)valLen-(visEnds[k]-visStarts[k]);
+        }
+        long estimated=(long)span.Length+delta;
+        int initialCapacity=estimated<=16?16:(estimated>int.MaxValue?span.Length:(int)estimated);
+        var rewritten=new StringBuilder(initialCapacity);
+        var tail=new BackslashTail();
+        int copied=gFirstAt,chainSkipThrough=-1,skippedCount=0;
+        int activeStart=-1,activeEnd=-1,activeBufStart=-1,activeBufEnd=-1,activeCount=0;
+        bool sawSkippedBreak=false;
+        int caretOrig=caretAnchor!=null&&!caretAnchor.IsDeleted?caretAnchor.Offset:-1;
+        int viewOrig=rawViewAnchor!=null&&!rawViewAnchor.IsDeleted?rawViewAnchor.Offset:-1;
+        bool caretInGroup=caretOrig>=gFirstAt&&caretOrig<=gEnd;
+        bool viewInGroup=viewOrig>=gFirstAt&&viewOrig<=gEnd;
+        int mappedCaret=0,mappedView=0;
+        bool caretLocked=false,viewLocked=false;
+        for(int k=gStart;k<=gLast;k++){
+            int at=visStarts[k],end=visEnds[k],len=end-at;
+            if(at<copied||end<at)return false;
+            SearchCell cell=isTableRow?SearchCellAt(document,at,end,ref row):default(SearchCell);
+            if(isTableRow&&(visProtected[k]||cell.Row==null))return false;
+            rewritten.Append(span,copied-gFirstAt,at-copied);
+            if(visProtected[k]){
+                if(activeStart>=0&&len>0&&SpanHasLineBreak(span,at-gFirstAt,len))sawSkippedBreak=true;
+                rewritten.Append(span,at-gFirstAt,len);
+                copied=end;skippedCount++;continue;
+            }
+            string rawVal=values==null?replaceWith:values[k];
+            if(!isTableRow&&len==0&&rawVal.Length>0&&!livePreview.CanInsertZeroWidthAt(at)){
+                copied=end;skippedCount++;continue;
+            }
+            int consumedLast,afterEnd;bool chained,chainUnchanged;
+            string value=ResolveBulkMatchValue(map,matches,queryLength,replaceWith,values,k,gLast,at,len,cell,rewritten,tail,gFirstAt,ref chainSkipThrough,out consumedLast,out afterEnd,out chained,out chainUnchanged);
+            int effLen=afterEnd-at;
+            if(chainUnchanged){
+                if(activeStart>=0&&effLen>0&&SpanHasLineBreak(span,at-gFirstAt,effLen))sawSkippedBreak=true;
+                rewritten.Append(span,at-gFirstAt,effLen);
+                copied=afterEnd;skippedCount+=consumedLast-k+1;k=consumedLast;continue;
+            }
+            if(effLen==0&&value.Length>0&&!livePreview.CanInsertZeroWidthAt(at)){
+                copied=afterEnd;skippedCount+=consumedLast-k+1;k=consumedLast;continue;
+            }
+            if(sawSkippedBreak)return false;
+            int beforeValPos=rewritten.Length;
+            if(activeStart<0){activeStart=at;activeBufStart=beforeValPos;}
+            if(cellPlan!=null)cellPlan.Add(cell,at,afterEnd,gFirstAt+beforeValPos,value.Length);
+            if(caretInGroup)MapAnchorStep(caretOrig,at,effLen,value.Length,beforeValPos,caretInsideMatch,ref mappedCaret,ref caretLocked);
+            if(viewInGroup)MapAnchorStep(viewOrig,at,effLen,value.Length,beforeValPos,true,ref mappedView,ref viewLocked);
+            rewritten.Append(value);
+            activeEnd=afterEnd;activeBufEnd=rewritten.Length;activeCount++;
+            copied=afterEnd;k=consumedLast;
+        }
+        if(copied<gEnd)rewritten.Append(span,copied-gFirstAt,gEnd-copied);
+        if(activeCount==0){groupSkipped=skippedCount;return true;}
+        if(caretInGroup&&!caretLocked)mappedCaret=rewritten.Length-(gEnd-caretOrig);
+        if(viewInGroup&&!viewLocked)mappedView=rewritten.Length-(gEnd-viewOrig);
+        string activeText=rewritten.ToString(activeBufStart,activeBufEnd-activeBufStart);
+        int groupDelta=rewritten.Length-(gEnd-gFirstAt);
+        mappedCaret=caretInGroup?gFirstAt+mappedCaret:caretOrig+(caretOrig>gEnd?groupDelta:0);
+        mappedView=viewInGroup?gFirstAt+mappedView:viewOrig+(viewOrig>gEnd?groupDelta:0);
+        if(cellPlan!=null)cellPlan.Normalize(ref activeStart,ref activeEnd,ref activeText,ref mappedCaret,ref mappedView);
+        if(livePreview.StructureGate(activeStart,activeEnd-activeStart,activeText))return false;
+        if(activeEnd>activeStart||activeText.Length>0)document.Replace(activeStart,activeEnd-activeStart,activeText);
+        if(caretOrig>=activeStart&&caretOrig<=activeEnd)
+            caretAnchor=VisibleMatchAnchor(mappedCaret,caretInsideMatch?AnchorMovementType.AfterInsertion:AnchorMovementType.BeforeInsertion);
+        if(viewOrig>=activeStart&&viewOrig<=activeEnd)
+            rawViewAnchor=VisibleMatchAnchor(mappedView,AnchorMovementType.AfterInsertion);
+        groupSkipped=skippedCount;
+        return true;
+    }
+    void ApplyReplaceAll(SearchMap map,List<int> matches,int queryLength,string replaceWith,string[] values){if(!ValidateReplaceAll(map,matches,queryLength,replaceWith,values))return;int replaced=matches.Count;string skipped=null;bool tooLarge=false;int caretAtStart=source.CaretIndex,caretAfter=caretAtStart;double scrollAtStart=source.VerticalOffset;ReplaceViewAnchor keepView=CaptureReplaceView(caretAtStart);searchBusy=true;try{
         bool visible=map.SourceOffsets!=null;
         if(visible||(LivePreviewAttached&&!CanBulkReplaceInLive(map,matches,queryLength,replaceWith,values))){
             int count=matches.Count;
@@ -1387,19 +1749,20 @@ public partial class MainWindow {
                 });
             }
             bool?[] visInTable=null;
+            MarkdownLivePreview.TableRowSnapshot visSnapshot=null;
             if(!PlainText){
-                MarkdownLivePreview.TableRowSnapshot visSnapshot=null;
-                DocumentLine visCellLine=null;List<MarkdownLivePreview.Cell> visCells=null;
+                SearchCellRow visRow=null;
                 for(int i=0;i<count;i++){
                     if(visProtected[i])continue;
                     string rawVal=values==null?replaceWith:values[i];
-                    if(!ReplacementMayEscapePipe(source.Document,visStarts[i],visEnds[i],rawVal))continue;
+                    if(visible&&!ReplacementMayEscapePipe(source.Document,visStarts[i],visEnds[i],rawVal))continue;
                     if(visInTable==null){visInTable=new bool?[count];visSnapshot=MarkdownLivePreview.SnapshotTableRows(source.Document);}
                     int cellStart=visible&&livePreview!=null&&LivePreviewAttached?livePreview.VisibleReplaceStart(visStarts[i],visEnds[i]):visStarts[i];
                     int cellEnd=visStarts[i]==visEnds[i]?cellStart:visEnds[i];
-                    visInTable[i]=visSnapshot.IsTableRow(cellStart)&&ReplacementStaysInTableCell(source.Document,cellStart,cellEnd,ref visCellLine,ref visCells);
+                    visInTable[i]=visSnapshot.IsTableRow(cellStart)&&SearchCellAt(source.Document,cellStart,cellEnd,ref visRow).Row!=null;
                 }
             }
+            int[] liveGroupEndOi=!visible&&sortedDesc&&livePreview!=null&&LivePreviewAttached?PrecomputeLiveGroups(count,visStarts,visEnds,visInTable):null;
             var rawViewAnchor=!visible&&keepView.Line>0?VisibleMatchAnchor(source.Document.GetLineByNumber(keepView.Line).Offset,AnchorMovementType.AfterInsertion):null;
             bool caretInsideMatch=false;
             for(int i=0;i<count;i++){if(!visProtected[i]&&visStarts[i]<caretAtStart&&caretAtStart<visEnds[i]){caretInsideMatch=true;break;}}
@@ -1411,6 +1774,12 @@ public partial class MainWindow {
                     int rowStart=0,rowEnd=0;
                     TextAnchor[] rowStarts=null,rowEnds=null;
                     for(int oi=0;oi<count;oi++){
+                        if(liveGroupEndOi!=null&&liveGroupEndOi[oi]>=oi){
+                            int groupSkipped;
+                            if(TryCoalesceLiveGroup(map,matches,queryLength,replaceWith,values,visStarts,visEnds,visProtected,visInTable,count-1-liveGroupEndOi[oi],count-1-oi,caretInsideMatch,ref caretAnchor,ref rawViewAnchor,out groupSkipped)){
+                                left+=groupSkipped;oi=liveGroupEndOi[oi];continue;
+                            }
+                        }
                         int i=order[oi];
                         if(visProtected[i]||livePreview==null||!LivePreviewAttached){left++;continue;}
                         if(visible&&oi>=rowEnd){
@@ -1436,6 +1805,9 @@ public partial class MainWindow {
                             rowStarts[oi-rowStart]=null;rowEnds[oi-rowStart]=null;
                         }
                         if(end2<at2){left++;continue;}
+                        int chainFailed;
+                        int chainLast=ReplaceBackslashChain(visible,oi,count,order,visStarts,visEnds,visProtected,visInTable,visSnapshot,replaceWith,values,rowStarts,rowEnds,rowStart,at2,end2,out chainFailed);
+                        if(chainLast>=0){left+=chainFailed;oi=chainLast;continue;}
                         bool? inTable=visInTable==null?null:visInTable[i];
                         if(!ApplySearchMatch(visible,at2,end2,values==null?replaceWith:values[i],inTable))left++;
                     }
@@ -1450,13 +1822,13 @@ public partial class MainWindow {
         }else{
             /* Replace per touched line group so untouched lines keep their DocumentLine identity (preserving details folds and outline anchors). */
             int anchorStart=keepView.Line>0?source.Document.GetLineByNumber(keepView.Line).Offset:-1,shift=0,queryLines=LineBreakCount(QueryText());
-            int caretShift=0;bool caretLocked=false;
+            int caretShift=0,bulkSkipped=0;bool caretLocked=false;
             int count=matches.Count;
             var editStarts=new List<int>();
             var editLengths=new List<int>();
             var editTexts=new List<string>();
-            MarkdownLivePreview.TableRowSnapshot rawSnapshot=null;
-            DocumentLine rawCellLine=null;List<MarkdownLivePreview.Cell> rawCells=null;
+            var rawSnapshot=PlainText||LivePreviewAttached?null:MarkdownLivePreview.SnapshotTableRows(source.Document);
+            SearchCellRow rawRow=null;
             int gStartIdx=0;
             while(gStartIdx<count){
                 int gFirstAt,gFirstLen;bool dummyProt;
@@ -1478,23 +1850,25 @@ public partial class MainWindow {
                 long estimated=(long)span.Length+delta;
                 int initialCapacity=estimated<=16?16:(estimated>int.MaxValue?span.Length:(int)estimated);
                 var rewritten=new StringBuilder(initialCapacity);
-                int copied=gFirstAt;
+                var tail=new BackslashTail();
+                SearchCellPlan cellPlan=null;
+                int copied=gFirstAt,chainSkipThrough=-1,shiftBefore=caretShift,skippedBefore=bulkSkipped;
                 for(int i=gStartIdx;i<=gLastIdx;i++){
                     int at,len;bool dummyP;
                     MatchSourceRange(map,i,matches[i],queryLength,out at,out len,out dummyP);
                     rewritten.Append(span,copied-gFirstAt,at-copied);
-                    string rawVal=values==null?replaceWith:values[i];
-                    int prevSlash=-1;int afterEnd=at+len;
-                    if(!PlainText&&ReplacementMayEscapePipe(source.Document,at,afterEnd,rawVal)){
-                        prevSlash=0;
-                        int q=rewritten.Length-1;while(q>=0&&rewritten[q]=='\\'){prevSlash++;q--;}
-                        if(q<0){var preLine=source.Document.GetLineByOffset(gFirstAt);for(int p=gFirstAt-1;p>=preLine.Offset&&source.Document.GetCharAt(p)=='\\';p--)prevSlash++;}
+                    int consumedLast,afterEnd;bool chained,chainUnchanged;
+                    SearchCell cell=rawSnapshot!=null&&rawSnapshot.IsTableRow(at)?SearchCellAt(source.Document,at,at+len,ref rawRow):default(SearchCell);
+                    string value=ResolveBulkMatchValue(map,matches,queryLength,replaceWith,values,i,gLastIdx,at,len,cell,rewritten,tail,gFirstAt,ref chainSkipThrough,out consumedLast,out afterEnd,out chained,out chainUnchanged);
+                    if(chainUnchanged){
+                        bulkSkipped+=consumedLast-i+1;i=consumedLast;
+                        rewritten.Append(value);copied=afterEnd;
+                        continue;
                     }
-                    string value=rawVal;
-                    if(prevSlash>=0&&!PlainText){
-                        if(rawSnapshot==null)rawSnapshot=MarkdownLivePreview.SnapshotTableRows(source.Document);
-                        bool inCell=rawSnapshot.IsTableRow(at)&&ReplacementStaysInTableCell(source.Document,at,afterEnd,ref rawCellLine,ref rawCells);
-                        value=ReplacementForMatch(at,afterEnd,rawVal,prevSlash,true,inCell);
+                    len=afterEnd-at;i=consumedLast;
+                    if(rawSnapshot!=null){
+                        if(cellPlan==null)cellPlan=new SearchCellPlan();
+                        cellPlan.Add(cell,at,afterEnd,gFirstAt+rewritten.Length,value.Length);
                     }
                     rewritten.Append(value);copied=afterEnd;
                     if(!caretLocked){
@@ -1502,13 +1876,22 @@ public partial class MainWindow {
                         else if(at<caretAtStart){caretShift+=Math.Min(caretAtStart-at,value.Length)-(caretAtStart-at);caretLocked=true;}
                         else caretLocked=true;
                     }
-                    if(anchorStart>=0&&afterEnd<=anchorStart)shift+=LineBreakCount(value)-(map.Lengths==null?queryLines:LineBreakCount(span.Substring(at-gFirstAt,len)));
+                    if(anchorStart>=0&&afterEnd<=anchorStart)shift+=LineBreakCount(value)-(map.Lengths==null&&!chained?queryLines:LineBreakCount(span.Substring(at-gFirstAt,len)));
                 }
-                editStarts.Add(gFirstAt);editLengths.Add(gEnd-gFirstAt);editTexts.Add(rewritten.ToString());
+                if(bulkSkipped-skippedBefore<gLastIdx-gStartIdx+1){
+                    string text=rewritten.ToString();
+                    if(cellPlan!=null){
+                        int mapped=caretAtStart+caretShift-shiftBefore,unused=-1;
+                        cellPlan.Normalize(ref gFirstAt,ref gEnd,ref text,ref mapped,ref unused);
+                        caretShift=mapped-caretAtStart+shiftBefore;
+                    }
+                    editStarts.Add(gFirstAt);editLengths.Add(gEnd-gFirstAt);editTexts.Add(text);
+                }
                 gStartIdx=gLastIdx+1;
             }
             if(editStarts.Count>0)source.RunBulkUpdate(delegate{for(int ei=editStarts.Count-1;ei>=0;ei--)source.Document.Replace(editStarts[ei],editLengths[ei],editTexts[ei]);});
             caretAfter=caretAtStart+caretShift;
+            if(bulkSkipped>0){replaced-=bulkSkipped;skipped=bulkSkipped+T("개는 구조에 걸려 건너뛰었습니다.");}
             source.BreakTypingRun();
             if(shift!=0)keepView.Line=Math.Max(1,keepView.Line+shift);
         }}catch(OutOfMemoryException){tooLarge=true;}catch(ArgumentOutOfRangeException){tooLarge=true;}finally{searchBusy=false;}

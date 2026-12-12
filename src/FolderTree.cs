@@ -72,7 +72,7 @@ public partial class MainWindow {
         if(reference.Length==0)foreach(var state in documents){string candidate=state==activeDocument?path:state.Path;if(!String.IsNullOrEmpty(candidate)){reference=candidate;break;}}
         string root=await FolderTree.FolderFor(reference,recentFiles);
         if(fileOpenClosed||generation!=folderFollowGeneration||folderManual||!outlinePanelOpen||!outlineFilesTab||!Object.Equals(current,path)){if(generation==folderFollowGeneration)folderFollowPath=null;return;}
-        if(String.IsNullOrEmpty(root))return;
+        if(String.IsNullOrEmpty(root)){folderFollowPath=null;return;}
         if(String.Equals(root,folderRootPath,StringComparison.OrdinalIgnoreCase)){SelectOrRefreshFolderFile();return;}
         RebuildFolderRoot(root,false,null,generation);
     }
@@ -82,6 +82,8 @@ public partial class MainWindow {
     }
     void SetFolderRoot(string folder,bool keepExpanded){RebuildFolderRoot(folder,keepExpanded,null);}
     async void RebuildFolderRoot(string folder,bool keepExpanded,string expandTo,int? followGeneration=null,bool manual=false){
+        bool applied=false;
+        try{
         if(folderTree==null||String.IsNullOrEmpty(folder)||(!manual&&pendingFolderPick!=0))return;
         string full;
         try{full=System.IO.Path.GetFullPath(folder);}catch(ArgumentException){return;}catch(NotSupportedException){return;}catch(System.IO.PathTooLongException){return;}catch(System.Security.SecurityException){return;}
@@ -96,6 +98,7 @@ public partial class MainWindow {
             if(followGeneration.HasValue&&(followGeneration.Value!=folderFollowGeneration||folderManual||!Object.Equals(folderFollowPath,path)))return;
             if(manual)folderManual=true;
             BeginFolderRootLoad(tree,newButton,full,keepExpanded,expandTo);
+            applied=true;
         }catch(Exception error){ReportFolderFollowUpError("새로 고침",full,error);}
         finally{
             if(manual&&pendingFolderPick==request){
@@ -104,12 +107,15 @@ public partial class MainWindow {
                 if(!fileOpenClosed)FolderTabPathChanged();
             }
         }
+        }finally{if(!applied&&followGeneration.HasValue&&followGeneration.Value==folderFollowGeneration)folderFollowPath=null;}
     }
     void BeginFolderRootLoad(TreeView tree,Button newButton,string full,bool keepExpanded,string expandTo){
         folderGeneration++;
+        HashSet<string> previousExpand=keepExpanded&&folderExpandOnLoad!=null&&folderRootPath!=null&&SameFolderPath(full,folderRootPath)?folderExpandOnLoad:null;
         folderRootPath=full;newButton.IsEnabled=true;
         if(folderName!=null){folderName.Text=FolderTree.DisplayName(full);folderName.ToolTip=full;folderName.FontSize=FolderTree.RowFontSize(fontSize);}
         folderExpandOnLoad=keepExpanded?FolderTree.ExpandedPaths(tree.Items):null;
+        if(previousExpand!=null&&folderExpandOnLoad!=null)FolderTree.MergeUnmaterializedExpanded(folderExpandOnLoad,previousExpand,tree.Items);
         if(expandTo!=null&&folderExpandOnLoad!=null)FolderTree.AddExpansionBranch(folderExpandOnLoad,full,expandTo);
         int generation=folderGeneration;
         tree.Items.Clear();tree.Items.Add(FolderPlaceholder());
@@ -179,7 +185,7 @@ public partial class MainWindow {
         entry.Loading=false;entry.Loaded=true;
         item.Items.Clear();FolderTreeFill(item.Items,result);
         ApplyFolderExpansion(item.Items);
-        SelectCurrentFolderFile();
+        if(folderTree!=null&&folderTree.SelectedItem==null)SelectCurrentFolderFile();
     }
     void RefreshFolderTab(){
         if(folderTree==null||String.IsNullOrEmpty(folderRootPath))return;
@@ -220,6 +226,7 @@ public partial class MainWindow {
     }
     bool PrepareFolderTreeMenu(FolderTreeEntry entry){
         folderMenuPath=entry==null?null:entry.FullPath;
+        if(folderTree!=null&&folderTree.ContextMenu!=null){ApplyMenuSkin(folderTree.ContextMenu);folderTree.ContextMenu.FontFamily=FontFamily;}
         folderMenuCreateDir=FolderTree.CreateTargetDirectory(folderRootPath,entry);
         folderNewMenu.Visibility=String.IsNullOrEmpty(folderMenuCreateDir)?Visibility.Collapsed:Visibility.Visible;
         folderRevealMenu.Visibility=folderCopyMenu.Visibility=folderMenuPath==null?Visibility.Collapsed:Visibility.Visible;
@@ -475,6 +482,21 @@ internal static class FolderTree {
         var paths=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         AddExpandedPaths(items,paths);
         return paths;
+    }
+    internal static void MergeUnmaterializedExpanded(HashSet<string> target,HashSet<string> previous,ItemCollection items){
+        var materialized=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        AddMaterializedFolders(items,materialized);
+        foreach(string path in previous)if(!materialized.Contains(path))target.Add(path);
+    }
+    static void AddMaterializedFolders(ItemCollection items,HashSet<string> paths){
+        if(items==null)return;
+        foreach(object entry in items){
+            var item=entry as TreeViewItem;if(item==null)continue;
+            var folder=item.Tag as FolderTreeEntry;
+            if(folder==null||!folder.IsFolder)continue;
+            paths.Add(folder.FullPath);
+            AddMaterializedFolders(item.Items,paths);
+        }
     }
     static void AddExpandedPaths(ItemCollection items,HashSet<string> paths){
         if(items==null)return;

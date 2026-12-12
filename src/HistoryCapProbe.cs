@@ -46,6 +46,7 @@ internal static class HistoryCapProbe {
             RunWindowProvisional();
             RunWindowMultiChange();
             RunNewlineToggle();
+            RunWave7bTypingAndDeletionRegressions();
         }catch(Exception ex){all=false;report.Append("EXCEPTION ").Append(OneLine(ex.ToString())).Append('\n');}
         finally{
             System.Windows.Threading.Dispatcher.CurrentDispatcher.UnhandledException-=dispatcherFault;AppDomain.CurrentDomain.UnhandledException-=domainFault;
@@ -472,6 +473,91 @@ internal static class HistoryCapProbe {
     }
     static int RedoAll(DocumentHistory history,ref string value){
         int steps=0;while(history.CanRedo&&steps<UndoCap*4){value=history.Redo(value);steps++;}return steps;
+    }
+    static void RunWave7bTypingAndDeletionRegressions(){
+        MainWindow window=null;
+        try{
+            window=CreateWindow(true);
+            var area=window.source.TextArea;
+            var doc=window.source.Document;
+
+            window.SetText("ab");window.History.Clear();LongLineBench.Idle();
+            window.source.Select(2,0);
+            area.PerformTextInput("c");LongLineBench.Idle();
+            var src=PresentationSource.FromVisual(area);
+            var previewTab=new System.Windows.Input.KeyEventArgs(System.Windows.Input.Keyboard.PrimaryDevice,src,0,System.Windows.Input.Key.Tab){RoutedEvent=System.Windows.Input.Keyboard.PreviewKeyDownEvent};
+            area.RaiseEvent(previewTab);
+            if(!previewTab.Handled){
+                var downTab=new System.Windows.Input.KeyEventArgs(System.Windows.Input.Keyboard.PrimaryDevice,src,0,System.Windows.Input.Key.Tab){RoutedEvent=System.Windows.Input.Keyboard.KeyDownEvent};
+                area.RaiseEvent(downTab);
+                if(!downTab.Handled)System.Windows.Documents.EditingCommands.TabForward.Execute(null,area);
+            }
+            LongLineBench.Idle();
+            area.PerformTextInput("d");LongLineBench.Idle();
+            string afterPhysTab=doc.Text;
+            window.Undo();LongLineBench.Idle();string u1=doc.Text;
+            window.Undo();LongLineBench.Idle();string u2=doc.Text;
+            window.Undo();LongLineBench.Idle();string u3=doc.Text;
+            Case("w7b.tab-physical-breaks-typing-run",
+                afterPhysTab=="abc\td"&&u1=="abc\t"&&u2=="abc"&&u3=="ab",
+                "after="+OneLine(afterPhysTab)+" u1="+OneLine(u1)+" u2="+OneLine(u2)+" u3="+OneLine(u3));
+
+            window.SetText("ab");window.History.Clear();LongLineBench.Idle();
+            window.source.Select(2,0);
+            area.PerformTextInput("c");LongLineBench.Idle();
+            System.Windows.Documents.EditingCommands.TabForward.Execute(null,area);LongLineBench.Idle();
+            area.PerformTextInput("d");LongLineBench.Idle();
+            string afterCmdTab=doc.Text;
+            window.Undo();LongLineBench.Idle();u1=doc.Text;
+            window.Undo();LongLineBench.Idle();u2=doc.Text;
+            window.Undo();LongLineBench.Idle();u3=doc.Text;
+            Case("w7b.tab-routed-breaks-typing-run",
+                afterCmdTab=="abc\td"&&u1=="abc\t"&&u2=="abc"&&u3=="ab",
+                "after="+OneLine(afterCmdTab)+" u1="+OneLine(u1)+" u2="+OneLine(u2)+" u3="+OneLine(u3));
+
+            window.SetText("ab");window.History.Clear();LongLineBench.Idle();
+            window.source.Select(2,0);
+            area.PerformTextInput("c");LongLineBench.Idle();
+            System.Windows.Documents.EditingCommands.MoveToLineStart.Execute(null,area);
+            System.Windows.Documents.EditingCommands.MoveToLineEnd.Execute(null,area);
+            LongLineBench.Idle();
+            doc.BeginUpdate();doc.EndUpdate();
+            LongLineBench.Idle();
+            area.PerformTextInput("d");LongLineBench.Idle();
+            window.Undo();LongLineBench.Idle();
+            string afterEmptyGroupUndo=doc.Text;
+            Case("w7b.empty-update-keeps-typing-broken",
+                afterEmptyGroupUndo=="abc",
+                "afterUndo="+OneLine(afterEmptyGroupUndo));
+
+            window.SetText("seed ");window.History.Clear();LongLineBench.Idle();
+            window.source.Select(5,0);
+            area.PerformTextInput("a");LongLineBench.Idle();
+            area.PerformTextInput("b");LongLineBench.Idle();
+            area.PerformTextInput("c");LongLineBench.Idle();
+            window.Undo();LongLineBench.Idle();
+            Case("w7b.internal-caret-keeps-typing-run",
+                doc.Text=="seed ",
+                "afterUndo="+OneLine(doc.Text));
+
+            window.SetText("ab\ncd");window.History.Clear();LongLineBench.Idle();
+            area.Selection=new ICSharpCode.AvalonEdit.Editing.RectangleSelection(area,
+                new ICSharpCode.AvalonEdit.TextViewPosition(1,1),
+                new ICSharpCode.AvalonEdit.TextViewPosition(2,2));
+            System.Windows.Documents.EditingCommands.Backspace.Execute(null,area);LongLineBench.Idle();
+            string afterRectDel=doc.Text;
+            window.source.Select(doc.TextLength,0);
+            System.Windows.Documents.EditingCommands.Backspace.Execute(null,area);LongLineBench.Idle();
+            string afterSingleDel=doc.Text;
+            window.Undo();LongLineBench.Idle();
+            string afterSingleUndo=doc.Text;
+            window.Undo();LongLineBench.Idle();
+            string afterRectUndo=doc.Text;
+            Case("w7b.multirow-rect-1char-delete-not-coalesced",
+                afterRectDel=="b\nd"&&afterSingleDel=="b\n"&&afterSingleUndo=="b\nd"&&afterRectUndo=="ab\ncd",
+                "rect="+OneLine(afterRectDel)+" single="+OneLine(afterSingleDel)+" u1="+OneLine(afterSingleUndo)+" u2="+OneLine(afterRectUndo));
+        }catch(Exception ex){Case("w7b.regressions.exception",false,OneLine(ex.GetType().Name+": "+ex.Message));}
+        finally{CloseWindow(window);}
     }
     static void LogFault(string where,Exception error){
         try{File.WriteAllText(Path.Combine(outRoot,"history-cap-crash.txt"),where+"\n"+(error==null?"<null>":error.ToString())+"\n\n"+report,new UTF8Encoding(false));}catch(Exception){}

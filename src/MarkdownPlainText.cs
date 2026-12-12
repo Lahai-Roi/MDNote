@@ -76,11 +76,17 @@ internal static class MarkdownPlainText {
         return Canonical(result.ToString());
     }
 
+    internal static MarkdownLivePreview.LineBlockInfo BlockAtKnown(TextDocument document,DocumentLine line){
+        var block=MarkdownLivePreview.BlockAt(document,line,false,MarkdownLivePreview.CommandBlockScanLimit);
+        if(!block.StateKnown)block=MarkdownLivePreview.BlockAt(document,line,false,line.LineNumber);
+        return block;
+    }
+
     internal static bool IsBlockCodeAt(TextDocument document,int offset){
         if(document==null||document.TextLength==0)return false;
         offset=Math.Max(0,Math.Min(offset,document.TextLength));
         DocumentLine line=document.GetLineByOffset(offset);
-        MarkdownLivePreview.LineBlockInfo info=MarkdownLivePreview.BlockAt(document,line,false,MarkdownLivePreview.CommandBlockScanLimit);
+        MarkdownLivePreview.LineBlockInfo info=BlockAtKnown(document,line);
         return info.StateKnown&&info.Kind==MarkdownLivePreview.LineBlockKind.Code;
     }
 
@@ -96,7 +102,7 @@ internal static class MarkdownPlainText {
         bool trailingNewline=end>start&&end==endLine.Offset&&endLine.LineNumber>startLine.LineNumber;
         DocumentLine lastContentLine=trailingNewline?endLine.PreviousLine:endLine;
 
-        MarkdownLivePreview.LineBlockInfo firstInfo=MarkdownLivePreview.BlockAt(document,startLine,false,MarkdownLivePreview.CommandBlockScanLimit);
+        MarkdownLivePreview.LineBlockInfo firstInfo=BlockAtKnown(document,startLine);
         int frontMatter=firstInfo.InFrontMatter?MarkdownLivePreview.FrontMatterEnd(document):0;
         if(frontMatter>0&&lastContentLine.LineNumber<=frontMatter){
             segments.Add(new SelectionSegment {Kind=SelectionSegmentKind.LiteralBlock,Text=MarkdownClipboard.CanonicalNewlines(document.GetText(start,length))});
@@ -651,7 +657,7 @@ internal static class MarkdownPlainText {
         int close=MarkdownLivePreview.ReferenceIdEnd(line,idStart,ref idBudget);
         if(close<=idStart||close+1>=line.Length||line[close+1]!=':')return false;
         idEnd=close;colon=close+1;bodyStart=close+2;
-        if(note){end=line.Length;return true;}
+        if(note){end=line.Length;return MarkdownLivePreview.ValidFootnoteId(line,idStart,idEnd);}
         bool valid=ReadTargetRange(line,bodyStart,line.Length,unicodeWhitespace,true,out target);
         end=target.DestinationEnd+(target.Angle?1:0);
         return valid;
@@ -808,7 +814,7 @@ internal static class MarkdownPlainText {
         if(!hasBackslash&&!(hasTicks&&value.IndexOf('[')>=0)&&value.IndexOf(EscapeLead)<0)return value;
         var result=new StringBuilder(value.Length+4);
         bool scanCode=hasTicks||value.IndexOf('<')>=0;
-        int lineStart=0,lineEnd=-1,budget=0,linkBudget=0,opaqueEnd=0,labelEnd=-1,suffixEnd=0;
+        int lineStart=0,lineEnd=-1,budget=0,linkBudget=0,opaqueEnd=0,labelEnd=-1,suffixEnd=0,htmlOpaqueEnd=0;
         string linkLine=null;
         Stack<KeyValuePair<int,int>> enclosingLinks=null;
         InlineHtml.Tag rawClose=null;
@@ -828,14 +834,14 @@ internal static class MarkdownPlainText {
                 continue;
             }
             if(i==labelEnd){
-                opaqueEnd=suffixEnd;labelEnd=-1;
+                opaqueEnd=Math.Max(opaqueEnd,suffixEnd);labelEnd=-1;
                 if(enclosingLinks!=null&&enclosingLinks.Count>0){
                     var enclosing=enclosingLinks.Pop();labelEnd=enclosing.Key;suffixEnd=enclosing.Value;
                 }
             }
             char c=value[i];
             if(c==EscapeLead){result.Append(EscapeLead).Append(EscapeLead);continue;}
-            if(c=='\\'&&i+1<value.Length){
+            if(i>=htmlOpaqueEnd&&c=='\\'&&i+1<value.Length){
                 int index=EscapablePunctuation.IndexOf(value[i+1]);
                 if(index>=0){result.Append(EscapeLead).Append((char)(0xE000+index));i++;continue;}
             }
@@ -843,12 +849,20 @@ internal static class MarkdownPlainText {
                 if(c=='<'){
                     opaqueEnd=CommentEnd(value,i);
                     if(opaqueEnd<0)opaqueEnd=AutolinkEnd(value,i);
+                    if(opaqueEnd>=0)htmlOpaqueEnd=opaqueEnd;
                     if(opaqueEnd<0){
                         InlineHtml.Tag tag=InlineHtml.Read(value,i);
                         if(tag!=null){
                             opaqueEnd=tag.End;
+                            htmlOpaqueEnd=tag.End;
                             if(!tag.Closing&&(InlineHtml.Code(tag.Name)||tag.Name=="pre"))
                                 rawClose=InlineHtml.RawClose(value,tag,labelEnd>=0?labelEnd:lineEnd,ref budget);
+                        }
+                    }
+                    while(opaqueEnd>i&&labelEnd>=0&&labelEnd<opaqueEnd){
+                        labelEnd=-1;
+                        if(enclosingLinks!=null&&enclosingLinks.Count>0){
+                            var enclosing=enclosingLinks.Pop();labelEnd=enclosing.Key;suffixEnd=enclosing.Value;
                         }
                     }
                 }else if(c=='['&&linkBudget>0){
@@ -889,6 +903,10 @@ internal static class MarkdownPlainText {
     }
     internal static bool SingleLineHtmlBlock(string value,out InlineHtml.Tag open){
         return InlineHtml.SingleLineBlock(value,out open);
+    }
+    internal static bool SingleLineHtmlBlockForOutput(string line,out InlineHtml.Tag open){
+        if(!SingleLineHtmlBlock(line,out open))return false;
+        return !(open!=null&&open.Name=="picture"&&InlineHtml.PictureImage(InlineHtml.Parse(line),open)!=null);
     }
     internal static string HtmlCodeText(string value,string name){
         string literal=RestoreCodeEscapes(value);
@@ -1006,7 +1024,7 @@ internal static class MarkdownPlainText {
                 continue;
             }
             InlineHtml.Tag htmlOpen;
-            if(SingleLineHtmlBlock(line,out htmlOpen)){
+            if(SingleLineHtmlBlockForOutput(line,out htmlOpen)){
                 AppendInline(result,line.Substring(htmlOpen.End,htmlOpen.CloseStart-htmlOpen.End),references,imageLabel);
                 result.Append('\n');
                 continue;

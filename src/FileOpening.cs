@@ -1,6 +1,6 @@
 using System;using System.IO;using System.Text;using System.Collections.Generic;using System.Threading;using System.Threading.Tasks;using System.Windows;using System.Windows.Controls;using System.Windows.Documents;using System.Windows.Media;using System.Windows.Threading;
 namespace MDNote {public partial class MainWindow {
-sealed class FileOperation {internal string Name;internal int? CodePage;internal bool ConvertMode,ForceTab,ForceEditing,Reopen,Requeued;internal DocumentTab Document;internal MainWindow HandoffWindow;internal ModeConversionToken ConversionToken;
+sealed class FileOperation {internal string Name;internal int? CodePage;internal bool ConvertMode,ForceTab,ForceEditing,Reopen,Requeued,BringToForeground;internal DocumentTab Document;internal MainWindow HandoffWindow;internal ModeConversionToken ConversionToken;
 internal OpenedFile Prepared;
 internal bool SaveMode,TargetPlain,Started;internal string SaveTarget,SaveApprovedPath,SaveApprovedVersion,SaveExpectedPath,SaveExpectedVersion;internal DiskFile.Target SaveResolvedTarget;internal bool HasBeforeView,BeforeEditing,BeforePreview;internal Encoding SaveEncoding;internal Action<bool> AfterWrite;internal System.Threading.Tasks.TaskCompletionSource<bool> Completion;}
 #if PROBES
@@ -46,8 +46,8 @@ void AdvanceFileOpenProgress(string phase){
     SetFileOpenProgress(percent);
 }
 bool fileOpenLayoutReady;
-void PrepareFileOpenLayout(){if(fileOpenLayoutReady)return;fileOpenLayoutReady=true;long probe=BenchProbeStart();documentOperationBusy=false;LayoutMode();BenchProbeEnd("unlock-layout-mode",probe);probe=BenchProbeStart();UpdateTools();BenchProbeEnd("unlock-tools",probe);probe=BenchProbeStart();UpdateLayout();BenchProbeEnd("unlock-first-layout",probe);}
-void CompleteFileOpenUnlock(FileOperation operation){if(fileOpenUnlocked)return;fileOpenUnlocked=true;StopFileOpenScreenProgress();SetFileOpenProgress(100);/* 11-01: a .txt opened in the read view left no keyboard focus, so the first Ctrl+E (and every shortcut) went nowhere until a click; give the surface the focus when nothing holds it. */Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input,new Action(delegate{if(IsActive&&System.Windows.Input.Keyboard.FocusedElement==null)source.Focus();}));bool owns=OwnsOpenView(operation);long probe=BenchProbeStart();if(!fileOpenLayoutReady){documentOperationBusy=saveRewriteLocked;LayoutMode();if(owns)UpdateTools();}if(owns)UpdateLayout();BenchProbeEnd("unlock-final-layout",probe);probe=BenchProbeStart();HideFileOpenOverlay();BenchProbeEnd("unlock-overlay",probe);if(operation!=null&&operation.SaveMode&&saveRewriteLocked)saveUnlockMeasurementPending=true;else MeasureFileOpen("editing-unlocked");}
+void PrepareFileOpenLayout(){if(fileOpenLayoutReady)return;fileOpenLayoutReady=true;long probe=BenchProbeStart();documentOperationBusy=false;SchedulePendingTabActivation();LayoutMode();BenchProbeEnd("unlock-layout-mode",probe);probe=BenchProbeStart();UpdateTools();BenchProbeEnd("unlock-tools",probe);probe=BenchProbeStart();UpdateLayout();BenchProbeEnd("unlock-first-layout",probe);}
+void CompleteFileOpenUnlock(FileOperation operation){if(fileOpenUnlocked)return;fileOpenUnlocked=true;StopFileOpenScreenProgress();SetFileOpenProgress(100);int generation=fileOpenGeneration;/* 11-01: a .txt opened in the read view left no keyboard focus, so the first Ctrl+E (and every shortcut) went nowhere until a click; give the surface the focus when nothing holds it. */Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input,new Action(delegate{if(generation==fileOpenGeneration&&IsActive&&System.Windows.Input.Keyboard.FocusedElement==null)source.Focus();}));bool owns=OwnsOpenView(operation);long probe=BenchProbeStart();if(!fileOpenLayoutReady){documentOperationBusy=saveRewriteLocked;SchedulePendingTabActivation();LayoutMode();if(owns)UpdateTools();}if(owns)UpdateLayout();BenchProbeEnd("unlock-final-layout",probe);probe=BenchProbeStart();HideFileOpenOverlay();BenchProbeEnd("unlock-overlay",probe);if(operation!=null&&operation.SaveMode&&saveRewriteLocked)saveUnlockMeasurementPending=true;else MeasureFileOpen("editing-unlocked");}
 bool OwnsOpenView(FileOperation operation){return operation==null||(operation.ConvertMode?(operation.Document==null||Object.ReferenceEquals(activeDocument,operation.Document)):(operation.Document!=null&&Object.ReferenceEquals(activeDocument,operation.Document)));}
 Task DrainFileOpenBackgroundWorkAsync(FileOperation operation){return Task.FromResult(0);}
 const double FileOpenBarFallbackWidth=340.0;
@@ -98,6 +98,7 @@ void StopFileOpenBarAnimation(Border segment){
 void StartFileOpenScreenProgress(){if(fileOpenLabel!=null)fileOpenLabel.Text=T("화면 구성 중…");SetFileOpenIndeterminate(true);}
 void StopFileOpenScreenProgress(){SetFileOpenIndeterminate(false);}
 bool fileOpenSaveCommitting;
+int fileOpenGeneration;
 FileOperation activeSaveConversionOperation;
 Button fileOpenCancel;
 void BeginFileOpenSaveCommit(CancellationToken cancellation){
@@ -107,20 +108,27 @@ void BeginFileOpenSaveCommit(CancellationToken cancellation){
     if(fileOpenLabel!=null)fileOpenLabel.Text=T("저장을 마무리하는 중…");
 }
 readonly Queue<FileOperation> fileOpenQueue=new Queue<FileOperation>();bool documentOperationBusy;CancellationTokenSource fileOpenCancellation;bool fileOpenRunning,fileOpenClosed;internal Exception LastFileOpenError;Border fileOpenOverlay;TextBlock fileOpenLabel;ProgressBar fileOpenProgress;DispatcherTimer fileOpenOverlayDelay;
-void EnsureFileOpenOverlay(){if(fileOpenOverlay==null){var panel=new StackPanel {Width=340,VerticalAlignment=VerticalAlignment.Center,HorizontalAlignment=HorizontalAlignment.Center};fileOpenLabel=new TextBlock {TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,0,0,12)};panel.Children.Add(fileOpenLabel);fileOpenProgress=new ProgressBar {Height=5,IsIndeterminate=false,Minimum=0,Maximum=100,Value=0,Margin=new Thickness(0,0,0,16),Template=FileOpenProgressTemplate()};fileOpenProgress.SizeChanged+=delegate{if(fileOpenProgress!=null&&fileOpenProgress.IsIndeterminate)SetFileOpenIndeterminate(true);};panel.Children.Add(fileOpenProgress);fileOpenCancel=new Button {Content=T("취소"),HorizontalAlignment=HorizontalAlignment.Right,MinWidth=70};fileOpenCancel.Click+=delegate{CancelFileOpen();};panel.Children.Add(fileOpenCancel);fileOpenOverlay=new Border {Child=panel};Panel.SetZIndex(fileOpenOverlay,200);}fileOpenOverlay.SetResourceReference(Border.BackgroundProperty,"Paper");fileOpenLabel.SetResourceReference(TextBlock.ForegroundProperty,"Ink");if(!area.Children.Contains(fileOpenOverlay))area.Children.Add(fileOpenOverlay);ResetFileOpenProgress();fileOpenCancel.IsEnabled=!fileOpenSaveCommitting;fileOpenOverlay.Visibility=Visibility.Collapsed;if(fileOpenOverlayDelay==null){fileOpenOverlayDelay=new DispatcherTimer {Interval=TimeSpan.FromMilliseconds(400)};fileOpenOverlayDelay.Tick+=delegate{fileOpenOverlayDelay.Stop();if(documentOperationBusy&&fileOpenOverlay!=null)fileOpenOverlay.Visibility=Visibility.Visible;};}fileOpenOverlayDelay.Stop();fileOpenOverlayDelay.Start();documentOperationBusy=true;LayoutMode();}
+void EnsureFileOpenOverlay(){if(fileOpenOverlay==null){var panel=new StackPanel {Width=340,VerticalAlignment=VerticalAlignment.Center,HorizontalAlignment=HorizontalAlignment.Center};fileOpenLabel=new TextBlock {TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,0,0,12)};panel.Children.Add(fileOpenLabel);fileOpenProgress=new ProgressBar {Height=5,IsIndeterminate=false,Minimum=0,Maximum=100,Value=0,Margin=new Thickness(0,0,0,16),Template=FileOpenProgressTemplate()};fileOpenProgress.SizeChanged+=delegate{if(fileOpenProgress!=null&&fileOpenProgress.IsIndeterminate)SetFileOpenIndeterminate(true);UpdateFileOpenBarStandBounds();};panel.Children.Add(fileOpenProgress);fileOpenCancel=new Button {Content=T("취소"),HorizontalAlignment=HorizontalAlignment.Right,MinWidth=70};fileOpenCancel.Click+=delegate{CancelFileOpen();};panel.Children.Add(fileOpenCancel);fileOpenOverlay=new Border {Child=panel};Panel.SetZIndex(fileOpenOverlay,200);}fileOpenOverlay.SetResourceReference(Border.BackgroundProperty,"Paper");fileOpenLabel.SetResourceReference(TextBlock.ForegroundProperty,"Ink");if(!area.Children.Contains(fileOpenOverlay))area.Children.Add(fileOpenOverlay);ResetFileOpenProgress();fileOpenCancel.IsEnabled=!fileOpenSaveCommitting;fileOpenOverlay.Visibility=Visibility.Collapsed;if(fileOpenOverlayDelay==null){fileOpenOverlayDelay=new DispatcherTimer {Interval=TimeSpan.FromMilliseconds(400)};fileOpenOverlayDelay.Tick+=delegate{fileOpenOverlayDelay.Stop();if(documentOperationBusy&&fileOpenOverlay!=null){fileOpenOverlay.Visibility=Visibility.Visible;fileOpenOverlay.UpdateLayout();UpdateFileOpenBarStandBounds();}};}fileOpenOverlayDelay.Stop();fileOpenOverlayDelay.Start();documentOperationBusy=true;LayoutMode();}
 void HideFileOpenOverlay(){StopFileOpenScreenProgress();StopFileOpenBarStand();if(fileOpenOverlayDelay!=null)fileOpenOverlayDelay.Stop();if(fileOpenOverlay!=null)fileOpenOverlay.Visibility=Visibility.Collapsed;MeasureFileOpen("overlay-hidden");}
 void CancelFileOpen(){
     if(fileOpenSaveCommitting)return;
-    while(fileOpenQueue.Count>0){var pending=fileOpenQueue.Dequeue();if(pending.AfterWrite!=null){var afterWrite=pending.AfterWrite;pending.AfterWrite=null;try{afterWrite(false);}catch(Exception){}}if(pending.Completion!=null)pending.Completion.TrySetResult(false);}
-    if(fileOpenCancellation!=null)fileOpenCancellation.Cancel();
+    FailQueuedFileOpens();
+    var cancellation=fileOpenCancellation;
+    if(fileOpenRunning){
+        fileOpenGeneration++;
+        fileOpenRunning=false;
+        fileOpenCancellation=null;
+    }
+    if(cancellation!=null)cancellation.Cancel();
     fileOpenLayoutReady=false;
     var conversion=activeSaveConversionOperation;
     if(conversion!=null){
+        activeSaveConversionOperation=null;
         try{RollbackSaveConversion(conversion.Document);}
         finally{try{SetSaveRewriteLock(false);}finally{CompleteFileOpenUnlock(conversion);}}
         return;
     }
-    HideFileOpenOverlay();documentOperationBusy=saveRewriteLocked;LayoutMode();
+    HideFileOpenOverlay();documentOperationBusy=saveRewriteLocked;SchedulePendingTabActivation();LayoutMode();
 }
 void QueueFileOpen(string name){EnqueueFileOperation(new FileOperation {Name=name});}
 void QueueModeConversion(){EnqueueFileOperation(NewModeConversionOperation(false,false,false));}
@@ -174,20 +182,34 @@ void RequeueFileOperation(FileOperation operation){
     for(int i=0;i<items.Count;i++)fileOpenQueue.Enqueue(items[i]);
 }
 void FailQueuedFileOpens(){while(fileOpenQueue.Count>0){var pending=fileOpenQueue.Dequeue();if(pending.AfterWrite!=null){var afterWrite=pending.AfterWrite;pending.AfterWrite=null;try{afterWrite(false);}catch(Exception){}}if(pending.Completion!=null)pending.Completion.TrySetResult(false);}}
-void StartFileOpenDrain(){SchedulePendingTabActivation();if(fileOpenRunning||!CanDrainFileOpens())return;fileOpenRunning=true;Dispatcher.BeginInvoke(DispatcherPriority.Background,new Action(async delegate{await DrainFileOpens();}));}
-async Task DrainFileOpens(){
+void StartFileOpenDrain(){
+    SchedulePendingTabActivation();
+    if(fileOpenRunning||!CanDrainFileOpens())return;
+    fileOpenRunning=true;
+    int generation=++fileOpenGeneration;
+    Dispatcher.BeginInvoke(DispatcherPriority.Background,new Action(async delegate{await DrainFileOpens(generation);}));
+}
+async Task DrainFileOpens(int generation){
     try{
-        while(CanDrainFileOpens()){
+        while(generation==fileOpenGeneration&&CanDrainFileOpens()){
             var operation=fileOpenQueue.Dequeue();
             using(var cancellation=new CancellationTokenSource()){
                 fileOpenCancellation=cancellation;
+                if(!operation.SaveMode&&operation.Completion!=null)
+                    cancellation.Token.Register(delegate{if(operation.Completion!=null)operation.Completion.TrySetResult(false);});
                 try{await RunFileOperationAsync(operation,cancellation.Token);}
-                finally{fileOpenCancellation=null;}
+                finally{if(generation==fileOpenGeneration)fileOpenCancellation=null;}
             }
         }
-    }finally{if(fileOpenClosed)FailQueuedFileOpens();fileOpenRunning=false;SchedulePendingTabActivation();}
+    }finally{
+        if(generation==fileOpenGeneration){
+            if(fileOpenClosed)FailQueuedFileOpens();
+            fileOpenRunning=false;SchedulePendingTabActivation();
+        }
+    }
 }
 async Task RunFileOperationAsync(FileOperation operation,CancellationToken cancellation){
+    int generation=fileOpenGeneration;
     fileOpenUnlocked=false;fileOpenLayoutReady=false;ResetFileOpenProgress();
     operation.Requeued=false;
     bool complete=false,completeResult=false;Exception completeError=null;
@@ -204,7 +226,10 @@ async Task RunFileOperationAsync(FileOperation operation,CancellationToken cance
             await ConvertTextModeCoreAsync(cancellation,operation.HasBeforeView?(bool?)operation.BeforeEditing:null,operation.HasBeforeView?(bool?)operation.BeforePreview:null,operation.ConversionToken,operation.SaveMode);
             cancellation.ThrowIfCancellationRequested();
         }
-        else await OpenPreparedFileAsync(operation.Name,operation.CodePage,cancellation,operation);
+        else{
+            await OpenPreparedFileAsync(operation.Name,operation.CodePage,cancellation,operation);
+            cancellation.ThrowIfCancellationRequested();
+        }
         if(operation.SaveMode&&owned){
             bool ready=operation.TargetPlain==PlainText&&ModeConversionIdentityCurrent(operation.ConversionToken);
             if(ready){
@@ -218,21 +243,26 @@ async Task RunFileOperationAsync(FileOperation operation,CancellationToken cance
             complete=true;completeResult=ready;
         }else if(operation.Completion!=null&&!operation.SaveMode&&!complete&&!operation.Requeued){complete=true;completeResult=!operation.ConvertMode||operation.TargetPlain==PlainText;}
     }catch(OperationCanceledException){
-        if(operation.SaveMode){try{RollbackSaveConversion(operation.Document);}catch(Exception){}}
+        if(operation.SaveMode&&generation==fileOpenGeneration){try{RollbackSaveConversion(operation.Document);}catch(Exception){}}
         if(operation.Completion!=null){complete=true;completeResult=false;}
     }
     catch(Exception error){
-        if(operation.SaveMode){try{RollbackSaveConversion(operation.Document);}catch(Exception){}}
-        else{LastFileOpenError=error;ReportFileOpenError(error);}
-        if(operation.Completion!=null){complete=true;if(!operation.SaveMode||!cancellation.IsCancellationRequested||fileOpenSaveCommitting)completeError=error;}
+        if(generation==fileOpenGeneration){
+            if(operation.SaveMode){try{RollbackSaveConversion(operation.Document);}catch(Exception){}}
+            else{LastFileOpenError=error;ReportFileOpenError(error);}
+            if(!operation.SaveMode||!cancellation.IsCancellationRequested||fileOpenSaveCommitting)completeError=error;
+        }
+        if(operation.Completion!=null)complete=true;
     }finally{
         if(activeSaveConversionOperation==operation)activeSaveConversionOperation=null;
         if(complete&&completeError==null&&operation.AfterWrite!=null){
             var afterWrite=operation.AfterWrite;operation.AfterWrite=null;
             try{afterWrite(completeResult);}catch(Exception afterError){if(operation.Completion!=null)completeError=afterError;}
         }
-        try{if((!operation.SaveMode&&!operation.ConvertMode)||operation.Started)CompleteFileOpenUnlock(operation);}
-        finally{if(operation.SaveMode)fileOpenSaveCommitting=false;}
+        if(generation==fileOpenGeneration){
+            try{if(operation.Started)CompleteFileOpenUnlock(operation);}
+            finally{if(operation.SaveMode)fileOpenSaveCommitting=false;}
+        }
         if(complete&&operation.Completion!=null){if(completeError!=null)operation.Completion.TrySetException(completeError);else operation.Completion.TrySetResult(completeResult);}
     }
 }
@@ -241,8 +271,9 @@ string pendingActivateAnchorFile,pendingActivateAnchorFragment;
 DiskFile.Target pendingActivateAnchorTarget;
 bool pendingTabActivationQueued;
 bool DeferTabActivation {get{return SaveAlreadyPending||IsDocumentDialogOpen;}}
+bool DeferExternalTabActivation {get{return DeferTabActivation||fileOpenRunning||documentOperationBusy;}}
 void SchedulePendingTabActivation(){
-    if(pendingTabActivationQueued||fileOpenClosed||placementClosed||closeApproved)return;
+    if(pendingTabActivationQueued||fileOpenClosed||placementClosed||closeApproved||DeferExternalTabActivation)return;
     if(pendingActivateTab==null&&pendingActivateAnchorFragment==null)return;
     pendingTabActivationQueued=true;
     Dispatcher.BeginInvoke(DispatcherPriority.Background,new Action(delegate{
@@ -251,7 +282,7 @@ void SchedulePendingTabActivation(){
     }));
 }
 void FlushPendingTabActivation(){
-    if(fileOpenClosed||placementClosed||closeApproved||DeferTabActivation||fileOpenRunning)return;
+    if(fileOpenClosed||placementClosed||closeApproved||DeferExternalTabActivation)return;
     if(pendingActivateTab!=null){
         var tab=pendingActivateTab;pendingActivateTab=null;
         if(documents.Contains(tab)&&!Object.ReferenceEquals(tab,activeDocument))SelectTabForSwitch(tab);
@@ -263,11 +294,15 @@ void FlushPendingTabActivation(){
         GoToLinkAnchor(file,fragment,target);
     }
 }
-bool ActivateOpenFile(string full,DiskFile.Target target=null){
+bool ActivateOpenFile(string full,DiskFile.Target target=null,bool ownedByRunningOperation=false){
     var tab=FindFileTab(full,target);if(tab==null)return false;
-    if(pendingActivateAnchorFragment!=null&&!TabMatchesFile(tab,pendingActivateAnchorFile,pendingActivateAnchorTarget)){pendingActivateAnchorFile=pendingActivateAnchorFragment=null;pendingActivateAnchorTarget=null;}
-    if(DeferTabActivation){pendingActivateTab=tab;return true;}
-    pendingActivateTab=null;SelectTabForSwitch(tab);return true;
+    if(!ownedByRunningOperation&&pendingActivateAnchorFragment!=null&&!TabMatchesFile(tab,pendingActivateAnchorFile,pendingActivateAnchorTarget)){pendingActivateAnchorFile=pendingActivateAnchorFragment=null;pendingActivateAnchorTarget=null;}
+    if(ownedByRunningOperation?DeferTabActivation:DeferExternalTabActivation){
+        if(!ownedByRunningOperation||pendingActivateTab==null)pendingActivateTab=tab;
+        return true;
+    }
+    if(!ownedByRunningOperation)pendingActivateTab=null;
+    SelectTabForSwitch(tab);return true;
 }
 sealed class OpenedFile {internal string Text,Buffer,Newline,Fingerprint;internal Encoding Encoding;internal byte[] Bytes;internal DiskStamp Stamp;internal Exception Error;internal DiskFile.Target Target {get{return Stamp==null?null:Stamp.Target;}}}
 static string ReadStampedFileForOpen(string full,int? codePage,out DiskStamp stamp,out Encoding encoding,out string fingerprint,out byte[] bytes,out string newline,out bool alreadyNormalized){
@@ -282,18 +317,25 @@ static OpenedFile ReadOpenCandidate(string full,int? codePage,string folderError
     try{
         if(Directory.Exists(full))throw new IOException(folderError);
         bool normalized;
-        result.Text=ReadTextStreamVersion(full,codePage,true,out result.Encoding,out result.Fingerprint,out result.Bytes,out result.Newline,out normalized,delegate(DiskStamp stamp){result.Stamp=stamp;});
+        result.Text=ReadTextStreamVersion(full,codePage,true,out result.Encoding,out result.Fingerprint,out result.Bytes,out result.Newline,out normalized,delegate(DiskStamp stamp){result.Stamp=stamp;},cancellation);
+        cancellation.ThrowIfCancellationRequested();
         if(measure!=null)measure("read-done");
         cancellation.ThrowIfCancellationRequested();
         result.Buffer=normalized?result.Text:NormalizeLineEndings(result.Text,result.Newline);
         if(!normalized)result.Text=null;
+        cancellation.ThrowIfCancellationRequested();
         if(measure!=null)measure("normalize-done");
     }catch(OperationCanceledException){throw;}
     catch(Exception error){result.Error=error;}
     cancellation.ThrowIfCancellationRequested();
     return result;
 }
-async Task OpenPreparedFileAsync(string name,int? codePage,CancellationToken cancellation,FileOperation operation=null){fileOpenUnlocked=false;fileOpenLayoutReady=false;try{await OpenPreparedFileCoreAsync(name,codePage,cancellation,operation);}finally{CompleteFileOpenUnlock(operation);}}
+async Task OpenPreparedFileAsync(string name,int? codePage,CancellationToken cancellation,FileOperation operation=null){
+    int generation=fileOpenGeneration;
+    fileOpenUnlocked=false;fileOpenLayoutReady=false;
+    try{await OpenPreparedFileCoreAsync(name,codePage,cancellation,operation);}
+    finally{if(generation==fileOpenGeneration)CompleteFileOpenUnlock(operation);}
+}
 async Task<bool> SaveConfirmedReopenAsync(CancellationToken cancellation){
     if(cancellation.IsCancellationRequested)return false;
     confirmedReopenSaveCancellation=cancellation;
@@ -313,14 +355,14 @@ async Task<bool> ReopenFileWithEncoding(string full,DiskFile.Target target,int? 
         return true;
     }
     if(SaveAlreadyPending)return true;
-    SelectTabForSwitch(tab);
+    ActivateOpenFile(full,target,ownedByRunningOperation:true);
     if(activeDocument!=tab)return true;
     if(operation!=null)operation.Document=tab;
     int generation=tabSwitchGeneration;
     string reopenPath=path;
     SyncCleanFromSource();
     if(HasUnsavedEdits){
-        if(documentOperationBusy){documentOperationBusy=false;HideFileOpenOverlay();LayoutMode();}
+        if(documentOperationBusy){documentOperationBusy=false;SchedulePendingTabActivation();HideFileOpenOverlay();LayoutMode();}
         if(!await ConfirmDocumentAsync(delegate{return SaveConfirmedReopenAsync(cancellation);}))return true;
     }
     if(cancellation.IsCancellationRequested||activeDocument!=tab||generation!=tabSwitchGeneration||fileOpenClosed||placementClosed||closeApproved||SaveAlreadyPending)return true;
@@ -334,15 +376,16 @@ async Task<bool> ReopenFileWithEncoding(string full,DiskFile.Target target,int? 
 async Task OpenPreparedFileCoreAsync(string name,int? codePage,CancellationToken cancellation,FileOperation operation){
     string full=Path.GetFullPath(name);
     bool reopen=operation!=null?operation.Reopen:codePage.HasValue;
+    bool bringToForeground=operation!=null&&operation.BringToForeground;
     EnsureOpenTargetNotReserved(full,null);
-    if(reopen?await ReopenFileWithEncoding(full,null,codePage,cancellation,operation):ActivateOpenFile(full)||ActivateOtherFile(full,null))return;
+    if(reopen?await ReopenFileWithEncoding(full,null,codePage,cancellation,operation):ActivateTargetFile(full,null,bringToForeground,ownedByRunningOperation:true))return;
     EnsureFileOpenOverlay();fileOpenLabel.Text=T("파일을 읽는 중…")+"\n"+Path.GetFileName(full);LastFileOpenError=null;
     OpenedFile loaded=operation==null?null:operation.Prepared;
     if(loaded==null){string folderError=T("폴더는 열 수 없습니다. MDNote는 파일만 열 수 있습니다.");loaded=await Task.Run(delegate{return ReadOpenCandidate(full,codePage,folderError,cancellation,MeasureFileOpen);},cancellation);}
     cancellation.ThrowIfCancellationRequested();if(fileOpenClosed)return;
     EnsureOpenTargetNotReserved(full,loaded.Target);
     if(operation!=null&&!operation.SaveMode&&DeferTabActivation){operation.Prepared=loaded;RequeueFileOperation(operation);return;}
-    if(reopen?await ReopenFileWithEncoding(full,loaded.Target,codePage,cancellation,operation):ActivateOpenFile(full,loaded.Target)||ActivateOtherFile(full,loaded.Target))return;
+    if(reopen?await ReopenFileWithEncoding(full,loaded.Target,codePage,cancellation,operation):ActivateTargetFile(full,loaded.Target,bringToForeground,ownedByRunningOperation:true))return;
     if(loaded.Error!=null)throw loaded.Error;
     MeasureFileOpen("parse-done");PreparingFileOpenScreen();SetFileOpenProgress(72);
     await Dispatcher.InvokeAsync(new Action(delegate{}),DispatcherPriority.Background);
@@ -350,9 +393,10 @@ async Task OpenPreparedFileCoreAsync(string name,int? codePage,CancellationToken
     if(fileOpenClosed)return;
     EnsureOpenTargetNotReserved(full,loaded.Target);
     if(operation!=null&&!operation.SaveMode&&DeferTabActivation){operation.Prepared=loaded;RequeueFileOperation(operation);return;}
-    if(reopen?await ReopenFileWithEncoding(full,loaded.Target,codePage,cancellation,operation):ActivateOpenFile(full,loaded.Target)||ActivateOtherFile(full,loaded.Target))return;
+    if(reopen?await ReopenFileWithEncoding(full,loaded.Target,codePage,cancellation,operation):ActivateTargetFile(full,loaded.Target,bringToForeground,ownedByRunningOperation:true))return;
     bool blank=CanReuseUntouchedBlankTab();
     if(!blank){if(!openInTabs&&(operation==null||!operation.ForceTab)){OpenFileInNewWindow(full,codePage,loaded,reopen,operation!=null&&operation.ForceEditing,operation);return;}CreateTab();}
+    if(bringToForeground)EnsureVisibleForeground();
     if(fileOpenOverlay!=null&&!area.Children.Contains(fileOpenOverlay))area.Children.Add(fileOpenOverlay);
     MeasureFileOpen("create-tab-done");
     if(operation!=null)operation.Document=activeDocument;
@@ -360,9 +404,9 @@ async Task OpenPreparedFileCoreAsync(string name,int? codePage,CancellationToken
     if(operation!=null)operation.Prepared=null;
     MeasureFileOpen("apply-loaded-done");RememberRecent(full);CaptureTab();RefreshTabCaption();MeasureFileOpen("open-refresh-done");
     await Dispatcher.InvokeAsync(new Action(delegate{}),DispatcherPriority.Background);
-    await Dispatcher.InvokeAsync(new Action(delegate{if(fileOpenClosed)return;UpdateLayout();MeasureFileOpen("first-layout-done");}),DispatcherPriority.Loaded);
+    await Dispatcher.InvokeAsync(new Action(delegate{if(fileOpenClosed||cancellation.IsCancellationRequested)return;UpdateLayout();MeasureFileOpen("first-layout-done");}),DispatcherPriority.Loaded);
     await DrainFileOpenBackgroundWorkAsync(operation);
-    await Dispatcher.InvokeAsync(new Action(delegate{if(fileOpenClosed)return;if(OwnsOpenView(operation))PrepareFileOpenLayout();CompleteFileOpenUnlock(operation);}),DispatcherPriority.Loaded);
+    await Dispatcher.InvokeAsync(new Action(delegate{if(fileOpenClosed||cancellation.IsCancellationRequested)return;if(OwnsOpenView(operation))PrepareFileOpenLayout();CompleteFileOpenUnlock(operation);}),DispatcherPriority.Loaded);
 }
 void OpenFileInNewWindow(string full,int? codePage,OpenedFile prepared,bool reopen,bool forceEditing,FileOperation handoff=null){var other=new MainWindow();other.SetOpenInTabs(false);other.Show();other.EnsureVisibleForeground();var next=new FileOperation {Name=full,CodePage=codePage,Prepared=prepared,Reopen=reopen,ForceEditing=forceEditing};if(handoff!=null&&handoff.Completion!=null){handoff.HandoffWindow=other;next.Completion=handoff.Completion;handoff.Completion=null;}other.EnqueueFileOperation(next);}
 void ApplyLoadedFile(string name,string value,Encoding encoding,string fingerprint,byte[] originalBytes,string normalizedBuffer=null,string newline=null,int? explicitCodePage=null,DiskStamp stamp=null,bool? openEditing=null,bool restoreSourceView=false){recoveredDocument=false;documentEncoding=encoding;this.explicitCodePage=explicitCodePage;documentFingerprint=fingerprint;documentFingerprintPath=Path.GetFullPath(name);TakeLoadedFileStamp(documentFingerprintPath,stamp);documentNewline=newline??DetectNewline(value);string buffer=normalizedBuffer??NormalizeLineEndings(value,documentNewline);documentOriginalBytes=normalizedBuffer!=null?originalBytes:buffer==value?null:originalBytes;textMode=String.Equals(Path.GetExtension(name),".txt",StringComparison.OrdinalIgnoreCase);path=Path.GetFullPath(name);ClearSavedState();SetPreviewSilently(false);bool previous=applyingLoadedFile;applyingLoadedFile=true;bool targetEditing=openEditing??alwaysEditing;try{loading=true;editing=targetEditing;loading=false;SetText(buffer);SetModeRestoring(targetEditing,restoreSourceView);source.ScrollToHome();}finally{applyingLoadedFile=previous;}StoreSavedBaseline(buffer,true);UpdateTitle();RefreshSearch();}
@@ -402,6 +446,8 @@ void HookFileOpenBarStandEvents(){
     Deactivated+=delegate{UpdateFileOpenBarStandForeground(false);};
     StateChanged+=delegate{UpdateFileOpenBarStandForeground(IsActive);};
     Closed+=delegate{StopFileOpenBarStand();};
+    LocationChanged+=delegate{UpdateFileOpenBarStandBounds();};
+    SizeChanged+=delegate{if(fileOpenBarStandWanted)Dispatcher.BeginInvoke(DispatcherPriority.Loaded,new Action(UpdateFileOpenBarStandBounds));};
 }
 void UpdateFileOpenBarStandForeground(bool foreground){
     fileOpenBarStandShow=foreground&&WindowState!=WindowState.Minimized;
@@ -423,11 +469,12 @@ void UpdateFileOpenBarStandBounds(){
     }catch(InvalidOperationException){}
 }
 void StopFileOpenBarStand(){
-    fileOpenBarStandWanted=false;fileOpenBarStandShow=false;
+    fileOpenBarStandWanted=false;fileOpenBarStandShow=false;fileOpenBarStandHasBounds=false;
 }
-void CloseFileOpenBarStand(){
-    var window=fileOpenBarStand;fileOpenBarStand=null;
-    if(window!=null){try{window.Hide();window.Close();}catch(InvalidOperationException){}}
+void CloseFileOpenBarStand(Window window){
+    if(window==null)return;
+    lock(fileOpenBarStandSync){if(Object.ReferenceEquals(fileOpenBarStand,window))fileOpenBarStand=null;}
+    try{window.Hide();window.Close();}catch(InvalidOperationException){}
 }
 [System.Runtime.InteropServices.DllImport("user32.dll")]static extern int GetWindowLong(IntPtr hwnd,int index);
 [System.Runtime.InteropServices.DllImport("user32.dll")]static extern int SetWindowLong(IntPtr hwnd,int index,int value);
@@ -504,7 +551,7 @@ void FileOpenBarStandMain(){
         dispatcher.Invoke(System.Windows.Threading.DispatcherPriority.SystemIdle,new Action(delegate{}));
     }catch(Exception){}
     finally{
-        try{CloseFileOpenBarStand();}catch(InvalidOperationException){}
+        try{CloseFileOpenBarStand(window);}catch(InvalidOperationException){}
         lock(fileOpenBarStandSync){
             if(Object.ReferenceEquals(fileOpenBarStandDispatcher,dispatcher))fileOpenBarStandDispatcher=null;
             if(Object.ReferenceEquals(fileOpenBarStandThread,System.Threading.Thread.CurrentThread))fileOpenBarStandThread=null;

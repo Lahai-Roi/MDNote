@@ -225,6 +225,12 @@ internal static class LineMoveProbe {
         Case("mixed breaks, up (unit has CRLF)", "up", "a\n{b\r\n}c", "{b\n}a\r\nc");
         Case("mixed breaks, down: the break after the neighbour is the one covered", "down", "{a\r\n}b\nc", "b\r\n{a\n}c");
         Case("mixed breaks, duplicate down keeps the copy's own break", "dup-down", "{a\r\n}b\nc", "a\r\n{a\r\n}b\nc");
+        Case("lone CR seam: blank line moves up without fusing into CRLF", "up", "foo\rA\n^\nB", "foo\r^\r\nA\nB");
+        Case("lone CR seam: selected blank line moves up with its break", "up", "foo\rA\n{\n}B", "foo\r{\r\n}A\nB");
+        Case("lone CR seam: blank line moves down", "down", "foo\rA\n^\nB", "foo\rA\nB\n^");
+        Case("lone CR seam: duplicate blank line up keeps the extra line", "dup-up", "foo\rA\n^\nB", "foo\rA\n^\n\nB");
+        Case("lone CR seam: duplicate blank line down keeps the extra line", "dup-down", "foo\rA\n^\nB", "foo\rA\n\n^\nB");
+        Case("lone CR seam: duplicate up ending in CR splits from the next LF", "dup-up", "{\nA\r}B", "{\nA\r\n}\nA\rB");
         Case("item with an indented fence (code at column 0) moves whole", "down", "- ^a\n  ```\ncol0 code\n  ```\n- b", "- b\n- ^a\n  ```\ncol0 code\n  ```");
         Case("item with an indented fence duplicates whole", "dup-down", "- ^a\n  ```\ncol0 code\n  ```\n- b", "- a\n  ```\ncol0 code\n  ```\n- ^a\n  ```\ncol0 code\n  ```\n- b");
         Case("item moves up over a sibling whose children end with a fence", "up", "- a\n  ```\ncol0 code\n  ```\n- ^b", "- ^b\n- a\n  ```\ncol0 code\n  ```");

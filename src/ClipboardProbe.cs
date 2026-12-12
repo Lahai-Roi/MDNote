@@ -20,6 +20,7 @@ static class ClipboardProbe {
         try{
             liveSource=Create();liveTarget=Create();
             RunCases();RunWholeDocument();RunBlankLine();RunWord();RunRichEmphasis();RunPrecedence();RunParagraphGaps();RunReadableCopy();RunLiveTableCells();RunMergedTable();RunWordList();RunPasteEscapes();RunRawCopy();RunRectangle();RunCut();RunDragMoveParity();
+            RunEagerClipboardContract();
             RunNativeTextCopy();
         }catch(Exception ex){all=false;report.Append("EXCEPTION: ").Append(ex.ToString()).Append('\n');}
         finally{
@@ -63,6 +64,16 @@ static class ClipboardProbe {
         bool copied=ClipboardRetry.TryGetText(out actual)&&actual==expected;
         Check("R4-01.native-copy-after-first-close",copied,"second window's code text reached the clipboard="+copied);
 
+        var rich=new DataObject();
+        MarkdownClipboard.SetTextFormats(rich,"**rich**");
+        MarkdownClipboard.Set(rich,"**rich**",MarkdownClipboard.PayloadKind.InlineMarkdown.WithPlainText("rich"));
+        bool richCopied=ClipboardRetry.TrySetDataObject(rich);
+        IDataObject richRead;
+        bool richOk=richCopied&&ClipboardRetry.TryGetDataObject(out richRead)
+            &&(richRead.GetData(DataFormats.UnicodeText,false) as string)=="**rich**"
+            &&MarkdownClipboard.Get(richRead)=="**rich**";
+        Check("R4-01.rich-after-first-close",richOk,"copied="+richCopied);
+
         bool reseeded=ClipboardRetry.TrySetText(sentinel);
         CloseWindow(liveTarget);
         bool noWindows=app.Windows.Count==0;
@@ -71,8 +82,9 @@ static class ClipboardProbe {
         Check("R4-01.no-owner-fixture",reseeded&&noWindows&&keptOnClose,"seeded="+reseeded+", no windows="+noWindows+", payload survived close="+keptOnClose);
         if(!reseeded||!noWindows||!keptOnClose)return;
         bool refused=!ClipboardRetry.TrySetText(expected);
+        bool richRefused=!ClipboardRetry.TrySetDataObject(rich);
         bool kept=ClipboardRetry.TryGetText(out actual)&&actual==sentinel;
-        Check("R4-01.no-owner-preserves-clipboard",refused&&kept,"refused="+refused+", prior text unchanged="+kept);
+        Check("R4-01.no-owner-preserves-clipboard",refused&&richRefused&&kept,"refused="+refused+", richRefused="+richRefused+", prior text unchanged="+kept);
     }
     static void SetLive(MainWindow window,string text){Use(true,delegate{window.SetText(text);LongLineBench.Idle();});}
     static DataObject LiveCopy(MainWindow window,int start,int length){
@@ -456,6 +468,12 @@ static class ClipboardProbe {
         string expected="see [1] and a\\_b \\*c\\* C:\\\\path";
         string pasted=LivePasteAtEnd(liveTarget,RichHtml(fragment,"see [1] and a_b *c* C:\\path"));
         Check("escapes.source",pasted==expected,"got="+Show(pasted));
+        string paired=MainWindow.HtmlPasteProbeMarkdown("<p>use `max_retries` and ``a *b* ` c`` and `&amp;` and `&amp;amp;` outside_a &amp;amp;</p>",true);
+        Check("escapes.paired-code",paired==@"use `max_retries` and ``a *b* ` c`` and `&` and `&amp;` outside\_a \&amp;","got="+Show(paired));
+        string unpaired=MainWindow.HtmlPasteProbeMarkdown("<p>use `max_retries</p>",true);
+        Check("escapes.unpaired-code",unpaired==@"use \`max\_retries","got="+Show(unpaired));
+        string mixed=MainWindow.HtmlPasteProbeMarkdown("<p>`a_b` then `c</p>",true);
+        Check("escapes.unpaired-cancels-line",mixed==@"\`a\_b\` then \`c","got="+Show(mixed));
         string shown="see [1] and a_b *c* C:\\path";
         string printed=ReadableText(Markdown.Parse(expected,16,"Malgun Gothic",System.Windows.Media.Brushes.Black,false,""));
         Check("escapes.print",printed==shown,"printed="+Show(printed));
@@ -818,6 +836,8 @@ static class ClipboardProbe {
         CutFailureAndSuccess(liveSource,"cut.raw");
         RectangleCutOverTable(liveSource,"cut.raw");
         RectangleCutPlain(liveSource,"cut.raw");
+        RectangleCutSeam(liveSource,"cut.raw");
+        RectangleCutWrappedRow(liveSource,"cut.raw");
         // The live view (markers shown, Alt+drag on) is pinned here, as LiveTabStayProbe does.
         bool oldHide=hideMarkers;
         try{
@@ -829,6 +849,10 @@ static class ClipboardProbe {
             RectangleCutOverTable(liveTarget,"cut.live");
             RectangleEditsOverTable(liveTarget,"cut.live");
             RectangleCutPlain(liveTarget,"cut.live");
+            RectangleCutSeam(liveTarget,"cut.live");
+            RectangleCutWrappedRow(liveTarget,"cut.live");
+            RectangleCutListTimed(liveTarget,"cut.live");
+            LinearCutTimed(liveTarget,"cut.live");
             RunRectangleEmptyRows();
         }finally{hideMarkers=oldHide;liveTarget.UpdateLivePreview();LongLineBench.Idle();}
     }
@@ -915,6 +939,62 @@ static class ClipboardProbe {
                 "calls="+calls+", text="+Show(SourceText(window))+", type="+SelectionType(window));
         });
     }
+    static void RectangleCutSeam(MainWindow window,string name){
+        Use(true,delegate{
+            const string seam="a\r \nb";
+            window.SetText(seam);LongLineBench.Idle();
+            var area=window.source.TextArea;
+            area.Selection=new ICSharpCode.AvalonEdit.Editing.RectangleSelection(area,new ICSharpCode.AvalonEdit.TextViewPosition(1,1),new ICSharpCode.AvalonEdit.TextViewPosition(3,2));
+            LongLineBench.Idle();
+            if(window.source.Text!=seam||!window.MultiRowRectangle()){Check(name+".seam-cut-setup",false,"text="+Show(window.source.Text)+", rows="+Show(RowsOf(window)));return;}
+            window.History.Clear();
+            DataObject data;
+            int calls=CutThroughHook(window,true,out data);
+            Check("R3b "+name+" rectangle cut joining a lone CR to LF is refused before the clipboard",
+                calls==0&&window.source.Text==seam&&window.MultiRowRectangle()&&!window.History.CanUndo,
+                "calls="+calls+", text="+Show(window.source.Text)+", type="+SelectionType(window));
+        });
+    }
+    static void RectangleCutWrappedRow(MainWindow window,string name){
+        bool oldWrap=window.wordWrap;
+        try{
+            var words=new StringBuilder();for(int i=0;i<80;i++)words.Append("word ");
+            string line=words.ToString();
+            window.SetText(line+"\n"+line+"\n"+line);
+            window.wordWrap=true;window.source.WordWrap=true;LongLineBench.Idle();
+            var area=window.source.TextArea;var view=area.TextView;view.UpdateLayout();
+            var references=new System.Collections.Generic.Dictionary<int,ICSharpCode.AvalonEdit.TextViewPosition>();
+            double left=0,right=0;
+            for(int number=1;number<=3;number++){
+                var visual=view.GetOrConstructVisualLine(area.Document.GetLineByNumber(number));
+                if(visual.TextLines.Count<2){Check(name+".wrapped-cut-setup",false,"rows="+visual.TextLines.Count);return;}
+                var row=visual.TextLines[1];
+                int column=visual.GetTextLineVisualStartColumn(row)+10;
+                references[number]=new ICSharpCode.AvalonEdit.TextViewPosition(area.Document.GetLocation(visual.FirstDocumentLine.Offset+visual.GetRelativeOffset(column)),column);
+                if(number==1){left=visual.GetTextLineVisualXPosition(row,column);right=visual.GetTextLineVisualXPosition(row,column+3);}
+            }
+            var box=RectangleSelectionHelper.BuildAnchoredRectangle(area,1,3,left,right,references);
+            area.Selection=box;area.Caret.Position=box.EndPosition;LongLineBench.Idle();
+            if(!ContinuationRows(area)){Check(name+".wrapped-cut-setup",false,"box not on the continuation rows");return;}
+            DataObject data;
+            int calls=CutThroughHook(window,true,out data);
+            bool cutKept=calls==1&&ContinuationRows(area);
+            area.PerformTextInput("X");window.FlushDocumentChanges();LongLineBench.Idle();
+            Check("R3a "+name+" wrapped-row rectangle cut then typing keeps the continuation row",cutKept&&ContinuationRows(area)&&SourceText(window).Split('\n')[2].Contains("X"),
+                "calls="+calls+", cutKept="+cutKept+", text="+Show(SourceText(window)));
+        }finally{window.wordWrap=oldWrap;window.source.WordWrap=oldWrap;window.UpdateLivePreview();LongLineBench.Idle();}
+    }
+    static bool ContinuationRows(ICSharpCode.AvalonEdit.Editing.TextArea area){
+        var box=area.Selection as ICSharpCode.AvalonEdit.Editing.RectangleSelection;
+        if(box==null)return false;
+        int count=0;
+        foreach(var slice in box.Segments){
+            var visual=area.TextView.GetOrConstructVisualLine(area.Document.GetLineByOffset(slice.StartOffset));
+            if(visual.TextLines.IndexOf(visual.GetTextLine(slice.StartVisualColumn,false))!=1)return false;
+            count++;
+        }
+        return count==3;
+    }
     static bool RaisePreviewKey(MainWindow window,System.Windows.Input.Key key){
         PresentationSource presentation=PresentationSource.FromVisual(window.source);
         if(presentation==null)return false;
@@ -975,6 +1055,149 @@ static class ClipboardProbe {
     }
     // (c) A rectangle over plain lines: a locked clipboard keeps everything; a written one removes
     // only the slices, carries the rows and AvalonEdit's rectangle marker, and one undo restores it.
+    const string ListDocument="# t\n\n```\nlet value = 1;\n```\n\n> ```\n> q\n> 1. a\n\n- 사과\n- 바나나\n- 포도\n- 딸기\n\nend";
+    static void RectangleCutListTimed(MainWindow window,string name){
+        int[][] cases={new int[]{1,2},new int[]{3,4},new int[]{1,4}};
+        foreach(var range in cases){
+            foreach(bool realClipboard in new bool[]{false,true}){
+                string label=name+".list-rect-"+range[0]+"-"+range[1]+(realClipboard?"-clipboard":"-hook");
+                Use(true,delegate{
+                    window.SetText(ListDocument);LongLineBench.Idle();
+                    var area=window.source.TextArea;
+                    area.Selection=new ICSharpCode.AvalonEdit.Editing.RectangleSelection(area,new ICSharpCode.AvalonEdit.TextViewPosition(11,range[0]),new ICSharpCode.AvalonEdit.TextViewPosition(14,range[1]));
+                    LongLineBench.Idle();
+                    bool multi=window.MultiRowRectangle();
+                    var watch=System.Diagnostics.Stopwatch.StartNew();
+                    DataObject data=null;int calls=-1;
+                    if(realClipboard){
+                        try{System.Windows.Input.ApplicationCommands.Cut.Execute(null,window.source.TextArea);}catch(Exception ex){Check(label+".no-throw",false,ex.GetType().Name+": "+ex.Message);}
+                        window.FlushDocumentChanges();LongLineBench.Idle();
+                    }else calls=CutThroughHook(window,true,out data);
+                    watch.Stop();
+                    string text=SourceText(window);
+                    Check(label+".fast",watch.ElapsedMilliseconds<1500,"ms="+watch.ElapsedMilliseconds+", multi="+multi+", calls="+calls+", type="+SelectionType(window)+", text="+Show(text.Substring(Math.Max(0,text.IndexOf("- ")-2)))+", copied="+Show(UnicodeOf(data)));
+                    window.Undo();window.FlushDocumentChanges();LongLineBench.Idle();
+                    Check(label+".undo",SourceText(window)==ListDocument,"text="+Show(SourceText(window)));
+                });
+            }
+        }
+    }
+    const string FullTestDocument="# 2.7.1 시험용 문서\n\n코드 블록:\n\n```\nlet value = 1;\n```\n\n인용 안 번호 목록:\n\n> ```\n> 인용 안 백틱 줄\n> 1. 첫째\n\n목록:\n\n- 사과\n- 바나나\n- 포도\n- 딸기\n\n표:\n\n| SKU | Qty |\n| --- | --- |\n| SKUA | 23 |\n| SKUB | 7 |\n\n바깥 | 없는 표:\n\nSKU | Qty\n--- | ---\nSKUC | 5\nSKUD | 9";
+    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern IntPtr GetOpenClipboardWindow();
+    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern IntPtr GetClipboardOwner();
+    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd,out uint pid);
+    [System.Runtime.InteropServices.DllImport("user32.dll",CharSet=System.Runtime.InteropServices.CharSet.Unicode)] static extern int GetClassName(IntPtr hwnd,StringBuilder name,int max);
+    static string DescribeWindow(IntPtr hwnd){
+        if(hwnd==IntPtr.Zero)return "none";
+        uint pid;uint tid=GetWindowThreadProcessId(hwnd,out pid);
+        var cls=new StringBuilder(128);GetClassName(hwnd,cls,128);
+        string proc="?";
+        try{proc=System.Diagnostics.Process.GetProcessById((int)pid).ProcessName;}catch(Exception){}
+        return proc+"("+pid+",t"+tid+(pid==(uint)System.Diagnostics.Process.GetCurrentProcess().Id?",self":"")+")/"+cls;
+    }
+    static string WatchClipboard(Action action){
+        var seen=new System.Collections.Generic.Dictionary<string,int>();
+        bool stop=false;
+        var watcher=new System.Threading.Thread(delegate(){
+            while(!stop){
+                string key="open="+DescribeWindow(GetOpenClipboardWindow())+" owner="+DescribeWindow(GetClipboardOwner());
+                lock(seen){int n;seen.TryGetValue(key,out n);seen[key]=n+1;}
+                System.Threading.Thread.Sleep(20);
+            }
+        });
+        watcher.IsBackground=true;watcher.Start();
+        try{action();}finally{stop=true;watcher.Join(500);}
+        var text=new StringBuilder();
+        lock(seen){foreach(var pair in seen)text.Append(pair.Key).Append(" x").Append(pair.Value).Append("; ");}
+        return text.ToString();
+    }
+    static void LinearCutTimed(MainWindow window,string name){
+        int[][] cases={new int[]{17,1,20,6},new int[]{17,3,20,3},new int[]{13,1,20,6},new int[]{5,1,7,4},new int[]{11,1,13,8},new int[]{24,1,27,13},new int[]{17,1,27,13},new int[]{31,1,34,9},new int[]{1,1,34,9}};
+        foreach(var c in cases){
+            string hookCopy=null;
+            foreach(bool realClipboard in new bool[]{false,true}){
+                string label=name+".linear-"+c[0]+"."+c[1]+"-"+c[2]+"."+c[3]+(realClipboard?"-clipboard":"-hook");
+                Use(true,delegate{
+                    window.SetText(FullTestDocument);LongLineBench.Idle();
+                    var document=window.source.Document;
+                    int a=document.GetOffset(c[0],c[1]),b=document.GetOffset(c[2],c[3]);
+                    window.source.Select(a,b-a);LongLineBench.Idle();
+                    var watch=System.Diagnostics.Stopwatch.StartNew();
+                    DataObject data=null;int calls=-1;string holders="";
+                    if(realClipboard){
+                        holders=WatchClipboard(delegate{
+                            try{System.Windows.Input.ApplicationCommands.Cut.Execute(null,window.source.TextArea);}catch(Exception ex){Check(label+".no-throw",false,ex.GetType().Name+": "+ex.Message);}
+                        });
+                        window.FlushDocumentChanges();LongLineBench.Idle();
+                    }else calls=CutThroughHook(window,true,out data);
+                    watch.Stop();
+                    int removed=FullTestDocument.Length-SourceText(window).Length;
+                    string clip=null;
+                    if(realClipboard)ClipboardRetry.TryGetText(out clip);else clip=UnicodeOf(data);
+                    if(!realClipboard)hookCopy=Canonical(clip);
+                    Check(label+".fast-and-cut",watch.ElapsedMilliseconds<1500&&removed==b-a&&clip!=null&&Canonical(clip)==hookCopy,"ms="+watch.ElapsedMilliseconds+", calls="+calls+", removed="+removed+"/"+(b-a)+", clip="+Show(clip)+", holders="+holders);
+                    window.Undo();window.FlushDocumentChanges();LongLineBench.Idle();
+                    Check(label+".undo",SourceText(window)==FullTestDocument,"len="+SourceText(window).Length);
+                });
+            }
+        }
+        Use(true,delegate{
+            window.SetText(FullTestDocument);LongLineBench.Idle();
+            var document=window.source.Document;
+            var times=new StringBuilder();
+            bool ok=true;
+            int[][] rapidSlices={new int[]{1,5,7},new int[]{3,1,3},new int[]{6,1,4},new int[]{17,4,5},new int[]{18,4,6},new int[]{19,4,5},new int[]{20,4,5},new int[]{26,3,6}};
+            for(int round=0;round<rapidSlices.Length;round++){
+                int a=document.GetOffset(rapidSlices[round][0],rapidSlices[round][1]),b=document.GetOffset(rapidSlices[round][0],rapidSlices[round][2]);
+                string expectedSlice=document.GetText(a,b-a);
+                window.source.Select(a,b-a);
+                string before=SourceText(window);
+                var w=System.Diagnostics.Stopwatch.StartNew();
+                System.Windows.Input.ApplicationCommands.Cut.Execute(null,window.source.TextArea);
+                w.Stop();
+                string clip;bool read=ClipboardRetry.TryGetText(out clip);
+                int removed=before.Length-SourceText(window).Length;
+                times.Append(w.ElapsedMilliseconds).Append('(').Append(removed).Append('/').Append(b-a).Append(") ");
+                ok&=w.ElapsedMilliseconds<1500&&removed==b-a&&read&&clip==expectedSlice;
+            }
+            LongLineBench.Idle();
+            Check(name+".rapid-cut",ok,"ms="+times);
+            window.SetText(FullTestDocument);LongLineBench.Idle();
+            times.Length=0;ok=true;
+            for(int round=0;round<6;round++){
+                int a=document.GetOffset(24,1),b=document.GetOffset(27,13);
+                window.source.Select(a,b-a);
+                var w=System.Diagnostics.Stopwatch.StartNew();
+                System.Windows.Input.ApplicationCommands.Copy.Execute(null,window.source.TextArea);
+                long copyMs=w.ElapsedMilliseconds;
+                string clip;bool read=ClipboardRetry.TryGetText(out clip);
+                window.source.Select(document.TextLength,0);
+                w.Restart();
+                System.Windows.Input.ApplicationCommands.Paste.Execute(null,window.source.TextArea);
+                window.FlushDocumentChanges();
+                long pasteMs=w.ElapsedMilliseconds;
+                times.Append(copyMs).Append('/').Append(pasteMs).Append(' ');
+                ok&=copyMs<1500&&pasteMs<1500&&read&&Canonical(clip)==FullTestDocument.Substring(a,b-a);
+            }
+            LongLineBench.Idle();
+            Check(name+".copy-paste",ok,"ms(copy/paste)="+times+", len="+SourceText(window).Length);
+        });
+        foreach(var r in new int[][]{new int[]{17,1,20,2},new int[]{17,3,20,4},new int[]{24,3,27,5},new int[]{13,3,20,4}}){
+            string label=name+".fullrect-"+r[0]+"."+r[1]+"-"+r[2]+"."+r[3];
+            Use(true,delegate{
+                window.SetText(FullTestDocument);LongLineBench.Idle();
+                var area=window.source.TextArea;
+                area.Selection=new ICSharpCode.AvalonEdit.Editing.RectangleSelection(area,new ICSharpCode.AvalonEdit.TextViewPosition(r[0],r[1]),new ICSharpCode.AvalonEdit.TextViewPosition(r[2],r[3]));
+                LongLineBench.Idle();
+                var watch=System.Diagnostics.Stopwatch.StartNew();
+                try{System.Windows.Input.ApplicationCommands.Cut.Execute(null,window.source.TextArea);}catch(Exception ex){Check(label+".no-throw",false,ex.GetType().Name+": "+ex.Message);}
+                window.FlushDocumentChanges();LongLineBench.Idle();
+                watch.Stop();
+                Check(label+".fast",watch.ElapsedMilliseconds<1500,"ms="+watch.ElapsedMilliseconds+", removed="+(FullTestDocument.Length-SourceText(window).Length));
+                window.Undo();window.FlushDocumentChanges();LongLineBench.Idle();
+            });
+        }
+    }
     static void RectangleCutPlain(MainWindow window,string name){
         Use(true,delegate{
             string rows=SetRectangle(window);
@@ -1090,5 +1313,163 @@ static class ClipboardProbe {
         window.Undo();LongLineBench.Idle();
         Check(name+".one-undo",window.source.Text.Replace("\r\n","\n")==RectangleSample,"text="+Show(window.source.Text));
     }
+    static string RtfVisibleText(string rtf){
+        if(String.IsNullOrEmpty(rtf))return null;
+        var doc=new System.Windows.Documents.FlowDocument();
+        using(var stream=new MemoryStream(Encoding.ASCII.GetBytes(rtf))){
+            new System.Windows.Documents.TextRange(doc.ContentStart,doc.ContentEnd).Load(stream,DataFormats.Rtf);
+        }
+        return new System.Windows.Documents.TextRange(doc.ContentStart,doc.ContentEnd).Text.Replace("\r\n","\n").TrimEnd('\n');
+    }
+    static void RunEagerClipboardContract(){
+        const string sentinel="EAGER_SENTINEL_271";
+        string actual;
+        Check("eager.seed",ClipboardRetry.TrySetText(sentinel)&&ClipboardRetry.TryGetText(out actual)&&actual==sentinel,"seeded");
+
+        var markerOnly=new DataObject();
+        var ms=new MemoryStream(1);ms.WriteByte(1);
+        markerOnly.SetData("MSDEVLineSelect",ms,false);
+        var kindOnly=new DataObject();
+        kindOnly.SetData(MarkdownClipboard.KindFormat,"block");
+        var ansiOnly=new DataObject();
+        ansiOnly.SetData(DataFormats.Text,"ansi only",false);
+        var nulData=new DataObject();
+        MarkdownClipboard.SetTextFormats(nulData,"앞\0가운데\0끝");
+        bool badRefused=!ClipboardRetry.TrySetDataObject(markerOnly)
+            &&!ClipboardRetry.TrySetDataObject(kindOnly)
+            &&!ClipboardRetry.TrySetDataObject(ansiOnly)
+            &&!ClipboardRetry.TrySetDataObject(nulData)
+            &&!ClipboardRetry.TrySetText("앞\0뒤");
+        bool sentinelKept=ClipboardRetry.TryGetText(out actual)&&actual==sentinel;
+        Check("eager.reject-malformed-and-nul",badRefused&&sentinelKept,"refused="+badRefused+", sentinel="+Show(actual));
+
+        Use(true,delegate{
+            const string nulDoc="앞\0가운데\0끝";
+            liveTarget.SetText(nulDoc);LongLineBench.Idle();
+            liveTarget.source.Select(0,nulDoc.Length);
+            System.Windows.Input.ApplicationCommands.Cut.Execute(null,liveTarget.source.TextArea);
+            liveTarget.FlushDocumentChanges();LongLineBench.Idle();
+            bool keptDoc=SourceText(liveTarget)==nulDoc&&liveTarget.source.SelectionLength==nulDoc.Length;
+            bool keptClip=ClipboardRetry.TryGetText(out actual)&&actual==sentinel;
+            Check("eager.cut-nul-refused",keptDoc&&keptClip,"docLen="+SourceText(liveTarget).Length+", sel="+liveTarget.source.SelectionLength+", clip="+Show(actual));
+        });
+
+        Use(true,delegate{
+            const string sample="## 제목\n본문";
+            liveTarget.SetText(sample);LongLineBench.Idle();
+            liveTarget.source.Select(3,2);
+            int calls=0;
+            ClipboardRetry.SetClipboardDataOverride=delegate(uint fmt,IntPtr mem){
+                calls++;
+                if(calls==1&&fmt==13)return NativeSetClipboardData(fmt,mem);
+                return IntPtr.Zero;
+            };
+            try{
+                System.Windows.Input.ApplicationCommands.Cut.Execute(null,liveTarget.source.TextArea);
+                liveTarget.FlushDocumentChanges();LongLineBench.Idle();
+            }finally{ClipboardRetry.SetClipboardDataOverride=null;}
+            bool keptDoc=SourceText(liveTarget)==sample;
+            bool uniAlive=ClipboardRetry.TryGetText(out actual)&&actual=="## 제목";
+            Check("eager.partial-native-failure-refuses-cut",keptDoc&&uniAlive&&calls>=2,"calls="+calls+", keptDoc="+keptDoc+", clip="+Show(actual));
+        });
+
+        Use(true,delegate{
+            liveTarget.SetText("## 목록\n\n| SKU | Qty |\n| --- | --- |\n| SKUA | 23 |");LongLineBench.Idle();
+            liveTarget.source.Select(3,2);
+            System.Windows.Input.ApplicationCommands.Copy.Execute(null,liveTarget.source.TextArea);
+            IDataObject read;
+            bool got=ClipboardRetry.TryGetDataObject(out read);
+            string uni=got?read.GetData(DataFormats.UnicodeText,false) as string:null;
+            string str=got?read.GetData(DataFormats.StringFormat,false) as string:null;
+            string md=got?MarkdownClipboard.Get(read):null;
+            var kind=got?MarkdownClipboard.GetKind(read):MarkdownClipboard.PayloadKind.Literal;
+            string rtf=got?read.GetData(DataFormats.Rtf,false) as string:null;
+            string rtfText=RtfVisibleText(rtf);
+            Check("eager.roundtrip-heading-live",got&&uni=="## 목록"&&str=="## 목록"&&md=="## 목록"&&kind==MarkdownClipboard.PayloadKind.BlockMarkdown&&kind.PlainText=="목록"&&rtfText=="목록",
+                "uni="+Show(uni)+", str="+Show(str)+", md="+Show(md)+", kind="+kind+", plain="+Show(kind.PlainText)+", rtf="+Show(rtfText));
+
+            int tblStart=liveTarget.source.Text.IndexOf("SKUA",StringComparison.Ordinal);
+            liveTarget.source.Select(tblStart,9);
+            System.Windows.Input.ApplicationCommands.Copy.Execute(null,liveTarget.source.TextArea);
+            got=ClipboardRetry.TryGetDataObject(out read);
+            uni=got?read.GetData(DataFormats.UnicodeText,false) as string:null;
+            str=got?read.GetData(DataFormats.StringFormat,false) as string:null;
+            md=got?MarkdownClipboard.Get(read):null;
+            rtf=got?read.GetData(DataFormats.Rtf,false) as string:null;
+            const string wantTable="| SKUA | 23 |\r\n| --- | --- |";
+            Check("eager.roundtrip-table-live",got&&uni==wantTable&&str==wantTable&&md==wantTable.Replace("\r\n","\n")&&!String.IsNullOrEmpty(rtf),
+                "uni="+Show(uni)+", str="+Show(str)+", md="+Show(md)+", hasRtf="+(!String.IsNullOrEmpty(rtf)));
+
+            liveTarget.SetText("alpha line\nbeta line");LongLineBench.Idle();
+            liveTarget.source.Select(2,0);
+            System.Windows.Input.ApplicationCommands.Copy.Execute(null,liveTarget.source.TextArea);
+            got=ClipboardRetry.TryGetDataObject(out read);
+            var lineMarker=got?read.GetData("MSDEVLineSelect",false) as MemoryStream:null;
+            uni=got?read.GetData(DataFormats.UnicodeText,false) as string:null;
+            Check("eager.roundtrip-whole-line-marker",got&&lineMarker!=null&&lineMarker.Length==1&&uni=="alpha line\r\n",
+                "marker="+(lineMarker==null?-1:lineMarker.Length)+", uni="+Show(uni));
+
+            liveTarget.SetText("ab\nab12cd\nab34cd");LongLineBench.Idle();
+            var area=liveTarget.source.TextArea;
+            area.Selection=new ICSharpCode.AvalonEdit.Editing.RectangleSelection(area,new ICSharpCode.AvalonEdit.TextViewPosition(1,3),new ICSharpCode.AvalonEdit.TextViewPosition(3,5));
+            LongLineBench.Idle();
+            System.Windows.Input.ApplicationCommands.Copy.Execute(null,area);
+            got=ClipboardRetry.TryGetDataObject(out read);
+            var rectMarker=got?read.GetData(ICSharpCode.AvalonEdit.Editing.RectangleSelection.RectangularSelectionDataType,false) as MemoryStream:null;
+            uni=got?read.GetData(DataFormats.UnicodeText,false) as string:null;
+            liveTarget.SetText("xx\nxx\nxx");LongLineBench.Idle();
+            liveTarget.source.Select(1,0);
+            System.Windows.Input.ApplicationCommands.Paste.Execute(null,area);
+            liveTarget.FlushDocumentChanges();LongLineBench.Idle();
+            Check("eager.roundtrip-rect-empty-first",got&&rectMarker!=null&&rectMarker.Length==1&&uni=="\r\n12\r\n34"&&SourceText(liveTarget)=="xx\nx12x\nx34x",
+                "marker="+(rectMarker==null?-1:rectMarker.Length)+", uni="+Show(uni)+", pasted="+Show(SourceText(liveTarget)));
+        });
+
+        Use(false,delegate{
+            liveSource.SetText("raw **bold** text");LongLineBench.Idle();
+            liveSource.source.Select(0,17);
+            System.Windows.Input.ApplicationCommands.Copy.Execute(null,liveSource.source.TextArea);
+            IDataObject read;
+            bool got=ClipboardRetry.TryGetDataObject(out read);
+            string uni=got?read.GetData(DataFormats.UnicodeText,false) as string:null;
+            string str=got?read.GetData(DataFormats.StringFormat,false) as string:null;
+            string html=got?read.GetData(DataFormats.Html,false) as string:null;
+            Check("eager.roundtrip-raw-html",got&&uni=="raw **bold** text"&&str=="raw **bold** text"&&!String.IsNullOrEmpty(html),
+                "uni="+Show(uni)+", str="+Show(str)+", hasHtml="+(!String.IsNullOrEmpty(html)));
+        });
+
+        Use(true,delegate{
+            ClipboardRetry.TrySetText(sentinel);
+            liveTarget.SetText("| a | b |\n| --- | --- |\n| c | d |");LongLineBench.Idle();
+            var area=liveTarget.source.TextArea;
+            area.Selection=new ICSharpCode.AvalonEdit.Editing.RectangleSelection(area,new ICSharpCode.AvalonEdit.TextViewPosition(1,3),new ICSharpCode.AvalonEdit.TextViewPosition(3,5));
+            LongLineBench.Idle();
+            var dragArgs=new DataObjectCopyingEventArgs(new DataObject(),true);
+            area.RaiseEvent(dragArgs);
+            bool kept=ClipboardRetry.TryGetText(out actual)&&actual==sentinel;
+            Check("eager.cancelled-drag-preserves-clipboard",dragArgs.CommandCancelled&&kept,"cancelled="+dragArgs.CommandCancelled+", clip="+Show(actual));
+        });
+
+        Use(false,delegate{
+            var sb=new StringBuilder(1024*1024);
+            const string chunk="한글과 이모지😀 테스트 줄 0123456789\n";
+            while(sb.Length<512*1024)sb.Append(chunk);
+            string large=sb.ToString();
+            liveSource.SetText(large);LongLineBench.Idle();
+            liveSource.source.Select(0,large.Length);
+            var w=System.Diagnostics.Stopwatch.StartNew();
+            System.Windows.Input.ApplicationCommands.Cut.Execute(null,liveSource.source.TextArea);
+            liveSource.FlushDocumentChanges();LongLineBench.Idle();
+            long cutMs=w.ElapsedMilliseconds;
+            string clip;bool read=ClipboardRetry.TryGetText(out clip);
+            w.Restart();
+            System.Windows.Input.ApplicationCommands.Paste.Execute(null,liveSource.source.TextArea);
+            liveSource.FlushDocumentChanges();LongLineBench.Idle();
+            long pasteMs=w.ElapsedMilliseconds;
+            Check("eager.large-cut-paste",cutMs<3000&&pasteMs<5000&&read&&clip==large.Replace("\n","\r\n")&&SourceText(liveSource)==large,
+                "chars="+large.Length+", cutMs="+cutMs+", pasteMs="+pasteMs+", read="+read+", match="+(SourceText(liveSource)==large));
+        });
+    }
+    [System.Runtime.InteropServices.DllImport("user32.dll",EntryPoint="SetClipboardData",SetLastError=true)] static extern IntPtr NativeSetClipboardData(uint format,IntPtr memory);
 }
 }}

@@ -92,6 +92,7 @@ internal static class LiveLayoutProbeRunner {
             CheckCellShadeUniform();
             CheckCellShadeMatchesLine();
             CheckShadeHorizontalScroll();
+            Check271BidiShadeAndRtlKbd();
             CheckFeedback7And8();
             CheckKbdOverHighlight();
             CheckCellKbdNoWrap();
@@ -939,7 +940,7 @@ internal static class LiveLayoutProbeRunner {
     }
     static void CheckShadeHorizontalScroll() {
         string tail = new string('w', 120);
-        string fixture = "==hi== " + tail + "\n`cd` " + tail + "\n`ab \u05D0\u05D1 cd` " + tail + "\n| ==t1== | `t2` | " + tail + " |\n| --- | --- | --- |\n| ==cell== | `cell` | " + tail + " |\nend\n";
+        string fixture = "==highlight== " + tail + "\n`codeblock` " + tail + "\n`ab \u05D0\u05D1 cd` " + tail + "\n| ==t1== | `t2` | " + tail + " |\n| --- | --- | --- |\n| ==cell== | `cell` | " + tail + " |\nend\n";
         var editor = new SourceEditor { FontFamily = new FontFamily("Malgun Gothic"), FontSize = 16, WordWrap = false, Foreground = Brushes.Black, Background = Brushes.White, BorderThickness = new Thickness(0), Padding = new Thickness(0) };
         editor.TextArea.TextView.LineHeight = double.NaN;
         editor.Text = fixture;
@@ -950,19 +951,160 @@ internal static class LiveLayoutProbeRunner {
             editor.TextArea.Caret.Line = editor.Document.LineCount;
             Pump(editor);
             var view = editor.TextArea.TextView;
+            var hiBrush = session.Colors.Highlight as SolidColorBrush;
+            var codeBrush = session.Colors.InlineCode as SolidColorBrush;
+            Color hiC = hiBrush != null ? hiBrush.Color : Colors.Transparent;
+            Color cdC = codeBrush != null ? codeBrush.Color : Colors.Transparent;
+            byte hiR = (byte)((hiC.R * hiC.A + 255 * (255 - hiC.A)) / 255), hiG = (byte)((hiC.G * hiC.A + 255 * (255 - hiC.A)) / 255), hiB = (byte)((hiC.B * hiC.A + 255 * (255 - hiC.A)) / 255);
+            byte cdR = (byte)((cdC.R * cdC.A + 255 * (255 - cdC.A)) / 255), cdG = (byte)((cdC.G * cdC.A + 255 * (255 - cdC.A)) / 255), cdB = (byte)((cdC.B * cdC.A + 255 * (255 - cdC.A)) / 255);
             double[] offsets = new double[] { 20, 260 };
             for (int i = 0; i < offsets.Length; i++) {
                 editor.ScrollToHorizontalOffset(offsets[i]);
                 Pump(editor);
                 double achieved = view.HorizontalOffset;
                 Exception caught = null;
-                int bmpW = 0;
-                try { bmpW = Render(window).PixelWidth; } catch (Exception ex) { caught = ex; }
+                RenderTargetBitmap bmp = null;
+                try { bmp = Render(window); } catch (Exception ex) { caught = ex; }
                 bool reached = i == 0 ? achieved >= 10 : achieved >= 180;
-                Check("shade-hscroll-" + (i == 0 ? "straddle" : "offscreen"), caught == null && reached && bmpW > 0,
-                    "offset=" + N(achieved) + " bmpW=" + bmpW + (caught != null ? " ex=" + caught.GetType().Name : ""));
+                bool pixelOk = false;
+                string pixelDetail = "";
+                if (bmp != null && bmp.PixelWidth > 0) {
+                    int bmpW = bmp.PixelWidth, bmpH = bmp.PixelHeight, stride = bmpW * 4;
+                    byte[] pixels = new byte[bmpH * stride];
+                    bmp.CopyPixels(pixels, stride, 0);
+                    Point origin = view.TranslatePoint(new Point(0, 0), editor);
+                    var v1 = view.GetVisualLine(1);
+                    var v2 = view.GetVisualLine(2);
+                    int hiHits = 0, cdHits = 0;
+                    if (v1 != null && v2 != null) {
+                        int y1a = Math.Max(0, (int)Math.Floor(origin.Y + v1.VisualTop - view.VerticalOffset));
+                        int y1b = Math.Min(bmpH - 1, (int)Math.Ceiling(origin.Y + v1.VisualTop + v1.Height - view.VerticalOffset));
+                        int y2a = Math.Max(0, (int)Math.Floor(origin.Y + v2.VisualTop - view.VerticalOffset));
+                        int y2b = Math.Min(bmpH - 1, (int)Math.Ceiling(origin.Y + v2.VisualTop + v2.Height - view.VerticalOffset));
+                        int xStart = Math.Max(0, (int)Math.Floor(origin.X));
+                        int xEnd = Math.Min(bmpW - 1, xStart + (i == 0 ? 40 : 12));
+                        for (int y = y1a; y <= y1b; y++) for (int x = xStart; x <= xEnd; x++) {
+                            int idx = y * stride + x * 4;
+                            if (Math.Abs(pixels[idx + 2] - hiR) <= 4 && Math.Abs(pixels[idx + 1] - hiG) <= 4 && Math.Abs(pixels[idx] - hiB) <= 4) hiHits++;
+                        }
+                        for (int y = y2a; y <= y2b; y++) for (int x = xStart; x <= xEnd; x++) {
+                            int idx = y * stride + x * 4;
+                            if (Math.Abs(pixels[idx + 2] - cdR) <= 4 && Math.Abs(pixels[idx + 1] - cdG) <= 4 && Math.Abs(pixels[idx] - cdB) <= 4) cdHits++;
+                        }
+                    }
+                    pixelOk = i == 0 ? (hiHits > 10 && cdHits > 10) : (hiHits == 0 && cdHits == 0);
+                    pixelDetail = " hiHits=" + hiHits + " cdHits=" + cdHits;
+                }
+                Check("shade-hscroll-" + (i == 0 ? "straddle" : "offscreen"), caught == null && reached && bmp != null && bmp.PixelWidth > 0 && pixelOk,
+                    "offset=" + N(achieved) + pixelDetail + (caught != null ? " ex=" + caught.GetType().Name : ""));
             }
         } finally { session.Dispose(); window.Close(); }
+    }
+    static void Check271BidiShadeAndRtlKbd() {
+        // Fix 4: wrapped BiDi cell highlight merges touching LTR/RTL intervals so wrapped lines connect without a white seam.
+        const string bidiCellFixture = "| col |\n| --- |\n| ==alpha \u05D0\u05D1\u05D2\u05D3 beta gamma delta== |\n\nend\n";
+        var cellEd = new SourceEditor { FontFamily = new FontFamily("Malgun Gothic"), FontSize = 16, WordWrap = true, Foreground = Brushes.Black, Background = Brushes.White, BorderThickness = new Thickness(0), Padding = new Thickness(0) };
+        cellEd.TextArea.TextView.LineHeight = double.NaN;
+        cellEd.Text = bidiCellFixture;
+        var cellSess = MarkdownLivePreview.Attach(cellEd, new MarkdownLivePreview.Settings { FontSize = 16, Family = "Malgun Gothic", LinePercent = 150, WordWrap = true, HideMarkers = true });
+        Window cellWin = Host(cellEd, 170);
+        try {
+            cellWin.Show();
+            cellEd.TextArea.Caret.Line = cellEd.Document.LineCount;
+            Pump(cellEd);
+            var view = cellEd.TextArea.TextView;
+            var vl = view.GetVisualLine(3);
+            for (int step = 0; step < 24 && (vl == null || vl.TextLines.Count < 2); step++) {
+                cellWin.Width -= 6;
+                Pump(cellEd);
+                vl = view.GetVisualLine(3);
+            }
+            bool seamConnected = false;
+            string seamDetail = "lines=" + (vl == null ? 0 : vl.TextLines.Count);
+            if (vl != null && vl.TextLines.Count >= 2 && cellSess.Colors.Highlight is SolidColorBrush) {
+                var bmp = Render(cellWin);
+                int bmpW = bmp.PixelWidth, bmpH = bmp.PixelHeight, stride = bmpW * 4;
+                byte[] pixels = new byte[bmpH * stride];
+                bmp.CopyPixels(pixels, stride, 0);
+                Color c = ((SolidColorBrush)cellSess.Colors.Highlight).Color;
+                byte hr = (byte)((c.R * c.A + 255 * (255 - c.A)) / 255), hg = (byte)((c.G * c.A + 255 * (255 - c.A)) / 255), hb = (byte)((c.B * c.A + 255 * (255 - c.A)) / 255);
+                Point origin = view.TranslatePoint(new Point(0, 0), cellEd);
+                double top0 = origin.Y + vl.GetTextLineVisualYPosition(vl.TextLines[0], VisualYPosition.LineTop) - view.VerticalOffset;
+                double mid = origin.Y + vl.GetTextLineVisualYPosition(vl.TextLines[0], VisualYPosition.LineBottom) - view.VerticalOffset;
+                double bot1 = origin.Y + vl.GetTextLineVisualYPosition(vl.TextLines[1], VisualYPosition.LineBottom) - view.VerticalOffset;
+                int yStart = Math.Max(0, (int)Math.Floor(top0 + 4));
+                int yEnd = Math.Min(bmpH - 1, (int)Math.Ceiling(bot1 - 4));
+                int seamY = Math.Max(yStart, Math.Min(yEnd, (int)Math.Round(mid)));
+                int connectedCols = 0;
+                for (int x = 0; x < bmpW; x++) {
+                    bool above = false, atSeam = false, below = false;
+                    for (int dy = -6; dy <= -2; dy++) {
+                        int y = seamY + dy;
+                        if (y < 0 || y >= bmpH) continue;
+                        int idx = y * stride + x * 4;
+                        if (Math.Abs(pixels[idx + 2] - hr) <= 4 && Math.Abs(pixels[idx + 1] - hg) <= 4 && Math.Abs(pixels[idx] - hb) <= 4) { above = true; break; }
+                    }
+                    for (int dy = 2; dy <= 6; dy++) {
+                        int y = seamY + dy;
+                        if (y < 0 || y >= bmpH) continue;
+                        int idx = y * stride + x * 4;
+                        if (Math.Abs(pixels[idx + 2] - hr) <= 4 && Math.Abs(pixels[idx + 1] - hg) <= 4 && Math.Abs(pixels[idx] - hb) <= 4) { below = true; break; }
+                    }
+                    if (above && below) {
+                        bool anyGap = false;
+                        for (int dy = -2; dy <= 2; dy++) {
+                            int y = seamY + dy;
+                            if (y < 0 || y >= bmpH) continue;
+                            int idx = y * stride + x * 4;
+                            if (Math.Abs(pixels[idx + 2] - hr) <= 4 && Math.Abs(pixels[idx + 1] - hg) <= 4 && Math.Abs(pixels[idx] - hb) <= 4) atSeam = true;
+                            else anyGap = true;
+                        }
+                        if (atSeam && !anyGap) connectedCols++;
+                    }
+                }
+                seamConnected = connectedCols >= 8;
+                seamDetail += " connectedCols=" + connectedCols;
+            }
+            Check("2.7.1-fix4-bidi-cell-shade-seam", seamConnected, seamDetail);
+        } finally { cellSess.Dispose(); cellWin.Close(); }
+
+        // Fix 6: pure RTL <kbd> renders positive-width box, and discontiguous BiDi <kbd> renders cleanly without exception.
+        const string rtlKbdFixture = "<kbd>\u05E9\u05DC\u05D5\u05DD</kbd>\n<kbd>a \u05D0</kbd>\u05D1\nend\n";
+        var kbdEd = new SourceEditor { FontFamily = new FontFamily("Malgun Gothic"), FontSize = 16, WordWrap = true, Foreground = Brushes.Black, Background = Brushes.White, BorderThickness = new Thickness(0), Padding = new Thickness(0) };
+        kbdEd.TextArea.TextView.LineHeight = double.NaN;
+        kbdEd.Text = rtlKbdFixture;
+        var kbdSess = MarkdownLivePreview.Attach(kbdEd, new MarkdownLivePreview.Settings { FontSize = 16, Family = "Malgun Gothic", LinePercent = 150, WordWrap = true, HideMarkers = true });
+        Window kbdWin = Host(kbdEd, 420);
+        try {
+            kbdWin.Show();
+            kbdEd.TextArea.Caret.Line = 3;
+            Pump(kbdEd);
+            var view = kbdEd.TextArea.TextView;
+            var bmp = Render(kbdWin);
+            int bmpW = bmp.PixelWidth, bmpH = bmp.PixelHeight, stride = bmpW * 4;
+            byte[] pixels = new byte[bmpH * stride];
+            bmp.CopyPixels(pixels, stride, 0);
+            Color c = ((SolidColorBrush)kbdSess.Colors.InlineCode).Color;
+            byte cr = (byte)((c.R * c.A + 255 * (255 - c.A)) / 255), cg = (byte)((c.G * c.A + 255 * (255 - c.A)) / 255), cb = (byte)((c.B * c.A + 255 * (255 - c.A)) / 255);
+            Point origin = view.TranslatePoint(new Point(0, 0), kbdEd);
+            int[] spans = new int[2];
+            for (int ln = 1; ln <= 2; ln++) {
+                var vl = view.GetVisualLine(ln);
+                if (vl == null) continue;
+                int y0 = Math.Max(0, (int)Math.Floor(origin.Y + vl.VisualTop - view.VerticalOffset));
+                int y1 = Math.Min(bmpH - 1, (int)Math.Ceiling(origin.Y + vl.VisualTop + vl.Height - view.VerticalOffset));
+                int minX = int.MaxValue, maxX = -1;
+                for (int y = y0; y <= y1; y++) for (int x = 0; x < bmpW; x++) {
+                    int idx = y * stride + x * 4;
+                    if (Math.Abs(pixels[idx + 2] - cr) <= 4 && Math.Abs(pixels[idx + 1] - cg) <= 4 && Math.Abs(pixels[idx] - cb) <= 4) {
+                        if (x < minX) minX = x;
+                        if (x > maxX) maxX = x;
+                    }
+                }
+                spans[ln - 1] = maxX >= minX ? maxX - minX + 1 : 0;
+            }
+            Check("2.7.1-fix6-rtl-and-bidi-kbd", spans[0] >= 12 && spans[1] >= 10, "rtlSpan=" + spans[0] + " bidiSpan=" + spans[1]);
+        } finally { kbdSess.Dispose(); kbdWin.Close(); }
     }
     static void CheckFeedback7And8() {
         const string shadeFixture="==alpha line==\n==beta line==\n`code one`\n`code two`\nend\n";

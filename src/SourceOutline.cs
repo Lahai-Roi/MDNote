@@ -573,6 +573,8 @@ public partial class MainWindow {
         foreach(var node in nodes){
             var jump=(OutlineJump)((TreeViewItem)outlineHeadingItems[index++]).Tag;
             jump.Offset=node.Offset;jump.Version=version;
+            int anchorOffset;
+            if(jump.Document!=null&&(jump.StateAnchor==null||!jump.StateAnchor.TryLineOffset(jump.Document,out anchorOffset)))jump.StateAnchor=CreateOutlineStateAnchor(jump.Document,node.Offset);
             RebaseSmallOutlineJumps(node.Children,version,ref index);
         }
     }
@@ -580,6 +582,7 @@ public partial class MainWindow {
         internal readonly HashSet<string> Folded=new HashSet<string>();
         internal readonly Dictionary<int,string> Positions=new Dictionary<int,string>();
         internal readonly HashSet<int> AmbiguousPositions=new HashSet<int>();
+        internal readonly List<KeyValuePair<string,OutlineStateAnchor>> Anchors=new List<KeyValuePair<string,OutlineStateAnchor>>();
         internal TextDocument Document;
         internal string Selected;
         internal double Scroll;
@@ -614,13 +617,20 @@ public partial class MainWindow {
     }
     static void CaptureOutlinePosition(string key,OutlineStateAnchor anchor,OutlineState state){
         if(state.Document==null||anchor==null)return;
-        int offset;if(!anchor.TryLineOffset(state.Document,out offset))return;
-        if(state.AmbiguousPositions.Contains(offset))return;
-        if(state.Positions.ContainsKey(offset)){state.Positions.Remove(offset);state.AmbiguousPositions.Add(offset);}
-        else state.Positions.Add(offset,key);
+        state.Anchors.Add(new KeyValuePair<string,OutlineStateAnchor>(key,anchor));
+    }
+    static void RebuildOutlinePositions(OutlineState state){
+        state.Positions.Clear();state.AmbiguousPositions.Clear();
+        foreach(var entry in state.Anchors){
+            int offset;if(!entry.Value.TryLineOffset(state.Document,out offset))continue;
+            if(state.AmbiguousPositions.Contains(offset))continue;
+            if(state.Positions.ContainsKey(offset)){state.Positions.Remove(offset);state.AmbiguousPositions.Add(offset);}
+            else state.Positions.Add(offset,entry.Key);
+        }
     }
     static void RemapOutlineState(OutlineState state,List<SourceOutlineNode> nodes){
         if(state==null)return;
+        RebuildOutlinePositions(state);
         var folded=new HashSet<string>();string selected=null;
         RemapOutlineNodes(nodes,state,folded,ref selected);
         state.Folded.Clear();state.Folded.UnionWith(folded);state.Selected=selected;

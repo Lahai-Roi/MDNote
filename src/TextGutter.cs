@@ -175,8 +175,8 @@ void UpdateGutter(){if(area==null)return;if(fileOpenClosed||activeDocument==null
 string CaretStatus(){if(fileOpenClosed||activeDocument==null||source==null||source.Document==null)return "";long probe=BenchProbeStart();try{textGutter.Editor=source;int line,column;textGutter.LineColumn(source.CaretIndex,out line,out column);string text=CaretPositionText(line,column);int selected=SelectedCharacterCount();return selected>0?text+"   "+string.Format(System.Globalization.CultureInfo.InvariantCulture,T("선택 {0}자"),selected.ToString("N0")):text;}finally{BenchProbeEnd("caret-status",probe);}}
 int statusFrontMatterLength;
 internal int SelectedCharacterCount(){var area=source==null?null:source.TextArea;if(area==null||area.Document==null)return 0;var selection=area.Selection;if(selection==null||selection.IsEmpty)return 0;if(selection is ICSharpCode.AvalonEdit.Editing.RectangleSelection){int rows=0;foreach(ICSharpCode.AvalonEdit.Editing.SelectionSegment row in selection.Segments){int rowStart=Math.Max(row.StartOffset,statusFrontMatterLength);if(row.EndOffset>rowStart)rows+=TextCount.Characters(area.Document,rowStart,row.EndOffset);}return rows;}var range=selection.SurroundingSegment;return VisibleSelectionCount(Math.Max(range.Offset,statusFrontMatterLength),range.EndOffset);}
-const int VisibleCountLineLimit=20000;
-const int CaretStatusDeferLines=200;
+const int VisibleCountLineLimit=400,VisibleCountCharLimit=65536;
+const int CaretStatusDeferLines=60;
 bool caretStatusQueued;
 void RefreshCaretStatusSoon(){
     var area=source==null?null:source.TextArea;
@@ -185,7 +185,7 @@ void RefreshCaretStatusSoon(){
     if(selection!=null&&!selection.IsEmpty&&area.Document!=null){
         var range=selection.SurroundingSegment;
         int end=Math.Min(range.EndOffset,area.Document.TextLength),start=Math.Max(0,Math.Min(range.Offset,end));
-        big=area.Document.GetLineByOffset(end).LineNumber-area.Document.GetLineByOffset(start).LineNumber>CaretStatusDeferLines;
+        big=area.Document.GetLineByOffset(end).LineNumber-area.Document.GetLineByOffset(start).LineNumber>=CaretStatusDeferLines;
     }
     if(!big){RefreshCaretStatus();return;}
     if(caretStatusQueued)return;
@@ -198,8 +198,9 @@ int VisibleSelectionCount(int start,int end){
     if(document==null||end<=start)return 0;
     if(preview==null||!LivePreviewAttached||PlainText||preview.Options==null||!preview.Options.HideMarkers)return textGutter.SelectionCharacters(document,start,end);
     end=Math.Min(end,document.TextLength);
+    if(end-start>VisibleCountCharLimit)return textGutter.SelectionCharacters(document,start,end);
     DocumentLine first=document.GetLineByOffset(start),last=document.GetLineByOffset(end);
-    if(last.LineNumber-first.LineNumber>VisibleCountLineLimit)return textGutter.SelectionCharacters(document,start,end);
+    if(last.LineNumber-first.LineNumber>=VisibleCountLineLimit)return textGutter.SelectionCharacters(document,start,end);
     int count=0;
     for(DocumentLine line=first;line!=null;line=line.NextLine){
         MarkdownLivePreview.LineInfo info=preview.Info(line);

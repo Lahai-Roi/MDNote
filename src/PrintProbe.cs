@@ -742,9 +742,11 @@ internal static class PrintProbe {
         using(var rtf=new MemoryStream()){
             new TextRange(rich.ContentStart,rich.ContentEnd).Save(rtf,DataFormats.Rtf);
             string serialized=Encoding.ASCII.GetString(rtf.ToArray());
+            string richText=new TextRange(rich.ContentStart,rich.ContentEnd).Text;
             Check("rules","s22-03-rich-copy-reference-link-and-image",richLink!=null&&richLink.NavigateUri!=null&&
-                richLink.NavigateUri.AbsoluteUri==copyTarget&&CountImages(rich)==1&&serialized.Contains("HYPERLINK")&&serialized.Contains(copyTarget),
-                "target="+(richLink==null?null:richLink.NavigateUri)+" images="+CountImages(rich));
+                richLink.NavigateUri.AbsoluteUri==copyTarget&&CountImages(rich)==0&&richText.Contains("[이미지: logo]")&&
+                serialized.Contains("HYPERLINK")&&serialized.Contains(copyTarget),
+                "target="+(richLink==null?null:richLink.NavigateUri)+" images="+CountImages(rich)+" text=["+richText.Trim()+"]");
         }
         string linkedLogo="[![logo][img]][home]\n\n[img]: sample-image.png\n[home]: "+home;
         var linkedLogoDoc=Markdown.Parse(linkedLogo,size,"Malgun Gothic",Brushes.Black,false,Path.Combine(fixtures,"rules.md"));

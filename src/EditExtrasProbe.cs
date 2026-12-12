@@ -74,6 +74,10 @@ internal static class EditExtrasProbe {
                 VerifyR11CCases(ref all,report,mdWindow,defaultLive);
                 VerifyGuardedEditOwner(ref all,report,mdWindow);
                 VerifyStructuralRows(ref all,report,mdWindow);
+                VerifyRectangleBackspace(ref all,report,mdWindow);
+                VerifyWave7bLiveRectangleFlow(ref all,report,mdWindow);
+                VerifyWave8RectangleAnchors(ref all,report,mdWindow);
+                VerifyR3Rectangle(ref all,report,mdWindow,txtWindow);
                 VerifyR12CCases(ref all,report,mdWindow);
                 VerifyOpusR6Cases(ref all,report,mdWindow);
             }finally{
@@ -1145,6 +1149,220 @@ internal static class EditExtrasProbe {
         }finally{
             MainWindow.CutClipboardWriterHook=prevHook;
         }
+    }
+    static void VerifyRectangleBackspace(ref bool all,StringBuilder report,MainWindow win){
+        foreach(bool raw in new[]{true,false}){
+            string doc=raw?"abcdX\n\n":"abcd\n\n";
+            ResetWindow(win,doc,true,true,raw);
+            var area=SourceOf(win).TextArea;
+            area.Caret.Position=new ICSharpCode.AvalonEdit.TextViewPosition(1,5);Pump();
+            ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectDownByLine.Execute(null,area);Pump();
+            ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectDownByLine.Execute(null,area);Pump();
+            var initialBox=area.Selection as ICSharpCode.AvalonEdit.Editing.RectangleSelection;
+            int prevEndCol=initialBox==null?-1:initialBox.EndPosition.VisualColumn;
+            string initInfo=initialBox==null?"null":(initialBox.StartPosition+"->"+initialBox.EndPosition+" len="+initialBox.Length);
+            string[] expected=raw?new[]{"abcX\n\n","abX\n\n"}:new[]{"abc\n\n","ab\n\n"};
+            for(int step=0;step<expected.Length;step++){
+                System.Windows.Documents.EditingCommands.Backspace.Execute(null,area);Pump();
+                var box=area.Selection as ICSharpCode.AvalonEdit.Editing.RectangleSelection;
+                int curEndCol=box==null?-1:box.EndPosition.VisualColumn;
+                Check(ref all,report,"P2-11 rectangle Backspace deletes leftward without virtual-space jump raw="+raw+" step="+(step+1),
+                    area.Document.Text==expected[step]&&box!=null&&box.Length==0&&
+                    box.StartPosition.Line==1&&box.EndPosition.Line==3&&
+                    box.StartPosition.Column==4-step&&curEndCol>=0&&curEndCol<=prevEndCol&&
+                    area.Caret.Position.VisualColumn==curEndCol,
+                    "init="+initInfo+" caret="+area.Caret.Position+" prevEndCol="+prevEndCol+" curEndCol="+curEndCol+" text=["+area.Document.Text.Replace('\n','|')+"]");
+                prevEndCol=curEndCol;
+            }
+        }
+    }
+    static void VerifyWave7bLiveRectangleFlow(ref bool all,StringBuilder report,MainWindow win){
+        foreach(bool reverse in new[]{false,true}){
+            string label="W7b live FillElement rectangle flow reverse="+reverse;
+            ResetWindow(win,"abcd\n\nefgh",true,true,false);
+            var area=SourceOf(win).TextArea;
+            area.Caret.Position=new ICSharpCode.AvalonEdit.TextViewPosition(reverse?3:1,5);Pump();
+            var stepCmd=reverse?ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectUpByLine:ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectDownByLine;
+            stepCmd.Execute(null,area);Pump();
+            stepCmd.Execute(null,area);Pump();
+            System.Windows.Documents.EditingCommands.Backspace.Execute(null,area);Pump();
+            var afterBkspBox=area.Selection as ICSharpCode.AvalonEdit.Editing.RectangleSelection;
+            bool bkspOk=area.Document.Text=="abc\n\nefg"&&afterBkspBox!=null&&afterBkspBox.Length==0&&
+                afterBkspBox.StartPosition.Line==(reverse?3:1)&&afterBkspBox.EndPosition.Line==(reverse?1:3);
+            Check(ref all,report,label+" backspace",bkspOk,"text=["+area.Document.Text.Replace('\n','|')+"] box="+(afterBkspBox==null?"null":(afterBkspBox.StartPosition+"->"+afterBkspBox.EndPosition)));
+
+            area.PerformTextInput("X");Pump();
+            var afterTypeBox=area.Selection as ICSharpCode.AvalonEdit.Editing.RectangleSelection;
+            string[] typedLines=area.Document.Text.Split('\n');
+            bool typeOk=typedLines.Length==3&&typedLines[0]=="abcX"&&typedLines[2]=="efgX"&&typedLines[1].EndsWith("X",StringComparison.Ordinal)&&typedLines[1].Length>=2&&
+                afterTypeBox!=null&&afterTypeBox.Length==0&&afterTypeBox.StartPosition.Line==(reverse?3:1)&&afterTypeBox.EndPosition.Line==(reverse?1:3);
+            Check(ref all,report,label+" type",typeOk,"text=["+area.Document.Text.Replace('\n','|')+"] box="+(afterTypeBox==null?"null":(afterTypeBox.StartPosition+"->"+afterTypeBox.EndPosition)));
+
+            string beforeTab=area.Document.Text;
+            bool tabHandled=(bool)typeof(MainWindow).GetMethod("TabRectangle",Members).Invoke(win,new object[]{false});Pump();
+            var afterTabBox=area.Selection as ICSharpCode.AvalonEdit.Editing.RectangleSelection;
+            bool tabOk=tabHandled&&area.Document.Text!=beforeTab&&afterTabBox!=null&&afterTabBox.Length==0&&
+                afterTabBox.StartPosition.Line==(reverse?3:1)&&afterTabBox.EndPosition.Line==(reverse?1:3);
+            Check(ref all,report,label+" tab",tabOk,"handled="+tabHandled+" text=["+area.Document.Text.Replace('\n','|')+"] box="+(afterTabBox==null?"null":(afterTabBox.StartPosition+"->"+afterTabBox.EndPosition)));
+
+            bool shiftHandled=(bool)typeof(MainWindow).GetMethod("TabRectangle",Members).Invoke(win,new object[]{true});Pump();
+            var afterShiftBox=area.Selection as ICSharpCode.AvalonEdit.Editing.RectangleSelection;
+            bool shiftOk=shiftHandled&&afterShiftBox!=null&&afterShiftBox.StartPosition.Line==(reverse?3:1)&&afterShiftBox.EndPosition.Line==(reverse?1:3);
+            Check(ref all,report,label+" shift-tab",shiftOk,"handled="+shiftHandled+" text=["+area.Document.Text.Replace('\n','|')+"] box="+(afterShiftBox==null?"null":(afterShiftBox.StartPosition+"->"+afterShiftBox.EndPosition)));
+
+            bool pasted=(bool)typeof(MainWindow).GetMethod("PasteRowsIntoRectangle",Members).Invoke(win,new object[]{new[]{"P","Q","R"},false});Pump();
+            string[] pastedLines=area.Document.Text.Split('\n');
+            bool pasteOk=pasted&&pastedLines.Length==3&&pastedLines[0].Contains("P")&&pastedLines[1].Contains("Q")&&pastedLines[2].Contains("R");
+            Check(ref all,report,label+" multiline-paste",pasteOk,"pasted="+pasted+" text=["+area.Document.Text.Replace('\n','|')+"]");
+        }
+    }
+    static void VerifyWave8RectangleAnchors(ref bool all,StringBuilder report,MainWindow win){
+        ResetWindow(win,"abcdefgh\nabcdefgh\nabcdefgh",true,false,true);
+        var area=SourceOf(win).TextArea;Pump();
+        var view=area.TextView;
+        double x2=RectangleSelectionHelper.CornerX(view,new ICSharpCode.AvalonEdit.TextViewPosition(1,3));
+        double x6=RectangleSelectionHelper.CornerX(view,new ICSharpCode.AvalonEdit.TextViewPosition(1,7));
+        var up=RectangleSelectionHelper.BuildAnchoredRectangle(area,3,1,x2,x6,null);
+        Check(ref all,report,"B04 bottom-to-top box keeps start X at the start corner",
+            up.StartPosition.Line==3&&up.StartPosition.Column==3&&up.EndPosition.Line==1&&up.EndPosition.Column==7,
+            "box="+up.StartPosition+"->"+up.EndPosition);
+
+        var editor=SourceOf(win);bool oldWrap=editor.WordWrap;
+        var words=new StringBuilder();for(int i=0;i<80;i++)words.Append("word ");
+        string longLine=words.ToString();
+        ResetWindow(win,longLine+"\n"+longLine+"\n"+longLine,true,true,false);
+        editor=SourceOf(win);area=editor.TextArea;view=area.TextView;
+        editor.WordWrap=true;Pump();view.UpdateLayout();
+        try{
+            var firstVisual=view.GetOrConstructVisualLine(area.Document.GetLineByNumber(1));
+            if(firstVisual.TextLines.Count<2){
+                Check(ref all,report,"B04 wrapped-row probe setup wraps the line",false,"rows="+firstVisual.TextLines.Count);
+                return;
+            }
+            var row1=firstVisual.TextLines[1];
+            double x=firstVisual.GetTextLineVisualXPosition(row1,firstVisual.GetTextLineVisualStartColumn(row1)+10);
+            var references=new Dictionary<int,ICSharpCode.AvalonEdit.TextViewPosition>();
+            for(int line=1;line<=3;line++){
+                var visual=view.GetOrConstructVisualLine(area.Document.GetLineByNumber(line));
+                int column=visual.GetTextLineVisualStartColumn(visual.TextLines[1])+10;
+                references[line]=new ICSharpCode.AvalonEdit.TextViewPosition(area.Document.GetLocation(visual.FirstDocumentLine.Offset+visual.GetRelativeOffset(column)),column);
+            }
+            var box=RectangleSelectionHelper.BuildAnchoredRectangle(area,1,3,x,x,references);
+            area.Selection=box;area.Caret.Position=box.EndPosition;Pump();
+            Check(ref all,report,"B04 wrapped-row zero-width box starts on the continuation row",WrappedRowsAre(area,1),RowInfo(area));
+            area.PerformTextInput("X");Pump();
+            Check(ref all,report,"B04 wrapped-row zero-width box keeps its row after typing",WrappedRowsAre(area,1),RowInfo(area));
+            ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectRightByCharacter.Execute(null,area);Pump();
+            Check(ref all,report,"B04 wrapped-row box keeps its row after Alt+Shift+Right",WrappedRowsAre(area,1),RowInfo(area));
+            ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectLeftByCharacter.Execute(null,area);Pump();
+            bool tabHandled=(bool)typeof(MainWindow).GetMethod("TabRectangle",Members).Invoke(win,new object[]{false});Pump();
+            Check(ref all,report,"B04 wrapped-row zero-width box keeps its row after Tab",tabHandled&&WrappedRowsAre(area,1),"handled="+tabHandled+" "+RowInfo(area));
+        }finally{editor.WordWrap=oldWrap;Pump();}
+    }
+    static bool CanUndo(MainWindow win){
+        var history=typeof(MainWindow).GetProperty("History",Members).GetValue(win,null) as DocumentHistory;
+        return history!=null&&history.CanUndo;
+    }
+    static void VerifyR3Rectangle(ref bool all,StringBuilder report,MainWindow md,MainWindow txt){
+        foreach(MainWindow win in new[]{md,txt}){
+            string label=" txt="+(win==txt);
+            const string seam="a\r \nb";
+            ResetWindow(win,seam,true,true,false);
+            var area=SourceOf(win).TextArea;Pump();
+            if(area.Document.Text!=seam||area.Document.LineCount!=3){Check(ref all,report,"R3b Shift+Tab seam setup"+label,false,"text=["+area.Document.Text+"]");continue;}
+            double x=RectangleSelectionHelper.CornerX(area.TextView,new ICSharpCode.AvalonEdit.TextViewPosition(1,2));
+            var box=RectangleSelectionHelper.BuildAnchoredRectangle(area,1,3,x,x,null);
+            area.Selection=box;area.Caret.Position=box.EndPosition;Pump();
+            bool undoBefore=CanUndo(win);
+            bool handled=false;string error="";
+            try{handled=(bool)typeof(MainWindow).GetMethod("TabRectangle",Members).Invoke(win,new object[]{true});Pump();}
+            catch(Exception ex){error=(ex.InnerException??ex).GetType().Name;}
+            var after=area.Selection as ICSharpCode.AvalonEdit.Editing.RectangleSelection;
+            Check(ref all,report,"R3b rectangle Shift+Tab that would join a lone CR to LF is refused"+label,
+                error.Length==0&&handled&&area.Document.Text==seam&&area.Document.LineCount==3&&CanUndo(win)==undoBefore&&
+                after!=null&&after.StartPosition.Line==1&&after.EndPosition.Line==3&&after.Length==0,
+                "error="+error+" handled="+handled+" text=["+area.Document.Text.Replace("\r","\\r").Replace("\n","\\n")+"] "+RowInfo(area));
+        }
+
+        ResetWindow(txt,"ab\ncd\nef",true,true,false);
+        var tarea=SourceOf(txt).TextArea;Pump();
+        tarea.Selection=new ICSharpCode.AvalonEdit.Editing.RectangleSelection(tarea,new ICSharpCode.AvalonEdit.TextViewPosition(1,2),new ICSharpCode.AvalonEdit.TextViewPosition(3,2));Pump();
+        tarea.PerformTextInput("\n");Pump();
+        Check(ref all,report,"R3a TXT rectangle Enter still adds a line","a\nb\ncd\nef"==tarea.Document.Text,"text=["+tarea.Document.Text.Replace('\n','|')+"]");
+
+        var words=new StringBuilder();for(int i=0;i<80;i++)words.Append("word ");
+        string longLine=words.ToString();
+        var editor=SourceOf(txt);bool oldWrap=editor.WordWrap;
+        ResetWindow(txt,longLine+"\n"+longLine+"\n"+longLine,true,true,false);
+        editor=SourceOf(txt);tarea=editor.TextArea;var view=tarea.TextView;
+        editor.WordWrap=true;Pump();view.UpdateLayout();
+        try{
+            var firstVisual=view.GetOrConstructVisualLine(tarea.Document.GetLineByNumber(1));
+            if(firstVisual.TextLines.Count<2){Check(ref all,report,"R3a TXT wrapped-row setup",false,"rows="+firstVisual.TextLines.Count);}
+            else{
+                var references=new Dictionary<int,ICSharpCode.AvalonEdit.TextViewPosition>();
+                for(int line=1;line<=3;line++){
+                    var visual=view.GetOrConstructVisualLine(tarea.Document.GetLineByNumber(line));
+                    references[line]=new ICSharpCode.AvalonEdit.TextViewPosition(tarea.Document.GetLocation(visual.FirstDocumentLine.Offset),0);
+                }
+                var row0=firstVisual.TextLines[0];
+                double x=firstVisual.GetTextLineVisualXPosition(row0,10);
+                var box=RectangleSelectionHelper.BuildAnchoredRectangle(tarea,1,3,x,x,references);
+                tarea.Selection=box;tarea.Caret.Position=box.EndPosition;Pump();
+                bool tabHandled=false;bool moved=false;
+                for(int i=0;i<40&&!moved;i++){
+                    tabHandled=(bool)typeof(MainWindow).GetMethod("TabRectangle",Members).Invoke(txt,new object[]{false});Pump();
+                    moved=WrappedRowsAre(tarea,1);
+                }
+                Check(ref all,report,"R3a TXT Tab moves the zero-width box to the continuation row",tabHandled&&moved,RowInfo(tarea));
+                tarea.PerformTextInput("X");Pump();
+                bool first=WrappedRowsAre(tarea,1);
+                tarea.PerformTextInput("Y");Pump();
+                Check(ref all,report,"R3a TXT rectangle typing twice keeps the continuation row",moved&&first&&WrappedRowsAre(tarea,1)&&tarea.Document.Text.Split('\n')[2].Contains("XY"),
+                    "first="+first+" "+RowInfo(tarea));
+            }
+        }finally{editor.WordWrap=oldWrap;Pump();}
+
+        ResetWindow(md,"short\n"+longLine+"\nshort",true,true,false);
+        editor=SourceOf(md);var marea=editor.TextArea;view=marea.TextView;oldWrap=editor.WordWrap;
+        editor.WordWrap=true;Pump();view.UpdateLayout();
+        try{
+            int rows=view.GetOrConstructVisualLine(marea.Document.GetLineByNumber(2)).TextLines.Count;
+            if(rows<2){Check(ref all,report,"R3c wrapped-line box walk setup",false,"rows="+rows);return;}
+            foreach(bool down in new[]{true,false}){
+                marea.ClearSelection();
+                marea.Caret.Position=new ICSharpCode.AvalonEdit.TextViewPosition(down?1:3,3);Pump();
+                var command=down?ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectDownByLine:ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectUpByLine;
+                int target=down?3:1;bool reached=false;
+                for(int i=0;i<rows+2&&!reached;i++){
+                    command.Execute(null,marea);Pump();
+                    reached=marea.Caret.Line==target;
+                }
+                Check(ref all,report,"R3c keyboard box extension walks through a wrapped line down="+down,
+                    reached&&marea.Selection is ICSharpCode.AvalonEdit.Editing.RectangleSelection,"caret="+marea.Caret.Position+" rows="+rows+" "+RowInfo(marea));
+            }
+        }finally{editor.WordWrap=oldWrap;Pump();}
+    }
+    static bool WrappedRowsAre(ICSharpCode.AvalonEdit.Editing.TextArea area,int expected){
+        var box=area.Selection as ICSharpCode.AvalonEdit.Editing.RectangleSelection;
+        if(box==null)return false;
+        int count=0;
+        foreach(var slice in box.Segments){
+            var visual=area.TextView.GetOrConstructVisualLine(area.Document.GetLineByOffset(slice.StartOffset));
+            if(visual.TextLines.IndexOf(visual.GetTextLine(slice.StartVisualColumn,false))!=expected)return false;
+            count++;
+        }
+        return count==3;
+    }
+    static string RowInfo(ICSharpCode.AvalonEdit.Editing.TextArea area){
+        var box=area.Selection as ICSharpCode.AvalonEdit.Editing.RectangleSelection;
+        if(box==null)return "box=null";
+        var text=new StringBuilder("box="+box.StartPosition+"->"+box.EndPosition+" slices=");
+        foreach(var slice in box.Segments){
+            var visual=area.TextView.GetOrConstructVisualLine(area.Document.GetLineByOffset(slice.StartOffset));
+            text.Append(slice.StartOffset+"@"+slice.StartVisualColumn+"/row"+visual.TextLines.IndexOf(visual.GetTextLine(slice.StartVisualColumn,false))+" ");
+        }
+        return text.ToString();
     }
     static void VerifyStructuralRows(ref bool all,StringBuilder report,MainWindow win){
         const string yaml="---\ntitle: test\n---\nbody";

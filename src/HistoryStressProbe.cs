@@ -1613,6 +1613,27 @@ internal static class HistoryStressProbe {
                 }
                 Invoke(window,"CloseSearch");Pump();
                 source.ResetCompositionSimulation();
+                // F: a timeout while the native composition is still open keeps the parked command
+                // and releases it once the composition is really over.
+                window.SetText("");SetField(window,"saved","");window.SetMode(true);Pump();
+                source.Focus();Keyboard.Focus(source.TextArea);Pump();
+                bool timedRan=false;
+                bool nativeOpen=true;
+                source.NativeCompositionOverride=delegate{return nativeOpen;};
+                try{
+                    source.SimulateImeComposition();
+                    source.RunAfterComposition(delegate{timedRan=true;});
+                    source.SimulateImeTimeout();
+                    StopCompositionTimer(source);
+                    Pump();
+                    Check("ime-commit.timeout-keeps-parked",!timedRan&&source.HasParkedCommand,"ran="+timedRan+" parked="+source.HasParkedCommand);
+                    nativeOpen=false;
+                    source.SimulateImeTimeout();
+                    Pump();
+                    Check("ime-commit.timeout-releases-after-end",timedRan&&!source.HasParkedCommand,"ran="+timedRan+" parked="+source.HasParkedCommand);
+                }finally{source.NativeCompositionOverride=null;}
+                Invoke(window,"CloseSearch");Pump();
+                source.ResetCompositionSimulation();
                 // G: the capture inserted the clause and asked the IME to cancel; a store that
                 // ignored the cancel reports the same result again and must be dropped.
                 window.SetText("");SetField(window,"saved","");window.SetMode(true);Pump();
@@ -1636,16 +1657,11 @@ internal static class HistoryStressProbe {
         report.Append("\n## ime commit edge case\n");
         report.Append("- late commit joins its run; parked command released by the late result; duplicate CPS_CANCEL result dropped\n");
     }
-    // Moves keyboard focus off the body the way the find bar does; the probe skips the case when
-    // this run has no keyboard focus at all.
+    // Moves keyboard focus off the body without landing in another text input (a menu click); a focused find box
+    // must refuse late results, so the probe skips the case when this run has no keyboard focus at all.
     static bool MoveFocusAway(MainWindow window,SourceEditor source){
-        Invoke(window,"ShowSearch");Pump();
-        TextBox query=Field<TextBox>(window,"query");
-        bool away=query!=null&&query.Focus();
-        Pump();
-        away=away&&!source.TextArea.IsKeyboardFocusWithin;
-        if(!away){Keyboard.ClearFocus();Pump();away=!source.TextArea.IsKeyboardFocusWithin;}
-        return away;
+        Keyboard.ClearFocus();Pump();
+        return !source.TextArea.IsKeyboardFocusWithin&&!(Keyboard.FocusedElement is System.Windows.Controls.Primitives.TextBoxBase);
     }
     static void StopCompositionTimer(SourceEditor source){
         var field=typeof(SourceEditor).GetField("imeTimer",Members);

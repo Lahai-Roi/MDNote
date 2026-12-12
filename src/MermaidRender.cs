@@ -134,7 +134,7 @@ static class MermaidRender {
             picture.Drawing = MermaidGate.Convert(svg.Value.Text, dark, family, pixelsPerDip, out width, out height, out error);
             picture.Width = width; picture.Height = height;
             if (picture.Drawing == null) LastError = error;
-            else if (width <= 0 || height <= 0 || double.IsNaN(width) || double.IsNaN(height)) { picture.Drawing = null; LastError = "no size"; }
+            else if (!SvgToWpf.IsFinitePositive(width) || !SvgToWpf.IsFinitePositive(height)) { picture.Drawing = null; LastError = "no size"; }
         } catch (Exception ex) {
             picture.Drawing = null;
             LastError = ex.GetType().Name + ": " + ex.Message;
@@ -230,16 +230,18 @@ internal sealed class MermaidRun : TextEmbeddedObject {
     public override LineBreakCondition BreakAfter { get { return LineBreakCondition.BreakDesired; } }
     public override bool HasFixedSize { get { return false; } }
     public override TextEmbeddedObjectMetrics Format(double remainingParagraphWidth) {
-        double view = available == null ? 0 : available();
-        double room = Math.Min(Math.Max(0, remainingParagraphWidth - 2), Math.Max(0, view));
-        scale = picture.Width > room && room > 8 ? room / picture.Width : 1;
-        slot = Math.Max(picture.Width * scale, room);
+        double view = MathRun.FiniteNonNegative(available == null ? 0 : available());
+        double room = MathRun.AvailableRoom(remainingParagraphWidth, view);
+        double pw = MathRun.FiniteNonNegative(picture.Width);
+        double s = pw > room && room > 8 ? room / pw : 1;
+        scale = SvgToWpf.IsFinitePositive(s) ? s : 1;
+        slot = MathRun.FiniteNonNegative(Math.Max(pw * scale, room));
         owner.Slot = slot; owner.Scale = scale;
-        double height = picture.Height * scale;
+        double height = MathRun.FiniteNonNegative(picture.Height * scale);
         return new TextEmbeddedObjectMetrics(slot, height, height);
     }
     public override Rect ComputeBoundingBox(bool rightToLeft, bool sideways) {
-        return new Rect(0, 0, slot, picture.Height * scale);
+        return new Rect(0, 0, MathRun.FiniteNonNegative(slot), MathRun.FiniteNonNegative(picture.Height * scale));
     }
     public override void Draw(DrawingContext drawingContext, Point origin, bool rightToLeft, bool sideways) {
         if (picture.Drawing == null) return;
@@ -256,11 +258,14 @@ internal static partial class MarkdownLivePreview {
     internal sealed partial class Session {
         sealed class MermaidBlock {
             internal DocumentLine Opener, Closer;
+            internal long CheckedRevision;
             internal string Source, Key, Suffix, FailedKey;
             internal bool Dirty, Folded, Wait;
             internal MermaidPicture Shown;
+            internal CollapsedLineSection Section;
         }
         Dictionary<DocumentLine, MermaidBlock> mermaid;
+        readonly RenderSuffix mermaidSuffix = new RenderSuffix();
         List<MermaidBlock> mermaidOrder;
         bool mermaidOrderDirty;
         HashSet<MermaidBlock> mermaidWatch;
@@ -280,9 +285,8 @@ internal static partial class MarkdownLivePreview {
         int mermaidAnchorCaretLine;
         DispatcherOperation mermaidAnchorWork;
         bool mermaidEdited;
-        bool mermaidFenceEdit, mermaidDeferFenceCheck;
-        char mermaidPreFence;
-        int mermaidPreFenceLength;
+        bool mermaidFenceEdit, mermaidPreStateKnown, mermaidLongPlain;
+        BlockState mermaidPreState;
         bool mermaidEditSeen;
         int mermaidEditTick;
         internal int MermaidBlockCount { get { return mermaid == null ? 0 : mermaid.Count; } }
@@ -327,6 +331,7 @@ internal static partial class MarkdownLivePreview {
         }
         void MermaidDispose() {
             MermaidStopRetry();
+            mermaidSuffix.From = null;
             if (mermaidTimer != null) { mermaidTimer.Stop(); mermaidTimer.Tick -= MermaidTick; mermaidTimer = null; }
             if (mermaidCompleted != null) { MermaidRender.Completed -= mermaidCompleted; mermaidCompleted = null; }
             if (mermaidTopWork != null) { mermaidTopWork.Abort(); mermaidTopWork = null; }
@@ -340,6 +345,7 @@ internal static partial class MarkdownLivePreview {
         }
         internal void MermaidRebuilt() {
             MermaidStopRetry();
+            mermaidSuffix.From = null;
             if (mermaid != null) {
                 foreach (MermaidBlock block in mermaid.Values) MermaidUnfold(block);
                 mermaid.Clear();
@@ -355,6 +361,7 @@ internal static partial class MarkdownLivePreview {
             mermaidPreSeenOffset = double.NaN;
         }
         void MermaidTrack(MermaidBlock block) {
+            block.CheckedRevision = mermaidSuffix.Revision;
             if (mermaidOrder == null) mermaidOrder = new List<MermaidBlock>();
             mermaidOrder.Add(block);
             mermaidOrderDirty = true;
@@ -424,9 +431,11 @@ internal static partial class MarkdownLivePreview {
             last = block.Closer.LineNumber;
             return last > first;
         }
+        bool MermaidPending(MermaidBlock block) {
+            return mermaidSuffix.Pending(block.Opener, block.CheckedRevision);
+        }
         bool MermaidFoldInstalled(MermaidBlock block) {
-            CollapsedLineSection section;
-            return mathSections.TryGetValue(block.Opener, out section) && section.IsCollapsed;
+            return block != null && block.Folded && !MermaidPending(block) && OwnsFoldSection(block.Opener, block.Section);
         }
         bool MermaidActive(int first, int last) {
             if (Options.ReadOnly || Editor.IsReadOnly) return false;
@@ -506,54 +515,78 @@ internal static partial class MarkdownLivePreview {
             if (MermaidBlockState(block, out retryIn) == MermaidRender.Unknown)
                 MermaidRender.Request(block.Key, block.Source, Options.Family, Options.FontSize, PixelsPerDip(), View.Dispatcher);
         }
-        bool MermaidDecide(MermaidBlock block) {
-            if (block.Dirty) return false;
+        bool MermaidDecide(MermaidBlock block, LineInfo openerInfo = null) {
+            if (block.Dirty || MermaidPending(block)) return false;
             int first, last;
             if (!MermaidRange(block, out first, out last)) return false;
+            if (!(openerInfo ?? Info(block.Opener)).Mermaid) return false;
             if (block.Source == null) { block.Shown = null; return false; }
             MermaidRefreshPicture(block);
             if (block.Shown == null) return false;
             return !MermaidActive(first, last);
         }
-        void MermaidFold(MermaidBlock block, bool show) {
+        bool OwnsFoldSection(DocumentLine opener, CollapsedLineSection own) {
             CollapsedLineSection section;
+            return own != null && own.IsCollapsed && mathSections.TryGetValue(opener, out section) && Object.ReferenceEquals(section, own);
+        }
+        void ReleaseOwnedFoldSection(DocumentLine opener, CollapsedLineSection own) {
+            if (own == null) return;
+            CollapsedLineSection section;
+            if (mathSections.TryGetValue(opener, out section) && Object.ReferenceEquals(section, own)) mathSections.Remove(opener);
+            if (own.IsCollapsed) own.Uncollapse();
+        }
+        void MermaidFold(MermaidBlock block, bool show) {
             DocumentLine opener = block.Opener;
-            if (mathSections.TryGetValue(opener, out section)) {
-                if (show && section.IsCollapsed && section.Start == opener.NextLine && section.End == block.Closer) { block.Folded = true; return; }
-                if (section.IsCollapsed) section.Uncollapse();
-                mathSections.Remove(opener);
-            }
+            if (show && MermaidPending(block)) show = false;
+            if (show && OwnsFoldSection(opener, block.Section) && block.Section.Start == opener.NextLine && block.Section.End == block.Closer) { block.Folded = true; return; }
+            ReleaseOwnedFoldSection(opener, block.Section);
+            block.Section = null;
             block.Folded = false;
             if (!show || opener.NextLine == null || block.Closer == null) {
                 MermaidWatchUpdate(block);
                 return;
             }
+            ReleaseRenderedFoldBelow(opener);
             FoldRenderedBlock(opener, block.Closer);
+            CollapsedLineSection installed;
+            mathSections.TryGetValue(opener, out installed);
+            block.Section = installed;
             block.Folded = true;
             MermaidWatchUpdate(block);
         }
         void MermaidUnfold(MermaidBlock block) {
-            CollapsedLineSection section;
-            if (mathSections.TryGetValue(block.Opener, out section)) {
-                if (section.IsCollapsed) section.Uncollapse();
-                mathSections.Remove(block.Opener);
-            }
+            ReleaseOwnedFoldSection(block.Opener, block.Section);
+            block.Section = null;
             block.Folded = false;
             MermaidWatchUpdate(block);
         }
-        void MermaidDrop(MermaidBlock block) {
+        void MermaidOnFoldReleased(DocumentLine opener) {
+            MermaidBlock block;
+            if (mermaid == null || opener == null || !mermaid.TryGetValue(opener, out block) || !block.Folded) return;
+            block.Section = null;
+            block.Folded = false;
+            MermaidWatchAdd(block);
+            if (mermaidReleased == null) mermaidReleased = new List<MermaidBlock>();
+            mermaidReleased.Add(block);
+            mermaidEdited = true;
+        }
+        void MermaidDiscard(MermaidBlock block) {
             MermaidUnfold(block);
             if (mermaidWatch != null) mermaidWatch.Remove(block);
+            if (mermaid != null) mermaid.Remove(block.Opener);
+        }
+        void MermaidDrop(MermaidBlock block) {
+            MermaidDiscard(block);
             if (mermaidOrder != null) {
                 int at = mermaidOrder.IndexOf(block);
                 if (at >= 0) mermaidOrder.RemoveAt(at);
             }
-            if (mermaid != null) mermaid.Remove(block.Opener);
         }
         internal void PrepareMermaid(DocumentLine line, LineInfo info) {
             MermaidBlock block = null;
             if (mermaid != null) mermaid.TryGetValue(line, out block);
             if ((!info.Mermaid && block == null) || IsDetailsCollapsedLine(line)) return;
+            if (block != null && MermaidPending(block)) { MermaidDefer(block); return; }
             if (!info.Mermaid) {
                 MermaidUnfold(block);
                 bool fresh = !block.Dirty;
@@ -584,7 +617,7 @@ internal static partial class MarkdownLivePreview {
                 MermaidWatchAdd(block);
                 MermaidKick(true);
             }
-            MermaidFold(block, MermaidDecide(block));
+            MermaidFold(block, MermaidDecide(block, info));
         }
         internal void MermaidSeeTop() {
             if (disposed || mermaidTopWork != null) return;
@@ -612,6 +645,7 @@ internal static partial class MarkdownLivePreview {
             if (!Info(top).Code) return;
             DocumentLine opener = top;
             int walked = 0;
+            if (!blocks.TryEnsure(top.LineNumber, MermaidRender.BlockLines)) return;
             BlockState before = blocks.Before(opener.LineNumber);
             while (before.Fence != '\0') {
                 if (walked >= MermaidRender.BlockLines) return;
@@ -624,6 +658,7 @@ internal static partial class MarkdownLivePreview {
             if (!info.FenceLine || !info.Mermaid || IsDetailsCollapsedLine(opener)) return;
             MermaidBlock block;
             if (mermaid != null && mermaid.TryGetValue(opener, out block)) {
+                if (MermaidPending(block)) { MermaidDefer(block); return; }
                 if (!block.Dirty && block.Closer != null && !MermaidAlive(block.Closer)) {
                     block.Dirty = true;
                     block.Wait = true;
@@ -707,6 +742,7 @@ internal static partial class MarkdownLivePreview {
 #if PROBES
             int walked = 0;
 #endif
+            if (!blocks.TryEnsure(lastNumber, KeystrokeBlockScanLimit)) { MermaidPreForget(); return; }
             BlockState state = blocks.Before(firstNumber);
             for (int number = firstNumber; number <= lastNumber; number++) {
 #if PROBES
@@ -738,6 +774,29 @@ internal static partial class MarkdownLivePreview {
             if (block.Dirty || block.Shown == null || !MermaidFoldInstalled(block)) return null;
             return block.Shown;
         }
+        void MermaidDefer(MermaidBlock block) {
+            block.CheckedRevision = mermaidSuffix.Revision;
+            if (!block.Dirty) block.Wait = true;
+            block.Dirty = true;
+            MermaidFold(block, false);
+            MermaidKick(false);
+        }
+        void MermaidInvalidateSuffix(int first) {
+            if (mermaidOrder == null || mermaidOrder.Count == 0) return;
+            mermaidSuffix.Invalidate(this, first);
+            mermaidEdited = true;
+            mermaidTopSeen = null;
+            MermaidPreForget();
+            foreach (VisualLine row in visible) {
+                MermaidBlock block;
+                if (row.IsDisposed || !mermaid.TryGetValue(row.FirstDocumentLine, out block) || !MermaidPending(block)) continue;
+                bool wasFolded = block.Folded;
+                MermaidDefer(block);
+                if (!wasFolded) continue;
+                if (mermaidReleased == null) mermaidReleased = new List<MermaidBlock>();
+                mermaidReleased.Add(block);
+            }
+        }
         void MermaidChangingBlock(MermaidBlock block, int from, int to) {
 #if PROBES
             MermaidRender.DiagEditBlockVisits++;
@@ -751,15 +810,9 @@ internal static partial class MarkdownLivePreview {
                 block.Dirty = true;
                 MermaidWatchAdd(block);
                 mermaidEdited = true;
-                if (MermaidFoldInstalled(block)) MermaidFold(block, false);
-            } else if (mermaidFenceEdit && first > to) {
-                block.Dirty = true;
-                block.Wait = true;
-                MermaidWatchAdd(block);
-                mermaidEdited = true;
-                if (MermaidFoldInstalled(block)) MermaidFold(block, false);
+                if (wasFolded) MermaidFold(block, false);
             }
-            if (wasFolded && !MermaidFoldInstalled(block)) {
+            if (wasFolded && !OwnsFoldSection(block.Opener, block.Section)) {
                 block.Folded = false;
                 mermaidEdited = true;
                 if (mermaidReleased == null) mermaidReleased = new List<MermaidBlock>();
@@ -768,19 +821,13 @@ internal static partial class MarkdownLivePreview {
         }
         void MermaidChanging(DocumentLine firstLine, DocumentLine lastLine) {
             int from = firstLine.LineNumber, to = lastLine.LineNumber;
-            mermaidDeferFenceCheck = false;
             mermaidFenceEdit = to - from > MermaidFenceLines;
-            if (!mermaidFenceEdit) {
-                if (firstLine == lastLine && MermaidFenceStart(firstLine) && blocks.IsKnown(from)) {
-                    BlockState pre = blocks.After(from);
-                    mermaidDeferFenceCheck = true;
-                    mermaidPreFence = pre.Fence;
-                    mermaidPreFenceLength = pre.FenceLength;
-                } else {
-                    for (DocumentLine line = firstLine; line != null; line = line.NextLine) {
-                        if (MermaidFenceStart(line)) { mermaidFenceEdit = true; break; }
-                        if (Object.ReferenceEquals(line, lastLine)) break;
-                    }
+            mermaidLongPlain = firstLine == lastLine && firstLine.Length > ParseLimit && HtmlTableBoundaryMask(firstLine) == 0;
+            mermaidPreStateKnown = !mermaidFenceEdit && TryRenderState(to, out mermaidPreState);
+            if (!mermaidFenceEdit && firstLine != lastLine) {
+                for (DocumentLine line = firstLine; line != null; line = line.NextLine) {
+                    if (MermaidFenceStart(line)) { mermaidFenceEdit = true; break; }
+                    if (Object.ReferenceEquals(line, lastLine)) break;
                 }
             }
             if (mermaid.Count == 0) return;
@@ -791,7 +838,6 @@ internal static partial class MarkdownLivePreview {
                 MermaidBlock block = mermaidOrder[i];
                 if (!MermaidAlive(block.Opener)) {
                     mermaidOrder.RemoveAt(i);
-                    idx--;
                     if (visited == null || visited.Add(block)) MermaidChangingBlock(block, from, to);
                     continue;
                 }
@@ -799,13 +845,7 @@ internal static partial class MarkdownLivePreview {
                 bool hasCloser = MermaidAlive(block.Closer);
                 int closerLine = hasCloser ? block.Closer.LineNumber : first + MermaidRender.BlockLines;
                 if (visited == null || visited.Add(block)) MermaidChangingBlock(block, from, to);
-                if (!block.Dirty && ((hasCloser && closerLine < from) || first < from - MermaidRender.BlockLines)) break;
-            }
-            if (mermaidFenceEdit && mermaidOrder != null) {
-                for (int i = idx + 1; i < mermaidOrder.Count; i++) {
-                    MermaidBlock block = mermaidOrder[i];
-                    if (visited == null || visited.Add(block)) MermaidChangingBlock(block, from, to);
-                }
+                if (first < from - MermaidRender.BlockLines || !block.Dirty && hasCloser && closerLine < from) break;
             }
             if (watch != null) {
                 for (int i = 0; i < watch.Count; i++) {
@@ -813,41 +853,17 @@ internal static partial class MarkdownLivePreview {
                     if (visited.Add(block)) MermaidChangingBlock(block, from, to);
                 }
             }
+            if (mermaidFenceEdit) MermaidInvalidateSuffix(from);
         }
         const int MermaidFenceLines = 16;
         void MermaidChanged(int number, int lastNumber) {
             if (!mermaidFenceEdit) {
-                bool fence = false;
-                if (mermaidDeferFenceCheck) {
-                    mermaidDeferFenceCheck = false;
-                    if (number != lastNumber) fence = true;
-                    else {
-                        BlockState post = blocks.After(number);
-                        fence = post.Fence != mermaidPreFence || post.FenceLength != mermaidPreFenceLength;
-                    }
-                } else {
-                    fence = lastNumber - number > MermaidFenceLines;
-                    for (int n = number; n <= lastNumber && !fence; n++) fence = MermaidFenceStart(Document.GetLineByNumber(n));
-                }
-                if (fence && mermaidOrder != null && mermaidOrder.Count > 0) {
-                    int start = MermaidLastOpenerAtOrBefore(number - 1) + 1;
-                    for (int i = start; i < mermaidOrder.Count; i++) {
-                        MermaidBlock block = mermaidOrder[i];
-                        if (!MermaidAlive(block.Opener) || block.Opener.LineNumber < number) continue;
-            #if PROBES
-            MermaidRender.DiagEditBlockVisits++;
-#endif
-                        mermaidEdited = true;
-                        if (!block.Dirty) { block.Dirty = true; block.Wait = true; }
-                        MermaidWatchAdd(block);
-                        if (!MermaidFoldInstalled(block)) continue;
-                        MermaidFold(block, false);
-                        if (mermaidReleased == null) mermaidReleased = new List<MermaidBlock>();
-                        mermaidReleased.Add(block);
-                    }
-                }
+                if (lastNumber - number > MermaidFenceLines ||
+                    RenderStructureChanged(number, lastNumber, mermaidPreStateKnown, mermaidPreState, mermaidLongPlain))
+                    MermaidInvalidateSuffix(number);
             }
             mermaidFenceEdit = false;
+            mermaidPreStateKnown = false;
             if (mermaidReleased != null && mermaidReleased.Count > 0) {
                 foreach (MermaidBlock block in mermaidReleased)
                     if (MermaidAlive(block.Opener)) View.Redraw(block.Opener.Offset, block.Opener.Length);
@@ -890,7 +906,7 @@ internal static partial class MarkdownLivePreview {
         void MermaidCompleted(string key) {
             if (disposed || mermaid == null) return;
             foreach (MermaidBlock block in mermaid.Values) {
-                if (block.Dirty || block.Key == null || !string.Equals(block.Key, key, StringComparison.Ordinal)) continue;
+                if (block.Dirty || MermaidPending(block) || block.Key == null || !string.Equals(block.Key, key, StringComparison.Ordinal)) continue;
                 MermaidSync();
                 return;
             }
@@ -903,11 +919,23 @@ internal static partial class MarkdownLivePreview {
                 } else MermaidKick(true);
                 return;
             }
+            if (mermaidSuffix.From != null && !retryOnly) {
+                if (!MermaidEditRecent()) {
+                    int start = MermaidLastOpenerAtOrBefore(mermaidSuffix.From.Line - 1) + 1;
+                    ValidateRenderSuffix(mermaidSuffix, mermaidOrder, start, b => b.Opener, MermaidPending, info => info.Mermaid, MermaidDiscard);
+                }
+                if (mermaidSuffix.From != null) MermaidKick(false);
+            }
             List<MermaidBlock> dead = null, changed = null;
             List<bool> shows = null;
             foreach (MermaidBlock block in mermaid.Values) {
                 if (IsDetailsCollapsedLine(block.Opener)) continue;
+                if (MermaidPending(block)) continue;
                 if (retryOnly && (block.Dirty || !MermaidInViewport(block))) continue;
+                if (MermaidAlive(block.Opener) && !blocks.TryEnsure(block.Opener.LineNumber, MermaidRender.BlockLines)) {
+                    MermaidKick(false);
+                    continue;
+                }
                 if (!MermaidAlive(block.Opener) || !Info(block.Opener).Mermaid) {
                     if (dead == null) dead = new List<MermaidBlock>();
                     dead.Add(block);
@@ -1053,6 +1081,23 @@ internal static partial class MarkdownLivePreview {
 #if PROBES
                 MermaidRender.DiagCaretBlockVisits++;
 #endif
+                if (MermaidPending(block)) {
+                    if (block.Folded && anchorLine == 0) MermaidAnchorTake(out anchorLine, out anchorY);
+                    MermaidDefer(block);
+                    MermaidRowNow(block.Opener);
+                    continue;
+                }
+                if (MermaidAlive(block.Opener) && !Info(block.Opener).Mermaid) {
+                    if (MermaidFoldInstalled(block)) {
+                        if (anchorLine == 0) MermaidAnchorTake(out anchorLine, out anchorY);
+                        MermaidFold(block, false);
+                        MermaidRowNow(block.Opener);
+                    }
+                    block.Dirty = true;
+                    MermaidWatchAdd(block);
+                    MermaidKick(true);
+                    continue;
+                }
                 if (block.Closer == null && !block.Dirty) { MermaidWatchUpdate(block); continue; }
                 int first, last;
                 if (!MermaidRange(block, out first, out last)) {
@@ -1097,9 +1142,10 @@ internal static partial class MarkdownLivePreview {
             return false;
         }
         int MermaidCaretTargetFor(MermaidBlock block, bool opener, bool closer, bool forward, int caretOffset, int target) {
-            if (block.Dirty || block.Shown == null) return target;
+            if (block.Dirty || MermaidPending(block) || block.Shown == null) return target;
             int first, last;
             if (!MermaidRange(block, out first, out last)) return target;
+            if (!Info(block.Opener).Mermaid) return target;
             if (closer && last == Document.LineCount && caretOffset == Document.TextLength) return caretOffset;
             if (opener && !forward && last - first >= 2 && MermaidFoldInstalled(block)) return block.Closer.PreviousLine.EndOffset;
             return target;

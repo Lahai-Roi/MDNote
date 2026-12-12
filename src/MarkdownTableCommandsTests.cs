@@ -640,6 +640,15 @@ internal static class MarkdownTableCommandsTests {
         AddCellSelection(cases, "clear over two cells keeps the pipes",
             table + "| ‸c | d |", 5, string.Empty,
             table + "| ‸ |  |");
+        AddCellSelection(cases, "clear open header keeps Qty column",
+            "Name|‸Qty\n---|---\nA|B", 3, string.Empty,
+            "Name|‸|\n---|---\nA|B");
+        AddCellSelection(cases, "delete B keeps open last body cell",
+            "H|I\n---|---\nA|‸B", 1, string.Empty,
+            "H|I\n---|---\nA|‸|");
+        AddCellSelection(cases, "clear c through d preserves both indented open cells",
+            "H|I\n---|---\n  ‸c|d  ", 3, string.Empty,
+            "H|I\n---|---\n  |‸||  ");
         AddCellSelection(cases, "paste over two cells keeps the pipes",
             table + "| ‸c | d |", 5, "Q",
             table + "| Q‸ |  |");
@@ -1261,6 +1270,9 @@ internal static class MarkdownTableCommandsTests {
             "| a ‸| b |", CellDelete());
         Add(cases, "delete inside cell text is left to the editor",
             "| a‸b | c |", null, CellDelete());
+        Add(cases, "delete final open cell character stays before new pipe",
+            "H|I\n---|---\nA|‸B",
+            "H|I\n---|---\nA|‸|", CellDelete());
         Add(cases, "delete at the row text end does nothing",
             "| a | b |‸",
             "| a | b |‸", CellDelete());
@@ -1551,7 +1563,7 @@ public partial class MainWindow {
         const string left = "| A | B |\n| --- | --- |\n";
         const string right = "| C | D |\n| --- | --- |\n| ccc | last |";
         const string initial = left + "| aaa | keep |\n\n" + right;
-        const string unsafeTable = left + "| aaa | keep |\n\nC | D\n--- | ---\n| ccc | last |";
+        const string openTable = left + "| aaa | keep |\n\nC | D\n--- | ---\n| ccc | last |";
         bool wasHide = hideMarkers;
         var previousCutHook = LiveTableCutHook;
         try {
@@ -1559,15 +1571,15 @@ public partial class MainWindow {
                 hideMarkers = basic; UpdateLivePreview(); LongLineBench.Idle();
                 string mode = basic ? "basic" : "live";
                 foreach (string operation in new[] { "Delete", "Cut", "typing", "Enter", "paste" }) {
-                    foreach (bool refuse in new[] { false, true }) {
-                        string before = refuse ? unsafeTable : initial;
+                    foreach (bool openEdges in new[] { false, true }) {
+                        string before = openEdges ? openTable : initial;
                         SetText(before); LongLineBench.Idle();
                         string raw = source.Document.Text;
                         int start = raw.IndexOf("aaa", StringComparison.Ordinal) + 1;
                         int end = raw.IndexOf("ccc", StringComparison.Ordinal) + 2;
-                        if (refuse) {
+                        if (openEdges) {
                             var plan = MarkdownTableCommands.PlanBoundarySelection(source.Document, start, end - start);
-                            if (plan == null || (!plan.Refused && plan.Build(string.Empty) != null)) return mode + ": owner accepted an unplannable table";
+                            if (plan == null || plan.Refused || plan.Build(string.Empty) == null) return mode + ": owner refused a recoverable open header";
                         }
                         SelectDelimiterBlock(start, end);
                         bool copied = false;
@@ -1579,10 +1591,11 @@ public partial class MainWindow {
                         else LivePaste(new DataObject(DataFormats.UnicodeText, "X"), true, "X");
                         livePreview.EndPress(); LongLineBench.Idle();
                         string insert = operation == "Enter" ? "<br>" : operation == "typing" || operation == "paste" ? "X" : "";
-                        string expected = refuse ? before : left + "| a" + insert + " |  |\n\n|  |  |\n| --- | --- |\n| c | last |";
+                        string clearedHeader = openEdges ? "| | |\n--- | ---" : "|  |  |\n| --- | --- |";
+                        string expected = left + "| a" + insert + " |  |\n\n" + clearedHeader + "\n| c | last |";
                         if (MarkdownClipboard.CanonicalNewlines(source.Document.Text) != expected)
-                            return mode + " " + operation + (refuse ? " (refusal)" : "") + ": " + Flat(source.Document.Text);
-                        if (operation == "Cut" && copied == refuse) return mode + ": Cut copied on refusal or skipped copying on success";
+                            return mode + " " + operation + (openEdges ? " (open header)" : "") + ": " + Flat(source.Document.Text);
+                        if (operation == "Cut" && !copied) return mode + ": Cut skipped copying on success";
                     }
                 }
                 const string oldCell = left + "| left | old |";

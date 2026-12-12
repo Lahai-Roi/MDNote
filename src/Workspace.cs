@@ -9,7 +9,7 @@ using System.Windows.Threading;
 using ICSharpCode.AvalonEdit.Document;
 namespace MDNote {
 public partial class MainWindow {
-    internal sealed class DocumentTab {internal DocumentHistory History=new DocumentHistory();internal string RecoveryId=Guid.NewGuid().ToString("N"),RecoveryName,RecoveryOriginalPath;internal object RecoveryVersion,RecoveryCommittedVersion;internal bool Recovered;internal string Path="",Text="",Saved="",Fingerprint,FingerprintPath;internal SavedBaseline SavedBaseline;internal bool TextElided;internal bool? TextMode;internal bool Editing,Preview=false;internal Encoding Encoding=new UTF8Encoding(false,true);internal string Newline="\n";internal TabItem Item;internal SourceEditor Source;internal byte[] OriginalBytes;internal EventHandler SourceLayout;internal string ViewSignature;internal SearchHighlight SourceHighlight;internal OutlineState OutlineState;
+    internal sealed class DocumentTab {internal DocumentHistory History=new DocumentHistory();internal string RecoveryId=RecoveryStore.NewDraftId(),RecoveryName,RecoveryOriginalPath;internal object RecoveryVersion,RecoveryCommittedVersion;internal bool Recovered;internal string Path="",Text="",Saved="",Fingerprint,FingerprintPath;internal SavedBaseline SavedBaseline;internal bool TextElided;internal bool? TextMode;internal bool Editing,Preview=false;internal Encoding Encoding=new UTF8Encoding(false,true);internal string Newline="\n";internal TabItem Item;internal SourceEditor Source;internal byte[] OriginalBytes;internal EventHandler SourceLayout;internal string ViewSignature;internal SearchHighlight SourceHighlight;internal OutlineState OutlineState;
         internal bool Dirty;internal string Caption;
         internal string CaptionTip;
         internal DiskStamp Stamp;
@@ -60,7 +60,8 @@ public partial class MainWindow {
     internal int DocumentDialogDepth {get{return documentDialogDepth;}}
     internal T RunModalDialog<T>(Func<T> show){return RunModalDialog(show,false);}
     internal T RunModalDialog<T>(Func<T> show,bool requireSameTab){return RunDocumentDialog(show,requireSameTab,true);}
-    T RunDocumentDialog<T>(Func<T> show,bool requireSameTab,bool modal){
+    T RunOwnerlessModalDialog<T>(Func<T> show){return RunDocumentDialog(show,false,true,true);}
+    T RunDocumentDialog<T>(Func<T> show,bool requireSameTab,bool modal,bool ownerless=false){
         if(show==null)return default(T);
         DocumentTab expectedTab=requireSameTab?activeDocument:null;
         SourceEditor expectedEditor=requireSameTab?source:null;
@@ -68,6 +69,7 @@ public partial class MainWindow {
         BeginDocumentDialog();
         if(modal&&modalDialogDepth++==0){if(modalDialogClock==null)modalDialogClock=new System.Diagnostics.Stopwatch();modalDialogClock.Start();}
         try{
+            if(modal&&!ownerless&&WindowState==WindowState.Minimized)EnsureVisibleForeground();
             T result=show();
             if(requireSameTab&&(fileOpenClosed||!Object.ReferenceEquals(expectedTab,activeDocument)||!Object.ReferenceEquals(expectedEditor,source)||(expectedDoc!=null&&(source==null||!Object.ReferenceEquals(expectedDoc,source.Document)))))return default(T);
             return result;
@@ -101,11 +103,12 @@ public partial class MainWindow {
         return null;
     }
     internal bool ContainsFile(string file){return FindFileTab(DiskFile.FullNameOrNull(file),null)!=null;}
-    internal bool CanTakeForwardedFile {get{return !placementClosed&&!closeApproved;}}
+    bool OwnsOpenFiles {get{return !placementClosed&&!closeApproved;}}
+    internal bool CanTakeForwardedFile {get{return !placementClosed&&!IsClosePending();}}
     internal static MainWindow WindowWithFile(Application app,string file){return FindFileWindow(app,DiskFile.FullNameOrNull(file),null);}
-    static MainWindow FindFileWindow(Application app,string full,DiskFile.Target target){
+    static MainWindow FindFileWindow(Application app,string full,DiskFile.Target target,bool forActivation=true){
         if(app==null||full==null)return null;
-        foreach(Window candidate in app.Windows){var editor=candidate as MainWindow;if(editor==null||!editor.CanTakeForwardedFile)continue;if(editor.FindFileTab(full,target)!=null)return editor;}
+        foreach(Window candidate in app.Windows){var editor=candidate as MainWindow;if(editor==null||!(forActivation?editor.CanTakeForwardedFile:editor.OwnsOpenFiles))continue;if(editor.FindFileTab(full,target)!=null)return editor;}
         return null;
     }
     internal bool ActivateOpenedFile(string file){return ActivateMatchedFile(DiskFile.FullNameOrNull(file),null);}
@@ -113,6 +116,10 @@ public partial class MainWindow {
         if(!ActivateOpenFile(full,target))return false;
         EnsureVisibleForeground();
         return true;
+    }
+    bool ActivateTargetFile(string full,DiskFile.Target target,bool bringToForeground,bool ownedByRunningOperation=false){
+        if(ActivateOpenFile(full,target,ownedByRunningOperation)){if(bringToForeground)EnsureVisibleForeground();return true;}
+        return ActivateOtherFile(full,target);
     }
     internal bool ActivateFileInOtherWindow(string file){return IsLoaded&&ActivateOtherFile(DiskFile.FullNameOrNull(file),null);}
     bool ActivateOtherFile(string full,DiskFile.Target target){
@@ -138,14 +145,14 @@ public partial class MainWindow {
     }
     bool IsFileOwnedOrReserved(string full,DiskFile.Target target){
         if(full==null)return false;
-        return SaveTargetReservation.Matches(full,target)||FindFileTab(full,target)!=null||FindFileWindow(Application.Current,full,target)!=null;
+        return SaveTargetReservation.Matches(full,target)||FindFileTab(full,target)!=null||FindFileWindow(Application.Current,full,target,forActivation:false)!=null;
     }
     void EnsureSaveTargetAvailable(DiskFile.Target target,bool includeActive){
         if(SaveTargetReservation.Matches(target.Name,target)||HoldsSaveTarget(target,includeActive))throw new SaveTargetInUseException();
         var app=Application.Current;if(app==null)return;
         foreach(Window candidate in app.Windows){
             var editor=candidate as MainWindow;
-            if(editor!=null&&editor!=this&&editor.CanTakeForwardedFile&&editor.HoldsSaveTarget(target,true))throw new SaveTargetInUseException();
+            if(editor!=null&&editor!=this&&editor.OwnsOpenFiles&&editor.HoldsSaveTarget(target,true))throw new SaveTargetInUseException();
         }
     }
     bool HoldsSaveTarget(DiskFile.Target target,bool includeActive){return FindFileTab(target.Name,target,includeActive)!=null;}
@@ -185,7 +192,7 @@ public partial class MainWindow {
         if(switchingTabs||!Object.ReferenceEquals(e.OriginalSource,documentTabs))return;
         var item=documentTabs.SelectedItem as TabItem;var state=item==null?null:item.Tag as DocumentTab;
         if(state==null||state==activeDocument)return;
-        if(CanRunTabAction()){SwitchTab(state);return;}
+        if(CanRunTabAction()){pendingActivateTab=null;SwitchTab(state);return;}
         switchingTabs=true;
         try{documentTabs.SelectedItem=activeDocument==null?null:activeDocument.Item;}finally{switchingTabs=false;}
     }
@@ -361,6 +368,8 @@ public partial class MainWindow {
         /* AvalonEdit cancels active IME composition when detaching the editor causes focus loss. */
         CommitCompositionBeforeViewChange();
         if(state==activeDocument)return;
+        CancelLiveLinkSearch();
+        CloseRibbonPopups();
         tabSwitchGeneration++;
         FlushDocumentChanges();
         CancelEditorRefresh();CaptureTab();DropSearchCache();activeDocument=state;loading=true;
@@ -525,31 +534,40 @@ public partial class MainWindow {
             System.Diagnostics.Trace.TraceError("MDNote image drop: {0}: {1}",ex.GetType().Name,ex.Message);return false;
         }
     }
-    bool InsertImageFilesAtCaret(string[] files){
-        if(documentOperationBusy){ShowImageBusyNotice();return true;}
-        if(source==null||source.Visibility!=Visibility.Visible){ShowImageTxtNotice();return true;}
-        if(!editing){
-            Toggle();
-            if(!editing){ShowImageTxtNotice();return true;}
-        }
-        if(documentOperationBusy){ShowImageBusyNotice();return true;}
-        files=ImageFilesForInsert(files);
-        var references=new List<string>();
-        var alts=new List<string>();
-        foreach(string file in files){references.Add(ImageLinkReference(file));alts.Add(System.IO.Path.GetFileNameWithoutExtension(file));}
+    bool InsertImageFilesAtCaret(string[] files){AcceptDroppedImageFiles(files);return true;}
+    internal void AcceptDroppedImageFiles(string[] files,TextAnchor insertAnchor=null){
+        if(files==null||files.Length==0||fileOpenClosed)return;
+        if(DocumentActionBlocked){ShowImageBusyNotice();return;}
+        if(PlainText||source==null||source.Visibility!=Visibility.Visible){ShowImageTxtNotice();return;}
         var owner=source;var document=owner.Document;
+        Action insert=delegate{
+            if(fileOpenClosed||DocumentActionBlocked||PlainText||!editing||!Object.ReferenceEquals(owner,source)||!Object.ReferenceEquals(document,source.Document))return;
+            if(insertAnchor!=null&&insertAnchor.IsDeleted)return;
+            try{
+                string[] staged=ImageFilesForInsert(files);
+                var references=new List<string>();
+                var alts=new List<string>();
+                foreach(string file in staged){references.Add(ImageLinkReference(file));alts.Add(System.IO.Path.GetFileNameWithoutExtension(file));}
+                FlushDocumentChanges();
+                int offset=Math.Max(0,Math.Min(insertAnchor!=null?insertAnchor.Offset:source.CaretIndex,source.Document.TextLength));
+                CommandResult result=MarkdownCommands.InsertImages(source.Document,offset,references,alts,documentNewline);
+                if(result!=null){ApplyCommandResult(result);source.Focus();}
+            }catch(Exception ex){ReportCommandFailure(ex);}
+        };
         try{
-            owner.RunAfterComposition(delegate{
-                if(!Object.ReferenceEquals(owner,source)||!Object.ReferenceEquals(document,source.Document))return;
-                try{
-                    FlushDocumentChanges();
-                    int offset=Math.Max(0,Math.Min(source.CaretIndex,source.Document.TextLength));
-                    CommandResult result=MarkdownCommands.InsertImages(source.Document,offset,references,alts,documentNewline);
-                    if(result!=null){ApplyCommandResult(result);source.Focus();}
-                }catch(Exception ex){ReportCommandFailure(ex);}
-            });
-        }catch(Exception ex){ReportCommandFailure(ex);return false;}
-        return true;
+            if(!editing){
+                bool toggleDeferred=owner.ImeBusy||imeComposing||StoreGuardLive();
+                Toggle();
+                if(!editing){
+                    if(!toggleDeferred){ShowImageTxtNotice();return;}
+                    if(owner.ImeBusy)owner.RunAfterComposition(insert);
+                    else Dispatcher.BeginInvoke(DispatcherPriority.Input,insert);
+                    return;
+                }
+            }
+            if(DocumentActionBlocked){ShowImageBusyNotice();return;}
+            owner.RunAfterComposition(insert);
+        }catch(Exception ex){ReportCommandFailure(ex);}
     }
 #if PROBES
     internal static Action<string> ImageDropNotice=null;
@@ -576,22 +594,34 @@ public partial class MainWindow {
     void OpenUsage(){string name=language=="ko"?"마크다운 작성 예제.md":"example."+language+".md";LoadFile(HelpFile(name));}
     static string HelpFile(string name){string folder=AppDomain.CurrentDomain.BaseDirectory;string inHelp=System.IO.Path.Combine(System.IO.Path.Combine(folder,"help"),name);return System.IO.File.Exists(inHelp)?inHelp:System.IO.Path.Combine(folder,name);}
     public void LoadFile(string name){if(!Program.IsSelfTest){if(ActivateFileInOtherWindow(name))return;QueueFileOpen(name);return;}LoadFileSynchronously(name);}
-    void LoadFileSynchronously(string name){
+    internal void LoadForwardedFile(string name){
+        if(!Program.IsSelfTest){
+            if(ActivateFileInOtherWindow(name))return;
+            bool claimedEarly=openInTabs||(CanReuseUntouchedBlankTab()&&!fileOpenRunning&&fileOpenQueue.Count==0);
+            if(claimedEarly)EnsureVisibleForeground();
+            EnqueueFileOperation(new FileOperation {Name=name,BringToForeground=!claimedEarly});
+            return;
+        }
+        LoadFileSynchronously(name,true);
+    }
+    void LoadFileSynchronously(string name,bool bringToForeground=false){
         CommitCompositionBeforeViewChange();
         string full;try{full=System.IO.Path.GetFullPath(name);}catch(Exception ex){ShowDocumentNotice(ex.Message,"MDNote");return;}
-        if(SaveAlreadyPending){QueueFileOpen(full);return;}
+        if(SaveAlreadyPending){EnqueueFileOperation(new FileOperation {Name=full,BringToForeground=bringToForeground});return;}
         OpenedFile loaded;
         try{
             EnsureOpenTargetNotReserved(full,null);
-            if(ActivateOpenFile(full)||ActivateOtherFile(full,null))return;
+            if(ActivateTargetFile(full,null,bringToForeground))return;
             loaded=ReadOpenCandidate(full,null,T("폴더는 열 수 없습니다. MDNote는 파일만 열 수 있습니다."),System.Threading.CancellationToken.None);
             EnsureOpenTargetNotReserved(full,loaded.Target);
         }catch(IOException error){ReportFileOpenError(error);return;}
-        if(ActivateOpenFile(full,loaded.Target)||ActivateOtherFile(full,loaded.Target))return;
+        if(ActivateTargetFile(full,loaded.Target,bringToForeground))return;
         if(loaded.Error!=null){if(loaded.Error is FileNotFoundException){ReportFileOpenError(loaded.Error);return;}throw loaded.Error;}
         bool blank=CanReuseUntouchedBlankTab();
         if(!blank&&!openInTabs){var other=new MainWindow();other.SetOpenInTabs(false);other.ApplySynchronousOpen(full,loaded);other.Show();other.EnsureVisibleForeground();return;}
-        if(!blank)CreateTab();ApplySynchronousOpen(full,loaded);
+        if(!blank)CreateTab();
+        if(bringToForeground)EnsureVisibleForeground();
+        ApplySynchronousOpen(full,loaded);
     }
     bool CanReuseUntouchedBlankTab(){
         return path==""&&IsActiveTextEmpty&&!HasSavedBaseline&&!recoveredDocument&&!HasUnsavedEdits&&!History.CanUndo&&!History.CanRedo;

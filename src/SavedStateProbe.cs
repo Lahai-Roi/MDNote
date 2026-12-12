@@ -74,6 +74,10 @@ internal static class SavedStateProbe {
             Step("r54-dialog-queue-and-cross-window");CaseR54DialogQueueAndCrossWindowWake(outRoot);
             Step("r54-recovery-rewaits-in-loop");CaseR54RecoveryRewaitsBetweenRetries(outRoot);
             Step("r55-reservation-dialog-link");CaseR55ReservationDialogAndLinkHandoff(outRoot);
+            Step("close-startup-inbox");CaseCloseStartupInbox(outRoot);
+            Step("session-path-ownership");CaseSessionPathOwnership(outRoot);
+            Step("restored-session-cleanup");CaseRestoredSessionCleanup(outRoot);
+            Step("second-save-prompt");CaseSecondSavePrompt();
             Step("done");
         }catch(Exception ex){
             failed++;
@@ -3064,6 +3068,150 @@ internal static class SavedStateProbe {
             SafeClose(wB);
             SafeClose(wA);
         }
+    }
+
+    static void CaseCloseStartupInbox(string outRoot){
+        string file=Path.Combine(outRoot,"startup-inbox.md");
+        File.WriteAllText(file,"accepted before close",new UTF8Encoding(false));
+        var app=Application.Current;
+        var oldActive=DocumentActivation.ActiveWindow;
+        bool oldPending=DocumentActivation.StartupPending,oldOfferShown=recoveryOfferShown;
+        MainWindow window=null,forwarded=null;
+        try{
+            recoveryOfferShown=true;
+            window=OpenR15RecoveryWindow();
+            DocumentActivation.ActiveWindow=window;
+            DocumentActivation.WithTestInbox(delegate(Func<string[],bool> enqueue){
+                bool blocked=false;
+                System.ComponentModel.CancelEventHandler cancel=delegate(object sender,System.ComponentModel.CancelEventArgs e){
+                    blocked=!enqueue(new[]{file});
+                    e.Cancel=true;
+                };
+                window.Closing+=cancel;
+                bool closed;
+                try{closed=window.CloseWithApproval();}finally{window.Closing-=cancel;}
+                bool accepted=enqueue(new[]{file});
+                Assert("close.cancelRestoresApprovalAndInbox",blocked&&!closed&&!window.closeApproved&&window.CanTakeForwardedFile&&accepted,
+                    "blocked while closing="+blocked+" closed="+closed+" accepted after veto="+accepted);
+                DocumentActivation.StartupPending=true;
+                bool finished=window.CloseWithApproval();
+                forwarded=WindowWithFile(app,file);
+                Assert("close.startupFlushDeliversAcceptedFile",finished&&!DocumentActivation.StartupPending&&forwarded!=null&&forwarded!=window&&forwarded.text=="accepted before close",
+                    "closed="+finished+" forwarded="+(forwarded!=null));
+            });
+        }finally{
+            if(window!=null&&!window.placementClosed)SafeClose(window);
+            SafeClose(forwarded);
+            DocumentActivation.ActiveWindow=oldActive;
+            DocumentActivation.StartupPending=oldPending;
+            recoveryOfferShown=oldOfferShown;
+        }
+    }
+
+    static void CaseSessionPathOwnership(string outRoot){
+        string dir=Path.Combine(outRoot,"ownership-"+Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        string current=Path.Combine(dir,"current.md"),declined=Path.Combine(dir,"declined.md"),tie=Path.Combine(dir,"tie.md");
+        File.WriteAllText(current,"latest disk text",new UTF8Encoding(false));
+        File.WriteAllText(declined,"encoding changed",new UTF8Encoding(true));
+        var oldDialog=ExternalChangeDialog;
+        string[] oldLaunch=pendingLaunchFiles;
+        MainWindow window=null;
+        try{
+            pendingLaunchFiles=null;
+            window=OpenR15RecoveryWindow();
+            DateTime earlier=new DateTime(1,DateTimeKind.Utc),later=earlier.AddTicks(1);
+            var records=new List<RecoveryRecord>();
+            foreach(string file in new[]{current,declined,tie}){
+                records.Add(new RecoveryRecord {SessionIndex=records.Count,OriginalPath=file,Name=Path.GetFileName(file),CodePage=65001,
+                    Newline="\n",Updated=earlier,LoadedText="draft "+Path.GetFileName(file)});
+            }
+            var latest=new RecoveryRecord {SessionIndex=3,OriginalPath=current,Clean=true,Updated=later};
+            ReadSessionFile(latest,null);records.Add(latest);
+            var conflict=new RecoveryRecord {SessionIndex=4,OriginalPath=declined,Clean=true,Updated=later,ExplicitCodePage=1200};
+            ReadSessionFile(conflict,1200);records.Add(conflict);
+            records.Add(new RecoveryRecord {SessionIndex=5,OriginalPath=tie,Name="tie.md",CodePage=65001,Newline="\n",Updated=earlier,LoadedText="other tied draft"});
+            records.Add(new RecoveryRecord {SessionIndex=6,OriginalPath=current.ToUpperInvariant(),Clean=true,EncodingConflict=true,ExplicitCodePage=1200,Updated=earlier});
+            int prompts=0;
+            ExternalChangeDialog=delegate(string kind,string file){if(kind=="encoding-conflict")prompts++;return false;};
+            var restore=window.RestoreSessionRecords(records,window.sessionPreferenceRevision);
+            if(!restore.IsCompleted)throw new InvalidOperationException("Declined encoding reload must not schedule another read");
+            restore.GetAwaiter().GetResult();
+            var tabs=window.documents;
+            Assert("session.latestCleanOwnsPath",tabs.Exists(delegate(DocumentTab t){return t.Path==current&&!t.Recovered&&t.Source.Document.Text=="latest disk text";})
+                &&tabs.Exists(delegate(DocumentTab t){return t.Path==""&&t.RecoveryOriginalPath==current&&t.Source.Document.Text=="draft current.md";}),
+                "tabs="+tabs.Count);
+            Assert("session.declinedWinnerReleasesPath",prompts==1&&conflict.LoadFailed&&tabs.Exists(delegate(DocumentTab t){return t.Path==declined&&t.Recovered&&t.Source.Document.Text=="draft declined.md";}),
+                "encoding prompts="+prompts);
+            Assert("session.tiedDraftsBothDetached",!window.ContainsFile(tie)&&tabs.FindAll(delegate(DocumentTab t){return t.Path==""&&t.RecoveryOriginalPath==tie&&t.Recovered;}).Count==2,
+                "ambiguous drafts must not own the file");
+        }finally{ExternalChangeDialog=oldDialog;pendingLaunchFiles=oldLaunch;SafeClose(window);}
+    }
+
+    static void CaseRestoredSessionCleanup(string outRoot){
+        string previousRoot=RecoveryStore.TestRoot;
+        var previousError=RecoveryStore.LastError;
+        MainWindow window=null;
+        try{
+            string dir=Path.Combine(outRoot,"commit-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(dir);
+            RecoveryStore.TestRoot=Path.Combine(dir,"drafts");
+            string file=Path.Combine(dir,"saved.md");
+            File.WriteAllText(file,"disk",new UTF8Encoding(false));
+            var seed=new RecoveryRecord {Name="saved.md",OriginalPath=file,CodePage=65001,Newline="\n",Fingerprint=FileVersion.Read(file)};
+            string group=NewSessionGroupId();
+            if(!RecoveryStore.WriteSession(group,1,0,seed,null,"restored")||!RecoveryStore.WriteSession(group,1,1,seed,null,"stale"))
+                throw new InvalidOperationException("Unable to seed session cleanup",RecoveryStore.LastError);
+            RecoveryStore.ReleaseTestOwner();
+            var sessions=RecoveryStore.ReadSessions();
+            var first=sessions[0];ReadSessionRecord(first);
+            window=OpenR15RecoveryWindow();
+            if(!window.RestoreSessionGroup(new List<RecoveryRecord>{first}))throw new InvalidOperationException("Unable to restore draft");
+            var tab=window.activeDocument;
+            bool held=File.Exists(first.File)&&tab.RestoredSessionFile==first.File;
+            window.WriteConvertedToPathAsync(file,new UTF8Encoding(false),false,null,null,null,null,DiskFile.Resolve(file),false,
+                delegate{window.source.Document.Insert(0,"next ");}).GetAwaiter().GetResult();
+            Assert("session.commitRetiresDraftWithConcurrentEdit",held&&File.ReadAllText(file)=="restored"&&window.HasUnsavedChanges
+                &&window.source.Document.Text=="next restored"&&!File.Exists(first.File)&&tab.RestoredSessionFile==null,
+                "old session retained="+File.Exists(first.File));
+            tab.RestoredSessionFile=sessions[1].File;
+            window.Undo();window.FlushDocumentChanges();
+            bool clean=!window.HasConfirmedUnsavedChanges()&&File.Exists(sessions[1].File);
+            window.CaptureRecoveryDraft(tab,false);
+            Assert("session.undoCleanRetiresUnreplacedDraft",clean&&tab.RestoredSessionFile==null&&!File.Exists(sessions[1].File),
+                "clean before first recovery tick="+clean);
+        }finally{
+            SafeClose(window);RecoveryStore.ReleaseTestOwner();RecoveryStore.TestRoot=previousRoot;RecoveryStore.LastError=previousError;
+        }
+    }
+
+    static void CaseSecondSavePrompt(){
+        var window=OpenR15RecoveryWindow();
+        var answer=new DispatcherTimer(DispatcherPriority.Normal,window.Dispatcher){Interval=TimeSpan.FromMilliseconds(600)};
+        try{
+            window.SetMode(true);window.source.Document.Insert(0,"still dirty");
+            window.queuedSaveChoices.Enqueue(SaveChoice.Save);
+            bool askedAgain=false;
+            answer.Tick+=delegate{
+                answer.Stop();
+                var dialog=saveConfirmationDialog;
+                askedAgain=dialog!=null&&dialog.Owner==window&&window.modalDialogDepth>0;
+                if(dialog!=null)dialog.Close();
+            };
+            var done=new System.Threading.Tasks.TaskCompletionSource<bool>();
+            window.Dispatcher.BeginInvoke(DispatcherPriority.Normal,new Action(async delegate{
+                try{
+                    bool approved=await window.ConfirmDocumentAsync(async delegate{
+                        await System.Windows.Threading.Dispatcher.Yield(DispatcherPriority.Normal);
+                        answer.Start();
+                        return true;
+                    });
+                    await System.Windows.Threading.Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                    done.TrySetResult(!approved&&askedAgain);
+                }catch(Exception error){done.TrySetException(error);}
+            }));
+            bool completed=window.WaitForSaveTask(done.Task,250);
+            Assert("save.secondPromptExcludesModalTime",completed&&window.HasUnsavedChanges,"second prompt reached="+askedAgain+" returned before timeout="+completed);
+        }finally{answer.Stop();SafeClose(window);}
     }
 
     static bool BytesEqual(byte[] a,byte[] b){

@@ -56,14 +56,14 @@ public partial class MainWindow {
         int offset;
         if(!editor.BodyOffsetAt(local,out offset))return false;
         bodyMenuPressAt=offset;
-        if(editor.ImeBusy||editor.ImeCompositionActive()){
+        if(editor.OwnsActiveComposition){
             var pressDocument=editor.Document;
             int pressCaret=Math.Max(0,Math.Min(editor.CaretIndex,pressDocument.TextLength));
             bodyMenuPressDocument=pressDocument;
             bodyMenuPressAnchor=pressDocument.CreateAnchor(Math.Max(0,Math.Min(offset,pressDocument.TextLength)));
             bodyMenuPressAnchor.MovementType=offset<pressCaret?AnchorMovementType.BeforeInsertion:AnchorMovementType.AfterInsertion;
         }
-        if(editor.ImeBusy||editor.ImeCompositionActive()){
+        if(editor.OwnsActiveComposition){
             bool keep=BodySelectionContains(local);
             bodyMenuPressDrawn=!keep&&BodyDrawnBlockAt(local);
             DeferBodyPress(editor,offset,keep,bodyMenuPressDrawn);
@@ -143,7 +143,7 @@ public partial class MainWindow {
         var math=element as MathElement;
         if(math!=null)return math.Display;
         var toc=element as MarkdownLivePreview.TocElement;
-        return toc!=null&&toc.DocumentLength>0;
+        return toc!=null&&toc.WholeLine;
     }
     void BodyMenuOpening(object sender,ContextMenuEventArgs e){
         var area=source==null?null:source.TextArea;

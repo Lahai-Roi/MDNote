@@ -42,7 +42,8 @@ public partial class MainWindow : Window {
     double fontSize=16;
     string family=ViewPreferences.DefaultFamily(null);
     Color? customColor;
-    bool PlainText {get{return textMode??String.Equals(System.IO.Path.GetExtension(path),".txt",StringComparison.OrdinalIgnoreCase);}}
+    internal static bool IsPlainTextMode(bool? mode,string filePath){return mode.HasValue?mode.Value:String.Equals(System.IO.Path.GetExtension(filePath),".txt",StringComparison.OrdinalIgnoreCase);}
+    bool PlainText {get{return IsPlainTextMode(textMode,path);}}
     bool CodeMode {get{return true;}}
 
     public MainWindow(){
@@ -51,7 +52,7 @@ public partial class MainWindow : Window {
         LoadPreferences();RestoreWindowPlacement();SetupWindowPlacement();Resources.MergedDictionaries.Add(Ui.Styles());Theme();
         // A Windows image without working imaging codecs opens without the window icon rather than not at all.
         try{using(var stream=typeof(MainWindow).Assembly.GetManifestResourceStream("MDNote.ico")){if(stream!=null){var decoder=new IconBitmapDecoder(stream,BitmapCreateOptions.PreservePixelFormat,BitmapCacheOption.OnLoad);BitmapFrame largest=null;foreach(var frame in decoder.Frames)if(largest==null||frame.PixelWidth>largest.PixelWidth)largest=frame;Icon=largest;}}}catch(Exception){}
-        Content=root;Activated+=delegate{DocumentActivation.ActiveWindow=this;UpdateUndoRedoTools();Ui.ReapplyIconTheme(dark,this);CheckExternalChanges();};Closed+=delegate{if(DocumentActivation.ActiveWindow==this)DocumentActivation.ActiveWindow=null;frontMatterCacheDoc=null;frontMatterCacheWatchEnd=-1;};
+        Content=root;Activated+=delegate{DocumentActivation.ActiveWindow=this;UpdateUndoRedoTools();Ui.ReapplyIconTheme(dark,this);CheckExternalChanges();};Closed+=delegate{CloseRibbonPopups();if(DocumentActivation.ActiveWindow==this)DocumentActivation.ActiveWindow=null;frontMatterCacheDoc=null;frontMatterCacheWatchEnd=-1;};
         IsKeyboardFocusWithinChanged+=delegate{if(!loading)UpdateUndoRedoTools();};
         var top=new DockPanel {LastChildFill=true,Margin=new Thickness(7,0,7,0)};
         var topGrid=new Grid();Ui.SlimHorizontal(top,topGrid);var topHost=new Border {Child=topGrid,MinHeight=36,BorderThickness=new Thickness(0,0,0,1)};topHost.SetResourceReference(Border.BackgroundProperty,"Ribbon");topHost.SetResourceReference(Border.BorderBrushProperty,"Line");DockPanel.SetDock(topHost,Dock.Top);root.Children.Add(topHost);
@@ -96,7 +97,7 @@ public partial class MainWindow : Window {
         area.SetResourceReference(Grid.BackgroundProperty,"Canvas");root.Children.Add(new AdornerDecorator {Child=area,UseLayoutRounding=true,SnapsToDevicePixels=true});
         SetupSurfaces();surfacesReady=true;SetupInteractionLayout();SetupRecovery(file);SetupAutoUpdateCheck();
         ExecutedRoutedEventHandler previewExecuted=delegate(object sender,ExecutedRoutedEventArgs args){if(source!=null&&source.IsKeyboardFocusWithin&&(args.Command==ApplicationCommands.Undo||args.Command==ApplicationCommands.Redo)){RestoreEditorHistory(args.Command==ApplicationCommands.Redo);args.Handled=true;}else if(source!=null&&(Object.ReferenceEquals(args.Source,source.TextArea)||source.IsKeyboardFocusWithin)&&(args.Command==EditingCommands.MoveDownByPage||args.Command==EditingCommands.MoveUpByPage)){QueueCaretRowVisible();}};CanExecuteRoutedEventHandler previewCanExecute=delegate(object sender,CanExecuteRoutedEventArgs args){if(source!=null&&source.IsKeyboardFocusWithin&&(args.Command==ApplicationCommands.Undo||args.Command==ApplicationCommands.Redo)){args.CanExecute=editing&&(args.Command==ApplicationCommands.Undo?History.CanUndo:History.CanRedo);args.Handled=true;}};CommandManager.AddPreviewExecutedHandler(this,previewExecuted);CommandManager.AddPreviewCanExecuteHandler(this,previewCanExecute);Closed+=delegate{CommandManager.RemovePreviewExecutedHandler(this,previewExecuted);CommandManager.RemovePreviewCanExecuteHandler(this,previewCanExecute);};PreviewMouseDown+=PreviewCommitComposition;PreviewKeyDown+=Keys;PreviewKeyDown+=MenuKeyCommitComposition;PreviewMouseWheel+=delegate(object s,MouseWheelEventArgs e){if((Keyboard.Modifiers&ModifierKeys.Control)!=0){Zoom(e.Delta>0?1:-1);e.Handled=true;}};
-        SetupCompositionDeactivation();StateChanged+=delegate{if(WindowState!=WindowState.Minimized){if(!readingImmersion&&!changingImmersionBounds)lastRestorableState=WindowState;}else CommitCompositionBeforeDeactivation();};Deactivated+=delegate{CommitCompositionBeforeDeactivation();};SizeChanged+=delegate{ApplyPageInsets();};Closing+=OnWindowClosing;SetupSaveDialogActivation();SetupMinimizedClosePriority();AllowDrop=true;
+        SetupCompositionDeactivation();StateChanged+=delegate{if(WindowState!=WindowState.Minimized){if(!readingImmersion&&!changingImmersionBounds)lastRestorableState=WindowState;}else CommitCompositionBeforeDeactivation();};Deactivated+=delegate{CommitCompositionBeforeDeactivation();CloseRibbonPopups();};SizeChanged+=delegate{CloseRibbonPopups();ApplyPageInsets();ApplyOutlinePanelWidth();};LocationChanged+=delegate{CloseRibbonPopups();};ribbonHost.IsVisibleChanged+=delegate(object ribbonSender,System.Windows.DependencyPropertyChangedEventArgs ribbonArgs){if(!(bool)ribbonArgs.NewValue)CloseRibbonPopups();};Closing+=OnWindowClosing;SetupSaveDialogActivation();SetupMinimizedClosePriority();AllowDrop=true;
         PreviewDragOver+=delegate(object s,DragEventArgs e){bool fileDrop;try{fileDrop=e.Data.GetDataPresent(DataFormats.FileDrop);}catch(Exception){fileDrop=false;}if(fileDrop){e.Effects=DragDropEffects.Copy;e.Handled=true;}};
         Drop+=delegate(object s,DragEventArgs e){
             if(source!=null)source.NoteInactiveImeFocus();
@@ -109,12 +110,12 @@ public partial class MainWindow : Window {
         };
         SetupSourceOutline();Theme();SetMode(true);SetupShortcutMenu();BuildTextModeMenu(edit);BuildTextQuickButton();BuildStatusControls();BuildLanguages(menu,help);SetupShortcutPresentation();Ui.ToolbarText(topHost);if(ImeTrace.Enabled){AttachImeMenuTrace(menu,"menu");PreviewTextInput+=delegate(object traceSender,System.Windows.Input.TextCompositionEventArgs traceArgs){ImeTrace.Write("window TextInput text="+SourceEditor.TraceText(traceArgs.Text)+" handled="+traceArgs.Handled+" focus="+FocusName());};}
         // WPF routes late IME TextInput to the focused menu item instead of the composing TextArea.
-        PreviewTextInput+=delegate(object lateSender,System.Windows.Input.TextCompositionEventArgs lateArgs){if(!lateArgs.Handled&&source!=null&&source.Visibility==Visibility.Visible&&source.AcceptLateImeCommit(lateArgs.Text))lateArgs.Handled=true;};
+        PreviewTextInput+=delegate(object lateSender,System.Windows.Input.TextCompositionEventArgs lateArgs){if(!lateArgs.Handled&&source!=null&&source.Visibility==Visibility.Visible&&!SourceEditor.IsInOtherTextInput(lateArgs.OriginalSource as DependencyObject,source.TextArea)&&source.AcceptLateImeCommit(lateArgs.Text))lateArgs.Handled=true;};
     }
     internal const double EditorScrollInset=4;
     void SetupSurfaces(){
         /* WPF Auto hinting can switch to Animated during motion and change glyph weight. */TextOptions.SetTextFormattingMode(source,TextFormattingMode.Display);TextOptions.SetTextRenderingMode(source,TextRenderingMode.ClearType);TextOptions.SetTextHintingMode(source,TextHintingMode.Fixed);RenderOptions.SetClearTypeHint(source,ClearTypeHint.Enabled);area.UseLayoutRounding=true;area.SnapsToDevicePixels=true;
-        source.AcceptsReturn=true;source.AcceptsTab=true;source.FontFamily=new FontFamily("Consolas, Malgun Gothic");source.FontSize=15;source.BorderThickness=new Thickness(0,EditorScrollInset,0,EditorScrollInset);source.Padding=new Thickness(8,0,16,0);source.Loaded+=delegate(object sender,RoutedEventArgs args){ApplySourceInset((SourceEditor)sender);};source.TextArea.PreviewKeyDown+=SourceStructuralKeys;source.TextArea.PreviewKeyDown+=SourceFixedShortcutKeys;HookBodyMenu(source.TextArea);HookSourceCut(source.TextArea);DataObject.AddCopyingHandler(source.TextArea,SourceCopying);DataObject.AddSettingDataHandler(source.TextArea,SourceSettingData);source.TextArea.PreviewDrop+=SourcePreviewDrop;source.TextArea.TextEntering+=SourceTextEntering;source.TextArea.TextEntering+=SourceNewlineEntering;source.AddHandler(ScrollViewer.ScrollChangedEvent,new ScrollChangedEventHandler(delegate(object sender,ScrollChangedEventArgs args){var editor=(SourceEditor)sender;if(!SourceInsetGeometryReady(editor)){insetRecheckSpent=false;QueueSourceInsetRecheck(editor);return;}if(args.VerticalChange!=0&&Math.Abs(args.VerticalChange+args.ViewportHeightChange)<=0.5&&Math.Abs(args.ViewportHeightChange)<=24.5){QueueSourceInsetRecheck(editor);return;}insetRecheckSpent=false;ApplySourceInset(editor);FollowDocumentEnd(editor,args);}));source.VerticalScrollBarVisibility=ScrollBarVisibility.Auto;
+        source.AcceptsReturn=true;source.AcceptsTab=true;source.FontFamily=new FontFamily("Consolas, Malgun Gothic");source.FontSize=15;source.BorderThickness=new Thickness(0,EditorScrollInset,0,EditorScrollInset);source.Padding=new Thickness(8,0,16,0);source.Loaded+=delegate(object sender,RoutedEventArgs args){ApplySourceInset((SourceEditor)sender);};source.TextArea.PreviewKeyDown+=SourceStructuralKeys;source.TextArea.PreviewKeyDown+=SourceFixedShortcutKeys;HookBodyMenu(source.TextArea);HookSourceCut(source.TextArea);DataObject.AddCopyingHandler(source.TextArea,SourceCopyToClipboard);DataObject.AddSettingDataHandler(source.TextArea,SourceSettingData);source.TextArea.PreviewDrop+=SourcePreviewDrop;source.TextArea.TextEntering+=SourceTextEntering;source.TextArea.TextEntering+=SourceNewlineEntering;source.AddHandler(ScrollViewer.ScrollChangedEvent,new ScrollChangedEventHandler(delegate(object sender,ScrollChangedEventArgs args){var editor=(SourceEditor)sender;if(!SourceInsetGeometryReady(editor)){insetRecheckSpent=false;QueueSourceInsetRecheck(editor);return;}if(args.VerticalChange!=0&&Math.Abs(args.VerticalChange+args.ViewportHeightChange)<=0.5&&Math.Abs(args.ViewportHeightChange)<=24.5){QueueSourceInsetRecheck(editor);return;}insetRecheckSpent=false;ApplySourceInset(editor);FollowDocumentEnd(editor,args);}));source.VerticalScrollBarVisibility=ScrollBarVisibility.Auto;
         area.Children.Add(source);source.IsVisibleChanged+=delegate(object shownSender,System.Windows.DependencyPropertyChangedEventArgs shownArgs){if(shownArgs.NewValue is bool&&(bool)shownArgs.NewValue&&Object.ReferenceEquals(shownSender,source))SurfaceShown();};source.PreviewMouseWheel+=FastScroll;
         var sourceSurface=source;source.TextArea.Caret.PositionChanged+=delegate{if(!loading&&Object.ReferenceEquals(sourceSurface,source)){caretClearanceTries=0;QueueCaretClearance();}};source.ContentDelta+=delegate(object sender,ICSharpCode.AvalonEdit.Document.DocumentChangeEventArgs change){if(Object.ReferenceEquals(sourceSurface,source)&&frontMatterCacheWatchEnd>=0&&change.Offset<=frontMatterCacheWatchEnd)frontMatterCacheWatchEnd=-1;if(LineStructureChanged(change,sourceSurface.Document.TextLength))QueueCaretRowVisible();if(!loading&&CodeMode&&Object.ReferenceEquals(sourceSurface,source)){History.RecordDelta(change.Offset,change.RemovedText.Text,change.InsertedText.Text);sourceSnapshotDirty=true;if(!sourceOutlineDirty&&!PlainText)sourceOutlineDirty=OutlineMayChange(source.Document,change);}};source.TextChanged+=delegate{if(!loading&&CodeMode&&Object.ReferenceEquals(sourceSurface,source)){UpdateTitle();if(sourceOutlineDirty)RefreshOutlineAfterEdit(true);}};source.SelectionChanged+=delegate{if(!loading){RefreshSearch();RefreshCaretStatusSoon();if(LiveFormat)UpdateTools();}};EventHandler sourceLayout=delegate{if(Object.ReferenceEquals(sourceSurface,source)){if(!Object.ReferenceEquals(insetSurface,source)||!Object.ReferenceEquals(insetDocument,source.Document)){insetSurface=source;insetDocument=source.Document;insetBucket=-1;insetRecheckPending=false;insetRecheckSpent=false;}textGutter.InvalidateIfChanged();double dpiKey=VisualTreeHelper.GetDpi(this).PixelsPerDip;int bucket=(source.Document.LineCount>99999?2:0)+(textGutter.Visibility==Visibility.Visible?1:0);if(bucket!=insetBucket||dpiKey!=insetDpi){insetBucket=bucket;insetDpi=dpiKey;ApplyPageInsets();}}};source.LayoutUpdated+=sourceLayout;if(activeDocument!=null)activeDocument.SourceLayout=sourceLayout;source.DocumentChanged+=delegate{if(Object.ReferenceEquals(sourceSurface,source)){pendingViewSettings=null;frontMatterCacheWatchEnd=-1;if(!Object.ReferenceEquals(insetDocument,source.Document)){insetDocument=source.Document;insetBucket=-1;}}};
         source.TextArea.Caret.PositionChanged+=delegate{if(!loading&&Object.ReferenceEquals(sourceSurface,source))QueueSourceBlockWarmup();};
@@ -125,9 +126,9 @@ public partial class MainWindow : Window {
     void PreviewCommitComposition(object sender,MouseButtonEventArgs e){
         if(ImeTrace.Enabled)ImeTrace.Write("window PreviewMouseDown source="+(e.OriginalSource==null?"null":e.OriginalSource.GetType().Name)+" button="+e.ChangedButton+" handled="+e.Handled+" at="+e.GetPosition(this)+" focus="+FocusName()+" capture="+MenuCaptureName());
         if(source==null||source.Visibility!=Visibility.Visible||(e.ChangedButton!=MouseButton.Left&&!(e.ChangedButton==MouseButton.Right&&PressOnBody(e))))return;
-        bool busy=source.ImeBusy,active=source.ImeCompositionActive();
-        if(ImeTrace.Enabled&&(busy||active))ImeTrace.Write("window preview commit busy="+busy+" active="+active+" caret="+source.CaretIndex+" focus="+FocusName());
-        if(!busy&&!active)return;
+        bool busy=source.ImeBusy,owns=source.OwnsActiveComposition;
+        if(ImeTrace.Enabled&&(busy||owns))ImeTrace.Write("window preview commit busy="+busy+" owns="+owns+" caret="+source.CaretIndex+" focus="+FocusName());
+        if(!owns)return;
         mouseDownCompositionCommitted=true;mouseDownCommitCaret=source.CaretIndex;
         source.BeginCompositionCommit();
     }
@@ -433,8 +434,18 @@ public partial class MainWindow : Window {
         LayoutMode();if(editing)source.Focus();UpdateTitle();
         if(!applyingLoadedFile){RestoreView(bookmark);if(keepCaret)QueueKeepCaretLineVisible();}else MeasureFileOpen("set-mode-done");
     }
-    void LayoutMode(){if(fileOpenClosed||source==null){UpdateGutter();UpdateLivePreview();return;}editButton.ToolTip=EditToggleTip();preview.ToolTip=SourceToggleTip();UpdateTextModeMenu();UpdateGutter();UpdateOutlineMode();source.IsReadOnly=!editing||documentOperationBusy;source.TableRectangleGuard=!PlainText;preview.IsEnabled=!PlainText;source.Visibility=Visibility.Visible;foreach(UIElement c in formatControls)c.IsEnabled=LiveFormat;UpdateCodeAvailability();UpdateTableTools();ribbonHost.Visibility=editing&&!PlainText?Visibility.Visible:Visibility.Collapsed;HideImmersionChrome();UpdateLivePreview();ApplyPageInsets();RefreshReplaceButtonState();newlineToggle.IsEnabled=NewlineToggleAvailable;UpdateUnderlineTool();UpdateUndoRedoTools();}
-    async void Toggle(){if(DocumentActionBlocked)return;if(imeComposing||StoreGuardLive()){/* RunAfterComposition invokes its callback synchronously when the source is idle, even if another control is composing. */if(source.ImeBusy){source.RunAfterComposition(delegate{Toggle();});return;}SourceEditor.CompleteWindowComposition(source.TextArea);Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input,new Action(delegate{if(!imeComposing&&!StoreGuardLive())Toggle();}));return;}if(!editing){SetMode(true);if(!editing)return;}else if(!HasConfirmedUnsavedChanges())SetMode(false);else{var tab=activeDocument;var doc=source==null?null:source.Document;var choice=AskSave();if(!Object.ReferenceEquals(tab,activeDocument)||(doc!=null&&(source==null||!Object.ReferenceEquals(doc,source.Document))))return;await ApplyEditExitAsync(choice);}}
+    void LayoutMode(){if(fileOpenClosed||source==null){UpdateGutter();UpdateLivePreview();return;}editButton.ToolTip=EditToggleTip();preview.ToolTip=SourceToggleTip();UpdateTextModeMenu();UpdateGutter();UpdateOutlineMode();source.IsReadOnly=!editing||documentOperationBusy;source.TableRectangleGuard=!PlainText;preview.IsEnabled=!PlainText;source.Visibility=Visibility.Visible;foreach(UIElement c in formatControls)c.IsEnabled=LiveFormat;UpdateCodeAvailability();UpdateTableTools();ribbonHost.Visibility=editing&&!PlainText?Visibility.Visible:Visibility.Collapsed;if(!LiveFormat||ribbonHost.Visibility!=Visibility.Visible)CloseRibbonPopups();HideImmersionChrome();UpdateLivePreview();ApplyPageInsets();RefreshReplaceButtonState();newlineToggle.IsEnabled=NewlineToggleAvailable;UpdateUnderlineTool();UpdateUndoRedoTools();}
+    async void Toggle(){
+        if(DocumentActionBlocked)return;
+        if(imeComposing||StoreGuardLive()){
+            /* RunAfterComposition invokes its callback synchronously when the source is idle, even if another control is composing. */
+            if(source.ImeBusy){source.RunAfterComposition(GuardActiveSurface(Toggle));return;}
+            Action resume=GuardActiveSurface(delegate{if(!imeComposing&&!StoreGuardLive())Toggle();});
+            SourceEditor.CompleteWindowComposition(source.TextArea);
+            Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input,resume);return;
+        }
+        if(!editing){SetMode(true);if(!editing)return;}else if(!HasConfirmedUnsavedChanges())SetMode(false);else{var tab=activeDocument;var doc=source==null?null:source.Document;var choice=AskSave();if(!Object.ReferenceEquals(tab,activeDocument)||(doc!=null&&(source==null||!Object.ReferenceEquals(doc,source.Document))))return;await ApplyEditExitAsync(choice);}
+    }
     bool DiscardEditExitChanges(){
         if(savedBaseline!=null&&(savedBaseline.Snapshot==null||source==null||source.Document==null)){
             ShowStatusNotice(T("마지막 저장 상태를 복원할 수 없어 편집 상태를 유지합니다."));
@@ -701,8 +712,8 @@ public partial class MainWindow : Window {
 #endif
         SaveChoice choice=SaveChoice.Cancel;
         var dialog=BuildSaveDialog(documentName==null?DocumentPromptName(null):documentName,delegate(SaveChoice value){choice=value;},minimized);
-        return RunModalDialog(delegate{
-            if(!minimized){dialog.Loaded+=delegate{dialog.Activate();SetForegroundWindow(new System.Windows.Interop.WindowInteropHelper(dialog).Handle);};ShowSaveConfirmation(dialog);return choice;}
+        if(!minimized)return RunModalDialog(delegate{dialog.Loaded+=delegate{dialog.Activate();SetForegroundWindow(new System.Windows.Interop.WindowInteropHelper(dialog).Handle);};ShowSaveConfirmation(dialog);return choice;});
+        return RunOwnerlessModalDialog(delegate{
             Rect restore=RestoreBounds;Rect work=UsablePlacement(restore)?WorkAreaFor(restore):SystemParameters.WorkArea;
             if(!(work.Width>0)||!(work.Height>0))work=new Rect(0,0,SystemParameters.PrimaryScreenWidth,SystemParameters.PrimaryScreenHeight);
             var content=(FrameworkElement)dialog.Content;content.Measure(new Size(480,double.PositiveInfinity));
@@ -739,7 +750,6 @@ public partial class MainWindow : Window {
                     if(answer==SaveChoice.Discard)continue;
                     if(!Object.ReferenceEquals(state,activeDocument)){switchingTabs=true;documentTabs.SelectedItem=state.Item;switchingTabs=false;SwitchTab(state);}
                     if(!Object.ReferenceEquals(state,activeDocument)||(expectedDoc!=null&&(source==null||!Object.ReferenceEquals(expectedDoc,source.Document))))return false;
-                    if(WindowState==WindowState.Minimized&&(path==""||FormatMismatch(path,PlainText)))EnsureVisibleForeground();
                     if(!await SaveTaskOnDispatcher(false)){ReportUnreportedSaveFailure();return false;}
                     if(!Object.ReferenceEquals(state,activeDocument)||CompositionOwnsStore())return false;
                     if(HasConfirmedUnsavedChanges()&&!await ConfirmAsync())return false;
@@ -820,7 +830,7 @@ public partial class MainWindow : Window {
         string sourceAssetBase=DocumentAssetBasePath(target);
         bool folderChanged=FolderChangedTo(NormalizedFolder(sourceAssetBase),target.AssetBase);
         var move=PlanPastedImagesForSave(target,sourceAssetBase);
-        bool committed=false,saved=false,stale=false;
+        bool committed=false,published=false,saved=false,stale=false;
         System.Runtime.ExceptionServices.ExceptionDispatchInfo failure=null;
         try{
             if(move!=null){
@@ -837,12 +847,16 @@ public partial class MainWindow : Window {
                     if(choose||move!=null||folderChanged)RefreshLiveDocumentPath();
                 },reservation,move!=null&&move.Edits.Count>0);
             }
-        }catch(Exception error){failure=System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error);}
+        }catch(Exception error){
+            var conflict=error as SaveConflictException;
+            published=conflict!=null&&conflict.Published;
+            failure=System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error);
+        }
         try{
             if(!committed&&move!=null){
                 try{RestorePastedImageLinksAfterFailedSave(move);}
                 catch(Exception error){if(failure==null)failure=System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error);}
-                await System.Threading.Tasks.Task.Run(delegate{DiscardPastedImageCopies(move);});
+                if(!published)await System.Threading.Tasks.Task.Run(delegate{DiscardPastedImageCopies(move);});
             }
             if(failure!=null)failure.Throw();
             if(stale)return InterruptSaveAttempt();
@@ -881,7 +895,7 @@ public partial class MainWindow : Window {
         var saveDoc=saveEditor==null?null:saveEditor.Document;
         bool saveEditing=editing,savePlain=PlainText;string savePath=path,saveNewline=documentNewline;
         Func<bool> sameDocument=delegate{return !fileOpenClosed&&!placementClosed&&Object.ReferenceEquals(saveTab,activeDocument)&&Object.ReferenceEquals(saveEditor,source)&&Object.ReferenceEquals(saveDoc,source==null?null:source.Document);};
-        if(choose&&source!=null&&source.ImeBusy){
+        if(source!=null&&source.ImeBusy){
             saveWaitingForIme=true;
             try{
                 var ready=new System.Threading.Tasks.TaskCompletionSource<bool>();
@@ -900,7 +914,7 @@ public partial class MainWindow : Window {
         DiskFile.Target retryTarget;
         try{
             Encoding encoding=documentEncoding;
-            bool exportHtml=false;
+            bool exportHtml=false,destinationConsent=false;
             string destPath=null,destVersion=null;
             DiskFile.Target resolvedTarget=null;
             if(choose){
@@ -937,7 +951,8 @@ public partial class MainWindow : Window {
                 if(!saveCurrent())return InterruptSaveAttempt();
                 if(approvedVer!=null&&resolvedTarget.Matches(approved,approvedTarget)&&!String.Equals(approvedVer,destVersion,StringComparison.Ordinal))
                     throw DiskFile.Changed(destVersion,resolvedTarget);
-                if(OverwriteBaseline(resolvedTarget)==null&&!ConfirmSaveDestination(resolvedTarget,destVersion))return CancelSaveAttempt();
+                destinationConsent=resolvedTarget.Exists&&(!DiskFile.SamePath(resolvedTarget.Name,path)||OverwriteBaseline(resolvedTarget)==null);
+                if(destinationConsent&&!ConfirmSaveDestination(resolvedTarget,destVersion))return CancelSaveAttempt();
                 if(!saveCurrent())return InterruptSaveAttempt();
                 approved=null;approvedVer=null;
                 if(exportHtml){
@@ -957,7 +972,11 @@ public partial class MainWindow : Window {
             if(!choose||overwriteBaseline!=null){
                 DiskStamp overwriteObserved=overwriteBaseline==null?null:await RunSaveDiskCheckAsync(delegate{return ObserveOverwrite(resolvedTarget,overwriteBaseline);});
                 if(!saveCurrent())return InterruptSaveAttempt();
-                if(!ConfirmObservedOverwrite(resolvedTarget,overwriteObserved,out destPath,out destVersion,approved,approvedVer))return CancelSaveAttempt();
+                if(destinationConsent&&overwriteObserved!=null&&destVersion!=overwriteObserved.Fingerprint)
+                    throw DiskFile.Changed(overwriteObserved.Fingerprint,resolvedTarget);
+                string observedPath,observedVersion;
+                if(!ConfirmObservedOverwrite(resolvedTarget,overwriteObserved,out observedPath,out observedVersion,approved,approvedVer))return CancelSaveAttempt();
+                if(!destinationConsent){destPath=observedPath;destVersion=observedVersion;}
                 if(!saveCurrent())return InterruptSaveAttempt();
             }
             await RunSaveDiskCheckAsync(delegate{resolvedTarget.VerifyCurrent();return true;});
@@ -972,7 +991,7 @@ public partial class MainWindow : Window {
             if(notice!=null){try{notice(ex.Message);}catch(Exception){}return false;}
 #endif
             if(Program.IsSelfTest)throw;
-            EnsureVisibleForeground();ShowDocumentNotice(ex.Message,"MDNote");return false;
+            ShowDocumentNotice(ex.Message,"MDNote");return false;
         }catch(SaveConflictException ex){
             if(!sameDocument()||(!writeStarted&&!saveCurrent()))return InterruptSaveAttempt();
             var conflictVersionInEditor=saveDoc==null?null:saveDoc.Version;
@@ -983,7 +1002,7 @@ public partial class MainWindow : Window {
 #else
             MessageBoxResult answer=MessageBoxResult.No;
 #endif
-            {EnsureVisibleForeground();answer=ShowDocumentNotice(ex.Message+"\n\n"+T("다른 이름으로 저장하시겠습니까?"),"MDNote",MessageBoxButton.YesNo,MessageBoxImage.Warning,MessageBoxResult.No);}if(answer==MessageBoxResult.Yes){
+            {answer=ShowDocumentNotice(ex.Message+"\n\n"+T("다른 이름으로 저장하시겠습니까?"),"MDNote",MessageBoxButton.YesNo,MessageBoxImage.Warning,MessageBoxResult.No);}if(answer==MessageBoxResult.Yes){
             if(!sameDocument()||editing!=saveEditing||PlainText!=savePlain||path!=savePath||documentNewline!=saveNewline||(saveDoc!=null&&!Object.ReferenceEquals(conflictVersionInEditor,saveDoc.Version)))return InterruptSaveAttempt();
             var observed=ex.ObservedTarget;
             string conflictPath=observed==null?DiskFile.FullNameOrNull(target):observed.Name;
@@ -1044,22 +1063,26 @@ public partial class MainWindow : Window {
         bool focused=EditorOwnsKeyboard();
         if(!focused)return;
         source.RefreshCompositionState("keyboard command");
-        if(!source.ImeBusy&&!source.ImeCompositionActive())return;
+        if(!source.OwnsActiveComposition)return;
         source.BeginCompositionCommit();
+    }
+    Action GuardActiveSurface(Action action){
+        SourceEditor owner=source;
+        DocumentTab expectedTab=activeDocument;
+        int expectedSwitch=tabSwitchGeneration;
+        var expectedDoc=owner.Document;
+        return delegate{
+            if(tabSwitchGeneration!=expectedSwitch||expectedTab==null||!documents.Contains(expectedTab)||
+               !Object.ReferenceEquals(expectedTab,activeDocument)||!Object.ReferenceEquals(owner,source)||
+               !Object.ReferenceEquals(expectedDoc,owner.Document))return;
+            action();
+        };
     }
     // A modal dialog owns the TextInput route, so the editor window cannot intercept a late IME commit once it opens.
     void RunAfterCompositionOrNow(Action action){
         SourceEditor owner=source;
         if(owner!=null&&owner.Visibility==Visibility.Visible&&owner.ImeBusy){
-            DocumentTab expectedTab=activeDocument;
-            int expectedSwitch=tabSwitchGeneration;
-            ICSharpCode.AvalonEdit.Document.TextDocument expectedDoc=owner.Document;
-            owner.RunAfterComposition(delegate{
-                if(tabSwitchGeneration!=expectedSwitch||expectedTab==null||!documents.Contains(expectedTab)||
-                   !Object.ReferenceEquals(expectedTab,activeDocument)||!Object.ReferenceEquals(owner,source)||
-                   (expectedDoc!=null&&!Object.ReferenceEquals(expectedDoc,owner.Document)))return;
-                action();
-            });
+            owner.RunAfterComposition(GuardActiveSurface(action));
             return;
         }
         action();

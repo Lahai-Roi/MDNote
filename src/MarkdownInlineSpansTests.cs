@@ -135,6 +135,9 @@ internal static class MarkdownInlineSpansTests {
         // A selection that runs from one line into the next is rebalanced as one joined line.
         JoinCase(failures, ref cases, "select across lines merges pairs", "m **ab** n", "p **cd** q", 5, 15, "Z", "m **aZd** q", 6);
         JoinCase(failures, ref cases, "select across lines deletes", "m **ab** n", "p **cd** q", 5, 15, "", "m **ad** q", 5);
+        JoinCase(failures, ref cases, "line break only fuses bold runs", "**abc**", "**def**", 7, 7, "", "**abcdef**", 5);
+        JoinCase(failures, ref cases, "joining a word after emphasis repairs the closer", "_abc_", "def", 5, 5, "", "*abc*def", 5);
+        JoinCase(failures, ref cases, "joining before emphasis repairs the opener", "hello", "_world_", 5, 5, "", "hello*world*", 5);
         // Links: tail only, opener only, and the label emptied by a delete.
         SelectCase(failures, ref cases, "select replaces link tail", "m [ab](#x) n", 4, 10, "Z", "m [aZ](#x) n", 5);
         SelectCase(failures, ref cases, "select replaces link opener", "m [ab](#x) n", 2, 3, "Z", "m Z[ab](#x) n", 3);
@@ -194,8 +197,16 @@ internal static class MarkdownInlineSpansTests {
         RepairCase(failures, ref cases, "paste of a space repairs nothing", "m _ab_ n", 2, 2, " ", new int[0]);
         RepairCase(failures, ref cases, "double underscore repairs both runs", "m __ab__ n", 1, 2, "", new int[] { 2, 3, 6, 7 });
         RepairCase(failures, ref cases, "star pair is never rewritten", "m **ab** n", 1, 2, "", new int[0]);
-        Check(failures, ref cases, "rewrite replaces and rewrites",
-            MarkdownInlineSpans.ReplaceWithRepairs("m _ab_ n", 1, 2, "", new List<int>(new int[] { 2, 5 })) == "m*ab* n", null);
+        InsertionRepairCase(failures, ref cases, "punctuation needs tags and caret after suffix", "_(example)_", 11, "s", "<em>(example)</em>s", 19);
+        InsertionRepairCase(failures, ref cases, "nested stars survive Korean suffix", "__*강조*__", 8, "는", "<strong>*강조*</strong>는", 22);
+        InsertionRepairCase(failures, ref cases, "literal underscore cannot consume a closer", "_ab_", 4, "_", "*ab*_", 5);
+        InsertionRepairCase(failures, ref cases, "tags after a new code span do not advance the caret", "__*강조*__", 0, "`x`", "`x`<strong>*강조*</strong>", 3);
+        const string gap = "_(example)_ s";
+        int repairedCaret;
+        var repairs = MarkdownInlineSpans.UnderscoreRepairs(Build(gap), gap, 11, 12, "");
+        string repaired = MarkdownInlineSpans.ReplaceWithRepairs(gap, 11, 12, "", repairs, out repairedCaret);
+        Check(failures, ref cases, "deleting a gap remaps the caret past tags", repaired == "<em>(example)</em>s" && repairedCaret == 18,
+            repaired + " caret=" + repairedCaret);
         double spanPx, spanEm;
         bool spacedPt = InlineHtml.TryFontSize("font-size:12 pt;", out spanPx, out spanEm) && Math.Abs(spanPx - 16) < 0.01 && spanEm == 0;
         bool leadingDot = InlineHtml.TryFontSize("font-size:.5em;", out spanPx, out spanEm) && spanPx == 0 && Math.Abs(spanEm - 0.5) < 0.0001;
@@ -218,16 +229,23 @@ internal static class MarkdownInlineSpansTests {
 
     static void RepairCase(List<string> failures, ref int cases, string name, string text, int start, int end,
         string inserted, int[] expected) {
-        List<int> got = MarkdownInlineSpans.UnderscoreRepairs(Build(text), text, start, end, inserted);
-        bool ok = got.Count == expected.Length;
-        for (int i = 0; ok && i < expected.Length; i++) ok = got[i] == expected[i];
-        string detail = null;
-        if (!ok) {
-            var shown = new StringBuilder();
-            for (int i = 0; i < got.Count; i++) shown.Append(i == 0 ? "" : ",").Append(got[i].ToString(CultureInfo.InvariantCulture));
-            detail = "got [" + shown + "] expected " + expected.Length.ToString(CultureInfo.InvariantCulture) + " offsets";
-        }
-        Check(failures, ref cases, name, ok, detail);
+        var fixes = MarkdownInlineSpans.UnderscoreRepairs(Build(text), text, start, end, inserted);
+        var target = new StringBuilder(text);
+        foreach (int offset in expected) target[offset] = '*';
+        target.Remove(start, end - start).Insert(start, inserted);
+        int caret;
+        string got = MarkdownInlineSpans.ReplaceWithRepairs(text, start, end, inserted, fixes, out caret);
+        Check(failures, ref cases, name, got == target.ToString() && caret == start + inserted.Length,
+            "got " + Describe(got) + " caret=" + caret + " expected " + target);
+    }
+
+    static void InsertionRepairCase(List<string> failures, ref int cases, string name, string text, int at, string inserted, string expected, int expectedCaret) {
+        var plan = MarkdownInlineSpans.PlanUnderscoreInsertion(Build(text), text, at, inserted);
+        if (plan == null) { Check(failures, ref cases, name, false, "no repair"); return; }
+        var edit = plan.Edits[0];
+        string got = text.Remove(edit.Offset, edit.Length).Insert(edit.Offset, edit.Text);
+        Check(failures, ref cases, name, got == expected && plan.SelectionStart == expectedCaret,
+            "got " + Describe(got) + " caret=" + plan.SelectionStart);
     }
 
     static void RunBuildCases(List<string> failures, ref int cases) {
@@ -408,7 +426,7 @@ internal static class MarkdownInlineSpansTests {
         int start, int end, string inserted, string expected, int expectedCaret) {
         List<MarkdownInlineSpans.Span> joined = MarkdownInlineSpans.Join(Build(first), Build(last), first.Length);
         int caret;
-        string result = MarkdownInlineSpans.Rebalance(joined, first + last, start, end, inserted, out caret);
+        string result = MarkdownInlineSpans.Rebalance(joined, first + last, start, end, inserted, out caret, end == first.Length);
         bool ok = result == expected && caret == expectedCaret;
         string detail = ok ? null : "got " + Describe(result) + " caret " + caret.ToString(CultureInfo.InvariantCulture) +
             " expected " + Describe(expected) + " caret " + expectedCaret.ToString(CultureInfo.InvariantCulture);

@@ -1053,7 +1053,13 @@ internal sealed class HtmlTableModel {
                 if (colon <= 0) continue;
                 string key = part.Substring(0, colon).Trim();
                 if (!string.Equals(key, "text-align", StringComparison.OrdinalIgnoreCase)) continue;
-                string val = System.Text.RegularExpressions.Regex.Replace(part.Substring(colon + 1), @"\s*!\s*important\s*$", "", System.Text.RegularExpressions.RegexOptions.IgnoreCase).Trim();
+                string val = part.Substring(colon + 1).Trim();
+                const string important = "important";
+                if (val.EndsWith(important, StringComparison.OrdinalIgnoreCase)) {
+                    int bang = val.Length - important.Length - 1;
+                    while (bang >= 0 && char.IsWhiteSpace(val[bang])) bang--;
+                    if (bang >= 0 && val[bang] == '!') val = val.Substring(0, bang).TrimEnd();
+                }
                 if (string.Equals(val, "left", StringComparison.OrdinalIgnoreCase)) found = HtmlTableAlign.Left;
                 else if (string.Equals(val, "center", StringComparison.OrdinalIgnoreCase)) found = HtmlTableAlign.Center;
                 else if (string.Equals(val, "right", StringComparison.OrdinalIgnoreCase)) found = HtmlTableAlign.Right;
@@ -1606,8 +1612,10 @@ internal sealed class HtmlTableObjectRun : TextEmbeddedObject {
     public override bool HasFixedSize { get { return false; } }
 
     public override TextEmbeddedObjectMetrics Format(double remainingParagraphWidth) {
-        double view = available == null ? 0 : available();
-        double room = view > 0 ? Math.Min(Math.Max(0, remainingParagraphWidth - 2), view) : Math.Max(0, remainingParagraphWidth - 2);
+        double view = MathRun.FiniteNonNegative(available == null ? 0 : available());
+        double room = view > 0
+            ? MathRun.AvailableRoom(remainingParagraphWidth, view)
+            : remainingParagraphWidth > 2 && !double.IsInfinity(remainingParagraphWidth) ? remainingParagraphWidth - 2 : 0;
         if (room <= 0) room = 600;
         layout = getLayout == null ? null : getLayout(opener, room);
         owner.Layout = layout;
@@ -1650,8 +1658,80 @@ internal sealed class HtmlTableVisibleMap {
 
 internal static partial class MarkdownLivePreview {
     internal sealed partial class Session {
+        sealed class RenderSuffix {
+            internal TextAnchor From;
+            internal long Revision;
+            internal bool Pending(DocumentLine opener, long checkedRevision) {
+                return From != null && checkedRevision != Revision && opener != null && !opener.IsDeleted && opener.LineNumber >= From.Line;
+            }
+            internal void Invalidate(Session session, int first) {
+                Revision++;
+                if (From == null || first < From.Line)
+                    From = session.FoldAnchor(session.Document.GetLineByNumber(first).Offset, AnchorMovementType.BeforeInsertion);
+            }
+        }
+        void ValidateRenderSuffix<T>(RenderSuffix suffix, List<T> order, int start, Func<T, DocumentLine> openerOf,
+            Func<T, bool> pending, Func<LineInfo, bool> recognizes, Action<T> discard) {
+            int at = start, kept = start;
+            TextAnchor remaining = null;
+            bool warmed = false;
+            for (; at < order.Count; at++) {
+                T block = order[at];
+                DocumentLine opener = openerOf(block);
+                if (opener == null || opener.IsDeleted) { discard(block); continue; }
+                if (pending(block)) {
+                    int n = opener.LineNumber;
+                    if (!blocks.HasResolvedBefore(n + 1)) {
+                        if (!warmed) {
+                            blocks.TryEnsure(Math.Min(Document.LineCount, n + KeystrokeBlockScanLimit - 1), KeystrokeBlockScanLimit);
+                            warmed = true;
+                        }
+                        if (!blocks.HasResolvedBefore(n + 1)) {
+                            remaining = FoldAnchor(opener.Offset, AnchorMovementType.BeforeInsertion);
+                            break;
+                        }
+                    }
+                    bool cached = lines.Remove(opener);
+                    LineInfo info = Info(opener);
+                    if (!cached) lines.Remove(opener);
+                    if (!info.StateKnown) {
+                        remaining = FoldAnchor(opener.Offset, AnchorMovementType.BeforeInsertion);
+                        break;
+                    }
+                    if (!recognizes(info)) {
+                        discard(block);
+                        if (cached) View.Redraw(opener.Offset, opener.Length);
+                        continue;
+                    }
+                }
+                if (kept != at) order[kept] = block;
+                kept++;
+            }
+            if (kept < at) order.RemoveRange(kept, at - kept);
+            suffix.From = remaining;
+        }
+        bool TryRenderState(int number, out BlockState state) {
+            state = new BlockState();
+            if (!blocks.TryEnsure(number, HtmlTableRender.BlockLines)) return false;
+            state = blocks.After(number);
+            return true;
+        }
+        bool RenderStructureChanged(int first, int last, bool known, BlockState before, bool longPlain) {
+            BlockState after;
+            if (!known || !TryRenderState(last, out after)) {
+                if (!longPlain || first != last) return true;
+                DocumentLine line = Document.GetLineByNumber(first);
+                return line.Length <= ParseLimit || HtmlTableBoundaryMask(line) != 0;
+            }
+            return before.Fence != after.Fence || before.FenceLength != after.FenceLength || before.Math != after.Math ||
+                before.HtmlTable != after.HtmlTable || before.HtmlDepth != after.HtmlDepth || before.HtmlKinds != after.HtmlKinds ||
+                before.Table != after.Table || before.Quote != after.Quote || before.QuoteParagraph != after.QuoteParagraph ||
+                before.ItemQuote != after.ItemQuote ||
+                (before.List == null) != (after.List == null) || before.List != null && !before.List.Same(after.List);
+        }
         sealed class HtmlTableBlock {
             internal DocumentLine Opener, Closer;
+            internal long CheckedRevision;
             internal string Source;
             internal HtmlTableModel Model;
             internal HtmlTableLayout Layout;
@@ -1660,9 +1740,11 @@ internal static partial class MarkdownLivePreview {
             internal bool LayoutDark;
             internal Color? LayoutTextColor;
             internal bool Dirty, Folded, Wait;
+            internal CollapsedLineSection Section;
         }
 
         Dictionary<DocumentLine, HtmlTableBlock> htmlTables;
+        readonly RenderSuffix htmlTableSuffix = new RenderSuffix();
         List<HtmlTableBlock> htmlTableOrder;
         HashSet<HtmlTableBlock> htmlTableWatch;
         List<HtmlTableBlock> htmlTableWorkList;
@@ -1680,6 +1762,8 @@ internal static partial class MarkdownLivePreview {
         bool htmlTableEdited;
         bool htmlTableBoundaryEdit;
         List<int> htmlTableBeforeMasks;
+        bool htmlTablePreStateKnown, htmlTableLongPlain;
+        BlockState htmlTablePreState;
         bool htmlTableEditSeen;
         int htmlTableEditTick;
         DocumentLine htmlTableChangeOpener;
@@ -1718,9 +1802,7 @@ internal static partial class MarkdownLivePreview {
 
         void HtmlTableDropAt(int index) {
             HtmlTableBlock block = htmlTableOrder[index];
-            HtmlTableUnfold(block);
-            if (htmlTables != null) htmlTables.Remove(block.Opener);
-            if (htmlTableWatch != null) htmlTableWatch.Remove(block);
+            HtmlTableDiscard(block);
             htmlTableOrder.RemoveAt(index);
         }
 
@@ -1764,6 +1846,7 @@ internal static partial class MarkdownLivePreview {
 
         void HtmlTableRegister(HtmlTableBlock block) {
             if (htmlTables == null) HtmlTableStart();
+            block.CheckedRevision = htmlTableSuffix.Revision;
             htmlTables[block.Opener] = block;
             if (HtmlTableAlive(block.Opener)) {
                 int at = HtmlTableLowerBound(block.Opener.LineNumber);
@@ -1820,7 +1903,7 @@ internal static partial class MarkdownLivePreview {
             htmlTableChangeSig = 0;
             if (!blocks.SawHtmlTableOpener && htmlTables == null) return;
             int prevNum = first.LineNumber - 1;
-            if (prevNum >= 1 && blocks.IsKnown(prevNum)) {
+            if (prevNum >= 1 && blocks.HasResolvedBefore(prevNum + 1)) {
                 htmlTableChangeKnown = true;
                 BlockState prev = blocks.Before(first.LineNumber);
                 if (prev.HtmlTable > 0 && prev.HtmlTableStart != null && HtmlTableAlive(prev.HtmlTableStart))
@@ -1892,7 +1975,7 @@ internal static partial class MarkdownLivePreview {
                 HtmlTableCollectRange(num, num, htmlTableWorkList);
                 for (int i = 0; i < htmlTableWorkList.Count; i++) {
                     int first, last;
-                    if (!HtmlTableRange(htmlTableWorkList[i], out first, out last)) continue;
+                    if (HtmlTablePending(htmlTableWorkList[i]) || !HtmlTableRange(htmlTableWorkList[i], out first, out last)) continue;
                     if (num >= first && num <= last) return true;
                 }
             }
@@ -1916,6 +1999,7 @@ internal static partial class MarkdownLivePreview {
         }
 
         void HtmlTableDispose() {
+            htmlTableSuffix.From = null;
             if (htmlTableTimer != null) { htmlTableTimer.Stop(); htmlTableTimer.Tick -= HtmlTableTick; htmlTableTimer = null; }
             if (htmlTableTopWork != null) { htmlTableTopWork.Abort(); htmlTableTopWork = null; }
             HtmlTableAnchorCancel();
@@ -1935,6 +2019,7 @@ internal static partial class MarkdownLivePreview {
         }
 
         void HtmlTableRebuilt() {
+            htmlTableSuffix.From = null;
             if (htmlTableTimer != null) htmlTableTimer.Stop();
             HtmlTableAnchorCancel();
             if (htmlTables != null) htmlTables.Clear();
@@ -1948,6 +2033,7 @@ internal static partial class MarkdownLivePreview {
             htmlTableTopSeenOffset = double.NaN;
             htmlTableEdited = false;
             htmlTableBoundaryEdit = false;
+            htmlTablePreStateKnown = false;
             if (htmlTableBeforeMasks != null) htmlTableBeforeMasks.Clear();
             htmlTableChangeOpener = null;
             htmlTableChangeKnown = false;
@@ -1974,11 +2060,14 @@ internal static partial class MarkdownLivePreview {
             return last >= first;
         }
 
+        bool HtmlTablePending(HtmlTableBlock block) {
+            return htmlTableSuffix.Pending(block.Opener, block.CheckedRevision);
+        }
+
         bool HtmlTableFoldInstalled(HtmlTableBlock block) {
-            if (block == null || !block.Folded) return false;
+            if (block == null || !block.Folded || HtmlTablePending(block)) return false;
             if (block.Closer == block.Opener) return true;
-            CollapsedLineSection section;
-            return mathSections.TryGetValue(block.Opener, out section) && section.IsCollapsed;
+            return OwnsFoldSection(block.Opener, block.Section);
         }
 
         bool HtmlTableActive(int first, int last) {
@@ -1992,7 +2081,7 @@ internal static partial class MarkdownLivePreview {
 
         bool FindHtmlTableCloser(DocumentLine opener, out DocumentLine closer) {
             closer = null;
-            if (!HtmlTableAlive(opener) || !Info(opener).HtmlTable) return false;
+            if (!HtmlTableAlive(opener) || !blocks.TryEnsure(opener.LineNumber, HtmlTableRender.BlockLines) || !Info(opener).HtmlTable) return false;
             int count = 0;
             int totalChars = 0;
             var scanner = new HtmlTableModel.TableCloseScanner(true);
@@ -2027,7 +2116,7 @@ internal static partial class MarkdownLivePreview {
             if (!HtmlTableAlive(opener)) return false;
             if (htmlTables != null) {
                 HtmlTableBlock block;
-                if (htmlTables.TryGetValue(opener, out block) && !block.Dirty && HtmlTableAlive(block.Opener)) {
+                if (htmlTables.TryGetValue(opener, out block) && !block.Dirty && !HtmlTablePending(block)) {
                     if (block.Model == null || !HtmlTableAlive(block.Closer)) return false;
                     closer = block.Closer;
                     return true;
@@ -2052,7 +2141,7 @@ internal static partial class MarkdownLivePreview {
             DocumentLine closer = null;
             if (htmlTables != null) {
                 HtmlTableBlock block;
-                if (htmlTables.TryGetValue(opener, out block) && !block.Dirty && HtmlTableAlive(block.Opener)) {
+                if (htmlTables.TryGetValue(opener, out block) && !block.Dirty && !HtmlTablePending(block)) {
                     if (block.Model == null || !HtmlTableAlive(block.Closer)) return false;
                     closer = block.Closer;
                 }
@@ -2093,11 +2182,12 @@ internal static partial class MarkdownLivePreview {
             HtmlTableUpdateWatch(block);
         }
 
-        bool HtmlTableDecide(HtmlTableBlock block) {
-            if (block.Dirty) return false;
+        bool HtmlTableDecide(HtmlTableBlock block, LineInfo openerInfo = null) {
+            if (block.Dirty || HtmlTablePending(block)) return false;
             int first, last;
             if (!HtmlTableRange(block, out first, out last)) return false;
             if (block.Model == null) return false;
+            if (!(openerInfo ?? Info(block.Opener)).HtmlTable) return false;
             return !HtmlTableActive(first, last);
         }
 
@@ -2107,42 +2197,58 @@ internal static partial class MarkdownLivePreview {
         }
 
         void HtmlTableFoldCore(HtmlTableBlock block, bool show) {
-            CollapsedLineSection section;
             DocumentLine opener = block.Opener;
-            if (mathSections.TryGetValue(opener, out section)) {
-                if (show && block.Closer != null && block.Closer != opener &&
-                    section.IsCollapsed && section.Start == opener.NextLine && section.End == block.Closer) {
-                    block.Folded = true;
-                    return;
-                }
-                if (section.IsCollapsed) section.Uncollapse();
-                mathSections.Remove(opener);
+            if (show && HtmlTablePending(block)) show = false;
+            if (show && block.Folded && block.Section == null && block.Closer == opener && !mathSections.ContainsKey(opener)) return;
+            if (show && block.Closer != null && block.Closer != opener && OwnsFoldSection(opener, block.Section) &&
+                block.Section.Start == opener.NextLine && block.Section.End == block.Closer) {
+                block.Folded = true;
+                return;
             }
+            ReleaseOwnedFoldSection(opener, block.Section);
+            block.Section = null;
             block.Folded = false;
             if (!show || block.Closer == null) return;
             if (block.Closer != opener) {
                 if (opener.NextLine == null) return;
+                ReleaseRenderedFoldBelow(opener);
                 FoldRenderedBlock(opener, block.Closer);
+                CollapsedLineSection installed;
+                mathSections.TryGetValue(opener, out installed);
+                block.Section = installed;
             } else {
-                ReleaseFoldBelow(opener, false);
+                ReleaseRenderedFoldBelow(opener);
             }
             block.Folded = true;
         }
 
+        void HtmlTableOnFoldReleased(DocumentLine opener) {
+            HtmlTableBlock block;
+            if (htmlTables == null || opener == null || !htmlTables.TryGetValue(opener, out block) || !block.Folded || block.Closer == opener) return;
+            block.Section = null;
+            block.Folded = false;
+            if (htmlTableWatch == null) htmlTableWatch = new HashSet<HtmlTableBlock>();
+            htmlTableWatch.Add(block);
+            if (htmlTableReleased == null) htmlTableReleased = new List<HtmlTableBlock>();
+            htmlTableReleased.Add(block);
+            htmlTableEdited = true;
+        }
+
         void HtmlTableUnfold(HtmlTableBlock block) {
-            CollapsedLineSection section;
-            if (mathSections.TryGetValue(block.Opener, out section)) {
-                if (section.IsCollapsed) section.Uncollapse();
-                mathSections.Remove(block.Opener);
-            }
+            ReleaseOwnedFoldSection(block.Opener, block.Section);
+            block.Section = null;
             block.Folded = false;
             HtmlTableUpdateWatch(block);
         }
 
-        void HtmlTableDrop(HtmlTableBlock block) {
+        void HtmlTableDiscard(HtmlTableBlock block) {
             HtmlTableUnfold(block);
             if (htmlTables != null) htmlTables.Remove(block.Opener);
             if (htmlTableWatch != null) htmlTableWatch.Remove(block);
+        }
+
+        void HtmlTableDrop(HtmlTableBlock block) {
+            HtmlTableDiscard(block);
             if (htmlTableOrder != null) htmlTableOrder.Remove(block);
         }
 
@@ -2150,6 +2256,7 @@ internal static partial class MarkdownLivePreview {
             HtmlTableBlock block = null;
             if (htmlTables != null) htmlTables.TryGetValue(line, out block);
             if ((!info.HtmlTable && block == null) || IsDetailsCollapsedLine(line)) return;
+            if (block != null && HtmlTablePending(block)) { HtmlTableDefer(block); return; }
             if (!info.HtmlTable) {
                 HtmlTableUnfold(block);
                 bool fresh = !block.Dirty;
@@ -2200,7 +2307,7 @@ internal static partial class MarkdownLivePreview {
             if (htmlTables == null || opener == null) return null;
             availableWidth = Math.Max(80, availableWidth);
             HtmlTableBlock block;
-            if (!htmlTables.TryGetValue(opener, out block) || block.Model == null) return null;
+            if (!htmlTables.TryGetValue(opener, out block) || block.Model == null || HtmlTablePending(block)) return null;
             double dip = PixelsPerDip();
             if (block.Layout != null &&
                 string.Equals(block.LayoutSource, block.Source, StringComparison.Ordinal) &&
@@ -2295,7 +2402,7 @@ internal static partial class MarkdownLivePreview {
             if (!HtmlTableVisibleCandidate(out top)) return;
             DocumentLine cur = top;
             int walked = 0;
-            bool inComment = false;
+            var comments = new HtmlCommentAbove(Document, top.LineNumber - HtmlTableRender.BlockLines);
             while (cur != null && walked < HtmlTableRender.BlockLines) {
                 LineInfo info = Info(cur);
                 if (info.Code) return;
@@ -2303,6 +2410,7 @@ internal static partial class MarkdownLivePreview {
                     if (IsDetailsCollapsedLine(cur)) return;
                     HtmlTableBlock block;
                     if (htmlTables != null && htmlTables.TryGetValue(cur, out block)) {
+                        if (HtmlTablePending(block)) { HtmlTableDefer(block); return; }
                         if (!block.Dirty && block.Closer != null && !HtmlTableAlive(block.Closer)) {
                             block.Dirty = true;
                             block.Wait = true;
@@ -2334,13 +2442,12 @@ internal static partial class MarkdownLivePreview {
                     HtmlTableApply(changed, shows);
                     return;
                 }
-                if (cur.Length >= 3 && cur.Length <= HtmlTableRender.SourceLimit) {
+                if (walked > 0 && cur.Length >= 8 && cur.Length <= HtmlTableRender.SourceLimit) {
                     string curText = cur.Length <= ParseLimit ? ShortText(Document, cur) : Document.GetText(cur);
-                    bool startInComment = HtmlTableModel.BackwardCommentState(curText, inComment);
-                    if (walked > 0 && HtmlTableModel.ContainsTableClose(curText, startInComment) &&
-                        !(blocks.IsKnown(cur.LineNumber) && blocks.After(cur.LineNumber).HtmlTable > 0))
+                    if (curText.IndexOf("</table", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                        HtmlTableModel.ContainsTableClose(curText, comments.StartsInComment(cur)) &&
+                        blocks.HasResolvedBefore(cur.LineNumber + 1) && blocks.After(cur.LineNumber).HtmlTable <= 0)
                         return;
-                    inComment = startInComment;
                 }
                 cur = cur.PreviousLine;
                 walked++;
@@ -2348,14 +2455,14 @@ internal static partial class MarkdownLivePreview {
         }
         const int HtmlTableBoundaryLines = 16;
 
-        int HtmlTableBoundaryMask(DocumentLine line, out bool truncated) {
-            truncated = false;
+        int HtmlTableBoundaryMask(DocumentLine line) {
             if (line == null) return 0;
-            if (line.Length > ParseLimit) { truncated = true; return 0; }
             int mask = 0;
             if (MermaidFenceStart(line)) mask |= 1;
+            if (line.Length < 2) return mask;
+            string text = line.Length > ParseLimit && line.Length <= HtmlTableRender.SourceLimit ? Document.GetText(line) : ShortText(Document, line);
+            if (MathRender.IsDollarLine(text)) mask |= 4096;
             if (line.Length < 3) return mask;
-            string text = ShortText(Document, line);
             if (HtmlTableModel.IsTableOpener(text)) mask |= 2;
             if (HtmlTableModel.ContainsTableClose(text)) mask |= 4;
             if (text.IndexOf("<!--", StringComparison.Ordinal) >= 0) mask |= 8;
@@ -2382,60 +2489,49 @@ internal static partial class MarkdownLivePreview {
             return mask;
         }
 
-        void HtmlTableChangingMark(HtmlTableBlock block, int from, int to) {
-            int first = block.Opener.LineNumber;
-            int last = HtmlTableAlive(block.Closer) ? block.Closer.LineNumber : first + HtmlTableRender.BlockLines;
-            if (last < first) last = first + HtmlTableRender.BlockLines;
+        void HtmlTableDefer(HtmlTableBlock block) {
+            block.CheckedRevision = htmlTableSuffix.Revision;
+            if (!block.Dirty) block.Wait = true;
+            block.Dirty = true;
+            HtmlTableFold(block, false);
+            HtmlTableKick(false);
+        }
+
+        void HtmlTableChangingMark(HtmlTableBlock block, bool deferred) {
             bool wasFolded = block.Folded;
-            if (to >= first && from <= last) {
+            htmlTableEdited = true;
+            if (deferred) HtmlTableDefer(block);
+            else {
                 block.Dirty = true;
-                htmlTableEdited = true;
-                HtmlTableFold(block, false);
-            } else if (htmlTableBoundaryEdit && first > to) {
-                block.Dirty = true;
-                block.Wait = true;
-                htmlTableEdited = true;
                 HtmlTableFold(block, false);
             }
-            if (wasFolded && !HtmlTableFoldInstalled(block)) {
-                block.Folded = false;
-                htmlTableEdited = true;
+            if (wasFolded) {
                 if (htmlTableReleased == null) htmlTableReleased = new List<HtmlTableBlock>();
                 htmlTableReleased.Add(block);
             }
-            HtmlTableUpdateWatch(block);
         }
 
         void HtmlTableChanging(DocumentLine firstLine, DocumentLine lastLine) {
             int from = firstLine.LineNumber, to = lastLine.LineNumber;
             htmlTableBoundaryEdit = to - from > HtmlTableBoundaryLines;
+            htmlTablePreStateKnown = !htmlTableBoundaryEdit && TryRenderState(to, out htmlTablePreState);
             if (htmlTableBeforeMasks == null) htmlTableBeforeMasks = new List<int>();
             htmlTableBeforeMasks.Clear();
             if (!htmlTableBoundaryEdit) {
                 for (DocumentLine line = firstLine; line != null; line = line.NextLine) {
-                    bool truncated;
-                    int mask = HtmlTableBoundaryMask(line, out truncated);
-                    if (truncated) { htmlTableBoundaryEdit = true; break; }
+                    int mask = HtmlTableBoundaryMask(line);
                     if (mask != 0) htmlTableBeforeMasks.Add(mask);
                     if (Object.ReferenceEquals(line, lastLine)) break;
                 }
             }
+            htmlTableLongPlain = firstLine == lastLine && firstLine.Length > ParseLimit && htmlTableBeforeMasks.Count == 0;
             if (htmlTableOrder == null || htmlTableOrder.Count == 0) return;
-            if (htmlTableBoundaryEdit) {
-                int start = HtmlTableLowerBound(from - HtmlTableRender.BlockLines);
-                for (int i = start; i < htmlTableOrder.Count; i++) {
-                    HtmlTableBlock block = htmlTableOrder[i];
-                    if (!HtmlTableAlive(block.Opener)) { HtmlTableDropAt(i); i--; htmlTableEdited = true; continue; }
-                    HtmlTableChangingMark(block, from, to);
-                }
-            } else {
-                if (htmlTableWorkList == null) htmlTableWorkList = new List<HtmlTableBlock>();
-                HtmlTableCollectRange(from, to, htmlTableWorkList);
-                for (int i = 0; i < htmlTableWorkList.Count; i++) {
-                    HtmlTableBlock block = htmlTableWorkList[i];
-                    if (!HtmlTableAlive(block.Opener)) { HtmlTableDrop(block); htmlTableEdited = true; continue; }
-                    HtmlTableChangingMark(block, from, to);
-                }
+            if (htmlTableWorkList == null) htmlTableWorkList = new List<HtmlTableBlock>();
+            HtmlTableCollectRange(from, to, htmlTableWorkList);
+            for (int i = 0; i < htmlTableWorkList.Count; i++) {
+                HtmlTableBlock block = htmlTableWorkList[i];
+                if (!HtmlTableAlive(block.Opener)) { HtmlTableDrop(block); htmlTableEdited = true; continue; }
+                HtmlTableChangingMark(block, false);
             }
         }
 
@@ -2452,40 +2548,33 @@ internal static partial class MarkdownLivePreview {
                     for (int i = 0; i < dead.Count; i++) { HtmlTableDrop(dead[i]); htmlTableEdited = true; }
                 }
             }
-            if (!htmlTableBoundaryEdit && htmlTableOrder != null && htmlTableOrder.Count > 0) {
-                bool boundary = lastNumber - number > HtmlTableBoundaryLines;
+            if (htmlTableOrder != null && htmlTableOrder.Count > 0) {
+                bool boundary = htmlTableBoundaryEdit || lastNumber - number > HtmlTableBoundaryLines;
                 if (!boundary) {
                     int beforeCount = htmlTableBeforeMasks == null ? 0 : htmlTableBeforeMasks.Count;
                     int matched = 0;
                     for (int n = number; n <= lastNumber && !boundary; n++) {
-                        bool truncated;
-                        int mask = HtmlTableBoundaryMask(Document.GetLineByNumber(n), out truncated);
-                        if (truncated) { boundary = true; break; }
+                        int mask = HtmlTableBoundaryMask(Document.GetLineByNumber(n));
                         if (mask == 0) continue;
                         if (matched >= beforeCount || htmlTableBeforeMasks[matched] != mask) { boundary = true; break; }
                         matched++;
                     }
                     if (!boundary && matched != beforeCount) boundary = true;
                 }
+                if (!boundary) boundary = RenderStructureChanged(number, lastNumber, htmlTablePreStateKnown, htmlTablePreState, htmlTableLongPlain);
                 if (boundary) {
-                    int start = HtmlTableLowerBound(number);
-                    for (int i = start; i < htmlTableOrder.Count; i++) {
-                        HtmlTableBlock block = htmlTableOrder[i];
-                        if (!HtmlTableAlive(block.Opener)) { HtmlTableDropAt(i); i--; htmlTableEdited = true; continue; }
-                        if (block.Opener.LineNumber < number) continue;
-                        htmlTableEdited = true;
-                        if (!block.Dirty) { block.Dirty = true; block.Wait = true; }
-                        if (HtmlTableFoldInstalled(block)) {
-                            HtmlTableFold(block, false);
-                            if (htmlTableReleased == null) htmlTableReleased = new List<HtmlTableBlock>();
-                            htmlTableReleased.Add(block);
-                        } else {
-                            HtmlTableUpdateWatch(block);
-                        }
+                    htmlTableSuffix.Invalidate(this, number);
+                    htmlTableEdited = true;
+                    htmlTableTopSeen = null;
+                    foreach (VisualLine row in visible) {
+                        HtmlTableBlock block;
+                        if (row.IsDisposed || !htmlTables.TryGetValue(row.FirstDocumentLine, out block) || !HtmlTablePending(block)) continue;
+                        HtmlTableChangingMark(block, true);
                     }
                 }
             }
             htmlTableBoundaryEdit = false;
+            htmlTablePreStateKnown = false;
             if (htmlTableBeforeMasks != null) htmlTableBeforeMasks.Clear();
             if (htmlTableReleased != null && htmlTableReleased.Count > 0) {
                 foreach (HtmlTableBlock block in htmlTableReleased)
@@ -2501,8 +2590,13 @@ internal static partial class MarkdownLivePreview {
         }
 
         void HtmlTableSync() {
-            if (disposed || htmlTableWatch == null || htmlTableWatch.Count == 0) return;
+            if (disposed || htmlTableWatch == null || htmlTableWatch.Count == 0 && htmlTableSuffix.From == null) return;
             if (frozen || Options.Busy || compositionLive || Editor.ImeBusy || Editor.Document != Document) { HtmlTableKick(true); return; }
+            if (htmlTableSuffix.From != null) {
+                ValidateRenderSuffix(htmlTableSuffix, htmlTableOrder, HtmlTableLowerBound(htmlTableSuffix.From.Line),
+                    b => b.Opener, HtmlTablePending, info => info.HtmlTable, HtmlTableDiscard);
+                if (htmlTableSuffix.From != null) HtmlTableKick(false);
+            }
             if (htmlTableWorkList == null) htmlTableWorkList = new List<HtmlTableBlock>();
             htmlTableWorkList.Clear();
             foreach (HtmlTableBlock block in htmlTableWatch) htmlTableWorkList.Add(block);
@@ -2511,6 +2605,11 @@ internal static partial class MarkdownLivePreview {
             for (int i = 0; i < htmlTableWorkList.Count; i++) {
                 HtmlTableBlock block = htmlTableWorkList[i];
                 if (IsDetailsCollapsedLine(block.Opener)) continue;
+                if (HtmlTablePending(block)) continue;
+                if (HtmlTableAlive(block.Opener) && !blocks.TryEnsure(block.Opener.LineNumber, HtmlTableRender.BlockLines)) {
+                    HtmlTableKick(false);
+                    continue;
+                }
                 if (!HtmlTableAlive(block.Opener) || !Info(block.Opener).HtmlTable) {
                     if (dead == null) dead = new List<HtmlTableBlock>();
                     dead.Add(block);
@@ -2636,6 +2735,12 @@ internal static partial class MarkdownLivePreview {
 #if PROBES
                 HtmlTableRender.DiagCaretChecks++;
 #endif
+                if (HtmlTablePending(block)) {
+                    if (block.Folded && anchorLine == 0) HtmlTableAnchorTake(out anchorLine, out anchorY);
+                    HtmlTableDefer(block);
+                    HtmlTableRowNow(block.Opener);
+                    continue;
+                }
                 if (block.Closer == null && !block.Dirty) { HtmlTableUpdateWatch(block); continue; }
                 int first, last;
                 if (!HtmlTableRange(block, out first, out last)) {

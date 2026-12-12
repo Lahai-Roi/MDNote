@@ -171,30 +171,27 @@ public partial class MainWindow {
     const int LiveLinkSyncLines=20000;
     int liveLinkSearch;
     System.Threading.CancellationTokenSource liveLinkSearchPending;
-    bool liveLinkWaiting;
-    System.Windows.Input.Cursor liveLinkPreviousCursor;
+    WaitCursorScope.Token liveLinkWait;
 #if PROBES
     internal Exception LastLiveLinkError;
 #endif
     void CancelLiveLinkSearch(){
+        liveLinkSearch++;
         var pending=liveLinkSearchPending;liveLinkSearchPending=null;
         if(pending!=null){try{pending.Cancel();}catch(ObjectDisposedException){}}
+        EndLiveLinkWait();
     }
     void BeginLiveLinkWait(){
-        if(liveLinkWaiting)return;
-        liveLinkPreviousCursor=System.Windows.Input.Mouse.OverrideCursor;
-        System.Windows.Input.Mouse.OverrideCursor=System.Windows.Input.Cursors.Wait;
-        liveLinkWaiting=true;
+        if(liveLinkWait!=null)return;
+        liveLinkWait=WaitCursorScope.Enter();
     }
     void EndLiveLinkWait(){
-        if(!liveLinkWaiting)return;
-        liveLinkWaiting=false;
-        System.Windows.Input.Mouse.OverrideCursor=liveLinkPreviousCursor;
-        liveLinkPreviousCursor=null;
+        var wait=liveLinkWait;liveLinkWait=null;
+        if(wait!=null)wait.Dispose();
     }
     void StartLiveAnchorSearch(ICSharpCode.AvalonEdit.Document.TextDocument document,string target,bool retried=false){
         CancelLiveLinkSearch();
-        var pending=new System.Threading.CancellationTokenSource();liveLinkSearchPending=pending;int search=++liveLinkSearch;
+        var pending=new System.Threading.CancellationTokenSource();liveLinkSearchPending=pending;int search=liveLinkSearch;
         BeginLiveLinkWait();
         var snapshot=document.CreateSnapshot();
         var previous=System.Threading.SynchronizationContext.Current;
@@ -204,37 +201,40 @@ public partial class MainWindow {
         finally{if(installContext)System.Threading.SynchronizationContext.SetSynchronizationContext(previous);}
     }
     async void ResolveLiveAnchorAsync(int search,System.Threading.CancellationTokenSource pending,ICSharpCode.AvalonEdit.Document.TextDocument document,ICSharpCode.AvalonEdit.Document.ITextSource snapshot,string target,bool retried){
-        System.Collections.Generic.List<System.Collections.Generic.KeyValuePair<int,string>> found=null;
-        try{found=await System.Threading.Tasks.Task.Run(delegate{return ScanAnchorOffsets(snapshot,target,pending.Token);},pending.Token);}
-        catch(OperationCanceledException){}catch(Exception error){
-#if PROBES
-            LastLiveLinkError=error;
-#endif
-        }
-        if(search==liveLinkSearch){liveLinkSearchPending=null;EndLiveLinkWait();}
-        if(found==null||search!=liveLinkSearch||pending.IsCancellationRequested)return;
-        if(PlainText||source==null||fileOpenClosed||!Object.ReferenceEquals(source.Document,document))return;
-        var session=LivePreviewAttached?livePreview:null;
-        bool sameVersion=Object.ReferenceEquals(snapshot.Version,document.Version);
+        int generation=tabSwitchGeneration;
         try{
-            foreach(var hit in found){
-                int at=Math.Max(0,Math.Min(snapshot.Version.MoveOffsetTo(document.Version,hit.Key),document.TextLength));
-                var line=document.GetLineByOffset(at);
-                if(session!=null){
-                    if(LiveAnchorAt(document,session,line,hit.Value)){JumpLiveAnchor(line.Offset);return;}
-                }else if(sameVersion){
-                    JumpLiveAnchor(line.Offset);return;
-                }else{
-                    bool stateKnown;
-                    string body=MarkdownLivePreview.HeadingBodyAt(document,line,LiveLinkSyncLines,out stateKnown);
-                    if(body!=null&&String.Equals(hit.Value,AnchorRule.Slug(AnchorLabel(body)),StringComparison.Ordinal)){JumpLiveAnchor(line.Offset);return;}
-                    if(!stateKnown&&!retried){StartLiveAnchorSearch(document,target,true);return;}
-                }
-            }
-        }catch(Exception error){
+            System.Collections.Generic.List<System.Collections.Generic.KeyValuePair<int,string>> found=null;
+            try{found=await System.Threading.Tasks.Task.Run(delegate{return ScanAnchorOffsets(snapshot,target,pending.Token);},pending.Token);}
+            catch(OperationCanceledException){}catch(Exception error){
 #if PROBES
-            LastLiveLinkError=error;
+                LastLiveLinkError=error;
 #endif
+            }
+            if(search==liveLinkSearch){liveLinkSearchPending=null;EndLiveLinkWait();}
+            if(found==null||search!=liveLinkSearch||generation!=tabSwitchGeneration||pending.IsCancellationRequested)return;
+            if(PlainText||source==null||fileOpenClosed||!Object.ReferenceEquals(source.Document,document))return;
+            if(!Object.ReferenceEquals(snapshot.Version,document.Version)){
+                if(!retried)StartLiveAnchorSearch(document,target,true);
+                return;
+            }
+            var session=LivePreviewAttached?livePreview:null;
+            try{
+                foreach(var hit in found){
+                    int at=Math.Max(0,Math.Min(hit.Key,document.TextLength));
+                    var line=document.GetLineByOffset(at);
+                    if(session!=null){
+                        if(LiveAnchorAt(document,session,line,hit.Value)){JumpLiveAnchor(line.Offset);return;}
+                    }else{
+                        JumpLiveAnchor(line.Offset);return;
+                    }
+                }
+            }catch(Exception error){
+#if PROBES
+                LastLiveLinkError=error;
+#endif
+            }
+        }finally{
+            pending.Dispose();
         }
     }
     IDisposable longLines;
@@ -250,6 +250,7 @@ public partial class MainWindow {
         if(allow&&longLines==null)longLines=LongLineWindow.Attach(source);
     }
     void DetachLivePreview(bool restoreLines){
+        CancelLiveLinkSearch();
         var session=livePreview;
         if(session==null)return;
         SourceEditor owner=session.Editor;
@@ -511,7 +512,7 @@ public partial class MainWindow {
         }
         if(source==null||source.Visibility!=System.Windows.Visibility.Visible)return;
         source.RefreshCompositionState("menu "+reason);
-        if(!source.ImeBusy&&!source.ImeCompositionActive())return;
+        if(!source.OwnsActiveComposition)return;
         if(ImeTrace.Enabled)ImeTrace.Write("menu commit source reason="+reason+" "+source.CompositionState()+" focus="+FocusName());
         source.BeginCompositionCommit();
     }
@@ -572,7 +573,7 @@ public partial class MainWindow {
     }
     void SetLiveMode(bool live){
         if(ImeTrace.Enabled)ImeTrace.Write("SetLiveMode live="+live+" hideMarkers="+hideMarkers+" focus="+FocusName());
-        if(source!=null&&(source.ImeBusy||source.ImeCompositionActive()))FinishComposition();
+        if(source!=null&&source.OwnsActiveComposition)FinishComposition();
         hideMarkers=!live;
         UpdateLivePreview();
         SyncOtherWindowPreferences(delegate(MainWindow window){
@@ -593,7 +594,7 @@ public partial class MainWindow {
     }
     void SetHeadingMarkStyle(int style){
         if(style<0||style>2)style=0;
-        if(source!=null&&(source.ImeBusy||source.ImeCompositionActive()))FinishComposition();
+        if(source!=null&&source.OwnsActiveComposition)FinishComposition();
         headingMarkStyle=style;if(style!=2)headingMarkLast=style;
         UpdateLivePreview();
         SyncOtherWindowPreferences(delegate(MainWindow window){
@@ -1312,6 +1313,22 @@ internal static partial class MarkdownLivePreview {
         if(text==null)return 0;
         QuotePrefix quote=QuoteMarkers(text);
         return quote.Depth==0?0:(quote.Depth<<1)|(QuoteBodyParagraph(text,quote.BodyStart)?1:0);
+    }
+}
+internal static class WaitCursorScope {
+    static int count;
+    static System.Windows.Input.Cursor saved;
+    internal sealed class Token : IDisposable {
+        bool released;
+        public void Dispose() {
+            if (released) return;
+            released = true;
+            if (--count == 0) { System.Windows.Input.Mouse.OverrideCursor = saved; saved = null; }
+        }
+    }
+    internal static Token Enter() {
+        if (count++ == 0) { saved = System.Windows.Input.Mouse.OverrideCursor; System.Windows.Input.Mouse.OverrideCursor = System.Windows.Input.Cursors.Wait; }
+        return new Token();
     }
 }
 internal static class AnchorRule {

@@ -107,11 +107,16 @@ public static partial class Markdown {
     }
     internal static int BlockCommentExit(string text,string language,int entering){
         int state=entering;
-        if(CanColorizeCode(text.Length)){bool complete;ScanCodeTokens(text,language,null,true,ref state,out complete);return state;}
         CodeCommentStyle style;string open,close;
-        if(entering<=0||text.Length==0||!codeLanguages.TryGetValue(FirstLanguageWord(language),out style))return entering;
+        if(text.Length==0||!codeLanguages.TryGetValue(FirstLanguageWord(language),out style))return entering;
         BlockCommentDelimiters(style,out open,out close);
         if(close==null)return entering;
+        if(CanColorizeCode(text.Length)){
+            if(entering==0&&text.IndexOf(open,StringComparison.Ordinal)<0)return 0;
+            if(entering>0&&!IsNestedBlockComment(style)&&text.IndexOf(close,StringComparison.Ordinal)<0)return entering;
+            bool complete;ScanCodeTokens(text,language,null,true,ref state,out complete);return state;
+        }
+        if(entering<=0)return entering;
         if(IsNestedBlockComment(style)&&open!=null){ScanNestedBlockComment(text,0,open,close,ref state);return state;}
         return text.IndexOf(close,StringComparison.Ordinal)>=0?0:entering;
     }

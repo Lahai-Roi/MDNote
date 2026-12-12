@@ -394,7 +394,8 @@ static class BodyMenuProbe {
             if(element is HtmlTableElement)return true;
             var math=element as MathElement;
             if(math!=null&&math.Display)return true;
-            if(element is MarkdownLivePreview.TocElement&&element.DocumentLength>0)return true;
+            var toc=element as MarkdownLivePreview.TocElement;
+            if(toc!=null&&toc.WholeLine)return true;
         }
         return false;
     }

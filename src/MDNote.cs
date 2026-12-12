@@ -491,7 +491,8 @@ public static partial class Markdown {
                 }
                 i=htmlClose;continue;
             }
-            InlineHtml.Tag htmlOpen=HtmlSingleLine(line);
+            InlineHtml.Tag htmlOpen;
+            if(!MarkdownPlainText.SingleLineHtmlBlockForOutput(line,out htmlOpen))htmlOpen=null;
             if(htmlOpen!=null){
                 string htmlBody=line.Substring(htmlOpen.End,htmlOpen.CloseStart-htmlOpen.End);
                 string htmlName=htmlOpen.Name;
@@ -1048,6 +1049,7 @@ public static partial class Markdown {
     }
     static void AddImage(InlineCollection dest,string value,int start,int end,string alt,string address,string file,string imageLabel,double requestedWidth=0,double requestedHeight=0){
         string raw=value.Substring(start,end-start);
+        if(RichCopy){dest.Add(MissingImage(alt,raw,imageLabel));return;}
         try{
             Uri uri=ImageUri(RestoreCodeEscapes(address),file);if(uri==null)throw new IOException("Unsupported image URI");
             BitmapSource bitmap;BitmapImage remote=null;
@@ -1055,7 +1057,7 @@ public static partial class Markdown {
             else{remote=new BitmapImage();remote.BeginInit();remote.CacheOption=BitmapCacheOption.Default;remote.UriSource=uri;remote.DecodePixelWidth=ImageDecodeWidth(uri);remote.EndInit();bitmap=remote;}
             var image=new Image {Source=bitmap,Stretch=Stretch.Uniform,StretchDirection=System.Windows.Controls.StretchDirection.DownOnly,MaxWidth=700,MaxHeight=700,ToolTip=RestoreEscapes(alt)};
             var container=new InlineUIContainer(image){Tag="image:"+RestoreCodeEscapes(raw)};
-            bool pendingPrint=remote!=null&&printParseImages!=null&&!RichCopy&&(uri.Scheme==Uri.UriSchemeHttp||uri.Scheme==Uri.UriSchemeHttps);
+            bool pendingPrint=remote!=null&&printParseImages!=null&&(uri.Scheme==Uri.UriSchemeHttp||uri.Scheme==Uri.UriSchemeHttps);
             if(pendingPrint){dest.Add(container);printParseImages.Add(dest,container,remote,alt,raw,imageLabel,requestedWidth,requestedHeight);}
             else{SizeImage(image,bitmap,requestedWidth,requestedHeight);dest.Add(container);}
         }catch{dest.Add(MissingImage(alt,raw,imageLabel));}
@@ -1191,6 +1193,7 @@ public partial class MainWindow {
         var window=new MainWindow();
         window.OpenFileWithAnchor(full,fragment,true,loaded);
         window.Show();
+        window.EnsureVisibleForeground();
     }
     static bool ActivateLinkedFile(string full,string fragment,DiskFile.Target target){
         var owner=FindFileWindow(Application.Current,full,target);
@@ -1225,7 +1228,7 @@ public partial class MainWindow {
     }
     void GoToLinkAnchor(string file,string fragment,DiskFile.Target target){
         if(String.IsNullOrEmpty(fragment))return;
-        if(DeferTabActivation){
+        if(DeferExternalTabActivation){
             pendingActivateAnchorFile=file;pendingActivateAnchorFragment=fragment;pendingActivateAnchorTarget=target;
             return;
         }

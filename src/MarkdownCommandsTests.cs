@@ -535,6 +535,19 @@ internal static class MarkdownCommandsProbe {
             "| h | h | h |\n|---|---|---|\n| l | m [**a‸b**](#x) n | r |", "| h | h | h |\n|---|---|---|\n| l | m [a‸b](#x) n | r |", Inline("**"));
         Add(cases, "bold caret on a plain link word in a table cell wraps the link",
             "| h | h | h |\n|---|---|---|\n| l | m [‸a **b** c](#x) n | r |", "| h | h | h |\n|---|---|---|\n| l | m **«[a b c](#x)»** n | r |", Inline("**"));
+        Add(cases, "bold removes the HTML alias inside the selected link", "«[<b>hello</b>](url)»", "«[hello](url)»", Inline("**"));
+        Add(cases, "italic removes the HTML alias inside the selected link", "«[<i>hello</i>](url)»", "«[hello](url)»", Inline("*"));
+        Add(cases, "bold wraps the whole plain link", "«[text](url)»", "**«[text](url)»**", Inline("**"));
+        Add(cases, "bold ending in a label keeps the destination attached", "m «a [lab»el](url)", "m **«a [label](url)»**", Inline("**"));
+        Add(cases, "bold gaps in outer italic stop on each side of the label",
+            "«*a [**b** c](https://example.com)* d»", "«***a** [**b** **c**](https://example.com)* **d»**", Inline("**"));
+        Add(cases, "bold gaps around nested italic stay inside the link brackets",
+            "«a [*x **y***](https://example.com)»", "**«a** [***x** **y***](https://example.com)»", Inline("**"));
+        Add(cases, "bold cannot move a closer through an image and autolink",
+            "«**a** ![alt](p.png) <https://example.com>»", "«**a** **![alt](p.png) <https://example.com>»**", Inline("**"));
+        Add(cases, "bold splits only the middle cell despite ticks in both neighbors",
+            "| h | h | h |\n|---|---|---|\n| a` | **b *c «d»* e** | `f |",
+            "| h | h | h |\n|---|---|---|\n| a` | **b *c*** *«d»* **e** | `f |", Inline("**"));
 
         // ToggleInline: a caret-only toggle at an edge arms the style for the text typed next
         // (no empty pair in the source), and an inside-word toggle keeps the word but never
@@ -594,8 +607,23 @@ internal static class MarkdownCommandsProbe {
         Add(cases, "code removes single fence", "`«x»`", "«x»", Inline("`"));
         Add(cases, "code between adjacent spans preserves both pairs and spaces", "`foo` «and» `bar`", "`foo` `«and»` `bar`", Inline("`"));
         Add(cases, "code caret between adjacent spans wraps its word", "`foo` a‸nd `bar`", "`foo` `a‸nd` `bar`", Inline("`"));
-        Add(cases, "code across two spans wraps without stripping their ticks", "«`a` and `b`»", "`` «`a` and `b`» ``", Inline("`"));
+        Add(cases, "code across two spans wraps the plain word between them", "«`a` and `b`»", "`«a` `and` `b»`", Inline("`"));
+        Add(cases, "code over two separate spans removes both", "«`foo` `bar`»", "«foo bar»", Inline("`"));
+        Add(cases, "code over a span and a separate word wraps the word", "«`foo` bar»", "`«foo` `bar»`", Inline("`"));
+        Add(cases, "code twice over a span and a separate word removes both", "«`foo` bar»", "«foo bar»", Inline("`"), 2);
+        Add(cases, "code over a span touching a word joins them", "«`foo`bar»", "`«foobar»`", Inline("`"));
+        Add(cases, "code over text touching an inner span joins them", "«a``b``c»", "`«abc»`", Inline("`"));
+        Add(cases, "code over a long-fence span touching a word joins them", "«``foo``bar»", "`«foobar»`", Inline("`"));
+        Add(cases, "code on a word touching an unselected span joins it", "`foo`«bar»", "`foo«bar»`", Inline("`"));
         Add(cases, "code between adjacent spans in a cell preserves both pairs", "| h |\n|---|\n| `foo` «and» `bar` |", "| h |\n|---|\n| `foo` `«and»` `bar` |", Inline("`"));
+        Add(cases, "code removes one pair around literal HTML after an unmatched tick in another cell",
+            "| h | h |\n|---|---|\n| a` | «`<b>x</b>`» |", "| h | h |\n|---|---|\n| a` | «<b>x</b>» |", Inline("`"));
+        Add(cases, "code inside paired HTML toggles twice independently of the preceding cell",
+            "| h | h |\n|---|---|\n| a` | <b>«x»</b> |", "| h | h |\n|---|---|\n| a` | <b>«x»</b> |", Inline("`"), 2);
+        Add(cases, "code after a math tick treats literal HTML as one body",
+            "$a`$ «`<b>x</b>`»", "$a`$ «<b>x</b>»", Inline("`"));
+        Add(cases, "code skips opaque images and autolinks between text runs",
+            "«a ![alt](p.png) <https://example.com> b»", "`«a` ![alt](p.png) <https://example.com> `b»`", Inline("`"));
         Add(cases, "code removes long fence with padding", "`` «a`b» ``", "«a`b»", Inline("`"));
         Add(cases, "code removes long fence selected whole", "«`` a`b ``»", "«a`b»", Inline("`"));
         // 11-08 user video: "`코드`" pasted from a page whose code showed the backticks ("`` `코드` ``"), then the code button on it split the markers.
@@ -822,6 +850,10 @@ internal static class MarkdownCommandsProbe {
         Add(cases, "quote remove ignores blank interior line", "«> a\n\n> b»", "«a\n\nb»", QuoteCommand());
         Add(cases, "table cell code to highlight keeps escaped pipe", "| h |\n| --- |\n| «`a\\|b`» |", "| h |\n| --- |\n| ==«a\\|b»== |", Inline("=="));
         Add(cases, "table cell highlight back to code keeps escaped pipe", "| h |\n| --- |\n| «==a\\|b==» |", "| h |\n| --- |\n| `«a\\|b»` |", Inline("`"));
+        Add(cases, "highlight to code skips blank and image lines",
+            "«==one==\n\n![alt](p.png)\nplain\n==two==»", "`«one`\n\n![alt](p.png)\n`plain`\n`two»`", Inline("`"));
+        Add(cases, "code to highlight skips blank, image and rule lines",
+            "«`one`\n\n![alt](p.png)\n***\n`two`»", "==«one==\n\n![alt](p.png)\n***\n==two»==", Inline("=="));
         Add(cases, "quote add when one line is unquoted", "«> a\nb»", "> «> a\n> b»", QuoteCommand());
         Add(cases, "quote mixed selection respects depth limit", "«> > > > > > deep\nplain»", "«> > > > > > deep\n> plain»", QuoteCommand());
         Add(cases, "quote mixed selection adds at five levels", "«> > > > > deep\nplain»", "> «> > > > > deep\n> plain»", QuoteCommand());
@@ -1062,8 +1094,9 @@ internal static class MarkdownCommandsProbe {
         Add(cases, "R7-02 restyling across whole spans removes only the replaced property",
             "«before <span style=\"color:#FF0000;font-size:12px\">red</span> and <span style=\"color:#0000FF\">blue</span> after»",
             "<span style=\"color:#00FF00\">«before <span style=\"font-size:12px\">red</span> and blue after»</span>", Span("#00FF00"));
-        Add(cases, "R6-03 restyling across sibling content leaves the tags intact",
-            "<span style=\"color:#FF0000\">«red</span> and <span style=\"color:#0000FF\">blue»</span>", null, SpanSize(24));
+        Add(cases, "R6-03 restyling across sibling content wraps both spans",
+            "<span style=\"color:#FF0000\">«red</span> and <span style=\"color:#0000FF\">blue»</span>",
+            "<span style=\"font-size:24px\">«<span style=\"color:#FF0000\">red</span> and <span style=\"color:#0000FF\">blue</span>»</span>", SpanSize(24));
         Add(cases, "R6-17 emphasis after a balanced link ignores the target tail",
             "[x](a(b)*tail) *«word»*", "[x](a(b)*tail) <span style=\"color:#FF0000\">«*word*»</span>", Span("#FF0000"));
         Add(cases, "whole underline content wraps the pair outside",
@@ -1072,8 +1105,9 @@ internal static class MarkdownCommandsProbe {
             "<ins>*«word»*</ins>", "<span style=\"font-size:24px\">«<ins>*word*</ins>»</span>", SpanSize(24));
         Add(cases, "partial emphasis content stays inside the pair",
             "*«wor»d*", "*<span style=\"color:#FF0000\">«wor»</span>d*", Span("#FF0000"));
-        Add(cases, "partial sibling style spans refuse color",
-            "<span style='color:red'>r«ed</span> and <span style='color:blue'>bl»ue</span>", null, Span("#FF0000"));
+        Add(cases, "partial sibling style spans split and recolor",
+            "<span style='color:red'>r«ed</span> and <span style='color:blue'>bl»ue</span>",
+            "<span style='color:red'>r</span><span style=\"color:#FF0000\">«ed and bl»</span><span style='color:blue'>ue</span>", Span("#FF0000"));
         Add(cases, "span null without span returns null", "«text»", null, Span(null));
         AddArm(cases, "span empty selection arms the style", "‸", "<span style=\"color:#FF0000\">", "</span>", Span("#FF0000"));
         AddArm(cases, "span empty selection wraps the first input", "‸", "<span style=\"color:#FF0000\">", "</span>", "한", "<span style=\"color:#FF0000\">한‸</span>", Span("#FF0000"));
@@ -1916,8 +1950,9 @@ internal static class MarkdownCommandsProbe {
         Add(cases, "R24-03 armed cell pipe stays content",
             "| A | B |\n| --- | --- |\n| he‸llo | world |", "| A | B |\n| --- | --- |\n| he**\\|‸**llo | world |",
             delegate(TextDocument d, int start, int length) {
-                string text = MainWindow.ArmedCellTypingText(d, start, "**", "|", "**", MarkdownTableCommands.CellsAt(d, start));
-                return MarkdownCommands.WrapTyped(d, start, "**", "**", text);
+                string tail;
+                string text = MainWindow.ArmedCellTypingText(d, start, "**", "|", "**", MarkdownTableCommands.CellsAt(d, start), out tail);
+                return MarkdownCommands.WrapTyped(d, start, "**", "**" + tail, text);
             });
         Add(cases, "ordered Enter does not renumber a different delimiter run", "8. here‸\n7) separate", "8. here\n9. ‸\n7) separate",
             (d, start, length) => MarkdownStructuralInput.Enter(d, start, length));

@@ -796,7 +796,7 @@ internal static class LiveTableReviewProbe {
             VisualLine dashVisual=session.View.GetOrConstructVisualLine(editor.Document.GetLineByNumber(7));
             bool unfolded=dashVisual!=null&&!dashVisual.IsDisposed&&dashVisual.FirstDocumentLine.LineNumber==7;
             int[] offsets;string[] visible=session.VisibleText(out offsets).Split('\n');
-            bool shown=visible.Length>6&&visible[6].IndexOf("---",StringComparison.Ordinal)>=0;
+            bool shown=visible.Length>5&&visible[5].IndexOf("---",StringComparison.Ordinal)>=0;
             Check("adjacent tables keep the second dash row",firstTable&&secondRows&&unfolded&&shown,
                 "first table="+firstTable+", rows="+secondRows+", unfolded="+unfolded+", shown="+shown+
                 ", header(row above)="+(row==null?"-":row.Header.ToString())+", dash row cells="+(dashRow==null||dashRow.Cells==null?-1:dashRow.Cells.Count));

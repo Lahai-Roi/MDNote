@@ -31,7 +31,7 @@ namespace MDNote {
 // table rows keep their cell counts; no command leaves an empty "****" pair; continuous typing
 // (every IME commit included) is one undo step and undo restores the pre-composition text;
 // no composition is left open (ImeBusy false).
-// Fixtures are generated here from the seed; no user file is read.
+// Fixtures are fixed or generated here from the seed; no user file is read.
 // Report: <folder>\ime-abuse-probe.txt; ime-abuse-probe-PASS.txt only when every sequence kept
 // every invariant.
 internal static class ImeAbuseProbe {
@@ -50,7 +50,7 @@ internal static class ImeAbuseProbe {
         internal SourceEditor Editor;
         internal MethodInfo Note,Message;
         internal IntPtr Handle;
-        internal string Ending,Language,Label,Place,Before,After,Committed;
+        internal string Ending,Language,Label,Place,Before,After,Committed,FixedInsert;
         internal int Point,SelectionStart,SelectionLength;
         internal bool Whole;
         // The expected result of typing the committed clauses at this point, measured through the
@@ -111,6 +111,7 @@ internal static class ImeAbuseProbe {
             handler=delegate(object sender,DispatcherUnhandledExceptionEventArgs args){NoteDispatcher(args);};
             dispatcher.UnhandledException+=handler;
             Application.Current.DispatcherUnhandledException+=handler;
+            if(modeFilter!=0)RunFixedCommits(runs);
             for(int seed=firstSeed;seed<=lastSeed;seed++){
                 for(int mode=0;mode<2;mode++){
                     if(modeFilter>=0&&modeFilter!=mode)continue;
@@ -218,16 +219,79 @@ internal static class ImeAbuseProbe {
         return sequenceFailures==0&&!budgetReached;
     }
 
-    static void RunStep(MainWindow window,SourceEditor editor,Random random,string ending,string language,int step) {
-        currentStep=step;
+    static void RunFixedCommits(StringBuilder runs) {
+        const string code="```cs\nint value = 1;\n",closer="```";
+        const string table="| A | B |\n|---|---|\n| x | yz |";
+        string after="\n\n"+table;
+        currentSeed=0;
+        currentMode="live";
+        currentStep=0;
+        runs.Append("\n## Fixed live IME commits\n");
+        RunFixedCommit(runs,"fence-end-click","click","zh",code+closer,after,"明","明");
+        RunFixedCommit(runs,"fence-start-focus","focus","ko",code,closer+after,"다호","다호");
+        RunFixedCommit(runs,"table-pipe-click","click","zh","| A | B |\n|---|---|\n| x | y","z |","a|b","a\\|b");
+    }
+    static void RunFixedCommit(StringBuilder runs,string label,string ending,string language,string prefix,string suffix,string clause,string insert) {
+        if(endingFilter!=null&&endingFilter!=ending)return;
+        currentStep++;
+        currentAction=label;
+        sequenceFailures=0;
         dispatcherFailed=false;
+        stepNames.Clear();
+        stepNames.Add(label);
+        Bump(opCounts,label);
+        MainWindow window=null;
+        try{
+            window=CreateWindow();
+            window.SetText(prefix+suffix);
+            window.SetMode(true);
+            Pump();
+            Invoke(window,"SetLiveMode",true);
+            Pump();
+            window.UpdateLayout();
+            Invoke(window,"FlushDocumentChanges");
+            var editor=Field<SourceEditor>(window,"source");
+            var c=CreateStep(window,editor);
+            if(c==null)return;
+            c.Label=label;
+            c.Language=language;
+            c.FixedInsert=insert;
+            c.Whole=true;
+            c.Before=prefix+suffix;
+            c.Point=prefix.Length;
+            editor.NonKoreanImeLayout=language=="ko"?KoreanLayout:NonKoreanLayout;
+            PlaceAt(editor,c.Point);
+            if(!Check(c,"fixed live composition point",Prop<bool>(window,"LivePreviewAttached")&&!Static<bool>("hideMarkers")&&
+                DocText(editor)==c.Before&&editor.CaretIndex==c.Point&&editor.SelectionLength==0,
+                "caret="+editor.CaretIndex+", point="+c.Point+", "+Diff(c.Before,DocText(editor))))return;
+            editor.SimulateImeComposition();
+            c.Note.Invoke(editor,new object[]{(long)GCS_COMPSTR,null,clause.Length});
+            Pump();
+            if(ending=="click")CaseClick(c,new[]{clause},null);
+            else CaseFocus(c,new[]{clause});
+        }catch(Exception ex){
+            FailOpen("fixed commit exception",Describe(ex));
+        }finally{
+            CloseWindow(window);
+            if(dispatcherFailed)FailOpen("dispatcher",LastDispatcherNote());
+            runs.Append("- ").Append(label).Append(": ").Append(sequenceFailures==0?"PASS":"FAIL").Append('\n');
+        }
+    }
+    static StepContext CreateStep(MainWindow window,SourceEditor editor) {
         StepContext c=new StepContext();
         c.Window=window;
         c.Editor=editor;
         c.Message=typeof(SourceEditor).GetMethod("ImeProc",Members);
         c.Note=typeof(SourceEditor).GetMethod("NoteImeComposition",Members);
-        if(c.Message==null||c.Note==null){Fail(c,"seam","SourceEditor.ImeProc/NoteImeComposition not found");return;}
+        if(c.Message==null||c.Note==null){Fail(c,"seam","SourceEditor.ImeProc/NoteImeComposition not found");return null;}
         c.Handle=WindowHandle(editor);
+        return c;
+    }
+    static void RunStep(MainWindow window,SourceEditor editor,Random random,string ending,string language,int step) {
+        currentStep=step;
+        dispatcherFailed=false;
+        StepContext c=CreateStep(window,editor);
+        if(c==null)return;
         // A composition a previous step left open was already reported; clear the probe-only state
         // so this sequence continues on a defined surface.
         editor.ResetCompositionSimulation();
@@ -759,7 +823,7 @@ internal static class ImeAbuseProbe {
         Check(c,"click press asks for the commit at the pre-click caret",
             c.Window.mouseDownCompositionCommitted&&c.Window.mouseDownCommitCaret==c.Point,
             "committed="+c.Window.mouseDownCompositionCommitted+", commit caret="+c.Window.mouseDownCommitCaret+", point="+c.Point+", requests="+c.Editor.CompositionRequests);
-        int clicked=PickClickTarget(c.Editor,random);
+        int clicked=c.FixedInsert==null?PickClickTarget(c.Editor,random):c.Point;
         c.Editor.Select(Math.Max(0,Math.Min(clicked,c.Editor.Document.TextLength)),0);
         Pump();
         clicked=c.Editor.CaretIndex;
@@ -777,8 +841,8 @@ internal static class ImeAbuseProbe {
         Deliver(c,clause);
         End(c);
         Pump();
-        int caret=clicked==at?textEnd:clicked>=landed?clicked+expected.Length-c.Before.Length:clicked;
-        CheckCommitted(c,expected,caret,clause);
+        int caret=c.FixedInsert!=null||clicked==at?textEnd:clicked>=landed?clicked+expected.Length-c.Before.Length:clicked;
+        CheckCommitted(c,expected,caret,c.FixedInsert??clause);
         CheckHistory(c,1);
     }
     // A key the IME does not consume (an arrow, Home/End) commits first and then acts; only the
@@ -885,6 +949,7 @@ internal static class ImeAbuseProbe {
         End(c);
         Pump();
         if(away)Check(c,"focus loss adopts the result at the remembered caret",adopted,"AcceptLateImeCommit declined the counted result");
+        else if(c.FixedInsert!=null)Fail(c,"focus loss","keyboard focus could not be cleared");
         else Skipped("focus","keyboard focus could not be cleared in this run");
         CheckCommitted(c,expected,textEnd,clause);
         try{c.Editor.TextArea.Focus();Pump();}catch(Exception){}
@@ -1058,6 +1123,11 @@ internal static class ImeAbuseProbe {
     }
     // ---------------------------------------------------------------- invariants
     static string ExpectedRedirectedText(StepContext c,int at,string insert,out int landed,out int textEnd) {
+        if(c.FixedInsert!=null){
+            landed=c.Point;
+            textEnd=landed+c.FixedInsert.Length;
+            return c.Before.Insert(landed,c.FixedInsert);
+        }
         var session=MarkdownLivePreview.SessionFor(c.Editor);
         string newline=null;
         int gap=session==null?0:session.TableGapMode(at,out newline);
@@ -1328,7 +1398,7 @@ internal static class ImeAbuseProbe {
         text.Append("- seeds: ").Append(firstSeed).Append("..").Append(lastSeed).Append(", ").Append(stepsPerSeed)
             .Append(" compositions per sequence, 2 modes\n");
         text.Append("- modes: basic (HideMarkers true) and live (markers shown); a view-switch ending flips the mode mid-sequence\n");
-        text.Append("- fixtures: generated from the seed only; no user file is read\n");
+        text.Append("- fixtures: fixed and seed-generated; no user file is read\n");
         text.Append("- surface: offscreen MainWindow, live editor, the app's own command, key, tab and mouse-down paths\n");
         text.Append("- seams: SourceEditor.SimulateImeComposition / NoteImeComposition / ImeProc ENDCOMPOSITION and TextArea.PerformTextInput; the same synthetic IMM paths ImeProbe drives\n");
         text.Append("- not observable here: the native candidate window, the glyph IMM draws, the reading->candidate conversion\n");

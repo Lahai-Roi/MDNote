@@ -378,7 +378,21 @@ namespace MDNote {
             }
             return text.ToString();
         }
-        internal static void ExportFile(string path,ShortcutProfile profile,Func<string,string> translate=null){File.WriteAllText(path,ExportText(profile,translate),utf8);}
+        internal static void ExportFile(string path,ShortcutProfile profile,Func<string,string> translate=null){
+            string target=Path.GetFullPath(path);
+            string temp=Path.Combine(Path.GetDirectoryName(target),".mdnote-"+Guid.NewGuid().ToString("N")+".tmp");
+            byte[] bytes=utf8.GetBytes(ExportText(profile,translate));
+            bool staged=false;
+            try{
+                using(var stream=new FileStream(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None)){
+                    staged=true;
+                    stream.Write(bytes,0,bytes.Length);stream.Flush(true);
+                }
+                if(File.Exists(target))File.Replace(temp,target,null);
+                else File.Move(temp,target);
+                staged=false;
+            }finally{if(staged)try{File.Delete(temp);}catch(IOException){}catch(UnauthorizedAccessException){}}
+        }
         internal static bool TryImportFile(string path,out ShortcutProfile profile,out ShortcutImportReport report){
             profile=null;report=new ShortcutImportReport();string text;
             using(var file=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read)){

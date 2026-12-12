@@ -1096,8 +1096,8 @@ internal static class LiveTypingStabilityProbe {
         editor.Select(plainCellStart,4);Pump();
         EditingCommands.MoveLeftByCharacter.Execute(null,editor.TextArea);Pump();
         int tableCaret=editor.CaretIndex-plainCellStart;
-        check("navigation selection left follows the stock caret step",plainSelectionLength==0&&plainCaret==4&&
-            editor.SelectionLength==0&&tableCaret==3,
+        check("navigation selection left follows the stock caret step",plainSelectionLength==0&&plainCaret==1&&
+            editor.SelectionLength==0&&tableCaret==0,
             "stock caret="+plainCaret+", table caret="+tableCaret+", table selection="+editor.SelectionLength);
         // The same clear-and-step must land on a real caret stop: a selection that ends just
         // after an emoji's low surrogate steps Left to the stop in front of the pair, never to

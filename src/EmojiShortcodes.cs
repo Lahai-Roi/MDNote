@@ -75,7 +75,7 @@ internal static class EmojiShortcodes {
         Add(map,"no_entry_sign","\U0001F6AB");Add(map,"exclamation","\U00002757");Add(map,"heavy_exclamation_mark","\U00002757");Add(map,"question","\U00002753");
         Add(map,"grey_question","\U00002754");Add(map,"grey_exclamation","\U00002755");Add(map,"interrobang","\U00002049\U0000FE0F");Add(map,"heavy_plus_sign","\U00002795");
         Add(map,"heavy_minus_sign","\U00002796");Add(map,"heavy_division_sign","\U00002797");Add(map,"heavy_dollar_sign","\U0001F4B2");Add(map,"copyright","\U000000A9\U0000FE0F");
-        Add(map,"registered","\U000000AE\U0000FE0F");Add(map,"tm","\U00002122\U0000FE0F");Add(map,"bangbang","\U0000203C\U0000FE0F");Add(map,"1234","\U0001F51F");
+        Add(map,"registered","\U000000AE\U0000FE0F");Add(map,"tm","\U00002122\U0000FE0F");Add(map,"bangbang","\U0000203C\U0000FE0F");Add(map,"1234","\U0001F522");
         Add(map,"hash","#\U000020E3");Add(map,"star","\U00002B50");Add(map,"star2","\U0001F31F");Add(map,"sparkles","\U00002728");
         Add(map,"eight_spoked_asterisk","\U00002733\U0000FE0F");Add(map,"eight_pointed_black_star","\U00002734\U0000FE0F");Add(map,"diamond_shape_with_a_dot_inside","\U0001F4A0");Add(map,"small_blue_diamond","\U0001F539");
         Add(map,"small_orange_diamond","\U0001F538");Add(map,"large_blue_diamond","\U0001F537");Add(map,"large_orange_diamond","\U0001F536");Add(map,"red_circle","\U0001F534");

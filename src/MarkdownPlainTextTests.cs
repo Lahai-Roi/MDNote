@@ -614,13 +614,13 @@ public partial class MainWindow {
             check("span-nested","<span a><span b>x</span></span>");
             check("span-unclosed","<span a>닫히지 않음");
             check("font","<font color=red>글자</font>");
-            // R2-21: inspect the FlowDocument attributes, not just its readable text.
+            // R2-21 / G05-N1: HTML attributes keep literal backslashes while decoding entities without leaking escape sentinels.
             foreach(string tipTag in new[]{"abbr","dfn","time"}){
                 string key=tipTag=="time"?"datetime":"title";
                 var tipDoc=Markdown.Parse("<"+tipTag+" "+key+"=\"a\\*b &amp; c\">x</"+tipTag+">",16,"Malgun Gothic",Brushes.Black,false,"");
                 var tipParagraph=tipDoc.Blocks.FirstBlock as System.Windows.Documents.Paragraph;
                 var tip=tipParagraph==null?null:tipParagraph.Inlines.FirstInline as System.Windows.Documents.Span;
-                bool tipOk=tip!=null&&Object.Equals(tip.ToolTip,"a*b & c");
+                bool tipOk=tip!=null&&Object.Equals(tip.ToolTip,"a\\*b & c");
                 if(tipOk)passed++;else failed++;
                 report.Append(tipOk?"PASS ":"FAIL ").Append("html-tooltip-").Append(tipTag).Append('\n');
             }

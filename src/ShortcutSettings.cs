@@ -231,14 +231,12 @@ namespace MDNote {public partial class MainWindow {
 
     internal static string DateTimeStamp(){return DateTime.Now.ToString("g",System.Globalization.CultureInfo.CurrentCulture);}
     void InsertDateTime(){
-        if(source==null||!editing||documentOperationBusy||source.IsReadOnly)return;
+        if(source==null||source.Document==null||!editing||documentOperationBusy||source.IsReadOnly)return;
         string stamp=DateTimeStamp();
-        if(!PlainText){
-            if(!LiveFormat)return;
-            var live=source;var liveDocument=live.Document;
-            try{live.RunAfterComposition(delegate{
-                if(!LiveFormat||!Object.ReferenceEquals(live,source)||!Object.ReferenceEquals(liveDocument,source.Document))return;
-                try{
+        try{source.RunAfterComposition(GuardActiveSurface(delegate{
+            try{
+                if(LiveFormat&&LivePreviewWanted){
+                    if(source.IsReadOnly)return;
                     FlushDocumentChanges();
                     if(source.TextArea.Selection is ICSharpCode.AvalonEdit.Editing.RectangleSelection)source.Select(source.CaretIndex,0);
                     if(DateTimeSelectionUnsafe())return;
@@ -247,13 +245,9 @@ namespace MDNote {public partial class MainWindow {
                     LivePasteCore(data,false,stamp,true);
                     source.EndTypingRun();
                     source.Focus();
-                }catch(Exception ex){ReportCommandFailure(ex);}
-            });}catch(Exception ex){ReportCommandFailure(ex);}
-            return;
-        }
-        var owner=source;
-        if(owner.ImeBusy){owner.RunAfterComposition(delegate{if(Object.ReferenceEquals(owner,source))InsertStampNow(stamp);});return;}
-        InsertStampNow(stamp);
+                }else if(!LivePreviewWanted)InsertStampNow(stamp);
+            }catch(Exception ex){ReportCommandFailure(ex);}
+        }));}catch(Exception ex){ReportCommandFailure(ex);}
     }
     void InsertStampNow(string stamp){
         if(source==null||!editing||documentOperationBusy||source.IsReadOnly||source.Document==null)return;

@@ -21,6 +21,7 @@ internal static class LongLineWindow {
     internal const int Margin = 512;
     // WPF text layout rejects cumulative row widths above int.MaxValue / 600 DIPs, including both folds and the visible text.
     internal const double MaxFoldWidth = 1000000;
+    internal const double MaxFoldHeight = 1000000;
 
     internal static IDisposable Attach(SourceEditor editor) {
         if (editor == null) throw new ArgumentNullException("editor");
@@ -261,7 +262,11 @@ internal static class LongLineWindow {
             }
             double rows = Math.Max(1, Math.Ceiling(length / current.CharsPerRow));
             double descent = Math.Max(0, session.View.DefaultLineHeight - session.View.DefaultBaseline);
-            return new FoldElement(length, prefix, rows * current.RowHeight, descent);
+            double minHeight = Session.IsFinite(current.RowHeight) && current.RowHeight > 1 ? current.RowHeight : 1;
+            double height = rows * current.RowHeight;
+            if (!Session.IsFinite(height) || height > MaxFoldHeight) height = MaxFoldHeight;
+            if (height < minHeight) height = minHeight;
+            return new FoldElement(length, prefix, height, descent);
         }
     }
 
@@ -285,7 +290,14 @@ internal static class LongLineWindow {
 #endif
         bool disposed;
         bool busy;
+        bool deferredLayout;
+        bool deferredCaretSync;
         bool lastWrap;
+        const int MaxHorizontalPasses = 6;
+        int horizontalPasses;
+        double horizontalPassWidth;
+        double horizontalPassFontSize;
+        FontFamily horizontalPassFamily;
         double lastCaretY = double.NaN;
         bool revealImmediate;
         bool forceReveal;
@@ -394,15 +406,23 @@ internal static class LongLineWindow {
             if (document != null) {
                 document.Changing -= DocumentChanging;
                 document.Changed -= DocumentChanged;
+                document.UpdateFinished -= DocumentUpdateFinished;
             }
             document = editor.Document;
             windows.Clear();
             cacheOrder.Clear();
             changingWindow = null;
             lastCaretY = double.NaN;
+            horizontalPasses = 0;
+            if (flatHeight && !previewOwnsHeight) {
+                flatHeight = false;
+                flatPending = false;
+                SetLineHeight(restoreLineHeight);
+            }
             if (document != null) {
                 document.Changing += DocumentChanging;
                 document.Changed += DocumentChanged;
+                document.UpdateFinished += DocumentUpdateFinished;
             }
         }
 
@@ -410,8 +430,22 @@ internal static class LongLineWindow {
             return !disposed && document != null && Object.ReferenceEquals(document, editor.Document);
         }
 
+        bool ReadyForCaretLayout(bool deferCaret) {
+            if (!DocumentCurrent()) return false;
+            if (document.IsInUpdate) {
+                if (deferCaret) deferredCaretSync = true;
+                return false;
+            }
+            int line = editor.TextArea.Caret.Line;
+            return line >= 1 && line <= document.LineCount;
+        }
+
         bool CanRebuild(LineWindow state) {
-            return DocumentCurrent() && state != null && state.Line != null && !state.Line.IsDeleted;
+            return DocumentCurrent() && !document.IsInUpdate && state != null && state.Line != null && !state.Line.IsDeleted;
+        }
+
+        void DocumentUpdateFinished(object sender, EventArgs e) {
+            if (deferredLayout || deferredCaretSync) QueueLayout();
         }
 
         void DocumentReplaced(object sender, EventArgs e) { TrackDocument(); QueueLayout(); }
@@ -431,6 +465,7 @@ internal static class LongLineWindow {
         }
 
         void DocumentChanged(object sender, DocumentChangeEventArgs e) {
+            horizontalPasses = 0;
             if (changingWindow != null && !changingWindow.Line.IsDeleted) {
                 int start = changingStart - changingWindow.Line.Offset;
                 int end = changingEnd - changingWindow.Line.Offset;
@@ -458,6 +493,7 @@ internal static class LongLineWindow {
                 lastWrap = editor.WordWrap;
                 windows.Clear();
                 cacheOrder.Clear();
+                horizontalPasses = 0;
             }
             return editor.WordWrap ? GetWindow(line) : GetHorizontalWindow(line);
         }
@@ -550,6 +586,12 @@ internal static class LongLineWindow {
         }
 
         void SetBounds(LineWindow state, int start, int end) {
+            ClampHorizontalBounds(state, start, end, out start, out end);
+            state.Start = start;
+            state.End = end;
+        }
+
+        void ClampHorizontalBounds(LineWindow state, int start, int end, out int clampedStart, out int clampedEnd) {
             int length = state.Line.Length;
             start = Math.Max(0, Math.Min(start, length));
             if (start > 0 && start < length && char.IsLowSurrogate(document.GetCharAt(state.Line.Offset + start))
@@ -558,8 +600,8 @@ internal static class LongLineWindow {
             end = Math.Max(start, Math.Min(end, limit));
             if (end > start && end < length && char.IsHighSurrogate(document.GetCharAt(state.Line.Offset + end - 1))
                 && char.IsLowSurrogate(document.GetCharAt(state.Line.Offset + end))) end += end < limit ? 1 : -1;
-            state.Start = start;
-            state.End = end;
+            clampedStart = start;
+            clampedEnd = end;
         }
 
         static bool RealOffset(LineWindow state, int relative) {
@@ -567,7 +609,7 @@ internal static class LongLineWindow {
         }
 
         void CaretChanged(object sender, EventArgs e) {
-            if (busy || !DocumentCurrent() || editor.TextArea.Caret.Line > document.LineCount) return;
+            if (busy || !ReadyForCaretLayout(true)) return;
             DocumentLine line = document.GetLineByNumber(editor.TextArea.Caret.Line);
             if (line.Length > Threshold) {
                 int relative = editor.TextArea.Caret.Column - 1;
@@ -610,7 +652,7 @@ internal static class LongLineWindow {
         }
 
         internal bool RevealRange(int start, int length) {
-            if (busy || !DocumentCurrent() || length < 0) return false;
+            if (busy || length < 0 || !ReadyForCaretLayout(true)) return false;
             if (start < 0 || start > document.TextLength || (length > 0 && start == document.TextLength)) return false;
             DocumentLine line = document.GetLineByOffset(start);
             if (line.Length <= Threshold) return false;
@@ -738,7 +780,7 @@ internal static class LongLineWindow {
             } finally { busy = previousBusy; }
         }
 
-        void RebuildHorizontalRange(LineWindow state, int start, int end, int anchor, double screenX, int oppositeEdge = -1) {
+        void RebuildHorizontalRange(LineWindow state, int start, int end, int anchor, double screenX, int oppositeEdge = -1, bool layoutPass = false, bool keepOffset = false) {
             if (!CanRebuild(state)) return;
             bool previousBusy = busy;
             busy = true;
@@ -747,13 +789,17 @@ internal static class LongLineWindow {
                 HorizontalRebuilds++;
 #endif
                 SetBounds(state, start, end);
-                RebuildHorizontalCore(state, anchor, screenX, oppositeEdge);
+                RebuildHorizontalCore(state, anchor, screenX, oppositeEdge, layoutPass, keepOffset);
             } finally { busy = previousBusy; }
         }
 
-        void RebuildHorizontalCore(LineWindow state, int anchor, double screenX, int oppositeEdge = -1) {
+        void RebuildHorizontalCore(LineWindow state, int anchor, double screenX, int oppositeEdge = -1, bool layoutPass = false, bool keepOffset = false) {
             if (!CanRebuild(state)) return;
             View.Redraw(state.Line.Offset, state.Line.Length);
+            if (keepOffset) {
+                View.EnsureVisualLines();
+                return;
+            }
             VisualLine visual = View.GetOrConstructVisualLine(state.Line);
             int column = visual.GetVisualColumn(Math.Max(state.Start, Math.Min(state.End, anchor)));
             double newX = visual.GetVisualPosition(column, VisualYPosition.LineMiddle).X;
@@ -827,9 +873,10 @@ internal static class LongLineWindow {
 
         double ViewportHeight() { return Math.Max(1, ((IScrollInfo)View).ViewportHeight); }
         static bool Finite(double value) { return !double.IsNaN(value) && !double.IsInfinity(value); }
+        internal static bool IsFinite(double value) { return Finite(value); }
 
         void RememberCaret() {
-            if (!DocumentCurrent() || !View.VisualLinesValid) return;
+            if (!View.VisualLinesValid || !ReadyForCaretLayout(true)) return;
             VisualLine visual = View.GetVisualLine(editor.TextArea.Caret.Line);
             if (visual == null || visual.IsDisposed) return;
             LineWindow state;
@@ -871,7 +918,7 @@ internal static class LongLineWindow {
         }
 
         void ConfirmVerticalReveal() {
-            if (busy || !DocumentCurrent() || !editor.WordWrap) return;
+            if (busy || !editor.WordWrap || !ReadyForCaretLayout(true)) return;
             DocumentLine line = document.GetLineByNumber(editor.TextArea.Caret.Line);
             if (line.Length <= Threshold) return;
             LineWindow state = CurrentWindow(line);
@@ -885,7 +932,10 @@ internal static class LongLineWindow {
         void LayoutChanged(object sender, EventArgs e) { QueueLayout(); }
 
         void ScrollChanged(object sender, EventArgs e) {
-            if (!busy && !disposed && revealImmediate) forceReveal = true;
+            if (!busy && !disposed) {
+                horizontalPasses = 0;
+                if (revealImmediate) forceReveal = true;
+            }
             QueueLayout();
         }
 
@@ -964,14 +1014,20 @@ internal static class LongLineWindow {
                 QueueLayout();
                 return;
             }
+            if (document.IsInUpdate) { deferredLayout = true; return; }
             if (lastWrap != editor.WordWrap) {
                 lastWrap = editor.WordWrap;
                 windows.Clear();
                 cacheOrder.Clear();
-                UpdateHeightMode();
-                return;
+                horizontalPasses = 0;
             }
             if (UpdateHeightMode()) return;
+            deferredLayout = false;
+            if (deferredCaretSync) {
+                deferredCaretSync = false;
+                if (DocumentCurrent() && !document.IsInUpdate) CaretChanged(null, EventArgs.Empty);
+                if (!DocumentCurrent() || document.IsInUpdate) { deferredLayout = true; return; }
+            }
             busy = true;
             try {
                 if (editor.WordWrap) ProcessVerticalLayout(); else ProcessHorizontalLayout();
@@ -1052,12 +1108,18 @@ internal static class LongLineWindow {
         }
 
         void ProcessHorizontalLayout() {
+            if (!DocumentCurrent()) return;
+            if (document.IsInUpdate) { deferredLayout = true; return; }
             View.EnsureVisualLines();
             var visible = new List<VisualLine>(View.VisualLines);
-            double left = View.HorizontalOffset, right = left + ViewportWidth();
+            double left = View.HorizontalOffset, viewport = ViewportWidth(), right = left + viewport;
+            if (horizontalPasses > 0 && (viewport != horizontalPassWidth || editor.FontSize != horizontalPassFontSize
+                || !Object.ReferenceEquals(editor.FontFamily, horizontalPassFamily))) horizontalPasses = 0;
+            var plans = new List<HorizontalPlan>();
             foreach (VisualLine visual in visible) {
                 DocumentLine line = visual.FirstDocumentLine;
                 if (visual.IsDisposed || line.IsDeleted || line.Length <= Threshold) continue;
+                if (visual.TextLines.Count == 0 || left >= visual.TextLines[0].WidthIncludingTrailingWhitespace) continue;
                 LineWindow state = GetHorizontalWindow(line);
                 MeasureHorizontalWindow(state, visual);
                 int visStart = WindowCharAtX(visual, left);
@@ -1073,10 +1135,36 @@ internal static class LongLineWindow {
                 if (start > line.Length) start = line.Length;
                 if (end > line.Length) end = line.Length;
                 if (end < start) end = start;
-                RebuildHorizontalRange(state, start, end, visStart, 0);
-                break;
+                int clampedStart, clampedEnd;
+                ClampHorizontalBounds(state, start, end, out clampedStart, out clampedEnd);
+                if (clampedStart == state.Start && clampedEnd == state.End) continue;
+                plans.Add(new HorizontalPlan { State = state, Start = start, End = end, Anchor = visStart, OwnsCaret = caret >= visStart && caret <= visEnd });
+            }
+            if (plans.Count == 0) horizontalPasses = 0;
+            else if (horizontalPasses < MaxHorizontalPasses) {
+                if (horizontalPasses == 0) {
+                    horizontalPassWidth = viewport;
+                    horizontalPassFontSize = editor.FontSize;
+                    horizontalPassFamily = editor.FontFamily;
+                }
+                horizontalPasses++;
+                int primary = 0;
+                for (int i = 0; i < plans.Count; i++) if (plans[i].OwnsCaret) { primary = i; break; }
+                for (int i = 0; i < plans.Count; i++) {
+                    HorizontalPlan plan = plans[i];
+                    if (i == primary) continue;
+                    RebuildHorizontalRange(plan.State, plan.Start, plan.End, plan.Anchor, 0, -1, true, true);
+                }
+                HorizontalPlan owner = plans[primary];
+                RebuildHorizontalRange(owner.State, owner.Start, owner.End, owner.Anchor, 0, -1, true);
             }
             RememberCaret();
+        }
+
+        sealed class HorizontalPlan {
+            internal LineWindow State;
+            internal int Start, End, Anchor;
+            internal bool OwnsCaret;
         }
 
         void TextEntering(object sender, TextCompositionEventArgs e) { CaretChanged(sender, EventArgs.Empty); }
@@ -1092,6 +1180,7 @@ internal static class LongLineWindow {
         void UnfoldMouse(Point point) {
             if (busy || !DocumentCurrent() || point.X < 0 || point.Y < 0
                 || point.X >= View.ActualWidth || point.Y >= View.ActualHeight) return;
+            if (document.IsInUpdate) { deferredCaretSync = true; return; }
             if (!editor.WordWrap) { UnfoldMouseHorizontal(point); return; }
             View.EnsureVisualLines();
             double y = point.Y + View.VerticalOffset;
@@ -1127,7 +1216,7 @@ internal static class LongLineWindow {
         }
 
         void PreviewExecuted(object sender, ExecutedRoutedEventArgs e) {
-            if (busy || !DocumentCurrent() || e.Handled) return;
+            if (busy || e.Handled || !ReadyForCaretLayout(true)) return;
             CaretChanged(sender, EventArgs.Empty);
             if (!editor.WordWrap) return;
             int direction;
@@ -1155,6 +1244,7 @@ internal static class LongLineWindow {
         }
 
         void NavigateVertical(ExecutedRoutedEventArgs e, int direction, bool page, bool select) {
+            if (!ReadyForCaretLayout(false)) return;
             TextArea area = editor.TextArea;
             View.EnsureVisualLines();
             TextViewPosition current = area.Caret.Position;
@@ -1237,6 +1327,7 @@ internal static class LongLineWindow {
             if (document != null) {
                 document.Changing -= DocumentChanging;
                 document.Changed -= DocumentChanged;
+                document.UpdateFinished -= DocumentUpdateFinished;
             }
             View.ElementGenerators.Remove(generator);
             View.ElementGenerators.Remove(struts);

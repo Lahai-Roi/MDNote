@@ -398,6 +398,8 @@ public partial class MainWindow {
                 "before="+outlineBefore+", broken="+outlineUpdatedAfterBreak+", restored="+outlineUpdatedAfterRestore);
             VerifyR15OutlineAndShortcut(check);
             VerifyR16OutlineFreshness(live,check);
+            live.saved=live.text;live.savedTextMode=live.PlainText;live.Close();live=null;
+            Verify271ForegroundOwnership(outDir,check);
         }catch(Exception ex){all=false;exit=2;report.Append("EXCEPTION ").Append(ex).Append('\n');}
         finally {
             Markdown.LinkOpener=null;ProbeDefaults.Live=oldDefault;
@@ -534,10 +536,111 @@ public partial class MainWindow {
             check("fb18r18-issue9 source view async >20k lines anchor jump survives edit during scan",
                 window.source.CaretOffset==hugeExpected+1,
                 "caret="+window.source.CaretOffset+" expected="+(hugeExpected+1));
+
+            var dupHuge=new StringBuilder(22000*8);
+            for(int i=0;i<20050;i++)dupHuge.Append("line ").Append(i).Append('\n');
+            dupHuge.Append("## Dup Heading\n\n");
+            for(int i=0;i<50;i++)dupHuge.Append("mid ").Append(i).Append('\n');
+            dupHuge.Append("## Dup Heading\n");
+            string dupText=dupHuge.ToString();
+            int firstDupOffset=dupText.IndexOf("## Dup Heading",StringComparison.Ordinal);
+            window.LastLiveLinkError=null;
+            window.source.Document.Text=dupText;window.source.Select(0,0);LinkProbePump(window);
+            window.OpenLiveAnchor("#dup-heading-1");
+            const string insertedHeading="## Dup Heading\n";
+            window.source.Document.Insert(0,insertedHeading);
+            int expectedShiftedDup=firstDupOffset+insertedHeading.Length;
+            LinkProbeWaitFor(window,delegate{return window.source.CaretOffset==expectedShiftedDup;},4000);
+            check("2.7.1 fix5 >20k duplicate heading edit-during-scan retries to accurate heading without CTS error",
+                window.source.CaretOffset==expectedShiftedDup&&window.LastLiveLinkError==null,
+                "caret="+window.source.CaretOffset+" expected="+expectedShiftedDup+" err="+(window.LastLiveLinkError==null?"none":window.LastLiveLinkError.GetType().Name));
             window.preview.IsChecked=false;window.UpdateLivePreview();LinkProbePump(window);
         }finally{
             ShortcutStore.Apply(previous);
             window.saved=window.text;window.savedBaseline=null;window.recoveredDocument=false;window.savedTextMode=window.PlainText;window.Close();
+        }
+    }
+
+    static void Verify271ForegroundOwnership(string outDir,Action<string,bool,string> check){
+        var app=Application.Current;
+        string fileA=Path.Combine(outDir,"fg-a.md");
+        string fileB=Path.Combine(outDir,"fg-b.md");
+        string fileC=Path.Combine(outDir,"fg-c.md");
+        string fileD=Path.Combine(outDir,"fg-d.md");
+        string fileE=Path.Combine(outDir,"fg-e.md");
+        File.WriteAllText(fileA,"# A\n",new UTF8Encoding(false));
+        File.WriteAllText(fileB,"# B\n",new UTF8Encoding(false));
+        File.WriteAllText(fileC,"# C\n",new UTF8Encoding(false));
+        File.WriteAllText(fileD,"# D\n",new UTF8Encoding(false));
+        File.WriteAllText(fileE,"# E\n",new UTF8Encoding(false));
+        var created=new List<MainWindow>();
+        var raised=new List<MainWindow>();
+        var prevActive=DocumentActivation.ActiveWindow;
+        MainWindow.ForegroundRequested=delegate(MainWindow w){raised.Add(w);};
+        try{
+            var w1=new MainWindow {ShowInTaskbar=false,ShowActivated=false,Width=700,Height=500};
+            w1.Show();w1.Left=-20000;w1.SetOpenInTabs(false);w1.LoadFile(fileA);LinkProbePump(w1);
+            created.Add(w1);
+            DocumentActivation.ActiveWindow=w1;
+
+            raised.Clear();
+            DocumentActivation.DispatchFiles(app,new[]{fileB});LinkProbePump(w1);
+            MainWindow w2=MainWindow.WindowWithFile(app,fileB);
+            if(w2!=null&&w2!=w1){w2.Left=-20000;created.Add(w2);}
+            check("2.7.1 fix1 window-mode forward raises only new window, not previous window",
+                w2!=null&&w2!=w1&&raised.Contains(w2)&&!raised.Contains(w1),
+                "w2="+(w2!=null&&w2!=w1)+", raisedW1="+raised.Contains(w1)+", raisedW2="+raised.Contains(w2));
+
+            raised.Clear();
+            DocumentActivation.ActiveWindow=w1;
+            DocumentActivation.DispatchFiles(app,new[]{fileB});LinkProbePump(w1);
+            check("2.7.1 fix1 forward already-open file raises owning window only",
+                w2!=null&&raised.Contains(w2)&&!raised.Contains(w1),
+                "raisedW1="+raised.Contains(w1)+", raisedW2="+raised.Contains(w2));
+
+            raised.Clear();
+            var asyncDone=new System.Threading.Tasks.TaskCompletionSource<bool>();
+            var asyncOp=new FileOperation {Name=fileE,BringToForeground=true,Completion=asyncDone};
+            w1.EnqueueFileOperation(asyncOp);
+            LinkProbeWaitFor(w1,delegate{return asyncDone.Task.IsCompleted;},3000);
+            MainWindow wAsync=MainWindow.WindowWithFile(app,fileE);
+            if(wAsync!=null&&wAsync!=w1){wAsync.Left=-20000;created.Add(wAsync);}
+            check("2.7.1 fix1 async window-mode forward raises only new window, not previous window",
+                wAsync!=null&&wAsync!=w1&&raised.Contains(wAsync)&&!raised.Contains(w1),
+                "wAsync="+(wAsync!=null&&wAsync!=w1)+", raisedW1="+raised.Contains(w1)+", raisedAsync="+raised.Contains(wAsync));
+
+            raised.Clear();
+            w1.SetOpenInTabs(true);
+            DocumentActivation.ActiveWindow=w1;
+            int beforeTabCount=w1.OpenDocumentCount;
+            DocumentActivation.DispatchFiles(app,new[]{fileC});LinkProbePump(w1);
+            check("2.7.1 fix1 tab-mode forward reuses and raises target window",
+                w1.OpenDocumentCount==beforeTabCount+1&&raised.Contains(w1),
+                "tabs="+w1.OpenDocumentCount+"/"+(beforeTabCount+1)+", raisedW1="+raised.Contains(w1));
+
+            var wBlank=new MainWindow {ShowInTaskbar=false,ShowActivated=false,Width=700,Height=500};
+            wBlank.Show();wBlank.Left=-20000;wBlank.SetOpenInTabs(false);LinkProbePump(wBlank);
+            created.Add(wBlank);
+            raised.Clear();
+            DocumentActivation.ActiveWindow=wBlank;
+            DocumentActivation.DispatchFiles(app,new[]{fileD});LinkProbePump(wBlank);
+            check("2.7.1 fix1 window-mode untouched blank tab reuses and raises window",
+                MainWindow.WindowWithFile(app,fileD)==wBlank&&raised.Contains(wBlank),
+                "sameWindow="+(MainWindow.WindowWithFile(app,fileD)==wBlank)+", raisedBlank="+raised.Contains(wBlank));
+
+            raised.Clear();
+            int winBefore=app.Windows.Count;
+            DocumentActivation.DispatchFiles(app,new string[0]);LinkProbePump(w1);
+            MainWindow fresh=null;
+            foreach(Window win in app.Windows){var mw=win as MainWindow;if(mw!=null&&!created.Contains(mw)){fresh=mw;mw.Left=-20000;created.Add(mw);break;}}
+            check("2.7.1 fix1 empty forward creates and raises fresh window",
+                app.Windows.Count>winBefore&&fresh!=null&&raised.Contains(fresh)&&!raised.Contains(w1),
+                "created="+(fresh!=null)+", raisedFresh="+(fresh!=null&&raised.Contains(fresh))+", raisedW1="+raised.Contains(w1));
+        }finally{
+            MainWindow.ForegroundRequested=null;
+            DocumentActivation.ActiveWindow=prevActive;
+            foreach(var win in created){try{win.saved=win.text;win.savedBaseline=null;win.recoveredDocument=false;win.savedTextMode=win.PlainText;win.Close();}catch(Exception){}}
+            foreach(Window win in new List<Window>(app.Windows.Count>0?System.Linq.Enumerable.Cast<Window>(app.Windows):new Window[0])){var mw=win as MainWindow;if(mw!=null){try{mw.saved=mw.text;mw.savedBaseline=null;mw.recoveredDocument=false;mw.savedTextMode=mw.PlainText;mw.Close();}catch(Exception){}}}
         }
     }
 

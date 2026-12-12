@@ -222,8 +222,9 @@ namespace MDNote {public partial class MainWindow {
     Point TablePointerScreen(System.Windows.Input.MouseEventArgs e){
         try{return tableButton.PointToScreen(e.GetPosition(tableButton));}catch(InvalidOperationException){return e.GetPosition(tableButton);}
     }
-    void TableHoverEntered(Point screen){tableHoverArmed=!tablePickerEscClosed;tableHoverScreen=screen;}
+    void TableHoverEntered(Point screen){tableHoverArmed=!tablePickerEscClosed&&IsActive&&!IsDocumentDialogOpen;tableHoverScreen=screen;}
     bool TableHoverMoved(Point screen){
+        if(!IsActive||IsDocumentDialogOpen){tableHoverArmed=false;return false;}
         if(!tableHoverArmed||tablePickerEscClosed)return false;
         if(Math.Abs(screen.X-tableHoverScreen.X)<2&&Math.Abs(screen.Y-tableHoverScreen.Y)<2)return false;
         if(source!=null&&(source.ImeBusy||source.ImeCompositionActive()))return false;
@@ -231,7 +232,7 @@ namespace MDNote {public partial class MainWindow {
         if(tablePickerMenu==null||!tablePickerMenu.IsOpen){OpenTablePicker();tablePickerHoverOpened=true;QueueTablePickerClose();}
         return true;
     }
-    void OpenTablePicker(){tablePickerEscClosed=false;tablePickerHoverOpened=false;CancelTablePickerClose();if(!LiveFormat)return;if(tablePickerMenu!=null&&tablePickerMenu.IsOpen)return;CommitCompositionForMenu("table grid");ShowTablePicker();}
+    void OpenTablePicker(){tablePickerEscClosed=false;tablePickerHoverOpened=false;CancelTablePickerClose();if(!LiveFormat){tablePickerAnchor=null;return;}if(tablePickerMenu!=null&&tablePickerMenu.IsOpen){tablePickerAnchor=null;return;}CommitCompositionForMenu("table grid");ShowTablePicker();}
     void ShowTablePicker(){CancelTablePickerClose();var menu=tablePickerMenu=new ContextMenu();menu.Resources.MergedDictionaries.Add(Resources);ThemePickerMenu(menu);menu.Closed+=delegate{if(!Object.ReferenceEquals(tablePickerMenu,menu))return;tablePickerHoverOpened=false;CancelTablePickerClose();};menu.PreviewKeyDown+=delegate(object sender,System.Windows.Input.KeyEventArgs e){if(e.Key==System.Windows.Input.Key.Escape){CloseTablePicker(true);e.Handled=true;}};var host=new StackPanel {Margin=new Thickness(6)};var label=new TextBlock {Text=T("표 크기 선택"),Margin=new Thickness(0,0,0,5)};if(dark)label.SetResourceReference(TextBlock.ForegroundProperty,"Ink");host.Children.Add(label);var cells=new System.Windows.Controls.Primitives.UniformGrid {Rows=8,Columns=10};host.Children.Add(cells);var borders=new Border[8,10];for(int row=0;row<8;row++)for(int column=0;column<10;column++){int rr=row,cc=column;var cell=new Border {Width=19,Height=19,Margin=new Thickness(1),BorderThickness=new Thickness(1),Background=Brushes.Transparent};cell.SetResourceReference(Border.BorderBrushProperty,"ButtonLine");borders[row,column]=cell;cells.Children.Add(cell);cell.MouseEnter+=delegate{label.Text=TableSizeLabel(cc+1,"열")+" × "+TableSizeLabel(rr+1,"행");for(int y=0;y<8;y++)for(int x=0;x<10;x++)borders[y,x].Background=y<=rr&&x<=cc?(Brush)Resources["ActiveFill"]:Brushes.Transparent;};cell.MouseLeftButtonDown+=delegate{menu.IsOpen=false;InsertTable(cc+1,rr+1);};}var gridItem=new MenuItem {Header=host,StaysOpenOnClick=true};if(dark)gridItem.SetResourceReference(Control.ForegroundProperty,"Ink");menu.Items.Add(gridItem);menu.Items.Add(new Separator());var custom=new MenuItem {Header=T("사용자 지정 표…")};if(dark)custom.SetResourceReference(Control.ForegroundProperty,"Ink");menu.Items.Add(custom);custom.Click+=delegate{menu.IsOpen=false;ShowCustomTable();};FrameworkElement anchor=tablePickerAnchor==null?tableButton:tablePickerAnchor;tablePickerAnchor=null;ShowDropdown(anchor,menu);}
     string TableSizeLabel(int count,string key){
         string word=T(key);

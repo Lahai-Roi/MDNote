@@ -872,6 +872,13 @@ namespace MDNote
             return String.Join(", ", names.ToArray());
         }
 
+        static string DescribeSelected(TreeView tree)
+        {
+            TreeViewItem selected = tree.SelectedItem as TreeViewItem;
+            FolderTreeEntry entry = selected != null ? selected.Tag as FolderTreeEntry : null;
+            return entry != null ? entry.Name : "<none>";
+        }
+
         static string DescribeTreeItems(ItemCollection items)
         {
             if (items == null)
@@ -1059,6 +1066,18 @@ namespace MDNote
                     Check(
                         switchedToExisting && window.OpenDocumentCount == countBeforeSwitch,
                         "Activating already-open note2.md switches to existing tab without duplicating [countBefore=" + countBeforeSwitch.ToString(CultureInfo.InvariantCulture) + ", countNow=" + window.OpenDocumentCount.ToString(CultureInfo.InvariantCulture) + ", path=" + Convert.ToString(Field(window, typeof(MainWindow), "path"), CultureInfo.InvariantCulture) + "]",
+                        lines,
+                        failures);
+
+                    TreeViewItem sub10Item = (TreeViewItem)folderTree.Items[1];
+                    FolderTreeEntry sub10Entry = (FolderTreeEntry)sub10Item.Tag;
+                    bool sub10Unloaded = sub10Entry.IsFolder && !sub10Entry.Loaded;
+                    ActivateTreeItemWithEnter(window, folderTree, sub10Item);
+                    bool sub10Loaded = PumpUntil(delegate { return sub10Entry.Loaded; }, 4000);
+                    Pump();
+                    Check(
+                        sub10Unloaded && sub10Loaded && sub10Item.IsExpanded && Object.ReferenceEquals(folderTree.SelectedItem, sub10Item),
+                        "Enter on an unloaded folder keeps that folder selected after its children load [unloadedBefore=" + sub10Unloaded.ToString() + ", loaded=" + sub10Loaded.ToString() + ", expanded=" + sub10Item.IsExpanded.ToString() + ", selected=" + DescribeSelected(folderTree) + "]",
                         lines,
                         failures);
                 }

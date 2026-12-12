@@ -8,7 +8,7 @@ using System.Windows.Media;
 namespace MDNote {public partial class MainWindow {
     internal string TaskTooltip(){return T("체크/해제 | 저장 필요");}
     internal bool SelectAllUsesCodeBlocks{get{return !PlainText;}}
-    void UpdateCodeAvailability(){bool enabled=LiveFormat;foreach(Control c in new Control[]{boldButton,italicButton,strikeButton,underlineButton,codeButton,headingButton,listButton,taskButton,sizes,colorMain,colorArrow,blockButton,quoteButton,ruleButton,tableButton})c.IsEnabled=enabled;Active(blockButton,false);}
+    void UpdateCodeAvailability(){bool enabled=LiveFormat;foreach(Control c in new Control[]{boldButton,italicButton,strikeButton,underlineButton,codeButton,headingButton,headingChevron,listButton,listChevron,taskButton,sizes,colorMain,colorArrow,blockButton,quoteButton,ruleButton,tableButton})c.IsEnabled=enabled;Active(blockButton,false);}
     void ToggleCodeBlock(){LiveCodeBlock();}
     void ToggleTaskList(){LiveList(ListKind.Task);}
     void ToggleCurrentCheck(){LiveCheck();}

@@ -177,6 +177,15 @@ internal static class MarkdownStructuralInputProbe {
                 all = false;
                 report.Append("FAIL table numbering carries independently of table indent and outdent: ").Append(sequenceDetail).Append('\n');
             }
+            cases++;
+            if (Run271Fix2AndFix3Checks(out sequenceDetail)) {
+                passed++;
+                report.Append("PASS 2.7.1 fix2 pasted fences + symmetric child shift and fix3 ScanListRun continuations\n");
+            } else {
+                failed++;
+                all = false;
+                report.Append("FAIL 2.7.1 fix2 pasted fences + symmetric child shift and fix3 ScanListRun continuations: ").Append(sequenceDetail).Append('\n');
+            }
             if (extra != null) {
                 report.Append("\n## Live view list autoformat\n");
                 Action<string, bool, string> extraCheck = delegate(string name, bool ok, string detail) {
@@ -261,7 +270,7 @@ internal static class MarkdownStructuralInputProbe {
     // SourceBackspace): the line break goes and the items after it keep counting. Null leaves the key to the editor's own delete.
     static Func<TextDocument, int, int, CommandResult> JoinOrderedKey(bool back) {
         return delegate(TextDocument document, int start, int length) {
-            return MarkdownStructuralInput.JoinOrdered(document, start, back);
+            return MarkdownStructuralInput.JoinOrdered(document, start, back, true);
         };
     }
 
@@ -447,6 +456,607 @@ internal static class MarkdownStructuralInputProbe {
 
     static string Escape(string text) {
         return text.Replace("\r", "\\r").Replace("\n", "\\n").Replace("\t", "\\t");
+    }
+
+    static string ApplyEditsForTest(TextDocument doc, CommandResult res) {
+        if (res != null && res.Edits != null) ApplyEdits(doc, res);
+        return doc.Text;
+    }
+
+    static bool Run271Fix2AndFix3Checks(out string detail) {
+        detail = null;
+        // Fix 2a: fence containing --- inside pasted list does not break list numbering
+        {
+            var doc = new TextDocument("1. ");
+            var res = MainWindow.PlanContainerPaste(doc, null, 3, 0, "1. a\n   ```\n---\n   ```\n2. b", "\n", false, true, false);
+            string got = ApplyEditsForTest(doc, res);
+            const string want = "1. a\n   ```\n---\n   ```\n2. b";
+            if (got != want) { detail = "fix2a got=[" + Escape(got) + "] want=[" + Escape(want) + "]"; return false; }
+        }
+        // Fix 2b (advisor Input A): RenumberAfterPaste skips fenced fake list item
+        {
+            var doc = new TextDocument("1. \n2. b");
+            var res = MainWindow.PlanContainerPaste(doc, null, 3, 0, "1. x\n   ```\n7. fake\n   ```", "\n", false, true, false);
+            string got = ApplyEditsForTest(doc, res);
+            const string want = "1. x\n   ```\n7. fake\n   ```\n2. b";
+            if (got != want) { detail = "fix2b got=[" + Escape(got) + "] want=[" + Escape(want) + "]"; return false; }
+        }
+        // Fix 2c (advisor Input B): NumberInsertedListRun skips fenced fake list item and renumbers following anchor
+        {
+            var doc = new TextDocument("1. a\n2. b");
+            var res = MainWindow.PlanContainerPaste(doc, null, 5, 0, "1. x\n   ```\n1. fake\n   ```\n", "\n", false, true, false);
+            string got = ApplyEditsForTest(doc, res);
+            const string want = "1. a\n2. x\n   ```\n1. fake\n   ```\n3. b";
+            if (got != want) { detail = "fix2c got=[" + Escape(got) + "] want=[" + Escape(want) + "]"; return false; }
+        }
+        // Fix 2d: unclosed fence in paste does not renumber following items (PlacementKeepsShape guards container paste, and RenumberAfterPaste also refuses)
+        {
+            var doc = new TextDocument("1. \n2. b");
+            var res = new CommandResult { SelectionStart = 20 };
+            res.Add(0, 3, "1. x\n   ```\n7. fake");
+            MarkdownStructuralInput.RenumberAfterPaste(doc, res, "1. ");
+            string got = ApplyEditsForTest(doc, res);
+            const string want = "1. x\n   ```\n7. fake\n2. b";
+            if (got != want) { detail = "fix2d got=[" + Escape(got) + "] want=[" + Escape(want) + "]"; return false; }
+        }
+        // Fix 2e: ContinuePastedLines keeps fenced --- and fake list items verbatim
+        {
+            string got = MainWindow.ContinuePastedLines("a\n   ```\n---\n1. fake\n   ```\nb", "1. ", "\n", false, 2);
+            const string want = "a\n   ```\n---\n1. fake\n   ```\n2. b";
+            if (got != want) { detail = "fix2e got=[" + Escape(got) + "] want=[" + Escape(want) + "]"; return false; }
+        }
+        // Fix 2f: symmetric ChildShiftCrosses prevents positive delta from pushing 3-space fence to 4 spaces
+        {
+            if (!MarkdownStructuralInput.ChildShiftCrosses("   ```", 0, 3, 1)) {
+                detail = "fix2f ChildShiftCrosses(+1) returned false for 3-space fence";
+                return false;
+            }
+            var doc = new TextDocument("10. ");
+            var res = MainWindow.PlanContainerPaste(doc, null, 4, 0, "9. a\n   ```\ncode\n   ```", "\n", false, true, false);
+            string got = ApplyEditsForTest(doc, res);
+            const string want = "10. a\n   ```\ncode\n   ```";
+            if (got != want) { detail = "fix2f paste got=[" + Escape(got) + "] want=[" + Escape(want) + "]"; return false; }
+        }
+        // Fix 2g: StartsShallowBlock does not false-positive on inline HTML, autolinks, non-math $$, or +delta [TOC]
+        {
+            string[] allowPos = new string[] { "   <ins>t</ins>", "   <u>t</u>", "   <kbd>Ctrl</kbd>", "   <https://example.com>", "   < 10", "   $$100", "   [TOC]" };
+            for (int k = 0; k < allowPos.Length; k++) {
+                if (MarkdownStructuralInput.ChildShiftCrosses(allowPos[k], 0, 3, 1)) {
+                    detail = "fix2g false positive on [" + allowPos[k] + "]";
+                    return false;
+                }
+            }
+            string[] blockPos = new string[] { "   <div>", "   </details>", "   <h2>t</h2>", "   <table>", "   $$", "   $$x$$" };
+            for (int k = 0; k < blockPos.Length; k++) {
+                if (!MarkdownStructuralInput.ChildShiftCrosses(blockPos[k], 0, 3, 1)) {
+                    detail = "fix2g missed shallow block [" + blockPos[k] + "]";
+                    return false;
+                }
+            }
+            if (!MarkdownStructuralInput.ChildShiftCrosses("    <div>", 0, 4, -1) ||
+                !MarkdownStructuralInput.ChildShiftCrosses("    [TOC]", 0, 4, -1)) {
+                detail = "fix2g missed negative crossing for <div> or [TOC]";
+                return false;
+            }
+        }
+        // Fix 2h: 9.->10. shifts inline HTML, autolink, sublist, and [TOC] children to 4 spaces
+        {
+            var doc = new TextDocument("8. eighth\n9. ninth\n   1. sub\n   <ins>note</ins>\n   <https://example.com>\n   [TOC]\n10. tenth");
+            var res = MarkdownStructuralInput.Enter(doc, 9, 0);
+            string got = ApplyEditsForTest(doc, res);
+            const string want = "8. eighth\n9. \n10. ninth\n    1. sub\n    <ins>note</ins>\n    <https://example.com>\n    [TOC]\n11. tenth";
+            if (got != want) { detail = "fix2h got=[" + Escape(got) + "] want=[" + Escape(want) + "]"; return false; }
+            var checkDoc = new TextDocument(got);
+            var tocBlock = MarkdownLivePreview.BlockAt(checkDoc, checkDoc.GetLineByNumber(7));
+            if (tocBlock.IsToc) { detail = "fix2h [TOC] became live TOC"; return false; }
+        }
+        // Fix 2i: 9.->10. shifts intro paragraph before 3-space fence to 4 spaces while keeping fence at 3 spaces and list alive
+        {
+            var doc = new TextDocument("8. eighth\n9. ninth\n   intro\n   ```js\n   code\n   ```\n10. tenth");
+            var res = MarkdownStructuralInput.Enter(doc, 9, 0);
+            string got = ApplyEditsForTest(doc, res);
+            const string want = "8. eighth\n9. \n10. ninth\n    intro\n   ```js\n   code\n   ```\n10. tenth";
+            if (got != want) { detail = "fix2i enter got=[" + Escape(got) + "] want=[" + Escape(want) + "]"; return false; }
+            var checkDoc = new TextDocument(got);
+            var nextBlock = MarkdownLivePreview.BlockAt(checkDoc, checkDoc.GetLineByNumber(8));
+            if (nextBlock.After.List == null || nextBlock.After.List.Number != 11) {
+                detail = "fix2i list broken after fence";
+                return false;
+            }
+            var pasteDoc = new TextDocument("10. ");
+            var pasteRes = MainWindow.PlanContainerPaste(pasteDoc, null, 4, 0, "1. a\n   intro\n   ```js\n   code\n   ```\n2. b", "\n", false, true, false);
+            string pasteGot = ApplyEditsForTest(pasteDoc, pasteRes);
+            const string pasteWant = "10. a\n    intro\n   ```js\n   code\n   ```\n11. b";
+            if (pasteGot != pasteWant) { detail = "fix2i paste got=[" + Escape(pasteGot) + "] want=[" + Escape(pasteWant) + "]"; return false; }
+        }
+        // Fix 3a: ScanListRun recognizes indented continuation after Tab indent
+        {
+            var doc = new TextDocument("1. p\n2. q\n      cont\n   1. r");
+            var res = MarkdownStructuralInput.Tab(doc, 6, 0, false);
+            string got = ApplyEditsForTest(doc, res);
+            const string want = "1. p\n   1. q\n      cont\n   2. r";
+            if (got != want) { detail = "fix3a got=[" + Escape(got) + "] want=[" + Escape(want) + "]"; return false; }
+        }
+        // Fix 3b (advisor Shift+Tab): unmoved sibling seeds runLevel while moved item keeps its continuation
+        {
+            var doc = new TextDocument("- a\n  1. b\n1. x\n  1. y\n     cont\n1. z");
+            int start = doc.GetLineByNumber(2).Offset;
+            int end = doc.GetLineByNumber(4).EndOffset;
+            var res = MarkdownStructuralInput.Tab(doc, start, end - start, true);
+            string got = ApplyEditsForTest(doc, res);
+            const string want = "- a\n1. b\n2. x\n3. y\n     cont\n4. z";
+            if (got != want) { detail = "fix3b got=[" + Escape(got) + "] want=[" + Escape(want) + "]"; return false; }
+        }
+        // Fix 3c (negative): insufficient indent non-continuation does not merge list runs
+        {
+            var doc = new TextDocument("1. p\n2. q\n   plain3\n   1. r");
+            var res = MarkdownStructuralInput.Tab(doc, 6, 0, false);
+            string got = ApplyEditsForTest(doc, res);
+            const string want = "1. p\n   1. q\n   plain3\n   1. r";
+            if (got != want) { detail = "fix3c got=[" + Escape(got) + "] want=[" + Escape(want) + "]"; return false; }
+        }
+        // Fix 3d (negative): plain paragraph separates ordered list runs
+        {
+            var doc = new TextDocument("1. a\npara\n1. x");
+            var res = MarkdownStructuralInput.Enter(doc, 4, 0);
+            string got = ApplyEditsForTest(doc, res);
+            const string want = "1. a\n2. \npara\n1. x";
+            if (got != want) { detail = "fix3d got=[" + Escape(got) + "] want=[" + Escape(want) + "]"; return false; }
+        }
+        // Fix 2j (A1): 3-space fence opener inside 1.->10. paste keeps downstream renumbering; col-0 fence or 3-space outro still stops it
+        {
+            var doc = new TextDocument("10. \n11. eleven");
+            var res = MainWindow.PlanContainerPaste(doc, null, 4, 0, "1. first\n2. second\n   ```\n   code\n   ```", "\n", false, true, false);
+            string got = ApplyEditsForTest(doc, res);
+            const string want = "10. first\n11. second\n   ```\n   code\n   ```\n12. eleven";
+            if (got != want) { detail = "fix2j caret got=[" + Escape(got) + "] want=[" + Escape(want) + "]"; return false; }
+
+            var lineStartDoc = new TextDocument("9. nine\n10. ten");
+            int lineStart = lineStartDoc.GetLineByNumber(2).Offset;
+            var lineStartRes = MainWindow.PlanContainerPaste(lineStartDoc, null, lineStart, 0, "1. inserted\n   ```\n   code\n   ```\n", "\n", false, true, false);
+            string lineStartGot = ApplyEditsForTest(lineStartDoc, lineStartRes);
+            const string lineStartWant = "9. nine\n10. inserted\n   ```\n   code\n   ```\n11. ten";
+            if (lineStartGot != lineStartWant) { detail = "fix2j lineStart got=[" + Escape(lineStartGot) + "] want=[" + Escape(lineStartWant) + "]"; return false; }
+
+            var col0Doc = new TextDocument("10. \n11. eleven");
+            var col0Res = MainWindow.PlanContainerPaste(col0Doc, null, 4, 0, "1. first\n2. second\n```\ncode\n```", "\n", false, true, false);
+            string col0Got = ApplyEditsForTest(col0Doc, col0Res);
+            const string col0Want = "10. first\n11. second\n```\ncode\n```\n11. eleven";
+            if (col0Got != col0Want) { detail = "fix2j col0 got=[" + Escape(col0Got) + "] want=[" + Escape(col0Want) + "]"; return false; }
+
+            var outroDoc = new TextDocument("10. \n11. eleven");
+            var outroRes = MainWindow.PlanContainerPaste(outroDoc, null, 4, 0, "1. first\n2. second\n   ```\n   code\n   ```\n   outro", "\n", false, true, false);
+            string outroGot = ApplyEditsForTest(outroDoc, outroRes);
+            const string outroWant = "10. first\n11. second\n   ```\n   code\n   ```\n    outro\n12. eleven";
+            if (outroGot != outroWant) { detail = "fix2j outro got=[" + Escape(outroGot) + "] want=[" + Escape(outroWant) + "]"; return false; }
+        }
+        // Fix 2k (A1 non-Tab delta>0 break + owned $$ / <table> vs one-line $$x$$)
+        {
+            var enterDoc = new TextDocument("8. eight\n9. nine\n   # heading\n10. ten");
+            var enterRes = MarkdownStructuralInput.Enter(enterDoc, 8, 0);
+            string enterGot = ApplyEditsForTest(enterDoc, enterRes);
+            const string enterWant = "8. eight\n9. \n10. nine\n   # heading\n10. ten";
+            if (enterGot != enterWant) { detail = "fix2k enter got=[" + Escape(enterGot) + "] want=[" + Escape(enterWant) + "]"; return false; }
+
+            var caretDoc = new TextDocument("10. \n11. eleven");
+            var caretRes = MainWindow.PlanContainerPaste(caretDoc, null, 4, 0, "1. a\n   # heading\n2. b", "\n", false, true, false);
+            string caretGot = ApplyEditsForTest(caretDoc, caretRes);
+            const string caretWant = "10. a\n   # heading\n2. b\n3. eleven";
+            if (caretGot != caretWant) { detail = "fix2k caret got=[" + Escape(caretGot) + "] want=[" + Escape(caretWant) + "]"; return false; }
+
+            var lsDoc = new TextDocument("9. nine\n10. ten");
+            var lsRes = MainWindow.PlanContainerPaste(lsDoc, null, lsDoc.GetLineByNumber(2).Offset, 0, "1. a\n   # heading\n2. b\n", "\n", false, true, false);
+            string lsGot = ApplyEditsForTest(lsDoc, lsRes);
+            const string lsWant = "9. nine\n10. a\n   # heading\n2. b\n3. ten";
+            if (lsGot != lsWant) { detail = "fix2k lineStart got=[" + Escape(lsGot) + "] want=[" + Escape(lsWant) + "]"; return false; }
+
+            var mathDoc = new TextDocument("10. ");
+            var mathRes = MainWindow.PlanContainerPaste(mathDoc, null, 4, 0, "1. x\n   $$\n   y\n   $$\n2. z", "\n", false, true, false);
+            string mathGot = ApplyEditsForTest(mathDoc, mathRes);
+            const string mathWant = "10. x\n   $$\n   y\n   $$\n11. z";
+            if (mathGot != mathWant) { detail = "fix2k math got=[" + Escape(mathGot) + "] want=[" + Escape(mathWant) + "]"; return false; }
+
+            var tblDoc = new TextDocument("10. ");
+            var tblRes = MainWindow.PlanContainerPaste(tblDoc, null, 4, 0, "1. x\n   <table>\n   <tr><td>y</td></tr>\n   </table>\n2. z", "\n", false, true, false);
+            string tblGot = ApplyEditsForTest(tblDoc, tblRes);
+            const string tblWant = "10. x\n   <table>\n   <tr><td>y</td></tr>\n   </table>\n11. z";
+            if (tblGot != tblWant) { detail = "fix2k table got=[" + Escape(tblGot) + "] want=[" + Escape(tblWant) + "]"; return false; }
+
+            var oneMathDoc = new TextDocument("10. ");
+            var oneMathRes = MainWindow.PlanContainerPaste(oneMathDoc, null, 4, 0, "1. x\n   $$y$$\n2. z", "\n", false, true, false);
+            string oneMathGot = ApplyEditsForTest(oneMathDoc, oneMathRes);
+            const string oneMathWant = "10. x\n   $$y$$\n2. z";
+            if (oneMathGot != oneMathWant) { detail = "fix2k oneLineMath got=[" + Escape(oneMathGot) + "] want=[" + Escape(oneMathWant) + "]"; return false; }
+        }
+        // Fix 2l (A2 quoted fence and setext === shift cleanly on delta>0)
+        {
+            var qFenceDoc = new TextDocument("> 8. eight\n> 9. nine\n>    ```\n>    code\n>    ```\n> 10. ten");
+            var qFenceRes = MarkdownStructuralInput.Enter(qFenceDoc, 10, 0);
+            string qFenceGot = ApplyEditsForTest(qFenceDoc, qFenceRes);
+            const string qFenceWant = "> 8. eight\n> 9. \n> 10. nine\n>     ```\n>     code\n>     ```\n> 11. ten";
+            if (qFenceGot != qFenceWant) { detail = "fix2l qFence got=[" + Escape(qFenceGot) + "] want=[" + Escape(qFenceWant) + "]"; return false; }
+
+            var qSetextDoc = new TextDocument("> 8. eight\n> 9. nine\n>    ===\n> 10. ten");
+            var qSetextRes = MarkdownStructuralInput.Enter(qSetextDoc, 10, 0);
+            string qSetextGot = ApplyEditsForTest(qSetextDoc, qSetextRes);
+            const string qSetextWant = "> 8. eight\n> 9. \n> 10. nine\n>     ===\n> 11. ten";
+            if (qSetextGot != qSetextWant) { detail = "fix2l qSetext got=[" + Escape(qSetextGot) + "] want=[" + Escape(qSetextWant) + "]"; return false; }
+        }
+        // Fix 2m (A3 1-2 space owned fence opener keeps NumberInsertedListRun and PlanListBlockAtCaret aligned with RenumberAfterPaste)
+        {
+            var lsDoc = new TextDocument("1. one\n2. two\n3. three\n4. four\n5. five");
+            var lsRes = MainWindow.PlanContainerPaste(lsDoc, null, lsDoc.GetLineByNumber(5).Offset, 0, "1. inserted\n  ```\n  code\n  ```\n", "\n", false, true, false);
+            string lsGot = ApplyEditsForTest(lsDoc, lsRes);
+            const string lsWant = "1. one\n2. two\n3. three\n4. four\n5. inserted\n  ```\n  code\n  ```\n6. five";
+            if (lsGot != lsWant) { detail = "fix2m lineStart got=[" + Escape(lsGot) + "] want=[" + Escape(lsWant) + "]"; return false; }
+
+            var caretDoc = new TextDocument("5. \n6. six");
+            var caretRes = MainWindow.PlanContainerPaste(caretDoc, null, 3, 0, "1. a\n2. b\n  ```\n  code\n  ```", "\n", false, true, false);
+            string caretGot = ApplyEditsForTest(caretDoc, caretRes);
+            const string caretWant = "5. a\n6. b\n  ```\n  code\n  ```\n7. six";
+            if (caretGot != caretWant) { detail = "fix2m caret got=[" + Escape(caretGot) + "] want=[" + Escape(caretWant) + "]"; return false; }
+        }
+        // Fix 2n (R4 A1): closed owned $$ and <table> preserve childDelta for post-block children, handle col-0 body lines, and reject unclosed $$
+        {
+            var mDoc = new TextDocument("10. ");
+            var mRes = MainWindow.PlanContainerPaste(mDoc, null, 4, 0, "1. first\n   $$\n   x^2\n   $$\n   child para\n2. second", "\n", false, true, false);
+            string mGot = ApplyEditsForTest(mDoc, mRes);
+            const string mWant = "10. first\n   $$\n   x^2\n   $$\n    child para\n11. second";
+            if (mGot != mWant) { detail = "fix2n math-child got=[" + Escape(mGot) + "] want=[" + Escape(mWant) + "]"; return false; }
+
+            var tDoc = new TextDocument("10. ");
+            var tRes = MainWindow.PlanContainerPaste(tDoc, null, 4, 0, "1. first\n   <table><tr><td>a</td></tr></table>\n   child para\n2. second", "\n", false, true, false);
+            string tGot = ApplyEditsForTest(tDoc, tRes);
+            const string tWant = "10. first\n   <table><tr><td>a</td></tr></table>\n    child para\n11. second";
+            if (tGot != tWant) { detail = "fix2n table1-child got=[" + Escape(tGot) + "] want=[" + Escape(tWant) + "]"; return false; }
+
+            var lsDoc = new TextDocument("9. prev\n10. existing");
+            var lsRes = MainWindow.PlanContainerPaste(lsDoc, null, lsDoc.GetLineByNumber(2).Offset, 0, "1. first\n   $$\n   x^2\n   $$\n   child para\n2. second\n", "\n", false, true, false);
+            string lsGot = ApplyEditsForTest(lsDoc, lsRes);
+            const string lsWant = "9. prev\n10. first\n   $$\n   x^2\n   $$\n    child para\n11. second\n12. existing";
+            if (lsGot != lsWant) { detail = "fix2n lineStart-math got=[" + Escape(lsGot) + "] want=[" + Escape(lsWant) + "]"; return false; }
+
+            var uncDoc = new TextDocument("10. ");
+            var uncRes = MainWindow.PlanContainerPaste(uncDoc, null, 4, 0, "1. first\n   $$\n   plain text\n2. second", "\n", false, true, false);
+            string uncGot = ApplyEditsForTest(uncDoc, uncRes);
+            const string uncWant = "10. first\n   $$\n   plain text\n2. second";
+            if (uncGot != uncWant) { detail = "fix2n unclosed-math got=[" + Escape(uncGot) + "] want=[" + Escape(uncWant) + "]"; return false; }
+
+            var bodyDoc = new TextDocument("9. prev\n10. existing");
+            var bodyRes = MainWindow.PlanContainerPaste(bodyDoc, null, bodyDoc.GetLineByNumber(2).Offset, 0, "1. first\n   $$\nx^2\n   $$\n", "\n", false, true, false);
+            string bodyGot = ApplyEditsForTest(bodyDoc, bodyRes);
+            const string bodyWant = "9. prev\n10. first\n   $$\nx^2\n   $$\n11. existing";
+            if (bodyGot != bodyWant) { detail = "fix2n col0-math-body got=[" + Escape(bodyGot) + "] want=[" + Escape(bodyWant) + "]"; return false; }
+
+            var tblBodyDoc = new TextDocument("10. ");
+            var tblBodyRes = MainWindow.PlanContainerPaste(tblBodyDoc, null, 4, 0, "1. first\n   <table>\n<tr><td>a</td></tr>\n</table>\n2. second", "\n", false, true, false);
+            string tblBodyGot = ApplyEditsForTest(tblBodyDoc, tblBodyRes);
+            const string tblBodyWant = "10. first\n   <table>\n<tr><td>a</td></tr>\n</table>\n11. second";
+            if (tblBodyGot != tblBodyWant) { detail = "fix2n col0-table-body got=[" + Escape(tblBodyGot) + "] want=[" + Escape(tblBodyWant) + "]"; return false; }
+        }
+        // Fix 2o (R4 A2 + advisor): ContinuePastedLines owned fence in 2-digit/indented lists, hasSuffix math closer exclusion, aligned tight table
+        {
+            string ordGot = MainWindow.ContinuePastedLines(" more\n   ```\nx = 1\n   ```\nnext", "11. ", "\n", false, 11, 4);
+            const string ordWant = " more\n   ```\nx = 1\n   ```\n11. next";
+            if (ordGot != ordWant) { detail = "fix2o ord10 got=[" + Escape(ordGot) + "] want=[" + Escape(ordWant) + "]"; return false; }
+
+            string indGot = MainWindow.ContinuePastedLines(" more\n   ```\nx = 1\n   ```\nnext", "  - ", "\n", false, 0, 4);
+            const string indWant = " more\n   ```\nx = 1\n   ```\n  - next";
+            if (indGot != indWant) { detail = "fix2o indBullet got=[" + Escape(indGot) + "] want=[" + Escape(indWant) + "]"; return false; }
+
+            string sufGot = MainWindow.ContinuePastedLines("x\n $$\ny\n $$", "- ", "\n", true, 0, 2);
+            const string sufWant = "x\n-  $$\n- y\n-  $$";
+            if (sufGot != sufWant) { detail = "fix2o hasSuffix-math got=[" + Escape(sufGot) + "] want=[" + Escape(sufWant) + "]"; return false; }
+
+            string tblGot = MainWindow.ContinuePastedLines("x\n<table>\n<tr><td>a</td></tr>\n</table>\ny", "- ", "\n", false, 0, 2);
+            const string tblWant = "x\n<table>\n<tr><td>a</td></tr>\n</table>\n- y";
+            if (tblGot != tblWant) { detail = "fix2o aligned-table got=[" + Escape(tblGot) + "] want=[" + Escape(tblWant) + "]"; return false; }
+        }
+        // Fix 2p (R4 A3 + R5 Opus A1 + advisor): PlanListBlockAtCaret rebases verbatim indent and clamps closers <= 3 spaces
+        {
+            var deepDoc = new TextDocument("  1. ");
+            var deepRes = MainWindow.PlanContainerPaste(deepDoc, null, 5, 0, "1. first\n ```\nlet x = 1;\n  ```\n2. second", "\n", false, true, false);
+            string deepGot = ApplyEditsForTest(deepDoc, deepRes);
+            const string deepWant = "  1. first\n   ```\n  let x = 1;\n   ```\n  2. second";
+            if (deepGot != deepWant) { detail = "fix2p deep-head got=[" + Escape(deepGot) + "] want=[" + Escape(deepWant) + "]"; return false; }
+
+            var opusDoc = new TextDocument("  - ");
+            var opusRes = MainWindow.PlanContainerPaste(opusDoc, null, 4, 0, "- step\n```bash\nif x; then\n  echo\nfi\n```", "\n", false, true, false);
+            string opusGot = ApplyEditsForTest(opusDoc, opusRes);
+            const string opusWant = "  - step\n  ```bash\n  if x; then\n    echo\n  fi\n  ```";
+            if (opusGot != opusWant) { detail = "fix2p opus-a1 got=[" + Escape(opusGot) + "] want=[" + Escape(opusWant) + "]"; return false; }
+
+            var shalDoc = new TextDocument("1. ");
+            var shalRes = MainWindow.PlanContainerPaste(shalDoc, null, 3, 0, "  1. a\n     ```\n     x\n     ```\n  2. b", "\n", false, true, false);
+            string shalGot = ApplyEditsForTest(shalDoc, shalRes);
+            const string shalWant = "1. a\n   ```\n   x\n   ```\n2. b";
+            if (shalGot != shalWant) { detail = "fix2p shallow-fence got=[" + Escape(shalGot) + "] want=[" + Escape(shalWant) + "]"; return false; }
+
+            var shalMathDoc = new TextDocument("10. ");
+            var shalMathRes = MainWindow.PlanContainerPaste(shalMathDoc, null, 4, 0, "  1. first\n     $$\n     x^2\n     $$\n     child para\n  2. second", "\n", false, true, false);
+            string shalMathGot = ApplyEditsForTest(shalMathDoc, shalMathRes);
+            const string shalMathWant = "10. first\n   $$\n   x^2\n   $$\n    child para\n11. second";
+            if (shalMathGot != shalMathWant) { detail = "fix2p shallow-math got=[" + Escape(shalMathGot) + "] want=[" + Escape(shalMathWant) + "]"; return false; }
+        }
+        // Fix 2q (advisor R2): list-absorbed quote line before owned fence or math keeps Quote=0
+        {
+            string contGot = MainWindow.ContinuePastedLines("a\n   > note\n   ```\ncode\n   ```\nb", "1. ", "\n", false, 2, 3);
+            const string contWant = "a\n   > note\n   ```\ncode\n   ```\n2. b";
+            if (contGot != contWant) { detail = "fix2q continue got=[" + Escape(contGot) + "] want=[" + Escape(contWant) + "]"; return false; }
+
+            var renDoc = new TextDocument("1. \n2. b");
+            var renRes = MainWindow.PlanContainerPaste(renDoc, null, 3, 0, "1. x\n2. y\n   > note\n   ```\n   code\n   ```", "\n", false, true, false);
+            string renGot = ApplyEditsForTest(renDoc, renRes);
+            const string renWant = "1. x\n2. y\n   > note\n   ```\n   code\n   ```\n3. b";
+            if (renGot != renWant) { detail = "fix2q renumber got=[" + Escape(renGot) + "] want=[" + Escape(renWant) + "]"; return false; }
+
+            var caretDoc = new TextDocument("10. ");
+            var caretRes = MainWindow.PlanContainerPaste(caretDoc, null, 4, 0, "9. a\n   > q\n   $$\n   x\n   $$\n10. b", "\n", false, true, false);
+            string caretGot = ApplyEditsForTest(caretDoc, caretRes);
+            const string caretWant = "10. a\n    > q\n   $$\n   x\n   $$\n11. b";
+            if (caretGot != caretWant) { detail = "fix2q caret-math got=[" + Escape(caretGot) + "] want=[" + Escape(caretWant) + "]"; return false; }
+        }
+        // Fix 2r: math block opened in paste and closed in document below anchor aborts renumbering
+        {
+            var doc = new TextDocument("9. prev\n10. existing\n$$");
+            var res = new CommandResult { SelectionStart = doc.GetLineByNumber(2).Offset + 23 };
+            res.Add(doc.GetLineByNumber(2).Offset, 0, "1. first\n   $$\n7. fake\n");
+            MarkdownStructuralInput.RenumberAfterPaste(doc, res, "10. ", -1, -1, true);
+            string got = ApplyEditsForTest(doc, res);
+            const string want = "9. prev\n1. first\n   $$\n7. fake\n10. existing\n$$";
+            if (got != want) { detail = "fix2r afterLines-math-includeAnchor got=[" + Escape(got) + "] want=[" + Escape(want) + "]"; return false; }
+
+            var doc2 = new TextDocument("1. \n2. b\n$$");
+            var res2 = new CommandResult { SelectionStart = 22 };
+            res2.Add(0, 3, "1. first\n   $$\n7. fake");
+            MarkdownStructuralInput.RenumberAfterPaste(doc2, res2, "1. ");
+            string got2 = ApplyEditsForTest(doc2, res2);
+            const string want2 = "1. first\n   $$\n7. fake\n2. b\n$$";
+            if (got2 != want2) { detail = "fix2r afterLines-math-midline got=[" + Escape(got2) + "] want=[" + Escape(want2) + "]"; return false; }
+
+            var doc3 = new TextDocument("9. prev\n10. existing\n$$");
+            var res3 = MainWindow.PlanContainerPaste(doc3, null, doc3.GetLineByNumber(2).Offset, 0, "1. first\n   $$\n7. fake\n", "\n", false, true, false);
+            string got3 = ApplyEditsForTest(doc3, res3);
+            const string want3 = "9. prev\n10. first\n   $$\n7. fake\n\n8. existing\n$$";
+            if (got3 != want3) { detail = "fix2r placement-separates-math got=[" + Escape(got3) + "] want=[" + Escape(want3) + "]"; return false; }
+        }
+        // Fix 2s (R5 Neon A1): nested list + outer absorbed quote + verbatim block preserves outer list ownership
+        {
+            var docMath = new TextDocument("1. first\n2. second");
+            var resMath = MainWindow.PlanContainerPaste(docMath, null, docMath.GetLineByNumber(2).Offset, 0,
+                "1. outer\n   - inner\n   > quote\n   $$\n9. fake\n   $$\n", "\n", false, true, false);
+            string gotMath = ApplyEditsForTest(docMath, resMath);
+            const string wantMath = "1. first\n2. outer\n   - inner\n   > quote\n   $$\n9. fake\n   $$\n3. second";
+            if (gotMath != wantMath) { detail = "fix2s nested-quote-math got=[" + Escape(gotMath) + "] want=[" + Escape(wantMath) + "]"; return false; }
+
+            var docFence = new TextDocument("1. first\n2. second");
+            var resFence = MainWindow.PlanContainerPaste(docFence, null, docFence.GetLineByNumber(2).Offset, 0,
+                "1. outer\n   - inner\n   outer text\n   > quote\n   ```\n   code\n   ```\n", "\n", false, true, false);
+            string gotFence = ApplyEditsForTest(docFence, resFence);
+            const string wantFence = "1. first\n2. outer\n   - inner\n   outer text\n   > quote\n   ```\n   code\n   ```\n3. second";
+            if (gotFence != wantFence) { detail = "fix2s nested-quote-fence got=[" + Escape(gotFence) + "] want=[" + Escape(wantFence) + "]"; return false; }
+        }
+        // Fix 2t (R5 Neon A2 + advisor B1): ContinuePastedLines resumed list after --- owns verbatim, and dedented list updates listIndent
+        {
+            var doc = new TextDocument("1. first");
+            var res = MainWindow.PlanContainerPaste(doc, null, 6, 0, "end\n---\n1. after rule\n   ```\n   code\n   ```\n", "\n", false, true, false);
+            string got = ApplyEditsForTest(doc, res);
+            const string want = "1. firend\n---\n1. after rule\n   ```\n   code\n   ```\n2. st";
+            if (got != want) { detail = "fix2t resumed-fence got=[" + Escape(got) + "] want=[" + Escape(want) + "]"; return false; }
+
+            var docUnowned = new TextDocument("1. first");
+            var resUnowned = MainWindow.PlanContainerPaste(docUnowned, null, 6, 0, "end\n---\n1. after rule\n```\ncode\n```\n", "\n", false, true, false);
+            string gotUnowned = ApplyEditsForTest(docUnowned, resUnowned);
+            const string wantUnowned = "1. firend\n---\n1. after rule\n```\ncode\n```\n1. st";
+            if (gotUnowned != wantUnowned) { detail = "fix2t resumed-col0-fence got=[" + Escape(gotUnowned) + "] want=[" + Escape(wantUnowned) + "]"; return false; }
+
+            string dedentGot = MainWindow.ContinuePastedLines("x\n1. top\n  ```\n  code\n  ```", "  - ", "\n", false, 0, 4);
+            const string dedentWant = "x\n1. top\n  ```\n  code\n  ```";
+            if (dedentGot != dedentWant) { detail = "fix2t dedent-listIndent got=[" + Escape(dedentGot) + "] want=[" + Escape(dedentWant) + "]"; return false; }
+        }
+        // Fix 2u (R5 Neon A3): lazy blockquote continuation blocks $$ / <table> openers so following ordered list renumbers
+        {
+            var docTbl = new TextDocument("1. \n2. existing");
+            var resTbl = MainWindow.PlanContainerPaste(docTbl, null, 3, 0, "1. first\n> quote\nlazy line\n<table>\n5. item\n   </table>", "\n", false, true, false);
+            string gotTbl = ApplyEditsForTest(docTbl, resTbl);
+            const string wantTbl = "1. first\n> quote\nlazy line\n<table>\n5. item\n   </table>\n6. existing";
+            if (gotTbl != wantTbl) { detail = "fix2u lazy-quote-table got=[" + Escape(gotTbl) + "] want=[" + Escape(wantTbl) + "]"; return false; }
+
+            var docMath = new TextDocument("1. \n2. existing");
+            var resMath = MainWindow.PlanContainerPaste(docMath, null, 3, 0, "1. first\n> quote\nlazy line\n$$\n5. item\n   $$", "\n", false, true, false);
+            string gotMath = ApplyEditsForTest(docMath, resMath);
+            const string wantMath = "1. first\n> quote\nlazy line\n$$\n5. item\n   $$\n6. existing";
+            if (gotMath != wantMath) { detail = "fix2u lazy-quote-math got=[" + Escape(gotMath) + "] want=[" + Escape(wantMath) + "]"; return false; }
+        }
+        // Fix 2v (R6 Neon A1/A2 + advisor ParseLimit): real line0 lead, oversized lead fallback, and listIndent restore after dedented list
+        {
+            var docRule = new TextDocument("- item");
+            var resRule = MainWindow.PlanContainerPaste(docRule, null, 6, 0, "--\n<table>\n<tr><td>a</td></tr>\n</table>\nafter", "\n", false, true, false);
+            string gotRule = ApplyEditsForTest(docRule, resRule);
+            const string wantRule = "- item--\n<table>\n<tr><td>a</td></tr>\n</table>\n- after";
+            if (gotRule != wantRule) { detail = "fix2v non-empty-rule-table got=[" + Escape(gotRule) + "] want=[" + Escape(wantRule) + "]"; return false; }
+
+            string longLead = "- " + new string('a', 16400);
+            var docLong = new TextDocument(longLead);
+            var resLong = MainWindow.PlanContainerPaste(docLong, null, longLead.Length, 0, "x\n<table>\n<tr><td>a</td></tr>\n</table>\ny", "\n", false, true, false);
+            string gotLong = ApplyEditsForTest(docLong, resLong);
+            string wantLong = longLead + "x\n<table>\n<tr><td>a</td></tr>\n</table>\n- y";
+            if (gotLong != wantLong) { detail = "fix2v oversized-lead-table got.len=" + gotLong.Length + " want.len=" + wantLong.Length; return false; }
+
+            var docRestore = new TextDocument("  1. inner");
+            var resRestore = MainWindow.PlanContainerPaste(docRestore, null, 10, 0, " a\n- outer\nnext\n  ```\n  code\n  ```\nafter", "\n", false, true, false);
+            string gotRestore = ApplyEditsForTest(docRestore, resRestore);
+            const string wantRestore = "  1. inner a\n- outer\n  2. next\n  ```\n  code\n  ```\nafter";
+            if (gotRestore != wantRestore) { detail = "fix2v restore-listIndent-ordered got=[" + Escape(gotRestore) + "] want=[" + Escape(wantRestore) + "]"; return false; }
+
+            string gotBullet = MainWindow.ContinuePastedLines("x\n1. top\ntext\n   ```\ncode\n   ```\nafter", "  - ", "\n", false, 0, 4);
+            const string wantBullet = "x\n1. top\n  - text\n   ```\ncode\n   ```\n  - after";
+            if (gotBullet != wantBullet) { detail = "fix2v restore-listIndent-bullet got=[" + Escape(gotBullet) + "] want=[" + Escape(wantBullet) + "]"; return false; }
+        }
+        // Fix 2w (R7 Neon A1/A2 + advisor R1/R2): post-renumber lookahead state, symmetric closer protection, math fallback, and <pre> closer cap
+        {
+            var docA1Caret = new TextDocument("1. ");
+            var resA1Caret = MainWindow.PlanContainerPaste(docA1Caret, null, 3, 0, "10. item\n   <pre>\n   code\n   </pre>\n    # heading", "\n", false, true, false);
+            string gotA1Caret = ApplyEditsForTest(docA1Caret, resA1Caret);
+            const string wantA1Caret = "1. item\n   <pre>\n   code\n   </pre>\n    # heading";
+            if (gotA1Caret != wantA1Caret) { detail = "fix2w a1-caret-pre got=[" + Escape(gotA1Caret) + "] want=[" + Escape(wantA1Caret) + "]"; return false; }
+
+            var docA1Ins = new TextDocument("1. existing\n2. anchor");
+            var resA1Ins = MainWindow.PlanContainerPaste(docA1Ins, null, docA1Ins.GetLineByNumber(2).Offset, 0, "10. item\n   <pre>\n   code\n   </pre>\n    # heading\n", "\n", false, true, false);
+            string gotA1Ins = ApplyEditsForTest(docA1Ins, resA1Ins);
+            const string wantA1Ins = "1. existing\n2. item\n   <pre>\n   code\n   </pre>\n    # heading\n3. anchor";
+            if (gotA1Ins != wantA1Ins) { detail = "fix2w a1-inserted-pre got=[" + Escape(gotA1Ins) + "] want=[" + Escape(wantA1Ins) + "]"; return false; }
+
+            var docTabFence = new TextDocument("1. ");
+            var resTabFence = MainWindow.PlanContainerPaste(docTabFence, null, 3, 0, "\t1. Example\n   ```markdown\n    ```\n   ```\n\t2. Next", "\n", false, true, false);
+            string gotTabFence = ApplyEditsForTest(docTabFence, resTabFence);
+            const string wantTabFence = "1. Example\n   ```markdown\n    ```\n   ```\n2. Next";
+            if (gotTabFence != wantTabFence) { detail = "fix2w a2-tab-fence got=[" + Escape(gotTabFence) + "] want=[" + Escape(wantTabFence) + "]"; return false; }
+
+            var docSpFence = new TextDocument("1. ");
+            var resSpFence = MainWindow.PlanContainerPaste(docSpFence, null, 3, 0, "  1. Example\n   ```markdown\n    ```\n   ```\n  2. Next", "\n", false, true, false);
+            string gotSpFence = ApplyEditsForTest(docSpFence, resSpFence);
+            const string wantSpFence = "1. Example\n ```markdown\n    ```\n ```\n2. Next";
+            if (gotSpFence != wantSpFence) { detail = "fix2w a2-space-fence got=[" + Escape(gotSpFence) + "] want=[" + Escape(wantSpFence) + "]"; return false; }
+
+            var docSpMath = new TextDocument("1. ");
+            var resSpMath = MainWindow.PlanContainerPaste(docSpMath, null, 3, 0, "  1. Example\n   $$\n    $$\n   $$\n  2. Next", "\n", false, true, false);
+            string gotSpMath = ApplyEditsForTest(docSpMath, resSpMath);
+            const string wantSpMath = "1. Example\n $$\n    $$\n $$\n2. Next";
+            if (gotSpMath != wantSpMath) { detail = "fix2w a2-space-math got=[" + Escape(gotSpMath) + "] want=[" + Escape(wantSpMath) + "]"; return false; }
+
+            var docMathFb1 = new TextDocument("5. ");
+            var resMathFb1 = MainWindow.PlanContainerPaste(docMathFb1, null, 3, 0, " 1. a\n   $$\n 2. fake\n    $$\n 3. b", "\n", false, true, false);
+            string gotMathFb1 = ApplyEditsForTest(docMathFb1, resMathFb1);
+            const string wantMathFb1 = "5. a\n  $$\n2. fake\n   $$\n6. b";
+            if (gotMathFb1 != wantMathFb1) { detail = "fix2w adv-math-fb1 got=[" + Escape(gotMathFb1) + "] want=[" + Escape(wantMathFb1) + "]"; return false; }
+
+            var docMathFb2 = new TextDocument("5. ");
+            var resMathFb2 = MainWindow.PlanContainerPaste(docMathFb2, null, 3, 0, "    1. a\n   $$\n    9. x\n    $$\n    3. b", "\n", false, true, false);
+            string gotMathFb2 = ApplyEditsForTest(docMathFb2, resMathFb2);
+            const string wantMathFb2 = "5. a\n   $$\n9. x\n$$\n6. b";
+            if (gotMathFb2 != wantMathFb2) { detail = "fix2w adv-math-fb2 got=[" + Escape(gotMathFb2) + "] want=[" + Escape(wantMathFb2) + "]"; return false; }
+
+            var docPrePos = new TextDocument("   - ");
+            var resPrePos = MainWindow.PlanContainerPaste(docPrePos, null, 5, 0, "- a\n<pre>\nx\n </pre>\n- b", "\n", false, true, false);
+            string gotPrePos = ApplyEditsForTest(docPrePos, resPrePos);
+            const string wantPrePos = "   - a\n   <pre>\n   x\n   </pre>\n   - b";
+            if (gotPrePos != wantPrePos) { detail = "fix2w adv-pre-pos got=[" + Escape(gotPrePos) + "] want=[" + Escape(wantPrePos) + "]"; return false; }
+
+            var docPreNeg = new TextDocument("1. ");
+            var resPreNeg = MainWindow.PlanContainerPaste(docPreNeg, null, 3, 0, "  1. a\n   <pre>\n    </pre>\n   </pre>\n  2. b", "\n", false, true, false);
+            string gotPreNeg = ApplyEditsForTest(docPreNeg, resPreNeg);
+            const string wantPreNeg = "1. a\n <pre>\n    </pre>\n </pre>\n2. b";
+            if (gotPreNeg != wantPreNeg) { detail = "fix2w adv-pre-neg got=[" + Escape(gotPreNeg) + "] want=[" + Escape(wantPreNeg) + "]"; return false; }
+        }
+        // Fix 3e (A2-1): Shift+Tab digit growth shifts adopted 3-space continuation to 4 spaces and renumbers sibling
+        {
+            var doc1 = new TextDocument("10. ten\n  1. inner\n   cont\n1. separate");
+            var res1 = MarkdownStructuralInput.Tab(doc1, doc1.GetLineByNumber(2).Offset, 0, true);
+            string got1 = ApplyEditsForTest(doc1, res1);
+            const string want1 = "10. ten\n11. inner\n    cont\n12. separate";
+            if (got1 != want1) { detail = "fix3e-10 got=[" + Escape(got1) + "] want=[" + Escape(want1) + "]"; return false; }
+
+            var doc2 = new TextDocument("9. nine\n  1. inner\n   cont\n1. separate");
+            var res2 = MarkdownStructuralInput.Tab(doc2, doc2.GetLineByNumber(2).Offset, 0, true);
+            string got2 = ApplyEditsForTest(doc2, res2);
+            const string want2 = "9. nine\n10. inner\n    cont\n11. separate";
+            if (got2 != want2) { detail = "fix3e-9 got=[" + Escape(got2) + "] want=[" + Escape(want2) + "]"; return false; }
+        }
+        // Fix 3f (A2-1 negative): unshiftable 3-space shallow block stops shift and does not bridge sibling
+        {
+            var doc1 = new TextDocument("9. nine\n  1. inner\n   <details>\n1. separate");
+            var res1 = MarkdownStructuralInput.Tab(doc1, doc1.GetLineByNumber(2).Offset, 0, true);
+            string got1 = ApplyEditsForTest(doc1, res1);
+            const string want1 = "9. nine\n10. inner\n   <details>\n1. separate";
+            if (got1 != want1) { detail = "fix3f-details got=[" + Escape(got1) + "] want=[" + Escape(want1) + "]"; return false; }
+
+            var doc2 = new TextDocument("10. ten\n  1. inner\n   # heading\n1. separate");
+            var res2 = MarkdownStructuralInput.Tab(doc2, doc2.GetLineByNumber(2).Offset, 0, true);
+            string got2 = ApplyEditsForTest(doc2, res2);
+            const string want2 = "10. ten\n11. inner\n   # heading\n1. separate";
+            if (got2 != want2) { detail = "fix3f-heading got=[" + Escape(got2) + "] want=[" + Escape(want2) + "]"; return false; }
+        }
+        // Fix 3g (A2-2): Shift+Tab digit shrink absorbs 3-space continuation and renumbers sibling
+        {
+            var doc1 = new TextDocument("1. one\n  10. inner\n   cont\n2. two");
+            var res1 = MarkdownStructuralInput.Tab(doc1, doc1.GetLineByNumber(2).Offset, 0, true);
+            string got1 = ApplyEditsForTest(doc1, res1);
+            const string want1 = "1. one\n2. inner\n   cont\n3. two";
+            if (got1 != want1) { detail = "fix3g-after1 got=[" + Escape(got1) + "] want=[" + Escape(want1) + "]"; return false; }
+
+            var doc2 = new TextDocument("  10. inner\n   cont\n2. two");
+            var res2 = MarkdownStructuralInput.Tab(doc2, 0, 0, true);
+            string got2 = ApplyEditsForTest(doc2, res2);
+            const string want2 = "1. inner\n   cont\n2. two";
+            if (got2 != want2) { detail = "fix3g-top got=[" + Escape(got2) + "] want=[" + Escape(want2) + "]"; return false; }
+        }
+        // Fix 3h (A2 blank gap): blank line after adopted continuation stays a list gap for both scan and child shift
+        {
+            var doc1 = new TextDocument("10. ten\n  1. inner\n   cont1\n\n   cont2\n1. separate");
+            var res1 = MarkdownStructuralInput.Tab(doc1, doc1.GetLineByNumber(2).Offset, 0, true);
+            string got1 = ApplyEditsForTest(doc1, res1);
+            const string want1 = "10. ten\n11. inner\n    cont1\n\n    cont2\n12. separate";
+            if (got1 != want1) { detail = "fix3h-cont2 got=[" + Escape(got1) + "] want=[" + Escape(want1) + "]"; return false; }
+
+            var doc2 = new TextDocument("10. ten\n  1. inner\n   cont1\n\n1. separate");
+            var res2 = MarkdownStructuralInput.Tab(doc2, doc2.GetLineByNumber(2).Offset, 0, true);
+            string got2 = ApplyEditsForTest(doc2, res2);
+            const string want2 = "10. ten\n11. inner\n    cont1\n\n12. separate";
+            if (got2 != want2) { detail = "fix3h-sibling got=[" + Escape(got2) + "] want=[" + Escape(want2) + "]"; return false; }
+        }
+        // Fix 3i (A2 floor + crossing child list): second moved anchor does not re-cross crossing child list into first run
+        {
+            var doc = new TextDocument("9. nine\n   1. a\n      - - -\n   1. b");
+            int start = doc.GetLineByNumber(2).Offset;
+            int end = doc.GetLineByNumber(4).EndOffset;
+            var res = MarkdownStructuralInput.Tab(doc, start, end - start, true);
+            string got = ApplyEditsForTest(doc, res);
+            const string want = "9. nine\n10. a\n   - - -\n1. b";
+            if (got != want) { detail = "fix3i got=[" + Escape(got) + "] want=[" + Escape(want) + "]"; return false; }
+        }
+        // Fix 3j (A2 quoted): Shift+Tab digit growth inside blockquote shifts continuation and renumbers sibling
+        {
+            var doc = new TextDocument("> 9. nine\n>   1. inner\n>    cont\n> 1. separate");
+            var res = MarkdownStructuralInput.Tab(doc, doc.GetLineByNumber(2).Offset, 0, true);
+            string got = ApplyEditsForTest(doc, res);
+            const string want = "> 9. nine\n> 10. inner\n>     cont\n> 11. separate";
+            if (got != want) { detail = "fix3j got=[" + Escape(got) + "] want=[" + Escape(want) + "]"; return false; }
+        }
+        if (!TabLineIndent("b09-cont-lift", "1. Parent\n   detail\n   1. Child\n2. Next", 3, true, 0, out detail)) return false;
+        if (!TabLineIndent("b09-closed-child-lift", "1. Parent\n   - First\n   detail\n   1. Second", 4, true, 0, out detail)) return false;
+        if (!TabLineIndent("b09-rule-stops", "1. Parent\n***\n2. Next", 3, false, 2, out detail)) return false;
+        if (!TabLineIndent("b09-heading-stops", "1. Parent\n# Heading\n2. Next", 3, false, 2, out detail)) return false;
+        {
+            var doc = new TextDocument("1. Parent\n   detail\n1. Child");
+            string tabbed = ApplyEditsForTest(doc, MarkdownStructuralInput.Tab(doc, doc.GetLineByNumber(3).Offset, 0, false));
+            if (LeadSpaces(tabbed, 3) != 3) { detail = "b09-cont-tab got=[" + Escape(tabbed) + "]"; return false; }
+            var back = new TextDocument(tabbed);
+            string got = ApplyEditsForTest(back, MarkdownStructuralInput.Tab(back, back.GetLineByNumber(3).Offset, 0, true));
+            if (LeadSpaces(got, 3) != 0) { detail = "b09-cont-roundtrip got=[" + Escape(got) + "]"; return false; }
+        }
+        {
+            var doc = new TextDocument("1. Parent\n   detail\n   1. ");
+            string got = ApplyEditsForTest(doc, MarkdownStructuralInput.Enter(doc, doc.TextLength, 0));
+            if (LeadSpaces(got, 3) != 0) { detail = "b09-empty-enter got=[" + Escape(got) + "]"; return false; }
+        }
+        return true;
+    }
+
+    static int LeadSpaces(string text, int lineNumber) {
+        string line = text.Split('\n')[lineNumber - 1];
+        int n = 0;
+        while (n < line.Length && line[n] == ' ') n++;
+        return n;
+    }
+
+    static bool TabLineIndent(string name, string input, int lineNumber, bool shift, int want, out string detail) {
+        detail = null;
+        var doc = new TextDocument(input);
+        string got = ApplyEditsForTest(doc, MarkdownStructuralInput.Tab(doc, doc.GetLineByNumber(lineNumber).Offset, 0, shift));
+        if (LeadSpaces(got, lineNumber) == want) return true;
+        detail = name + " got=[" + Escape(got) + "] want indent " + want;
+        return false;
     }
 
     static bool RunTableLevelRoundTrip(out string detail) {
@@ -1196,6 +1806,10 @@ internal static class MarkdownStructuralInputProbe {
         Add(cases, "enter quoted ordered renumbers", "> 1. a‸\n> 1. b", "> 1. a\n> 2. ‸\n> 3. b", EnterKey());
         Add(cases, "enter quoted ordered renumbers its own level only", "> 1. a‸\n>   1. b", "> 1. a\n> 2. ‸\n>   1. b", EnterKey());
         Add(cases, "enter quoted task", "> - [ ] a‸", "> - [ ] a\n> - [ ] ‸", EnterKey());
+        Add(cases, "enter quoted ordered after quoted backticks continues the list",
+            "> ```\n> x\n> 1. a‸", "> ```\n> x\n> 1. a\n> 2. ‸", EnterKey());
+        Add(cases, "enter quoted ordered after quoted dollars continues the list",
+            "> $$\n> x\n> 1. a‸", "> $$\n> x\n> 1. a\n> 2. ‸", EnterKey());
         // An empty quoted list item drops its marker first; the next Enter takes the quote.
         Add(cases, "enter quoted empty bullet removes the list marker", "> - ‸", "> ‸", EnterKey());
         Add(cases, "enter quoted empty ordered removes the list marker", "> 5. ‸", "> ‸", EnterKey());

@@ -33,7 +33,14 @@ internal void ClaimPlacementAnchor(){var latest=lastMovedWindow==null?null:lastM
 [DllImport("user32.dll")]static extern bool BringWindowToTop(IntPtr hwnd);[DllImport("dwmapi.dll")]static extern int DwmSetWindowAttribute(IntPtr hwnd,int attribute,ref int value,int size);
 [DllImport("user32.dll")]internal static extern bool AllowSetForegroundWindow(int process);
 
-internal void EnsureVisibleForeground(){if(WindowState==WindowState.Minimized){IntPtr restoring=new WindowInteropHelper(this).Handle;int flag=1;if(restoring!=IntPtr.Zero)DwmSetWindowAttribute(restoring,3,ref flag,4);WindowState=lastRestorableState==WindowState.Maximized?WindowState.Maximized:WindowState.Normal;flag=0;if(restoring!=IntPtr.Zero)DwmSetWindowAttribute(restoring,3,ref flag,4);}if(Program.IsSelfTest)return;if(!IsVisible)Show();Activate();IntPtr handle=new WindowInteropHelper(this).Handle;if(handle!=IntPtr.Zero){BringWindowToTop(handle);SetForegroundWindow(handle);}}
+#if PROBES
+internal static Action<MainWindow> ForegroundRequested;
+#endif
+internal void EnsureVisibleForeground(){
+#if PROBES
+    var observer=ForegroundRequested;if(observer!=null)observer(this);
+#endif
+    if(WindowState==WindowState.Minimized){IntPtr restoring=new WindowInteropHelper(this).Handle;int flag=1;if(restoring!=IntPtr.Zero)DwmSetWindowAttribute(restoring,3,ref flag,4);WindowState=lastRestorableState==WindowState.Maximized?WindowState.Maximized:WindowState.Normal;flag=0;if(restoring!=IntPtr.Zero)DwmSetWindowAttribute(restoring,3,ref flag,4);}if(Program.IsSelfTest)return;if(!IsVisible)Show();Activate();IntPtr handle=new WindowInteropHelper(this).Handle;if(handle!=IntPtr.Zero){BringWindowToTop(handle);SetForegroundWindow(handle);}}
 void ApplyTitleTheme(){IntPtr handle=new WindowInteropHelper(this).Handle;if(handle==IntPtr.Zero)return;try{int enabled=dark?1:0;if(DwmSetWindowAttribute(handle,20,ref enabled,4)!=0)DwmSetWindowAttribute(handle,19,ref enabled,4);int caption=dark?0x202020:-1;DwmSetWindowAttribute(handle,35,ref caption,4);int ink=dark?0xE8E8E8:-1;DwmSetWindowAttribute(handle,36,ref ink,4);}catch(DllNotFoundException){}catch(EntryPointNotFoundException){}}
 static double ScreenScale(){double pixels=MonitorArea.PrimaryWorkHeight();double scale=pixels>0?SystemParameters.WorkArea.Height/pixels:1;return scale>0&&!Double.IsInfinity(scale)?scale:1;}
 static Rect ScreenWorkArea(MonitorArea.PixelRect screen,double scale){return new Rect(screen.Left*scale,screen.Top*scale,screen.Width*scale,screen.Height*scale);}
@@ -91,7 +98,7 @@ static readonly Queue<MainWindow> closeRequests=new Queue<MainWindow>();static r
 internal bool IsClosePending(){return closeApproved||closeDeferred||closeRequests.Contains(this)||activeCloseBatch.Contains(this);}
 bool CloseBlockedByDialog {get{return IsDocumentDialogOpen;}}
 static bool IsLastOpenWindow(MainWindow closing){var app=Application.Current;if(app==null)return false;foreach(Window candidate in app.Windows){var editor=candidate as MainWindow;if(editor!=null&&!Object.ReferenceEquals(editor,closing)&&!editor.placementClosed&&!editor.closeApproved)return false;}return true;}
-static void FlushBeforeLastWindowClose(){DocumentActivation.FlushDeferredDispatch(Application.Current);FlushDeferredLinkedOpens();}
+static void FlushBeforeLastWindowClose(){var app=Application.Current;DocumentActivation.EndStartupForLastClose();foreach(string[] batch in DocumentActivation.CloseInbox())DocumentActivation.DispatchQueued(app,batch);DocumentActivation.FlushDeferredDispatch(app);FlushDeferredLinkedOpens();if(!IsLastOpenWindow(null))DocumentActivation.ReopenInbox();}
 void OnWindowClosing(object sender,System.ComponentModel.CancelEventArgs args){if(closeApproved){if(fileOpenRunning)CancelFileOpen();RememberWindowPlacement();if(IsLastOpenWindow(this))FlushBeforeLastWindowClose();return;}if(ImmediateSelfTestClose()){if(fileOpenRunning)CancelFileOpen();if(!ConfirmTabs()){args.Cancel=true;return;}closeApproved=true;if(IsLastOpenWindow(this))FlushBeforeLastWindowClose();return;}/* WPF ignores Cancel while the application shuts down, so drafts are flushed synchronously instead of queued. */if(sessionEnding||Application.Current!=null&&Application.Current.Dispatcher.HasShutdownStarted){FlushForSessionEnd();RememberWindowPlacement();return;}args.Cancel=true;QueueWindowClose(this);}
 static void QueueWindowClose(MainWindow window){if(!closeRequests.Contains(window))closeRequests.Enqueue(window);if(closingBatch)return;
     if(saveConfirmationDialog!=null){ForegroundSaveWindow(saveConfirmationDialog);ScheduleCloseRetry();return;}
@@ -103,16 +110,19 @@ static void ScheduleCloseRetry(){
     closeRetryTimer.Stop();closeRetryTimer.Start();
 }
 static DispatcherTimer closeDeferTimer;
+static bool closeBatchWaitingForDialog;
 static void ResumeDeferredCloses(){
     if(closingBatch||saveConfirmationDialog!=null||closeRequests.Count==0)return;
-    bool hasReady=false;
-    foreach(var window in closeRequests)if(!window.CloseBlockedByDialog){hasReady=true;break;}
+    bool hasReady=closeBatchWaitingForDialog;
+    if(closeBatchWaitingForDialog){foreach(var window in closeRequests)if(window.CloseBlockedByDialog){hasReady=false;break;}}
+    else foreach(var window in closeRequests)if(!window.CloseBlockedByDialog){hasReady=true;break;}
     if(!hasReady)return;
     if(closeDeferTimer==null){closeDeferTimer=new DispatcherTimer {Interval=TimeSpan.FromMilliseconds(25)};closeDeferTimer.Tick+=delegate{closeDeferTimer.Stop();if(closingBatch||saveConfirmationDialog!=null||closeRequests.Count==0)return;ProcessWindowCloses();};}
     closeDeferTimer.Stop();closeDeferTimer.Start();
 }
 static async void ProcessWindowCloses(){
     if(closingBatch||saveConfirmationDialog!=null)return;
+    closeBatchWaitingForDialog=false;
 #if PROBES
     closeTraceProcess=System.Diagnostics.Stopwatch.GetTimestamp();
 #endif
@@ -127,13 +137,30 @@ static async void ProcessWindowCloses(){
             window.ResetCloseDeferral();window.FinishComposition();window.FlushDocumentChanges();
             bool confirmed;if(window.WindowState==WindowState.Minimized)confirmed=await window.ConfirmTabsMinimized();else confirmed=await window.ConfirmTabsAsync();
             if(window.placementClosed||!window.IsLoaded)continue;
-            if(!confirmed){DropDeferredRequests(batch);break;}
-            window.CloseWithApproval();
+            if(!confirmed||!window.CloseWithApproval()){DropDeferredRequests(batch);break;}
         }
-    }finally{activeCloseBatch.Clear();closeBatchCaptureFailed=false;closingBatch=false;}
-    ResumeDeferredCloses();
+    }catch(System.IO.InvalidDataException){DropDeferredRequests(batch);}
+    catch(System.IO.IOException){DropDeferredRequests(batch);}
+    catch(UnauthorizedAccessException){DropDeferredRequests(batch);}
+    catch(OperationCanceledException){DropDeferredRequests(batch);}
+    finally{activeCloseBatch.Clear();closeBatchCaptureFailed=false;closingBatch=false;ResumeDeferredCloses();}
 }
-void CloseWithApproval(){closeApproved=true;if(IsLastOpenWindow(this))FlushBeforeLastWindowClose();Close();}
+bool CloseWithApproval(){
+    closeApproved=true;
+    bool last=false;
+    try{
+        last=IsLastOpenWindow(this);
+        if(last)FlushBeforeLastWindowClose();
+        Close();
+    }finally{
+        if(!placementClosed){
+            closeApproved=false;
+            if(last)DocumentActivation.ReopenInbox();
+            if(!sessionEndFlushed&&capturedSessionGroups.Contains(sessionGroup))cancelledSessionGroup=sessionGroup;
+        }
+    }
+    return placementClosed;
+}
 static bool TryCloseSessionBatch(List<MainWindow> batch){
     var app=Application.Current;
     if(app==null||batch.Count<2||!RecoveryStore.Enabled)return false;
@@ -145,7 +172,13 @@ static bool TryCloseSessionBatch(List<MainWindow> batch){
         remaining.Add(editor);
     }
     if(remaining.Count<2)return false;
-    foreach(var window in remaining)if(window.CloseBlockedByDialog)return false;
+    bool dialogBlocked=false;
+    foreach(var window in remaining)if(window.CloseBlockedByDialog){dialogBlocked=true;break;}
+    if(dialogBlocked){
+        closeBatchWaitingForDialog=true;
+        foreach(var window in remaining){window.closeDeferred=true;if(!closeRequests.Contains(window))closeRequests.Enqueue(window);}
+        return true;
+    }
     bool deferred=HasActivePendingLinkedRead(2000);
     if(!deferred)foreach(var window in remaining)if(window.PrepareCloseDeferralCore(false))deferred=true;
     if(deferred){
@@ -153,17 +186,24 @@ static bool TryCloseSessionBatch(List<MainWindow> batch){
         return true;
     }
     var captures=new List<SessionCloseCapture>();
-    foreach(var window in remaining){
-        window.ResetCloseDeferral();window.FinishComposition();
-        var capture=window.WriteSessionForClose();
-        if(capture==null){closeBatchCaptureFailed=true;foreach(var written in captures)RecoveryStore.DropOwnGroup(written.Group);return false;}
-        captures.Add(capture);
+    try{
+        foreach(var window in remaining){
+            window.ResetCloseDeferral();window.FinishComposition();
+            var capture=window.WriteSessionForClose();
+            if(capture==null){closeBatchCaptureFailed=true;return false;}
+            captures.Add(capture);
+        }
+        for(int i=0;i<remaining.Count;i++){
+            var window=remaining[i];
+            window.CommitSessionForClose(captures[i]);
+            if(!window.CloseWithApproval()){DropDeferredRequests(batch);break;}
+        }
+    }finally{
+        for(int i=0;i<captures.Count;i++)if(remaining[i].sessionGroup!=captures[i].Group)RecoveryStore.DropOwnGroup(captures[i].Group);
     }
-    for(int i=0;i<remaining.Count;i++)remaining[i].CommitSessionForClose(captures[i]);
-    foreach(var window in remaining)window.CloseWithApproval();
     return true;
 }
-static void DropDeferredRequests(List<MainWindow> cancelledBatch){if(closeRequests.Count==0)return;var kept=new List<MainWindow>();while(closeRequests.Count>0){var window=closeRequests.Dequeue();if(window.closeDeferred||(cancelledBatch!=null&&cancelledBatch.Contains(window)))window.ResetCloseDeferral();else kept.Add(window);}foreach(var window in kept)closeRequests.Enqueue(window);}
+static void DropDeferredRequests(List<MainWindow> cancelledBatch){foreach(var cancelled in cancelledBatch)cancelled.ResetCloseDeferral();if(closeRequests.Count==0)return;var kept=new List<MainWindow>();while(closeRequests.Count>0){var window=closeRequests.Dequeue();if(window.closeDeferred||cancelledBatch.Contains(window))window.ResetCloseDeferral();else kept.Add(window);}foreach(var window in kept)closeRequests.Enqueue(window);}
 bool closeDeferred;long closeOpenSince,closeComposeSince,closeSettleSince;bool closeCompositionRequested;bool closeOpenCancelled;System.Threading.CancellationTokenSource closeCancelledOpen;
 static double CloseWaitMilliseconds(long since){return (System.Diagnostics.Stopwatch.GetTimestamp()-since)*1000.0/System.Diagnostics.Stopwatch.Frequency;}
 bool PrepareCloseDeferral(){return PrepareCloseDeferralCore(false);}

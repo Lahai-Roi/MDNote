@@ -16,7 +16,7 @@ sealed class DiskStamp {
     internal static DiskStamp FromFingerprint(string full,string fingerprint){
         return full==null||fingerprint==null?null:new DiskStamp {FullPath=full,Fingerprint=fingerprint,Exists=fingerprint!="missing",Length=-1};
     }
-    internal bool SameFile(DiskStamp other){return other!=null&&Exists==other.Exists&&Utc==other.Utc&&Length==other.Length&&(!Exists||Target!=null&&Target.SameIdentity(other.Target));}
+    internal bool SameFile(DiskStamp other){return other!=null&&Exists==other.Exists&&Utc==other.Utc&&Length==other.Length&&(!Exists||Target!=null&&other.Target!=null&&Target.SamePathOrIdentity(other.Target));}
 }
 public partial class MainWindow {
     DiskStamp documentStamp;

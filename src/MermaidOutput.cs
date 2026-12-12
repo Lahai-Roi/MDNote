@@ -62,7 +62,7 @@ static class MermaidOutput {
             if (MermaidEngine.Unavailable) return null;
             if (source == null || source.Trim().Length == 0) return null;
             if (source.Length > MermaidEngine.MaxSourceChars) return null;
-            if (double.IsNaN(fontSize) || fontSize < 4) fontSize = 16;
+            if (!SvgToWpf.IsFinitePositive(fontSize) || fontSize < 4) fontSize = 16;
             string family = string.IsNullOrEmpty(fontFamily) ? "Segoe UI" : fontFamily;
             string key = source + "\u0001" + family + "\u0001" + fontSize.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture);
             int wait = RenderWaitMilliseconds;
@@ -143,9 +143,9 @@ static class MermaidOutput {
             string error;
             Drawing drawing = SvgToWpf.Convert(svg, theme, out convertedWidth, out convertedHeight, out error);
             if (drawing == null) return null;
-            double width = convertedWidth > 0 ? convertedWidth : engineWidth;
-            double height = convertedHeight > 0 ? convertedHeight : engineHeight;
-            if (!(width > 0) || !(height > 0)) return null;
+            double width = SvgToWpf.IsFinitePositive(convertedWidth) ? convertedWidth : engineWidth;
+            double height = SvgToWpf.IsFinitePositive(convertedHeight) ? convertedHeight : engineHeight;
+            if (!SvgToWpf.IsFinitePositive(width) || !SvgToWpf.IsFinitePositive(height)) return null;
             if (width > MaxDisplayWidth) {
                 height = height * (MaxDisplayWidth / width);
                 width = MaxDisplayWidth;
@@ -189,7 +189,7 @@ static class MermaidOutput {
         settings.DtdProcessing = DtdProcessing.Prohibit;
         settings.XmlResolver = null;
         settings.CheckCharacters = false;
-        using (var reader = XmlReader.Create(new StringReader(svg), settings)) return XDocument.Load(reader, LoadOptions.None);
+        using (var reader = XmlReader.Create(new StringReader(svg), settings)) return XDocument.Load(reader, LoadOptions.PreserveWhitespace);
     }
 
     static bool WriteElement(XElement element, StringBuilder output, int depth, ref int elements) {

@@ -37,7 +37,7 @@ namespace MDNote {public partial class MainWindow {
     bool TabHasUnsavedChanges(DocumentTab state){
         if(state==null)return false;
         if(Object.ReferenceEquals(state,activeDocument))return HasConfirmedUnsavedChanges();
-        bool tabPlain=state.TextMode??String.Equals(System.IO.Path.GetExtension(state.Path??""),".txt",StringComparison.OrdinalIgnoreCase);
+        bool tabPlain=IsPlainTextMode(state.TextMode,state.Path);
         bool hasSaved=!String.IsNullOrEmpty(state.Path)||state.SavedBaseline!=null||!String.IsNullOrEmpty(state.Saved);
         if(IsMissingDiskStamp(state.Stamp)||state.Recovered||state.Newline!=state.History.SavedNewline||(hasSaved&&tabPlain!=state.SavedTextMode))return true;
         if(!String.IsNullOrEmpty(state.Saved)){
@@ -113,7 +113,7 @@ namespace MDNote {public partial class MainWindow {
     }
     // AvalonEdit cancels IMM on focus loss, so request commit before switching or detaching the editor.
     void CommitCompositionBeforeViewChange(){
-        if(imeComposing||(source!=null&&(source.ImeBusy||source.ImeCompositionActive())))FinishComposition();
+        if(imeComposing||(source!=null&&source.OwnsActiveComposition))FinishComposition();
     }
     // WPF can raise LostKeyboardFocus before StateChanged or Deactivated, letting AvalonEdit cancel and release the IMM context first.
     System.Windows.Interop.HwndSource compositionDeactivationSource;
@@ -178,7 +178,7 @@ namespace MDNote {public partial class MainWindow {
         committingDeactivation=true;
         try{
             if(source==null||source.Visibility!=Visibility.Visible||!source.TextArea.IsKeyboardFocusWithin)return;
-            if(source.ImeBusy||source.ImeCompositionActive())source.CommitCompositionText("window deactivation");
+            if(source.OwnsActiveComposition)source.CommitCompositionText("window deactivation");
         }finally{committingDeactivation=false;}
     }
 }}

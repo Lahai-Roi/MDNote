@@ -1,10 +1,15 @@
 using System;using System.IO;using System.Text;using System.Collections.Generic;using System.Threading.Tasks;using System.Windows;using System.Windows.Controls;using System.Windows.Input;using System.Windows.Threading;using ICSharpCode.AvalonEdit.Document;
 namespace MDNote {public partial class MainWindow {
 readonly DispatcherTimer recoveryTimer=new DispatcherTimer {Interval=TimeSpan.FromSeconds(2)};static bool recoveryOfferShown;bool recoveredDocument;static bool sessionRestoreAttempted;static string[] pendingLaunchFiles;List<RecoveryRecord> pendingSessionGroup;string sessionGroup;int sessionOrder;string sessionEndGroup,cancelledSessionGroup;static int sessionWindowSerial;
-void SetupRecovery(MenuItem file){var option=new MenuItem {Header=T("복구할 문서…")};option.Click+=async delegate{await OfferRecovery(false);};int recentAt=recentMenu==null?-1:file.Items.IndexOf(recentMenu);file.Items.Insert(recentAt>=0?recentAt+1:Math.Min(3,file.Items.Count),option);recoveryTimer.Tick+=delegate{CaptureRecoveryDrafts();};Loaded+=async delegate{if(RecoveryStore.Enabled)recoveryTimer.Start();if(pendingSessionGroup!=null){var pending=pendingSessionGroup;pendingSessionGroup=null;RestoreSessionGroup(pending);return;}if(Program.IsSelfTest||recoveryOfferShown)return;recoveryOfferShown=true;bool launchesDocuments=pendingLaunchFiles!=null;if(!launchesDocuments)await Task.Delay(300);await Task.Run(delegate{RecoveryStore.PurgeOlderThan(TimeSpan.FromDays(7));});await RestoreSession();await OfferRecovery(true);ImageTempCleanup.ScheduleOnce();};Closed+=delegate{recoveryTimer.Stop();if(sessionEndFlushed)return;foreach(var document in documents)ForgetRecovery(document);if(cancelledSessionGroup!=null){try{RecoveryStore.DropOwnGroup(cancelledSessionGroup);}catch(Exception){}cancelledSessionGroup=null;}};SourceInitialized+=delegate{var endSource=System.Windows.Interop.HwndSource.FromHwnd(new System.Windows.Interop.WindowInteropHelper(this).Handle);if(endSource!=null)endSource.AddHook(SessionEndMessage);};}
+void SetupRecovery(MenuItem file){var option=new MenuItem {Header=T("복구할 문서…")};option.Click+=async delegate{await OfferRecovery(false);};int recentAt=recentMenu==null?-1:file.Items.IndexOf(recentMenu);file.Items.Insert(recentAt>=0?recentAt+1:Math.Min(3,file.Items.Count),option);recoveryTimer.Tick+=delegate{CaptureRecoveryDrafts();};Loaded+=async delegate{if(RecoveryStore.Enabled)recoveryTimer.Start();if(pendingSessionGroup!=null){var pending=pendingSessionGroup;pendingSessionGroup=null;RestoreSessionGroup(pending);return;}if(Program.IsSelfTest||recoveryOfferShown)return;recoveryOfferShown=true;try{bool launchesDocuments=pendingLaunchFiles!=null;if(!launchesDocuments)await Task.Delay(300);await Task.Run(delegate{RecoveryStore.PurgeOlderThan(TimeSpan.FromDays(7));});await RestoreSession();await OfferRecovery(true);ImageTempCleanup.ScheduleOnce();}finally{DocumentActivation.CompleteStartup(Application.Current);}};Closed+=delegate{recoveryTimer.Stop();if(!recoveryOfferShown)DocumentActivation.CompleteStartup(Application.Current);if(sessionEndFlushed)return;foreach(var document in documents)ForgetRecovery(document);if(cancelledSessionGroup!=null){try{RecoveryStore.DropOwnGroup(cancelledSessionGroup);}catch(Exception){}cancelledSessionGroup=null;}};SourceInitialized+=delegate{var endSource=System.Windows.Interop.HwndSource.FromHwnd(new System.Windows.Interop.WindowInteropHelper(this).Handle);if(endSource!=null)endSource.AddHook(SessionEndMessage);};}
 static bool sessionEnding;bool sessionEndFlushed;
 void ForgetCrashDraft(DocumentTab state){try{RecoveryStore.Remove(state.RecoveryId);RecoveryStore.DiscardGroup(state.RecoveryId);}catch(IOException){}catch(UnauthorizedAccessException){}state.RecoveryVersion=null;state.RecoveryCommittedVersion=null;}
-void ForgetRecovery(DocumentTab state){if(state==null||!RecoveryStore.Enabled)return;ForgetCrashDraft(state);if(!String.IsNullOrEmpty(state.RestoredSessionFile)){RecoveryStore.DiscardSession(state.RestoredSessionFile);state.RestoredSessionFile=null;}ForgetPastedImages(state);}
+void DiscardRestoredSession(DocumentTab state){
+    if(state==null||String.IsNullOrEmpty(state.RestoredSessionFile))return;
+    RecoveryStore.DiscardSession(state.RestoredSessionFile);
+    state.RestoredSessionFile=null;
+}
+void ForgetRecovery(DocumentTab state){if(state==null||!RecoveryStore.Enabled)return;ForgetCrashDraft(state);DiscardRestoredSession(state);ForgetPastedImages(state);}
 static readonly HashSet<string> capturedSessionGroups=new HashSet<string>(StringComparer.Ordinal);
 int sessionPreferenceRevision;
 void SetContinueSession(bool value){
@@ -83,14 +88,14 @@ void CommitSessionForClose(SessionCloseCapture capture){
     string previousGroup=sessionGroup,nextGroup=capture.Group;
     sessionGroup=nextGroup;capturedSessionGroups.Add(nextGroup);
     if(!String.IsNullOrEmpty(previousGroup)&&!String.Equals(previousGroup,nextGroup,StringComparison.Ordinal)){
-        try{RecoveryStore.DropOwnGroup(previousGroup);}catch(Exception){}
+        RecoveryStore.DropOwnGroup(previousGroup);
     }
     if(!String.IsNullOrEmpty(cancelledSessionGroup)&&!String.Equals(cancelledSessionGroup,nextGroup,StringComparison.Ordinal)&&!String.Equals(cancelledSessionGroup,previousGroup,StringComparison.Ordinal)){
-        try{RecoveryStore.DropOwnGroup(cancelledSessionGroup);}catch(Exception){}
+        RecoveryStore.DropOwnGroup(cancelledSessionGroup);
     }
     cancelledSessionGroup=null;
     foreach(var state in capture.Replaced)ForgetCrashDraft(state);
-    foreach(var state in documents){if(!String.IsNullOrEmpty(state.RestoredSessionFile)){RecoveryStore.DiscardSession(state.RestoredSessionFile);state.RestoredSessionFile=null;}}
+    foreach(var state in documents)DiscardRestoredSession(state);
 }
 static string NewSessionGroupId(){return Guid.NewGuid().ToString("N").Substring(0,12);}
 void SetupSessionGroup(){
@@ -115,12 +120,42 @@ async Task RestoreSession(){
         foreach(var record in list)ReadSessionRecord(record);
         return list;
     });
+    await RestoreSessionRecords(records,revision);
+}
+static void MarkSupersededSessionRecords(List<RecoveryRecord> records){
+    var paths=new Dictionary<string,List<RecoveryRecord>>(StringComparer.OrdinalIgnoreCase);
+    foreach(var record in records){
+        record.Superseded=false;
+        if(record.LoadFailed)continue;
+        string full=SessionFullPath(record.OriginalPath);
+        if(full==null)continue;
+        List<RecoveryRecord> matches;
+        if(!paths.TryGetValue(full,out matches))paths.Add(full,matches=new List<RecoveryRecord>());
+        matches.Add(record);
+    }
+    foreach(var matches in paths.Values){
+        if(matches.Count<2)continue;
+        DateTime latest=matches[0].Updated;
+        bool tied=false;
+        for(int i=1;i<matches.Count;i++){
+            DateTime updated=matches[i].Updated;
+            if(updated>latest){latest=updated;tied=false;}
+            else if(updated==latest)tied=true;
+        }
+        foreach(var record in matches)record.Superseded=record.Updated<latest||(tied&&!record.Clean);
+    }
+}
+async Task RestoreSessionRecords(List<RecoveryRecord> records,int revision){
     if(!await WaitForSessionRestoreStep(revision))return;
+    MarkSupersededSessionRecords(records);
     foreach(var record in records){
         if(record.LoadFailed||!record.Clean||!record.EncodingConflict||String.IsNullOrEmpty(record.OriginalPath))continue;
         if(!await WaitForSessionRestoreStep(revision))return;
         string full=SessionFullPath(record.OriginalPath);
-        if(full==null||SessionFileIsOpen(full,record)){record.LoadFailed=true;DiscardSession(record);continue;}
+        if(full==null||SessionPathUnavailable(full,record)){
+            if(!record.Superseded){record.LoadFailed=true;DiscardSession(record);}
+            continue;
+        }
         bool reload=AskEncodingConflictReload(full,record.ExplicitCodePage);
         if(fileOpenClosed||closeApproved)return;
         if(!reload){record.LoadFailed=true;DiscardSession(record);continue;}
@@ -128,12 +163,13 @@ async Task RestoreSession(){
         if(!record.LoadFailed)record.ExplicitCodePage=0;
     }
     if(!await WaitForSessionRestoreStep(revision))return;
+    MarkSupersededSessionRecords(records);
     var groups=GroupSessions(records);
     RestoreSessionGroupsAndLaunch(groups);
 }
 static void ReadSessionRecord(RecoveryRecord record){
     if(record.Clean){
-        if(!String.IsNullOrEmpty(record.OriginalPath))ReadSessionFile(record,record.ExplicitCodePage>0?(int?)record.ExplicitCodePage:null);
+        if(!String.IsNullOrEmpty(record.OriginalPath))ReadSessionFile(record,RecoveryExplicitCodePage(record));
         return;
     }
     try{record.LoadedText=RecoveryStore.Read(record.File).Text;}catch(Exception){record.LoadFailed=true;return;}
@@ -174,7 +210,7 @@ internal void RestoreSessionGroupsAndLaunch(List<List<RecoveryRecord>> groups){
         try{
             if(!restoredHere){restoredHere=RestoreSessionGroup(group);continue;}
             var window=new MainWindow {ShowActivated=!keepStartupFocus};window.Show();
-            if(!window.RestoreSessionGroup(group)){window.closeApproved=true;window.Close();}
+            if(!window.RestoreSessionGroup(group))window.CloseWithApproval();
         }catch(Exception){}
     }
     OpenLaunchFiles(restoredHere);
@@ -199,6 +235,7 @@ bool SessionFileIsOpen(string full,RecoveryRecord record){
     var target=record.LoadStamp==null?null:record.LoadStamp.Target;
     return IsFileOwnedOrReserved(full,target);
 }
+bool SessionPathUnavailable(string full,RecoveryRecord record){return record.Superseded||SessionFileIsOpen(full,record);}
 bool RestoreSessionGroup(List<RecoveryRecord> group){
     if(group==null||group.Count==0)return false;
     var tabs=new List<DocumentTab>();DocumentTab activeTab=null;
@@ -211,17 +248,17 @@ bool RestoreSessionGroup(List<RecoveryRecord> group){
                 if(String.IsNullOrEmpty(record.OriginalPath)){
                     if(tabs.Count!=0||!CanReuseSessionStarter())CreateTab();
                     textMode=record.PlainText;savedTextMode=record.PlainText;
-                    explicitCodePage=record.ExplicitCodePage>0?(int?)record.ExplicitCodePage:null;
+                    explicitCodePage=RecoveryExplicitCodePage(record);
                     SetMode(true);CaptureTab();
                 }else{
                     string full=Path.GetFullPath(record.OriginalPath);
-                    if(SessionFileIsOpen(full,record)){DiscardSession(record);continue;}
-                    int? tabCodePage=record.ExplicitCodePage>0?(int?)record.ExplicitCodePage:null;
+                    if(SessionPathUnavailable(full,record)){DiscardSession(record);continue;}
+                    int? tabCodePage=RecoveryExplicitCodePage(record);
                     if(record.EncodingConflict){
                         if(!AskEncodingConflictReload(full,record.ExplicitCodePage)){DiscardSession(record);continue;}
                         ReadSessionFile(record,null);
                         if(record.LoadFailed)continue;
-                        if(SessionFileIsOpen(full,record)){DiscardSession(record);continue;}
+                        if(SessionPathUnavailable(full,record)){DiscardSession(record);continue;}
                         tabCodePage=null;
                     }
                     string body=record.LoadedText;byte[] bytes=record.LoadBytes;
@@ -239,7 +276,7 @@ bool RestoreSessionGroup(List<RecoveryRecord> group){
                 if(body==null)continue;
                 string full=SessionFullPath(record.OriginalPath);
                 string origin=full==null?record.RecoveryOriginalPath:"";
-                if(SessionFileIsOpen(full,record)){origin=full;full=null;}
+                if(SessionPathUnavailable(full,record)){origin=full;full=null;}
                 if(tabs.Count!=0||!CanReuseSessionStarter())CreateTab();
                 ApplyRestoredDraft(record,body,full,origin,String.IsNullOrEmpty(origin)?null:record.Name);
                 if(source!=null&&source.Document!=null)source.Select(Math.Max(0,Math.Min(record.Caret,source.Document.TextLength)),0);
@@ -305,7 +342,7 @@ string RecoveryDraftNewline(DocumentTab state,SaveConversionSnapshot held){retur
 RecoveryRecord BuildRecoveryRecord(DocumentTab state,SaveConversionSnapshot held){
     bool active=state==activeDocument;
     string file=held!=null?held.Path:active?path:state.Path;
-    bool plain=held!=null?held.BeforeMode:active?PlainText:state.TextMode==true;
+    bool plain=held!=null?held.BeforeMode:active?PlainText:IsPlainTextMode(state.TextMode,state.Path);
     Encoding encoding=active?documentEncoding:state.Encoding;
     int? explicitCp=active?explicitCodePage:state.ExplicitCodePage;
     string newline=RecoveryDraftNewline(state,held);
@@ -352,7 +389,7 @@ internal static void ResetSessionEndState(){
 bool CaptureRecoveryDraft(DocumentTab state,bool synchronous){
     var held=RecoverySnapshotUntilSaveCommit(state);
     bool active=state==activeDocument,dirty=held!=null?held.Dirty:TabHasUnsavedChanges(state);
-    if(!dirty){if(state.RecoveryVersion!=null||state.RecoveryCommittedVersion!=null)ForgetRecovery(state);return true;}
+    if(!dirty){if(state.RecoveryVersion!=null||state.RecoveryCommittedVersion!=null||!String.IsNullOrEmpty(state.RestoredSessionFile))ForgetRecovery(state);return true;}
     SourceEditor editor=active?source:state.Source;
     ITextSource snapshot=held==null&&editor!=null&&editor.Document!=null?editor.Document.CreateSnapshot():null;
     string value=held!=null?held.Before:snapshot==null?(active?text:state.Text):null;
@@ -362,7 +399,27 @@ bool CaptureRecoveryDraft(DocumentTab state,bool synchronous){
     if(!synchronous&&same&&RecoveryStore.LastError==null)return true;
     var version=new RecoveryDraftVersion(textVersion,newline);
     var record=BuildRecoveryRecord(state,held);
-    if(synchronous){bool written=RecoveryStore.WriteSync(state.RecoveryId,record,snapshot,value);if(written){state.RecoveryVersion=version;state.RecoveryCommittedVersion=version;if(!String.IsNullOrEmpty(state.RestoredSessionFile)){RecoveryStore.DiscardSession(state.RestoredSessionFile);state.RestoredSessionFile=null;}}else if(!same){state.RecoveryVersion=null;}return written;}else{string restoredSession=state.RestoredSessionFile;state.RecoveryVersion=version;RecoveryStore.WriteAsync(state.RecoveryId,record,snapshot,value).ContinueWith(delegate(System.Threading.Tasks.Task<bool> completed){bool committed=completed.Status==System.Threading.Tasks.TaskStatus.RanToCompletion&&completed.Result;if(committed){if(!String.IsNullOrEmpty(restoredSession))RecoveryStore.DiscardSession(restoredSession);if(!fileOpenClosed){Dispatcher.BeginInvoke(DispatcherPriority.Background,new Action(delegate{if(String.Equals(state.RestoredSessionFile,restoredSession,StringComparison.Ordinal))state.RestoredSessionFile=null;if(Object.ReferenceEquals(state.RecoveryVersion,version))state.RecoveryCommittedVersion=version;if(!fileOpenClosed)DropCancelledSessionGroupIfDurable();}));}}else if(!fileOpenClosed){Dispatcher.BeginInvoke(DispatcherPriority.Background,new Action(delegate{if(Object.ReferenceEquals(state.RecoveryVersion,version))state.RecoveryVersion=null;}));}},System.Threading.CancellationToken.None,System.Threading.Tasks.TaskContinuationOptions.ExecuteSynchronously,System.Threading.Tasks.TaskScheduler.Default);return true;}}
+    if(synchronous){
+        bool written=RecoveryStore.WriteSync(state.RecoveryId,record,snapshot,value);
+        if(written){state.RecoveryVersion=version;state.RecoveryCommittedVersion=version;DiscardRestoredSession(state);}
+        else if(!same)state.RecoveryVersion=null;
+        return written;
+    }
+    string restoredSession=state.RestoredSessionFile;
+    state.RecoveryVersion=version;
+    RecoveryStore.WriteAsync(state.RecoveryId,record,snapshot,value).ContinueWith(delegate(Task<bool> completed){
+        bool committed=completed.Status==TaskStatus.RanToCompletion&&completed.Result;
+        Dispatcher.BeginInvoke(DispatcherPriority.Background,new Action(delegate{
+            if(committed&&String.Equals(state.RestoredSessionFile,restoredSession,StringComparison.Ordinal))DiscardRestoredSession(state);
+            if(Object.ReferenceEquals(state.RecoveryVersion,version)){
+                if(committed)state.RecoveryCommittedVersion=version;
+                else state.RecoveryVersion=null;
+            }
+            if(committed&&!fileOpenClosed)DropCancelledSessionGroupIfDurable();
+        }));
+    },System.Threading.CancellationToken.None,TaskContinuationOptions.ExecuteSynchronously,TaskScheduler.Default);
+    return true;
+}
 async Task OfferRecovery(bool startup){
     while(!CanRunTabAction())if(!startup||!await WaitForStartupRecovery())return;
     var records=await Task.Run(delegate{return RecoveryStore.List();});
@@ -396,10 +453,31 @@ bool RecoveryDocumentIsOpen(string id){
     foreach(Window window in application.Windows){var other=window as MainWindow;if(other==null||Object.ReferenceEquals(other,this))continue;foreach(var document in other.documents)if(document.RecoveryId==id)return true;}
     return false;
 }
-static Encoding RecoveryEncoding(RecoveryRecord record){switch(record.CodePage){case 65001:return new UTF8Encoding(record.Bom,true);case 1200:return new UnicodeEncoding(false,record.Bom,true);case 1201:return new UnicodeEncoding(true,record.Bom,true);case 12000:return new UTF32Encoding(false,record.Bom,true);case 12001:return new UTF32Encoding(true,record.Bom,true);default:return Encoding.GetEncoding(record.CodePage,EncoderFallback.ExceptionFallback,DecoderFallback.ExceptionFallback);}}
+static Encoding SupportedRecoveryEncoding(int codePage){
+    try{return Encoding.GetEncoding(codePage,EncoderFallback.ExceptionFallback,DecoderFallback.ExceptionFallback);}
+    catch(NotSupportedException){return null;}catch(ArgumentException){return null;}
+}
+static int? RecoveryExplicitCodePage(RecoveryRecord record){
+    if(record.ExplicitCodePage>0&&SupportedRecoveryEncoding(record.ExplicitCodePage)!=null)return record.ExplicitCodePage;
+    record.ExplicitCodePage=0;
+    return null;
+}
+static Encoding RecoveryEncoding(RecoveryRecord record){
+    switch(record.CodePage){
+        case 65001:return new UTF8Encoding(record.Bom,true);
+        case 1200:return new UnicodeEncoding(false,record.Bom,true);
+        case 1201:return new UnicodeEncoding(true,record.Bom,true);
+        case 12000:return new UTF32Encoding(false,record.Bom,true);
+        case 12001:return new UTF32Encoding(true,record.Bom,true);
+    }
+    var encoding=SupportedRecoveryEncoding(record.CodePage);
+    if(encoding!=null)return encoding;
+    record.ExplicitCodePage=0;
+    return new UTF8Encoding(record.Bom,true);
+}
 void SetPreviewSilently(bool value){bool previous=loading;loading=true;try{preview.IsChecked=value;}finally{loading=previous;}}
 void ApplyRestoredDraft(RecoveryRecord record,string body,string full,string origin,string name){
-    documentEncoding=RecoveryEncoding(record);explicitCodePage=record.ExplicitCodePage>0?(int?)record.ExplicitCodePage:null;
+    documentEncoding=record.LoadEncoding??RecoveryEncoding(record);explicitCodePage=RecoveryExplicitCodePage(record);
     documentNewline=record.Newline=="\r\n"||record.Newline=="\r"?record.Newline:"\n";
     documentFingerprint=full==null||String.IsNullOrEmpty(record.Fingerprint)?null:record.Fingerprint;
     documentFingerprintPath=full;
@@ -415,13 +493,24 @@ void ApplyRestoredDraft(RecoveryRecord record,string body,string full,string ori
 }
 async Task RestoreRecovery(RecoveryRecord record,bool startup=false){
     while(!CanRunTabAction())if(!startup||!await WaitForStartupRecovery())return;
-    var recovered=await Task.Run(delegate{return RecoveryStore.Read(record.File);});
-    while(!CanRunTabAction())if(!startup||!await WaitForStartupRecovery())return;
-    string id=RecoveryStore.RecordId(record.File);
-    if(RecoveryDocumentIsOpen(id))return;
-    CreateTab();activeDocument.RecoveryId=id;
-    string origin=String.IsNullOrEmpty(recovered.OriginalPath)?recovered.RecoveryOriginalPath:recovered.OriginalPath;
-    ApplyRestoredDraft(recovered,recovered.Text,null,origin,recovered.Name);
-    CaptureTab();UpdateTitle();
+    string sourceFile=record.File,claimedFile=null,id=null;
+    if(RecoveryDocumentIsOpen(RecoveryStore.RecordId(sourceFile)))return;
+    try{
+        var recovered=await Task.Run(delegate{
+            if(!RecoveryStore.TryClaimForRestore(sourceFile,out claimedFile,out id))return null;
+            var draft=RecoveryStore.Read(claimedFile);
+            draft.LoadEncoding=RecoveryEncoding(draft);
+            return draft;
+        });
+        if(recovered==null)return;
+        while(!CanRunTabAction())if(!startup||!await WaitForStartupRecovery())return;
+        if(RecoveryDocumentIsOpen(id))return;
+        string origin=String.IsNullOrEmpty(recovered.OriginalPath)?recovered.RecoveryOriginalPath:recovered.OriginalPath;
+        CreateTab();
+        ApplyRestoredDraft(recovered,recovered.Text,null,origin,recovered.Name);
+        CaptureTab();UpdateTitle();
+        activeDocument.RecoveryId=id;
+        claimedFile=null;
+    }finally{if(claimedFile!=null)RecoveryStore.RelinquishRestore(sourceFile,claimedFile);}
 }
 }}

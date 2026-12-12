@@ -111,10 +111,9 @@ public partial class MainWindow {
                 document=BuildPrintDocument(previewSize.Width,previewSize.Height,snapshotText,snapshotPlain,snapshotBase,snapshotFamily,checkpoint,images);
                 await Dispatcher.InvokeAsync(new Action(delegate{}),DispatcherPriority.Background);
             }else{
-                var previousCursor=System.Windows.Input.Mouse.OverrideCursor;
-                System.Windows.Input.Mouse.OverrideCursor=System.Windows.Input.Cursors.Wait;
+                var waitCursor=WaitCursorScope.Enter();
                 try{document=BuildPrintDocument(previewSize.Width,previewSize.Height,snapshotText,snapshotPlain,snapshotBase,snapshotFamily,null,images);}
-                finally{System.Windows.Input.Mouse.OverrideCursor=previousCursor;}
+                finally{waitCursor.Dispose();}
             }
             if(PrintInterrupted(cancel))return false;
             if(images.HasPending){
@@ -166,7 +165,7 @@ public partial class MainWindow {
                 cancel.Dispose();
                 if(owns){
                     if(fileOpenCancel!=null)fileOpenCancel.IsEnabled=!fileOpenSaveCommitting;
-                    documentOperationBusy=false;
+                    documentOperationBusy=false;SchedulePendingTabActivation();
                     if(!fileOpenClosed){LayoutMode();UpdateTools();UpdateLayout();}
                     HideFileOpenOverlay();
                     StartFileOpenDrain();

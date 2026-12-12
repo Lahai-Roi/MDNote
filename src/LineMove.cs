@@ -134,14 +134,17 @@ internal static class LineMoveCommands {
             }
         }
 
+        marks = MergeMarks(marks, NewlineSeamMarks(assembled, CharAt(document, upperStart - 1), CharAt(document, lowerEnd),
+            0, lowerText.Length, lowerText.Length + between.Length, assembled.Length));
+
         int selectionEnd = selectionStart + selectionLength;
         bool tail = selectionEnd > ue;
         int rel = selectionStart - us;
         int relEnd = (tail ? ue : selectionEnd) - us;
         int unitOffset = up ? 0 : lowerText.Length + between.Length;
+        if (tail) relEnd += up ? FirstBreakLength(between) : neighbourLast.DelimiterLength;
         int a = MapMark(marks, unitOffset + rel);
         int b = MapMark(marks, unitOffset + relEnd);
-        if (tail) b += up ? FirstBreakLength(between) : neighbourLast.DelimiterLength;
 
         CommandResult result = new CommandResult();
         result.Add(upperStart, lowerEnd - upperStart, ApplyMarks(assembled, marks));
@@ -178,12 +181,17 @@ internal static class LineMoveCommands {
             out unit.VerbatimFirst, out unit.VerbatimLast, out unknown, out atomic)) {
             if (atomic) {
                 unit.First = unit.VerbatimFirst;
-                if (unit.Last > unit.VerbatimLast)
-                    unit.Blocked = !RangeKeepsVerbatim(document, unit.VerbatimLast, unit.Last) || TableRunsPast(document, unit.Last);
                 unit.Last = Math.Max(unit.Last, unit.VerbatimLast);
                 unit.Info = Parse(LineText(document, unit.First));
                 unit.Indent = unit.Info.Indent;
                 unit.Rich = true;
+                if (unit.Last > unit.VerbatimLast) {
+                    DocumentLine tail = document.GetLineByNumber(unit.Last);
+                    if (tail.NextLine != null && MarkdownLivePreview.IsSetextUnderline(document, tail.NextLine, MarkdownLivePreview.CommandBlockScanLimit))
+                        unit.Last = tail.NextLine.LineNumber;
+                    unit.Last = LazyQuoteEnd(document, unit.Last);
+                    unit.Blocked = !RangeKeepsVerbatim(document, unit.VerbatimLast, unit.Last) || TableRunsPast(document, unit.Last);
+                }
             } else {
                 unit.Blocked = unit.First <= unit.VerbatimFirst || unit.Last >= unit.VerbatimLast;
             }
@@ -413,6 +421,8 @@ internal static class LineMoveCommands {
                 if (childEnd < 0) { torn = true; return false; }
                 if (jumpedFrom > 0 && childEnd < jumpedFrom) return false;
                 if (childEnd < unit.First && (childEnd == unit.First - 1 || unit.Item)) {
+                    for (int gap = childEnd + 1; gap < unit.First; gap++)
+                        if (!Parse(LineText(document, gap)).Blank) return false;
                     if (childEnd > k && (TableRunsPast(document, childEnd) ||
                         !RangeKeepsVerbatim(document, k, childEnd))) { torn = true; return false; }
                     nFirst = k;
@@ -535,19 +545,26 @@ internal static class LineMoveCommands {
         int relEnd = (tail ? ue : selectionEnd) - us;
         CommandResult result = new CommandResult();
         if (up) {
+            string copy = text + newline;
+            List<NumberEdit> seams = NewlineSeamMarks(copy, CharAt(document, us - 1), CharAt(document, us), 0, text.Length, copy.Length);
+            copy = ApplyMarks(copy, seams);
             if (shift == null) {
-                result.Add(us, 0, text + newline);
+                result.Add(us, 0, copy);
             } else {
-                result.Add(us, ue - us, text + newline + ApplyMarks(text, shift));
+                result.Add(us, ue - us, copy + ApplyMarks(text, shift));
             }
-            result.SelectionStart = selectionStart;
-            result.SelectionLength = selectionLength;
+            int a = us + MapMark(seams, rel);
+            int b = us + MapMark(seams, selectionEnd - us);
+            result.SelectionStart = a;
+            result.SelectionLength = Math.Max(0, b - a);
         } else {
-            result.Add(ue, 0, newline + ApplyMarks(text, shift));
-            int copyAt = ue + newline.Length;
-            int a = copyAt + MapMark(shift, rel);
-            int b = copyAt + MapMark(shift, relEnd);
-            if (tail) b += unitLast.DelimiterLength;
+            string copy = newline + ApplyMarks(text, shift);
+            List<NumberEdit> seams = NewlineSeamMarks(copy, CharAt(document, ue - 1), CharAt(document, ue), 0, newline.Length, copy.Length);
+            result.Add(ue, 0, ApplyMarks(copy, seams));
+            int a = MapMark(seams, newline.Length + MapMark(shift, rel));
+            int b = MapMark(seams, newline.Length + MapMark(shift, relEnd) + (tail ? unitLast.DelimiterLength : 0));
+            a += ue;
+            b += ue;
             result.SelectionStart = a;
             result.SelectionLength = Math.Max(0, b - a);
         }
@@ -683,6 +700,37 @@ internal static class LineMoveCommands {
             result.Add(new NumberEdit(edit.Offset, edit.Length, edit.Text, 0));
         }
         return result;
+    }
+
+    static char CharAt(TextDocument document, int offset) {
+        return offset >= 0 && offset < document.TextLength ? document.GetCharAt(offset) : '\0';
+    }
+
+    static List<NumberEdit> NewlineSeamMarks(string text, char left, char right, params int[] junctions) {
+        List<int> sorted = new List<int>(junctions);
+        sorted.Sort();
+        List<NumberEdit> seams = new List<NumberEdit>();
+        int previous = -1;
+        for (int i = 0; i < sorted.Count; i++) {
+            int j = sorted[i];
+            if (j == previous || j < 0 || j > text.Length) continue;
+            previous = j;
+            char l = j == 0 ? left : text[j - 1];
+            char r = j == text.Length ? right : text[j];
+            if (l != '\r' || r != '\n') continue;
+            if (j < text.Length) seams.Add(new NumberEdit(j, 1, "\r\n", 0));
+            else if (j > 0) seams.Add(new NumberEdit(j - 1, 1, "\r\n", 0));
+        }
+        return seams.Count == 0 ? null : seams;
+    }
+
+    static List<NumberEdit> MergeMarks(List<NumberEdit> first, List<NumberEdit> second) {
+        if (first == null) return second;
+        if (second == null) return first;
+        List<NumberEdit> merged = new List<NumberEdit>(first);
+        merged.AddRange(second);
+        merged.Sort(delegate(NumberEdit x, NumberEdit y) { return x.At.CompareTo(y.At); });
+        return merged;
     }
 
     static string ApplyMarks(string text, List<NumberEdit> marks) {
@@ -859,7 +907,7 @@ public partial class MainWindow {
     }
 
     bool LineMoveImeBusy() {
-        return source.ImeComposing || source.ImeBusy || source.ImeCompositionActive();
+        return source.OwnsActiveComposition;
     }
 
     bool RunLineMove(bool duplicate, bool up) {

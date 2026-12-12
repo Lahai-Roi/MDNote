@@ -25,20 +25,22 @@ public partial class MainWindow {
         string markdown=text;bool plain=PlainText;string documentPath=DocumentAssetBasePath();
         string lang=language,label=T("[이미지: ");
         htmlExporting=true;
-        var previousCursor=System.Windows.Input.Mouse.OverrideCursor;
-        System.Windows.Input.Mouse.OverrideCursor=System.Windows.Input.Cursors.Wait;
         try{
-            await System.Threading.Tasks.Task.Run(delegate{
-                string html=HtmlExporter.Convert(markdown,documentPath,target.Path,lang,label,plain);
-                HtmlExporter.WriteResolvedFile(target,html,expectedVersion);
-            });
+            var waitCursor=WaitCursorScope.Enter();
+            try{
+                await System.Threading.Tasks.Task.Run(delegate{
+                    string html=HtmlExporter.Convert(markdown,documentPath,target.Path,lang,label,plain);
+                    HtmlExporter.WriteResolvedFile(target,html,expectedVersion);
+                });
+            }finally{
+                waitCursor.Dispose();
+            }
         }catch(SaveConflictException){
             throw;
         }catch(Exception ex){
             LastSaveReported=true;LastSaveFailure=T("HTML 파일을 저장하지 못했습니다.\n")+ex.Message;
             if(!Program.IsSelfTest){EnsureVisibleForeground();ShowDocumentNotice(LastSaveFailure,"MDNote");}
         }finally{
-            System.Windows.Input.Mouse.OverrideCursor=previousCursor;
             htmlExporting=false;
         }
     }
@@ -424,7 +426,7 @@ internal static class HtmlExporter {
                     continue;
                 }
                 InlineHtml.Tag htmlOpen;
-                if(MarkdownPlainText.SingleLineHtmlBlock(line,out htmlOpen)){
+                if(MarkdownPlainText.SingleLineHtmlBlockForOutput(line,out htmlOpen)){
                     Flush(s);CloseLists(s);
                     string htmlBody=line.Substring(htmlOpen.End,htmlOpen.CloseStart-htmlOpen.End);
                     MarkdownLivePreview.HeadingRange htmlHeading;
@@ -573,7 +575,7 @@ internal static class HtmlExporter {
         }
         void WriteCode(string body,string info){
             info=info??"";
-            if(MermaidOutput.IsMermaidInfo(info)){
+            if(!context.CollectToc&&MermaidOutput.IsMermaidInfo(info)){
                 double width,height;
                 string svg=MermaidOutput.RenderSvg(body,"Segoe UI",16,out width,out height);
                 if(svg!=null)svg=MermaidOutput.SanitizeSvg(svg);

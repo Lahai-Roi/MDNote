@@ -96,6 +96,7 @@ public partial class MainWindow {
         NoteImmersionUpdateStrip(true);
     }
     void RefreshUpdateStripLanguage(){
+        if(updateStripSkipBox!=null)updateStripSkipBox.Content=TranslateLabel("이 버전은 다시 알리지 않음");
         if(updateStripLatest==null)return;
         updateStripText.Inlines.Clear();
         updateStripText.Inlines.Add(new System.Windows.Documents.Run(String.Format(T("새 버전({0})이 나왔습니다."),updateStripLatest)+"  "));

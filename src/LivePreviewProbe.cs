@@ -1421,7 +1421,7 @@ internal static class LivePreviewProbe {
             }
             var markers = new List<MarkdownInlineSpans.Restored> {
                 new MarkdownInlineSpans.Restored { Pos = 0, Len = 2, Opener = true },
-                new MarkdownInlineSpans.Restored { Pos = 4, Len = 2, Opener = false }
+                new MarkdownInlineSpans.Restored { Pos = 4, Len = 2, Opener = false, EdgeFlanking = true }
             };
             foreach (char separator in new[] { '\r', '\n', '\v', '\f', '\u0085', '\u2028', '\u2029' }) {
                 string source = "**a" + separator + "**";
@@ -2040,6 +2040,15 @@ internal static class NoRevealProbe {
             Check(ref all, report, "an unparsable settings file is reported so it is kept as a .bak",
                 unreadable && broken.Family == "Malgun Gothic" && broken.Size == 16 && !broken.Dark,
                 "unreadable=" + unreadable + " font=" + broken.Family + " size=" + broken.Size);
+            string goodA = Path.Combine(dir, "recent-a.md"), goodB = Path.Combine(dir, "recent-b.md");
+            string badRecentPath = Path.Combine(dir, "bad-recent-settings.xml");
+            File.WriteAllText(badRecentPath, "<MDNote font=\"Consolas\" size=\"20\" dark=\"true\" language=\"ko\"><Recent>" + goodA +
+                "</Recent><Recent>C:\\bad|name.md</Recent><Recent>" + goodB + "</Recent></MDNote>", new UTF8Encoding(false));
+            ViewPreferences badRecent = ViewPreferences.Load(badRecentPath, out unreadable);
+            Check(ref all, report, "an invalid recent path skips only that entry",
+                !unreadable && badRecent.Dark && badRecent.Family == "Consolas" && badRecent.Size == 20 &&
+                badRecent.Recent.Count == 2 && badRecent.Recent[0] == goodA && badRecent.Recent[1] == goodB,
+                "unreadable=" + unreadable + " dark=" + badRecent.Dark + " font=" + badRecent.Family + " recent=" + String.Join("|", badRecent.Recent.ToArray()));
 
             // A table cell draws its picture as one object position of the cell text: the row
             // stays formatted, the picture is scaled to the cell width (never wider than it),
@@ -3022,11 +3031,11 @@ internal static class NoRevealProbe {
         session.PrepareMath(math, false);
 
         var field = typeof(MarkdownLivePreview.Session).GetField("mathSections", ProbeMembers);
-        var sections = (Dictionary<DocumentLine, CollapsedLineSection>)field.GetValue(session);
+        var sections = field.GetValue(session);
         var stale = session.MathBelow(mermaid);
         if (stale == null) {
             stale = session.View.CollapseLines(target, closer);
-            sections[mermaid] = stale;
+            sections.GetType().GetMethod("Add", ProbeMembers).Invoke(sections, new object[] { mermaid, stale });
         }
         bool allowed = !window.GoToLineHidden(5);
         bool jumped = window.GoToLineNumber(5); ProbePump();

@@ -108,6 +108,65 @@ internal void VerifyDeferredViewSettings(string scratch){
 // The atomic-save checks drive the one product writer (DiskFile.Write) with the same bytes a save would produce.
 static void WriteDocumentAtomic(string file,string value,Encoding encoding){byte[] preamble=encoding.GetPreamble();byte[] body=encoding.GetBytes(value);byte[] content=new byte[preamble.Length+body.Length];Array.Copy(preamble,0,content,0,preamble.Length);Array.Copy(body,0,content,preamble.Length,body.Length);Action<string> observe=null;var observer=AtomicWriteObserver;if(observer!=null)observe=delegate(string phase){if(phase!="writing-temp")observer(phase);};DiskFile.Write(DiskFile.Resolve(file),content,null,observe);}
 internal void VerifyAtomicSaveFailures(string scratch){string root=Path.Combine(scratch,"atomic-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(root);string file=Path.Combine(root,"document.txt");try{File.WriteAllText(file,"BASE",new UTF8Encoding(false));bool rejected=false;using(var held=new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.Read)){try{WriteDocumentAtomic(file,"NEW",StrictEncoding(0));}catch(IOException){rejected=true;}catch(UnauthorizedAccessException){rejected=true;}}Check(rejected&&File.ReadAllText(file)=="BASE"&&Directory.GetFiles(root).Length==1,"Failed atomic replace changed original or leaked temp");AtomicWriteObserver=delegate(string phase){if(phase=="durable-temp")throw new IOException("Simulated failure before commit");};rejected=false;try{WriteDocumentAtomic(file,"NEW",StrictEncoding(0));}catch(IOException){rejected=true;}finally{AtomicWriteObserver=null;}Check(rejected&&File.ReadAllText(file)=="BASE"&&Directory.GetFiles(root).Length==1,"Pre-commit failure lost original");WriteDocumentAtomic(file,"한글😀\r\n",StrictEncoding(1));Check(File.ReadAllText(file)=="한글😀\r\n"&&Directory.GetFiles(root).Length==1,"Durable atomic save changed content");}finally{AtomicWriteObserver=null;foreach(string remaining in Directory.GetFiles(root))File.Delete(remaining);Directory.Delete(root);}}
+internal void VerifyFileIdStability(string scratch){
+    string root=Path.Combine(scratch,"file-id-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(root);string file=Path.Combine(root,"document.txt");
+    Action<string,string,string> renumbered=delegate(string temp,string target,string displaced){
+        string aside=Path.Combine(root,"aside-"+Guid.NewGuid().ToString("N"));
+        File.Move(target,aside);File.Copy(aside,displaced);File.Copy(temp,target);File.Delete(temp);File.Delete(aside);
+    };
+    try{
+        File.WriteAllText(file,"BASE",new UTF8Encoding(false));
+        DiskFile.StableIdsOverride=delegate(string path){return false;};
+        DiskFile.ReplaceOverride=renumbered;
+        Exception failure=null;
+        try{WriteDocumentAtomic(file,"NEW",StrictEncoding(0));}catch(Exception error){failure=error;}finally{DiskFile.ReplaceOverride=null;DiskFile.StableIdsOverride=null;}
+        Check(failure==null&&File.ReadAllText(file)=="NEW"&&Directory.GetFiles(root).Length==1,"A save whose file ids changed on a volume without stable ids was reported as a conflict or left files behind");
+        foreach(string stale in Directory.GetFiles(root))File.Delete(stale);
+        File.WriteAllText(file,"BASE",new UTF8Encoding(false));
+        DiskFile.StableIdsOverride=delegate(string path){return true;};
+        DiskFile.ReplaceOverride=renumbered;
+        failure=null;
+        try{WriteDocumentAtomic(file,"NEW",StrictEncoding(0));}catch(Exception error){failure=error;}finally{DiskFile.ReplaceOverride=null;DiskFile.StableIdsOverride=null;}
+        Check(failure is SaveConflictException&&Directory.GetFiles(root,"*.conflict.bak").Length==1,"Changed file ids on a stable-id volume were not reported as a conflict with the backup kept");
+        foreach(string stale in Directory.GetFiles(root))File.Delete(stale);
+        File.WriteAllText(file,"BASE",new UTF8Encoding(false));
+        DiskFile.StableIdsOverride=delegate(string path){return false;};
+        DiskFile.ReplaceOverride=delegate(string temp,string target,string displaced){renumbered(temp,target,displaced);File.WriteAllText(target,"EVIL",new UTF8Encoding(false));};
+        failure=null;
+        try{WriteDocumentAtomic(file,"NEW",StrictEncoding(0));}catch(Exception error){failure=error;}finally{DiskFile.ReplaceOverride=null;DiskFile.StableIdsOverride=null;}
+        Check(failure is SaveConflictException&&Directory.GetFiles(root,"*.conflict.bak").Length==1,"Different published bytes on a volume without stable ids were accepted");
+    }finally{DiskFile.ReplaceOverride=null;DiskFile.StableIdsOverride=null;foreach(string remaining in Directory.GetFiles(root))File.Delete(remaining);Directory.Delete(root);}
+}
+internal void VerifyRecentTick(){
+    Check(!SourceEditor.RecentTick(false,0,-500000,200),"An unrecorded press counted as recent on a negative uptime tick");
+    Check(SourceEditor.RecentTick(true,Int32.MaxValue-50,unchecked(Int32.MinValue+50),200),"A press just before the tick wrap was not recent after it");
+    Check(!SourceEditor.RecentTick(true,-100000,-500000,200),"A press recorded in the future counted as recent");
+    Check(!SourceEditor.RecentTick(true,100,400,200)&&SourceEditor.RecentTick(true,100,299,200),"The 200 ms window boundary moved");
+}
+internal void VerifyPartialReplaceRestore(string scratch){
+    string root=Path.Combine(scratch,"partial-replace-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(root);string file=Path.Combine(root,"document.txt");
+    try{
+        File.WriteAllText(file,"BASE",new UTF8Encoding(false));
+        DiskFile.ReplaceOverride=delegate(string temp,string target,string displaced){File.Move(target,displaced);throw new IOException("Simulated partial replace",unchecked((int)0x80070499));};
+        bool rejected=false;
+        try{WriteDocumentAtomic(file,"NEW",StrictEncoding(0));}catch(IOException){rejected=true;}finally{DiskFile.ReplaceOverride=null;}
+        Check(rejected&&File.Exists(file)&&File.ReadAllText(file)=="BASE"&&Directory.GetFiles(root).Length==1,"Partial replace failure left the original only under its hidden backup name");
+        string kept=null;
+        DiskFile.ReplaceOverride=delegate(string temp,string target,string displaced){File.Move(target,displaced);File.WriteAllText(target,"OTHER",new UTF8Encoding(false));kept=displaced;throw new IOException("Simulated partial replace",unchecked((int)0x80070499));};
+        string message=null;
+        try{WriteDocumentAtomic(file,"NEW",StrictEncoding(0));}catch(IOException error){message=error.Message;}finally{DiskFile.ReplaceOverride=null;}
+        Check(message!=null&&kept!=null&&message.Contains(kept)&&File.ReadAllText(file)=="OTHER"&&File.Exists(kept)&&File.ReadAllText(kept)=="BASE","Partial replace overwrote a recreated file or did not report the kept backup");
+        foreach(string stale in Directory.GetFiles(root))File.Delete(stale);
+        File.WriteAllText(file,"BASE",new UTF8Encoding(false));
+        string unreachable=Path.Combine(scratch,"partial-replace-away-"+Guid.NewGuid().ToString("N")+".txt");
+        string hidden=null;
+        DiskFile.ReplaceOverride=delegate(string temp,string target,string displaced){File.Move(target,unreachable);hidden=displaced;throw new IOException("Simulated network drop",unchecked((int)0x80070040));};
+        message=null;
+        try{WriteDocumentAtomic(file,"NEW",StrictEncoding(0));}catch(IOException error){message=error.Message;}finally{DiskFile.ReplaceOverride=null;}
+        Check(message!=null&&hidden!=null&&message.Contains(hidden)&&!File.Exists(file)&&File.ReadAllText(unreachable)=="BASE","An unreachable original after a failed replace fell back to another write or hid the possible backup path");
+        File.Delete(unreachable);
+    }finally{DiskFile.ReplaceOverride=null;foreach(string remaining in Directory.GetFiles(root))File.Delete(remaining);Directory.Delete(root);}
+}
 internal void VerifyHistoryBranchBudget(){var history=new DocumentHistory();string block=new string('x',1500000);history.RecordDelta(0,"","a");history.RecordDelta(1,"",block);history.RecordDelta(1,"",block);string value="a"+block+block;value=history.Undo(value);history.RecordDelta(1,"",block);value=value.Insert(1,block);value=history.Undo(value);Check(history.CanUndo&&history.CanRedo,"History branching unexpectedly dropped retained edits");value=history.Undo(value);Check(value=="a"&&history.CanUndo,"Abandoned redo bytes incorrectly exhausted history budget");Check(source.Document.UndoStack.SizeLimit==0,"Source retained a duplicate native undo history");}
 internal void VerifyReferenceFenceBoundaries(){foreach(string value in new[]{"````text\n```\n[id]: https://hidden.invalid/\n````\n[id]: https://visible.invalid/\n[label][id]","~~~text\n```\n[id]: https://hidden.invalid/\n~~~\n[id]: https://visible.invalid/\n[label][id]","```inline`code```\n[id]: https://visible.invalid/\n[label][id]","````text\n```\n[id]: https://hidden.invalid/\n````\n[label][id]"}){var document=Markdown.Parse(value,16,family,System.Windows.Media.Brushes.Black,false,"");var paragraph=(Paragraph)document.Blocks.LastBlock;string address=null;foreach(Inline inline in paragraph.Inlines){var link=inline as Hyperlink;if(link!=null)address=link.Tag as string;}Check(address==(value.Contains("visible.invalid")?"https://visible.invalid/":null),"Reference scanner accepted an unmatched fence or code definition");}}
 internal void VerifyParallelSearch(){var random=new Random(9127);var data=new StringBuilder();for(int i=0;i<1100000;i++)data.Append("abAB가나"[random.Next(6)]);string value=data.ToString();foreach(string term in new[]{"a","aa","aba","AB","가나","missing"})foreach(var comparison in new[]{StringComparison.Ordinal,StringComparison.OrdinalIgnoreCase}){var expected=new System.Collections.Generic.List<int>();int at=0;while(at<=value.Length-term.Length){int found=value.IndexOf(term,at,comparison);if(found<0)break;expected.Add(found);at=found+term.Length;}var actual=ParallelTextMatches(value,term,comparison,System.Threading.CancellationToken.None);Check(actual.Count==expected.Count,"Parallel search count mismatch");for(int i=0;i<actual.Count;i++)Check(actual[i]==expected[i],"Parallel boundary/overlap search mismatch");}using(var canceled=new System.Threading.CancellationTokenSource()){canceled.Cancel();bool rejected=false;try{ParallelTextMatches(value,"a",StringComparison.Ordinal,canceled.Token);}catch(OperationCanceledException){rejected=true;}Check(rejected,"Parallel search ignored cancellation");}}
@@ -574,7 +633,7 @@ static string HistoryGroupText(int lines){
 }
 internal void VerifyRC9(string scratch){
 VerifyDeferredViewSettings(scratch);
-VerifyFieldShortcutIsolation();VerifyCompoundHistory();VerifyDocumentHistoryGroups();VerifyLazySourceHistory();VerifyBackgroundOutlineSync();VerifyAdaptiveGutter();VerifyDeepHtmlPaste();VerifyClipboardByteOffsets();VerifyLargeSourceCaretSpacing();VerifyAtomicSaveFailures(scratch);VerifyHistoryBranchBudget();VerifyReferenceFenceBoundaries();VerifyParallelSearch();VerifyExplicitEncoding(scratch);
+VerifyFieldShortcutIsolation();VerifyCompoundHistory();VerifyDocumentHistoryGroups();VerifyLazySourceHistory();VerifyBackgroundOutlineSync();VerifyAdaptiveGutter();VerifyDeepHtmlPaste();VerifyClipboardByteOffsets();VerifyLargeSourceCaretSpacing();VerifyAtomicSaveFailures(scratch);VerifyPartialReplaceRestore(scratch);VerifyFileIdStability(scratch);VerifyRecentTick();VerifyHistoryBranchBudget();VerifyReferenceFenceBoundaries();VerifyParallelSearch();VerifyExplicitEncoding(scratch);
 string prefix=Path.Combine(scratch,"rc9-"+Guid.NewGuid().ToString("N"));string file=prefix+".txt",copy=prefix+"-copy.txt";
 try{
 File.WriteAllText(file,"BASE",new UTF8Encoding(false));LoadFileCore(file);source.AppendText(" LOCAL");File.WriteAllText(file,"ELSE",new UTF8Encoding(false));bool conflict=false;try{SaveToPath(file,StrictEncoding(0),false);}catch(SaveConflictException){conflict=true;}Check(conflict&&File.ReadAllText(file)=="ELSE"&&text=="BASE LOCAL"&&saved=="BASE","External edit conflict overwrote disk or lost unsaved edits");Check(SaveToPath(copy,StrictEncoding(0),false)&&File.ReadAllText(copy)=="BASE LOCAL","Conflict Save As failed");

@@ -1983,8 +1983,100 @@ internal static class TableCaretProbe {
             window=new MainWindow {ShowInTaskbar=false,ShowActivated=false,Width=width,Height=760};
             window.Show();window.textMode=false;window.SetMode(true);LongLineBench.Idle();
             RunTableBoundary(window,width);
+            RunSelectionBoundaries(window);
+            RunJoinAndHistoryCases(window);
+            RunFenceBudgetCase();
         }catch(Exception ex){Check("table boundary suite "+width,false,ex.ToString());}
         finally{hideMarkers=hide;ProbeDefaults.Live=live;if(window!=null)CloseWindow(window);}
+    }
+    static void SelectRange(MainWindow window,int anchor,int active){
+        var area=window.source.TextArea;
+        area.Selection=ICSharpCode.AvalonEdit.Editing.Selection.Create(area,anchor,active);
+        area.Caret.Offset=active;
+        LongLineBench.Idle();
+    }
+    static void CheckArrowCollapse(MainWindow window,string name,int start,int end){
+        foreach(bool right in new[]{false,true}){
+            SelectRange(window,right?end:start,right?start:end);
+            var command=right?EditingCommands.MoveRightByCharacter:EditingCommands.MoveLeftByCharacter;
+            command.Execute(null,window.source.TextArea);LongLineBench.Idle();
+            Check(name+(right?" Right collapses to end":" Left collapses to start"),
+                window.source.SelectionLength==0&&window.source.CaretOffset==(right?end:start),
+                "caret="+window.source.CaretOffset+" selection="+window.source.SelectionLength);
+        }
+    }
+    static void RunSelectionBoundaries(MainWindow window){
+        window.SetText("before\n\n| A | B |\n| --- | --- |\n| alpha | bravo |\n| gamma | delta |\n");LongLineBench.Idle();
+        var doc=window.source.Document;
+        var row=doc.GetLineByNumber(5);
+        var next=row.NextLine;
+        int inside=CellStart(window,row,0)+1;
+        CheckArrowCollapse(window,"partial cell",inside,inside+3);
+        CheckArrowCollapse(window,"two cells",inside,CellStart(window,row,1)+2);
+        CheckArrowCollapse(window,"two rows",inside,CellStart(window,next,0)+2);
+        SelectRange(window,inside,next.Offset);
+        Check("mid-cell drag still lands in next cell",window.source.CaretOffset==CellStart(window,next,0),
+            "caret="+window.source.CaretOffset);
+        SelectRange(window,2,next.Offset);
+        Check("outside drag stops before next row pipe",window.source.SelectionStart==2&&window.source.SelectionLength==next.Offset-2,
+            "selection="+window.source.SelectionStart+"+"+window.source.SelectionLength);
+        SelectRange(window,row.Offset,next.Offset);
+        Check("whole body row selection excludes next row padding",window.source.SelectionStart==row.Offset&&
+            window.source.SelectionLength==row.TotalLength&&window.source.CaretOffset==next.Offset,
+            "selection="+window.source.SelectionStart+"+"+window.source.SelectionLength+" caret="+window.source.CaretOffset);
+        EditingCommands.SelectLeftByCharacter.Execute(null,window.source.TextArea);LongLineBench.Idle();
+        int tail=CellEnd(window,row,1);
+        Check("Shift+Left shrinks a row selection at column zero",window.source.CaretOffset==tail&&
+            window.source.SelectionStart==row.Offset&&window.source.SelectionLength==tail-row.Offset,
+            "caret="+window.source.CaretOffset+" selection="+window.source.SelectionLength);
+        window.SetText("abc\n**def**");LongLineBench.Idle();
+        CheckArrowCollapse(window,"multiline ending at hidden closer",1,window.source.Document.TextLength);
+    }
+    static void CheckJoin(MainWindow window,string text,int start,string inserted,string expected,int expectedCaret){
+        window.SetText(text);LongLineBench.Idle();
+        int end=window.source.Document.GetLineByNumber(2).Offset;
+        int at,length,caret;string replacement;
+        bool planned=window.livePreview.PlanSelectionReplace(start,end,inserted,out at,out length,out replacement,out caret);
+        string actual=planned?text.Remove(at,length).Insert(at,replacement):text;
+        Check("join at column zero "+FlatText(text),planned&&actual==expected&&caret==expectedCaret,
+            "text=["+FlatText(actual)+"] caret="+caret+" planned="+planned);
+    }
+    static void RunJoinAndHistoryCases(MainWindow window){
+        CheckJoin(window,"_abc_\r\ndef",5,"","*abc*def",5);
+        CheckJoin(window,"hello\r\n_world_",5,"","hello*world*",5);
+        CheckJoin(window,"**abc**\r\n**def**",7,"","**abcdef**",5);
+        CheckJoin(window,"abc\r\n_def_",1,"x\r\ny","ax\r\ny*def*",5);
+        CheckJoin(window,"abc\r\n# _heading_",1,"","a# _heading_",1);
+        const string text="paragraph\r\n---\r\ntail";
+        window.SetText(text);LongLineBench.Idle();
+        var doc=window.source.Document;
+        int dashEnd=doc.GetLineByNumber(2).EndOffset;
+        PutCaret(window,dashEnd);
+        doc.Remove(dashEnd,1);LongLineBench.Idle();
+        window.Undo();LongLineBench.Idle();
+        bool restored=doc.Text==text;
+        PutCaret(window,dashEnd);
+        window.Redo();LongLineBench.Idle();
+        Check("redo deleting only CR after a dash rule",restored&&doc.Text=="paragraph\r\n---\ntail",
+            "undo="+restored+" redo=["+FlatText(doc.Text)+"]");
+    }
+    static void RunFenceBudgetCase(){
+        int limit=MarkdownLivePreview.KeystrokeBlockScanLimit;
+        var body=new StringBuilder("```");
+        for(int i=0;i<=limit;i++)body.Append("\nx");
+        foreach(bool closed in new[]{false,true}){
+            var doc=new ICSharpCode.AvalonEdit.Document.TextDocument(body.ToString()+(closed?"\n```":""));
+            using(var blocks=new MarkdownLivePreview.BlockCache(doc)){
+                var opener=doc.GetLineByNumber(1);
+                ICSharpCode.AvalonEdit.Document.DocumentLine closer;
+                bool bounded=blocks.TryGetFenceCloser(opener,'`',3,limit,out closer);
+                bool stillUnknown=!blocks.TryGetFenceCloser(opener,'`',3,limit,out closer);
+                bool resolved=blocks.TryGetFenceCloser(opener,'`',3,doc.LineCount-1,out closer);
+                Check("cold fence scan preserves unknown until budget covers "+(closed?"closer":"EOF"),
+                    !bounded&&stillUnknown&&resolved&&(closed?closer==doc.GetLineByNumber(doc.LineCount):closer==null),
+                    "bounded="+bounded+" unknown="+stillUnknown+" resolved="+resolved);
+            }
+        }
     }
     static void RunBoundaryReplacementSuite(int width){
         bool hide=hideMarkers,live=ProbeDefaults.Live;

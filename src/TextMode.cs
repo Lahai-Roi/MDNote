@@ -222,15 +222,16 @@ void UpdateTextModeButtonLayout(){
         quickText.ClearValue(Control.PaddingProperty);quickText.ClearValue(FrameworkElement.MinWidthProperty);quickText.Content=quickTextLabel;SyncViewButtonWidths();
     }
 }
-void ToggleTextMode(){if(StoreGuardLive()){var token=CaptureModeConversionToken();source.RunAfterComposition(delegate{if(!ModeConversionIdentityCurrent(token))return;ToggleTextModeNow();});return;}ToggleTextModeNow();}
-void ToggleTextModeNow(){if(documentOperationBusy||(SaveAlreadyPending&&!saveConversionDeferred)||source==null||source.Document==null)return;bool beforeEditing=editing,beforePreview=preview.IsChecked==true;FinishComposition();FlushDocumentChanges();if(source.Document.TextLength>=256*1024){QueueModeConversion(beforeEditing,beforePreview);return;}if(!editing)SetMode(true);bool beforeMode=PlainText;string before=text;string imageLabel=T("[이미지: ");string after=beforeMode?LiteralMarkdown(before):MarkdownPlainText.Convert(before,imageLabel);int caret=beforeMode?Canonical(before.Substring(0,source.CaretIndex)).Length:LivePlainCaret(before,source.CaretIndex,imageLabel,after);CommitTextMode(beforeMode,before,after,caret,beforeEditing,beforePreview);}
+void ToggleTextMode(){if(StoreGuardLive()){var token=CaptureModeConversionToken();source.RunAfterComposition(delegate{if(!ModeConversionIdentityCurrent(token)){UpdateTextModeMenu();return;}ToggleTextModeNow();});return;}ToggleTextModeNow();}
+void ToggleTextModeNow(){if(documentOperationBusy||(SaveAlreadyPending&&!saveConversionDeferred)||source==null||source.Document==null){UpdateTextModeMenu();return;}bool beforeEditing=editing,beforePreview=preview.IsChecked==true;FinishComposition();FlushDocumentChanges();if(source.Document.TextLength>=256*1024){QueueModeConversion(beforeEditing,beforePreview);UpdateTextModeMenu();return;}if(!editing)SetMode(true);bool beforeMode=PlainText;string before=text;string imageLabel=T("[이미지: ");string after=beforeMode?LiteralMarkdown(before):MarkdownPlainText.Convert(before,imageLabel);int rawCaret=Math.Min(source.CaretIndex,before.Length);int caret=beforeMode?Canonical(before.Substring(0,rawCaret)).Length:LivePlainCaret(before,rawCaret,imageLabel,after);CommitTextMode(beforeMode,before,after,caret,beforeEditing,beforePreview);}
 
 sealed class SaveConversionSnapshot {
     internal readonly object RecoveryVersion=new object();
     internal DocumentTab Document;
     internal string Before,After,Newline,Path;
     internal bool BeforeMode,BeforeEditing,BeforePreview,Dirty;
-    internal int Caret,SelectionStart,SelectionLength;
+    internal int Caret;
+    internal NewlineConverter.SelectionState Selection;
 }
 bool saveConversionDeferred;
 SaveConversionSnapshot heldSaveConversion;
@@ -244,7 +245,7 @@ void CommitTextMode(bool beforeMode,string before,string after,int caret,bool be
     if(forSave||saveConversionDeferred){
         heldSaveConversion=new SaveConversionSnapshot {Document=activeDocument,Before=before,After=after,Newline=documentNewline,Path=path,
             BeforeMode=beforeMode,BeforeEditing=beforeEditing,BeforePreview=beforePreview,Dirty=TabHasUnsavedChanges(activeDocument),
-            Caret=source.CaretIndex,SelectionStart=source.SelectionStart,SelectionLength=source.SelectionLength};
+            Caret=source.CaretIndex,Selection=NewlineConverter.SelectionState.Capture(source)};
     }else History.Record(before,after,beforeMode,!beforeMode);
     textMode=!beforeMode;text=after;SetPreviewSilently(false);Render();LayoutMode();if(PlainText)source.CaretIndex=ActualSourceOffset(after,Math.Min(caret,Canonical(after).Length));else PlaceLiveLiteralCaret(before,caret);source.Focus();PositionCaretInView();Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background,new Action(delegate{PositionCaretInView();EndViewTransition();}));UpdateTextModeMenu();CaptureTab();}
 sealed class ModeConversionToken {
@@ -294,6 +295,7 @@ Task ConvertTextModeAsync(CancellationToken cancellation,bool? queuedBeforeEditi
     return ConvertTextModeCoreAsync(cancellation,queuedBeforeEditing,queuedBeforePreview,null);
 }
 async Task ConvertTextModeCoreAsync(CancellationToken cancellation,bool? queuedBeforeEditing=null,bool? queuedBeforePreview=null,ModeConversionToken ownership=null,bool forSave=false){
+    try{
     bool beforeEditing=queuedBeforeEditing.HasValue?queuedBeforeEditing.Value:editing,beforePreview=queuedBeforePreview.HasValue?queuedBeforePreview.Value:preview.IsChecked==true;
     FinishComposition();FlushDocumentChanges();
     ModeConversionToken token=ownership??CaptureModeConversionToken();
@@ -319,6 +321,7 @@ async Task ConvertTextModeCoreAsync(CancellationToken cancellation,bool? queuedB
     if(!ModeConversionTokenCurrent(token)){ReportAbortedTextConversion();return;}
     if(!editing)SetMode(true);
     CommitTextMode(beforeMode,result.Before,result.After,result.Caret,beforeEditing,beforePreview,forSave);
+    }finally{UpdateTextModeMenu();}
 }
 void RestoreTextModeView(bool beforeEditing,bool beforePreview){
     if(editing!=beforeEditing)SetMode(beforeEditing);
@@ -343,10 +346,8 @@ void RollbackSaveConversion(DocumentTab state){
     }finally{heldSaveConversion=null;}
 }
 void RestoreSaveConversion(SaveConversionSnapshot held){
-    int caret=held.Caret,start=held.SelectionStart,length=held.SelectionLength;
     BeginViewTransition();text=held.Before;textMode=held.BeforeMode;RestoreTextModeView(held.BeforeEditing,held.BeforePreview);Render();LayoutMode();
-    int total=source.Document.TextLength;if(start<0)start=0;if(start>total)start=total;if(length<0||length>total-start)length=total-start;
-    source.Select(start,length);if(caret<0)caret=0;if(caret>total)caret=total;source.CaretIndex=caret;
+    held.Selection.Restore(source);
     source.Focus();PositionCaretInView();Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background,new Action(delegate{PositionCaretInView();EndViewTransition();}));UpdateTextModeMenu();CaptureTab();
 }
 void RollbackSaveConversionView(bool beforeEditing,bool beforePreview){
@@ -377,5 +378,5 @@ void SetNewDocumentsText(bool enabled){
     if(newTextMenu!=null)newTextMenu.IsChecked=newDocumentsText;
     SavePreferences();
 }
-void BuildTextModeMenu(MenuItem menu){alwaysEditMenu=new MenuItem {Header="항상 수정 기능 활성화",IsCheckable=true,IsChecked=alwaysEditing};alwaysEditMenu.Click+=delegate{SetAlwaysEditing(alwaysEditMenu.IsChecked);};menu.Items.Insert(1,alwaysEditMenu);textModeMenu=new MenuItem {Header="TXT 모드",IsCheckable=true};textModeMenu.Click+=delegate{ToggleTextMode();};menu.Items.Insert(2,textModeMenu);newTextMenu=new MenuItem {Header="새 문서는 항상 TXT 모드 활성화",IsCheckable=true,IsChecked=newDocumentsText};newTextMenu.Click+=delegate{SetNewDocumentsText(newTextMenu.IsChecked);};menu.Items.Insert(3,newTextMenu);}
+void BuildTextModeMenu(MenuItem menu){alwaysEditMenu=new MenuItem {Header="항상 수정 기능 활성화",IsCheckable=true,IsChecked=alwaysEditing};alwaysEditMenu.Click+=delegate{SetAlwaysEditing(alwaysEditMenu.IsChecked);};menu.Items.Insert(1,alwaysEditMenu);textModeMenu=new MenuItem {Header="TXT 모드",IsCheckable=true};textModeMenu.Click+=delegate{ToggleTextMode();UpdateTextModeMenu();};menu.Items.Insert(2,textModeMenu);newTextMenu=new MenuItem {Header="새 문서는 항상 TXT 모드 활성화",IsCheckable=true,IsChecked=newDocumentsText};newTextMenu.Click+=delegate{SetNewDocumentsText(newTextMenu.IsChecked);};menu.Items.Insert(3,newTextMenu);}
 }}

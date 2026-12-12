@@ -1,4 +1,4 @@
-﻿using System;using System.IO;using System.Text;using System.Windows;using System.Windows.Controls;
+﻿using System;using System.IO;using System.Text;using System.Threading;using System.Windows;using System.Windows.Controls;
 using ICSharpCode.AvalonEdit;using ICSharpCode.AvalonEdit.Document;using ICSharpCode.AvalonEdit.Editing;
 namespace MDNote {
 internal static class NewlineConverter {
@@ -183,13 +183,15 @@ static string ReadTextFile(string name,out Encoding encoding){string version;ret
 static string ReadTextFileVersion(string name,out Encoding encoding,out string version){byte[] bytes;string newline;bool alreadyNormalized;return ReadTextStreamVersion(name,null,false,out encoding,out version,out bytes,out newline,out alreadyNormalized);}
 static string ReadTextFileVersion(string name,out Encoding encoding,out string version,out byte[] bytes){string newline;bool alreadyNormalized;return ReadTextStreamVersion(name,null,true,out encoding,out version,out bytes,out newline,out alreadyNormalized);}
 static string ReadTextFileForOpen(string name,int? codePage,out Encoding encoding,out string version,out byte[] bytes,out string newline,out bool alreadyNormalized){return ReadTextStreamVersion(name,codePage,true,out encoding,out version,out bytes,out newline,out alreadyNormalized);}
-static string ReadTextStreamVersion(string name,int? codePage,bool needMixedBytes,out Encoding encoding,out string version,out byte[] bytes,out string newline,out bool alreadyNormalized,Action<DiskStamp> takeStamp=null){
-    const int ChunkBytes=16384;
-    using(var stream=new FileStream(name,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete,ChunkBytes,FileOptions.SequentialScan)){
+const int ReadChunkBytes=16384;
+static string ReadTextStreamVersion(string name,int? codePage,bool needMixedBytes,out Encoding encoding,out string version,out byte[] bytes,out string newline,out bool alreadyNormalized,Action<DiskStamp> takeStamp=null,CancellationToken cancellation=default(CancellationToken)){
+    cancellation.ThrowIfCancellationRequested();
+    using(var stream=new FileStream(name,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete,ReadChunkBytes,FileOptions.SequentialScan)){
+        cancellation.ThrowIfCancellationRequested();
         if(takeStamp!=null)takeStamp(DiskFile.StampFromHandle(name,stream.SafeFileHandle,null));
         long limit=stream.Length;
-        byte[] byteBuf=new byte[ChunkBytes];
-        int firstCount=ReadStreamChunk(stream,byteBuf,(int)Math.Min(byteBuf.Length,limit));
+        byte[] byteBuf=new byte[ReadChunkBytes];
+        int firstCount=ReadStreamChunk(stream,byteBuf,(int)Math.Min(byteBuf.Length,limit),cancellation);
         int offset=0,detected=0;
         if(codePage!=1200&&firstCount>=4&&byteBuf[0]==0xFF&&byteBuf[1]==0xFE&&byteBuf[2]==0&&byteBuf[3]==0){offset=4;detected=12000;}
         else if(firstCount>=4&&byteBuf[0]==0&&byteBuf[1]==0&&byteBuf[2]==0xFE&&byteBuf[3]==0xFF){offset=4;detected=12001;}
@@ -210,13 +212,13 @@ static string ReadTextStreamVersion(string name,int? codePage,bool needMixedByte
         string text;
         int crlf,lf,cr;
         try{
-            text=DecodeStreamText(stream,byteBuf,firstCount,offset,limit,encoding,out version,out crlf,out lf,out cr);
+            text=DecodeStreamText(stream,byteBuf,firstCount,offset,limit,encoding,out version,out crlf,out lf,out cr,cancellation);
         }catch(DecoderFallbackException){
             if(bom||codePage.HasValue)throw;
             encoding=StrictEncoding(3);
             stream.Position=0;
-            firstCount=ReadStreamChunk(stream,byteBuf,(int)Math.Min(byteBuf.Length,limit));
-            text=DecodeStreamText(stream,byteBuf,firstCount,0,limit,encoding,out version,out crlf,out lf,out cr);
+            firstCount=ReadStreamChunk(stream,byteBuf,(int)Math.Min(byteBuf.Length,limit),cancellation);
+            text=DecodeStreamText(stream,byteBuf,firstCount,0,limit,encoding,out version,out crlf,out lf,out cr,cancellation);
         }
         newline=ChooseNewline(crlf,lf,cr);
         alreadyNormalized=newline=="\r"||(newline=="\r\n"?(lf==0&&cr==0):(crlf==0&&cr==0));
@@ -226,23 +228,25 @@ static string ReadTextStreamVersion(string name,int? codePage,bool needMixedByte
             if(len<=Int32.MaxValue){
                 stream.Position=0;
                 bytes=new byte[(int)len];
-                if(ReadStreamChunk(stream,bytes,bytes.Length)!=bytes.Length||!String.Equals(FileVersion.Of(bytes),version,StringComparison.Ordinal))
+                if(ReadStreamChunk(stream,bytes,bytes.Length,cancellation)!=bytes.Length||!String.Equals(FileVersion.Of(bytes),version,StringComparison.Ordinal))
                     throw new IOException(new System.ComponentModel.Win32Exception(1237).Message);
             }
         }
         return text;
     }
 }
-static int ReadStreamChunk(FileStream stream,byte[] buffer,int count){
+static int ReadStreamChunk(FileStream stream,byte[] buffer,int count,CancellationToken cancellation){
     int total=0;
     while(total<count){
-        int n=stream.Read(buffer,total,count-total);
+        cancellation.ThrowIfCancellationRequested();
+        int n=stream.Read(buffer,total,Math.Min(ReadChunkBytes,count-total));
         if(n<=0)break;
         total+=n;
     }
+    cancellation.ThrowIfCancellationRequested();
     return total;
 }
-static string DecodeStreamText(FileStream stream,byte[] byteBuf,int firstCount,int firstOffset,long limit,Encoding encoding,out string version,out int crlf,out int lf,out int cr){
+static string DecodeStreamText(FileStream stream,byte[] byteBuf,int firstCount,int firstOffset,long limit,Encoding encoding,out string version,out int crlf,out int lf,out int cr,CancellationToken cancellation){
     Decoder decoder=encoding.GetDecoder();
     char[] charBuf=new char[encoding.GetMaxCharCount(byteBuf.Length)];
     byte[] emptyBytes=new byte[0];
@@ -254,6 +258,7 @@ static string DecodeStreamText(FileStream stream,byte[] byteBuf,int firstCount,i
         int byteStart=firstOffset;
         bool first=true;
         for(;;){
+            cancellation.ThrowIfCancellationRequested();
             if(!first){
                 byteStart=0;
                 int count=(int)Math.Min(byteBuf.Length,limit-stream.Position);
@@ -382,6 +387,7 @@ bool saveRewriteLocked,saveUnlockMeasurementPending;
 void SetSaveRewriteLock(bool value){
     if(saveRewriteLocked==value)return;
     saveRewriteLocked=value;documentOperationBusy=value;LayoutMode();UpdateTools();
+    if(!value)SchedulePendingTabActivation();
     if(!value&&saveUnlockMeasurementPending){saveUnlockMeasurementPending=false;MeasureFileOpen("editing-unlocked");}
 }
 async System.Threading.Tasks.Task WriteConvertedToPathAsync(string target,Encoding encoding,bool switched,string approvedPath,string approvedVersion,string expectedPath,string expectedVersion,DiskFile.Target resolvedTarget,bool background=true,Action beforeCommit=null){
@@ -411,13 +417,13 @@ async System.Threading.Tasks.Task WriteConvertedToPathAsync(string target,Encodi
 #endif
     Func<DiskStamp> commit=delegate{
         string commitVersion=CheckSaveConflict(resolvedTarget,baseline,approvedPath,approvedVersion);
-        string fingerprint=FileVersion.Of(content);
-        var stamp=DiskFile.Write(resolvedTarget,content,commitVersion,observe,beforeCommit,captureStamp:true)??DiskStamp.FromFingerprint(resolvedTarget.Name,fingerprint);
-        stamp.Fingerprint=fingerprint;
+        var stamp=DiskFile.Write(resolvedTarget,content,commitVersion,observe,beforeCommit,captureStamp:true);
+        if(stamp.Fingerprint==null)stamp.Fingerprint=FileVersion.Of(content);
         return stamp;
     };
     if(background){if(source!=null)source.BreakTypingRun();History.SealTypingRun();}
     var committedStamp=background?await System.Threading.Tasks.Task.Run(commit):commit();
+    DiscardRestoredSession(tab);
     if(!Object.ReferenceEquals(tab,activeDocument)||!Object.ReferenceEquals(editor,source)||(editor!=null&&!Object.ReferenceEquals(document,editor.Document)))return;
     bool currentPlain=PlainText;
     bool saveCompletedCurrentState=(document==null||Object.ReferenceEquals(version,document.Version))&&currentPlain==plain&&documentNewline==newline;
