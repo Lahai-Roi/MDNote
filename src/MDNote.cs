@@ -1202,7 +1202,7 @@ public partial class MainWindow {
         return true;
     }
     void OpenFileWithAnchor(string file,string fragment,bool closeOnFailure,OpenedFile loaded){
-        var operation=new FileOperation {Name=file,Prepared=loaded};
+        var operation=new FileOperation {Name=file,Prepared=loaded,SuppressPositionRestore=!String.IsNullOrEmpty(fragment)};
         operation.Completion=new System.Threading.Tasks.TaskCompletionSource<bool>(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
         EnqueueFileOperation(operation);
         MainWindow target=this;
@@ -1220,6 +1220,7 @@ public partial class MainWindow {
                 MainWindow blankCandidate=operation.HandoffWindow??(closeOnFailure?target:null);
                 bool closeCandidate=operation.HandoffWindow!=null?(!opened||owner!=blankCandidate):(!opened||owner!=target&&operation.Document==null);
                 if(blankCandidate!=null&&closeCandidate&&!blankCandidate.fileOpenClosed&&!blankCandidate.placementClosed&&blankCandidate.documents.Count==1&&blankCandidate.path==""&&blankCandidate.IsActiveTextEmpty&&!blankCandidate.HasSavedBaseline&&!blankCandidate.recoveredDocument&&!blankCandidate.HasUnsavedChanges){
+                    blankCandidate.suppressClosePlacement=true;
                     blankCandidate.closeApproved=true;
                     blankCandidate.Close();
                 }

@@ -10,7 +10,8 @@ using ICSharpCode.AvalonEdit.Document;
 namespace MDNote {
 public partial class MainWindow {
     internal sealed class DocumentTab {internal DocumentHistory History=new DocumentHistory();internal string RecoveryId=RecoveryStore.NewDraftId(),RecoveryName,RecoveryOriginalPath;internal object RecoveryVersion,RecoveryCommittedVersion;internal bool Recovered;internal string Path="",Text="",Saved="",Fingerprint,FingerprintPath;internal SavedBaseline SavedBaseline;internal bool TextElided;internal bool? TextMode;internal bool Editing,Preview=false;internal Encoding Encoding=new UTF8Encoding(false,true);internal string Newline="\n";internal TabItem Item;internal SourceEditor Source;internal byte[] OriginalBytes;internal EventHandler SourceLayout;internal string ViewSignature;internal SearchHighlight SourceHighlight;internal OutlineState OutlineState;
-        internal bool Dirty;internal string Caption;
+        internal bool Dirty,PositionPending;internal string Caption;
+        internal WeakReference ViewBaselineVersion;internal int ViewBaselineCaret;internal double ViewBaselineTop,ViewBaselineLeft;
         internal string CaptionTip;
         internal DiskStamp Stamp;
         internal int? ExplicitCodePage;
@@ -317,7 +318,7 @@ public partial class MainWindow {
     internal void CloseAfterLastTabTransfer(){
         if(source!=null&&source.IsKeyboardFocusWithin)System.Windows.Input.Keyboard.ClearFocus();
         System.Windows.Input.FocusManager.SetFocusedElement(this,null);
-        closeApproved=true;Close();
+        suppressClosePlacement=true;closeApproved=true;Close();
     }
 #if PROBES
     internal static Action<string> AtomicWriteObserver=null;
@@ -362,7 +363,7 @@ public partial class MainWindow {
     void CreateTabHeader(DocumentTab state){
         var item=new TabItem {Tag=state};state.Item=item;var header=new StackPanel {Orientation=Orientation.Horizontal};header.Children.Add(new TextBlock {Text=T("새 문서"),VerticalAlignment=VerticalAlignment.Center,MaxWidth=180,TextTrimming=TextTrimming.CharacterEllipsis});var close=new Button {Content="×",Padding=new Thickness(3,0,3,0),MinHeight=18,Margin=new Thickness(9,0,0,0),Focusable=false,ToolTip=T("탭 닫기 (Ctrl+W)")};close.Click+=TabCloseButtonClicked;header.Children.Add(close);item.Header=header;
     }
-    void DropSearchCache(){SearchCacheReset();searchCacheSource=null;searchCacheVersion=null;searchCacheKey=new SearchProjectionKey();ClearProtectedActiveMatch();ClearRawLfCache();CancelParallelSearch();if(livePreview!=null)livePreview.ReleaseVisibleSearchCache();DisarmSearchSelectionCollapse();}
+    void DropSearchCache(bool clearScope=true){if(clearScope)ClearSearchScope();SearchCacheReset();searchCacheSource=null;searchCacheVersion=null;searchCacheKey=new SearchProjectionKey();ClearProtectedActiveMatch();ClearRawLfCache();CancelParallelSearch();if(livePreview!=null)livePreview.ReleaseVisibleSearchCache();DisarmSearchSelectionCollapse();}
     void SwitchTab(DocumentTab state){SwitchTabCore(state,null);}
     void SwitchTabCore(DocumentTab state,TextDocument transferred){
         /* AvalonEdit cancels active IME composition when detaching the editor causes focus loss. */
@@ -372,7 +373,7 @@ public partial class MainWindow {
         CloseRibbonPopups();
         tabSwitchGeneration++;
         FlushDocumentChanges();
-        CancelEditorRefresh();CaptureTab();DropSearchCache();activeDocument=state;loading=true;
+        CancelEditorRefresh();CaptureCurrentFilePosition();CaptureTab();DropSearchCache();activeDocument=state;loading=true;
         /* AvalonEdit's Text setter resets the caret and selection even when reassigning the same text. */
         bool reused=surfacesReady&&(state.Source!=null||transferred!=null);sourceHighlight=state.SourceHighlight;bool cached=state.Source!=null&&state.ViewSignature==ViewSignature;
         if(surfacesReady){area.Children.Clear();if(state.Source!=null){source=state.Source;area.Children.Add(source);}else{source=new SourceEditor();SetupSurfaces();SetupTableKeys(source);}releasedSource=null;}
@@ -415,7 +416,8 @@ public partial class MainWindow {
         bool isActive=state==null||Object.ReferenceEquals(state,activeDocument);
         var oldSource=state==null?source:(state.Source??(isActive?source:null));
         var oldDocument=oldSource==null?null:oldSource.Document;
-        if(isActive||Object.ReferenceEquals(oldSource,source)){
+        bool releasesActiveSurface=isActive||Object.ReferenceEquals(oldSource,source);
+        if(releasesActiveSurface){
             CancelEditorRefresh();
             CancelLiveLinkSearch();
             EndLiveLinkWait();
@@ -488,7 +490,7 @@ public partial class MainWindow {
             if(oldSource!=null&&area!=null&&area.Children.Contains(oldSource))area.Children.Remove(oldSource);
             source=null;releasedSource=null;insetSurface=null;insetDocument=null;
         }
-        DropSearchCache();
+        DropSearchCache(releasesActiveSurface);
     }
     bool CloseTab(DocumentTab state){
         if(!CanRunTabAction()||state==null||!documents.Contains(state))return false;
@@ -500,7 +502,7 @@ public partial class MainWindow {
             return documents.Contains(state)&&Object.ReferenceEquals(state,activeDocument);
         },false,false);
         if(!closeConfirmed)return false;
-        CaptureTab();
+        CaptureFilePosition(null,false);CaptureTab();
         RememberClosedTab(state.Path,state.ExplicitCodePage);
         ForgetRecovery(state);
         int index=documents.IndexOf(state);ReleaseTabSurfaces(state);tabSwitchGeneration++;RemoveTabFromStrip(state);
@@ -628,6 +630,7 @@ public partial class MainWindow {
     }
     void ApplySynchronousOpen(string full,OpenedFile loaded){
         ApplyLoadedFile(full,loaded.Text,loaded.Encoding,loaded.Fingerprint,loaded.Bytes,loaded.Buffer,loaded.Newline,null,loaded.Stamp);
+        MarkFilePositionBaseline(activeDocument);
         RememberRecent(full);CaptureTab();RefreshTabCaption();RefreshOutline();
     }
 }

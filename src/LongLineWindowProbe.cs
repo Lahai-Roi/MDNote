@@ -176,6 +176,12 @@ internal static class LongLineWindowProbe {
             CheckAppendAtLongLineEnd(false, report, ref failures);
             CheckHorizontalTwoLines(report, ref failures);
             CheckHorizontalHugeLine(report, ref failures);
+            CheckUnwrappedWordFold(report, ref failures);
+            CheckUnwrappedVerticalFold("down", 40, 41, EditingCommands.MoveDownByLine, false, report, ref failures);
+            CheckUnwrappedVerticalFold("up", 41, 40, EditingCommands.MoveUpByLine, true, report, ref failures);
+            CheckUnwrappedVerticalFold("page down", 10, -1, EditingCommands.MoveDownByPage, true, report, ref failures);
+            CheckFlatHeightAfterDelete(report, ref failures);
+            CheckStrutKeepsFirstToken(report, ref failures);
             CheckDelimiterReveal(report, ref failures);
             CheckSearchHighlightGeometry(directory, report, ref failures);
             CheckLivePreviewInteraction(directory, report, ref failures);
@@ -619,6 +625,154 @@ internal static class LongLineWindowProbe {
         } catch (Exception ex) {
             failures++;
             report.AppendLine("FAIL exception horizontal two lines " + ex);
+        } finally {
+            try { if (session != null) session.Dispose(); } catch (Exception) { }
+            try { if (window != null) { window.Close(); LongLineBench.Idle(); } } catch (Exception) { }
+        }
+    }
+
+    static Window ShowEditor(SourceEditor editor) {
+        var window = new Window { Left=-20000, Top=0, Width=1000, Height=800, ShowInTaskbar=false,
+            ShowActivated=false, WindowStartupLocation=WindowStartupLocation.Manual, Content=editor };
+        window.Show();
+        LongLineBench.Idle();
+        Pump(editor);
+        return window;
+    }
+
+    // Wrap off: Ctrl+Right/Left whose word start lies beyond the real window must unfold there, not stop at the fold.
+    static void CheckUnwrappedWordFold(StringBuilder report, ref int failures) {
+        var editor = new SourceEditor { FontFamily=new FontFamily("Malgun Gothic"), FontSize=16, WordWrap=false };
+        editor.TextArea.TextView.LineHeight = 24;
+        editor.Text = "short\na " + new string('x', 30000) + " b c\nshort";
+        LongLineWindow.Session session = null;
+        Window window = null;
+        try {
+            session = (LongLineWindow.Session)LongLineWindow.Attach(editor);
+            window = ShowEditor(editor);
+            DocumentLine line = editor.Document.GetLineByNumber(2);
+            SetCaret(editor, line.Offset + 2);
+            EditingCommands.MoveRightByWord.Execute(null, editor.TextArea);
+            Pump(editor);
+            int afterRight = editor.CaretOffset - line.Offset;
+            bool right = afterRight == 30003 && CaretReal(editor);
+            EditingCommands.MoveLeftByWord.Execute(null, editor.TextArea);
+            Pump(editor);
+            int afterLeft = editor.CaretOffset - line.Offset;
+            bool left = afterLeft == 2 && CaretReal(editor);
+            Check(report, ref failures, "fix280 no-wrap ctrl+right/left across a fold", right && left,
+                "after_right=" + afterRight + "/30003, after_left=" + afterLeft + "/2");
+        } catch (Exception ex) {
+            failures++;
+            report.AppendLine("FAIL exception no-wrap word fold " + ex);
+        } finally {
+            try { if (session != null) session.Dispose(); } catch (Exception) { }
+            try { if (window != null) { window.Close(); LongLineBench.Idle(); } } catch (Exception) { }
+        }
+    }
+
+    // Wrap off: Up/Down/PageDown from a deep column onto a long line that was never on screen lands inside its folded text;
+    // the caret must unfold around the target column instead of snapping to the fold edge.
+    static void CheckUnwrappedVerticalFold(string name, int caretLine, int targetLine, RoutedCommand command, bool caretAtTop,
+        StringBuilder report, ref int failures) {
+        string caretText = Generate(20000), targetText = Generate(60000);
+        var text = new StringBuilder();
+        for (int i = 1; i <= 80; i++) {
+            if (i > 1) text.Append('\n');
+            bool target = targetLine > 0 ? i == targetLine : i >= caretLine + 30 && i <= caretLine + 36;
+            text.Append(i == caretLine ? caretText : target ? targetText : "short line " + i.ToString(CultureInfo.InvariantCulture));
+        }
+        var editor = new SourceEditor { FontFamily=new FontFamily("Malgun Gothic"), FontSize=16, WordWrap=false };
+        TextView view = editor.TextArea.TextView;
+        view.LineHeight = 24;
+        editor.HorizontalScrollBarVisibility = ScrollBarVisibility.Auto;
+        editor.Text = text.ToString();
+        LongLineWindow.Session session = null;
+        Window window = null;
+        try {
+            session = (LongLineWindow.Session)LongLineWindow.Attach(editor);
+            window = ShowEditor(editor);
+            double top = view.GetOrConstructVisualLine(editor.Document.GetLineByNumber(caretLine)).VisualTop;
+            double viewport = ((System.Windows.Controls.Primitives.IScrollInfo)view).ViewportHeight;
+            editor.ScrollToVerticalOffset(Math.Max(0, caretAtTop ? top : top + 24 - viewport));
+            Pump(editor);
+            DocumentLine start = editor.Document.GetLineByNumber(caretLine);
+            SetCaret(editor, start.Offset + 15000);
+            command.Execute(null, editor.TextArea);
+            Pump(editor);
+            int line = editor.TextArea.Caret.Line;
+            DocumentLine landed = editor.Document.GetLineByNumber(line);
+            int column = editor.CaretOffset - landed.Offset;
+            bool onTarget = targetLine > 0 ? line == targetLine : line > caretLine && landed.Length == targetText.Length;
+            bool unfolded = column > LongLineWindow.WindowChars + LongLineWindow.Margin && column < landed.Length - LongLineWindow.WindowChars;
+            Check(report, ref failures, "fix280 no-wrap " + name + " onto a folded line", onTarget && unfolded && CaretReal(editor),
+                "line=" + line + ", column=" + column + ", line_chars=" + landed.Length + ", caret_real=" + CaretReal(editor));
+        } catch (Exception ex) {
+            failures++;
+            report.AppendLine("FAIL exception no-wrap " + name + " fold " + ex);
+        } finally {
+            try { if (session != null) session.Dispose(); } catch (Exception) { }
+            try { if (window != null) { window.Close(); LongLineBench.Idle(); } } catch (Exception) { }
+        }
+    }
+
+    // Wrap on: deleting several lines that include the only on-screen long line must drop its stale window so the flat line
+    // height returns, even while another (never shown) long line keeps the document above the threshold.
+    static void CheckFlatHeightAfterDelete(StringBuilder report, ref int failures) {
+        var text = new StringBuilder(Prefix).Append(Generate(20000));
+        for (int i = 0; i < 300; i++) text.Append("\nshort ").Append(i.ToString(CultureInfo.InvariantCulture));
+        text.Append('\n').Append(Generate(20000));
+        var editor = new SourceEditor { FontFamily=new FontFamily("Malgun Gothic"), FontSize=16, WordWrap=true };
+        TextView view = editor.TextArea.TextView;
+        view.LineHeight = 24;
+        editor.Text = text.ToString();
+        LongLineWindow.Session session = null;
+        Window window = null;
+        try {
+            session = (LongLineWindow.Session)LongLineWindow.Attach(editor);
+            window = ShowEditor(editor);
+            SetCaret(editor, editor.Document.GetLineByNumber(4).Offset + 10000);
+            Pump(editor);
+            bool flatBefore = double.IsNaN(view.LineHeight) && session.FlatHeight;
+            DocumentLine third = editor.Document.GetLineByNumber(3), fifth = editor.Document.GetLineByNumber(5);
+            editor.Document.Remove(third.Offset, fifth.EndOffset - third.Offset);
+            Pump(editor);
+            Pump(editor);
+            bool restored = view.LineHeight == 24 && !session.FlatHeight;
+            Check(report, ref failures, "fix280 flat height cleared after deleting the long line", flatBefore && restored,
+                "flat_before=" + flatBefore + ", line_height_after=" + view.LineHeight.ToString(CultureInfo.InvariantCulture)
+                + ", flat_after=" + session.FlatHeight + ", document_chars=" + editor.Document.TextLength);
+        } catch (Exception ex) {
+            failures++;
+            report.AppendLine("FAIL exception flat height after delete " + ex);
+        } finally {
+            try { if (session != null) session.Dispose(); } catch (Exception) { }
+            try { if (window != null) { window.Close(); LongLineBench.Idle(); } } catch (Exception) { }
+        }
+    }
+
+    // Wrap on with flat height: the zero-width strut at a line start must not let the breaker leave it alone on a blank first row
+    // when the first token is wider than the viewport.
+    static void CheckStrutKeepsFirstToken(StringBuilder report, ref int failures) {
+        var editor = new SourceEditor { FontFamily=new FontFamily("Malgun Gothic"), FontSize=16, WordWrap=true };
+        TextView view = editor.TextArea.TextView;
+        view.LineHeight = 24;
+        editor.Text = "short one\n" + new string('w', 400) + "\n" + Generate(20000) + "\nshort last";
+        LongLineWindow.Session session = null;
+        Window window = null;
+        try {
+            session = (LongLineWindow.Session)LongLineWindow.Attach(editor);
+            window = ShowEditor(editor);
+            SetCaret(editor, editor.Document.GetLineByNumber(3).Offset + 100);
+            Pump(editor);
+            VisualLine token = view.GetOrConstructVisualLine(editor.Document.GetLineByNumber(2));
+            bool flat = double.IsNaN(view.LineHeight) && Struts(token) > 0;
+            int firstRow = token.TextLines.Count == 0 ? 0 : token.TextLines[0].Length;
+            Check(report, ref failures, "fix280 strut keeps an unbreakable first token on the first row", flat && firstRow > 1,
+                "flat=" + flat + ", struts=" + Struts(token) + ", rows=" + token.TextLines.Count + ", first_row_columns=" + firstRow);
+        } catch (Exception ex) {
+            failures++;
+            report.AppendLine("FAIL exception strut first token " + ex);
         } finally {
             try { if (session != null) session.Dispose(); } catch (Exception) { }
             try { if (window != null) { window.Close(); LongLineBench.Idle(); } } catch (Exception) { }

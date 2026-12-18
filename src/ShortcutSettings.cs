@@ -56,7 +56,7 @@ namespace MDNote {public partial class MainWindow {
         bool inField=FieldOwnsFunctionKey(focused);
         if(inField&&FieldOwnsShortcut(command,modifiers,key))return false;
         if(command.Scope!=ShortcutScope.Window&&(focused is TreeView||focused is TreeViewItem||
-            folderTree!=null&&folderTree.IsKeyboardFocusWithin||outline!=null&&outline.IsKeyboardFocusWithin))return false;
+            outlineHost!=null&&outlineHost.IsKeyboardFocusWithin))return false;
         if(ImmersionPopupOpen()||MenuOwnsFocus()||IsDocumentDialogOpen)return false;
         bool lineCommand=id=="edit.moveLineUp"||id=="edit.moveLineDown"||id=="edit.duplicateLineUp"||id=="edit.duplicateLineDown";
         if(lineCommand&&!EditorOwnsKeyboard()&&focused!=null)return false;
@@ -129,6 +129,7 @@ namespace MDNote {public partial class MainWindow {
             case "view.wordWrap":SetWrap(!wordWrap);SavePreferences();break;
             case "view.headingMarks":ToggleHeadingMarksFromHeader();break;
             case "view.outline":SetOutlinePanel(outline.Visibility!=Visibility.Visible);break;
+            case "view.sidebarSearch":OpenSidebarSearch();break;
             case "view.zoomIn":Zoom(2);break;
             case "view.zoomOut":Zoom(-2);break;
             case "view.zoomReset":SetBaseFont(family,16);break;
@@ -173,6 +174,10 @@ namespace MDNote {public partial class MainWindow {
             case "table.rowRemove":EditTable(1);break;
             case "table.columnAdd":EditTable(2);break;
             case "table.columnRemove":EditTable(3);break;
+            case "table.moveColumnLeft":MoveTableAxis(0);break;
+            case "table.moveColumnRight":MoveTableAxis(1);break;
+            case "table.moveRowUp":MoveTableAxis(2);break;
+            case "table.moveRowDown":MoveTableAxis(3);break;
             case "table.delete":EditTable(4);break;
             case "table.paragraphAfter":EditTable(5);break;
             case "table.outdent":RunTableLevelShortcut(false);break;
@@ -322,7 +327,7 @@ namespace MDNote {public partial class MainWindow {
         BindShortcutTip(ruleButton,"format.rule","구분선 삽입");BindShortcutTip(blockButton,"format.codeBlock","코드 블록 삽입");
         BindShortcutTip(linkButton,"format.link","링크(URL) 삽입");BindShortcutTip(imageButton,"format.image","이미지 삽입 (Ctrl+Shift+I)");
         BindShortcutTip(tableButton,"table.insert","표 삽입");BindShortcutTip(colorArrow,"format.textColor","글자색 선택");
-        BindShortcutTip(sizes,"format.fontSize","선택한 글자 크기 설정");
+        BindShortcutTip(sizes,"format.fontSize","선택한 글자 크기 설정");BindShortcutTip(sidebarSearchButton,"view.sidebarSearch","사이드바 검색");
         SetupTabShortcutPresentation();
         foreach(var item in languageItems)item.Click+=delegate{RefreshShortcutLabels();};
         ShortcutStore.Changed+=ShortcutLabelsChanged;

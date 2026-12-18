@@ -67,7 +67,9 @@ namespace MDNote {public partial class MainWindow {
         icon.Children.Add(lines);
         return icon;
     }
-bool LiveTableCaret {get{if(!LiveFormat||!LivePreviewAttached)return false;return livePreview.Info(source.Document.GetLineByOffset(source.CaretIndex)).Table;}}
+bool LiveTableAt(int offset){if(!LiveFormat||!LivePreviewAttached)return false;var document=source.Document;if(offset<0||offset>document.TextLength)return false;return livePreview.Info(document.GetLineByOffset(offset)).Table;}
+bool LiveTableCaret {get{return LiveTableAt(source.CaretIndex);}}
+bool LiveTableCommandReady(int offset){return livePreview==null||livePreview.ResolveEditThrough(offset,MarkdownLivePreview.CommandBlockScanLimit);}
 System.Windows.Threading.DispatcherOperation tableToolsWork;bool tableToolsChanging;
 // AvalonEdit hit-tests again on mouse-up, so changing toolbar visibility mid-press can move the clicked text under the pointer.
 bool tableToolsPressed;int tableToolsPressTick;
@@ -145,9 +147,25 @@ int LiveColumnAlignment(bool table,int first){var document=source.Document;int c
 internal static int DelimiterAlignment(string line,int column){int[] values=DelimiterAlignments(line);return column>=0&&column<values.Length?values[column]:0;}
 static int[] DelimiterAlignments(string line){if(line==null)return new int[0];string value=line.Trim();if(value.StartsWith("|",StringComparison.Ordinal))value=value.Substring(1);if(value.EndsWith("|",StringComparison.Ordinal))value=value.Substring(0,value.Length-1);string[] cells=value.Split('|');var result=new int[cells.Length];for(int i=0;i<cells.Length;i++){string cell=cells[i].Trim();result[i]=cell.StartsWith(":",StringComparison.Ordinal)&&cell.EndsWith(":",StringComparison.Ordinal)?1:cell.EndsWith(":",StringComparison.Ordinal)?2:0;}return result;}
 int LiveTableTargetOffset(ICSharpCode.AvalonEdit.Document.TextDocument d){return Math.Max(0,Math.Min(source.CaretIndex,d.TextLength));}
-void LiveEditTable(int action){if(!LiveTableCaret)return;RunLiveCommand(delegate(ICSharpCode.AvalonEdit.Document.TextDocument d,int s,int l){int t=LiveTableTargetOffset(d);switch(action){case 0:return MarkdownTableCommands.AddRowBelow(d,t);case 1:return MarkdownTableCommands.RemoveRow(d,t);case 2:return MarkdownTableCommands.AddColumnRight(d,t);case 3:return MarkdownTableCommands.RemoveColumn(d,t);case 4:return MarkdownTableCommands.DeleteTable(d,t);case 5:return MarkdownTableCommands.ParagraphAfterGap(d,t);default:return MarkdownTableCommands.AlignColumn(d,t,action-6);}});UpdateTableTools();}
+static CommandResult TableMoveCommand(ICSharpCode.AvalonEdit.Document.TextDocument d,int targetOffset,int axisAction){
+    switch(axisAction){
+        case 0:return MarkdownTableCommands.MoveColumnLeft(d,targetOffset);
+        case 1:return MarkdownTableCommands.MoveColumnRight(d,targetOffset);
+        case 2:return MarkdownTableCommands.MoveRowUp(d,targetOffset);
+        case 3:return MarkdownTableCommands.MoveRowDown(d,targetOffset);
+        default:return null;
+    }
+}
+void MoveTableAxis(int axisAction){
+    if(!LiveTableCaret||!LiveTableCommandReady(source.CaretIndex))return;
+    RunLiveCommand(delegate(ICSharpCode.AvalonEdit.Document.TextDocument d,int s,int l){
+        return TableMoveCommand(d,LiveTableTargetOffset(d),axisAction);
+    });
+    UpdateTableTools();
+}
+void LiveEditTable(int action){if(!LiveTableCaret||!LiveTableCommandReady(source.CaretIndex))return;RunLiveCommand(delegate(ICSharpCode.AvalonEdit.Document.TextDocument d,int s,int l){int t=LiveTableTargetOffset(d);switch(action){case 0:return MarkdownTableCommands.AddRowBelow(d,t);case 1:return MarkdownTableCommands.RemoveRow(d,t);case 2:return MarkdownTableCommands.AddColumnRight(d,t);case 3:return MarkdownTableCommands.RemoveColumn(d,t);case 4:return MarkdownTableCommands.DeleteTable(d,t);case 5:return MarkdownTableCommands.ParagraphAfterGap(d,t);default:return MarkdownTableCommands.AlignColumn(d,t,action-6);}});UpdateTableTools();}
 internal bool TableLevel(bool indent){
-    if(!LiveTableCaret)return false;
+    if(!LiveTableCaret||!LiveTableCommandReady(source.CaretIndex))return false;
     bool moved=RunLiveCommand(delegate(ICSharpCode.AvalonEdit.Document.TextDocument d,int s,int l){
         int t=LiveTableTargetOffset(d);
         return indent?MarkdownTableCommands.IndentTable(d,t,s,l):MarkdownTableCommands.OutdentTable(d,t,s,l);

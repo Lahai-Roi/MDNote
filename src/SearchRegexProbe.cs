@@ -110,6 +110,26 @@ static class SearchRegexProbe {
             Invoke(window,"ReplaceAll");Pump();Invoke(window,"FlushDocumentChanges");
             Check("r5-16-moved-pending-match",DocText(window)=="**a**","got=["+DocText(window)+"]");
 
+            Open(window,"**xx**",true);
+            Query(window,"x",false,true);Replacement(window,"");
+            Invoke(window,"ReplaceAll");Pump();Invoke(window,"FlushDocumentChanges");
+            Check("r2-emptied-bold-all",DocText(window)=="","got=["+DocText(window)+"]");
+
+            Open(window,"**xx**",true);
+            Query(window,"x",false,true);Replacement(window," ");
+            Invoke(window,"ReplaceAll");Pump();Invoke(window,"FlushDocumentChanges");
+            Check("r2-blank-bold-all",DocText(window)=="  ","got=["+DocText(window)+"]");
+
+            Open(window,"**a b**",true);
+            Query(window,"a|b",true,true);Replacement(window,"");
+            Invoke(window,"ReplaceAll");Pump();Invoke(window,"FlushDocumentChanges");
+            Check("r2-emptied-bold-keep-space",DocText(window)==" ","got=["+DocText(window)+"]");
+
+            Open(window,"==**xx**==",true);
+            Query(window,"x",false,true);Replacement(window,"");
+            Invoke(window,"ReplaceAll");Pump();Invoke(window,"FlushDocumentChanges");
+            Check("r2-emptied-nested-all",DocText(window)=="","got=["+DocText(window)+"]");
+
             Open(window,"**foo** bar",true);
             Query(window,"oo ba",false,true);Replacement(window,"Z ");
             Invoke(window,"ReplaceAll");Pump();Invoke(window,"FlushDocumentChanges");
@@ -119,6 +139,47 @@ static class SearchRegexProbe {
             Query(window,"only",false,true);Replacement(window," ");
             Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");
             Check("r5-16-blanks-only",DocText(window)=="P   Q","got=["+DocText(window)+"]");
+
+            Open(window,"**foo  foo**",true);
+            Query(window,"foo ?",true,true);Replacement(window,"");
+            Invoke(window,"ReplaceAll");Pump();Invoke(window,"FlushDocumentChanges");
+            Check("c2-batch-keeps-earlier-match-delete",DocText(window)==" ","got=["+DocText(window)+"]");
+
+            Open(window,"**foo  foo**",true);
+            Query(window,"foo ?",true,true);Replacement(window,"X");
+            Invoke(window,"ReplaceAll");Pump();Invoke(window,"FlushDocumentChanges");
+            Check("c2-batch-keeps-earlier-match-replace",DocText(window)=="**X X**","got=["+DocText(window)+"]");
+
+            Open(window,"**z a a a** *a y*",true);
+            Query(window,"a a",false,true);Replacement(window,"");
+            Invoke(window,"ReplaceAll");Pump();Invoke(window,"FlushDocumentChanges");
+            Check("r6-four-repair-batch-keeps-earlier-match",DocText(window)=="**z**   *y*","got=["+DocText(window)+"]");
+
+            Open(window,"**ha ha** world",true);
+            Query(window,"ha ",false,true);Replacement(window,"");
+            Invoke(window,"ReplaceAll");Pump();Invoke(window,"FlushDocumentChanges");
+            Check("r6-ha-ha-world-delete-keeps-valid-markdown",DocText(window)=="world","got=["+DocText(window)+"]");
+
+            Open(window,"**ha ha** world",true);
+            Query(window,"ha ",false,true);Replacement(window," ");
+            Invoke(window,"ReplaceAll");Pump();Invoke(window,"FlushDocumentChanges");
+            Check("r6-ha-ha-world-space-keeps-valid-markdown",DocText(window)=="  world","got=["+DocText(window)+"]");
+
+            Open(window,"a *a b*",true);
+            Query(window,"a",false,true);Replacement(window,"");
+            Invoke(window,"ReplaceAll");Pump();Invoke(window,"FlushDocumentChanges");
+            Check("r6-opener-shift-batch-keeps-earlier-match",DocText(window)=="  *b*","got=["+DocText(window)+"]");
+
+            const string boundarySeed="**a b**";
+            Open(window,boundarySeed,true);
+            Query(window,"\\b",true,true);Replacement(window," ");
+            Invoke(window,"ReplaceAll");Pump();Invoke(window,"FlushDocumentChanges");
+            string boundary=DocText(window);
+            int boundaryMarkers=0;
+            for(int at=boundary.IndexOf("**",StringComparison.Ordinal);at>=0;at=boundary.IndexOf("**",at+2,StringComparison.Ordinal))boundaryMarkers++;
+            Check("c2-zero-width-after-closer-shift",boundary!=boundarySeed&&(boundaryMarkers&1)==0,"got=["+boundary+"]");
+            Invoke(window,"Undo");Pump();Invoke(window,"FlushDocumentChanges");
+            Check("c2-zero-width-after-closer-shift-undo",DocText(window)==boundarySeed,"got=["+DocText(window)+"]");
 
             CheckPartialReplace(window,"link","See [MDNote docs](https://example.org)","See MDNote","Read","Read[ docs](https://example.org)");
             CheckPartialReplace(window,"bold","See **MDNote docs**","See MDNote","Read","Read **docs**");
@@ -464,6 +525,7 @@ static class SearchRegexProbe {
         LongMatchHighlight(window);
         RoundThreeSearch(window);
         RoundFourSearch(window);
+        ScopeSearch(window);
     }
 
     static void RoundFourSearch(MainWindow window){
@@ -599,10 +661,274 @@ static class SearchRegexProbe {
         }
     }
 
+    // ---------------------------------------------------------------- find/replace inside a locked selection (F5)
+    static CheckBox ScopeBox(MainWindow window){return Field<CheckBox>(window,"matchSelection");}
+    static bool LockScope(MainWindow window,int start,int length){
+        CheckBox box=ScopeBox(window);
+        if(box.IsChecked==true)box.IsChecked=false;
+        Source(window).Select(start,length);
+        box.IsChecked=true;Pump();
+        var first=Field<ICSharpCode.AvalonEdit.Document.TextAnchor>(window,"searchScopeStart");
+        var last=Field<ICSharpCode.AvalonEdit.Document.TextAnchor>(window,"searchScopeEnd");
+        return box.IsChecked==true&&first!=null&&last!=null&&first.Offset==start&&last.Offset==start+length;
+    }
+    static bool ScopeHeld(MainWindow window){return ScopeBox(window).IsChecked==true&&Field<object>(window,"searchScopeDocument")!=null;}
+    static string ScopeRange(MainWindow window){
+        var first=Field<ICSharpCode.AvalonEdit.Document.TextAnchor>(window,"searchScopeStart");
+        var last=Field<ICSharpCode.AvalonEdit.Document.TextAnchor>(window,"searchScopeEnd");
+        return first==null||last==null?"none":first.Offset+".."+last.Offset;
+    }
+    static void ReplaceAllNow(MainWindow window){Invoke(window,"ReplaceAll");Pump();Invoke(window,"FlushDocumentChanges");}
+    static void ReplaceOneNow(MainWindow window){Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");}
+    static void ScopeSearch(MainWindow window){
+        Open(window,"aaa",true);
+        bool locked=LockScope(window,1,2);
+        Query(window,"aa",false,true);
+        int count=Count(window);Find(window);
+        Check("f5-scope-literal-tail",locked&&count==1&&Source(window).SelectionStart==1&&Source(window).SelectionLength==2,
+            "locked="+locked+" "+CountText(window)+" sel="+Source(window).SelectionStart+"+"+Source(window).SelectionLength);
+        Open(window,"aaa",true);locked=LockScope(window,1,2);
+        Query(window,"(a)a",true,true);count=Count(window);
+        Replacement(window,"[$1]");ReplaceAllNow(window);
+        Check("f5-scope-regex-tail-capture-all",locked&&count==1&&DocText(window)=="a[a]","count="+count+" doc=["+DocText(window)+"]");
+        Open(window,"aaa",true);locked=LockScope(window,1,2);
+        Query(window,"(?=a)",true,true);count=Count(window);
+        Replacement(window,"-");ReplaceAllNow(window);
+        Check("f5-scope-zero-width-lookahead",locked&&count==2&&DocText(window)=="a-a-a","count="+count+" doc=["+DocText(window)+"]");
+        Open(window,"ab\ncd\nef",true);locked=LockScope(window,3,5);
+        Query(window,"^",true,true);count=Count(window);
+        Replacement(window,"Z");ReplaceAllNow(window);
+        Check("f5-scope-zero-width-caret",locked&&count==2&&DocText(window)=="ab\nZcd\nZef","count="+count+" doc=["+DocText(window)+"]");
+
+        Open(window,"k1 k2 k3",true);locked=LockScope(window,3,5);
+        Query(window,"k(\\d)",true,true);count=Count(window);
+        Replacement(window,"v$1");
+        ReplaceOneNow(window);string first=DocText(window);
+        ReplaceOneNow(window);string second=DocText(window);
+        ReplaceOneNow(window);string third=DocText(window);
+        Check("f5-scope-capture-replace-one",locked&&count==2&&first=="k1 v2 k3"&&second=="k1 v2 v3"&&third=="k1 v2 v3",
+            "count="+count+" docs=["+first+"|"+second+"|"+third+"]");
+        Open(window,"k1 k2 k3",true);locked=LockScope(window,3,5);
+        Query(window,"k(\\d)",true,true);Replacement(window,"v$1");ReplaceAllNow(window);
+        Check("f5-scope-capture-replace-all",locked&&DocText(window)=="k1 v2 v3"&&ScopeRange(window)=="3..8","doc=["+DocText(window)+"] scope="+ScopeRange(window));
+
+        const string marked="x **bold** bold bold";
+        Open(window,marked,true);locked=LockScope(window,4,11);
+        Query(window,"bold",false,true);count=Count(window);
+        Replacement(window,"B");ReplaceAllNow(window);
+        Check("f5-scope-hidden-markers",locked&&count==2&&DocText(window)=="x **B** B bold","count="+count+" doc=["+DocText(window)+"]");
+
+        const string html="<table>\n<tr><td>hit</td></tr>\n<caption>hit</caption>\n</table>\nhit";
+        int caption=html.IndexOf("<caption>",StringComparison.Ordinal),captionLength="<caption>hit</caption>".Length;
+        Open(window,html,true);locked=LockScope(window,caption,captionLength);
+        Query(window,"hit",false,true);count=Count(window);
+        Replacement(window,"done");ReplaceOneNow(window);
+        Check("f5-scope-caption-only",locked&&count==1&&DocText(window)==html.Replace("<caption>hit","<caption>done"),"count="+count+" doc=["+DocText(window).Replace("\n","\\n")+"]");
+        int row=html.IndexOf("<tr>",StringComparison.Ordinal);
+        Open(window,html,true);locked=LockScope(window,row,caption+captionLength-row);
+        Query(window,"hit",false,true);count=Count(window);
+        Replacement(window,"done");ReplaceAllNow(window);
+        Check("f5-scope-caption-and-cell",locked&&count==2&&DocText(window)=="<table>\n<tr><td>done</td></tr>\n<caption>done</caption>\n</table>\nhit",
+            "count="+count+" doc=["+DocText(window).Replace("\n","\\n")+"]");
+
+        Open(window,"ab\ncd\nef",true);
+        Source(window).Select(0,0);ScopeBox(window).IsChecked=true;Pump();
+        string notice=Field<string>(window,"statusNotice");
+        Check("f5-scope-empty-selection-rejected",!ScopeHeld(window)&&ScopeBox(window).IsChecked!=true&&notice==(string)Invoke(window,"T","찾을 영역을 먼저 선택하세요."),"notice="+notice);
+        var area=Source(window).TextArea;
+        area.Selection=new ICSharpCode.AvalonEdit.Editing.RectangleSelection(area,new ICSharpCode.AvalonEdit.TextViewPosition(1,1),new ICSharpCode.AvalonEdit.TextViewPosition(2,2));
+        ScopeBox(window).IsChecked=true;Pump();
+        notice=Field<string>(window,"statusNotice");
+        Check("f5-scope-rectangle-rejected",!ScopeHeld(window)&&ScopeBox(window).IsChecked!=true&&notice==(string)Invoke(window,"T","여러 줄 사각형 선택에서는 선택 영역만 찾을 수 없습니다."),"notice="+notice);
+        Source(window).Select(3,2);
+        bool keyOn=RaiseReplacePreviewKey(window,System.Windows.Input.Key.L,System.Windows.Input.ModifierKeys.Alt);Pump();
+        bool heldOn=ScopeHeld(window)&&ScopeRange(window)=="3..5"&&Field<bool>(window,"shortcutAltRelease");
+        bool keyOff=RaiseReplacePreviewKey(window,System.Windows.Input.Key.L,System.Windows.Input.ModifierKeys.Alt);Pump();
+        Check("f5-scope-alt-l-toggles",keyOn&&heldOn&&keyOff&&!ScopeHeld(window)&&ScopeBox(window).IsChecked!=true,"on="+keyOn+" held="+heldOn+" off="+keyOff+" scope="+ScopeRange(window));
+        RequireField("shortcutAltRelease").SetValue(window,false);
+        RaiseReplaceKey(window,System.Windows.Input.Key.R,System.Windows.Input.ModifierKeys.Alt);
+        bool altRSet=Field<bool>(window,"shortcutAltRelease");
+        RequireField("shortcutAltRelease").SetValue(window,false);
+        RaiseReplaceKey(window,System.Windows.Input.Key.A,System.Windows.Input.ModifierKeys.Alt);
+        bool altASet=Field<bool>(window,"shortcutAltRelease");
+        Check("a3-replace-alt-chords-set-release-flag",altRSet&&altASet,"altR="+altRSet+" altA="+altASet);
+        TextBox repBox=Field<TextBox>(window,"replacement");
+        repBox.Focus();Pump();
+        Source(window).SimulateImeCommit(1);
+        RequireField("shortcutAltRelease").SetValue(window,false);
+        bool imeAltOn=RaiseReplacePreviewKey(window,System.Windows.Input.Key.L,System.Windows.Input.ModifierKeys.Alt);Pump();
+        bool imeScopeOn=ScopeHeld(window)&&Field<bool>(window,"shortcutAltRelease");
+        RaiseReplacePreviewKey(window,System.Windows.Input.Key.L,System.Windows.Input.ModifierKeys.Alt);Pump();
+        Check("r2-alt-l-in-search-field-ignores-editor-ime-busy",imeAltOn&&imeScopeOn,"on="+imeAltOn+" scope="+imeScopeOn);
+
+        ScopeLifecycle(window);
+        ScopeLarge(window);
+        ScopeRoundOne(window);
+        Query(window,"",false,true);
+    }
+    static int ScopeCurrentAt(MainWindow window,int start,int length){
+        Source(window).Select(start,length);Pump();
+        Invoke(window,"RefreshSearchNow");Pump();
+        var args=new object[]{null,null};
+        if(!(bool)Invoke(window,"TryGetCurrentSearch",args))return -2;
+        return (int)Invoke(window,"Current",args[0],args[1]);
+    }
+    static bool RaiseWindowKey(MainWindow window,System.Windows.Input.Key key,System.Windows.Input.ModifierKeys modifiers){
+        UIElement target=Source(window);
+        var presentation=PresentationSource.FromVisual(target);if(presentation==null)return false;
+        var args=new System.Windows.Input.KeyEventArgs(System.Windows.Input.Keyboard.PrimaryDevice,presentation,0,key){RoutedEvent=System.Windows.Input.Keyboard.PreviewKeyDownEvent};
+        var previous=MainWindow.ShortcutModifiersProbe;MainWindow.ShortcutModifiersProbe=modifiers;
+        var previousFocus=MainWindow.KeyboardCommandFocus;MainWindow.KeyboardCommandFocus=delegate{return true;};
+        try{target.RaiseEvent(args);return args.Handled;}finally{MainWindow.ShortcutModifiersProbe=previous;MainWindow.KeyboardCommandFocus=previousFocus;}
+    }
+    static void ScopeRoundOne(MainWindow window){
+        if(mode=="basic"){
+            const string cat="**cat** dog";
+            string[] patterns={"$","\\z","(?<=t)$"};
+            for(int p=0;p<patterns.Length;p++){
+                Open(window,cat,true);bool locked=LockScope(window,0,7);
+                Query(window,patterns[p],true,true);int count=Count(window);
+                Replacement(window,"X");ReplaceAllNow(window);
+                string scoped=DocText(window);int xAt=scoped.IndexOf('X');
+                Check("w2-b11-scoped-end-before-hidden-closer-"+p,locked&&count==1&&xAt>=5&&xAt<=7&&scoped.EndsWith(" dog",StringComparison.Ordinal),"count="+count+" doc=["+scoped+"]");
+            }
+            Open(window,cat,true);ScopeBox(window).IsChecked=false;
+            Query(window,"$",true,true);Replacement(window,"X");ReplaceAllNow(window);
+            Check("w2-b11-unscoped-end-unchanged",DocText(window)==cat+"X","doc=["+DocText(window)+"]");
+        }
+
+        Open(window,"aa bb aa",true);bool held=LockScope(window,3,2);
+        Query(window,"bb",false,true);
+        int before=ScopeCurrentAt(window,0,2),inside=ScopeCurrentAt(window,3,2),after=ScopeCurrentAt(window,6,2),wide=ScopeCurrentAt(window,2,4);
+        Check("w2-b11-current-outside-scope",held&&before==-1&&inside==0&&after==-1&&wide==-1,"before="+before+" inside="+inside+" after="+after+" wide="+wide);
+        ScopeBox(window).IsChecked=false;Pump();
+
+        Open(window,"aa bb aa",true);Source(window).Select(3,2);
+        Func<bool> focusSeam=MainWindow.KeyboardCommandFocus;
+        bool on=RaiseWindowKey(window,System.Windows.Input.Key.L,System.Windows.Input.ModifierKeys.Alt);Pump();
+        bool heldOn=ScopeHeld(window)&&ScopeRange(window)=="3..5";
+        bool altRelease=Field<bool>(window,"shortcutAltRelease");
+        RequireField("shortcutAltRelease").SetValue(window,false);
+        bool off=RaiseWindowKey(window,System.Windows.Input.Key.L,System.Windows.Input.ModifierKeys.Alt);Pump();
+        RequireField("shortcutAltRelease").SetValue(window,false);
+        Source(window).Select(3,2);
+        bool altGr=RaiseWindowKey(window,System.Windows.Input.Key.L,System.Windows.Input.ModifierKeys.Alt|System.Windows.Input.ModifierKeys.Control);Pump();
+        Check("w2-b12b-alt-l-editor-focus",on&&heldOn&&altRelease&&off&&!ScopeHeld(window)&&!altGr&&ScopeBox(window).IsChecked!=true&&!Field<bool>(window,"shortcutAltRelease")&&Object.ReferenceEquals(focusSeam,MainWindow.KeyboardCommandFocus),
+            "on="+on+" held="+heldOn+" release="+altRelease+" off="+off+" altGr="+altGr+" scope="+ScopeRange(window));
+
+        if(mode=="live"){
+            const string table="h|i\n---|---\n  a|a a|";
+            int rowAt=table.IndexOf("  a|",StringComparison.Ordinal),scopeAt=rowAt+2;
+            Open(window,table,true);
+            var preview=Field<CheckBox>(window,"preview");
+            try{
+                preview.IsChecked=true;Pump();
+                bool rowLocked=LockScope(window,scopeAt,table.Length-scopeAt);
+                Query(window,"a",false,true);Replacement(window,"");ReplaceAllNow(window);
+                string row=DocText(window);
+                Check("w2-b13-source-view-scoped-cell-split",rowLocked&&row=="h|i\n---|---\n  a| |","doc=["+row.Replace("\n","\\n")+"]");
+            }finally{ScopeBox(window).IsChecked=false;preview.IsChecked=false;Pump();}
+        }
+    }
+    static void ScopeLifecycle(MainWindow window){
+        Open(window,"aa bb aa",true);bool locked=LockScope(window,3,2);
+        Query(window,"bb",false,true);int before=Count(window);
+        Source(window).Document.Remove(3,2);Pump();Invoke(window,"FlushDocumentChanges");Invoke(window,"RefreshSearchNow");Pump();
+        int afterDelete=Count(window);
+        Query(window,"aa",false,true);int literal=Count(window);
+        Query(window,"^|$|(?=a)",true,true);int zeroWidth=Count(window);
+        Check("f5-scope-deleted-range-stays-scoped",locked&&before==1&&afterDelete==0&&literal==0&&zeroWidth==0&&ScopeHeld(window)&&ScopeRange(window)=="3..3",
+            "before="+before+" after="+afterDelete+" aa="+literal+" zero="+zeroWidth+" scope="+ScopeRange(window));
+
+        Open(window,"aa bb aa",true);locked=LockScope(window,3,2);
+        Query(window,"bb",false,true);Replacement(window,"");ReplaceAllNow(window);
+        string emptied=DocText(window);
+        Query(window,"aa",false,true);int scoped=Count(window);
+        ScopeBox(window).IsChecked=false;Pump();int unscoped=Count(window);
+        Check("f5-scope-replace-to-empty-keeps-scope",locked&&emptied=="aa  aa"&&scoped==0&&unscoped==2,"doc=["+emptied+"] scoped="+scoped+" unscoped="+unscoped);
+
+        Open(window,"aa bb aa",true);locked=LockScope(window,3,2);
+        var document=Source(window).Document;
+        document.BeginUpdate();try{document.Remove(3,2);document.Insert(3,"bbb");}finally{document.EndUpdate();}
+        Pump();Invoke(window,"FlushDocumentChanges");
+        Query(window,"b",false,true);int grown=Count(window);
+        Query(window,"aa",false,true);int outside=Count(window);
+        Check("f5-scope-remove-insert-group",locked&&grown==3&&outside==0&&ScopeRange(window)=="3..6","b="+grown+" aa="+outside+" scope="+ScopeRange(window));
+
+        Open(window,"foo foo foo foo",true);locked=LockScope(window,4,7);
+        Query(window,"foo",false,true);int firstCount=Count(window);
+        Replacement(window,"x");ReplaceAllNow(window);string shrunk=DocText(window);string shrunkScope=ScopeRange(window);
+        Query(window,"x",false,true);int xCount=Count(window);
+        Replacement(window,"yyyy");ReplaceAllNow(window);string grownDoc=DocText(window);
+        Query(window,"foo",false,true);int fooCount=Count(window);
+        Query(window,"y",false,true);int yCount=Count(window);
+        Check("f5-scope-anchors-follow-replace",locked&&firstCount==2&&shrunk=="foo x x foo"&&shrunkScope=="4..7"&&xCount==2&&grownDoc=="foo yyyy yyyy foo"&&fooCount==0&&yCount==8,
+            "counts="+firstCount+"/"+xCount+"/"+fooCount+"/"+yCount+" docs=["+shrunk+"|"+grownDoc+"] scope="+shrunkScope);
+
+        Open(window,"one two three",true);locked=LockScope(window,4,3);
+        Type cellType=typeof(MainWindow).GetNestedType("SearchCell",BindingFlags.NonPublic);
+        object cell=Activator.CreateInstance(cellType);
+        bool before4=(bool)Invoke(window,"SearchScopeAllows",3,7),after7=(bool)Invoke(window,"SearchScopeAllows",4,8),inside=(bool)Invoke(window,"SearchScopeAllows",4,7);
+        bool spill=(bool)Invoke(window,"ApplySearchMatchPrepared",false,0,7,"Z",cell,false);
+        bool spillEnd=(bool)Invoke(window,"ApplySearchMatchPrepared",false,4,9,"Z",cell,false);
+        bool kept=DocText(window)=="one two three";
+        bool applied=(bool)Invoke(window,"ApplySearchMatchPrepared",false,4,7,"2",cell,false);
+        Check("f5-scope-guard-refuses-spill",locked&&!before4&&!after7&&inside&&!spill&&!spillEnd&&kept&&applied&&DocText(window)=="one 2 three",
+            "allows="+before4+"/"+after7+"/"+inside+" spill="+spill+"/"+spillEnd+" doc=["+DocText(window)+"]");
+        ScopeBox(window).IsChecked=false;Pump();
+    }
+    static bool SameList(List<int> a,List<int> b){
+        if(a==null||b==null||a.Count!=b.Count)return false;
+        for(int i=0;i<a.Count;i++)if(a[i]!=b[i])return false;
+        return true;
+    }
+    static void ScopeLarge(MainWindow window){
+        var big=new StringBuilder();
+        for(int i=0;i<3000;i++)big.Append("line ").Append(i).Append(" **foo** fooo\n");
+        string text=big.ToString();
+        int start=text.IndexOf("line 100 ",StringComparison.Ordinal)+7,end=text.IndexOf("line 2900 ",StringComparison.Ordinal)-3;
+        Open(window,text,true);
+        bool locked=LockScope(window,start,end-start);
+        string[] patterns={"foo","fo+","(?=o)"};
+        for(int p=0;p<patterns.Length;p++){
+            Query(window,patterns[p],p>0,true);
+            bool settled=WaitForCount(window);
+            var parallelMap=Field<MainWindow.SearchMap>(window,"parallelSearchMap");
+            var parallel=Field<List<int>>(window,"parallelSearchMatches");
+            var syncMap=(MainWindow.SearchMap)Invoke(window,"Map");
+            var sync=(List<int>)Invoke(window,"Matches",syncMap);
+            bool lengths=p==0?parallelMap!=null&&parallelMap.Lengths==null&&syncMap.Lengths==null:parallelMap!=null&&SameList(parallelMap.Lengths,syncMap.Lengths);
+            bool bounded=parallel!=null&&parallel.Count>0&&parallel.Count<(p==2?15000:6000);
+            Check("f5-scope-large-parallel-equals-sync-"+p,locked&&settled&&bounded&&SameList(parallel,sync)&&lengths,
+                "parallel="+(parallel==null?-1:parallel.Count)+" sync="+(sync==null?-1:sync.Count)+" lengths="+lengths+" "+CountText(window));
+            if(p==0&&mode=="live"){
+                var naive=new List<int>();int at=start;
+                while(true){int found=text.IndexOf("foo",at,StringComparison.Ordinal);if(found<0||found+3>end)break;naive.Add(found);at=found+3;}
+                Check("f5-scope-large-literal-naive",SameList(parallel,naive),"parallel="+(parallel==null?-1:parallel.Count)+" naive="+naive.Count);
+            }
+        }
+        var random=new Random(77);var data=new StringBuilder();
+        for(int i=0;i<1200000;i++)data.Append("ab"[random.Next(2)]);
+        string value=data.ToString();
+        var map=new MainWindow.SearchMap {Text=value,ScopeStart=1001,ScopeEnd=value.Length-999,ScopeTextLength=value.Length};
+        var got=(List<int>)typeof(MainWindow).GetMethod("ScopedLiteralMatches",Members).Invoke(null,new object[]{map,null,"aba",StringComparison.Ordinal,System.Threading.CancellationToken.None});
+        var expected=new List<int>();int from=1001;
+        while(true){int found=value.IndexOf("aba",from,StringComparison.Ordinal);if(found<0||found+3>value.Length-999)break;expected.Add(found);from=found+3;}
+        Check("f5-scope-multi-worker-literal",SameList(got,expected),"got="+(got==null?-1:got.Count)+" expected="+expected.Count);
+        ScopeBox(window).IsChecked=false;Pump();
+    }
+
     static bool RaiseReplaceKey(MainWindow window,System.Windows.Input.Key key,System.Windows.Input.ModifierKeys modifiers){
         TextBox box=Field<TextBox>(window,"replacement");
         var presentation=PresentationSource.FromVisual(box);if(presentation==null)return false;
         var args=new System.Windows.Input.KeyEventArgs(System.Windows.Input.Keyboard.PrimaryDevice,presentation,0,key){RoutedEvent=System.Windows.Input.Keyboard.KeyDownEvent};
+        var previous=MainWindow.ShortcutModifiersProbe;MainWindow.ShortcutModifiersProbe=modifiers;
+        try{box.RaiseEvent(args);return args.Handled;}finally{MainWindow.ShortcutModifiersProbe=previous;}
+    }
+    static bool RaiseReplacePreviewKey(MainWindow window,System.Windows.Input.Key key,System.Windows.Input.ModifierKeys modifiers){
+        TextBox box=Field<TextBox>(window,"replacement");
+        var presentation=PresentationSource.FromVisual(box);if(presentation==null)return false;
+        var args=new System.Windows.Input.KeyEventArgs(System.Windows.Input.Keyboard.PrimaryDevice,presentation,0,key){RoutedEvent=System.Windows.Input.Keyboard.PreviewKeyDownEvent};
         var previous=MainWindow.ShortcutModifiersProbe;MainWindow.ShortcutModifiersProbe=modifiers;
         try{box.RaiseEvent(args);return args.Handled;}finally{MainWindow.ShortcutModifiersProbe=previous;}
     }

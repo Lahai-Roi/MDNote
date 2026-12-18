@@ -2,7 +2,8 @@
 namespace MDNote {public partial class MainWindow {
 bool? textMode;static bool newDocumentsText,alwaysEditing;MenuItem textModeMenu,newTextMenu,alwaysEditMenu;Button quickText;FrameworkElement quickTextLabel;FrameworkElement quickTextIcon;bool quickTextCompact;
 static string LiteralMarkdown(string value){return LiteralMarkdownCore(value,CancellationToken.None);}
-static string LiteralMarkdownCore(string value,CancellationToken cancellation){return MinimalLiteral(value,FullLiteralMarkdown,true,cancellation:cancellation);}
+static readonly Func<string,string> ModeLiteralWriter=FullLiteralMarkdown;
+static string LiteralMarkdownCore(string value,CancellationToken cancellation){return MinimalLiteral(value,ModeLiteralWriter,true,cancellation:cancellation);}
 static int LiteralBlockMarker(string line,bool escapeVerbatim=true){
     MarkdownLivePreview.QuotePrefix quote=MarkdownLivePreview.QuoteMarkers(line);
     int at=quote.IndentEnd;
@@ -24,40 +25,61 @@ static int LiteralBlockMarker(string line,bool escapeVerbatim=true){
     MarkdownLivePreview.ListPrefix list;
     return MarkdownLivePreview.ReadList(line,at,out list)?(list.Ordered?list.MarkerEnd-1:list.Start):-1;
 }
-static bool LiteralRoundTrips(string markdown,string original){return Canonical(MarkdownPlainText.Convert(markdown))==original;}
+static bool LiteralRoundTrips(string markdown,string original){
+    return ModeLines.SameCanonical(original,0,original.Length,MarkdownPlainText.Convert(markdown));
+}
 static string CheckedPlainPasteLiteral(string value,string minimal,string prefix,string suffix,bool table,bool canStartBlock,string removed=null){
     if(value==null)return minimal;
     prefix=prefix??"";suffix=suffix??"";removed=removed??"";
     if(PlainPasteRoundTrips(value,minimal,prefix,suffix,table,removed)&&
-        (!canStartBlock||prefix.Length>0||suffix.Length>0||LiteralRoundTrips(minimal,Canonical(value))))return minimal;
+        (!canStartBlock||prefix.Length>0||suffix.Length>0||LiteralRoundTrips(minimal,value)))return minimal;
     string escaped=FullSoftLiteral(value,canStartBlock,true,true,true);
     if(PlainPasteRoundTrips(value,escaped,prefix,suffix,table,removed)&&
-        (!canStartBlock||prefix.Length>0||suffix.Length>0||LiteralRoundTrips(escaped,Canonical(value))))return escaped;
+        (!canStartBlock||prefix.Length>0||suffix.Length>0||LiteralRoundTrips(escaped,value)))return escaped;
     string raw=Canonical(value);
     if((prefix.Length>0||suffix.Length>0)&&PlainPasteRoundTrips(value,raw,prefix,suffix,table,removed))return raw;
     return minimal;
 }
 static bool PlainPasteRoundTrips(string value,string escaped,string prefix,string suffix,bool table,string removed){
     if(escaped==null)return false;
-    string[] original=Canonical(value).Split('\n'),parts=Canonical(escaped).Split('\n');
-    if(original.Length!=parts.Length)return false;
-    for(int i=0;i<parts.Length;i++){
-        string before=i==0?prefix:"",after=i==parts.Length-1?suffix:"";
-        string replaced=parts.Length==1&&removed.IndexOfAny(new char[]{'\r','\n'})<0?removed:"";
-        if(!PlainPasteLineRoundTrips(original[i],parts[i],before,after,table,replaced))return false;
+    int at=0,part=0;
+    while(true){
+        int next,end=ModeLines.End(value,at,out next);
+        int partNext,partEnd=ModeLines.End(escaped,part,out partNext);
+        bool last=end==value.Length;
+        if(last!=(partEnd==escaped.Length))return false;
+        string before=at==0?prefix:"",after=last?suffix:"";
+        string replaced=at==0&&last&&removed.IndexOf('\r')<0&&removed.IndexOf('\n')<0?removed:"";
+        if(!PlainPasteLineRoundTrips(value.Substring(at,end-at),escaped.Substring(part,partEnd-part),before,after,table,replaced))return false;
+        if(last)return true;
+        at=next;part=partNext;
     }
-    return true;
+}
+const string PlainPasteMarker="MDNOTELITERALPASTE";
+static int PasteMarkerSuffix(string text){
+    int needed=0,at=0;
+    while((at=text.IndexOf(PlainPasteMarker,at,StringComparison.Ordinal))>=0){
+        at+=PlainPasteMarker.Length;
+        int start=at;
+        while(at<text.Length&&text[at]=='X')at++;
+        needed=Math.Max(needed,at-start+1);
+    }
+    return needed;
 }
 static bool PlainPasteLineRoundTrips(string value,string escaped,string prefix,string suffix,bool table,string removed){
-    string marker="MDNOTELITERALPASTE";
-    while(prefix.IndexOf(marker,StringComparison.Ordinal)>=0||suffix.IndexOf(marker,StringComparison.Ordinal)>=0)marker+="X";
-    string baseline=prefix+removed+suffix,probe=prefix+marker+suffix,line=prefix+escaped+suffix;
+    int xs=Math.Max(PasteMarkerSuffix(prefix),PasteMarkerSuffix(suffix));
+    string marker=xs==0?PlainPasteMarker:PlainPasteMarker+new string('X',xs);
+    string probe=prefix+marker+suffix,line=prefix+escaped+suffix;
     string rendered=MarkdownPlainText.ConvertInline(probe);
     int markerAt=rendered.IndexOf(marker,StringComparison.Ordinal);
     if(markerAt<0||rendered.IndexOf(marker,markerAt+marker.Length,StringComparison.Ordinal)>=0)return false;
-    string expected=rendered.Substring(0,markerAt)+value+rendered.Substring(markerAt+marker.Length);
-    if(MarkdownPlainText.ConvertInline(line)!=expected)return false;
-    var previous=MarkdownLivePreview.InlineTokens(baseline,0,table);
+    string actual=MarkdownPlainText.ConvertInline(line);
+    int tail=markerAt+marker.Length;
+    if(actual.Length!=rendered.Length-marker.Length+value.Length||
+        String.CompareOrdinal(actual,0,rendered,0,markerAt)!=0||
+        String.CompareOrdinal(actual,markerAt,value,0,value.Length)!=0||
+        String.CompareOrdinal(actual,markerAt+value.Length,rendered,tail,rendered.Length-tail)!=0)return false;
+    var previous=MarkdownLivePreview.InlineTokens(prefix+removed+suffix,0,table);
     foreach(var token in MarkdownLivePreview.InlineTokens(line,0,table)){
         if(token.Kind==MarkdownLivePreview.InlineTokenKind.HtmlLiteral||token.End<=prefix.Length||token.Start>=prefix.Length+escaped.Length)continue;
         bool found=false;
@@ -77,35 +99,63 @@ static bool LiteralMath(string line){
     return false;
 }
 struct LiteralLine {internal int Start,End,Next;internal string Markdown;}
-static int LiteralLineEnd(string value,int start,out int next){
-    int end=start;while(end<value.Length&&value[end]!='\r'&&value[end]!='\n')end++;
-    next=end;
-    if(end<value.Length)next+=value[end]=='\r'&&end+1<value.Length&&value[end+1]=='\n'?2:1;
-    return end;
-}
+static int LiteralLineEnd(string value,int start,out int next){return ModeLines.End(value,start,out next);}
 static string MinimalLiteral(string value,Func<string,string> full,bool protectMath=false,bool allowEquivalentOrderedMarker=false,CancellationToken cancellation=default(CancellationToken)){
     if(String.IsNullOrEmpty(value))return value??"";
     try{
-        var lines=new List<LiteralLine>();
-        var result=new StringBuilder(value.Length+16);
-        for(int at=0;at<value.Length;){
-            cancellation.ThrowIfCancellationRequested();
-            int next,lineEnd=LiteralLineEnd(value,at,out next);
-            string body=value.Substring(at,lineEnd-at);
-            string escaped=full(body);
-            int marker=body==escaped?-1:LiteralBlockMarker(body);
-            bool plainLine=body==escaped||((marker<0||(allowEquivalentOrderedMarker&&body[marker]=='.'))&&(!protectMath||!LiteralMath(body))&&LiteralRoundTrips(body,body));
-            string markdown=plainLine?body:escaped;
-            lines.Add(new LiteralLine {Start=at,End=lineEnd,Next=next,Markdown=markdown});
-            result.Append(markdown).Append(value,lineEnd,next-lineEnd);
-            at=next;
-        }
-        string minimal=result.ToString();
+        bool bare;
+        string minimal=StreamLiteral(value,full,protectMath,allowEquivalentOrderedMarker,cancellation,out bare);
         cancellation.ThrowIfCancellationRequested();
-        if(LiteralRoundTrips(minimal,Canonical(value)))return minimal;
+        if(bare||LiteralRoundTrips(minimal,value))return minimal;
+        var lines=new List<LiteralLine>();
+        for(int at=0,part=0;at<value.Length;){
+            cancellation.ThrowIfCancellationRequested();
+            int next,end=ModeLines.End(value,at,out next);
+            int partNext,partEnd=ModeLines.End(minimal,part,out partNext);
+            lines.Add(new LiteralLine {Start=at,End=end,Next=next,Markdown=minimal.Substring(part,partEnd-part)});
+            at=next;part=partNext;
+        }
         return RefineLiteral(value,full,lines,0,lines.Count,cancellation,true);
     }catch(OperationCanceledException){throw;}
     catch(Exception){cancellation.ThrowIfCancellationRequested();return full(value);}
+}
+static string StreamLiteral(string value,Func<string,string> full,bool protectMath,bool allowEquivalentOrderedMarker,CancellationToken cancellation,out bool bare){
+    bool literal=full==null||full==ModeLiteralWriter;
+    bare=literal;
+    StringBuilder result=null;
+    string replacement=null;
+    int copied=0,previous=0,previousLength=-1;
+    for(int at=0;at<value.Length;){
+        cancellation.ThrowIfCancellationRequested();
+        int next,end=LiteralLineEnd(value,at,out next);
+        int length=end-at;
+        if(!literal||previousLength!=length||String.CompareOrdinal(value,at,value,previous,length)!=0){
+            replacement=null;
+            if(!literal||!MarkdownPlainText.BareLine(value,at,end)){
+                bare=false;
+                string body=value.Substring(at,length);
+                if(full==null)replacement=FullLiteralMarkdownLine(body);
+                else{
+                    string escaped=literal?null:full(body);
+                    if(body!=escaped){
+                        int marker=LiteralBlockMarker(body);
+                        if((marker>=0&&(!allowEquivalentOrderedMarker||body[marker]!='.'))||
+                            (protectMath&&LiteralMath(body))||!LiteralRoundTrips(body,body))
+                            replacement=literal?FullLiteralMarkdownLine(body):escaped;
+                    }
+                }
+                if(replacement==body)replacement=null;
+            }
+            previous=at;previousLength=length;
+        }
+        if(replacement!=null){
+            if(result==null)result=new StringBuilder(value.Length+16);
+            result.Append(value,copied,at-copied).Append(replacement);
+            copied=end;
+        }
+        at=next;
+    }
+    return result==null?value:result.Append(value,copied,value.Length-copied).ToString();
 }
 static string AssembleLiteral(string value,List<LiteralLine> lines,int first,int last){
     var result=new StringBuilder(lines[last-1].Next-lines[first].Start);
@@ -121,8 +171,8 @@ static void EscapeLiteralLines(string value,Func<string,string> full,List<Litera
 static string RefineLiteral(string value,Func<string,string> full,List<LiteralLine> lines,int first,int last,CancellationToken cancellation,bool root=false){
     cancellation.ThrowIfCancellationRequested();
     int start=lines[first].Start,count=last-first;
-    string original=Canonical(value.Substring(start,lines[last-1].Next-start));
-    if(!root&&LiteralRoundTrips(AssembleLiteral(value,lines,first,last),original))return null;
+    int end=lines[last-1].Next;
+    if(!root&&ModeLines.SameCanonical(value,start,end,MarkdownPlainText.Convert(AssembleLiteral(value,lines,first,last))))return null;
     if(count>1){
         int middle=first+count/2;
         for(int distance=0;distance<=count/4;distance++){
@@ -134,10 +184,10 @@ static string RefineLiteral(string value,Func<string,string> full,List<LiteralLi
         RefineLiteral(value,full,lines,middle,last,cancellation);
         string refined=AssembleLiteral(value,lines,first,last);
         cancellation.ThrowIfCancellationRequested();
-        if(LiteralRoundTrips(refined,original))return refined;
+        if(ModeLines.SameCanonical(value,start,end,MarkdownPlainText.Convert(refined)))return refined;
         EscapeLiteralLines(value,full,lines,middle-1,middle+1,cancellation);
         refined=AssembleLiteral(value,lines,first,last);
-        if(LiteralRoundTrips(refined,original))return refined;
+        if(ModeLines.SameCanonical(value,start,end,MarkdownPlainText.Convert(refined)))return refined;
     }
     if(!root){EscapeLiteralLines(value,full,lines,first,last,cancellation);return null;}
     cancellation.ThrowIfCancellationRequested();
@@ -145,36 +195,34 @@ static string RefineLiteral(string value,Func<string,string> full,List<LiteralLi
 }
 static string FullLiteralMarkdown(string value){
     if(String.IsNullOrEmpty(value))return value??"";
-    var result=new StringBuilder(value.Length+16);
-    int at=0;
-    while(at<=value.Length){
-        int next,lineEnd=LiteralLineEnd(value,at,out next);
-        result.Append(FullLiteralMarkdownLine(value.Substring(at,lineEnd-at)));
-        if(next>lineEnd)result.Append(value,lineEnd,next-lineEnd);
-        if(lineEnd==value.Length)break;
-        at=next;
-    }
-    return result.ToString();
+    bool bare;
+    return StreamLiteral(value,null,false,false,CancellationToken.None,out bare);
 }
 static string FullLiteralMarkdownLine(string line){
-    var result=new StringBuilder(line.Length);
-    WriteLiteralLine(line,line.Length,result);
-    return result.ToString();
+    StringBuilder result=null;
+    WriteLiteralLine(line,line.Length,ref result,true);
+    return result==null?line:result.ToString();
 }
 static int FullLiteralMarkdownPrefixLength(string line,int prefixLength){
-    return String.IsNullOrEmpty(line)||prefixLength<=0?0:WriteLiteralLine(line,Math.Min(line.Length,prefixLength),null);
+    StringBuilder result=null;
+    return String.IsNullOrEmpty(line)||prefixLength<=0?0:WriteLiteralLine(line,Math.Min(line.Length,prefixLength),ref result,false);
 }
-static int WriteLiteralLine(string line,int count,StringBuilder result){
+static int WriteLiteralLine(string line,int count,ref StringBuilder result,bool write){
     MarkdownLivePreview.ListPrefix list;
     int punct=MarkdownLivePreview.ReadList(line,out list)&&list.Ordered?list.MarkerEnd-1:-1;
     bool blank=MarkdownPlainText.BlankLine(line);
-    int length=0;
+    int length=count,copied=0;
     for(int i=0;i<count;i++){
         char c=line[i];string escape=LiteralEntity(c,blank,i==punct);
         if(escape==null&&c==':'&&MarkdownPlainText.NeedsEmojiColonEscape(line,i))escape="\\:";
-        length+=escape==null?1:escape.Length;
-        if(result!=null){if(escape==null)result.Append(c);else result.Append(escape);}
+        if(escape==null)continue;
+        length+=escape.Length-1;
+        if(!write)continue;
+        if(result==null)result=new StringBuilder(line.Length+16);
+        result.Append(line,copied,i-copied).Append(escape);
+        copied=i+1;
     }
+    if(result!=null)result.Append(line,copied,count-copied);
     return length;
 }
 static string LiteralEntity(char c,bool blank,bool orderedPunctuation){
@@ -223,7 +271,18 @@ void UpdateTextModeButtonLayout(){
     }
 }
 void ToggleTextMode(){if(StoreGuardLive()){var token=CaptureModeConversionToken();source.RunAfterComposition(delegate{if(!ModeConversionIdentityCurrent(token)){UpdateTextModeMenu();return;}ToggleTextModeNow();});return;}ToggleTextModeNow();}
-void ToggleTextModeNow(){if(documentOperationBusy||(SaveAlreadyPending&&!saveConversionDeferred)||source==null||source.Document==null){UpdateTextModeMenu();return;}bool beforeEditing=editing,beforePreview=preview.IsChecked==true;FinishComposition();FlushDocumentChanges();if(source.Document.TextLength>=256*1024){QueueModeConversion(beforeEditing,beforePreview);UpdateTextModeMenu();return;}if(!editing)SetMode(true);bool beforeMode=PlainText;string before=text;string imageLabel=T("[이미지: ");string after=beforeMode?LiteralMarkdown(before):MarkdownPlainText.Convert(before,imageLabel);int rawCaret=Math.Min(source.CaretIndex,before.Length);int caret=beforeMode?Canonical(before.Substring(0,rawCaret)).Length:LivePlainCaret(before,rawCaret,imageLabel,after);CommitTextMode(beforeMode,before,after,caret,beforeEditing,beforePreview);}
+void ToggleTextModeNow(){if(documentOperationBusy||(SaveAlreadyPending&&!saveConversionDeferred)||source==null||source.Document==null){UpdateTextModeMenu();return;}bool beforeEditing=editing,beforePreview=preview.IsChecked==true;FinishComposition();FlushDocumentChanges();if(source.Document.TextLength>=256*1024){QueueModeConversion(beforeEditing,beforePreview);UpdateTextModeMenu();return;}if(!editing)SetMode(true);bool beforeMode=PlainText;string before=text;int caret;string after=ConvertModeText(before,beforeMode,source.CaretIndex,T("[이미지: "),CancellationToken.None,out caret);CommitTextMode(beforeMode,before,after,caret,beforeEditing,beforePreview);}
+static string ConvertModeText(string before,bool beforeMode,int rawCaret,string imageLabel,CancellationToken cancellation,out int caret){
+    if(beforeMode){
+        caret=Math.Min(rawCaret,before.Length);
+        return LiteralMarkdownCore(before,cancellation);
+    }
+    var input=new MarkdownPlainText.ModeSource(before);
+    string after=input.Plain(imageLabel);
+    cancellation.ThrowIfCancellationRequested();
+    caret=MapPlainCaret(input,rawCaret,imageLabel,input.Bare?null:after);
+    return after;
+}
 
 sealed class SaveConversionSnapshot {
     internal readonly object RecoveryVersion=new object();
@@ -247,7 +306,7 @@ void CommitTextMode(bool beforeMode,string before,string after,int caret,bool be
             BeforeMode=beforeMode,BeforeEditing=beforeEditing,BeforePreview=beforePreview,Dirty=TabHasUnsavedChanges(activeDocument),
             Caret=source.CaretIndex,Selection=NewlineConverter.SelectionState.Capture(source)};
     }else History.Record(before,after,beforeMode,!beforeMode);
-    textMode=!beforeMode;text=after;SetPreviewSilently(false);Render();LayoutMode();if(PlainText)source.CaretIndex=ActualSourceOffset(after,Math.Min(caret,Canonical(after).Length));else PlaceLiveLiteralCaret(before,caret);source.Focus();PositionCaretInView();Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background,new Action(delegate{PositionCaretInView();EndViewTransition();}));UpdateTextModeMenu();CaptureTab();}
+    textMode=!beforeMode;text=after;SetPreviewSilently(false);Render();LayoutMode();if(PlainText)source.CaretIndex=ActualSourceOffset(after,caret);else PlaceLiveLiteralCaret(before,caret);source.Focus();PositionCaretInView();Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background,new Action(delegate{PositionCaretInView();EndViewTransition();}));UpdateTextModeMenu();CaptureTab();}
 sealed class ModeConversionToken {
     internal DocumentTab Tab;
     internal int TabSwitch;
@@ -308,9 +367,9 @@ async Task ConvertTextModeCoreAsync(CancellationToken cancellation,bool? queuedB
     var work=Task.Run(delegate{
         string before=snapshot.Text;
         cancellation.ThrowIfCancellationRequested();
-        string after=beforeMode?LiteralMarkdownCore(before,cancellation):MarkdownPlainText.Convert(before,imageLabel);
+        int caret;
+        string after=ConvertModeText(before,beforeMode,rawCaret,imageLabel,cancellation,out caret);
         cancellation.ThrowIfCancellationRequested();
-        int caret=beforeMode?Canonical(before.Substring(0,Math.Min(rawCaret,before.Length))).Length:LivePlainCaret(before,rawCaret,imageLabel,after);
         return new ModeConversionResult {Before=before,After=after,Caret=caret};
     },cancellation);
 #if PROBES

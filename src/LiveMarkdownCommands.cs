@@ -39,9 +39,11 @@ public partial class MainWindow {
         if(requireUnchangedVersion&&target.Version!=null&&!Object.ReferenceEquals(target.Version,source.Document.Version))return false;
         return !requireUnchangedVersion||(target.SelectionStart>=0&&target.SelectionLength>=0&&target.SelectionStart+target.SelectionLength<=target.Document.TextLength);
     }
-    void ExecuteLiveCommandCore(TextDocument document,int selectionStart,int selectionLength,Func<TextDocument,int,int,CommandResult> command){
+    void ExecuteLiveCommandCore(TextDocument document,int selectionStart,int selectionLength,Func<TextDocument,int,int,CommandResult> command,bool explicitCommand=false){
         try{
             FlushDocumentChanges();
+            if((selectionLength>0||explicitCommand)&&LivePreviewAttached&&livePreview!=null&&
+                !livePreview.ResolveEditThrough(Math.Min(selectionStart+selectionLength,document.TextLength),MarkdownLivePreview.CommandBlockScanLimit))return;
             CommandResult result=command(document,selectionStart,selectionLength);
             if(result!=null){
                 if(result.DisarmedProperty!=null){
@@ -61,13 +63,13 @@ public partial class MainWindow {
             }
         }catch(Exception ex){ReportCommandFailure(ex);}
     }
-    bool RunLiveCommand(Func<TextDocument,int,int,CommandResult> command){
+    bool RunLiveCommand(Func<TextDocument,int,int,CommandResult> command,bool explicitCommand=false){
         if(!LiveFormat)return false;
         if(MultiRowRectangle())return true;
         var owner=source;var document=owner.Document;
         try{owner.RunAfterComposition(delegate{
             if(!LiveFormat||!Object.ReferenceEquals(owner,source)||!Object.ReferenceEquals(document,source.Document)||MultiRowRectangle())return;
-            ExecuteLiveCommandCore(document,source.SelectionStart,source.SelectionLength,command);
+            ExecuteLiveCommandCore(document,source.SelectionStart,source.SelectionLength,command,explicitCommand);
         });}catch(Exception ex){ReportCommandFailure(ex);}
         return true;
     }
@@ -76,15 +78,15 @@ public partial class MainWindow {
         if(target.Editor.ImeBusy){
             try{target.Editor.RunAfterComposition(delegate{
                 if(!IsLivePromptTargetCurrent(target,true))return;
-                ExecuteLiveCommandCore(target.Document,target.SelectionStart,target.SelectionLength,command);
+                ExecuteLiveCommandCore(target.Document,target.SelectionStart,target.SelectionLength,command,true);
             });}catch(Exception ex){ReportCommandFailure(ex);}
             return true;
         }
-        ExecuteLiveCommandCore(target.Document,target.SelectionStart,target.SelectionLength,command);
+        ExecuteLiveCommandCore(target.Document,target.SelectionStart,target.SelectionLength,command,true);
         return true;
     }
     static void ReportCommandFailure(Exception error){System.Diagnostics.Trace.TraceError("MDNote command rejected: {0}: {1}",error.GetType().Name,error.Message);}
-    sealed class ArmedPair {
+    internal sealed class ArmedPair {
         internal string Open;
         internal string Close;
         internal string Marker;
@@ -143,15 +145,16 @@ public partial class MainWindow {
         return open.Substring(colon+1,end-colon-1).Trim();
     }
     static ArmedPair NewArmedPair(CommandResult result){return new ArmedPair {Open=result.TypingOpen,Close=result.TypingClose,Marker=result.TypingMarker};}
-    string CombinedTypingOpen(){
-        string value="";
-        for(int i=0;i<typingArmed.Count;i++)value+=typingArmed[i].Open;
-        return value;
-    }
-    string CombinedTypingClose(){
-        string value="";
-        for(int i=typingArmed.Count-1;i>=0;i--)value+=typingArmed[i].Close;
-        return value;
+    string CombinedTypingOpen(){return CombineArmed(typingArmed,true);}
+    string CombinedTypingClose(){return CombineArmed(typingArmed,false);}
+    internal static string CombineArmed(List<ArmedPair> armed,bool open){
+        string value="",code="";
+        if(open){
+            for(int i=0;i<armed.Count;i++)if(armed[i].Marker=="`")code+=armed[i].Open;else value+=armed[i].Open;
+            return value+code;
+        }
+        for(int i=armed.Count-1;i>=0;i--)if(armed[i].Marker=="`")code+=armed[i].Close;else value+=armed[i].Close;
+        return code+value;
     }
     void ArmTypingStyle(CommandResult result){
         if(result==null||result.TypingOpen==null)return;
@@ -300,7 +303,7 @@ public partial class MainWindow {
         source.EndTypingRun();
         return true;
     }
-    static List<DocumentHistory.Edit> PrepareCommandParts(TextDocument document,CommandResult result){
+    internal static List<DocumentHistory.Edit> PrepareCommandParts(TextDocument document,CommandResult result){
         var parts=new List<DocumentHistory.Edit>();long total=document.TextLength;
         foreach(var edit in result.Edits){
             if(edit.Offset<0||edit.Length<0||edit.Offset>document.TextLength-edit.Length)throw new ArgumentException("Command edit outside document");
@@ -317,8 +320,38 @@ public partial class MainWindow {
             if(total<0||total>Int32.MaxValue)throw new ArgumentException("Command exceeds document limit");
         }
         parts.RemoveAll(delegate(DocumentHistory.Edit part){return part.Removed==part.Inserted;});
+        SeparateJoinedNewlines(document,parts);
         new DocumentHistory().RecordChanges(parts);
         return parts;
+    }
+    static void SeparateJoinedNewlines(TextDocument document,List<DocumentHistory.Edit> parts){
+        var ordered=new List<DocumentHistory.Edit>(parts);ordered.Reverse();
+        for(int k=0;k<ordered.Count;k++){
+            var part=ordered[k];
+            bool adjacentBefore=k>0&&ordered[k-1].At+ordered[k-1].Removed.Length==part.At;
+            if(!adjacentBefore&&part.At>0&&document.GetCharAt(part.At-1)=='\r'&&(part.At>=document.TextLength||document.GetCharAt(part.At)!='\n')){
+                bool direct;
+                char right=part.Inserted.Length>0?part.Inserted[0]:CharAfterPart(document,ordered,k,out direct);
+                if(right=='\n'){part.At--;part.Removed="\r"+part.Removed;part.Inserted="\n"+part.Inserted;}
+            }
+            int last=part.Inserted.Length-1;
+            if(last>=0&&part.Inserted[last]=='\r'){
+                bool direct;
+                char after=CharAfterPart(document,ordered,k,out direct);
+                bool kept=direct&&part.Removed.Length>0&&part.Removed[part.Removed.Length-1]=='\r';
+                if(after=='\n'&&!kept)part.Inserted=part.Inserted.Substring(0,last)+"\n";
+            }
+        }
+    }
+    static char CharAfterPart(TextDocument document,List<DocumentHistory.Edit> ordered,int index,out bool direct){
+        int at=ordered[index].At+ordered[index].Removed.Length;
+        direct=true;
+        for(int j=index+1;j<ordered.Count&&ordered[j].At==at;j++){
+            direct=false;
+            if(ordered[j].Inserted.Length>0)return ordered[j].Inserted[0];
+            at=ordered[j].At+ordered[j].Removed.Length;
+        }
+        return at<document.TextLength?document.GetCharAt(at):'\0';
     }
     bool applyingTypedRun;
     void ApplyCommandResult(CommandResult result,int beforeSelectionStart=-1,int beforeSelectionLength=0){
@@ -1723,7 +1756,7 @@ public partial class MainWindow {
         int relative=offset-line.Offset;
         if(livePreview.Options!=null&&!livePreview.Options.HideMarkers&&InsideMarkerRun(info,relative))return null;
         var spans=MarkdownInlineSpans.Build(info,info.Text);
-        int settled=MarkdownInlineSpans.StepOut(spans,relative);
+        int settled=MarkdownInlineSpans.StepOut(spans,info.Text,relative);
         bool moved=settled!=relative;
         if(moved){
             offset=line.Offset+settled;
@@ -1738,8 +1771,11 @@ public partial class MainWindow {
             while(right<info.Text.Length&&(info.Text[right]==' '||info.Text[right]=='\t'))right++;
         }
         string leftSpace=info.Text.Substring(left,relative-left),rightSpace="";
+        int tail=right;
+        string codeLeft="",codeRight="";int codeLead=0;
+        if(splitPairs)SplitInlineCode(spans,info.Text,relative,ref left,ref right,ref closing,ref opening,out codeLeft,out codeRight,out codeLead);
         int editOffset=line.Offset+left,editLength=right-left;
-        CommandResult inherited=MarkdownStructuralInput.Enter(document,offset,0,keyEnter,false,documentNewline,line.Offset+right);
+        CommandResult inherited=MarkdownStructuralInput.Enter(document,offset,0,keyEnter,false,documentNewline,line.Offset+tail);
         if(!splitPairs&&inherited!=null){
             bool insertion=false;
             for(int i=0;i<inherited.Edits.Count;i++)if(inherited.Edits[i].Offset==offset&&inherited.Edits[i].Length==0)insertion=true;
@@ -1749,9 +1785,10 @@ public partial class MainWindow {
             for(int i=0;i<inherited.Edits.Count;i++){
                 SourceEdit edit=inherited.Edits[i];
                 if(edit.Offset!=offset||edit.Length!=0)continue;
-                string inserted=closing+leftSpace+(edit.Text==null?"":edit.Text)+rightSpace+opening;
+                if(codeLeft.Length>0)for(int j=0;j<inherited.Edits.Count;j++)if(j!=i&&inherited.Edits[j].Offset<editOffset+editLength&&inherited.Edits[j].Offset+inherited.Edits[j].Length>editOffset)return null;
+                string inserted=codeLeft+closing+leftSpace+(edit.Text==null?"":edit.Text)+rightSpace+opening+codeRight;
                 inherited.Edits[i]=new SourceEdit(editOffset,editLength,inserted);
-                inherited.SelectionStart=editOffset+inserted.Length;
+                inherited.SelectionStart=editOffset+inserted.Length-codeRight.Length+codeLead;
                 inherited.SelectionLength=0;
                 inherited.SortEdits();
                 return inherited;
@@ -1759,12 +1796,26 @@ public partial class MainWindow {
         }
         var result=new CommandResult();
         string newline=NewlineConverter.ForLine(document,line,documentNewline);
-        string split=closing+leftSpace+newline+rightSpace+opening;
+        string split=codeLeft+closing+leftSpace+newline+rightSpace+opening+codeRight;
         result.Add(editOffset,editLength,split);
-        result.SelectionStart=editOffset+split.Length;
+        result.SelectionStart=editOffset+split.Length-codeRight.Length+codeLead;
         result.SelectionLength=0;
         result.SortEdits();
         return result;
+    }
+    internal static void SplitInlineCode(List<MarkdownInlineSpans.Span> spans,string text,int relative,ref int left,ref int right,ref string closing,ref string opening,out string codeLeft,out string codeRight,out int codeLead){
+        codeLeft="";codeRight="";codeLead=0;
+        foreach(var span in spans){
+            if(span.Kind!=MarkdownInlineSpans.SpanKind.Code||span.CloseLen<=0||!(span.OpenStart<relative&&span.CloseStart>relative))continue;
+            int inner=span.OpenStart+span.OpenLen,pad=MarkdownInlineSpans.CodePadding(text,inner,span.CloseStart);
+            if(left<inner+pad||right>span.CloseStart-pad||!closing.StartsWith(span.CloseText,StringComparison.Ordinal)||!opening.EndsWith(span.OpenText,StringComparison.Ordinal))return;
+            string leftBody=text.Substring(inner+pad,left-inner-pad),rightBody=text.Substring(right,span.CloseStart-pad-right);
+            if(leftBody.Trim().Length==0||rightBody.Trim().Length==0)return;
+            codeLeft=MarkdownWriter.Code(leftBody);codeRight=MarkdownWriter.Code(rightBody);codeLead=(codeRight.Length-rightBody.Length)/2;
+            closing=closing.Substring(span.CloseLen);opening=opening.Substring(0,opening.Length-span.OpenLen);
+            left=span.OpenStart;right=span.CloseStart+span.CloseLen;
+            return;
+        }
     }
     int InlineEnterCellColumn(){
         if(!LivePreviewAttached||livePreview==null||source==null||source.SelectionLength>0||source.ImeBusy)return -1;
@@ -1776,7 +1827,7 @@ public partial class MainWindow {
         int relative=offset-line.Offset;
         if(livePreview.Options!=null&&!livePreview.Options.HideMarkers&&InsideMarkerRun(info,relative))return -1;
         var spans=MarkdownInlineSpans.Build(info,info.Text);
-        int settled=MarkdownInlineSpans.StepOut(spans,relative);
+        int settled=MarkdownInlineSpans.StepOut(spans,info.Text,relative);
         if(settled!=relative||MarkdownInlineSpans.TouchesMarker(spans,relative))return settled;
         return -1;
     }
@@ -2465,28 +2516,28 @@ public partial class MainWindow {
         return parked||handled;
     }
     bool LiveHeading(int level){return RunLiveCommand(delegate(TextDocument d,int s,int l){
-        return MarkdownCommands.SetHeading(d,s,l,level);});}
+        return MarkdownCommands.SetHeading(d,s,l,level);},true);}
     bool LiveList(ListKind kind){return RunLiveCommand(delegate(TextDocument d,int s,int l){
-        return MarkdownCommands.ToggleList(d,s,l,kind);});}
-    bool LiveQuote(){return RunLiveCommand(MarkdownCommands.ToggleQuote);}
+        return MarkdownCommands.ToggleList(d,s,l,kind);},true);}
+    bool LiveQuote(){return RunLiveCommand(MarkdownCommands.ToggleQuote,true);}
     bool LiveCheck(){return RunLiveCommand(delegate(TextDocument d,int s,int l){
         if(CommandTouchesTable(d,s,l))return null;
-        return MarkdownCommands.ToggleTaskCheck(d,s);});}
+        return MarkdownCommands.ToggleTaskCheck(d,s);},true);}
     bool LiveCodeBlock(){return RunLiveCommand(delegate(TextDocument d,int s,int l){
         if(!CommandTouchesTable(d,s,l))return MarkdownCommands.InsertCodeBlock(d,s,l,"",documentNewline);
-        return InlineCodeInCell(d,s,l);});}
+        return InlineCodeInCell(d,s,l);},true);}
     bool LiveRule(){return RunLiveCommand(delegate(TextDocument d,int s,int l){
         if(CommandTouchesTable(d,s,l))return null;
         var line=d.GetLineByOffset(source.CaretIndex);
         var info=LivePreviewAttached&&livePreview!=null?livePreview.Info(line):null;
         bool on=info!=null?info.Rule:MarkdownCommands.IsDrawnRuleLine(d,line);
         return MarkdownCommands.ToggleRule(d,line,s+l,on,documentNewline);
-    });}
+    },true);}
     CommandResult ApplyLiveTableCommand(int columns,int rows,TextDocument d,int s,int l){
         int body=Math.Max(0,rows-1);int at=Math.Min(s+l,d.TextLength);
         return MarkdownTableCommands.InsertTableSafely(d,at,body,columns,T("제목"),documentNewline);
     }
-    bool LiveTable(int columns,int rows){return RunLiveCommand(delegate(TextDocument d,int s,int l){return ApplyLiveTableCommand(columns,rows,d,s,l);});}
+    bool LiveTable(int columns,int rows){return RunLiveCommand(delegate(TextDocument d,int s,int l){return ApplyLiveTableCommand(columns,rows,d,s,l);},true);}
     bool LiveTableOnTarget(LivePromptTarget target,int columns,int rows){return RunLiveCommandOnTarget(target,delegate(TextDocument d,int s,int l){return ApplyLiveTableCommand(columns,rows,d,s,l);});}
     CommandResult ApplyLiveColorCommand(Color? color,TextDocument d,int s,int l){
         string css=color.HasValue?String.Format("#{0:X2}{1:X2}{2:X2}",color.Value.R,color.Value.G,color.Value.B):null;
@@ -2548,7 +2599,7 @@ public partial class MainWindow {
         string reference=ImageLinkReference(file);
         string alt=Path.GetFileNameWithoutExtension(file);
         Func<TextDocument,int,int,CommandResult> command=delegate(TextDocument d,int s,int l){return MarkdownCommands.InsertImage(d,s+l,reference,alt);};
-        return target!=null?RunLiveCommandOnTarget(target,command):RunLiveCommand(command);
+        return target!=null?RunLiveCommandOnTarget(target,command):RunLiveCommand(command,true);
     }
     internal bool AcceptSourceImageDrop(string[] files,System.Windows.Point point){
         try{

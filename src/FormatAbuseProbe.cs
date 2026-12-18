@@ -719,14 +719,14 @@ internal static class FormatAbuseProbe {
             case 16: Invoke(window, "LiveRule"); return;
             case 17: Invoke(window, "RunLiveCommand", new Func<TextDocument,int,int,CommandResult>(delegate(TextDocument d, int s, int l) {
                          return MarkdownCommands.InsertLink(d, s, l, "https://example.com/linked");
-                     })); return;
+                     }), false); return;
             case 18: Invoke(window, "SetFontSize", 11.0); return;
             case 19: Invoke(window, "SetFontSize", 28.0); return;
             case 20: Invoke(window, "SetTextColor", Color.FromRgb(0xB9, 0x1C, 0x1C)); return;
             case 21: Invoke(window, "ClearTextColor"); return;
             default: Invoke(window, "RunLiveCommand", new Func<TextDocument,int,int,CommandResult>(delegate(TextDocument d, int s, int l) {
                          return MarkdownCommands.ToggleTaskCheck(d, s);
-                     })); return;
+                     }), false); return;
         }
     }
 

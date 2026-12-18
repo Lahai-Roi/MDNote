@@ -27,6 +27,29 @@ internal static class OutlineHighlight {
         return lo-1;
     }
 }
+internal static class SidebarHighlight {
+    internal static readonly DependencyProperty TextProperty=DependencyProperty.RegisterAttached("Text",typeof(string),typeof(SidebarHighlight),new PropertyMetadata(null,Changed));
+    internal static readonly DependencyProperty QueryProperty=DependencyProperty.RegisterAttached("Query",typeof(string),typeof(SidebarHighlight),new PropertyMetadata(null,Changed));
+    static void Changed(DependencyObject target,DependencyPropertyChangedEventArgs args){
+        var block=target as TextBlock;
+        if(block!=null)Fill(block,(string)target.GetValue(TextProperty),(string)target.GetValue(QueryProperty));
+    }
+    internal static void Fill(TextBlock block,string text,string query){
+        block.Inlines.Clear();
+        if(String.IsNullOrEmpty(text))return;
+        int at=String.IsNullOrEmpty(query)?-1:text.IndexOf(query,StringComparison.OrdinalIgnoreCase);
+        int position=0;
+        while(at>=0){
+            if(at>position)block.Inlines.Add(new System.Windows.Documents.Run(text.Substring(position,at-position)));
+            var hit=new System.Windows.Documents.Run(text.Substring(at,query.Length)) {TextDecorations=System.Windows.TextDecorations.Underline};
+            hit.SetResourceReference(System.Windows.Documents.TextElement.ForegroundProperty,"Accent");
+            block.Inlines.Add(hit);
+            position=at+query.Length;
+            at=text.IndexOf(query,position,StringComparison.OrdinalIgnoreCase);
+        }
+        if(position<text.Length)block.Inlines.Add(new System.Windows.Documents.Run(text.Substring(position)));
+    }
+}
 public partial class MainWindow {
     sealed class SourceOutlineNode : INotifyPropertyChanged {
         public string Title {get;set;}
@@ -172,12 +195,14 @@ public partial class MainWindow {
     }
     static string TocLabel(string raw,ReferenceTable references){
         var parsed=MarkdownLivePreview.ParseInlineText(raw,false);
-        var text=new System.Text.StringBuilder(raw);
+        System.Text.StringBuilder text=null;
         for(int i=parsed.Replacements.Count-1;i>=0;i--){
             var replacement=parsed.Replacements[i];
-            if(replacement.Emoji)text.Remove(replacement.Start,replacement.Length).Insert(replacement.Start,replacement.Label);
+            if(!replacement.Emoji)continue;
+            if(text==null)text=new System.Text.StringBuilder(raw);
+            text.Remove(replacement.Start,replacement.Length).Insert(replacement.Start,replacement.Label);
         }
-        return MarkdownPlainText.ConvertInline(text.ToString(),null,references);
+        return MarkdownPlainText.ConvertInline(text==null?raw:text.ToString(),null,references);
     }
     static void CollectTocEntries(List<SourceOutlineNode> nodes,List<MarkdownLivePreview.TocEntry> entries){
         if(nodes==null)return;
@@ -209,6 +234,120 @@ public partial class MainWindow {
     void ClearOutlineItems(){
         UnhookOutlineCaret();outlineHeadingAnchors=null;outlineHeadingItems=null;
         outline.ItemsSource=null;outline.Items.Clear();outline.ItemTemplate=null;outline.ItemContainerStyle=null;displayedOutlineDocument=null;displayedOutlineVersion=null;
+        publishedOutlineNodes=null;publishedOutlineDocument=null;publishedOutlineVersion=null;RefreshOutlineSearchView();
+    }
+    List<SourceOutlineNode> publishedOutlineNodes;TextDocument publishedOutlineDocument;ITextSourceVersion publishedOutlineVersion;
+    ListBox outlineFilterTree;Grid outlineFilterHost;TextBlock outlineFilterEmpty;List<OutlineFilterRow> outlineFilterRows;
+    internal sealed class OutlineFilterRow {
+        internal static readonly List<OutlineFilterRow> EmptyChildren=new List<OutlineFilterRow>();
+        public string Title {get;set;}
+        public string Query {get;set;}
+        public int Level {get;set;}
+        internal int Depth;
+        public bool Matched {get;set;}
+        public List<OutlineFilterRow> Children {get;set;}
+        public FontWeight Weight {get{return Level==1?FontWeights.SemiBold:FontWeights.Normal;}}
+        internal int Offset;
+    }
+    void PublishOutlineModel(List<SourceOutlineNode> nodes,TextDocument document,ITextSourceVersion version){
+        publishedOutlineNodes=nodes;publishedOutlineDocument=document;publishedOutlineVersion=version;RefreshOutlineSearchView();
+    }
+    void SetOutlineSearchQuery(string query){outlineSearchQuery=query??String.Empty;RefreshOutlineSearchView();}
+    static OutlineFilterRow FilterOutlineNode(SourceOutlineNode node,string query,ref int matches){
+        List<OutlineFilterRow> kids=null;
+        foreach(var child in node.Children){
+            var row=FilterOutlineNode(child,query,ref matches);
+            if(row!=null){if(kids==null)kids=new List<OutlineFilterRow>();kids.Add(row);}
+        }
+        bool matched=node.Title.IndexOf(query,StringComparison.OrdinalIgnoreCase)>=0;
+        if(!matched&&kids==null)return null;
+        if(matched)matches++;
+        return new OutlineFilterRow {Title=node.Title,Query=query,Level=node.Level,Offset=node.Offset,Matched=matched,Children=kids??OutlineFilterRow.EmptyChildren};
+    }
+    static void AppendOutlineFilterRows(List<OutlineFilterRow> rows,List<OutlineFilterRow> flat,int depth){
+        foreach(var row in rows){
+            row.Depth=depth;flat.Add(row);
+            if(row.Children.Count!=0)AppendOutlineFilterRows(row.Children,flat,depth+1);
+        }
+    }
+    static OutlineFilterRow FirstMatchedOutlineRow(List<OutlineFilterRow> rows){
+        foreach(var row in rows){
+            if(row.Matched)return row;
+            var found=FirstMatchedOutlineRow(row.Children);
+            if(found!=null)return found;
+        }
+        return null;
+    }
+    sealed class OutlineFilterContent : StackPanel {
+        public OutlineFilterContent(){
+            Orientation=Orientation.Horizontal;
+            var mark=new OutlineLevelMark {Margin=new Thickness(0,0,7,0),VerticalAlignment=VerticalAlignment.Center};
+            mark.SetResourceReference(OutlineLevelMark.InkProperty,"Muted");
+            var label=new FileSystemLabel {VerticalAlignment=VerticalAlignment.Center};
+            Children.Add(mark);Children.Add(label);
+            DataContextChanged+=delegate(object sender,DependencyPropertyChangedEventArgs args){
+                var row=args.NewValue as OutlineFilterRow;if(row==null)return;
+                Margin=new Thickness(row.Depth*14,0,0,0);
+                mark.Level=row.Level;label.FontWeight=row.Weight;
+                SidebarHighlight.Fill(label,row.Title,row.Matched?row.Query:null);
+            };
+        }
+    }
+    void EnsureOutlineFilterHost(){
+        if(outlineFilterHost!=null)return;
+        var list=new ListBox {BorderThickness=new Thickness(0),Padding=new Thickness(5,7,5,7),HorizontalContentAlignment=HorizontalAlignment.Stretch};
+        list.SetResourceReference(Control.BackgroundProperty,"Ribbon");list.SetResourceReference(Control.ForegroundProperty,"Ink");
+        ScrollViewer.SetHorizontalScrollBarVisibility(list,ScrollBarVisibility.Auto);ScrollViewer.SetCanContentScroll(list,true);
+        VirtualizingPanel.SetIsVirtualizing(list,true);VirtualizingPanel.SetVirtualizationMode(list,VirtualizationMode.Recycling);
+        VirtualizingPanel.SetCacheLength(list,new VirtualizationCacheLength(0));
+        list.ItemTemplate=new DataTemplate(typeof(OutlineFilterRow)) {VisualTree=new FrameworkElementFactory(typeof(OutlineFilterContent))};
+        list.ItemContainerStyle=FolderSearchItemStyle();
+        list.PreviewMouseLeftButtonDown+=delegate(object sender,MouseButtonEventArgs args){
+            if(args.ChangedButton!=MouseButton.Left)return;
+            var item=FolderSearchRowUnder(args.OriginalSource as DependencyObject);
+            var target=item==null?null:item.DataContext as OutlineFilterRow;if(target==null)return;
+            args.Handled=true;item.IsSelected=true;JumpOutlineFilterRow(target);
+        };
+        list.PreviewKeyDown+=delegate(object sender,KeyEventArgs args){
+            if(args.Key==Key.Escape){args.Handled=true;CloseSidebarSearch();}
+            else if(args.Key==Key.Up&&list.SelectedIndex<=0){args.Handled=true;FocusSidebarSearchBox();}
+            else if(args.Key==Key.Enter){var selected=list.SelectedItem as OutlineFilterRow;if(selected!=null){args.Handled=true;JumpOutlineFilterRow(selected);}}
+        };
+        outlineFilterEmpty=new TextBlock {Text=T("일치하는 항목이 없습니다"),TextWrapping=TextWrapping.Wrap,TextAlignment=TextAlignment.Center,Margin=new Thickness(12,16,12,0),VerticalAlignment=VerticalAlignment.Top,Visibility=Visibility.Collapsed,IsHitTestVisible=false};
+        outlineFilterEmpty.SetResourceReference(TextBlock.ForegroundProperty,"Muted");
+        outlineFilterTree=list;outlineFilterHost=new Grid {Visibility=Visibility.Collapsed};outlineFilterHost.SetResourceReference(Panel.BackgroundProperty,"Ribbon");
+        outlineFilterHost.Children.Add(list);outlineFilterHost.Children.Add(outlineFilterEmpty);outlineBody.Children.Add(outlineFilterHost);
+    }
+    void RefreshOutlineSearchView(){
+        string query=outlineSearchOpen?outlineSearchQuery:String.Empty;
+        if(outlineSearchOpen)EnsureOutlineFilterHost();
+        if(query.Length==0){
+            if(outlineFilterHost!=null){outlineFilterHost.Visibility=Visibility.Collapsed;outlineFilterTree.ItemsSource=null;outlineFilterRows=null;outline.IsEnabled=true;}
+            SetSidebarSearchStatus(false,String.Empty);return;
+        }
+        var rows=new List<OutlineFilterRow>();int matches=0;var nodes=publishedOutlineNodes;
+        if(nodes!=null)foreach(var node in nodes){var row=FilterOutlineNode(node,query,ref matches);if(row!=null)rows.Add(row);}
+        var flat=new List<OutlineFilterRow>(matches);AppendOutlineFilterRows(rows,flat,0);
+        outlineFilterRows=rows;
+        if(outlineFilterTree.FontFamily.Source!=family)outlineFilterTree.FontFamily=new FontFamily(family);
+        outlineFilterTree.FontSize=FolderTree.RowFontSize(fontSize);
+        outlineFilterTree.ItemsSource=flat;
+        bool view=!outlineFilesTab&&outline.Visibility==Visibility.Visible;
+        outlineFilterHost.Visibility=view?Visibility.Visible:Visibility.Collapsed;outline.IsEnabled=!view;
+        outlineFilterEmpty.Visibility=nodes!=null&&rows.Count==0?Visibility.Visible:Visibility.Collapsed;
+        SetSidebarSearchStatus(false,nodes==null?String.Empty:String.Format(T("{0}건"),matches));
+    }
+    void JumpOutlineFilterRow(OutlineFilterRow row){
+        if(row==null||source==null||source.Document==null||publishedOutlineDocument!=source.Document||publishedOutlineVersion==null)return;
+        SelectOutlineOffset(publishedOutlineVersion.MoveOffsetTo(source.Document.Version,row.Offset));
+    }
+    bool JumpFirstOutlineMatch(){
+        var row=outlineFilterRows==null?null:FirstMatchedOutlineRow(outlineFilterRows);
+        if(row==null)return false;
+        JumpOutlineFilterRow(row);return true;
+    }
+    void FocusOutlineFilterList(){
+        FocusSidebarSearchList(outlineFilterTree,outlineFilterHost);
     }
     static void CollectOutlineHeadingRows(IEnumerable rows,TextDocument document,List<TextAnchor> anchors,List<object> items){
         foreach(object row in rows){
@@ -299,8 +438,8 @@ public partial class MainWindow {
         return plain.Length>0&&plain[0]=='('?plain.Substring(1):plain;
     }
     internal static string AnchorLabel(string raw){return OutlineLabel(raw,null);}
-    static void AddOutlineNode(List<SourceOutlineNode> roots,SourceOutlineNode[] parents,int offset,string title,string tocTitle,string anchorTitle,int level){
-        var node=new SourceOutlineNode {Title=title,TocTitle=tocTitle,AnchorTitle=anchorTitle,Level=level,Offset=offset,Children=new List<SourceOutlineNode>(),Expanded=true};SourceOutlineNode parent=null;
+    static void AddOutlineNode(List<SourceOutlineNode> roots,SourceOutlineNode[] parents,SourceOutlineNode node){
+        int level=node.Level;node.Children=new List<SourceOutlineNode>();node.Expanded=true;SourceOutlineNode parent=null;
         for(int i=level-2;i>=0;i--)if(parents[i]!=null){parent=parents[i];break;}if(parent==null)roots.Add(node);else parent.Children.Add(node);parents[level-1]=node;for(int i=level;i<parents.Length;i++)parents[i]=null;
     }
     static List<SourceOutlineNode> ScanSourceOutline(ITextSource snapshot,CancellationToken cancellation){
@@ -314,10 +453,13 @@ public partial class MainWindow {
         int tocCount=0;
         foreach(var heading in headings){
             cancellation.ThrowIfCancellationRequested();
-            string title=OutlineLabel(heading.Title,references);
+            string raw=heading.Title;
+            string title=OutlineLabel(raw,references);
             if(!String.IsNullOrWhiteSpace(title)){
-                string tocTitle=tocCount++<200?TocLabel(heading.Title,references):null;
-                AddOutlineNode(roots,parents,heading.Offset,title,tocTitle,AnchorLabel(heading.Title),heading.Level);
+                heading.Title=title;
+                heading.TocTitle=tocCount++<200?TocLabel(raw,references):null;
+                heading.AnchorTitle=AnchorLabel(raw);
+                AddOutlineNode(roots,parents,heading);
             }
         }
         AssignOutlineKeys(roots,String.Empty,cancellation);
@@ -327,9 +469,9 @@ public partial class MainWindow {
         var counts=new Dictionary<string,int>(StringComparer.Ordinal);
         foreach(var node in nodes){
             cancellation.ThrowIfCancellationRequested();
-            string siblingKey=node.Level+":"+node.Title;
-            int ordinal;counts.TryGetValue(siblingKey,out ordinal);counts[siblingKey]=ordinal+1;
-            node.Key=parentKey+node.Level+":"+node.Title.Length+":"+node.Title+":"+ordinal+";";
+            string stem=String.Concat(node.Level.ToString(),":",node.Title.Length.ToString(),":",node.Title,":");
+            int ordinal;counts.TryGetValue(stem,out ordinal);counts[stem]=ordinal+1;
+            node.Key=String.Concat(parentKey,stem,ordinal.ToString(),";");
             if(node.Children.Count>0)AssignOutlineKeys(node.Children,node.Key,cancellation);
         }
     }
@@ -448,6 +590,7 @@ public partial class MainWindow {
             ClearOutlineItems();outline.ItemTemplate=template;outline.ItemContainerStyle=style;displayedOutlineDocument=sourceOutlineDocument;displayedOutlineVersion=sourceOutlineVersion;outline.ItemsSource=nodes;ApplyOutlineState(state);
             PublishOutlineCurrentIndex();
             PublishOutlineHeadings(nodes,sourceOutlineDocument,sourceOutlineVersion);
+            PublishOutlineModel(nodes,sourceOutlineDocument,sourceOutlineVersion);
     }
     internal sealed class OutlineStateAnchor {
         readonly TextAnchor start,end;
@@ -557,6 +700,7 @@ public partial class MainWindow {
             PublishOutlineCurrentIndex();
         }
         PublishOutlineHeadings(nodes,document,version);
+        PublishOutlineModel(nodes,document,version);
         ApplyOutlineState(state);
     }
     bool SmallOutlineRowsMatch(ItemCollection rows,List<SourceOutlineNode> nodes,ref int index){

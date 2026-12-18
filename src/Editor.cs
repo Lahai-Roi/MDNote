@@ -24,6 +24,7 @@ public partial class MainWindow : Window {
     readonly Button boldButton=new Button(),italicButton=new Button(),strikeButton=new Button(),underlineButton=new Button();
     readonly Button newlineToggle=new Button();
     readonly Run statusLead=new Run(),statusCaret=new Run(),statusCount=new Run(),statusEncoding=new Run();
+    readonly Span statusStats=new Span();
     Button quickNew,quickOpen,quickPin;MenuItem underlineMenuItem;
     System.Windows.Shapes.Path quickPinBody;
     readonly WrapPanel formatBar=new WrapPanel();
@@ -37,7 +38,7 @@ public partial class MainWindow : Window {
     string path="",saved="",sizeText="";
     bool editing,loading,dark,wordWrap=true,updatingTools;
     MenuItem gpuToggle;
-    bool continueSession;MenuItem continueSessionToggle;
+    bool continueSession;MenuItem continueSessionToggle;bool rememberFilePosition;MenuItem rememberFilePositionToggle;
     readonly System.Runtime.CompilerServices.ConditionalWeakTable<DocumentTab,List<string>> pastedImages=new System.Runtime.CompilerServices.ConditionalWeakTable<DocumentTab,List<string>>();
     double fontSize=16;
     string family=ViewPreferences.DefaultFamily(null);
@@ -75,7 +76,7 @@ public partial class MainWindow : Window {
         };
         // WPF can complete a basic-view TSF composition while opening the menu, sending the first item click to the document.
         menu.PreviewMouseMove+=delegate(object sender,System.Windows.Input.MouseEventArgs args){CommitCompositionForMenu("menu hover");};
-        var file=AddMenu(menu,"파일(_F)");var continueItem=continueSessionToggle=new MenuItem {Header="이전 세션 계속하기",IsCheckable=true,IsChecked=continueSession};continueItem.Click+=delegate{SetContinueSession(continueItem.IsChecked);};file.Items.Add(continueItem);file.Items.Add(new Separator());Item(file,"새로 만들기","file.new",NewFile);Item(file,"열기…","file.open",delegate{RunAfterCompositionOrNow(OpenDialog);});Item(file,T("저장"),"file.save",delegate{SaveFromUi(false);});Item(file,"다른 이름으로 저장…","file.saveAs",delegate{SaveFromUi(true);});file.Items.Add(new Separator());Item(file,"인쇄…","file.print",Print);file.Items.Add(new Separator());Item(file,"끝내기","file.exit",Close);
+        var file=AddMenu(menu,"파일(_F)");var continueItem=continueSessionToggle=new MenuItem {Header="이전 세션 계속하기",IsCheckable=true,IsChecked=continueSession};continueItem.Click+=delegate{SetContinueSession(continueItem.IsChecked);};file.Items.Add(continueItem);var positionItem=rememberFilePositionToggle=new MenuItem {Header="파일별 마지막 위치 이어하기",IsCheckable=true,IsChecked=rememberFilePosition};positionItem.Click+=delegate{SetRememberFilePosition(positionItem.IsChecked);};file.Items.Add(positionItem);file.Items.Add(new Separator());Item(file,"새로 만들기","file.new",NewFile);Item(file,"열기…","file.open",delegate{RunAfterCompositionOrNow(OpenDialog);});Item(file,T("저장"),"file.save",delegate{SaveFromUi(false);});Item(file,"다른 이름으로 저장…","file.saveAs",delegate{SaveFromUi(true);});file.Items.Add(new Separator());Item(file,"인쇄…","file.print",Print);file.Items.Add(new Separator());Item(file,"끝내기","file.exit",Close);
         var edit=AddMenu(menu,"편집(_E)");Item(edit,"수정 시작/종료","edit.toggleEdit",Toggle);edit.Items.Add(new Separator());Item(edit,"실행 취소","edit.undo",Undo);Item(edit,"다시 실행","edit.redo",Redo);edit.Items.Add(new Separator());Item(edit,"모두 선택","edit.selectAll",delegate{if(source!=null)source.SelectAll();});Item(edit,"복사","edit.copy",delegate{if(source!=null)source.Copy();});Item(edit,"서식 없이 복사","edit.copyPlain",delegate{CopyReadable();});Item(edit,"잘라내기","edit.cut",CutFromMenu);Item(edit,"붙여넣기","edit.paste",delegate{PasteClipboard(false);});Item(edit,"서식 없이 붙여넣기","edit.pastePlain",delegate{PasteClipboard(true);});Item(edit,"이미지 삽입…","format.image",delegate{RunAfterCompositionOrNow(InsertImage);});edit.Items.Add(new Separator());Item(edit,"찾기…","edit.find",delegate{ToggleSearch(false);});Item(edit,"바꾸기…","edit.replace",delegate{ToggleSearch(true);});Item(edit,"줄 번호로 이동…","edit.goToLine",delegate{RunAfterCompositionOrNow(ShowGoToLine);});
         var view=AddMenu(menu,"보기(_V)");
         var wrap=wrapToggle=new MenuItem {Header="자동 줄바꿈",IsCheckable=true,IsChecked=true};wrap.Click+=delegate{SetWrap(wrap.IsChecked);};view.Items.Add(wrap);
@@ -97,7 +98,7 @@ public partial class MainWindow : Window {
         area.SetResourceReference(Grid.BackgroundProperty,"Canvas");root.Children.Add(new AdornerDecorator {Child=area,UseLayoutRounding=true,SnapsToDevicePixels=true});
         SetupSurfaces();surfacesReady=true;SetupInteractionLayout();SetupRecovery(file);SetupAutoUpdateCheck();
         ExecutedRoutedEventHandler previewExecuted=delegate(object sender,ExecutedRoutedEventArgs args){if(source!=null&&source.IsKeyboardFocusWithin&&(args.Command==ApplicationCommands.Undo||args.Command==ApplicationCommands.Redo)){RestoreEditorHistory(args.Command==ApplicationCommands.Redo);args.Handled=true;}else if(source!=null&&(Object.ReferenceEquals(args.Source,source.TextArea)||source.IsKeyboardFocusWithin)&&(args.Command==EditingCommands.MoveDownByPage||args.Command==EditingCommands.MoveUpByPage)){QueueCaretRowVisible();}};CanExecuteRoutedEventHandler previewCanExecute=delegate(object sender,CanExecuteRoutedEventArgs args){if(source!=null&&source.IsKeyboardFocusWithin&&(args.Command==ApplicationCommands.Undo||args.Command==ApplicationCommands.Redo)){args.CanExecute=editing&&(args.Command==ApplicationCommands.Undo?History.CanUndo:History.CanRedo);args.Handled=true;}};CommandManager.AddPreviewExecutedHandler(this,previewExecuted);CommandManager.AddPreviewCanExecuteHandler(this,previewCanExecute);Closed+=delegate{CommandManager.RemovePreviewExecutedHandler(this,previewExecuted);CommandManager.RemovePreviewCanExecuteHandler(this,previewCanExecute);};PreviewMouseDown+=PreviewCommitComposition;PreviewKeyDown+=Keys;PreviewKeyDown+=MenuKeyCommitComposition;PreviewMouseWheel+=delegate(object s,MouseWheelEventArgs e){if((Keyboard.Modifiers&ModifierKeys.Control)!=0){Zoom(e.Delta>0?1:-1);e.Handled=true;}};
-        SetupCompositionDeactivation();StateChanged+=delegate{if(WindowState!=WindowState.Minimized){if(!readingImmersion&&!changingImmersionBounds)lastRestorableState=WindowState;}else CommitCompositionBeforeDeactivation();};Deactivated+=delegate{CommitCompositionBeforeDeactivation();CloseRibbonPopups();};SizeChanged+=delegate{CloseRibbonPopups();ApplyPageInsets();ApplyOutlinePanelWidth();};LocationChanged+=delegate{CloseRibbonPopups();};ribbonHost.IsVisibleChanged+=delegate(object ribbonSender,System.Windows.DependencyPropertyChangedEventArgs ribbonArgs){if(!(bool)ribbonArgs.NewValue)CloseRibbonPopups();};Closing+=OnWindowClosing;SetupSaveDialogActivation();SetupMinimizedClosePriority();AllowDrop=true;
+        SetupCompositionDeactivation();StateChanged+=delegate{if(WindowState!=WindowState.Minimized){if(!readingImmersion&&!changingImmersionBounds)lastRestorableState=WindowState;}else CommitCompositionBeforeDeactivation();};Deactivated+=delegate{CommitCompositionBeforeDeactivation();CloseRibbonPopups();};SizeChanged+=delegate{CloseRibbonPopups();ApplyPageInsets();ApplyOutlinePanelWidth();};LocationChanged+=delegate{CloseRibbonPopups();};ribbonHost.IsVisibleChanged+=delegate(object ribbonSender,System.Windows.DependencyPropertyChangedEventArgs ribbonArgs){if(!(bool)ribbonArgs.NewValue)CloseRibbonPopups();};Closing+=OnWindowClosing;Closing+=OnFilePositionClosing;SetupSaveDialogActivation();SetupMinimizedClosePriority();AllowDrop=true;
         PreviewDragOver+=delegate(object s,DragEventArgs e){bool fileDrop;try{fileDrop=e.Data.GetDataPresent(DataFormats.FileDrop);}catch(Exception){fileDrop=false;}if(fileDrop){e.Effects=DragDropEffects.Copy;e.Handled=true;}};
         Drop+=delegate(object s,DragEventArgs e){
             if(source!=null)source.NoteInactiveImeFocus();
@@ -235,7 +236,7 @@ public partial class MainWindow : Window {
         if(applyingLoadedFile)MeasureFileOpen("render-start");FlushDocumentChanges();loading=true;try{
             source.TableRectangleGuard=!PlainText;source.FontSize=fontSize;source.Foreground=customColor.HasValue?FrozenBrush(customColor.Value):Foreground;source.FontFamily=new FontFamily(family);ApplySourceLines();if(replaceText||sourceMirrorOutdated||source.Document==null||(!sourceSnapshotDirty&&!bufferTextElided&&source.Document.TextLength!=text.Length))source.Text=text;sourceMirrorOutdated=false;if(applyingLoadedFile)MeasureFileOpen("render-source-done");
             ApplySourceLines();ApplyWrapSurfaceFlags();ApplyPageInsets();
-        }finally{loading=false;}UpdateLivePreview();UpdateTitle();UpdateTools();RefreshOutline();SavePreferences();if(applyingLoadedFile)MeasureFileOpen("render-done");
+        }finally{loading=false;}UpdateLivePreview();UpdateTitle();UpdateTools();RefreshOutline();if(outlinePanelOpen){SyncOutlineTabFont();SyncSidebarSearchSlot();}SavePreferences();if(applyingLoadedFile)MeasureFileOpen("render-done");
     }
     void UpdateTitle(){UpdateUndoRedoTools();Title=(HasUnsavedChanges?"* ":"")+(path==""?(activeDocument!=null&&activeDocument.RecoveryName!=null?activeDocument.RecoveryName:T("새 문서")):System.IO.Path.GetFileName(path))+" — MDNote";UpdateStatusText();RefreshSearch();RefreshTabCaption();FolderTabPathChanged();}
     WeakReference frontMatterCacheDoc;int frontMatterCacheOffset,frontMatterCacheWatchEnd=-1;
@@ -269,8 +270,10 @@ public partial class MainWindow : Window {
         newlineToggle.Focusable=false;newlineToggle.Padding=new Thickness(5,0,5,0);newlineToggle.VerticalAlignment=VerticalAlignment.Center;
         newlineToggle.ToolTip=T("줄바꿈 형식 전환");newlineToggle.Click+=delegate{ToggleDocumentNewline();};
         DockPanel.SetDock(newlineToggle,Dock.Right);row.Children.Insert(row.Children.IndexOf(status),newlineToggle);
-        status.Inlines.Add(statusLead);status.Inlines.Add(statusCaret);status.Inlines.Add(statusCount);status.Inlines.Add(statusEncoding);
-        statusCount.ToolTip=new ToolTip();statusCount.ToolTipOpening+=OpenDocumentStats;
+        statusStats.Inlines.Add(statusCaret);statusStats.Inlines.Add(statusCount);
+        status.Inlines.Add(statusLead);status.Inlines.Add(statusStats);status.Inlines.Add(statusEncoding);
+        statusStats.ToolTip=new ToolTip();statusStats.ToolTipOpening+=OpenDocumentStats;
+        ToolTipService.SetInitialShowDelay(statusStats,250);ToolTipService.SetBetweenShowDelay(statusStats,0);
         UpdateStatusText();
     }
     void OpenDocumentStats(object sender,ToolTipEventArgs e){
@@ -278,8 +281,12 @@ public partial class MainWindow : Window {
         int offset=PlainText?0:Math.Min(doc.TextLength,StatusFrontMatterLength(doc.TextLength));
         int frontLines=offset==0?0:doc.GetLineByOffset(offset).LineNumber-1;
         if(offset>0&&offset==doc.TextLength)frontLines=doc.LineCount;
-        var stats=DocumentStats.Compute(doc,offset,frontLines,DocumentStats.MaxChars);
-        ((ToolTip)statusCount.ToolTip).Content=String.Format(T("공백 제외 글자 수: {0:N0}\n단어 수: {1:N0}\n줄 수: {2:N0}"),stats.NonWhitespaceChars,stats.Words,stats.Lines)+(stats.Truncated?"\n"+T("글자 수와 단어 수는 본문 앞 200만 자 기준") : "");
+        var stats=DocumentStats.Compute(doc,offset,frontLines,DocumentStats.MaxChars,!PlainText);
+        string content=String.Format(T("공백 제외 글자 수: {0:N0}\n단어 수: {1:N0}\n줄 수: {2:N0}"),stats.NonWhitespaceChars,stats.Words,stats.Lines);
+        bool hasChecklist=!PlainText&&stats.ChecklistTotal>0;
+        if(hasChecklist)content+="\n"+String.Format(T("체크리스트: {0:N0}/{1:N0} ({2}%)"),stats.ChecklistDone,stats.ChecklistTotal,stats.ChecklistPercent);
+        if(stats.Truncated)content+="\n"+T(hasChecklist?"글자 수·단어 수·체크리스트는 본문 앞 200만 자 기준":"글자 수와 단어 수는 본문 앞 200만 자 기준");
+        ((ToolTip)statusStats.ToolTip).Content=content;
     }
     void UpdateStatusText(){
         int documentLength=source!=null&&source.Document!=null?source.Document.TextLength:text.Length;
@@ -803,6 +810,8 @@ public partial class MainWindow : Window {
 #if PROBES
     internal static MessageBoxResult? ConflictAnswer;
     internal static Func<string,string> SaveTargetPicker;
+    internal static NativeSaveDialog.HtmlExportMode SaveTargetHtmlMode;
+    internal int LastHtmlExportSkipped;
     internal static Func<DiskFile.Target,string,bool> SaveDestinationConsent;
     internal static Action<string> SaveTargetInUseNotice;
     internal static bool ConflictRetrySawBusy;
@@ -914,6 +923,7 @@ public partial class MainWindow : Window {
         DiskFile.Target retryTarget;
         try{
             Encoding encoding=documentEncoding;
+            var htmlMode=NativeSaveDialog.HtmlExportMode.None;
             bool exportHtml=false,destinationConsent=false;
             string destPath=null,destVersion=null;
             DiskFile.Target resolvedTarget=null;
@@ -928,13 +938,15 @@ public partial class MainWindow : Window {
                     string picked=RunModalDialog(delegate{return picker(name);});
                     if(picked==null)return CancelSaveAttempt();
                     target=picked;
-                    exportHtml=IsHtmlFileName(picked);
+                    htmlMode=SaveTargetHtmlMode!=NativeSaveDialog.HtmlExportMode.None?SaveTargetHtmlMode:(IsHtmlFileName(picked)?NativeSaveDialog.HtmlExportMode.Linked:NativeSaveDialog.HtmlExportMode.None);
+                    exportHtml=htmlMode!=NativeSaveDialog.HtmlExportMode.None;
                 }else
 #endif
                 {
-                    var selected=RunModalDialog(delegate{return NativeSaveDialog.Show(new System.Windows.Interop.WindowInteropHelper(this).Handle,name,PlainText,T("현재 인코딩 유지")+" ("+EncodingCaption(encoding)+")",T("인코딩:"),T("텍스트 (*.txt)"),T("모든 파일"),T("HTML 파일 (*.html)"));});
+                    var selected=RunModalDialog(delegate{return NativeSaveDialog.Show(new System.Windows.Interop.WindowInteropHelper(this).Handle,name,PlainText,T("현재 인코딩 유지")+" ("+EncodingCaption(encoding)+")",T("인코딩:"),T("텍스트 (*.txt)"),T("모든 파일"),T("HTML 파일 (*.html)"),T("HTML 파일 (이미지 포함) (*.html)"));});
                     if(selected==null)return CancelSaveAttempt();
                     target=selected.Path;
+                    htmlMode=selected.HtmlMode;
                     exportHtml=selected.Html;
                     if(!exportHtml&&selected.Encoding!=NativeSaveDialog.KeepEncoding)encoding=StrictEncoding(selected.Encoding);
                 }
@@ -959,7 +971,7 @@ public partial class MainWindow : Window {
                     EnsureSaveTargetAvailable(resolvedTarget,true);
                     writeStarted=true;
                     using(var reservation=ReserveSaveTarget(resolvedTarget))
-                        await ExportHtmlToAsync(reservation.Target,destVersion);
+                        await ExportHtmlToAsync(reservation.Target,destVersion,htmlMode==NativeSaveDialog.HtmlExportMode.Embedded);
                     return CancelSaveAttempt();
                 }
             }
@@ -1095,6 +1107,7 @@ public partial class MainWindow : Window {
             ModifierKeys modifiers=CommandModifiers();
             if(modifiers==ModifierKeys.None&&TryNavigateToolbar(e.Key)){e.Handled=true;return;}
             if(e.Key==Key.Escape){
+                if(SidebarSearchOwnsEscape())return;
                 if(CompositionOwnsEscape(e.Key))return;
                 if(searchHost.Visibility==Visibility.Visible){if(SearchBarEscape())e.Handled=true;}
                 else if(modifiers==ModifierKeys.None&&ReadingImmersionEscape())e.Handled=true;

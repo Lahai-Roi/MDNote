@@ -78,6 +78,10 @@ internal static class SavedStateProbe {
             Step("session-path-ownership");CaseSessionPathOwnership(outRoot);
             Step("restored-session-cleanup");CaseRestoredSessionCleanup(outRoot);
             Step("second-save-prompt");CaseSecondSavePrompt();
+            Step("f3-file-positions");CaseF3FilePositions(outRoot);
+            Step("f3-position-lifecycle");CaseF3PositionLifecycle(outRoot);
+            Step("a2-a6-shortcut-lru");CaseA2A6ShortcutAndLruTouch(outRoot);
+            Step("window-placement-last-interacted");CaseWindowPlacementLastInteracted();
             Step("done");
         }catch(Exception ex){
             failed++;
@@ -1750,6 +1754,348 @@ internal static class SavedStateProbe {
         }
     }
 
+    static void WaitFileOpenIdle(MainWindow window){
+        var watch=System.Diagnostics.Stopwatch.StartNew();
+        LongLineBench.Idle();
+        while((window.fileOpenRunning||window.fileOpenQueue.Count>0)&&watch.ElapsedMilliseconds<5000){LongLineBench.Idle();System.Threading.Thread.Sleep(10);}
+        LongLineBench.Idle();
+    }
+
+    static FilePositionEntry F3Entry(string path,int line,long ticks){return new FilePositionEntry {Path=FilePositionStore.Normalize(path),Line=line,Column=1,TopLine=line,UpdatedTicks=ticks};}
+
+    static FilePositionEntry F3Disk(string store,string path){bool io;FilePositionEntry found;return FilePositionStore.Read(store,out io).TryGetValue(FilePositionStore.Normalize(path),out found)?found:null;}
+
+    static int F3CaretLine(MainWindow window){return window.source.Document.GetLineByOffset(window.source.CaretIndex).LineNumber;}
+
+    static void CaseF3FilePositions(string outRoot){
+        string dir=Path.Combine(outRoot,"case-f3-"+DateTime.Now.Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        Directory.CreateDirectory(dir);
+        var utf8=new UTF8Encoding(false);
+        string settings=Path.Combine(dir,"settings.xml");
+        var on=new ViewPreferences {RememberFilePosition=true,RecentOff=true};
+        ViewPreferences.Save(settings,on.Serialize());
+        var loadedPrefs=ViewPreferences.Load(settings);
+        Assert("f3.settingsRoundTrip",loadedPrefs.RememberFilePosition&&loadedPrefs.RecentOff&&loadedPrefs.Copy().RememberFilePosition&&on.Serialize().IndexOf("rememberFilePosition=\"true\"",StringComparison.Ordinal)>=0&&new ViewPreferences().Serialize().IndexOf("rememberFilePosition",StringComparison.Ordinal)<0,
+            "loaded="+loadedPrefs.RememberFilePosition+" recentOff="+loadedPrefs.RecentOff);
+        var mergedMine=ViewPreferences.MergePreferences(new ViewPreferences {RememberFilePosition=true},new ViewPreferences(),new ViewPreferences());
+        var mergedDisk=ViewPreferences.MergePreferences(new ViewPreferences(),new ViewPreferences(),new ViewPreferences {RememberFilePosition=true});
+        Assert("f3.settingsMerge",mergedMine.RememberFilePosition&&mergedDisk.RememberFilePosition,"mine="+mergedMine.RememberFilePosition+" disk="+mergedDisk.RememberFilePosition);
+
+        string oldStore=FilePositionStore.TestFilePositionsPath;
+        MainWindow host=null,host2=null,hostOff=null;
+        try{
+            string store=Path.Combine(dir,"book.xml");
+            FilePositionStore.TestFilePositionsPath=store;
+            var lru=new FilePositionBook();
+            for(int i=0;i<205;i++)lru.Note(F3Entry(Path.Combine(dir,"lru"+i+".md"),i+1,1000+i));
+            bool lruFlushed=lru.Flush();
+            bool io;var lruDisk=FilePositionStore.Read(store,out io);
+            Assert("f3.lruCap200",lruFlushed&&lruDisk.Count==200&&F3Disk(store,Path.Combine(dir,"lru204.md"))!=null&&F3Disk(store,Path.Combine(dir,"lru5.md"))!=null&&F3Disk(store,Path.Combine(dir,"lru0.md"))==null&&F3Disk(store,Path.Combine(dir,"lru4.md"))==null,
+                "count="+lruDisk.Count);
+
+            string xPath=Path.Combine(dir,"x.md"),yPath=Path.Combine(dir,"y.md");
+            var bookA=new FilePositionBook();var bookB=new FilePositionBook();
+            bookA.Note(F3Entry(xPath,40,2000000));bookA.Flush();
+            bookB.Note(F3Entry(xPath,3,1500000));bookB.Note(F3Entry(yPath,9,1500000));bookB.Flush();
+            var mx=F3Disk(store,xPath);var my=F3Disk(store,yPath);
+            Assert("f3.idleWindowKeepsNewerEntry",mx!=null&&mx.Line==40&&my!=null&&my.Line==9&&bookB.DirtyCount==0,"x="+(mx==null?"-":mx.Line.ToString())+" y="+(my==null?"-":my.Line.ToString()));
+            bookB.Note(F3Entry(xPath,77,3000000));bookB.Flush();
+            mx=F3Disk(store,xPath);
+            Assert("f3.newerDirtyEntryWins",mx!=null&&mx.Line==77,"x="+(mx==null?"-":mx.Line.ToString()));
+
+            string badStore=Path.Combine(dir,"bad.xml");
+            FilePositionStore.TestFilePositionsPath=badStore;
+            File.WriteAllText(badStore,"<MDNotePositions><File path=\"x\"",utf8);
+            bool badIo;int truncated=FilePositionStore.Read(badStore,out badIo).Count;
+            File.WriteAllText(badStore,"<!DOCTYPE MDNotePositions [<!ENTITY e \"x\">]><MDNotePositions/>",utf8);
+            int dtd=FilePositionStore.Read(badStore,out badIo).Count;
+            File.WriteAllText(badStore,"<MDNotePositions>"+new string(' ',600*1024)+"</MDNotePositions>",utf8);
+            int oversized=FilePositionStore.Read(badStore,out badIo).Count;
+            var heal=new FilePositionBook();heal.Note(F3Entry(xPath,5,5000000));
+            bool healed=heal.Flush()&&F3Disk(badStore,xPath)!=null;
+            Assert("f3.malformedStoreRejectedAndRewritten",truncated==0&&dtd==0&&oversized==0&&!badIo&&healed,"truncated="+truncated+" dtd="+dtd+" oversized="+oversized+" healed="+healed);
+
+            var text=new ICSharpCode.AvalonEdit.Document.TextDocument("a\U0001F600b\nxyz");
+            int mid=MainWindow.ClampFilePositionOffset(text,1,2),after=MainWindow.ClampFilePositionOffset(text,1,3),past=MainWindow.ClampFilePositionOffset(text,99,99);
+            Assert("f3.surrogateAndRangeClamp",mid==1&&after==3&&past==text.TextLength,"mid="+mid+" after="+after+" past="+past);
+
+            string storeW=Path.Combine(dir,"window.xml");
+            FilePositionStore.TestFilePositionsPath=storeW;
+            var body=new StringBuilder();
+            for(int i=1;i<=400;i++)body.Append("line ").Append(i).Append(" some body text for scrolling\n");
+            string fileA=Path.Combine(dir,"doc-a.md"),fileB=Path.Combine(dir,"doc-b.md"),fileD=Path.Combine(dir,"doc-d.md");
+            File.WriteAllText(fileA,body.ToString(),utf8);File.WriteAllText(fileB,body.ToString(),utf8);File.WriteAllText(fileD,body.ToString(),utf8);
+            ViewPreferences.Save(settings,new ViewPreferences {HideMarkers=true,AlwaysEditing=true,RememberFilePosition=true,RecentOff=true,Language="ko"}.Serialize());
+            TestPreferencesPath=settings;
+            host=new MainWindow {ShowInTaskbar=false,ShowActivated=false,Width=900,Height=700,Left=-20000,Top=-20000};
+            host.Show();LongLineBench.Idle();host.recoveryTimer.Stop();
+            bool menuOn=host.rememberFilePosition&&host.rememberFilePositionToggle!=null&&host.rememberFilePositionToggle.IsChecked==true;
+            host.EnqueueFileOperation(new FileOperation {Name=fileA});WaitFileOpenIdle(host);
+            bool freshNoEntry=host.path==Path.GetFullPath(fileA)&&host.source.CaretIndex==0&&!host.activeDocument.PositionPending;
+            Assert("f3.menuLoadedAndNoEntryNoMove",menuOn&&freshNoEntry,"menu="+menuOn+" caret="+host.source.CaretIndex);
+            host.source.Select(host.source.Document.GetLineByNumber(300).Offset+5,0);host.source.ScrollToLine(300);LongLineBench.Idle();
+            double recordedTop=host.source.VerticalOffset;
+            host.EnqueueFileOperation(new FileOperation {Name=fileB});WaitFileOpenIdle(host);
+            host.FlushFilePositions();
+            var diskA=F3Disk(storeW,fileA);
+            Assert("f3.captureOnTabSwitch",host.documents.Count==2&&diskA!=null&&diskA.Line==300&&diskA.Column==5&&diskA.TopLine>1&&recordedTop>0,
+                "tabs="+host.documents.Count+" line="+(diskA==null?"-":diskA.Line.ToString())+" col="+(diskA==null?"-":diskA.Column.ToString())+" top="+recordedTop);
+            SafeClose(host);host=null;
+
+            host2=new MainWindow {ShowInTaskbar=false,ShowActivated=false,Width=900,Height=700,Left=-20000,Top=-20000};
+            host2.Show();LongLineBench.Idle();host2.recoveryTimer.Stop();
+            host2.EnqueueFileOperation(new FileOperation {Name=fileA});WaitFileOpenIdle(host2);
+            int caret2=host2.source.CaretIndex;
+            Assert("f3.freshDiskOpenRestoresCaretAndScroll",F3CaretLine(host2)==300&&caret2-host2.source.Document.GetLineByOffset(caret2).Offset==5&&host2.source.VerticalOffset>0&&Math.Abs(host2.source.VerticalOffset-recordedTop)<100,
+                "line="+F3CaretLine(host2)+" top="+host2.source.VerticalOffset+" expectedTop="+recordedTop);
+
+            var seed=new FilePositionBook();seed.Note(F3Entry(fileD,200,DateTime.UtcNow.Ticks));seed.Flush();
+            host2.LoadFile(fileD);LongLineBench.Idle();
+            var tabD=host2.activeDocument;var docD=host2.source.Document;object versionD=docD.Version;
+            bool syncOpenKeepsHome=host2.source.CaretIndex==0;
+            host2.source.Select(5,0);
+            bool movedSkips=!host2.TryRestoreFilePosition(tabD,fileD,docD,versionD)&&host2.source.CaretIndex==5;
+            host2.source.Select(0,0);host2.source.ScrollToHome();LongLineBench.Idle();
+            tabD.PositionPending=true;
+            bool restored=host2.TryRestoreFilePosition(tabD,fileD,docD,versionD)&&F3CaretLine(host2)==200&&!tabD.PositionPending;
+            Assert("f3.restoreGuardSkipsAfterUserMove",syncOpenKeepsHome&&movedSkips&&restored,"sync="+syncOpenKeepsHome+" moved="+movedSkips+" restored="+restored);
+            host2.source.Select(9,0);
+            var tabA=host2.documents[0];
+            host2.switchingTabs=true;host2.documentTabs.SelectedItem=tabA.Item;host2.switchingTabs=false;host2.SwitchTab(tabA);LongLineBench.Idle();
+            host2.switchingTabs=true;host2.documentTabs.SelectedItem=tabD.Item;host2.switchingTabs=false;host2.SwitchTab(tabD);LongLineBench.Idle();
+            Assert("f3.tabSwitchDoesNotRestore",Object.ReferenceEquals(host2.activeDocument,tabD)&&host2.source.CaretIndex==9,"caret="+host2.source.CaretIndex);
+            host2.source.Select(0,0);docD.Insert(0,"x");tabD.PositionPending=true;
+            bool editedSkips=!host2.TryRestoreFilePosition(tabD,fileD,docD,versionD);
+            Assert("f3.restoreGuardSkipsAfterEdit",editedSkips&&!tabD.PositionPending,"skips="+editedSkips);
+            string fileH=Path.Combine(dir,"doc-heading.md");
+            var headingBody=new StringBuilder("# 제목 첫 줄\n\n");for(int i=1;i<=300;i++)headingBody.Append("## 섹션 ").Append(i).Append(" 본문 내용입니다.\n");
+            File.WriteAllText(fileH,headingBody.ToString(),utf8);
+            var seedH=new FilePositionBook();seedH.Note(F3Entry(fileH,180,DateTime.UtcNow.Ticks));seedH.Flush();
+            host2.LoadFile(fileH);LongLineBench.Idle();
+            var tabH=host2.activeDocument;var docH=host2.source.Document;object versionH=docH.Version;
+            var validatedH=host2.source.TextArea.Caret.Position;
+            int homeAfterHide=host2.source.CaretIndex;
+            tabH.PositionPending=true;
+            bool headingRestored=host2.TryRestoreFilePosition(tabH,fileH,docH,versionH)&&F3CaretLine(host2)==180&&!tabH.PositionPending;
+            Assert("f3.headingPrefixHomeCaretStillRestores",homeAfterHide==2&&validatedH.Line==1&&headingRestored,"home="+homeAfterHide+" line="+F3CaretLine(host2)+" restored="+headingRestored);
+
+            host2.SetRememberFilePosition(false);
+            bool offSaved=!ViewPreferences.Load(settings).RememberFilePosition&&host2.rememberFilePositionToggle.IsChecked==false;
+            host2.SetRememberFilePosition(true);
+            Assert("f3.toggleSavesSetting",offSaved&&ViewPreferences.Load(settings).RememberFilePosition,"offSaved="+offSaved);
+            SafeClose(host2);host2=null;
+
+            string storeOff=Path.Combine(dir,"disabled.xml");
+            File.WriteAllText(storeOff,"<MDNotePositions/>",utf8);
+            string offBefore=File.ReadAllText(storeOff);DateTime offStamp=File.GetLastWriteTimeUtc(storeOff);
+            FilePositionStore.TestFilePositionsPath=storeOff;
+            ViewPreferences.Save(settings,new ViewPreferences {HideMarkers=true,AlwaysEditing=true,RememberFilePosition=false,Language="ko"}.Serialize());
+            hostOff=new MainWindow {ShowInTaskbar=false,ShowActivated=false,Width=900,Height=700,Left=-20000,Top=-20000};
+            hostOff.Show();LongLineBench.Idle();hostOff.recoveryTimer.Stop();
+            hostOff.EnqueueFileOperation(new FileOperation {Name=fileA});WaitFileOpenIdle(hostOff);
+            hostOff.source.Select(hostOff.source.Document.GetLineByNumber(120).Offset,0);
+            hostOff.EnqueueFileOperation(new FileOperation {Name=fileB});WaitFileOpenIdle(hostOff);
+            hostOff.CaptureCurrentFilePosition();bool offFlush=hostOff.FlushFilePositions();
+            bool offDisabled=!hostOff.rememberFilePosition&&!offFlush;
+            SafeClose(hostOff);hostOff=null;
+            Assert("f3.disabledNoStoreIo",offDisabled&&File.ReadAllText(storeOff)==offBefore&&File.GetLastWriteTimeUtc(storeOff)==offStamp,"disabled="+offDisabled);
+        }finally{
+            TestPreferencesPath=null;
+            FilePositionStore.TestFilePositionsPath=oldStore;
+            SafeClose(hostOff);SafeClose(host2);SafeClose(host);
+        }
+    }
+
+    static MainWindow F3Window(){
+        var window=new MainWindow {ShowInTaskbar=false,ShowActivated=false,Width=900,Height=700,Left=-20000,Top=-20000};
+        window.Show();LongLineBench.Idle();window.recoveryTimer.Stop();
+        return window;
+    }
+
+    static void F3Seed(string path,int line,int top){var seed=new FilePositionBook();seed.Note(new FilePositionEntry {Path=FilePositionStore.Normalize(path),Line=line,Column=0,TopLine=top,UpdatedTicks=DateTime.UtcNow.Ticks});seed.Flush();}
+
+    static void F3Switch(MainWindow window,DocumentTab tab){window.switchingTabs=true;window.documentTabs.SelectedItem=tab.Item;window.switchingTabs=false;window.SwitchTab(tab);LongLineBench.Idle();}
+
+    static RecoveryRecord F3SessionRecord(string path,int line,bool active){
+        var record=new RecoveryRecord {Name=Path.GetFileName(path),OriginalPath=path,PlainText=false,CodePage=65001,Bom=false,Newline="\n",Clean=true,Active=active};
+        ReadSessionFile(record,null);
+        record.Fingerprint=record.LoadFingerprint;
+        record.Caret=new ICSharpCode.AvalonEdit.Document.TextDocument(record.LoadedText??"").GetLineByNumber(line).Offset;
+        return record;
+    }
+
+    static string F3Line(FilePositionEntry entry){return entry==null?"-":entry.Line+":"+entry.Column+" top="+entry.TopLine;}
+
+    static void CaseF3PositionLifecycle(string outRoot){
+        string dir=Path.Combine(outRoot,"case-f3-life-"+DateTime.Now.Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        Directory.CreateDirectory(dir);
+        var utf8=new UTF8Encoding(false);
+        string settings=Path.Combine(dir,"settings.xml"),store=Path.Combine(dir,"positions.xml");
+        var body=new StringBuilder();
+        for(int i=1;i<=400;i++)body.Append("line ").Append(i).Append(" some body text for scrolling\n");
+        Func<string,string> make=delegate(string name){string file=Path.GetFullPath(Path.Combine(dir,name));File.WriteAllText(file,body.ToString(),utf8);return file;};
+        string fileA=make("close-a.md"),fileB=make("close-b.md"),fileS1=make("session-1.md"),fileS2=make("session-2.md"),fileD=make("cancel-d.md"),fileE=make("discard-e.md"),fileF=make("wheel-f.md"),fileG=make("suppress-g.md"),fileH=make("scope-h.md"),fileI=make("scope-i.md");
+        string oldStore=FilePositionStore.TestFilePositionsPath;
+        MainWindow host=null,extra=null;
+        try{
+            FilePositionStore.TestFilePositionsPath=store;
+            ViewPreferences.Save(settings,new ViewPreferences {HideMarkers=true,AlwaysEditing=true,RememberFilePosition=true,RecentOff=true,Language="ko"}.Serialize());
+            TestPreferencesPath=settings;
+
+            string rollPath=Path.Combine(dir,"roll.md");
+            var rollA=new FilePositionBook();rollA.Note(F3Entry(rollPath,10,DateTime.UtcNow.Ticks+TimeSpan.FromDays(1).Ticks));bool rollFirst=rollA.Flush();
+            rollA.Note(F3Entry(rollPath,20,DateTime.UtcNow.Ticks));bool rollSelf=rollA.Flush();var rollSelfDisk=F3Disk(store,rollPath);
+            var rollB=new FilePositionBook();rollB.Find(rollPath);rollB.Note(F3Entry(rollPath,30,DateTime.UtcNow.Ticks));bool rollOther=rollB.Flush();var rollOtherDisk=F3Disk(store,rollPath);
+            Assert("f3.clockRollbackKeepsNewerNote",rollFirst&&rollSelf&&rollSelfDisk!=null&&rollSelfDisk.Line==20&&rollOther&&rollOtherDisk!=null&&rollOtherDisk.Line==30,
+                "self="+F3Line(rollSelfDisk)+" other="+F3Line(rollOtherDisk));
+
+            string lockedPath=Path.Combine(dir,"locked.md");
+            var mutexHeld=new System.Threading.ManualResetEventSlim();var mutexRelease=new System.Threading.ManualResetEventSlim();
+            var holder=new System.Threading.Thread(delegate(){using(var mutex=new System.Threading.Mutex(false,"Local\\MDNote-file-positions")){mutex.WaitOne();mutexHeld.Set();mutexRelease.Wait(10000);mutex.ReleaseMutex();}});
+            holder.IsBackground=true;holder.Start();
+            bool holding=mutexHeld.Wait(5000);
+            var timedBook=new FilePositionBook();timedBook.Note(F3Entry(lockedPath,7,DateTime.UtcNow.Ticks));
+            bool timedOut=!timedBook.Flush()&&timedBook.DirtyCount==1&&F3Disk(store,lockedPath)==null;
+            mutexRelease.Set();holder.Join(5000);
+            bool retried=timedBook.Flush()&&timedBook.DirtyCount==0&&F3Disk(store,lockedPath)!=null;
+            Assert("f3.lockTimeoutKeepsDirtyWithoutWriting",holding&&timedOut&&retried,"holding="+holding+" timedOut="+timedOut+" retried="+retried);
+
+            host=F3Window();
+            host.EnqueueFileOperation(new FileOperation {Name=fileA});WaitFileOpenIdle(host);var tabA=host.activeDocument;
+            host.EnqueueFileOperation(new FileOperation {Name=fileB});WaitFileOpenIdle(host);
+            F3Switch(host,tabA);
+            host.source.Select(host.source.Document.GetLineByNumber(300).Offset+5,0);host.source.ScrollToLine(300);LongLineBench.Idle();
+            bool tabClosed=host.CloseTab(tabA);LongLineBench.Idle();host.FlushFilePositions();
+            var closedA=F3Disk(store,fileA);
+            host.EnqueueFileOperation(new FileOperation {Name=fileA});WaitFileOpenIdle(host);
+            int reopenedLine=F3CaretLine(host);
+            Assert("f3.multiTabCloseKeepsPosition",tabClosed&&closedA!=null&&closedA.Line==300&&closedA.Column==5&&reopenedLine==300,
+                "closed="+tabClosed+" disk="+F3Line(closedA)+" reopened="+reopenedLine);
+            SafeClose(host);host=null;
+
+            F3Seed(fileS1,250,230);F3Seed(fileS2,250,230);
+            var group=new List<RecoveryRecord> {F3SessionRecord(fileS1,250,false),F3SessionRecord(fileS2,250,true)};
+            host=F3Window();
+            bool sessionRestored=host.RestoreSessionGroup(group);LongLineBench.Idle();host.FlushFilePositions();
+            int sessionTabs=host.documents.Count;
+            var sessionDisk=F3Disk(store,fileS1);
+            SafeClose(host);host=null;
+            var sessionClosed=F3Disk(store,fileS1);
+            Assert("f3.sessionRestoreKeepsTopLine",sessionRestored&&sessionTabs==2&&sessionDisk!=null&&sessionDisk.Line==250&&sessionDisk.TopLine==230&&sessionClosed!=null&&sessionClosed.Line==250&&sessionClosed.TopLine==230,
+                "restored="+sessionRestored+" tabs="+sessionTabs+" disk="+F3Line(sessionDisk)+" closed="+F3Line(sessionClosed));
+
+            F3Seed(fileD,200,190);
+            host=F3Window();
+            var cancelHost=host;DocumentTab cancelledTab=null;
+            host.FileOpenMeasurement=delegate(string phase){if(phase=="open-refresh-done"&&cancelledTab==null){cancelledTab=cancelHost.activeDocument;cancelHost.CancelFileOpen();}};
+            host.EnqueueFileOperation(new FileOperation {Name=fileD});
+            var cancelWatch=System.Diagnostics.Stopwatch.StartNew();
+            while((cancelledTab==null||cancelledTab.PositionPending||host.fileOpenRunning)&&cancelWatch.ElapsedMilliseconds<5000){LongLineBench.Idle();System.Threading.Thread.Sleep(10);}
+            LongLineBench.Idle();host.FileOpenMeasurement=null;
+            bool cancelAtHome=cancelledTab!=null&&Object.ReferenceEquals(host.activeDocument,cancelledTab)&&host.source.CaretIndex==0;
+            host.CaptureCurrentFilePosition();host.FlushFilePositions();
+            var cancelDisk=F3Disk(store,fileD);
+            SafeClose(host);host=null;
+            var cancelClosed=F3Disk(store,fileD);
+            Assert("f3.cancelledOpenKeepsPosition",cancelAtHome&&cancelDisk!=null&&cancelDisk.Line==200&&cancelDisk.TopLine==190&&cancelClosed!=null&&cancelClosed.Line==200,
+                "home="+cancelAtHome+" disk="+F3Line(cancelDisk)+" closed="+F3Line(cancelClosed));
+
+            F3Seed(fileE,180,170);
+            host=F3Window();
+            host.EnqueueFileOperation(new FileOperation {Name=fileE});WaitFileOpenIdle(host);
+            bool discardRestored=F3CaretLine(host)==180;
+            var tabE=host.activeDocument;int editAt=host.source.Document.GetLineByNumber(10).Offset;
+            host.source.Select(editAt,0);host.source.Document.Insert(editAt,"x");LongLineBench.Idle();host.FlushDocumentChanges();
+            bool discardDirty=host.HasUnsavedChanges;
+            host.queuedSaveChoices.Enqueue(MainWindow.SaveChoice.Discard);
+            bool discardClosed=host.CloseTab(tabE);LongLineBench.Idle();host.FlushFilePositions();
+            var discardDisk=F3Disk(store,fileE);
+            SafeClose(host);host=null;
+            Assert("f3.discardCloseKeepsPosition",discardRestored&&discardDirty&&discardClosed&&discardDisk!=null&&discardDisk.Line==180&&discardDisk.TopLine==170,
+                "restored="+discardRestored+" dirty="+discardDirty+" closed="+discardClosed+" disk="+F3Line(discardDisk));
+
+            F3Seed(fileE,180,170);F3Seed(fileB,120,110);
+            host=F3Window();
+            host.EnqueueFileOperation(new FileOperation {Name=fileE});WaitFileOpenIdle(host);
+            var dirtyTabE=host.activeDocument;int dirtyEditAt=host.source.Document.GetLineByNumber(10).Offset;
+            host.source.Select(dirtyEditAt,0);host.source.Document.Insert(dirtyEditAt,"x");LongLineBench.Idle();host.FlushDocumentChanges();
+            host.EnqueueFileOperation(new FileOperation {Name=fileB});WaitFileOpenIdle(host);
+            int dirtyEditB=host.source.Document.GetLineByNumber(20).Offset;
+            host.source.Select(dirtyEditB,0);host.source.Document.Insert(dirtyEditB,"y");LongLineBench.Idle();host.FlushDocumentChanges();
+            host.SwitchTab(dirtyTabE);LongLineBench.Idle();host.FlushFilePositions();
+            host.queuedSaveChoices.Enqueue(MainWindow.SaveChoice.Discard);
+            host.queuedSaveChoices.Enqueue(MainWindow.SaveChoice.Discard);
+            bool multiDiscardConfirmed=host.ConfirmTabs();
+            host.FlushFilePositions();
+            var dirtySwitchDiskE=F3Disk(store,fileE);var dirtySwitchDiskB=F3Disk(store,fileB);
+            SafeClose(host);host=null;
+            Assert("f3.dirtySwitchAndMultiDiscardKeepPositions",multiDiscardConfirmed&&dirtySwitchDiskE!=null&&dirtySwitchDiskE.Line==180&&dirtySwitchDiskE.TopLine==170&&dirtySwitchDiskB!=null&&dirtySwitchDiskB.Line==120&&dirtySwitchDiskB.TopLine==110,
+                "confirmed="+multiDiscardConfirmed+" e="+F3Line(dirtySwitchDiskE)+" b="+F3Line(dirtySwitchDiskB));
+
+            F3Seed(fileF,200,200);
+            host=F3Window();
+            host.LoadFileSynchronously(fileF);LongLineBench.Idle();
+            var tabF=host.activeDocument;var docF=host.source.Document;object versionF=docF.Version;
+            bool wheelRestored=host.TryRestoreFilePosition(tabF,fileF,docF,versionF);
+            host.source.RaiseEvent(new MouseWheelEventArgs(Mouse.PrimaryDevice,Environment.TickCount,-120){RoutedEvent=UIElement.PreviewMouseWheelEvent});
+            double userTop=host.source.TextArea.TextView.DefaultLineHeight*50;
+            host.source.ScrollToVerticalOffset(userTop);
+            LongLineBench.Idle();LongLineBench.Idle();
+            double wheelTop=host.source.VerticalOffset;int wheelLine=F3CaretLine(host);
+            SafeClose(host);host=null;
+            Assert("f3.wheelBeforeBackgroundPassKeepsUserScroll",wheelRestored&&wheelLine==200&&Math.Abs(wheelTop-userTop)<2,
+                "restored="+wheelRestored+" line="+wheelLine+" top="+wheelTop+" expected="+userTop);
+
+            F3Seed(fileG,150,150);
+            host=F3Window();
+            host.EnqueueFileOperation(new FileOperation {Name=fileG,SuppressPositionRestore=true});WaitFileOpenIdle(host);
+            bool suppressedAtHome=host.source.CaretIndex==0&&!host.activeDocument.PositionPending;
+            SafeClose(host);host=null;
+            string originFile=Path.Combine(dir,"anchor-origin.md");File.WriteAllText(originFile,"# Origin\n\nbody\n",utf8);
+            var anchorBody=new StringBuilder("# Top\n\n");
+            for(int i=1;i<=300;i++)anchorBody.Append("line ").Append(i).Append('\n');
+            anchorBody.Append("## Target Anchor\n\nbody\n");
+            for(int i=1;i<=100;i++)anchorBody.Append("tail ").Append(i).Append('\n');
+            string anchorFile=Path.GetFullPath(Path.Combine(dir,"anchor-target.md"));File.WriteAllText(anchorFile,anchorBody.ToString(),utf8);
+            const int anchorLine=303;
+            F3Seed(anchorFile,20,20);
+            host=F3Window();host.ConfigureActivationTest(false);
+            host.LoadFileSynchronously(originFile);LongLineBench.Idle();
+            var prepared=ReadOpenCandidate(anchorFile,null,"folder",System.Threading.CancellationToken.None);
+            host.OpenFileWithAnchor(anchorFile,"#target-anchor",false,prepared);
+            var anchorWatch=System.Diagnostics.Stopwatch.StartNew();
+            while(anchorWatch.ElapsedMilliseconds<4000){
+                LongLineBench.Idle();
+                extra=FindFileWindow(Application.Current,anchorFile,prepared.Target);
+                if(extra!=null&&!Object.ReferenceEquals(extra,host)&&extra.source!=null&&!extra.fileOpenRunning&&F3CaretLine(extra)==anchorLine)break;
+                System.Threading.Thread.Sleep(15);
+            }
+            LongLineBench.Idle();System.Threading.Thread.Sleep(50);LongLineBench.Idle();
+            bool anchorWindow=extra!=null&&!Object.ReferenceEquals(extra,host)&&extra.source!=null;
+            int anchorCaretLine=anchorWindow?F3CaretLine(extra):-1;
+            double anchorTop=anchorWindow?extra.source.VerticalOffset:-1,anchorFloor=anchorWindow?extra.source.TextArea.TextView.DefaultLineHeight*100:0;
+            Assert("f3.anchoredOpenSkipsPositionRestore",suppressedAtHome&&anchorWindow&&anchorCaretLine==anchorLine&&anchorTop>anchorFloor,
+                "suppressed="+suppressedAtHome+" window="+anchorWindow+" line="+anchorCaretLine+" top="+anchorTop+" floor="+anchorFloor);
+            SafeClose(extra);extra=null;SafeClose(host);host=null;
+
+            host=F3Window();
+            host.ApplyOpenInTabs(true);
+            host.EnqueueFileOperation(new FileOperation {Name=fileH});WaitFileOpenIdle(host);var tabH=host.activeDocument;
+            host.EnqueueFileOperation(new FileOperation {Name=fileI});WaitFileOpenIdle(host);
+            host.source.Select(10,20);
+            bool scopeLocked=host.LockSearchScope();var scopeDoc=host.source.Document;
+            bool inactiveSurface=tabH.Source!=null&&!Object.ReferenceEquals(tabH.Source,host.source);
+            host.ReleaseTabSurfaces(tabH,true);host.RemoveTabFromStrip(tabH);LongLineBench.Idle();
+            bool scopeKept=host.searchScopeDocument!=null&&Object.ReferenceEquals(host.searchScopeDocument,scopeDoc)&&Object.ReferenceEquals(host.source.Document,scopeDoc);
+            Assert("b10.inactiveReleaseKeepsSelectionScope",scopeLocked&&scopeKept,"locked="+scopeLocked+" kept="+scopeKept+" inactiveSurface="+inactiveSurface);
+            SafeClose(host);host=null;
+        }finally{
+            TestPreferencesPath=null;
+            FilePositionStore.TestFilePositionsPath=oldStore;
+            SafeClose(extra);SafeClose(host);
+        }
+    }
+
     static void CaseR2LaunchTabRouting(string outRoot){
         string dir=Path.Combine(outRoot,"case-r2-launch-tab-routing");
         Directory.CreateDirectory(dir);
@@ -3212,6 +3558,188 @@ internal static class SavedStateProbe {
             bool completed=window.WaitForSaveTask(done.Task,250);
             Assert("save.secondPromptExcludesModalTime",completed&&window.HasUnsavedChanges,"second prompt reached="+askedAgain+" returned before timeout="+completed);
         }finally{answer.Stop();SafeClose(window);}
+    }
+
+    static void CaseA2A6ShortcutAndLruTouch(string outRoot){
+        // A2: reserving Alt+L preserves valid sibling slot in both settings and import
+        var xml=new System.Xml.XmlDocument();
+        xml.LoadXml("<MDNote><Shortcuts version=\"1\">"
+            +"<Bind id=\"view.focusMode\" primary=\"Alt+L\" secondary=\"Ctrl+J\" />"
+            +"<Bind id=\"view.darkMode\" primary=\"Ctrl+Shift+J\" secondary=\"Alt+L\" />"
+            +"<Bind id=\"view.zoomIn\" primary=\"Alt+L\" secondary=\"\" />"
+            +"<Bind id=\"view.zoomOut\" primary=\"Alt+L\" secondary=\"Alt+L\" />"
+            +"<Bind id=\"view.zoomReset\" primary=\"\" secondary=\"\" />"
+            +"</Shortcuts></MDNote>");
+        var loaded=ShortcutStore.ReadSettings(xml.DocumentElement);
+        var bWrap=loaded.GetBinding("view.focusMode");
+        var bDark=loaded.GetBinding("view.darkMode");
+        var bZoomIn=loaded.GetBinding("view.zoomIn");
+        var bZoomOut=loaded.GetBinding("view.zoomOut");
+        var bZoomReset=loaded.GetBinding("view.zoomReset");
+        Assert("a2.readSettingsPreservesValidSlot",
+            bWrap.Primary.IsEmpty&&bWrap.Secondary.ToDisplayText()=="Ctrl+J"
+            &&bDark.Primary.ToDisplayText()=="Ctrl+Shift+J"&&bDark.Secondary.IsEmpty
+            &&bZoomIn.Equals(ShortcutStore.Defaults.GetBinding("view.zoomIn"))
+            &&bZoomOut.Equals(ShortcutStore.Defaults.GetBinding("view.zoomOut"))
+            &&bZoomReset.Primary.IsEmpty&&bZoomReset.Secondary.IsEmpty,
+            "wrap="+bWrap.Primary.ToDisplayText()+"/"+bWrap.Secondary.ToDisplayText()+" dark="+bDark.Primary.ToDisplayText()+"/"+bDark.Secondary.ToDisplayText());
+        string exported=ShortcutStore.ExportText(loaded);
+        ShortcutProfile imported;ShortcutImportReport importReport;
+        bool importOk=ShortcutStore.TryImportText("version=1\nview.focusMode = Alt+L, Ctrl+J\nview.darkMode = Ctrl+Shift+J, Alt+L\nview.zoomIn = Alt+L\n",out imported,out importReport);
+        ShortcutProfile roundTrip;ShortcutImportReport rtReport;
+        bool rtOk=ShortcutStore.TryImportText(exported,out roundTrip,out rtReport);
+        Assert("a2.importAndRoundTripPreserveValidSlot",
+            importOk&&imported.GetBinding("view.focusMode").Primary.IsEmpty&&imported.GetBinding("view.focusMode").Secondary.ToDisplayText()=="Ctrl+J"
+            &&imported.GetBinding("view.darkMode").Primary.ToDisplayText()=="Ctrl+Shift+J"&&imported.GetBinding("view.darkMode").Secondary.IsEmpty
+            &&importReport.Skipped==1
+            &&rtOk&&roundTrip.GetBinding("view.focusMode").Primary.IsEmpty&&roundTrip.GetBinding("view.focusMode").Secondary.ToDisplayText()=="Ctrl+J",
+            "importOk="+importOk+" skipped="+importReport.Skipped+" rtOk="+rtOk);
+
+        // A6: FilePositionBook.Touch refreshes LRU recency without creating or overwriting coordinates
+        string dir=Path.Combine(outRoot,"case-a6-"+DateTime.Now.Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        Directory.CreateDirectory(dir);
+        string store=Path.Combine(dir,"positions.xml");
+        string prevStore=FilePositionStore.TestFilePositionsPath;
+        FilePositionStore.TestFilePositionsPath=store;
+        try{
+            var seed=new FilePositionBook();
+            string oldest=Path.Combine(dir,"f000.md");
+            for(int i=0;i<FilePositionStore.Capacity;i++){
+                string p=Path.Combine(dir,"f"+i.ToString("D3",System.Globalization.CultureInfo.InvariantCulture)+".md");
+                seed.Note(new FilePositionEntry {Path=FilePositionStore.Normalize(p),Line=10+i,Column=3,TopLine=5+i,UpdatedTicks=1000+i});
+            }
+            seed.Flush();
+            var bookA=new FilePositionBook();
+            string absent=Path.Combine(dir,"absent.md");
+            bookA.Touch(oldest,5000);
+            bookA.Touch(absent,5001);
+            var findAfterTouch=bookA.Find(oldest);
+            bool findKeepsDisk=findAfterTouch!=null&&findAfterTouch.Line==10&&findAfterTouch.Column==3;
+            bool flushedA=bookA.Flush();
+            bool absentSkipped=F3Disk(store,absent)==null&&bookA.DirtyCount==0;
+            var bookExtra=new FilePositionBook();
+            string added=Path.Combine(dir,"f200.md");
+            bookExtra.Note(new FilePositionEntry {Path=FilePositionStore.Normalize(added),Line=42,Column=1,TopLine=20,UpdatedTicks=6000});
+            bookExtra.Flush();
+            var survivedOldest=F3Disk(store,oldest);
+            var evictedSecond=F3Disk(store,Path.Combine(dir,"f001.md"));
+            Assert("a6.touchPreservesOldestAtCapacity",
+                findKeepsDisk&&flushedA&&absentSkipped&&survivedOldest!=null&&survivedOldest.Line==10&&survivedOldest.Column==3&&evictedSecond==null,
+                "find="+findKeepsDisk+" survived="+(survivedOldest!=null)+" evicted="+(evictedSecond==null));
+
+            // Multi-window: A touches, B writes newer coordinates & flushes, then A flushes -> B's coordinates survive
+            var winA=new FilePositionBook();
+            var winB=new FilePositionBook();
+            winA.Touch(oldest,8000);
+            winB.Note(new FilePositionEntry {Path=FilePositionStore.Normalize(oldest),Line=77,Column=9,TopLine=33,UpdatedTicks=7500});
+            winB.Flush();
+            winA.Flush();
+            var merged=F3Disk(store,oldest);
+            Assert("a6.touchNeverOverwritesNewerCoordinates",
+                merged!=null&&merged.Line==77&&merged.Column==9&&merged.UpdatedTicks>=8000,
+                "line="+(merged==null?-1:merged.Line)+" ticks="+(merged==null?-1:merged.UpdatedTicks));
+
+            // Touch then Note keeps Note coordinates; Discard clears touch
+            var winC=new FilePositionBook();
+            winC.Touch(oldest,9000);
+            winC.Discard();
+            bool discarded=winC.DirtyCount==0;
+            winC.Touch(oldest,9100);
+            winC.Note(new FilePositionEntry {Path=FilePositionStore.Normalize(oldest),Line=88,Column=4,TopLine=40,UpdatedTicks=9200});
+            winC.Flush();
+            var afterNote=F3Disk(store,oldest);
+            Assert("a6.touchDiscardAndNoteSupersede",
+                discarded&&afterNote!=null&&afterNote.Line==88&&afterNote.Column==4,
+                "discarded="+discarded+" line="+(afterNote==null?-1:afterNote.Line));
+            // R1: stale pending Note beaten by newer disk position must not overwrite disk on Touch + Flush
+            var staleWin=new FilePositionBook();
+            var freshWin=new FilePositionBook();
+            staleWin.Note(new FilePositionEntry {Path=FilePositionStore.Normalize(oldest),Line=12,Column=2,TopLine=4,UpdatedTicks=9500});
+            freshWin.Note(new FilePositionEntry {Path=FilePositionStore.Normalize(oldest),Line=99,Column=7,TopLine=45,UpdatedTicks=9600});
+            freshWin.Flush();
+            var seenOnOpen=staleWin.Find(oldest);
+            staleWin.Touch(oldest,9700);
+            staleWin.Flush();
+            var afterStaleTouch=F3Disk(store,oldest);
+            Assert("r1.touchNeverPromotesStaleDirtyNote",
+                seenOnOpen!=null&&seenOnOpen.Line==99&&afterStaleTouch!=null&&afterStaleTouch.Line==99&&afterStaleTouch.Column==7&&afterStaleTouch.UpdatedTicks>=9700,
+                "seen="+(seenOnOpen==null?-1:seenOnOpen.Line)+" disk="+(afterStaleTouch==null?-1:afterStaleTouch.Line)+" ticks="+(afterStaleTouch==null?-1:afterStaleTouch.UpdatedTicks));
+        }finally{FilePositionStore.TestFilePositionsPath=prevStore;}
+    }
+
+    static void CaseWindowPlacementLastInteracted(){
+        var members=System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.Static|System.Reflection.BindingFlags.Public|System.Reflection.BindingFlags.NonPublic;
+        var fRemembered=typeof(MainWindow).GetField("rememberedWindow",members);
+        var fLastClosed=typeof(MainWindow).GetField("lastClosedPlacement",members);
+        var fLastMoved=typeof(MainWindow).GetField("lastMovedWindow",members);
+        var fWasClose=typeof(MainWindow).GetField("lastInteractionWasClose",members);
+        var fInFlight=typeof(MainWindow).GetField("closeInFlight",members);
+        var fReady=typeof(MainWindow).GetField("placementReady",members);
+        var fSuppress=typeof(MainWindow).GetField("suppressClosePlacement",members);
+        var mRecordClose=typeof(MainWindow).GetMethod("RecordCloseAnchor",members);
+        var mEndInFlight=typeof(MainWindow).GetMethod("EndCloseInFlight",members);
+        var mNoteInteraction=typeof(MainWindow).GetMethod("NoteWindowInteraction",members);
+        var mClaim=typeof(MainWindow).GetMethod("ClaimPlacementAnchor",members);
+        var mReserveInit=typeof(MainWindow).GetMethod("ReserveInitialPlacement",members);
+        object oldRemembered=fRemembered.GetValue(null),oldLastClosed=fLastClosed.GetValue(null),oldLastMoved=fLastMoved.GetValue(null),oldWasClose=fWasClose.GetValue(null),oldInFlight=fInFlight.GetValue(null);
+        bool oldSelfTest=Program.IsSelfTest;
+        MainWindow wA=null,wB=null,wC=null,wD=null;
+        try{
+            wA=new MainWindow {ShowInTaskbar=false,ShowActivated=false,Width=720,Height=520,Left=120,Top=100};
+            wB=new MainWindow {ShowInTaskbar=false,ShowActivated=false,Width=720,Height=520,Left=260,Top=180};
+            wA.Show();wB.Show();LongLineBench.Idle();
+            fReady.SetValue(wA,true);fReady.SetValue(wB,true);
+            Program.IsSelfTest=false;
+            // 1) User closes B: closed anchor records B's placement and ignores auto-activation of A while closeInFlight > 0
+            fRemembered.SetValue(null,"260|180|720|520|normal");
+            mRecordClose.Invoke(wB,null);
+            bool closeMarked=(bool)fWasClose.GetValue(null)&&(int)fInFlight.GetValue(null)==1;
+            mNoteInteraction.Invoke(wA,new object[]{false});
+            bool autoActivateIgnored=(bool)fWasClose.GetValue(null);
+            mClaim.Invoke(wA,null);
+            bool lateRenderIgnored=(bool)fWasClose.GetValue(null);
+            mEndInFlight.Invoke(wB,null);
+            bool inFlightCleared=(int)fInFlight.GetValue(null)==0;
+            Assert("placement.closeAnchorSurvivesAutoActivate",closeMarked&&autoActivateIgnored&&lateRenderIgnored&&inFlightCleared,
+                "marked="+closeMarked+" auto="+autoActivateIgnored+" late="+lateRenderIgnored+" cleared="+inFlightCleared);
+            // 2) Next window C opens at B's closed spot without cascading even though A is still open
+            Program.IsSelfTest=true;
+            wC=new MainWindow {ShowInTaskbar=false,ShowActivated=false,Width=720,Height=520,Left=120,Top=100};
+            Program.IsSelfTest=false;
+            bool cCascaded=(bool)mReserveInit.Invoke(wC,new object[]{true});
+            bool cAtB=Math.Abs(wC.Left-260)<=1&&Math.Abs(wC.Top-180)<=1&&!(bool)fWasClose.GetValue(null);
+            Assert("placement.newWindowUsesClosedSpot",!cCascaded&&cAtB,"cascaded="+cCascaded+" left="+wC.Left+" top="+wC.Top);
+            // 3) User actually interacts with A -> next window D cascades from A
+            wA.ReserveMovedPlacement(new Rect(120,100,720,520));
+            Program.IsSelfTest=true;
+            wD=new MainWindow {ShowInTaskbar=false,ShowActivated=false,Width=720,Height=520,Left=260,Top=180};
+            Program.IsSelfTest=false;
+            bool dCascaded=(bool)mReserveInit.Invoke(wD,new object[]{true});
+            bool dFromA=Math.Abs(wD.Left-148)<=1&&Math.Abs(wD.Top-128)<=1;
+            Assert("placement.liveInteractionCascadesFromTouchedWindow",dCascaded&&dFromA,"cascaded="+dCascaded+" left="+wD.Left+" top="+wD.Top);
+            // 4) Programmatic close with suppressClosePlacement does not set lastInteractionWasClose
+            fSuppress.SetValue(wB,true);
+            mRecordClose.Invoke(wB,null);
+            Assert("placement.programmaticCloseOptOut",!(bool)fWasClose.GetValue(null)&&(int)fInFlight.GetValue(null)==0,
+                "wasClose="+fWasClose.GetValue(null)+" inFlight="+fInFlight.GetValue(null));
+            // 5) Standalone modifier / OS switch keys do not count as window interaction
+            var mNonKey=typeof(MainWindow).GetMethod("IsNonInteractionKey",members);
+            var src=System.Windows.PresentationSource.FromVisual(wA);
+            if(mNonKey!=null&&src!=null){
+                var kb=System.Windows.Input.Keyboard.PrimaryDevice;
+                var altEv=new System.Windows.Input.KeyEventArgs(kb,src,0,System.Windows.Input.Key.LeftAlt);
+                var winEv=new System.Windows.Input.KeyEventArgs(kb,src,0,System.Windows.Input.Key.LWin);
+                var ctrlEv=new System.Windows.Input.KeyEventArgs(kb,src,0,System.Windows.Input.Key.LeftCtrl);
+                var aEv=new System.Windows.Input.KeyEventArgs(kb,src,0,System.Windows.Input.Key.A);
+                bool nonOk=(bool)mNonKey.Invoke(null,new object[]{altEv})&&(bool)mNonKey.Invoke(null,new object[]{winEv})&&
+                    (bool)mNonKey.Invoke(null,new object[]{ctrlEv})&&!(bool)mNonKey.Invoke(null,new object[]{aEv});
+                Assert("placement.modifierKeysIgnoredAsInteraction",nonOk,"nonOk="+nonOk);
+            }
+        }finally{
+            Program.IsSelfTest=oldSelfTest;
+            fRemembered.SetValue(null,oldRemembered);fLastClosed.SetValue(null,oldLastClosed);fLastMoved.SetValue(null,oldLastMoved);fWasClose.SetValue(null,oldWasClose);fInFlight.SetValue(null,oldInFlight);
+            SafeClose(wD);SafeClose(wC);SafeClose(wB);SafeClose(wA);
+        }
     }
 
     static bool BytesEqual(byte[] a,byte[] b){

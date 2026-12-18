@@ -14,21 +14,228 @@ internal sealed class SvgTheme {
 }
 static class SvgToWpf {
     internal const int MaxElements = 5000;
-    const int MaxDepth = 64;
+    internal const int MaxDepth = 64;
+    static readonly XmlReaderSettings ReaderSettings = new XmlReaderSettings {
+        DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null, CheckCharacters = true,
+        IgnoreComments = true, IgnoreProcessingInstructions = true
+    };
+    internal static XmlReader OpenReader(string svg) {
+        return XmlReader.Create(new StringReader(svg), ReaderSettings);
+    }
+    static bool IsText(XmlNodeType type) {
+        return type == XmlNodeType.Text || type == XmlNodeType.CDATA ||
+            type == XmlNodeType.Whitespace || type == XmlNodeType.SignificantWhitespace;
+    }
 #if PROBES
     internal static int DiagLastElements, DiagLastSkipped;
 #endif
 
     sealed class TooManyException : Exception { }
 
-    sealed class Ctx {
-        internal SvgTheme Theme;
-        internal Dictionary<string, string> Props = new Dictionary<string, string>();
-        internal Dictionary<string, Pen> Pens = new Dictionary<string, Pen>();
+    enum Op { Shape, Label, Push, Pop }
+    struct DrawCmd {
+        internal Op Kind;
+        internal int Fill, Pen, Corner;
+        internal Geometry Geometry;
+        internal TextCollector Label;
+        internal Scalar Opacity;
+        internal MatrixTransform Transform;
+    }
+    struct Css {
+        internal string Name, Raw;
+    }
+    struct Scalar : IEquatable<Scalar> {
+        internal int Slot;
+        internal double Constant;
+        public static implicit operator Scalar(double number) { return new Scalar { Constant = number }; }
+        internal double Get(Palette p) { return Slot == 0 ? Constant : p.Numbers[Slot]; }
+        internal bool IsOne { get { return Slot == 0 && Constant == 1; } }
+        public bool Equals(Scalar other) { return Slot == other.Slot && Constant.Equals(other.Constant); }
+        public override int GetHashCode() { return Slot ^ Constant.GetHashCode(); }
+    }
+    struct Metric : IEquatable<Metric> {
+        internal int Value;
+        internal bool Opacity;
+        internal Scalar Fallback, Factor;
+        public bool Equals(Metric other) {
+            return Value == other.Value && Opacity == other.Opacity && Fallback.Equals(other.Fallback) && Factor.Equals(other.Factor);
+        }
+        public override int GetHashCode() { return Value ^ Fallback.GetHashCode() ^ Factor.GetHashCode() ^ (Opacity ? 1 : 0); }
+    }
+    struct FontStep {
+        internal int Parent, Value;
+        internal string Name;
+    }
+    struct Corner {
+        internal Scalar X, Y;
+        internal RectangleGeometry Rect;
+    }
+    sealed class Template {
+        internal readonly string Source;
+        internal readonly Lazy<string> CompileOnce;
+        internal double Width, Height;
+        internal Scalar Opacity;
+        internal MatrixTransform Transform;
+        internal DrawCmd[] Commands;
+        internal readonly List<Css> Values = new List<Css> { new Css() };
+        internal readonly List<Metric> Metrics = new List<Metric> { new Metric() };
+        internal readonly List<FontStep> Fonts = new List<FontStep> { new FontStep() };
+        internal readonly List<PaintKey> Paints = new List<PaintKey> { new PaintKey() };
+        internal readonly List<PenKey> Pens = new List<PenKey> { new PenKey() };
+        internal readonly List<Corner> Corners = new List<Corner> { new Corner() };
+        internal int Depth;
+        internal bool DynamicGeometry;
+        internal long Bytes;
         internal int Elements;
 #if PROBES
         internal int Skipped;
 #endif
+        volatile Palette first, second;
+        internal Template(string svg, int version) {
+            Source = svg;
+            CompileOnce = new Lazy<string>(delegate {
+                try {
+                    string error = Compile(this);
+                    if (error == null) KeepTemplate(this, version);
+                    return error;
+                } finally {
+                    lock (templates) if (version == generation) compiling.Remove(Source);
+                }
+            });
+        }
+        internal Palette Bind(SvgTheme theme) {
+            Palette p = first;
+            if (p != null && p.Matches(theme)) return p;
+            Palette other = second;
+            if (other != null && other.Matches(theme)) return other;
+            other = new Palette(this, theme);
+            if (other.KeyBytes <= 2L * Source.Length) {
+                second = p;
+                first = other;
+            }
+            return other;
+        }
+    }
+    const int TemplateLimit = 128;
+    const long TemplateBudget = 8L * 1024 * 1024;
+    static readonly Dictionary<string, LinkedListNode<Template>> templates = new Dictionary<string, LinkedListNode<Template>>(StringComparer.Ordinal);
+    static readonly Dictionary<string, Template> compiling = new Dictionary<string, Template>(StringComparer.Ordinal);
+    static readonly LinkedList<Template> recent = new LinkedList<Template>();
+    static long templateBytes;
+    static int generation;
+
+    internal static void ClearTemplates() {
+        lock (templates) {
+            templates.Clear();
+            compiling.Clear();
+            recent.Clear();
+            templateBytes = 0;
+            generation++;
+        }
+    }
+    static Template FindTemplate(string svg) {
+        lock (templates) {
+            if (recent.First != null && object.ReferenceEquals(recent.First.Value.Source, svg)) return recent.First.Value;
+            LinkedListNode<Template> node;
+            if (templates.TryGetValue(svg, out node)) {
+                if (node != recent.First) { recent.Remove(node); recent.AddFirst(node); }
+                return node.Value;
+            }
+            Template t;
+            if (!compiling.TryGetValue(svg, out t)) compiling.Add(svg, t = new Template(svg, generation));
+            return t;
+        }
+    }
+    static void KeepTemplate(Template t, int version) {
+        t.Bytes += 6L * t.Source.Length + (t.DynamicGeometry ? 192L : 64L) * t.Commands.Length + 48L * t.Values.Count +
+            64L * t.Metrics.Count + 96L * t.Fonts.Count + 320L * t.Paints.Count + 640L * t.Pens.Count + 512L * t.Corners.Count;
+        if (t.Bytes > TemplateBudget) return;
+        lock (templates) {
+            if (generation != version) return;
+            while (recent.Count >= TemplateLimit || templateBytes + t.Bytes > TemplateBudget) {
+                Template last = recent.Last.Value;
+                templateBytes -= last.Bytes;
+                templates.Remove(last.Source);
+                recent.RemoveLast();
+            }
+            templates.Add(t.Source, recent.AddFirst(t));
+            templateBytes += t.Bytes;
+        }
+    }
+
+    sealed class Ctx {
+        internal readonly Template Target;
+        internal readonly List<DrawCmd> Commands = new List<DrawCmd>();
+        internal readonly List<KeyValuePair<string, string>> Declarations = new List<KeyValuePair<string, string>>();
+        internal readonly Dictionary<string, int> Values = new Dictionary<string, int>(StringComparer.Ordinal);
+        internal readonly Dictionary<Metric, int> Metrics = new Dictionary<Metric, int>();
+        internal readonly Dictionary<PaintKey, int> Paints = new Dictionary<PaintKey, int>();
+        internal readonly Dictionary<PenKey, int> Pens = new Dictionary<PenKey, int>();
+        internal int Depth, Scoped;
+        internal Ctx(Template t) { Target = t; }
+        internal void Unscope(int mark) {
+            if (Scoped <= mark) return;
+            while (Scoped > mark) {
+                Scoped--;
+                Target.Values.Add(new Css { Name = string.Empty });
+            }
+            if (Values.Count > 0) Values.Clear();
+        }
+        internal void Skip() {
+#if PROBES
+            Target.Skipped++;
+#endif
+        }
+        internal int Value(string raw) {
+            if (raw == null) return 0;
+            int slot;
+            if (!Values.TryGetValue(raw, out slot)) {
+                slot = Target.Values.Count;
+                Values.Add(raw, slot);
+                Target.Values.Add(new Css { Raw = raw });
+            }
+            return slot;
+        }
+        internal Scalar Number(string raw, Scalar fallback, bool opacity = false) {
+            if (!raw.StartsWith("var(", StringComparison.Ordinal)) {
+                double n = opacity ? OpacityValue(raw) : Num(raw, double.NaN);
+                return double.IsNaN(n) ? fallback : (Scalar)n;
+            }
+            return Intern(new Metric { Value = Value(raw), Fallback = fallback, Opacity = opacity });
+        }
+        internal Scalar Product(Scalar a, Scalar b) {
+            if (a.IsOne) return b;
+            if (b.IsOne) return a;
+            if (a.Slot == 0 && b.Slot == 0) return a.Constant * b.Constant;
+            return Intern(new Metric { Fallback = a, Factor = b });
+        }
+        Scalar Intern(Metric metric) {
+            int slot;
+            if (!Metrics.TryGetValue(metric, out slot)) {
+                slot = Target.Metrics.Count;
+                Target.Metrics.Add(metric);
+                Metrics.Add(metric, slot);
+            }
+            return new Scalar { Slot = slot };
+        }
+        internal void Push(Scalar opacity, Matrix matrix) {
+            if (++Depth > Target.Depth) Target.Depth = Depth;
+            Commands.Add(new DrawCmd { Kind = Op.Push, Opacity = opacity,
+                Transform = matrix.IsIdentity ? null : Frozen(new MatrixTransform(matrix)) });
+        }
+        internal void Pop() {
+            Depth--;
+            Commands.Add(new DrawCmd { Kind = Op.Pop });
+        }
+    }
+
+    struct Frame {
+        internal SvgStyle Style;
+        internal Matrix Matrix;
+        internal bool Pushed;
+        internal Scalar Opacity;
+        internal int Mark;
+        internal bool Scoped;
     }
 
     internal static Drawing Convert(string svg, SvgTheme theme, out double width, out double height, out string error) {
@@ -36,118 +243,233 @@ static class SvgToWpf {
 #if PROBES
         DiagLastElements = 0; DiagLastSkipped = 0;
 #endif
-        Ctx ctx = new Ctx();
-        ctx.Theme = theme == null ? new SvgTheme() : theme;
+        Template t = null;
+        int skipped = 0;
         try {
-            if (svg == null || svg.Trim().Length == 0) { error = "empty svg"; return null; }
-            XmlDocument doc = Load(svg);
-            XmlElement root = doc.DocumentElement;
-            if (root == null || root.LocalName != "svg") { error = "no svg root"; return null; }
-            ctx.Elements = 1;
-            SvgStyle rootStyle = new SvgStyle();
-            ApplyAttributes(root, rootStyle, ctx);
-            double vbX = 0, vbY = 0, vbW = 0, vbH = 0;
-            bool hasViewBox = ParseViewBox(Attr(root, "viewBox"), out vbX, out vbY, out vbW, out vbH);
-            double rootW = Num(Attr(root, "width"), double.NaN);
-            double rootH = Num(Attr(root, "height"), double.NaN);
-            if (!IsFinitePositive(rootW)) rootW = hasViewBox && IsFinitePositive(vbW) ? vbW : 0;
-            if (!IsFinitePositive(rootH)) rootH = hasViewBox && IsFinitePositive(vbH) ? vbH : 0;
-            if (!IsFinitePositive(rootW) || !IsFinitePositive(rootH)) { error = "no size"; return null; }
-            DrawingGroup drawing = new DrawingGroup();
-            drawing.Opacity = ElementOpacity(root, ctx);
-            double scaleX = IsFinitePositive(vbW) ? rootW / vbW : 1;
-            double scaleY = IsFinitePositive(vbH) ? rootH / vbH : 1;
-            if (!IsFinitePositive(scaleX)) scaleX = 1;
-            if (!IsFinitePositive(scaleY)) scaleY = 1;
-            if (hasViewBox && (vbX != 0 || vbY != 0 || scaleX != 1 || scaleY != 1)) {
-                Matrix fit = new Matrix(scaleX, 0, 0, scaleY, -vbX * scaleX, -vbY * scaleY);
-                if (!IsFinite(fit.OffsetX) || !IsFinite(fit.OffsetY)) { error = "bad viewBox"; return null; }
-                drawing.Transform = Frozen(new MatrixTransform(fit));
-            }
-            WalkChildren(root, rootStyle, drawing, ctx, 0);
-            drawing.Freeze();
-#if PROBES
-            DiagLastElements = ctx.Elements;
-            DiagLastSkipped = ctx.Skipped;
-#endif
-            width = rootW;
-            height = rootH;
+            if (string.IsNullOrWhiteSpace(svg)) { error = "empty svg"; return null; }
+            t = FindTemplate(svg);
+            error = t.CompileOnce.Value;
+            if (error != null) return null;
+            if (theme == null) theme = new SvgTheme();
+            Drawing drawing = Replay(t, t.Bind(theme), IsFinitePositive(theme.PixelsPerDip) ? theme.PixelsPerDip : 1, ref skipped);
+            width = t.Width;
+            height = t.Height;
             return drawing;
         } catch (TooManyException) {
-#if PROBES
-            DiagLastElements = ctx.Elements; DiagLastSkipped = ctx.Skipped;
-#endif
             error = "too many elements";
             return null;
         } catch (Exception ex) {
-#if PROBES
-            DiagLastElements = ctx.Elements; DiagLastSkipped = ctx.Skipped;
-#endif
             error = ex.GetType().Name + ": " + ex.Message;
             return null;
+        } finally {
+#if PROBES
+            DiagLastElements = t == null ? 0 : t.Elements;
+            DiagLastSkipped = t == null ? 0 : t.Skipped + skipped;
+#endif
         }
     }
 
-    static XmlDocument Load(string svg) {
-        XmlReaderSettings settings = new XmlReaderSettings();
-        settings.DtdProcessing = DtdProcessing.Prohibit;
-        settings.XmlResolver = null;
-        settings.CheckCharacters = false;
-        XmlDocument doc = new XmlDocument();
-        doc.PreserveWhitespace = true;
-        using (XmlReader reader = XmlReader.Create(new StringReader(svg), settings)) doc.Load(reader);
-        return doc;
+    static string Compile(Template t) {
+        Ctx ctx = new Ctx(t);
+        using (XmlReader reader = OpenReader(t.Source)) {
+            if (reader.MoveToContent() != XmlNodeType.Element || reader.LocalName != "svg") return "no svg root";
+            t.Elements = 1;
+            SvgStyle rootStyle = ApplyAttributes(reader, new SvgStyle(), ctx, out t.Opacity);
+            double x, y, w, h;
+            bool view = ParseViewBox(reader.GetAttribute("viewBox"), out x, out y, out w, out h);
+            t.Width = AttrNum(reader, "width", double.NaN);
+            t.Height = AttrNum(reader, "height", double.NaN);
+            if (!IsFinitePositive(t.Width)) t.Width = view ? w : 0;
+            if (!IsFinitePositive(t.Height)) t.Height = view ? h : 0;
+            if (!IsFinitePositive(t.Width) || !IsFinitePositive(t.Height)) return "no size";
+            double sx = view ? t.Width / w : 1, sy = view ? t.Height / h : 1;
+            if (!IsFinitePositive(sx)) sx = 1;
+            if (!IsFinitePositive(sy)) sy = 1;
+            if (view && (x != 0 || y != 0 || sx != 1 || sy != 1)) {
+                Matrix fit = new Matrix(sx, 0, 0, sy, -x * sx, -y * sy);
+                if (!IsFinite(fit.OffsetX) || !IsFinite(fit.OffsetY)) return "bad viewBox";
+                t.Transform = Frozen(new MatrixTransform(fit));
+            }
+            Walk(reader, rootStyle, ctx);
+        }
+        t.Commands = ctx.Commands.ToArray();
+        if (!t.DynamicGeometry) t.Commands = Pack(t, null);
+        return null;
     }
 
-    static T Frozen<T>(T value) where T : Freezable { value.Freeze(); return value; }
-
-    static string Attr(XmlElement el, string name) {
-        XmlAttribute attribute = el.Attributes[name];
-        return attribute == null ? null : attribute.Value;
+    struct Layer {
+        internal DrawingCollection Parent;
+        internal double Opacity;
+        internal MatrixTransform Transform;
     }
+    static DrawingGroup Group(DrawingCollection children, double opacity, MatrixTransform transform) {
+        DrawingGroup group = new DrawingGroup { Children = children };
+        if (opacity < 1) group.Opacity = opacity;
+        if (transform != null) group.Transform = transform;
+        return group;
+    }
+    static Drawing Replay(Template t, Palette p, double dip, ref int skipped) {
+        Layer[] stack = t.Depth == 0 ? null : new Layer[t.Depth];
+        DrawingCollection target = t.Depth == 0 ? new DrawingCollection(p.Commands.Length) : new DrawingCollection();
+        Dictionary<string, Typeface[]> faces = null;
+        int depth = 0;
+        foreach (DrawCmd cmd in p.Commands) {
+            switch (cmd.Kind) {
+                case Op.Shape:
+                    Brush fill = p.Brushes[cmd.Fill];
+                    Pen pen = p.Pens[cmd.Pen];
+                    if (fill != null || pen != null)
+                        target.Add(new GeometryDrawing(fill, pen, cmd.Geometry));
+                    break;
+                case Op.Label:
+                    try { cmd.Label.Emit(target, p, dip, ref faces); }
+                    catch (Exception) { skipped++; }
+                    break;
+                case Op.Push:
+                    stack[depth++] = new Layer { Parent = target, Opacity = cmd.Opacity.Get(p), Transform = cmd.Transform };
+                    target = new DrawingCollection();
+                    break;
+                case Op.Pop:
+                    Layer layer = stack[--depth];
+                    if (target.Count != 0) layer.Parent.Add(Group(target, layer.Opacity, layer.Transform));
+                    target = layer.Parent;
+                    break;
+            }
+        }
+        return Frozen(Group(target, t.Opacity.Get(p), t.Transform));
+    }
+    static T Frozen<T>(T value) where T : Freezable { if (!value.IsFrozen) value.Freeze(); return value; }
 
-    static double AttrNum(XmlElement el, string name, double fallback) { return Num(Attr(el, name), fallback); }
+    static double AttrNum(XmlReader el, string name, double fallback) { return Num(el.GetAttribute(name), fallback); }
 
     static double Num(string text, double fallback) {
         if (text == null) return fallback;
         string value = text.Trim();
         if (value.EndsWith("px", StringComparison.OrdinalIgnoreCase)) value = value.Substring(0, value.Length - 2).Trim();
-        if (value.Length == 0 || value.EndsWith("%", StringComparison.OrdinalIgnoreCase)) return fallback;
+        if (value.Length == 0 || value[value.Length - 1] == '%') return fallback;
+        int index = 0;
         double result;
-        if (double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out result) && IsFinite(result)) return result;
-        return fallback;
+        return ReadNumber(value, ref index, out result) && index == value.Length ? result : fallback;
     }
 
     internal static bool IsFinite(double v) { return !double.IsNaN(v) && !double.IsInfinity(v); }
     internal static bool IsFinitePositive(double v) { return IsFinite(v) && v > 0; }
 
+    static bool ReadNumber(string text, ref int i, out double value) {
+        value = 0;
+        int start = i;
+        if (i == text.Length) return false;
+        bool negative = text[i] == '-';
+        if (negative || text[i] == '+') i++;
+        int digits = 0;
+        bool fraction = false, simple = true;
+        double divisor = 1;
+        while (i < text.Length) {
+            char c = text[i];
+            if (c >= '0' && c <= '9') {
+                if (++digits <= 15) {
+                    value = value * 10 + (c - '0');
+                    if (fraction) divisor *= 10;
+                }
+                i++;
+            } else if (c == '.') {
+                if (fraction) simple = false;
+                fraction = true;
+                i++;
+            } else if ((c == 'e' || c == 'E') && i > start) {
+                simple = false;
+                i++;
+                if (i < text.Length && (text[i] == '-' || text[i] == '+')) i++;
+            } else break;
+        }
+        if (digits == 0) return false;
+        if (!simple || digits > 15)
+            return double.TryParse(text.Substring(start, i - start), NumberStyles.Float, CultureInfo.InvariantCulture, out value) && IsFinite(value);
+        if (fraction) value /= divisor;
+        if (negative) value = -value;
+        return true;
+    }
+
+    static bool NextNumber(string text, ref int i, out double value) {
+        while (i < text.Length) {
+            char c = text[i];
+            if (c == '-' || c == '+' || c == '.' || (c >= '0' && c <= '9')) {
+                if (ReadNumber(text, ref i, out value)) return true;
+            } else i++;
+        }
+        value = 0;
+        return false;
+    }
+
     static List<double> ParseNumbers(string text) {
         List<double> list = new List<double>();
-        if (text == null) return list;
         int i = 0;
-        while (i < text.Length) {
-            while (i < text.Length && (char.IsWhiteSpace(text[i]) || text[i] == ',' || text[i] == ';')) i++;
-            int start = i;
-            if (i < text.Length && (text[i] == '-' || text[i] == '+')) i++;
-            while (i < text.Length) {
-                char c = text[i];
-                if (char.IsDigit(c) || c == '.') { i++; continue; }
-                if ((c == 'e' || c == 'E') && i > start) { i++; if (i < text.Length && (text[i] == '-' || text[i] == '+')) i++; continue; }
-                break;
-            }
-            if (i == start) { i++; continue; }
-            double value;
-            if (double.TryParse(text.Substring(start, i - start), NumberStyles.Float, CultureInfo.InvariantCulture, out value) && IsFinite(value)) list.Add(value);
-        }
+        double value;
+        while (NextNumber(text, ref i, out value)) list.Add(value);
         return list;
     }
 
     static bool ParseViewBox(string text, out double x, out double y, out double width, out double height) {
         x = 0; y = 0; width = 0; height = 0;
-        List<double> numbers = ParseNumbers(text);
-        if (numbers.Count < 4) return false;
-        x = numbers[0]; y = numbers[1]; width = numbers[2]; height = numbers[3];
+        if (text == null) return false;
+        int i = 0;
+        double vx, vy, w, h;
+        if (!NextNumber(text, ref i, out vx) || !NextNumber(text, ref i, out vy) ||
+            !NextNumber(text, ref i, out w) || !NextNumber(text, ref i, out h)) return false;
+        x = vx; y = vy; width = w; height = h;
         return width > 0 && height > 0;
+    }
+
+    static bool PathNumber(string data, ref int i, bool comma, out double value) {
+        while (i < data.Length && char.IsWhiteSpace(data[i])) i++;
+        if (comma && i < data.Length && data[i] == ',') {
+            i++;
+            while (i < data.Length && char.IsWhiteSpace(data[i])) i++;
+        }
+        return ReadNumber(data, ref i, out value);
+    }
+
+    static bool PathPoint(string data, ref int i, bool comma, out Point point) {
+        double x, y;
+        point = new Point();
+        if (!PathNumber(data, ref i, comma, out x) || !PathNumber(data, ref i, true, out y)) return false;
+        point = new Point(x, y);
+        return true;
+    }
+
+    static Geometry SimplePath(string data) {
+        int i = 0, end = data.Length;
+        while (i < end && char.IsWhiteSpace(data[i])) i++;
+        if (i == end || data[i++] != 'M') return null;
+        while (end > i && char.IsWhiteSpace(data[end - 1])) end--;
+        bool close = data[end - 1] == 'Z' || data[end - 1] == 'z';
+        if (close) end--;
+        Point p;
+        if (!PathPoint(data, ref i, false, out p)) return null;
+        StreamGeometry geometry = new StreamGeometry();
+        using (StreamGeometryContext path = geometry.Open()) {
+            path.BeginFigure(p, true, close);
+            char command = 'L';
+            while (i < end) {
+                while (i < end && char.IsWhiteSpace(data[i])) i++;
+                if (i == end) break;
+                bool repeat = !char.IsLetter(data[i]);
+                if (!repeat) command = data[i++];
+                if (command != 'L' && command != 'C' && command != 'Q') return null;
+                if (!PathPoint(data, ref i, repeat, out p)) return null;
+                if (command == 'L') path.LineTo(p, true, false);
+                else {
+                    Point q, r;
+                    if (!PathPoint(data, ref i, true, out q)) return null;
+                    if (command == 'Q') path.QuadraticBezierTo(p, q, true, false);
+                    else {
+                        if (!PathPoint(data, ref i, true, out r)) return null;
+                        path.BezierTo(p, q, r, true, false);
+                    }
+                }
+            }
+        }
+        return geometry;
     }
 
     static Matrix ParseTransform(string text) {
@@ -202,9 +524,9 @@ static class SvgToWpf {
         return matrix;
     }
 
-    static Matrix NestedSvgMatrix(XmlElement el) {
+    static Matrix NestedSvgMatrix(XmlReader el) {
         double vbX, vbY, vbWidth, vbHeight;
-        if (!ParseViewBox(Attr(el, "viewBox"), out vbX, out vbY, out vbWidth, out vbHeight)) return Matrix.Identity;
+        if (!ParseViewBox(el.GetAttribute("viewBox"), out vbX, out vbY, out vbWidth, out vbHeight)) return Matrix.Identity;
         double width = AttrNum(el, "width", 0);
         double height = AttrNum(el, "height", 0);
         if (!IsFinitePositive(width) || !IsFinitePositive(height)) return Matrix.Identity;
@@ -216,11 +538,109 @@ static class SvgToWpf {
         return new Matrix(scaleX, 0, 0, scaleY, offsetX, offsetY);
     }
 
-    static string ResolveValue(string raw, Ctx ctx, int depth) {
+    sealed class Resolver {
+        internal SvgTheme Theme;
+        internal readonly Dictionary<string, string> Props = new Dictionary<string, string>();
+        internal readonly Dictionary<string, Color> Colors = new Dictionary<string, Color>();
+        internal readonly Dictionary<int, SolidColorBrush> Brushes = new Dictionary<int, SolidColorBrush>();
+    }
+    sealed class Palette {
+        internal readonly Brush[] Brushes;
+        internal readonly Pen[] Pens;
+        internal readonly FontData[] Fonts;
+        internal readonly double[] Numbers;
+        internal readonly DrawCmd[] Commands;
+        internal readonly long KeyBytes;
+        readonly string family;
+        readonly KeyValuePair<string, string>[] overrides;
+        readonly IEqualityComparer<string> comparer;
+
+        internal bool Matches(SvgTheme theme) {
+            if (family != theme.FontFamily) return false;
+            if (theme.Vars == null || overrides == null) return theme.Vars == null && overrides == null;
+            if (overrides.Length != theme.Vars.Count || comparer != theme.Vars.Comparer) return false;
+            foreach (var pair in overrides) {
+                string value;
+                if (!theme.Vars.TryGetValue(pair.Key, out value) || value != pair.Value) return false;
+            }
+            return true;
+        }
+        internal Palette(Template t, SvgTheme theme) {
+            family = theme.FontFamily;
+            if (family != null) KeyBytes = 2L * family.Length;
+            if (theme.Vars != null) {
+                comparer = theme.Vars.Comparer;
+                overrides = new KeyValuePair<string, string>[theme.Vars.Count];
+                int n = 0;
+                foreach (var pair in theme.Vars) {
+                    overrides[n++] = pair;
+                    KeyBytes += 16L + 2L * pair.Key.Length + (pair.Value == null ? 0 : 2L * pair.Value.Length);
+                }
+            }
+            var ctx = new Resolver { Theme = theme };
+            var scopes = new List<KeyValuePair<string, string>>();
+            string[] values = new string[t.Values.Count];
+            for (int i = 1; i < values.Length; i++) {
+                Css css = t.Values[i];
+                if (css.Name == null) values[i] = ResolveValue(css.Raw, ctx, 0);
+                else if (css.Raw != null) {
+                    string previous;
+                    ctx.Props.TryGetValue(css.Name, out previous);
+                    scopes.Add(new KeyValuePair<string, string>(css.Name, previous));
+                    ctx.Props[css.Name] = css.Raw;
+                } else {
+                    KeyValuePair<string, string> saved = scopes[scopes.Count - 1];
+                    scopes.RemoveAt(scopes.Count - 1);
+                    if (saved.Value == null) ctx.Props.Remove(saved.Key);
+                    else ctx.Props[saved.Key] = saved.Value;
+                }
+            }
+            Numbers = new double[t.Metrics.Count];
+            for (int i = 1; i < Numbers.Length; i++) {
+                Metric m = t.Metrics[i];
+                double fallback = m.Fallback.Get(this);
+                if (m.Value == 0) Numbers[i] = fallback * m.Factor.Get(this);
+                else if (m.Opacity) {
+                    double opacity = OpacityValue(values[m.Value]);
+                    Numbers[i] = double.IsNaN(opacity) ? fallback : opacity;
+                } else Numbers[i] = Num(values[m.Value], fallback);
+            }
+            Fonts = new FontData[t.Fonts.Count];
+            Fonts[0].FontSize = 16;
+            for (int i = 1; i < Fonts.Length; i++) {
+                FontStep step = t.Fonts[i];
+                FontData font = Fonts[step.Parent];
+                string value = values[step.Value];
+                if (value != null) {
+                    switch (step.Name) {
+                        case "font-size": font.FontSize = Num(value, font.FontSize); break;
+                        case "font-weight": font.Bold = IsBold(value); break;
+                        case "font-style": font.Italic = IsItalic(value); break;
+                        case "font-family": font.FontFamily = StripQuotes(value); break;
+                        case "font": ApplyFontShorthand(value, ref font); break;
+                    }
+                }
+                Fonts[i] = font;
+            }
+            Brushes = new Brush[t.Paints.Count];
+            for (int i = 1; i < Brushes.Length; i++) {
+                PaintKey key = t.Paints[i];
+                Brushes[i] = MakeBrush(values[key.Paint], key.Opacity.Get(this), values[key.Current], ctx);
+            }
+            Pens = new Pen[t.Pens.Count];
+            for (int i = 1; i < Pens.Length; i++) {
+                PenKey key = t.Pens[i];
+                Pens[i] = MakePen(key, Brushes[key.Brush], key.Width.Get(this));
+            }
+            Commands = t.DynamicGeometry ? Pack(t, this) : t.Commands;
+        }
+    }
+    static string ResolveValue(string raw, Resolver ctx, int depth) {
         if (raw == null) return null;
         string value = raw.Trim();
         if (depth > 8 || value.Length == 0) return null;
         if (!value.StartsWith("var(", StringComparison.Ordinal)) return value;
+        string resolved;
         int close = value.LastIndexOf(')');
         if (close < 5) return null;
         string inner = value.Substring(4, close - 4);
@@ -230,12 +650,10 @@ static class SvgToWpf {
         if (comma >= 0) { name = inner.Substring(0, comma); fallback = inner.Substring(comma + 1); }
         name = name.Trim();
         if (name.Length == 0) return null;
-        string resolved;
         if (name == "--pele-font" && ctx.Theme.FontFamily != null && ctx.Theme.FontFamily.Length > 0) resolved = ctx.Theme.FontFamily;
         else if (ctx.Theme.Vars != null && ctx.Theme.Vars.ContainsKey(name)) resolved = ctx.Theme.Vars[name];
         else if (ctx.Props.ContainsKey(name)) resolved = ctx.Props[name];
         else resolved = fallback;
-        if (resolved == null) return null;
         return ResolveValue(resolved, ctx, depth + 1);
     }
 
@@ -249,23 +667,16 @@ static class SvgToWpf {
         return -1;
     }
 
-    static bool ResolveColor(string raw, SvgStyle style, Ctx ctx, out bool none, out Color color) {
-        none = false;
-        color = Colors.Black;
+    static bool ResolveColor(string raw, string current, Resolver ctx, out Color color) {
+        color = default(Color);
         string value = raw;
-        for (int guard = 0; guard < 10 && value != null; guard++) {
-            value = value.Trim();
-            if (value.Length == 0) { none = true; return true; }
-            string lower = value.ToLowerInvariant();
-            if (lower == "none" || lower == "transparent") { none = true; return true; }
-            if (lower == "currentcolor") { value = style == null ? null : style.Color; continue; }
-            if (lower.StartsWith("var(", StringComparison.Ordinal)) { value = ResolveValue(value, ctx, 0); continue; }
-            if (TryColorLiteral(lower, out color)) return true;
-            none = true;
-            return false;
-        }
-        none = true;
-        return false;
+        if (string.Equals(value, "currentcolor", StringComparison.OrdinalIgnoreCase)) value = current;
+        if (string.IsNullOrEmpty(value) || value.Equals("currentcolor", StringComparison.OrdinalIgnoreCase) ||
+            value.Equals("transparent", StringComparison.OrdinalIgnoreCase) || value.Equals("none", StringComparison.OrdinalIgnoreCase)) return false;
+        if (ctx.Colors.TryGetValue(value, out color)) return true;
+        if (!TryColorLiteral(value.ToLowerInvariant(), out color)) return false;
+        ctx.Colors[value] = color;
+        return true;
     }
 
     static bool TryColorLiteral(string text, out Color color) {
@@ -283,7 +694,7 @@ static class SvgToWpf {
             if (hex.Length != 8) return false;
             uint argb;
             if (!uint.TryParse(hex, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out argb)) return false;
-            color = Color.FromArgb((byte)((argb >> 24) & 0xff), (byte)((argb >> 16) & 0xff), (byte)((argb >> 8) & 0xff), (byte)(argb & 0xff));
+            color = new Color { A = (byte)(argb >> 24), R = (byte)((argb >> 16) & 255), G = (byte)((argb >> 8) & 255), B = (byte)(argb & 255) };
             return true;
         }
         if (text.StartsWith("rgb(", StringComparison.Ordinal) || text.StartsWith("rgba(", StringComparison.Ordinal)) {
@@ -303,7 +714,7 @@ static class SvgToWpf {
             if (values.Count < 3) return false;
             byte alpha = 255;
             if (values.Count > 3) alpha = (byte)Clamp(values[3] <= 1 ? values[3] * 255 : values[3], 0, 255);
-            color = Color.FromArgb(alpha, (byte)Clamp(values[0], 0, 255), (byte)Clamp(values[1], 0, 255), (byte)Clamp(values[2], 0, 255));
+            color = new Color { A = alpha, R = (byte)Clamp(values[0], 0, 255), G = (byte)Clamp(values[1], 0, 255), B = (byte)Clamp(values[2], 0, 255) };
             return true;
         }
         try {
@@ -315,28 +726,30 @@ static class SvgToWpf {
 
     static double Clamp(double value, double min, double max) { return value < min ? min : (value > max ? max : value); }
 
+    struct FontData {
+        internal double FontSize;
+        internal bool Bold, Italic;
+        internal string FontFamily;
+    }
     sealed class SvgStyle {
         internal string Fill = "#000000";
         internal string Stroke = "none";
-        internal double StrokeWidth = 1;
+        internal Scalar StrokeWidth = 1;
         internal string LineCap = "butt";
         internal string LineJoin = "miter";
         internal string DashArray;
-        internal double FillOpacity = 1;
-        internal double StrokeOpacity = 1;
-        internal double FontSize = 16;
-        internal bool Bold;
-        internal bool Italic;
-        internal string FontFamily;
+        internal Scalar FillOpacity = 1;
+        internal Scalar StrokeOpacity = 1;
+        internal int Font;
         internal string Anchor = "start";
         internal string Color = "#000000";
         internal bool Underline;
         internal SvgStyle Copy() { return (SvgStyle)MemberwiseClone(); }
     }
 
-    static List<KeyValuePair<string, string>> ParseDeclarations(string text) {
-        List<KeyValuePair<string, string>> list = new List<KeyValuePair<string, string>>();
-        if (text == null) return list;
+    static void ParseDeclarations(string text, Ctx ctx) {
+        ctx.Declarations.Clear();
+        if (text == null) return;
         string[] parts = text.Split(';');
         foreach (string part in parts) {
             int colon = part.IndexOf(':');
@@ -344,75 +757,62 @@ static class SvgToWpf {
             string name = part.Substring(0, colon).Trim().ToLowerInvariant();
             string value = part.Substring(colon + 1).Trim();
             if (name.Length == 0 || value.Length == 0) continue;
-            list.Add(new KeyValuePair<string, string>(name, value));
+            ctx.Declarations.Add(new KeyValuePair<string, string>(name, value));
+            if (name.StartsWith("--", StringComparison.Ordinal)) {
+                ctx.Target.Values.Add(new Css { Name = name, Raw = value });
+                ctx.Scoped++;
+                if (ctx.Values.Count > 0) ctx.Values.Clear();
+            }
         }
-        return list;
     }
 
-    static string StyleProperty(XmlElement el, string name) {
-        string found = null;
-        List<KeyValuePair<string, string>> declarations = ParseDeclarations(Attr(el, "style"));
-        foreach (KeyValuePair<string, string> pair in declarations) {
-            if (pair.Key == name) found = pair.Value;
-        }
-        return found;
+    static string StyleProperty(Ctx ctx, string name) {
+        for (int i = ctx.Declarations.Count - 1; i >= 0; i--)
+            if (ctx.Declarations[i].Key == name) return ctx.Declarations[i].Value;
+        return null;
     }
 
-    static double OpacityValue(string raw, Ctx ctx, double fallback) {
-        string value = ResolveValue(raw, ctx, 0);
-        if (value == null) return fallback;
+    static double OpacityValue(string value) {
+        if (value == null) return double.NaN;
         bool percent = value.EndsWith("%", StringComparison.Ordinal);
         if (percent) value = value.Substring(0, value.Length - 1).Trim();
         double number;
-        if (!double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out number) || double.IsNaN(number) || double.IsInfinity(number)) return fallback;
+        if (!double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out number) || !IsFinite(number)) return double.NaN;
         return Clamp(percent ? number / 100 : number, 0, 1);
     }
 
-    static double ElementOpacity(XmlElement el, Ctx ctx) {
-        double opacity = OpacityValue(Attr(el, "opacity"), ctx, 1);
-        foreach (KeyValuePair<string, string> pair in ParseDeclarations(Attr(el, "style")))
-            if (pair.Key == "opacity") opacity = OpacityValue(pair.Value, ctx, opacity);
-        return opacity;
-    }
-
-    static void AddDrawing(DrawingGroup target, Drawing drawing, double opacity) {
-        if (opacity >= 1) { target.Children.Add(drawing); return; }
-        DrawingGroup group = new DrawingGroup();
-        group.Opacity = opacity;
-        group.Children.Add(drawing);
-        group.Freeze();
-        target.Children.Add(group);
-    }
-
-    static void ApplyAttributes(XmlElement el, SvgStyle style, Ctx ctx) {
-        List<KeyValuePair<string, string>> declarations = ParseDeclarations(Attr(el, "style"));
-        foreach (KeyValuePair<string, string> pair in declarations) {
-            if (pair.Key.StartsWith("--", StringComparison.Ordinal) && ctx.Theme.Vars != null && !ctx.Theme.Vars.ContainsKey(pair.Key)) ctx.Props[pair.Key] = pair.Value;
+    static SvgStyle ApplyAttributes(XmlReader el, SvgStyle inherited, Ctx ctx, out Scalar opacity) {
+        SvgStyle style = inherited;
+        opacity = 1;
+        string styleText = el.GetAttribute("style");
+        ParseDeclarations(styleText, ctx);
+        if (el.MoveToFirstAttribute()) {
+            do {
+                string name = el.Name;
+                switch (name) {
+                    case "opacity": opacity = ctx.Number(el.Value.Trim(), 1, true); break;
+                    case "fill": case "stroke": case "stroke-width": case "stroke-linecap":
+                    case "stroke-linejoin": case "stroke-dasharray": case "fill-opacity": case "stroke-opacity":
+                    case "font-size": case "font-weight": case "font-style": case "font-family":
+                    case "text-anchor": case "color": case "text-decoration":
+                        if (style == inherited) style = inherited.Copy();
+                        ApplyPresentation(name, el.Value, style, ctx);
+                        break;
+                }
+            } while (el.MoveToNextAttribute());
+            el.MoveToElement();
         }
-        ApplyPresentation("fill", Attr(el, "fill"), style, ctx);
-        ApplyPresentation("stroke", Attr(el, "stroke"), style, ctx);
-        ApplyPresentation("stroke-width", Attr(el, "stroke-width"), style, ctx);
-        ApplyPresentation("stroke-linecap", Attr(el, "stroke-linecap"), style, ctx);
-        ApplyPresentation("stroke-linejoin", Attr(el, "stroke-linejoin"), style, ctx);
-        ApplyPresentation("stroke-dasharray", Attr(el, "stroke-dasharray"), style, ctx);
-        ApplyPresentation("fill-opacity", Attr(el, "fill-opacity"), style, ctx);
-        ApplyPresentation("stroke-opacity", Attr(el, "stroke-opacity"), style, ctx);
-        ApplyPresentation("font-size", Attr(el, "font-size"), style, ctx);
-        ApplyPresentation("font-weight", Attr(el, "font-weight"), style, ctx);
-        ApplyPresentation("font-style", Attr(el, "font-style"), style, ctx);
-        ApplyPresentation("font-family", Attr(el, "font-family"), style, ctx);
-        ApplyPresentation("text-anchor", Attr(el, "text-anchor"), style, ctx);
-        ApplyPresentation("color", Attr(el, "color"), style, ctx);
-        ApplyPresentation("text-decoration", Attr(el, "text-decoration"), style, ctx);
-        foreach (KeyValuePair<string, string> pair in declarations) {
+        foreach (KeyValuePair<string, string> pair in ctx.Declarations) {
             if (pair.Key.StartsWith("--", StringComparison.Ordinal)) continue;
+            if (pair.Key == "opacity") { opacity = ctx.Number(pair.Value, opacity, true); continue; }
+            if (style == inherited) style = inherited.Copy();
             ApplyPresentation(pair.Key, pair.Value, style, ctx);
         }
-        string styleText = Attr(el, "style");
-        if (declarations.Count == 0 && styleText != null) {
-            string bare = styleText.Trim().ToLowerInvariant();
-            if (bare == "italic" || bare == "oblique") style.Italic = true;
+        if (ctx.Declarations.Count == 0 && styleText != null && IsItalic(styleText)) {
+            if (style == inherited) style = inherited.Copy();
+            ApplyPresentation("font-style", styleText, style, ctx);
         }
+        return style;
     }
 
     static void ApplyPresentation(string name, string raw, SvgStyle style, Ctx ctx) {
@@ -422,20 +822,19 @@ static class SvgToWpf {
         switch (name) {
             case "fill": style.Fill = value; break;
             case "stroke": style.Stroke = value; break;
-            case "stroke-width": style.StrokeWidth = Num(ResolveValue(value, ctx, 0) ?? value, style.StrokeWidth); break;
+            case "stroke-width": style.StrokeWidth = ctx.Number(value, style.StrokeWidth); break;
             case "stroke-linecap": style.LineCap = value.ToLowerInvariant(); break;
             case "stroke-linejoin": style.LineJoin = value.ToLowerInvariant(); break;
             case "stroke-dasharray": style.DashArray = value; break;
-            case "fill-opacity": style.FillOpacity = Num(ResolveValue(value, ctx, 0) ?? value, style.FillOpacity); break;
-            case "stroke-opacity": style.StrokeOpacity = Num(ResolveValue(value, ctx, 0) ?? value, style.StrokeOpacity); break;
-            case "font-size": style.FontSize = Num(ResolveValue(value, ctx, 0) ?? value, style.FontSize); break;
-            case "font-weight": style.Bold = IsBold(ResolveValue(value, ctx, 0) ?? value); break;
-            case "font-style": style.Italic = IsItalic(ResolveValue(value, ctx, 0) ?? value); break;
-            case "font-family": style.FontFamily = StripQuotes(ResolveValue(value, ctx, 0) ?? value); break;
+            case "fill-opacity": style.FillOpacity = ctx.Number(value, style.FillOpacity, true); break;
+            case "stroke-opacity": style.StrokeOpacity = ctx.Number(value, style.StrokeOpacity, true); break;
+            case "font-size": case "font-weight": case "font-style": case "font-family": case "font":
+                ctx.Target.Fonts.Add(new FontStep { Name = name, Parent = style.Font, Value = ctx.Value(value) });
+                style.Font = ctx.Target.Fonts.Count - 1;
+                break;
             case "text-anchor": style.Anchor = value.ToLowerInvariant(); break;
             case "color": style.Color = value; break;
             case "text-decoration": style.Underline = value.IndexOf("underline", StringComparison.OrdinalIgnoreCase) >= 0; break;
-            case "font": ApplyFontShorthand(value, style, ctx); break;
             default: break;
         }
     }
@@ -459,8 +858,7 @@ static class SvgToWpf {
         return value.Replace("\"", string.Empty).Replace("'", string.Empty).Trim();
     }
 
-    static void ApplyFontShorthand(string raw, SvgStyle style, Ctx ctx) {
-        string value = ResolveValue(raw, ctx, 0) ?? raw;
+    static void ApplyFontShorthand(string value, ref FontData style) {
         string[] tokens = value.Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
         int sizeIndex = -1;
         double size = double.NaN;
@@ -513,7 +911,7 @@ static class SvgToWpf {
 
     static readonly string[] BadFamilyNames = new string[] { "system-ui", "-apple-system", "ui-sans-serif", "ui-serif", "ui-monospace", "sans-serif", "serif", "monospace", "cursive", "fantasy" };
 
-    static string PickFontFamily(SvgStyle style) {
+    static string PickFontFamily(FontData style) {
         if (style.FontFamily == null) return "Segoe UI";
         string[] parts = style.FontFamily.Split(',');
         foreach (string part in parts) {
@@ -527,32 +925,63 @@ static class SvgToWpf {
         return "Segoe UI";
     }
 
-    static Pen MakePen(SvgStyle style, Ctx ctx) {
-        if (style.Stroke == null) return null;
-        bool none;
-        Color color;
-        if (!ResolveColor(style.Stroke, style, ctx, out none, out color) || none) return null;
-        double thickness = style.StrokeWidth;
-        if (!IsFinitePositive(thickness)) return null;
-        double alpha = color.A;
-        if (style.StrokeOpacity < 1) alpha *= Clamp(style.StrokeOpacity, 0, 1);
-        if (alpha <= 0) return null;
-        byte strokeAlpha = (byte)Clamp(alpha, 0, 255);
-        string key = new StringBuilder(64).Append(thickness.ToString("R", CultureInfo.InvariantCulture)).Append('|')
-            .Append(strokeAlpha).Append('|').Append(color.R).Append(',').Append(color.G).Append(',').Append(color.B).Append('|')
-            .Append(style.LineCap).Append('|').Append(style.LineJoin).Append('|').Append(style.DashArray == null ? string.Empty : style.DashArray).ToString();
-        Pen pen;
-        if (ctx.Pens.TryGetValue(key, out pen)) return pen;
-        SolidColorBrush brush = new SolidColorBrush(Color.FromArgb(strokeAlpha, color.R, color.G, color.B));
-        brush.Freeze();
-        pen = new Pen(brush, thickness);
-        pen.StartLineCap = MapCap(style.LineCap);
-        pen.EndLineCap = MapCap(style.LineCap);
-        pen.DashCap = MapCap(style.LineCap);
-        pen.LineJoin = MapJoin(style.LineJoin);
+    struct PaintKey : IEquatable<PaintKey> {
+        internal int Paint, Current;
+        internal Scalar Opacity;
+        public bool Equals(PaintKey other) {
+            return Paint == other.Paint && Current == other.Current && Opacity.Equals(other.Opacity);
+        }
+        public override int GetHashCode() { return Paint ^ (Current << 12) ^ Opacity.GetHashCode(); }
+    }
+    static int PaintSlot(string paint, Scalar opacity, SvgStyle style, Ctx ctx) {
+        if (paint == "none" || opacity.Slot == 0 && opacity.Constant <= 0) return 0;
+        var key = new PaintKey { Paint = ctx.Value(paint), Current = ctx.Value(style.Color), Opacity = opacity };
+        int slot;
+        if (!ctx.Paints.TryGetValue(key, out slot)) {
+            slot = ctx.Target.Paints.Count;
+            ctx.Paints.Add(key, slot);
+            ctx.Target.Paints.Add(key);
+        }
+        return slot;
+    }
+    struct PenKey : IEquatable<PenKey> {
+        internal int Brush;
+        internal Scalar Width;
+        internal PenLineCap Cap;
+        internal PenLineJoin Join;
+        internal string Dash;
+        public bool Equals(PenKey other) {
+            return Brush == other.Brush && Width.Equals(other.Width) && Cap == other.Cap && Join == other.Join && Dash == other.Dash;
+        }
+        public override bool Equals(object obj) { return obj is PenKey && Equals((PenKey)obj); }
+        public override int GetHashCode() {
+            return Brush.GetHashCode() ^ Width.GetHashCode() ^ ((int)Cap << 4) ^ (int)Join ^ (Dash == null ? 0 : Dash.GetHashCode());
+        }
+    }
+
+    static int PenSlot(SvgStyle style, Ctx ctx) {
+        if (style.StrokeWidth.Slot == 0 && !IsFinitePositive(style.StrokeWidth.Constant)) return 0;
+        int brush = PaintSlot(style.Stroke, style.StrokeOpacity, style, ctx);
+        if (brush == 0) return 0;
+        PenKey key = new PenKey { Brush = brush, Width = style.StrokeWidth, Cap = MapCap(style.LineCap), Join = MapJoin(style.LineJoin), Dash = style.DashArray };
+        int slot;
+        if (!ctx.Pens.TryGetValue(key, out slot)) {
+            slot = ctx.Target.Pens.Count;
+            ctx.Pens.Add(key, slot);
+            ctx.Target.Pens.Add(key);
+        }
+        return slot;
+    }
+    static Pen MakePen(PenKey key, Brush brush, double thickness) {
+        if (brush == null || !IsFinitePositive(thickness)) return null;
+        Pen pen = new Pen(brush, thickness);
+        pen.StartLineCap = key.Cap;
+        pen.EndLineCap = key.Cap;
+        pen.DashCap = key.Cap;
+        pen.LineJoin = key.Join;
         pen.MiterLimit = 4;
-        if (style.DashArray != null) {
-            string dash = style.DashArray.Trim();
+        if (key.Dash != null) {
+            string dash = key.Dash.Trim();
             if (dash != "none" && dash.Length > 0) {
                 List<double> numbers = ParseNumbers(dash);
                 List<double> dashes = new List<double>();
@@ -569,9 +998,7 @@ static class SvgToWpf {
                 }
             }
         }
-        pen.Freeze();
-        ctx.Pens[key] = pen;
-        return pen;
+        return Frozen(pen);
     }
 
     static PenLineCap MapCap(string cap) {
@@ -586,119 +1013,179 @@ static class SvgToWpf {
         return PenLineJoin.Miter;
     }
 
-    static Brush MakeBrush(SvgStyle style, Ctx ctx) {
-        bool none;
+    static SolidColorBrush MakeBrush(string paint, double opacity, string current, Resolver ctx) {
         Color color;
-        if (!ResolveColor(style.Fill, style, ctx, out none, out color)) return null;
-        if (none) return null;
+        if (!ResolveColor(paint, current, ctx, out color)) return null;
         double alpha = color.A;
-        if (style.FillOpacity < 1) alpha *= Clamp(style.FillOpacity, 0, 1);
+        if (opacity < 1) alpha *= Clamp(opacity, 0, 1);
         if (alpha <= 0) return null;
-        SolidColorBrush brush = new SolidColorBrush(Color.FromArgb((byte)Clamp(alpha, 0, 255), color.R, color.G, color.B));
-        brush.Freeze();
+        byte a = (byte)Clamp(alpha, 0, 255);
+        int key = (a << 24) | (color.R << 16) | (color.G << 8) | color.B;
+        SolidColorBrush brush;
+        if (ctx.Brushes.TryGetValue(key, out brush)) return brush;
+        brush = Frozen(new SolidColorBrush(new Color { A = a, R = color.R, G = color.G, B = color.B }));
+        ctx.Brushes[key] = brush;
         return brush;
     }
 
-    static void WalkChildren(XmlElement parent, SvgStyle inherited, DrawingGroup target, Ctx ctx, int depth) {
-        if (depth > MaxDepth) return;
-        foreach (XmlNode node in parent.ChildNodes) {
-            XmlElement el = node as XmlElement;
-            if (el == null) continue;
-            ctx.Elements++;
-            if (ctx.Elements > MaxElements) throw new TooManyException();
-            try {
-                WalkElement(el, inherited, target, ctx, depth);
-            } catch (TooManyException) {
-                throw;
-            } catch (Exception) {
-#if PROBES
-                ctx.Skipped++;
-#endif
+    static void Walk(XmlReader reader, SvgStyle rootStyle, Ctx ctx) {
+        Frame[] frames = new Frame[MaxDepth + 2];
+        frames[0] = new Frame { Style = rootStyle, Matrix = Matrix.Identity };
+        TextCollector text = null;
+        int ignored = -1;
+        while (reader.Read()) {
+            int depth = reader.Depth;
+            XmlNodeType type = reader.NodeType;
+            if (depth == 0) continue;
+            if (ignored >= 0) {
+                if (depth == ignored && type == XmlNodeType.EndElement) ignored = -1;
+                continue;
             }
+            if (type == XmlNodeType.Element) {
+                bool empty = reader.IsEmptyElement;
+                if (text == null && depth - 1 > MaxDepth) { if (!empty) ignored = depth; continue; }
+                if (++ctx.Target.Elements > MaxElements) throw new TooManyException();
+                if (text != null && depth - text.Depth > MaxDepth) { if (!empty) ignored = depth; continue; }
+                if (depth == frames.Length) Array.Resize(ref frames, text.Depth + MaxDepth + 1);
+                Frame parent = frames[depth - 1];
+                string name = reader.LocalName;
+                int mark = ctx.Scoped;
+                bool open = false;
+                try {
+                    Scalar opacity;
+                    if (text != null) {
+                        if (name == "tspan") {
+                            text.Flush(parent);
+                            SvgStyle style = ApplyAttributes(reader, parent.Style, ctx, out opacity);
+                            open = true;
+                            text.Move(reader);
+                            if (!empty) frames[depth] = new Frame { Style = style, Opacity = ctx.Product(parent.Opacity, opacity) };
+                            continue;
+                        }
+                    } else if (name == "g" || name == "svg" || name == "text") {
+                        SvgStyle style = ApplyAttributes(reader, parent.Style, ctx, out opacity);
+                        if (empty) {
+                            if (name == "text") ctx.Skip();
+                            continue;
+                        }
+                        Matrix matrix = ParseTransform(reader.GetAttribute("transform"));
+                        if (name == "svg") matrix = Matrix.Multiply(NestedSvgMatrix(reader), matrix);
+                        matrix.Append(parent.Matrix);
+                        bool push = !opacity.IsOne || matrix.M11 != 1 || matrix.M22 != 1 || matrix.M12 != 0 || matrix.M21 != 0;
+                        Matrix flat = push ? Matrix.Identity : matrix;
+                        if (name == "text") text = new TextCollector(reader, flat.OffsetX, flat.OffsetY);
+                        if (push) ctx.Push(opacity, matrix);
+                        frames[depth] = new Frame { Style = style, Matrix = flat, Pushed = push, Opacity = 1, Mark = mark, Scoped = true };
+                        open = true;
+                        continue;
+                    } else if (name == "rect" || name == "circle" || name == "ellipse" || name == "polygon" ||
+                        name == "polyline" || name == "line" || name == "path") {
+                        DrawShape(reader, parent, ctx);
+                    } else if (name != "title" && name != "desc") ctx.Skip();
+                } catch (XmlException) { throw; }
+                catch (Exception) { ctx.Skip(); }
+                finally { if (!open) ctx.Unscope(mark); }
+                if (!empty) ignored = depth;
+            } else if (type == XmlNodeType.EndElement) {
+                Frame frame = frames[depth];
+                try {
+                    if (text != null) {
+                        text.Flush(frame);
+                        if (depth != text.Depth) continue;
+                        TextCollector complete = text;
+                        text = null;
+                        if (!complete.Compile(ctx)) ctx.Skip();
+                    }
+                } catch (Exception) { ctx.Skip(); }
+                if (frame.Scoped) ctx.Unscope(frame.Mark);
+                if (frame.Pushed) ctx.Pop();
+            } else if (text != null && IsText(type)) text.Append(reader.Value);
         }
     }
 
-    static void WalkElement(XmlElement el, SvgStyle inherited, DrawingGroup target, Ctx ctx, int depth) {
-        if (depth > MaxDepth) return;
-        string name = el.LocalName;
-        if (name == "defs" || name == "style" || name == "script") {
-#if PROBES
-            ctx.Skipped++;
-#endif
-            return;
+    static void DrawShape(XmlReader el, Frame parent, Ctx ctx) {
+        Scalar opacity;
+        SvgStyle style = ApplyAttributes(el, parent.Style, ctx, out opacity);
+        int corner;
+        Geometry geometry = BuildGeometry(el, ctx, out corner);
+        if (geometry == null) { ctx.Skip(); return; }
+        Matrix matrix = ParseTransform(el.GetAttribute("transform"));
+        matrix.Append(parent.Matrix);
+        if (!matrix.IsIdentity) {
+            if (geometry.IsFrozen) geometry = (Geometry)geometry.Clone();
+            geometry.Transform = new MatrixTransform(matrix);
         }
-        if (name == "title" || name == "desc") return;
-        if (name == "tspan") {
-#if PROBES
-            ctx.Skipped++;
-#endif
-            return;
-        }
-        if (name == "g" || name == "svg") {
-            SvgStyle style = inherited.Copy();
-            ApplyAttributes(el, style, ctx);
-            Matrix matrix = ParseTransform(Attr(el, "transform"));
-            if (name == "svg") matrix = Matrix.Multiply(NestedSvgMatrix(el), matrix);
-            DrawingGroup group = new DrawingGroup();
-            group.Opacity = ElementOpacity(el, ctx);
-            if (!matrix.IsIdentity) group.Transform = Frozen(new MatrixTransform(matrix));
-            WalkChildren(el, style, group, ctx, depth + 1);
-            if (group.Children.Count > 0) {
-                group.Freeze();
-                target.Children.Add(group);
-            }
-            return;
-        }
-        if (name == "rect" || name == "circle" || name == "ellipse" || name == "polygon" || name == "polyline" || name == "line" || name == "path") {
-            SvgStyle style = inherited.Copy();
-            ApplyAttributes(el, style, ctx);
-            Geometry geometry = BuildGeometry(el, style, ctx);
-            if (geometry == null) {
-#if PROBES
-                ctx.Skipped++;
-#endif
-                return;
-            }
-            Brush brush = name == "line" ? null : MakeBrush(style, ctx);
-            Pen pen = MakePen(style, ctx);
-            if (brush == null && pen == null) return;
-            Matrix matrix = ParseTransform(Attr(el, "transform"));
-            if (!matrix.IsIdentity) {
-                // Geometry.Parse hands back a frozen geometry, which cannot take a transform; a clone can.
-                if (geometry.IsFrozen) geometry = (Geometry)geometry.Clone();
-                geometry.Transform = new MatrixTransform(matrix);
-            }
-            GeometryDrawing shape = new GeometryDrawing(brush, pen, Frozen(geometry));
-            shape.Freeze();
-            AddDrawing(target, shape, ElementOpacity(el, ctx));
-            return;
-        }
-        if (name == "text") {
-            ApplyTextTransform(el, inherited, target, ctx);
-            return;
-        }
-#if PROBES
-        ctx.Skipped++;
-#endif
+        Frozen(geometry);
+        int fill = el.LocalName == "line" ? 0 : PaintSlot(style.Fill, style.FillOpacity, style, ctx);
+        int pen = PenSlot(style, ctx);
+        if (fill == 0 && pen == 0) return;
+        ctx.Target.Bytes += 256;
+        var cmd = new DrawCmd { Kind = Op.Shape, Geometry = geometry, Corner = corner, Fill = fill, Pen = pen };
+        if (corner != 0 || ctx.Target.Pens[pen].Width.Slot != 0) ctx.Target.DynamicGeometry = true;
+        if (!opacity.IsOne) ctx.Push(opacity, Matrix.Identity);
+        ctx.Commands.Add(cmd);
+        if (!opacity.IsOne) ctx.Pop();
     }
 
-    static void ApplyTextTransform(XmlElement el, SvgStyle inherited, DrawingGroup target, Ctx ctx) {
-        Matrix matrix = ParseTransform(Attr(el, "transform"));
-        DrawingGroup group = new DrawingGroup();
-        if (!matrix.IsIdentity) group.Transform = Frozen(new MatrixTransform(matrix));
-        if (!DrawText(el, inherited, group, ctx)) {
-#if PROBES
-            ctx.Skipped++;
-#endif
-            return;
+    static DrawCmd[] Pack(Template t, Palette p) {
+        DrawCmd[] commands = p == null ? t.Commands : new DrawCmd[t.Commands.Length];
+        int count = 0;
+        Rect bounds = Rect.Empty;
+        for (int i = 0; i < t.Commands.Length; i++) {
+            DrawCmd cmd = t.Commands[i];
+            if (cmd.Kind == Op.Shape) {
+                if (cmd.Corner != 0) {
+                    Corner corner = t.Corners[cmd.Corner];
+                    RectangleGeometry rect = Round(corner.Rect.Rect, corner.X.Get(p), corner.Y.Get(p));
+                    if (corner.Rect.Transform != null) rect.Transform = corner.Rect.Transform;
+                    cmd.Geometry = Frozen(rect);
+                }
+                if (count > 0 && Merge(ref commands[count - 1], cmd, t.Pens[cmd.Pen], p, ref bounds)) continue;
+            }
+            commands[count++] = cmd;
         }
-        if (group.Children.Count > 0) {
-            group.Freeze();
-            target.Children.Add(group);
+        if (count != commands.Length) Array.Resize(ref commands, count);
+        foreach (DrawCmd cmd in commands)
+            if (cmd.Geometry != null && !cmd.Geometry.IsFrozen) cmd.Geometry.Freeze();
+        return commands;
+    }
+    static bool Nonzero(Geometry geometry) {
+        StreamGeometry stream = geometry as StreamGeometry;
+        if (stream != null) return stream.FillRule == FillRule.Nonzero;
+        PathGeometry path = geometry as PathGeometry;
+        return path != null && path.FillRule == FillRule.Nonzero;
+    }
+    static bool Merge(ref DrawCmd last, DrawCmd cmd, PenKey pen, Palette p, ref Rect batchBounds) {
+        if (last.Kind != Op.Shape || last.Fill != cmd.Fill || last.Pen != cmd.Pen) return false;
+        if (cmd.Fill != 0 && (Nonzero(last.Geometry) || Nonzero(cmd.Geometry))) return false;
+        GeometryGroup batch = last.Geometry as GeometryGroup;
+        Rect bounds = batch == null ? last.Geometry.Bounds : batchBounds;
+        Rect next = cmd.Geometry.Bounds;
+        if (bounds.IsEmpty || next.IsEmpty) return false;
+        Rect padded = next;
+        double margin = Math.Max(0, pen.Width.Get(p)) * (pen.Join == PenLineJoin.Miter ? 4 : 2);
+        if (!IsFinite(margin)) return false;
+        padded.Inflate(margin, margin);
+        if (bounds.IntersectsWith(padded)) return false;
+        if (batch == null) {
+            batch = new GeometryGroup();
+            batch.Children.Add(last.Geometry);
+            last.Geometry = batch;
         }
+        batch.Children.Add(cmd.Geometry);
+        bounds.Union(next);
+        batchBounds = bounds;
+        return true;
     }
 
-    static Geometry BuildGeometry(XmlElement el, SvgStyle style, Ctx ctx) {
+    static RectangleGeometry Round(Rect rect, double rx, double ry) {
+        if (double.IsNaN(rx) && double.IsNaN(ry)) return new RectangleGeometry(rect);
+        if (double.IsNaN(rx)) rx = ry;
+        if (double.IsNaN(ry)) ry = rx;
+        return new RectangleGeometry(rect, Clamp(rx, 0, rect.Width / 2), Clamp(ry, 0, rect.Height / 2));
+    }
+    static Geometry BuildGeometry(XmlReader el, Ctx ctx, out int corner) {
+        corner = 0;
         string name = el.LocalName;
         if (name == "rect") {
             double x = AttrNum(el, "x", 0);
@@ -706,18 +1193,18 @@ static class SvgToWpf {
             double width = AttrNum(el, "width", 0);
             double height = AttrNum(el, "height", 0);
             if (!(width > 0) || !(height > 0)) return null;
-            double rx = AttrNum(el, "rx", double.NaN);
-            double ry = AttrNum(el, "ry", double.NaN);
-            string styleRadius = StyleProperty(el, "rx");
-            if (styleRadius != null) rx = Num(ResolveValue(styleRadius, ctx, 0) ?? styleRadius, rx);
-            string styleRadiusY = StyleProperty(el, "ry");
-            if (styleRadiusY != null) ry = Num(ResolveValue(styleRadiusY, ctx, 0) ?? styleRadiusY, ry);
-            if (double.IsNaN(rx) && double.IsNaN(ry)) return new RectangleGeometry(new Rect(x, y, width, height));
-            if (double.IsNaN(rx)) rx = ry;
-            if (double.IsNaN(ry)) ry = rx;
-            rx = Clamp(rx, 0, width / 2);
-            ry = Clamp(ry, 0, height / 2);
-            return new RectangleGeometry(new Rect(x, y, width, height), rx, ry);
+            Scalar rx = AttrNum(el, "rx", double.NaN);
+            Scalar ry = AttrNum(el, "ry", double.NaN);
+            string styleRadius = StyleProperty(ctx, "rx");
+            if (styleRadius != null) rx = ctx.Number(styleRadius, rx);
+            string styleRadiusY = StyleProperty(ctx, "ry");
+            if (styleRadiusY != null) ry = ctx.Number(styleRadiusY, ry);
+            Rect rect = new Rect(x, y, width, height);
+            if (rx.Slot == 0 && ry.Slot == 0) return Round(rect, rx.Constant, ry.Constant);
+            RectangleGeometry shape = new RectangleGeometry(rect);
+            corner = ctx.Target.Corners.Count;
+            ctx.Target.Corners.Add(new Corner { X = rx, Y = ry, Rect = shape });
+            return shape;
         }
         if (name == "circle") {
             double r = AttrNum(el, "r", 0);
@@ -735,20 +1222,24 @@ static class SvgToWpf {
                 new Point(AttrNum(el, "x2", 0), AttrNum(el, "y2", 0)));
         }
         if (name == "polygon" || name == "polyline") {
-            List<double> numbers = ParseNumbers(Attr(el, "points"));
-            if (numbers.Count < 4) return null;
+            string points = el.GetAttribute("points");
+            int i = 0;
+            double x, y, nextX, nextY;
+            if (points == null || !NextNumber(points, ref i, out x) || !NextNumber(points, ref i, out y) ||
+                !NextNumber(points, ref i, out nextX) || !NextNumber(points, ref i, out nextY)) return null;
             StreamGeometry geometry = new StreamGeometry();
             using (StreamGeometryContext context = geometry.Open()) {
-                context.BeginFigure(new Point(numbers[0], numbers[1]), name == "polygon", name == "polygon");
-                for (int i = 2; i + 1 < numbers.Count; i += 2) context.LineTo(new Point(numbers[i], numbers[i + 1]), true, false);
+                context.BeginFigure(new Point(x, y), name == "polygon", name == "polygon");
+                do { context.LineTo(new Point(nextX, nextY), true, false); }
+                while (NextNumber(points, ref i, out nextX) && NextNumber(points, ref i, out nextY));
             }
             return geometry;
         }
         if (name == "path") {
-            string data = Attr(el, "d");
-            if (data == null || data.Trim().Length == 0) return null;
+            string data = el.GetAttribute("d");
+            if (string.IsNullOrWhiteSpace(data)) return null;
             try {
-                return Geometry.Parse(data);
+                return SimplePath(data) ?? Geometry.Parse(data);
             } catch (Exception) {
                 return null;
             }
@@ -756,61 +1247,144 @@ static class SvgToWpf {
         return null;
     }
 
-    static bool DrawText(XmlElement el, SvgStyle inherited, DrawingGroup target, Ctx ctx) {
-        SvgStyle style = inherited.Copy();
-        ApplyAttributes(el, style, ctx);
-        target.Opacity = ElementOpacity(el, ctx);
-        double anchorX = AttrNum(el, "x", double.NaN);
-        double anchorY = AttrNum(el, "y", double.NaN);
-        double dx = AttrNum(el, "dx", 0);
-        double dy = AttrNum(el, "dy", double.NaN);
-        List<TextRun> runs = new List<TextRun>();
-        TextCollector collector = new TextCollector();
-        CollectTextRuns(el, style, 1, runs, collector, ctx, 0);
-        PruneWhitespaceRuns(runs);
-        if (runs.Count == 0) return false;
-        DrawTextRuns(runs, anchorX, anchorY, dx, dy, target, ctx);
-        return true;
-    }
-
     sealed class TextCollector {
-        internal StringBuilder Plain = new StringBuilder();
-        internal double X = double.NaN, Y = double.NaN, Dx, Dy;
-        internal void Move(double x, double y, double dx, double dy) {
+        readonly List<TextRun> runs = new List<TextRun>();
+        readonly double anchorX, anchorY, dx, dy, translateX, translateY;
+        volatile Layout cached;
+        internal readonly int Depth;
+        string plain;
+        StringBuilder parts;
+        double X = double.NaN, Y = double.NaN, Dx, Dy;
+        internal TextCollector(XmlReader el, double tx, double ty) {
+            Depth = el.Depth;
+            translateX = tx; translateY = ty;
+            anchorX = AttrNum(el, "x", double.NaN);
+            anchorY = AttrNum(el, "y", double.NaN);
+            dx = AttrNum(el, "dx", 0);
+            dy = AttrNum(el, "dy", double.NaN);
+        }
+        internal void Move(XmlReader el) {
+            double x = AttrNum(el, "x", double.NaN), y = AttrNum(el, "y", double.NaN);
             if (!double.IsNaN(x)) X = x;
             if (!double.IsNaN(y)) Y = y;
-            Dx += dx;
-            Dy += dy;
+            Dx += AttrNum(el, "dx", 0);
+            Dy += AttrNum(el, "dy", 0);
         }
-    }
-
-    static void CollectTextRuns(XmlElement el, SvgStyle style, double opacity, List<TextRun> runs, TextCollector collector, Ctx ctx, int depth) {
-        foreach (XmlNode node in el.ChildNodes) {
-            XmlElement child = node as XmlElement;
-            if (child == null) {
-                if (node.NodeType == XmlNodeType.Text || node.NodeType == XmlNodeType.CDATA || node.NodeType == XmlNodeType.Whitespace || node.NodeType == XmlNodeType.SignificantWhitespace) collector.Plain.Append(node.Value);
-                continue;
+        internal void Append(string value) {
+            if (value.Length == 0) return;
+            if (plain == null) { plain = value; return; }
+            if (parts == null) parts = new StringBuilder(plain);
+            parts.Append(value);
+        }
+        internal void Flush(Frame frame) {
+            if (plain == null) return;
+            runs.Add(new TextRun(parts == null ? plain : parts.ToString(), X, Y, Dx, Dy, frame.Style, frame.Opacity));
+            plain = null;
+            parts = null;
+            X = Y = double.NaN;
+            Dx = Dy = 0;
+        }
+        internal bool Compile(Ctx ctx) {
+            PruneWhitespaceRuns(runs);
+            if (runs.Count == 0) return false;
+            foreach (TextRun run in runs) {
+                run.Fill = PaintSlot(run.Style.Fill, run.Style.FillOpacity, run.Style, ctx);
+                ctx.Target.Bytes += 640L + 32L * run.Text.Length;
             }
-            ctx.Elements++;
-            if (ctx.Elements > MaxElements) throw new TooManyException();
-            if (child.LocalName != "tspan" || depth >= MaxDepth) continue;
-            FlushTextRun(runs, collector, style, opacity);
-            SvgStyle runStyle = style.Copy();
-            ApplyAttributes(child, runStyle, ctx);
-            collector.Move(AttrNum(child, "x", double.NaN), AttrNum(child, "y", double.NaN), AttrNum(child, "dx", 0), AttrNum(child, "dy", 0));
-            CollectTextRuns(child, runStyle, opacity * ElementOpacity(child, ctx), runs, collector, ctx, depth + 1);
+            ctx.Commands.Add(new DrawCmd { Kind = Op.Label, Label = this });
+            return true;
         }
-        FlushTextRun(runs, collector, style, opacity);
-    }
-
-    static void FlushTextRun(List<TextRun> runs, TextCollector collector, SvgStyle style, double opacity) {
-        if (collector.Plain.Length == 0) return;
-        runs.Add(new TextRun(collector.Plain.ToString(), collector.X, collector.Y, collector.Dx, collector.Dy, style, opacity));
-        collector.Plain.Length = 0;
-        collector.X = double.NaN;
-        collector.Y = double.NaN;
-        collector.Dx = 0;
-        collector.Dy = 0;
+        bool Matches(Layout layout, Palette p, double dip) {
+            if (layout == null || layout.Dip != dip) return false;
+            for (int i = 0; i < runs.Count; i++) {
+                FontData old = layout.Parts[i].Font, font = p.Fonts[runs[i].Style.Font];
+                if (old.FontSize != font.FontSize || old.Bold != font.Bold || old.Italic != font.Italic ||
+                    old.FontFamily != font.FontFamily) return false;
+            }
+            return true;
+        }
+        internal void Emit(DrawingCollection target, Palette p, double dip, ref Dictionary<string, Typeface[]> faces) {
+            Layout layout = cached;
+            if (!Matches(layout, p, dip)) {
+                if (faces == null) faces = new Dictionary<string, Typeface[]>();
+                layout = Shape(p, dip, faces);
+                cached = layout;
+            }
+            for (int i = 0; i < runs.Count; i++) {
+                TextRun run = runs[i];
+                Brush brush = p.Brushes[run.Fill];
+                Part part = layout.Parts[i];
+                if (brush == null || !IsFinite(part.X) || !IsFinite(part.Y)) continue;
+                double opacity = run.Opacity.Get(p);
+                DrawingGroup wrapper = opacity < 1 || part.Glyphs == null ? new DrawingGroup() : null;
+                if (part.Glyphs == null) {
+                    if (faces == null) faces = new Dictionary<string, Typeface[]>();
+                    FormattedText formatted = Format(run.Text, part.Font, dip, faces, brush);
+                    if (formatted == null) continue;
+                    if (run.Style.Underline) formatted.SetTextDecorations(TextDecorations.Underline);
+                    using (DrawingContext dc = wrapper.Open()) dc.DrawText(formatted, new Point(part.X, part.Y));
+                } else {
+                    DrawingCollection output = wrapper == null ? target : wrapper.Children;
+                    foreach (GlyphRun glyph in part.Glyphs) output.Add(new GlyphRunDrawing(brush, glyph));
+                }
+                if (wrapper != null) {
+                    if (opacity < 1) wrapper.Opacity = opacity;
+                    target.Add(wrapper);
+                }
+            }
+        }
+        Layout Shape(Palette p, double dip, Dictionary<string, Typeface[]> faces) {
+            Part[] parts = new Part[runs.Count];
+            FormattedText[] formatted = new FormattedText[runs.Count];
+            int first = 0;
+            double x = double.IsNaN(anchorX) ? 0 : anchorX;
+            double y = double.IsNaN(anchorY) ? 0 : anchorY;
+            for (int i = 0; i < runs.Count; i++) {
+                TextRun run = runs[i];
+                if (i > 0 && (run.HasX || run.HasY)) {
+                    ApplyAnchor(parts, first, i - 1);
+                    first = i;
+                }
+                if (run.HasX) x = run.X;
+                if (run.HasY) y = run.Y;
+                x += run.Dx;
+                y += run.Dy;
+                if (i == 0) {
+                    x += dx;
+                    if (!double.IsNaN(dy)) y += dy;
+                }
+                FontData font = p.Fonts[run.Style.Font];
+                FormattedText text = Format(run.Text, font, dip, faces, Brushes.Black);
+                formatted[i] = text;
+                double width = text == null ? 0 : text.WidthIncludingTrailingWhitespace;
+                parts[i] = new Part { Font = font, X = x, Y = y - (text == null ? 0 : text.Baseline), Width = width };
+                x += width;
+            }
+            ApplyAnchor(parts, first, runs.Count - 1);
+            for (int i = 0; i < parts.Length; i++) {
+                parts[i].X += translateX;
+                parts[i].Y += translateY;
+                if (formatted[i] == null || runs[i].Style.Underline || !IsFinite(parts[i].X) || !IsFinite(parts[i].Y)) continue;
+                DrawingGroup shaped = new DrawingGroup();
+                using (DrawingContext dc = shaped.Open()) dc.DrawText(formatted[i], new Point(parts[i].X, parts[i].Y));
+                DrawingCollection children = shaped.Children;
+                GlyphRun[] glyphs = new GlyphRun[children.Count];
+                for (int j = 0; j < glyphs.Length; j++) {
+                    GlyphRunDrawing glyph = children[j] as GlyphRunDrawing;
+                    if (glyph == null || glyph.GlyphRun == null || glyph.ForegroundBrush != Brushes.Black) { glyphs = null; break; }
+                    glyphs[j] = glyph.GlyphRun;
+                }
+                parts[i].Glyphs = glyphs;
+            }
+            return new Layout { Dip = dip, Parts = parts };
+        }
+        void ApplyAnchor(Part[] parts, int first, int last) {
+            string anchor = runs[first].Style.Anchor;
+            if (anchor != "middle" && anchor != "end") return;
+            double total = parts[last].X + parts[last].Width - parts[first].X;
+            double shift = anchor == "middle" ? -total / 2 : -total;
+            for (int i = first; i <= last; i++) parts[i].X += shift;
+        }
     }
 
     static void PruneWhitespaceRuns(List<TextRun> runs) {
@@ -824,116 +1398,53 @@ static class SvgToWpf {
         while (runs.Count > 0 && runs[0].Text.Trim().Length == 0) runs.RemoveAt(0);
     }
 
-    static void ApplyAnchor(List<TextRun> runs, int first, int last) {
-        if (first < 0 || last < first || last >= runs.Count) return;
-        string anchor = runs[first].Style.Anchor;
-        if (anchor != "middle" && anchor != "end") return;
-        TextRun start = runs[first];
-        TextRun end = runs[last];
-        double total = end.X + end.Width - start.X;
-        double shift = anchor == "middle" ? -total / 2 : -total;
-        for (int i = first; i <= last; i++) runs[i].X += shift;
+    sealed class Layout {
+        internal double Dip;
+        internal Part[] Parts;
+    }
+    struct Part {
+        internal FontData Font;
+        internal double X, Y, Width;
+        internal GlyphRun[] Glyphs;
     }
 
     sealed class TextRun {
         internal string Text;
-        internal double X, Y, Dx, Dy, Opacity, Width;
+        internal double X, Y, Dx, Dy;
+        internal Scalar Opacity;
+        internal int Fill;
         internal bool HasX, HasY;
         internal SvgStyle Style;
-        internal FormattedText Formatted;
-        internal TextRun(string text, double x, double y, double dx, double dy, SvgStyle style, double opacity) {
+        internal TextRun(string text, double x, double y, double dx, double dy, SvgStyle style, Scalar opacity) {
             Text = text; X = x; Y = y; Dx = dx; Dy = dy; Style = style; Opacity = opacity;
             HasX = !double.IsNaN(x); HasY = !double.IsNaN(y);
         }
     }
 
-    static FormattedText Format(string text, SvgStyle style, Ctx ctx) {
-        double size = IsFinitePositive(style.FontSize) ? style.FontSize : 16;
-        FontStyle fontStyle = style.Italic ? FontStyles.Italic : FontStyles.Normal;
-        FontWeight weight = style.Bold ? FontWeights.Bold : FontWeights.Normal;
-        double pixelsPerDip = ctx.Theme.PixelsPerDip;
-        if (!IsFinitePositive(pixelsPerDip)) pixelsPerDip = 1.0;
+    static Typeface Face(FontData style, Dictionary<string, Typeface[]> cache, bool fallback) {
+        string key = fallback ? string.Empty : style.FontFamily ?? string.Empty;
+        Typeface[] faces;
+        if (!cache.TryGetValue(key, out faces)) cache[key] = faces = new Typeface[4];
+        int index = (style.Italic ? 1 : 0) | (style.Bold ? 2 : 0);
+        if (faces[index] == null) {
+            FontStyle fontStyle = style.Italic ? FontStyles.Italic : FontStyles.Normal;
+            FontWeight weight = style.Bold ? FontWeights.Bold : FontWeights.Normal;
+            string family = fallback ? "Segoe UI" : PickFontFamily(style);
+            faces[index] = new Typeface(new FontFamily(family), fontStyle, weight, FontStretches.Normal);
+        }
+        return faces[index];
+    }
+
+    static FormattedText Format(string text, FontData font, double dip, Dictionary<string, Typeface[]> faces, Brush brush) {
+        double size = IsFinitePositive(font.FontSize) ? font.FontSize : 16;
         try {
             return new FormattedText(text, CultureInfo.InvariantCulture, FlowDirection.LeftToRight,
-                new Typeface(new FontFamily(PickFontFamily(style)), fontStyle, weight, FontStretches.Normal),
-                size, Brushes.Black, null, TextFormattingMode.Ideal, pixelsPerDip);
+                Face(font, faces, false), size, brush, null, TextFormattingMode.Ideal, dip);
         } catch (Exception) {
             try {
                 return new FormattedText(text, CultureInfo.InvariantCulture, FlowDirection.LeftToRight,
-                    new Typeface(new FontFamily("Segoe UI"), fontStyle, weight, FontStretches.Normal),
-                    size, Brushes.Black, null, TextFormattingMode.Ideal, pixelsPerDip);
-            } catch (Exception) {
-                return null;
-            }
-        }
-    }
-
-    static void DrawFormatted(FormattedText formatted, double x, double y, DrawingGroup target, double opacity) {
-        DrawingGroup group = new DrawingGroup();
-        using (DrawingContext context = group.Open()) context.DrawText(formatted, new Point(x, y));
-        group.Opacity = opacity;
-        group.Freeze();
-        target.Children.Add(group);
-    }
-
-    static void PaintText(FormattedText formatted, SvgStyle style, Ctx ctx) {
-        bool none;
-        Color color;
-        if (!ResolveColor(style.Fill, style, ctx, out none, out color) || none) return;
-        double alpha = color.A;
-        if (style.FillOpacity < 1) alpha *= Clamp(style.FillOpacity, 0, 1);
-        if (alpha <= 0) return;
-        SolidColorBrush brush = new SolidColorBrush(Color.FromArgb((byte)Clamp(alpha, 0, 255), color.R, color.G, color.B));
-        brush.Freeze();
-        formatted.SetForegroundBrush(brush);
-        if (style.Underline) formatted.SetTextDecorations(TextDecorations.Underline);
-    }
-
-    static bool IsTextPaintable(SvgStyle style, Ctx ctx) {
-        bool none;
-        Color color;
-        if (!ResolveColor(style.Fill, style, ctx, out none, out color) || none) return false;
-        double alpha = color.A;
-        if (style.FillOpacity < 1) alpha *= Clamp(style.FillOpacity, 0, 1);
-        return alpha > 0;
-    }
-
-    static void DrawTextRuns(List<TextRun> runs, double textX, double textY, double textDx, double textDy, DrawingGroup target, Ctx ctx) {
-        int chunkFirst = 0;
-        double cursorX = double.IsNaN(textX) ? 0 : textX;
-        double cursorY = double.IsNaN(textY) ? 0 : textY;
-        for (int i = 0; i < runs.Count; i++) {
-            TextRun run = runs[i];
-            if (run.HasX || run.HasY) {
-                if (i > 0) ApplyAnchor(runs, chunkFirst, i - 1);
-                chunkFirst = i;
-            }
-            if (run.HasX) cursorX = run.X;
-            cursorX += run.Dx;
-            if (run.HasY) cursorY = run.Y;
-            cursorY += run.Dy;
-            run.X = cursorX;
-            run.Y = cursorY;
-            if (i == 0) {
-                run.X += textDx;
-                if (!double.IsNaN(textDy)) run.Y += textDy;
-                cursorX = run.X;
-                cursorY = run.Y;
-            }
-            FormattedText formatted = Format(run.Text, run.Style, ctx);
-            if (formatted == null) continue;
-            run.Width = formatted.WidthIncludingTrailingWhitespace;
-            cursorX += run.Width;
-            if (IsTextPaintable(run.Style, ctx)) {
-                PaintText(formatted, run.Style, ctx);
-                run.Formatted = formatted;
-            }
-        }
-        ApplyAnchor(runs, chunkFirst, runs.Count - 1);
-        for (int i = 0; i < runs.Count; i++) {
-            TextRun run = runs[i];
-            if (run.Formatted == null || !IsFinite(run.X) || !IsFinite(run.Y)) continue;
-            DrawFormatted(run.Formatted, run.X, run.Y - run.Formatted.Baseline, target, run.Opacity);
+                    Face(font, faces, true), size, brush, null, TextFormattingMode.Ideal, dip);
+            } catch (Exception) { return null; }
         }
     }
 }

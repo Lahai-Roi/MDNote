@@ -161,6 +161,7 @@ static class HtmlTableProbe {
             PipeTableTypingCostCase();
             ManyHtmlTablesCaretCostCase();
             OpenerAttributeEditPreservesDownstreamCase();
+            VisibleTablesKeepLiveLayoutsCase();
             InvalidatePastCommentedCloseCase();
             ForgetTableKeySourceClearsLiveExtentCase();
             BasicSearchHtmlTableCase();
@@ -1069,6 +1070,37 @@ static class HtmlTableProbe {
             Check("perf15b: 20 caret moves across >= 100 visited tables stay O(1)",
                 checksDelta <= 80 && unfoldedInside && refoldedOutside,
                 "checks+" + checksDelta + " blocks=" + blocks + " unfold=" + unfoldedInside + " refold=" + refoldedOutside);
+        }
+    }
+
+    static void VisibleTablesKeepLiveLayoutsCase() {
+        var sb = new StringBuilder();
+        for (int i = 1; i <= 30; i++) sb.Append("<table>\n<tr><td>T").Append(i).Append("</td></tr>\n</table>\n\n");
+        using (Env env = Open(sb.ToString(), true, false, 900)) {
+            int totalLines = env.Editor.Document.LineCount;
+            Caret(env, totalLines, 1);
+            for (int line = 1; line <= totalLines; line += 4) {
+                env.Editor.ScrollToLine(line);
+                Pump(env);
+            }
+            env.Editor.ScrollToLine(1);
+            Pump(env);
+            Pump(env);
+            int visible = 0, released = 0;
+            for (int number = 1; number <= totalLines; number += 4) {
+                HtmlTableElement elem = TableElem(env, number);
+                if (elem == null || elem.Layout == null) continue;
+                visible++;
+                if (elem.Layout.IsReleased) released++;
+            }
+            Check("b29a: visible tables among 30 keep live layouts", visible > 0 && released == 0 && Shown(env, 1),
+                "visible=" + visible + " released=" + released);
+            long layoutsBefore = HtmlTableRender.DiagLayouts;
+            Pump(env);
+            Pump(env);
+            Pump(env);
+            Check("b29a: no re-measure per repaint when table 0 stays visible", HtmlTableRender.DiagLayouts == layoutsBefore,
+                "layouts+" + (HtmlTableRender.DiagLayouts - layoutsBefore));
         }
     }
 

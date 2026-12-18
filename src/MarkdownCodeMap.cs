@@ -1296,6 +1296,10 @@ internal static partial class MarkdownLivePreview {
     }
 
     internal static bool IsHtmlPre(BlockState state) { return HtmlHas(state, HtmlPre); }
+    internal static bool HtmlOnlyDetails(BlockState state) {
+        for (int i = 0; i < state.HtmlDepth; i++) if (state.HtmlKindAt(i) != HtmlDetails) return false;
+        return true;
+    }
 
     static int SkipHeadingSpace(string text, int start) {
         while (start < text.Length && (text[start] == ' ' || text[start] == '\t')) start++;
@@ -3739,7 +3743,11 @@ internal static partial class MarkdownLivePreview {
         bool usedAttached = blocks != null && (frontMatterOverride < 0 || floor == cachedFm);
         bool usedDetached = !usedAttached && detached != null && (frontMatterOverride < 0 || floor == detachedFm);
         if (usedAttached) {
-            if (!blocks.TryEnsure(line.LineNumber, Math.Min(limit, KeystrokeBlockScanLimit))) return UnknownBlockInfo();
+            if (!blocks.TryEnsure(line.LineNumber, Math.Min(limit, KeystrokeBlockScanLimit))) {
+                Session attachedSession = AttachedSession(document);
+                if (attachedSession != null) attachedSession.QueueBlockWarmup(line.LineNumber);
+                return UnknownBlockInfo();
+            }
             before = blocks.Before(line.LineNumber);
             after = blocks.After(line.LineNumber);
         } else if (usedDetached) {

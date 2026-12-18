@@ -431,6 +431,7 @@ async System.Threading.Tasks.Task WriteConvertedToPathAsync(string target,Encodi
     TakeLoadedFileStamp(documentFingerprintPath,committedStamp);
     if(!keepCachedBytes)documentOriginalBytes=null;
     if(explicitCodePage.HasValue&&(encoding.CodePage!=explicitCodePage.Value||encoding.GetPreamble().Length!=documentEncoding.GetPreamble().Length))explicitCodePage=null;
+    bool pathChanged=!SameFullPath(path,target);
     path=target;if(PlainText!=currentPlain)textMode=currentPlain;
     recoveredDocument=false;documentEncoding=encoding;
     bool assetBaseChanged=FolderChangedTo(NormalizedFolder(previousAssetBase),DocumentAssetBasePath());
@@ -438,7 +439,7 @@ async System.Threading.Tasks.Task WriteConvertedToPathAsync(string target,Encodi
     StoreCommittedBaseline(original,snapshot,newline,plain,saveCompletedCurrentState,assetBaseChanged);
     if(saveCompletedCurrentState){if(source!=null)source.BreakTypingRun();History.SealTypingRun();ForgetRecovery(activeDocument);}
     if(assetBaseChanged)UpdateUndoRedoTools();
-    RememberRecent(target);CaptureTab();FolderDocumentSaved();UpdateTitle();
+    RememberRecent(target);CaptureTab();SaveFilePositionAfterPublish(pathChanged);if(pathChanged)RefreshFolderSearchAfterNewFile(target);FolderDocumentSaved();UpdateTitle();
 }
 bool WaitForSaveTask(System.Threading.Tasks.Task<bool> task,int timeoutMilliseconds=300000){
     if(task.IsCompleted)return task.GetAwaiter().GetResult();

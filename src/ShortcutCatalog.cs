@@ -84,6 +84,7 @@ namespace MDNote {
             Add(list,group,"view.wordWrap","자동 줄바꿈",legacy:"wrap");
             Add(list,group,"view.headingMarks","제목 단계 표시");
             Add(list,group,"view.outline","목차","F10",legacy:"outline");
+            Add(list,group,"view.sidebarSearch","사이드바 검색");
             Add(list,group,"view.zoomIn","글자 확대","Ctrl+Plus",legacy:"zoomIn");
             Add(list,group,"view.zoomOut","글자 축소","Ctrl+Minus",legacy:"zoomOut");
             Add(list,group,"view.zoomReset","기본 글자 크기","Ctrl+0",legacy:"zoomReset");
@@ -133,6 +134,10 @@ namespace MDNote {
             Add(list,group,"table.rowRemove","행 제거",legacy:"rowRemove",scope:table);
             Add(list,group,"table.columnAdd","열 추가",legacy:"columnAdd",scope:table);
             Add(list,group,"table.columnRemove","열 제거",legacy:"columnRemove",scope:table);
+            Add(list,group,"table.moveColumnLeft","열 왼쪽으로 이동",scope:table);
+            Add(list,group,"table.moveColumnRight","열 오른쪽으로 이동",scope:table);
+            Add(list,group,"table.moveRowUp","행 위로 이동",scope:table);
+            Add(list,group,"table.moveRowDown","행 아래로 이동",scope:table);
             Add(list,group,"table.delete","표 삭제",legacy:"tableDelete",scope:table);
             Add(list,group,"table.paragraphAfter","아래 문단 추가",legacy:"tableParagraph",scope:table);
             Add(list,group,"table.outdent","표 내어쓰기","Ctrl+[",scope:table);

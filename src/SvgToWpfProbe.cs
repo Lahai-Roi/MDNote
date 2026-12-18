@@ -46,6 +46,7 @@ static class SvgToWpfProbe {
             Directory.CreateDirectory(Path.Combine(Folder, "png"));
             SampleChecks();
             LineAndOpacityChecks();
+            CustomPropertyChecks();
             TooManyCheck();
             MalformedCheck();
             HostileCheck();
@@ -290,6 +291,86 @@ static class SvgToWpfProbe {
             bitmap.CopyPixels(new Int32Rect(7, 5, 1, 1), pixel, 4, 0);
             Check("group opacity composites overlaps once", pixel[3] >= 126 && pixel[3] <= 129, "alpha=" + pixel[3]);
         }
+    }
+
+    static byte[] PixelAt(string svg, SvgTheme theme, int width, int height, int x, int y, out string error) {
+        double w, h;
+        Drawing drawing = SvgToWpf.Convert(svg, theme, out w, out h, out error);
+        if (drawing == null) return null;
+        DrawingVisual visual = new DrawingVisual();
+        using (DrawingContext context = visual.RenderOpen()) context.DrawDrawing(drawing);
+        RenderTargetBitmap bitmap = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
+        bitmap.Render(visual);
+        byte[] pixel = new byte[4];
+        bitmap.CopyPixels(new Int32Rect(x, y, 1, 1), pixel, 4, 0);
+        return pixel;
+    }
+
+    static bool IsRgb(byte[] pixel, int r, int g, int b) {
+        return pixel != null && pixel[3] == 255 && pixel[2] == r && pixel[1] == g && pixel[0] == b;
+    }
+
+    static int FirstGlyphWeight(Drawing drawing) {
+        GlyphRunDrawing glyph = drawing as GlyphRunDrawing;
+        if (glyph != null) return glyph.GlyphRun == null || glyph.GlyphRun.GlyphTypeface == null ? -1 : glyph.GlyphRun.GlyphTypeface.Weight.ToOpenTypeWeight();
+        DrawingGroup group = drawing as DrawingGroup;
+        if (group == null) return -1;
+        foreach (Drawing child in group.Children) {
+            int weight = FirstGlyphWeight(child);
+            if (weight >= 0) return weight;
+        }
+        return -1;
+    }
+
+    static int TextWeight(string svg) {
+        double w, h;
+        string error;
+        Drawing drawing = SvgToWpf.Convert(svg, new SvgTheme(), out w, out h, out error);
+        return drawing == null ? -1 : FirstGlyphWeight(drawing);
+    }
+
+    static void CustomPropertyChecks() {
+        string error;
+        string head = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"30\" height=\"10\">";
+        string scoped = head +
+            "<g style=\"--c:#ff0000\"><g style=\"--c:#00ff00\"><rect width=\"10\" height=\"10\" fill=\"var(--c,#0000ff)\"/></g>" +
+            "<rect x=\"10\" width=\"10\" height=\"10\" fill=\"var(--c,#0000ff)\"/></g>" +
+            "<g><rect x=\"20\" width=\"10\" height=\"10\" fill=\"var(--c,#0000ff)\"/></g></svg>";
+        byte[] inner = PixelAt(scoped, new SvgTheme(), 30, 10, 5, 5, out error);
+        byte[] outer = PixelAt(scoped, new SvgTheme(), 30, 10, 15, 5, out error);
+        byte[] sibling = PixelAt(scoped, new SvgTheme(), 30, 10, 25, 5, out error);
+        Check("inline --custom property is scoped to its element", IsRgb(inner, 0, 255, 0) && IsRgb(outer, 255, 0, 0) && IsRgb(sibling, 0, 0, 255),
+            "inner=" + Hex(inner) + " outer=" + Hex(outer) + " sibling=" + Hex(sibling) + " " + error);
+
+        string emptyGroup = head + "<g style=\"--c:#ff0000\"/><rect width=\"10\" height=\"10\" fill=\"var(--c,#0000ff)\"/></svg>";
+        Check("an empty <g> leaks no inline --custom property", IsRgb(PixelAt(emptyGroup, new SvgTheme(), 30, 10, 5, 5, out error), 0, 0, 255), error);
+
+        string inherited = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"30\"><text x=\"1\" y=\"20\" font-weight=\"bold\"><tspan style=\"font-weight:var(--missing)\">Hi</tspan></text></svg>";
+        int normal = TextWeight("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"30\"><text x=\"1\" y=\"20\"><tspan>Hi</tspan></text></svg>");
+        int weight = TextWeight(inherited);
+        Check("an unresolved var() font keeps the inherited bold", weight > normal && weight >= 0, "weight=" + weight + " normal=" + normal);
+
+        string opacity = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"20\">" +
+            "<rect width=\"10\" height=\"10\" fill=\"#ff0000\" fill-opacity=\"50%\"/>" +
+            "<rect x=\"10\" y=\"10\" width=\"10\" height=\"10\" fill=\"#0000ff\" style=\"fill-opacity:50%\"/></svg>";
+        byte[] fillAlpha = PixelAt(opacity, new SvgTheme(), 20, 20, 5, 5, out error);
+        byte[] styleAlpha = PixelAt(opacity, new SvgTheme(), 20, 20, 15, 15, out error);
+        Check("fill-opacity accepts a percentage", fillAlpha != null && fillAlpha[3] >= 126 && fillAlpha[3] <= 129 &&
+            styleAlpha != null && styleAlpha[3] >= 126 && styleAlpha[3] <= 129, "alpha=" + (fillAlpha == null ? -1 : fillAlpha[3]) + "/" + (styleAlpha == null ? -1 : styleAlpha[3]));
+        string stroke = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"20\">" +
+            "<rect x=\"2\" y=\"2\" width=\"16\" height=\"16\" fill=\"none\" stroke=\"#00ff00\" stroke-width=\"4\" stroke-opacity=\"50%\"/></svg>";
+        byte[] strokeAlpha = PixelAt(stroke, new SvgTheme(), 20, 20, 1, 10, out error);
+        Check("stroke-opacity accepts a percentage", strokeAlpha != null && strokeAlpha[3] >= 126 && strokeAlpha[3] <= 129, "alpha=" + (strokeAlpha == null ? -1 : strokeAlpha[3]));
+
+        SvgTheme bare = new SvgTheme();
+        bare.Vars = null;
+        string root = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\" style=\"--a:#123456\">" +
+            "<rect width=\"10\" height=\"10\" fill=\"var(--a)\"/></svg>";
+        Check("inline --custom property works when theme.Vars is null", IsRgb(PixelAt(root, bare, 10, 10, 5, 5, out error), 0x12, 0x34, 0x56), error);
+    }
+
+    static string Hex(byte[] pixel) {
+        return pixel == null ? "null" : pixel[3].ToString("x2") + pixel[2].ToString("x2") + pixel[1].ToString("x2") + pixel[0].ToString("x2");
     }
 
     static void TooManyCheck() {

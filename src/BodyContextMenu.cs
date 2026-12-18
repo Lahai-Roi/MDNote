@@ -14,10 +14,11 @@ public partial class MainWindow {
 #endif
     ContextMenu bodyMenu;
     MenuItem bodyCodeCopy,bodyCut,bodyCopy,bodyCopyPlain,bodyPaste,bodyPastePlain,bodySelectAll,bodyLink;
-    Separator bodySepCode,bodySepAll,bodySepPaste,bodySepLink;
+    MenuItem bodyTableColumnLeft,bodyTableColumnRight,bodyTableRowUp,bodyTableRowDown;
+    Separator bodySepCode,bodySepAll,bodySepPaste,bodySepLink,bodySepTable;
     int bodyMenuPressAt=-1;TextAnchor bodyMenuPressAnchor;TextDocument bodyMenuPressDocument;bool bodyMenuPressDrawn;int bodyMenuOpens;
     Action bodyPressCleanup;SourceEditor bodyPressOwner;
-    SourceEditor bodyMenuSource;TextDocument bodyCodeDocument;TextAnchor bodyCodeStart,bodyCodeEnd;
+    SourceEditor bodyMenuSource;TextDocument bodyCodeDocument,bodyTableDocument;TextAnchor bodyCodeStart,bodyCodeEnd,bodyTableAnchor;
     void HookBodyMenu(ICSharpCode.AvalonEdit.Editing.TextArea area){
         if(area==null)return;
         area.PreviewMouseRightButtonDown-=BodyMenuPointer;
@@ -214,6 +215,11 @@ public partial class MainWindow {
         bodyPastePlain=BodyItem("서식 없이 붙여넣기","edit.pastePlain",delegate{PasteClipboard(true);});
         bodySepLink=BodySeparator();
         bodyLink=BodyItem("링크","format.link",delegate{RunAfterCompositionOrNow(InsertLink);});
+        bodySepTable=BodySeparator();
+        bodyTableColumnLeft=BodyItem("열 왼쪽으로 이동","table.moveColumnLeft",delegate{RunBodyTableMove(0);});
+        bodyTableColumnRight=BodyItem("열 오른쪽으로 이동","table.moveColumnRight",delegate{RunBodyTableMove(1);});
+        bodyTableRowUp=BodyItem("행 위로 이동","table.moveRowUp",delegate{RunBodyTableMove(2);});
+        bodyTableRowDown=BodyItem("행 아래로 이동","table.moveRowDown",delegate{RunBodyTableMove(3);});
     }
     void BodyMenuClosed(object sender,RoutedEventArgs e){
         int open=bodyMenuOpens;
@@ -226,8 +232,8 @@ public partial class MainWindow {
     internal void ClearBodyMenuReferences(SourceEditor closing){
         if(closing!=null&&bodyPressCleanup!=null&&Object.ReferenceEquals(closing,bodyPressOwner))bodyPressCleanup();
         if(closing!=null&&bodyMenuPressDocument!=null&&Object.ReferenceEquals(closing.Document,bodyMenuPressDocument)){bodyMenuPressAnchor=null;bodyMenuPressDocument=null;}
-        if(closing!=null&&!Object.ReferenceEquals(closing,bodyMenuSource)&&(bodyMenu==null||!Object.ReferenceEquals(closing,bodyMenu.PlacementTarget))&&(bodyCodeDocument==null||!Object.ReferenceEquals(closing.Document,bodyCodeDocument)))return;
-        bodyMenuSource=null;bodyCodeDocument=null;bodyCodeStart=bodyCodeEnd=null;bodyMenuPressAnchor=null;bodyMenuPressDocument=null;
+        if(closing!=null&&!Object.ReferenceEquals(closing,bodyMenuSource)&&(bodyMenu==null||!Object.ReferenceEquals(closing,bodyMenu.PlacementTarget))&&(bodyCodeDocument==null||!Object.ReferenceEquals(closing.Document,bodyCodeDocument))&&(bodyTableDocument==null||!Object.ReferenceEquals(closing.Document,bodyTableDocument)))return;
+        bodyMenuSource=null;bodyCodeDocument=null;bodyCodeStart=bodyCodeEnd=null;bodyTableDocument=null;bodyTableAnchor=null;bodyMenuPressAnchor=null;bodyMenuPressDocument=null;
         if(bodyMenu!=null){if(bodyMenu.IsOpen)bodyMenu.IsOpen=false;bodyMenu.PlacementTarget=null;}
     }
     static Visibility BodyShown(bool shown){return shown?Visibility.Visible:Visibility.Collapsed;}
@@ -256,8 +262,39 @@ public partial class MainWindow {
         bodySelectAll.IsEnabled=editor!=null&&editor.Document!=null;
         bool link=!PlainText&&edit&&selected;
         bodySepLink.Visibility=BodyShown(link);bodyLink.Visibility=BodyShown(link);bodyLink.IsEnabled=link&&!busy&&!LinkRejectsSelection();
+        bool canColLeft=false,canColRight=false,canRowUp=false,canRowDown=false;
+        bool tableMenu=!PlainText&&edit&&place&&editor!=null&&editor.Document!=null&&LiveTableAt(offset)&&MarkdownTableCommands.CanMoveTableAxis(editor.Document,offset,out canColLeft,out canColRight,out canRowUp,out canRowDown);
+        bodyTableDocument=tableMenu?editor.Document:null;bodyTableAnchor=null;
+        if(tableMenu){
+            int clamped=Math.Max(0,Math.Min(offset,editor.Document.TextLength));
+            int caret=Math.Max(0,Math.Min(editor.CaretIndex,editor.Document.TextLength));
+            bodyTableAnchor=editor.Document.CreateAnchor(clamped);
+            bodyTableAnchor.MovementType=clamped<caret?AnchorMovementType.BeforeInsertion:AnchorMovementType.AfterInsertion;
+        }
+        bool tableAllow=tableMenu&&!busy&&!MultiRowRectangle();
+        bodySepTable.Visibility=BodyShown(tableMenu);
+        bodyTableColumnLeft.Visibility=BodyShown(tableMenu);bodyTableColumnLeft.IsEnabled=tableAllow&&canColLeft;
+        bodyTableColumnRight.Visibility=BodyShown(tableMenu);bodyTableColumnRight.IsEnabled=tableAllow&&canColRight;
+        bodyTableRowUp.Visibility=BodyShown(tableMenu);bodyTableRowUp.IsEnabled=tableAllow&&canRowUp;
+        bodyTableRowDown.Visibility=BodyShown(tableMenu);bodyTableRowDown.IsEnabled=tableAllow&&canRowDown;
         ApplyMenuSkin(bodyMenu);
         return bodyMenu;
+    }
+    void RunBodyTableMove(int axisAction){
+        var owner=source;
+        var document=bodyTableDocument;
+        var anchor=bodyTableAnchor;
+        bodyTableDocument=null;bodyTableAnchor=null;
+        if(owner==null||document==null||anchor==null||!Object.ReferenceEquals(owner.Document,document)||!LiveFormat||MultiRowRectangle())return;
+        try{owner.RunAfterComposition(delegate{
+            if(!LiveFormat||!Object.ReferenceEquals(owner,source)||!Object.ReferenceEquals(document,source.Document)||anchor.IsDeleted||MultiRowRectangle())return;
+            int target=Math.Max(0,Math.Min(anchor.Offset,document.TextLength));
+            if(!LiveTableAt(target)||DocumentActionBlocked||!LiveTableCommandReady(target))return;
+            ExecuteLiveCommandCore(document,source.SelectionStart,source.SelectionLength,delegate(TextDocument d,int s,int l){
+                return TableMoveCommand(d,target,axisAction);
+            });
+            UpdateTableTools();
+        });}catch(Exception ex){ReportCommandFailure(ex);}
     }
     int LiveCodeRange(int offset,out int start,out int end){
         start=end=-1;
@@ -289,6 +326,7 @@ public partial class MainWindow {
         if(document==null||!Object.ReferenceEquals(document,bodyCodeDocument)||startAnchor==null||endAnchor==null||startAnchor.IsDeleted||endAnchor.IsDeleted)return;
         int from=startAnchor.Offset,to=endAnchor.Offset;
         if(from<0||to<=from||to>document.TextLength)return;
+        if(livePreview!=null&&!livePreview.ResolveEditThrough(to,MarkdownLivePreview.CommandBlockScanLimit))return;
         string text=MarkdownLivePreview.FenceBodyText(document,from,to);
         bodyCodeDocument=null;bodyCodeStart=bodyCodeEnd=null;
         if(text==null)return;

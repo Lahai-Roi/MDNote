@@ -723,21 +723,33 @@ bool PasteRowsIntoRectangle(string[] rows,bool literalRows=false){
     var edits=new List<SourceEdit>();
     int caret=slices[0].StartOffset;
     double leftX=RectangleSelectionHelper.RectangleLeftX(area,rectangle);
+    var guard=RectangleInsertGuard();
     for(int i=0;i<slices.Count;i++){
         var slice=slices[i];
+        int at=slice.StartOffset;
         string text=rows.Length==1?rows[0]:i<rows.Length?rows[i]:"";
-        int pad=slice.Length==0&&text.Length>0?RectangleSelectionHelper.RectangleVirtualPad(area,slice,leftX):0;
-        if(literalRows&&text.Length>0)text=PlainPasteRectangleRow(document,document.GetLineByOffset(slice.StartOffset),slice.StartOffset,text,slice.Length,pad);
-        else if(pad>0)text=new string(' ',pad)+text;
+        int pad=0;
+        if(slice.Length==0&&text.Length>0){
+            var line=document.GetLineByOffset(at);
+            if(at==line.EndOffset){
+                int column=Double.IsNaN(leftX)?slice.StartVisualColumn:RectangleSelectionHelper.CornerPositionAtX(area.TextView,line,leftX).VisualColumn;
+                pad=RectangleSelectionHelper.VirtualSpacePadding(area,at,column);
+                if(pad>0&&!RectangleSelectionHelper.GuardInsert(guard,line,ref at,ref pad))return false;
+            }
+        }
+        if(literalRows&&text.Length>0){
+            text=PlainPasteRectangleRow(document,document.GetLineByOffset(at),at,text,slice.Length,pad);
+            if(text==null)return false;
+        }else if(pad>0)text=new string(' ',pad)+text;
         if(slice.Length==0){
-            if(text.Length==0||!area.ReadOnlySectionProvider.CanInsert(slice.StartOffset))continue;
-            edits.Add(new SourceEdit(slice.StartOffset,0,text));
+            if(text.Length==0||!area.ReadOnlySectionProvider.CanInsert(at))continue;
+            edits.Add(new SourceEdit(at,0,text));
         }else{
             var deletable=new List<ISegment>(area.ReadOnlySectionProvider.GetDeletableSegments(slice));
             if(deletable.Count==0)continue;
             for(int k=0;k<deletable.Count;k++)edits.Add(new SourceEdit(deletable[k].Offset,deletable[k].Length,k==deletable.Count-1?text:""));
         }
-        if(i==0)caret=slice.StartOffset+text.Length;
+        if(i==0)caret=at+text.Length;
     }
     return RectangleSelectionHelper.ApplyEdits(source,edits,delegate{source.Select(caret,0);});
 }
@@ -754,7 +766,10 @@ static string PlainPasteRectangleRow(TextDocument document,DocumentLine line,int
     string prefix=document.GetText(line.Offset,at-line.Offset),suffix=document.GetText(end,line.EndOffset-end);
     if(pad>0){
         int marker=LiteralBlockMarker(prefix+padding+value+suffix);
-        if(marker>=0&&marker<prefix.Length)padding="&#32;"+padding.Substring(1);
+        if(marker>=0&&marker<prefix.Length){
+            if(prefix[marker]=='#'&&LiteralBlockMarker(prefix+value+suffix)!=marker)return null;
+            padding="&#32;"+padding.Substring(1);
+        }
     }
     return padding+CheckedPlainPasteLiteral(value,PlainPasteLiteralAt(document,at,value,true),prefix+padding,suffix,table,false,document.GetText(at,end-at));
 }
@@ -946,12 +961,10 @@ internal static class RectangleSelectionHelper {
         int documentColumn=1+Math.Max(0,Math.Min(line.Length,at-line.Offset));
         return new TextViewPosition(line.LineNumber,documentColumn){VisualColumn=column,IsAtEndOfLine=physical==end&&physical>start};
     }
-    static TextViewPosition ProjectCorner(ICSharpCode.AvalonEdit.Rendering.TextView view,DocumentLine line,TextViewPosition reference,double x,bool allowVirtualSpace=true){
-        var visual=view.GetOrConstructVisualLine(line);
-        int column,padding;var row=CornerRow(visual,reference,out column,out padding);
-        return PositionOnRow(view,line,visual,row,x,allowVirtualSpace);
-    }
     internal static TextViewPosition CornerPositionAtX(ICSharpCode.AvalonEdit.Rendering.TextView view, DocumentLine line, double x){
+        return CornerOnVisual(view,line,x,view.GetOrConstructVisualLine(line));
+    }
+    static TextViewPosition CornerOnVisual(ICSharpCode.AvalonEdit.Rendering.TextView view,DocumentLine line,double x,VisualLine visual){
         var reference=new TextViewPosition(line.LineNumber,line.Length+1);
         var area=((IServiceProvider)view).GetService(typeof(TextArea)) as TextArea;
         if(area!=null){
@@ -960,7 +973,8 @@ internal static class RectangleSelectionHelper {
             else if(rectangle!=null&&rectangle.StartPosition.Line==line.LineNumber)reference=rectangle.StartPosition;
             else if(!view.Document.IsInUpdate&&area.Caret.Line==line.LineNumber)reference=area.Caret.Position;
         }
-        return ProjectCorner(view,line,reference,x,true);
+        int column,padding;var row=CornerRow(visual,reference,out column,out padding);
+        return PositionOnRow(view,line,visual,row,x);
     }
     internal static bool TryGetBoxAnchors(TextArea area,RectangleSelection rectangle,out double startX,out double endX,out bool explicitAnchor){
         startX=Double.NaN;endX=Double.NaN;explicitAnchor=false;
@@ -987,11 +1001,14 @@ internal static class RectangleSelectionHelper {
     internal static int RectangleVirtualPad(TextArea area,SelectionSegment slice,double leftX){
         var line=area.Document.GetLineByOffset(slice.StartOffset);
         if(slice.StartOffset!=line.EndOffset)return 0;
-        var visual=area.TextView.GetOrConstructVisualLine(line);
-        if(visual.LastDocumentLine!=line)return 0;
+        return VisibleRectanglePad(area,slice,leftX,area.TextView.GetOrConstructVisualLine(line));
+    }
+    internal static int VisibleRectanglePad(TextArea area,SelectionSegment slice,double leftX,VisualLine visual){
+        var line=visual.LastDocumentLine;
+        if(slice.StartOffset!=line.EndOffset)return 0;
         int content=ContentVisualLength(visual);
-        if(content>=visual.VisualLength||Double.IsNaN(leftX))return VirtualSpacePadding(area,slice.StartOffset,slice.StartVisualColumn);
-        return Math.Max(0,CornerPositionAtX(area.TextView,line,leftX).VisualColumn-content);
+        int column=content>=visual.VisualLength||Double.IsNaN(leftX)?slice.StartVisualColumn:CornerOnVisual(area.TextView,line,leftX,visual).VisualColumn;
+        return Math.Max(0,column-content);
     }
     internal static double RectangleLeftX(TextArea area,RectangleSelection rectangle){
         double startX,endX;bool explicitAnchor;
@@ -1007,6 +1024,13 @@ internal static class RectangleSelectionHelper {
             var visual=area.TextView.GetOrConstructVisualLine(line);
             return visual.FirstDocumentLine==line?visual:null;
         }catch(InvalidOperationException){return null;}
+    }
+    internal static bool GuardInsert(Func<DocumentLine,int,int> guard,DocumentLine line,ref int at,ref int pad){
+        if(guard==null)return true;
+        int target=guard(line,at);
+        if(target<0)return false;
+        if(target!=at)pad=0;
+        at=target;return true;
     }
     internal static List<SourceEdit> PlanCaretRows(TextArea area,DocumentLine first,int column,string[] rows,string newline,Func<DocumentLine,int,int> guard,out int caret,bool fromCaret=false,Func<DocumentLine,int,string,int,string> serialize=null){
         var edits=new List<SourceEdit>();var line=first;var document=area.Document;var view=area.TextView;
@@ -1038,7 +1062,9 @@ internal static class RectangleSelectionHelper {
                     tail.Append(newline);
                     if(rows[i].Length==0)continue;
                     if(padding==null)padding=new string(' ',Math.Max(0,(int)Math.Round(x/view.WideSpaceWidth,MidpointRounding.AwayFromZero)));
-                    tail.Append(serialize==null?padding+rows[i]:serialize(null,-1,rows[i],padding.Length));
+                    string appended=serialize==null?padding+rows[i]:serialize(null,-1,rows[i],padding.Length);
+                    if(appended==null)return null;
+                    tail.Append(appended);
                 }
                 int end=document.TextLength;
                 if(!area.ReadOnlySectionProvider.CanInsert(end))return null;
@@ -1056,11 +1082,11 @@ internal static class RectangleSelectionHelper {
                 visualColumn=position.VisualColumn;at=line.Offset+position.Column-1;
                 if(visual.LastDocumentLine!=line&&visual.GetRelativeOffset(visualColumn)>line.Length)return null;
             }
-            if(i!=0&&guard!=null){at=guard(line,at);if(at<0)return null;}
+            int pad=text.Length>0?VirtualSpacePadding(area,at,visualColumn):0;
+            if(i!=0&&!GuardInsert(guard,line,ref at,ref pad))return null;
             if(text.Length>0){
                 if(!area.ReadOnlySectionProvider.CanInsert(at))return null;
-                int pad=VirtualSpacePadding(area,at,visualColumn);
-                if(serialize!=null)text=serialize(line,at,text,pad);
+                if(serialize!=null){text=serialize(line,at,text,pad);if(text==null)return null;}
                 else if(pad>0)text=new string(' ',pad)+text;
                 edits.Add(new SourceEdit(at,0,text));
             }
@@ -1285,13 +1311,16 @@ internal static class RectangleSelectionHelper {
         if(edits.Count==0)return true;
         if(dryRun)return !JoinsNewline(document,edits)&&!(editor.RectangleEditSession!=null&&editor.RectangleEditSession.StructureGate(edits));
         bool reverse=box.StartPosition.Line>box.EndPosition.Line;
-        return ApplyEdits(editor,edits,delegate{
+        Action resume=text.Length>0?editor.ContinueRectangleIme(box):null;
+        bool applied=ApplyEdits(editor,edits,delegate{
             int first=postRows[0].Offset;
             if(newline||rows.Length>1||first==postRows[postRows.Count-1].Offset){editor.Select(first,0);return;}
             var nextBox=BuildZeroWidthRectangle(area,postRows,reverse,leftX);
             AssignBox(area,nextBox);
             area.Caret.Position=nextBox.EndPosition;
         },gate:editor.RectangleEditSession!=null);
+        if(applied&&resume!=null)resume();
+        return applied;
     }
     internal static bool JoinsNewline(TextDocument document,List<SourceEdit> edits){
         var ordered=new List<SourceEdit>(edits);

@@ -205,6 +205,7 @@ public partial class MainWindow {
         if(!readingImmersion)return;
         CollapseChrome(topBarHost);CollapseChrome(documentTabs);CollapseChrome(ribbonHost);CollapseChrome(tableToolsHost);
         CollapseChrome(statusBar);CollapseChrome(updateStrip);CollapseChrome(outlineHost);CollapseChrome(outlineGrip);
+        SyncFolderSearch();
     }
     static void CollapseChrome(UIElement element){if(element!=null&&element.Visibility!=Visibility.Collapsed)element.Visibility=Visibility.Collapsed;}
     void ShowImmersionChrome(ImmersionState saved){
@@ -217,6 +218,7 @@ public partial class MainWindow {
         textGutter.ClearValue(FrameworkElement.MarginProperty);area.ClearValue(FrameworkElement.MarginProperty);searchHost.ClearValue(FrameworkElement.MarginProperty);
         LayoutMode();
         if(tableToolsBuilt)ApplyTableToolsVisibility();
+        SyncFolderSearch();
     }
     void NoteImmersionUpdateStrip(bool shown){
         if(!readingImmersion||immersionSaved==null)return;

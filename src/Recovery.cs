@@ -210,7 +210,7 @@ internal void RestoreSessionGroupsAndLaunch(List<List<RecoveryRecord>> groups){
         try{
             if(!restoredHere){restoredHere=RestoreSessionGroup(group);continue;}
             var window=new MainWindow {ShowActivated=!keepStartupFocus};window.Show();
-            if(!window.RestoreSessionGroup(group))window.CloseWithApproval();
+            if(!window.RestoreSessionGroup(group)){window.suppressClosePlacement=true;window.CloseWithApproval();}
         }catch(Exception){}
     }
     OpenLaunchFiles(restoredHere);
@@ -269,6 +269,7 @@ bool RestoreSessionGroup(List<RecoveryRecord> group){
                     ApplyLoadedFile(full,body,record.LoadEncoding,record.LoadFingerprint,bytes,buffer,newline,tabCodePage,record.LoadStamp);
                     if(record.PlainText!=PlainText){textMode=record.PlainText;savedTextMode=record.PlainText;SetModeRestoring(editing,false);}
                     if(source!=null&&source.Document!=null)source.Select(Math.Max(0,Math.Min(record.Caret,source.Document.TextLength)),0);
+                    MarkFilePositionBaseline(activeDocument);
                     CaptureTab();
                 }
             }else{
@@ -280,6 +281,7 @@ bool RestoreSessionGroup(List<RecoveryRecord> group){
                 if(tabs.Count!=0||!CanReuseSessionStarter())CreateTab();
                 ApplyRestoredDraft(record,body,full,origin,String.IsNullOrEmpty(origin)?null:record.Name);
                 if(source!=null&&source.Document!=null)source.Select(Math.Max(0,Math.Min(record.Caret,source.Document.TextLength)),0);
+                MarkFilePositionBaseline(activeDocument);
                 CaptureTab();
             }
             tabs.Add(activeDocument);
@@ -292,7 +294,7 @@ bool RestoreSessionGroup(List<RecoveryRecord> group){
         DocumentTab target=previous!=null&&documents.Contains(previous)?previous:activeTab??tabs[0];
         if(!Object.ReferenceEquals(target,activeDocument)){switchingTabs=true;documentTabs.SelectedItem=target.Item;switchingTabs=false;SwitchTab(target);}
         UpdateTitle();RefreshTabCaption();RefreshOutline();ScheduleExternalCheck();
-        if(source!=null&&source.Document!=null)MarkdownLivePreview.Session.SafeBringCaretToView(source.TextArea);
+        if(source!=null&&source.Document!=null){MarkdownLivePreview.Session.SafeBringCaretToView(source.TextArea);if(tabs.Contains(activeDocument))MarkFilePositionBaseline(activeDocument);}
     }
     return tabs.Count>0;
 }
@@ -363,7 +365,7 @@ bool AllDirtyDraftsDurable(){
     return true;
 }
 /* Windows shutdown cannot wait for an unfinished IME composition before flushing drafts. */bool FlushRecoveryDraftsForSessionEnd(){if(!RecoveryStore.Enabled)return false;try{FlushDocumentChanges();}catch(Exception){}bool allWritten=true;foreach(var state in new List<DocumentTab>(documents)){try{if(!CaptureRecoveryDraft(state,true))allWritten=false;}catch(Exception){allWritten=false;}}return allWritten;}
-void FlushForSessionEnd(){if(sessionEndFlushed)return;sessionEndFlushed=true;if(fileOpenRunning)CancelFileOpen();FinishComposition();if(TryCloseWithSession())return;if(FlushRecoveryDraftsForSessionEnd())DropCancelledSessionGroupIfDurable();}
+void FlushForSessionEnd(){if(sessionEndFlushed)return;sessionEndFlushed=true;if(fileOpenRunning)CancelFileOpen();FinishComposition();try{CaptureAndFlushFilePositions();}catch(Exception){}if(TryCloseWithSession())return;if(FlushRecoveryDraftsForSessionEnd())DropCancelledSessionGroupIfDurable();}
 internal static void FlushAllForSessionEnd(){sessionEnding=true;var current=Application.Current;if(current==null)return;var editors=new List<MainWindow>();foreach(Window window in current.Windows){var editor=window as MainWindow;if(editor!=null)editors.Add(editor);}foreach(var editor in editors){try{editor.FlushForSessionEnd();}catch(Exception){}}}
 /* Only WM_ENDSESSION with wParam FALSE signals cancellation; Windows can activate the window during a real shutdown. */
 IntPtr SessionEndMessage(IntPtr hwnd,int message,IntPtr wParam,IntPtr lParam,ref bool handled){

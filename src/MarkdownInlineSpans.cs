@@ -182,6 +182,63 @@ internal static class MarkdownInlineSpans {
         return relative;
     }
 
+    internal static int StepOut(List<Span> spans, string text, int relative) {
+        if (spans == null || string.IsNullOrEmpty(text)) return StepOut(spans, relative);
+        bool[] mask = MarkerMask(spans, text.Length);
+        int direction = 0;
+        for (int pass = 0; pass < MaxStepPasses; pass++) {
+            int moved = -1;
+            for (int i = 0; i < spans.Count; i++) {
+                Span span = spans[i];
+                if (span.Kind == SpanKind.Atomic) {
+                    int end = span.OpenStart + span.OpenLen;
+                    if (span.OpenStart < relative && relative < end) {
+                        moved = relative - span.OpenStart <= end - relative ? span.OpenStart : end;
+                        direction = moved < relative ? -1 : 1;
+                        break;
+                    }
+                    continue;
+                }
+                if (span.CloseLen <= 0) continue;
+                if (span.CloseStart < relative && relative < span.CloseStart + span.CloseLen && direction >= 0) {
+                    moved = span.CloseStart + span.CloseLen;
+                    direction = 1;
+                    break;
+                }
+                if (span.OpenStart < relative && relative < span.OpenStart + span.OpenLen && direction <= 0) {
+                    moved = span.OpenStart;
+                    direction = -1;
+                    break;
+                }
+                if (span.CloseStart == relative && direction >= 0) {
+                    moved = span.CloseStart + span.CloseLen;
+                    direction = 1;
+                    break;
+                }
+                if (span.OpenStart + span.OpenLen == relative && direction <= 0) {
+                    moved = span.OpenStart;
+                    direction = -1;
+                    break;
+                }
+                if (IsSplittable(span) && span.OpenStart + span.OpenLen < relative && relative < span.CloseStart) {
+                    if (direction <= 0 && !AnyContent(mask, text, span.OpenStart + span.OpenLen, relative)) {
+                        moved = span.OpenStart;
+                        direction = -1;
+                        break;
+                    }
+                    if (direction >= 0 && !AnyContent(mask, text, relative, span.CloseStart)) {
+                        moved = span.CloseStart + span.CloseLen;
+                        direction = 1;
+                        break;
+                    }
+                }
+            }
+            if (moved < 0 || moved == relative) break;
+            relative = moved;
+        }
+        return relative;
+    }
+
     internal static Span? SpanOf(List<Span> spans, Replacement marker, out bool isOpener) {
         isOpener = false;
         if (spans == null) return null;
@@ -352,32 +409,21 @@ internal static class MarkdownInlineSpans {
     internal static string RepairPastedEmphasis(string line, int from, int to, string pasted, bool table) {
         if (pasted.IndexOfAny(new[] { '*', '_' }) < 0 || from < 0 || from > to || to > line.Length ||
             (long)line.Length - (to - from) + pasted.Length > MarkdownLivePreview.ParseLimit) return pasted;
-        var intended = MarkdownLivePreview.InlineTokens(pasted, 0, table, conservativeReferences: true);
-        if (!intended.Exists(t => t.Kind == InlineTokenKind.Emphasis || t.Kind == InlineTokenKind.Strong)) return pasted;
-        var actual = MarkdownLivePreview.InlineTokens(line.Substring(0, from) + pasted + line.Substring(to), 0, table, conservativeReferences: true);
-        if (InsideOpaqueInline(actual, from, from + pasted.Length)) return pasted;
-        var intact = new Dictionary<int, InlineToken>();
-        foreach (var token in actual)
-            if (token.Kind == InlineTokenKind.Emphasis || token.Kind == InlineTokenKind.Strong) intact[token.Start] = token;
-        var markers = new SortedDictionary<int, KeyValuePair<int, string>>();
-        foreach (var token in intended) {
+        var intended = new List<Span>();
+        foreach (InlineToken token in MarkdownLivePreview.RawInlineTokens(pasted, table)) {
             if (token.Kind != InlineTokenKind.Emphasis && token.Kind != InlineTokenKind.Strong) continue;
-            InlineToken match;
-            if (intact.TryGetValue(from + token.Start, out match) && match.Kind == token.Kind && match.BodyStart == from + token.BodyStart &&
-                match.BodyEnd == from + token.BodyEnd && match.End == from + token.End) continue;
-            string tag = token.Kind == InlineTokenKind.Strong ? "strong" : "em";
-            markers[token.Start] = new KeyValuePair<int, string>(token.BodyStart - token.Start, "<" + tag + ">");
-            markers[token.BodyEnd] = new KeyValuePair<int, string>(token.End - token.BodyEnd, "</" + tag + ">");
+            intended.Add(new Span { Kind = SpanKind.Emphasis, OpenStart = from + token.Start, OpenLen = token.BodyStart - token.Start,
+                CloseStart = from + token.BodyEnd, CloseLen = token.End - token.BodyEnd });
         }
-        if (markers.Count == 0) return pasted;
-        var built = new StringBuilder(pasted.Length);
-        int at = 0;
-        foreach (var marker in markers) {
-            if (marker.Key < at) return pasted;
-            built.Append(pasted, at, marker.Key - at).Append(marker.Value.Value);
-            at = marker.Key + marker.Value.Key;
-        }
-        return built.Append(pasted, at, pasted.Length - at).ToString();
+        if (intended.Count == 0) return pasted;
+        string edited = line.Substring(0, from) + pasted + line.Substring(to);
+        var actual = MarkdownLivePreview.RawInlineTokens(edited, table);
+        int caret = from + pasted.Length;
+        if (InsideOpaqueInline(actual, from, caret)) return pasted;
+        var fixes = DelimiterRepairs(intended, edited, table, from, caret, actual);
+        if (fixes.Count == 0) return pasted;
+        string repaired = ApplyDelimiterRepairs(edited, fixes, ref caret);
+        return repaired.Substring(from, caret - from);
     }
 
     static bool InsideOpaqueInline(List<InlineToken> tokens, int from, int to) {
@@ -442,30 +488,7 @@ internal static class MarkdownInlineSpans {
                 }
             }
             if (escape) {
-                var protect = new bool[line.Length];
-                foreach (var token in tokens) {
-                    switch (token.Kind) {
-                        case InlineTokenKind.Code:
-                        case InlineTokenKind.Math:
-                        case InlineTokenKind.Image:
-                        case InlineTokenKind.Footnote:
-                        case InlineTokenKind.Autolink:
-                        case InlineTokenKind.HtmlLiteral:
-                        case InlineTokenKind.HtmlComment:
-                            MarkRun(protect, token.Start, token.End - token.Start);
-                            break;
-                        case InlineTokenKind.Html:
-                        case InlineTokenKind.Link:
-                        case InlineTokenKind.Reference:
-                            if (token.Tag != null && InlineHtml.OpaqueBody(token.Tag.Name)) {
-                                MarkRun(protect, token.Start, token.End - token.Start);
-                            } else {
-                                MarkRun(protect, token.Start, token.BodyStart - token.Start);
-                                MarkRun(protect, token.BodyEnd, token.End - token.BodyEnd);
-                            }
-                            break;
-                    }
-                }
+                var protect = OpaqueMask(tokens, line.Length);
                 line = start == edge ? EscapeEquals(line, protect) : EscapeEquals(line.Substring(0, start), protect) + line.Substring(edge);
             } else if (start != edge) line = line.Remove(start, edge - start);
             lines[i] = line;
@@ -477,6 +500,9 @@ internal static class MarkdownInlineSpans {
         editStart = from; editEnd = to;
         before = after = string.Empty;
         if (blocks != null) NormalizePastedInlineLines(lines, blocks, enclosing);
+        List<Span> originalEnclosing = enclosing;
+        spans = WidenPaddedCode(spans, source, from, to);
+        enclosing = WidenPaddedCode(enclosing, source, from, to);
         bool[] mask = MarkerMask(spans, source.Length);
         int padFirst = blocks != null && blocks[0] && AnyChar(mask, 0, from) ? 1 : 0;
         int padLast = blocks != null && blocks[lines.Length - 1] && AnyChar(mask, to, source.Length) ? 1 : 0;
@@ -553,7 +579,87 @@ internal static class MarkdownInlineSpans {
             if (!last) built.Append(first ? firstClosing : closing);
             built.Append(line, end, line.Length - end);
         }
+        if (!code) return built.ToString();
+        bool dropFirst = dropOpen.Exists(p => p.Kind == SpanKind.Code);
+        bool dropLast = dropClose.Exists(p => p.Kind == SpanKind.Code);
+        int codeStart = editStart, codeEnd = editEnd;
+        string codeBefore = before, codeAfter = after;
+        string encoded = BalancePastedCode(originalEnclosing, source, from, to, lines, newline, dropFirst, dropLast, firstClosing, lastOpening,
+            ref codeStart, ref codeEnd, ref codeBefore, ref codeAfter);
+        if (encoded == null) return built.ToString();
+        editStart = codeStart; editEnd = codeEnd;
+        before = codeBefore; after = codeAfter;
+        return encoded;
+    }
+
+    static List<Span> WidenPaddedCode(List<Span> list, string source, int from, int to) {
+        if (list == null) return list;
+        List<Span> widened = null;
+        for (int i = 0; i < list.Count; i++) {
+            Span span = list[i];
+            if (span.Kind != SpanKind.Code || span.CloseLen <= 0) continue;
+            int inner = span.OpenStart + span.OpenLen;
+            if (CodePadding(source, inner, span.CloseStart) != 1 || from < inner + 1 || to > span.CloseStart - 1) continue;
+            if (widened == null) widened = new List<Span>(list);
+            span.OpenLen += 1;
+            span.OpenText = source.Substring(span.OpenStart, span.OpenLen);
+            span.CloseStart -= 1;
+            span.CloseLen += 1;
+            span.CloseText = source.Substring(span.CloseStart, span.CloseLen);
+            widened[i] = span;
+        }
+        return widened ?? list;
+    }
+
+    static string BalancePastedCode(List<Span> enclosing, string source, int from, int to, string[] lines, string newline,
+        bool dropFirst, bool dropLast, string firstClosing, string lastOpening,
+        ref int editStart, ref int editEnd, ref string before, ref string after) {
+        int index = enclosing.FindIndex(p => p.Kind == SpanKind.Code);
+        if (index < 0 || lines.Length < 2) return null;
+        Span code = enclosing[index];
+        var outer = new List<Span>(enclosing);
+        outer.RemoveAt(index);
+        string closing, opening;
+        SplitMarkers(outer, out closing, out opening);
+        int inner = code.OpenStart + code.OpenLen, closeEnd = code.CloseStart + code.CloseLen;
+        int pad = CodePadding(source, inner, code.CloseStart);
+        int headStart = inner + (pad > 0 && from > inner ? pad : 0), headEnd = from - (pad > 0 && from == code.CloseStart ? pad : 0);
+        int tailStart = to + (pad > 0 && to == inner ? pad : 0), tailEnd = code.CloseStart - (pad > 0 && to < code.CloseStart ? pad : 0);
+        if (headEnd < headStart || tailEnd < tailStart) return null;
+        string head = source.Substring(headStart, headEnd - headStart), tail = source.Substring(tailStart, tailEnd - tailStart);
+        int last = lines.Length - 1;
+        if ((!dropFirst && head.Length + lines[0].Length == 0) || (!dropLast && lines[last].Length + tail.Length == 0)) return null;
+        var built = new StringBuilder();
+        string firstOpen = string.Empty, lastClose = string.Empty;
+        for (int i = 0; i <= last; i++) {
+            string line = lines[i];
+            bool first = i == 0, final = i == last;
+            if (!first) built.Append(newline);
+            if (first && dropFirst) { built.Append(firstClosing); continue; }
+            if (final && dropLast) { built.Append(lastOpening); continue; }
+            if (!first && !final && line.Length == 0) continue;
+            string content = (first ? head : string.Empty) + line + (final ? tail : string.Empty);
+            string open, close;
+            CodeFence(content, out open, out close);
+            int openAt = first ? code.OpenStart : opening.Length;
+            string lineText = (first ? source.Substring(0, code.OpenStart) : opening) + open + content + close +
+                (final ? source.Substring(closeEnd) : closing);
+            if (!CodeSpanAt(lineText, openAt, openAt + open.Length + content.Length + close.Length)) return null;
+            if (first) firstOpen = open;
+            else built.Append(opening).Append(open);
+            built.Append(line);
+            if (final) lastClose = close;
+            else built.Append(close).Append(closing);
+        }
+        if (!dropFirst) { editStart = code.OpenStart; before = firstOpen + head; }
+        if (!dropLast) { editEnd = closeEnd; after = tail + lastClose; }
         return built.ToString();
+    }
+
+    static bool CodeSpanAt(string line, int openStart, int closeEnd) {
+        foreach (Span span in ParsedSpans(line, false))
+            if (span.Kind == SpanKind.Code && span.OpenStart == openStart && span.CloseStart + span.CloseLen == closeEnd) return true;
+        return false;
     }
 
     static string PasteEdgeText(string text, int start, int end, List<Span> dropped, bool opening) {
@@ -597,19 +703,7 @@ internal static class MarkdownInlineSpans {
         return true;
     }
 
-    internal static string Rebalance(List<Span> spans, string text, int start, int end, string inserted, out int caret, bool joined = false) {
-        if (text == null) text = string.Empty;
-        if (inserted == null) inserted = string.Empty;
-        List<Span> marked;
-        string markedText;
-        bool sentinels = MarkUnderscores(spans, text, inserted, out marked, out markedText);
-        List<UnderscoreRepair> flips;
-        string result = RebalanceCore(sentinels ? marked : spans, markedText, start, end, inserted, out caret, joined, out flips);
-        return ResolveUnderscores(result, true, ref caret, sentinels, flips);
-    }
-
-    static string RebalanceCore(List<Span> spans, string text, int start, int end, string inserted, out int caret, bool joined, out List<UnderscoreRepair> flips) {
-        flips = null;
+    internal static string Rebalance(List<Span> spans, string text, int start, int end, string inserted, out int caret, bool joined = false, bool table = false) {
         if (text == null) text = string.Empty;
         if (inserted == null) inserted = string.Empty;
         if (start < 0) start = 0;
@@ -724,48 +818,67 @@ internal static class MarkdownInlineSpans {
         });
         var keep = new bool[restores.Count];
         var stack = new List<int>(restores.Count);
+        var codePairs = new List<int>();
         for (int i = 0; i < restores.Count; i++) {
             keep[i] = true;
             if (stack.Count > 0) {
                 int top = stack[stack.Count - 1];
-                if (restores[top].Pos == restores[i].Pos && !restores[top].Opener && restores[i].Opener &&
-                    SameDelimiter(restores[top].Text, restores[i].Text)) {
+                Restore closer = restores[top], opener = restores[i];
+                bool code = closer.Kind == SpanKind.Code && opener.Kind == SpanKind.Code &&
+                    closer.PartnerStart >= 0 && closer.PartnerLen > 0 && opener.PartnerStart >= 0 && opener.PartnerLen > 0;
+                if (closer.Pos == opener.Pos && !closer.Opener && opener.Opener && (code || closer.Text == opener.Text)) {
                     keep[top] = false;
                     keep[i] = false;
                     stack.RemoveAt(stack.Count - 1);
+                    if (code) { codePairs.Add(top); codePairs.Add(i); }
                     continue;
                 }
             }
             stack.Add(i);
+        }
+        for (int k = 0; k < codePairs.Count; k += 2) {
+            int closerIndex = codePairs[k], openerIndex = codePairs[k + 1];
+            int editCount = edits.Count;
+            if (FusePairedCode(text, inserted, start, end, restores[closerIndex], restores[openerIndex], edits, restores, keep, table, ref seq)) continue;
+            edits.RemoveRange(editCount, edits.Count - editCount);
+            if (restores[closerIndex].Text != restores[openerIndex].Text) { keep[closerIndex] = true; keep[openerIndex] = true; }
         }
         if (spans != null && (end > start || joined)) {
             bool anyKept = false;
             for (int i = 0; i < keep.Length; i++) if (keep[i]) { anyKept = true; break; }
             if (!anyKept) {
                 if (inserted.Length == 0) FuseAdjacentEmphasis(spans, removed, mask, text, start, end, edits, ref seq);
-            } else FuseRestoredNeighbors(spans, removed, text, start, end, inserted, edits, restores, keep, ref seq);
+            } else FuseRestoredNeighbors(spans, removed, text, start, end, inserted, edits, restores, keep, table, ref seq);
         }
         string result = null;
-        int finalCaret = caret;
+        int[] positions = spans != null && spans.Exists(IsDelimiter) ? new int[text.Length] : null;
+        Dictionary<int, SourceEdit> fixes = null;
         for (int pass = 0; pass <= restores.Count; pass++) {
             List<Restored> tracked;
-            result = AssembleRebalanced(text, inserted, edits, restores, keep, out finalCaret, out tracked);
-            int dropIdx = FindInvalidAdjacentOpener(result, tracked, restores);
+            if (pass > 0 && positions != null) Array.Clear(positions, 0, positions.Length);
+            result = AssembleRebalanced(text, inserted, edits, restores, keep, out caret, out tracked, positions);
+            if (positions != null) {
+                var retained = ProjectDelimiters(spans, delegate(int at, int length) {
+                    if (at < 0 || at + length > positions.Length || positions[at + length - 1] != positions[at] + length - 1) return -1;
+                    return positions[at] - 1;
+                });
+                fixes = DelimiterRepairs(retained, result, table, caret - inserted.Length, caret);
+            }
+            int dropIdx = FindInvalidAdjacentOpener(result, tracked, restores, table, fixes);
             if (dropIdx < 0) break;
             keep[dropIdx] = false;
             if (restores[dropIdx].PartnerStart >= 0 && restores[dropIdx].PartnerLen > 0)
                 AddRemove(edits, restores[dropIdx].PartnerStart, restores[dropIdx].PartnerLen, seq++);
         }
-        foreach (Edit edit in edits) {
-            if (edit.Flip == null || edit.Start != edit.Flip.Span.OpenStart) continue;
-            if (flips == null) flips = new List<UnderscoreRepair>();
-            flips.Add(edit.Flip);
-        }
-        caret = finalCaret;
-        return result;
+        return fixes == null ? result : ApplyDelimiterRepairs(result, fixes, ref caret);
     }
 
-    static string AssembleRebalanced(string text, string inserted, List<Edit> baseEdits, List<Restore> restores, bool[] keep, out int caret, out List<Restored> tracked) {
+    static void MapCopiedRange(int[] positions, int source, int length, int target) {
+        if (positions == null) return;
+        for (int i = 0; i < length; i++) positions[source + i] = target + i + 1;
+    }
+
+    static string AssembleRebalanced(string text, string inserted, List<Edit> baseEdits, List<Restore> restores, bool[] keep, out int caret, out List<Restored> tracked, int[] positions = null) {
         var edits = new List<Edit>(baseEdits.Count + restores.Count);
         edits.AddRange(baseEdits);
         for (int i = 0; i < restores.Count; i++) {
@@ -791,11 +904,8 @@ internal static class MarkdownInlineSpans {
         for (int i = 0; i < edits.Count; i++) {
             Edit edit = edits[i];
             if (edit.Start < pos || edit.Start > text.Length) continue;
+            MapCopiedRange(positions, pos, edit.Start - pos, built.Length);
             built.Append(text, pos, edit.Start - pos);
-            if (edit.Flip != null) {
-                if (edit.Start == edit.Flip.Span.OpenStart) edit.Flip.Open = built.Length;
-                else edit.Flip.Close = built.Length;
-            }
             if (edit.Kind == 0) rawCaret = built.Length + (edit.Text == null ? 0 : edit.Text.Length);
             if (edit.Kind != 0 && edit.Kind != 5) {
                 Restored item = new Restored();
@@ -809,6 +919,7 @@ internal static class MarkdownInlineSpans {
             if (edit.Text != null) built.Append(edit.Text);
             pos = edit.Start + edit.Length;
         }
+        MapCopiedRange(positions, pos, text.Length - pos, built.Length);
         if (pos < text.Length) built.Append(text, pos, text.Length - pos);
         string result = built.ToString();
         if (rawCaret < 0) rawCaret = 0;
@@ -835,12 +946,14 @@ internal static class MarkdownInlineSpans {
                 moved[k] = entry;
             }
         });
+        foreach (Restored item in moved)
+            MapCopiedRange(positions, restores[item.RestoreIndex].Anchor, item.Len, item.Pos);
         caret = Math.Max(0, Math.Min(placed, result.Length));
         tracked = moved;
         return result;
     }
 
-    static int FindInvalidAdjacentOpener(string result, List<Restored> tracked, List<Restore> restores) {
+    static int FindInvalidAdjacentOpener(string result, List<Restored> tracked, List<Restore> restores, bool table, Dictionary<int, SourceEdit> fixes) {
         if (tracked == null || tracked.Count < 2) return -1;
         int adjacentOpener = -1;
         for (int k = 0; k + 1 < tracked.Count; k++) {
@@ -850,20 +963,20 @@ internal static class MarkdownInlineSpans {
             }
         }
         if (adjacentOpener < 0) return -1;
-        if (TrackedMarkersParse(ParsedSpans(result), tracked)) return -1;
+        if (TrackedMarkersParse(ParsedSpans(result, table), tracked, fixes)) return -1;
         if (adjacentOpener >= 0 && adjacentOpener < restores.Count && restores[adjacentOpener].Opener) return adjacentOpener;
         return -1;
     }
 
-    static List<Span> ParsedSpans(string result) {
-        string resolved = ResolveUnderscores(result);
-        MarkdownLivePreview.LineInfo parsed = MarkdownLivePreview.ParseInlineText(resolved, false, conservativeReferences: true);
-        return Build(parsed, resolved);
+    static List<Span> ParsedSpans(string result, bool table) {
+        return Build(MarkdownLivePreview.ParseInlineText(result, table, conservativeReferences: true), result);
     }
 
-    static bool TrackedMarkersParse(List<Span> parsedSpans, List<Restored> tracked) {
+    static bool TrackedMarkersParse(List<Span> parsedSpans, List<Restored> tracked, Dictionary<int, SourceEdit> fixes = null) {
         for (int k = 0; k < tracked.Count; k++) {
             Restored item = tracked[k];
+            SourceEdit fix;
+            if (fixes != null && fixes.TryGetValue(item.Pos, out fix) && fix.Length == item.Len) continue;
             bool matched = false;
             for (int s = 0; s < parsedSpans.Count; s++) {
                 Span span = parsedSpans[s];
@@ -916,9 +1029,7 @@ internal static class MarkdownInlineSpans {
         return result;
     }
 
-    static char RealDelimiterChar(char c) { return c >= SentinelBase && c < SentinelBase + MaxSentinels ? '_' : c; }
-
-    static void AddReplaceEdit(List<Edit> edits, int pos, int len, string rep, int seq, UnderscoreRepair flip = null) {
+    static void AddReplaceEdit(List<Edit> edits, int pos, int len, string rep, int seq) {
         if (len <= 0) return;
         Edit edit = new Edit();
         edit.Start = pos;
@@ -926,27 +1037,7 @@ internal static class MarkdownInlineSpans {
         edit.Kind = 5;
         edit.Seq = seq;
         edit.Text = rep;
-        edit.Flip = flip;
         edits.Add(edit);
-    }
-
-    static bool BodyHasDelimiter(string text, int start, int length, char delimiter) {
-        for (int p = Math.Max(0, start); p < start + length && p < text.Length; p++)
-            if (RealDelimiterChar(text[p]) == delimiter) return true;
-        return false;
-    }
-
-    static bool TryFlipEmphasis(string text, Span span, char delimiter, bool closeOutside, List<Edit> edits, ref int seq) {
-        int outer = closeOutside ? span.CloseStart + span.CloseLen : span.OpenStart - 1;
-        if (outer >= 0 && outer < text.Length && RealDelimiterChar(text[outer]) == delimiter) return false;
-        int bodyStart = span.OpenStart + span.OpenLen;
-        if (BodyHasDelimiter(text, bodyStart, span.CloseStart - bodyStart, delimiter)) return false;
-        if (delimiter == '_' && (closeOutside ? UnderscoreIntraword(text, span.CloseStart, span.CloseLen, false) :
-            UnderscoreIntraword(text, span.OpenStart, span.OpenLen, true))) return false;
-        var flip = new UnderscoreRepair { Span = span, Marker = delimiter, Kind = UnderscoreSwitch };
-        AddReplaceEdit(edits, span.OpenStart, span.OpenLen, new string(delimiter, span.OpenLen), seq++, flip);
-        AddReplaceEdit(edits, span.CloseStart, span.CloseLen, new string(delimiter, span.CloseLen), seq++, flip);
-        return true;
     }
 
     static void FuseAdjacentEmphasis(List<Span> spans, bool[] removed, bool[] mask, string text, int start, int end, List<Edit> edits, ref int seq) {
@@ -968,26 +1059,13 @@ internal static class MarkdownInlineSpans {
                 FuseAdjacentCode(text, leftSpan, rightSpan, edits, ref seq);
                 return;
             }
-            char leftChar = RealDelimiterChar(leftSpan.CloseText[0]);
-            if (leftChar != RealDelimiterChar(rightSpan.OpenText[0])) return;
-            if (leftSpan.CloseLen == rightSpan.OpenLen) {
-                AddRemove(edits, leftSpan.CloseStart, leftSpan.CloseLen, seq++);
-                AddRemove(edits, rightSpan.OpenStart, rightSpan.OpenLen, seq++);
-                merged[leftIndex] = true;
-                merged[rightIndex] = true;
-                start = leftSpan.CloseStart;
-                end = rightSpan.OpenStart + rightSpan.OpenLen;
-                continue;
-            }
-            if (leftChar != '*' && leftChar != '_') return;
-            char other = leftChar == '*' ? '_' : '*';
-            if (!TryFlipEmphasis(text, rightSpan, other, true, edits, ref seq) &&
-                !TryFlipEmphasis(text, leftSpan, other, false, edits, ref seq)) {
-                Edit main = edits[0];
-                main.Text = " ";
-                edits[0] = main;
-            }
-            return;
+            if (leftSpan.CloseText != rightSpan.OpenText) return;
+            AddRemove(edits, leftSpan.CloseStart, leftSpan.CloseLen, seq++);
+            AddRemove(edits, rightSpan.OpenStart, rightSpan.OpenLen, seq++);
+            merged[leftIndex] = true;
+            merged[rightIndex] = true;
+            start = leftSpan.CloseStart;
+            end = rightSpan.OpenStart + rightSpan.OpenLen;
         }
     }
 
@@ -1001,13 +1079,21 @@ internal static class MarkdownInlineSpans {
         FuseCodeBoundary(edits, left.OpenStart, left.OpenLen + leftPad, right.CloseStart - rightPad, right.CloseLen + rightPad, content, ref seq);
     }
 
-    static int CodePadding(string text, int innerStart, int innerEnd) {
+    internal static int CodePadding(string text, int innerStart, int innerEnd) {
         if (innerEnd - innerStart < 2 || text[innerStart] != ' ' || text[innerEnd - 1] != ' ') return 0;
         for (int p = innerStart + 1; p < innerEnd - 1; p++) if (text[p] != ' ') return 1;
         return 0;
     }
 
     static int FuseCodeBoundary(List<Edit> edits, int openStart, int openLength, int closeStart, int closeLength, string content, ref int seq) {
+        string open, close;
+        int fence = CodeFence(content, out open, out close);
+        AddReplaceEdit(edits, openStart, openLength, open, seq++);
+        AddReplaceEdit(edits, closeStart, closeLength, close, seq++);
+        return fence;
+    }
+
+    static int CodeFence(string content, out string open, out string close) {
         int longest = 0;
         for (int p = 0; p < content.Length; ) {
             if (content[p] != '`') { p++; continue; }
@@ -1019,8 +1105,8 @@ internal static class MarkdownInlineSpans {
         string fence = new string('`', longest + 1);
         bool pad = content.Length > 0 && (content[0] == '`' || content[content.Length - 1] == '`' ||
             (content[0] == ' ' && content[content.Length - 1] == ' ' && content.Trim(' ').Length > 0));
-        AddReplaceEdit(edits, openStart, openLength, pad ? fence + " " : fence, seq++);
-        AddReplaceEdit(edits, closeStart, closeLength, pad ? " " + fence : fence, seq++);
+        open = pad ? fence + " " : fence;
+        close = pad ? " " + fence : fence;
         return fence.Length;
     }
 
@@ -1054,7 +1140,7 @@ internal static class MarkdownInlineSpans {
         for (int p = Math.Max(0, at); p < last; p++) mask[p] = false;
     }
 
-    static void FuseRestoredNeighbors(List<Span> spans, bool[] removed, string text, int start, int end, string inserted, List<Edit> edits, List<Restore> restores, bool[] keep, ref int seq) {
+    static void FuseRestoredNeighbors(List<Span> spans, bool[] removed, string text, int start, int end, string inserted, List<Edit> edits, List<Restore> restores, bool[] keep, bool table, ref int seq) {
         for (int side = 0; side < 2; side++) {
             bool after = side == 1;
             int r = -1;
@@ -1082,27 +1168,17 @@ internal static class MarkdownInlineSpans {
             if (other.Kind == SpanKind.Code) {
                 keep[r] = false;
                 int fence = FuseRestoredCode(text, inserted, spans[partner], other, after, start, end, edits, ref seq);
-                if (NeighborFusionParses(text, inserted, edits, restores, keep, other, after, fence)) continue;
+                if (NeighborFusionParses(text, inserted, edits, restores, keep, other, after, fence, table)) continue;
                 edits.RemoveRange(editCount, edits.Count - editCount);
                 keep[r] = true;
                 continue;
             }
             string touching = after ? other.OpenText : other.CloseText;
-            if (string.IsNullOrEmpty(touching)) continue;
-            if (SameDelimiter(restore.Text, touching)) {
-                keep[r] = false;
-                if (after) AddRemove(edits, other.OpenStart, other.OpenLen, seq++);
-                else AddRemove(edits, other.CloseStart, other.CloseLen, seq++);
-            } else {
-                char delimiter = RealDelimiterChar(touching[0]);
-                if (other.Kind != SpanKind.Emphasis || delimiter != RealDelimiterChar(restore.Text[0]) || (delimiter != '*' && delimiter != '_')) continue;
-                char flipped = delimiter == '*' ? '_' : '*';
-                if (!TryFlipEmphasis(text, other, flipped, after, edits, ref seq)) {
-                    if (after) AddReplaceEdit(edits, other.OpenStart, other.OpenLen, " " + other.OpenText, seq++);
-                    else AddReplaceEdit(edits, other.CloseStart, other.CloseLen, other.CloseText + " ", seq++);
-                }
-            }
-            if (NeighborFusionParses(text, inserted, edits, restores, keep, other, after, after ? other.CloseLen : other.OpenLen)) continue;
+            if (restore.Text != touching) continue;
+            keep[r] = false;
+            if (after) AddRemove(edits, other.OpenStart, other.OpenLen, seq++);
+            else AddRemove(edits, other.CloseStart, other.CloseLen, seq++);
+            if (NeighborFusionParses(text, inserted, edits, restores, keep, other, after, after ? other.CloseLen : other.OpenLen, table)) continue;
             edits.RemoveRange(editCount, edits.Count - editCount);
             keep[r] = true;
         }
@@ -1112,27 +1188,57 @@ internal static class MarkdownInlineSpans {
         int otherInner = other.OpenStart + other.OpenLen;
         int otherPad = CodePadding(text, otherInner, other.CloseStart);
         string otherContent = text.Substring(otherInner + otherPad, other.CloseStart - otherPad - otherInner - otherPad);
+        int movedInner = moved.OpenStart + moved.OpenLen;
+        int origPad = CodePadding(text, movedInner, moved.CloseStart);
         if (after) {
-            int movedInner = moved.OpenStart + moved.OpenLen, movedEnd = Math.Min(start, moved.CloseStart);
-            int movedPad = inserted.Length == 0 ? CodePadding(text, movedInner, movedEnd) : 0;
-            string content = text.Substring(movedInner + movedPad, movedEnd - movedPad - movedInner - movedPad) + inserted + otherContent;
-            AddRemove(edits, movedEnd - movedPad, movedPad, seq++);
+            int movedEnd = Math.Min(start, moved.CloseStart);
+            int leftPad = origPad > 0 && movedEnd > movedInner ? origPad : 0;
+            int tailPad = origPad > 0 && movedEnd == moved.CloseStart ? origPad : 0;
+            string content = text.Substring(movedInner + leftPad, movedEnd - tailPad - (movedInner + leftPad)) + inserted + otherContent;
+            AddRemove(edits, movedEnd - tailPad, tailPad, seq++);
             AddRemove(edits, other.OpenStart, other.OpenLen + otherPad, seq++);
-            return FuseCodeBoundary(edits, moved.OpenStart, moved.OpenLen + movedPad, other.CloseStart - otherPad, other.CloseLen + otherPad, content, ref seq);
+            return FuseCodeBoundary(edits, moved.OpenStart, moved.OpenLen + leftPad, other.CloseStart - otherPad, other.CloseLen + otherPad, content, ref seq);
         }
-        int movedStart = Math.Max(end, moved.OpenStart + moved.OpenLen);
-        int pad = inserted.Length == 0 ? CodePadding(text, movedStart, moved.CloseStart) : 0;
-        string fused = otherContent + inserted + text.Substring(movedStart + pad, moved.CloseStart - pad - movedStart - pad);
+        int movedStart = Math.Max(end, movedInner);
+        int rightPad = origPad > 0 && movedStart < moved.CloseStart ? origPad : 0;
+        int headPad = origPad > 0 && movedStart == movedInner ? origPad : 0;
+        string fused = otherContent + inserted + text.Substring(movedStart + headPad, moved.CloseStart - rightPad - (movedStart + headPad));
         AddRemove(edits, other.CloseStart - otherPad, other.CloseLen + otherPad, seq++);
-        AddRemove(edits, movedStart, pad, seq++);
-        return FuseCodeBoundary(edits, other.OpenStart, other.OpenLen + otherPad, moved.CloseStart - pad, moved.CloseLen + pad, fused, ref seq);
+        AddRemove(edits, movedStart, headPad, seq++);
+        return FuseCodeBoundary(edits, other.OpenStart, other.OpenLen + otherPad, moved.CloseStart - rightPad, moved.CloseLen + rightPad, fused, ref seq);
     }
 
-    static bool NeighborFusionParses(string text, string inserted, List<Edit> edits, List<Restore> restores, bool[] keep, Span other, bool after, int markerLen) {
+    static bool FusePairedCode(string text, string inserted, int start, int end, Restore closer, Restore opener, List<Edit> edits, List<Restore> restores, bool[] keep, bool table, ref int seq) {
+        int leftOpen = closer.PartnerStart, leftOpenLen = closer.PartnerLen, leftClose = closer.Anchor;
+        int rightClose = opener.PartnerStart, rightCloseLen = opener.PartnerLen;
+        int leftInner = leftOpen + leftOpenLen, rightInner = opener.Anchor + opener.Text.Length;
+        if (leftInner > leftClose || rightInner > rightClose || rightClose + rightCloseLen > text.Length) return false;
+        int leftEnd = Math.Min(start, leftClose), rightStart = Math.Max(end, rightInner);
+        if (leftEnd < leftInner || rightStart > rightClose) return false;
+        int leftPad = CodePadding(text, leftInner, leftClose), rightPad = CodePadding(text, rightInner, rightClose);
+        int leadPad = leftPad > 0 && leftEnd > leftInner ? leftPad : 0;
+        int tailPad = leftPad > 0 && leftEnd == leftClose ? leftPad : 0;
+        int headPad = rightPad > 0 && rightStart == rightInner ? rightPad : 0;
+        int trailPad = rightPad > 0 && rightStart < rightClose ? rightPad : 0;
+        string content = text.Substring(leftInner + leadPad, leftEnd - tailPad - (leftInner + leadPad)) + inserted +
+            text.Substring(rightStart + headPad, rightClose - trailPad - (rightStart + headPad));
+        AddRemove(edits, leftEnd - tailPad, tailPad, seq++);
+        AddRemove(edits, rightStart, headPad, seq++);
+        FuseCodeBoundary(edits, leftOpen, leftOpenLen + leadPad, rightClose - trailPad, rightCloseLen + trailPad, content, ref seq);
         int unusedCaret;
         List<Restored> tracked;
         string candidate = AssembleRebalanced(text, inserted, edits, restores, keep, out unusedCaret, out tracked);
-        List<Span> parsed = ParsedSpans(candidate);
+        int closeEnd = candidate.Length - (text.Length - (rightClose + rightCloseLen));
+        foreach (Span span in ParsedSpans(candidate, table))
+            if (span.Kind == SpanKind.Code && span.OpenStart == leftOpen && span.CloseStart + span.CloseLen == closeEnd) return true;
+        return false;
+    }
+
+    static bool NeighborFusionParses(string text, string inserted, List<Edit> edits, List<Restore> restores, bool[] keep, Span other, bool after, int markerLen, bool table) {
+        int unusedCaret;
+        List<Restored> tracked;
+        string candidate = AssembleRebalanced(text, inserted, edits, restores, keep, out unusedCaret, out tracked);
+        List<Span> parsed = ParsedSpans(candidate, table);
         if (!TrackedMarkersParse(parsed, tracked)) return false;
         int outerEnd = candidate.Length - (text.Length - (other.CloseStart + other.CloseLen));
         for (int s = 0; s < parsed.Count; s++) {
@@ -1157,6 +1263,7 @@ internal static class MarkdownInlineSpans {
     static Restore MakeRestore(SpanKind kind, int pos, int anchor, string text, int seq, bool opener, bool pre, int partnerStart, int partnerLen) {
         Restore restore = new Restore();
         restore.EdgeFlanking = kind == SpanKind.Emphasis || kind == SpanKind.Tag;
+        restore.Kind = kind;
         restore.Pos = pos;
         restore.Anchor = anchor;
         restore.Text = text;
@@ -1214,193 +1321,287 @@ internal static class MarkdownInlineSpans {
         return joined;
     }
 
-    const char SentinelBase = '\uE000';
-    const int MaxSentinels = 256;
-
-    static bool AllChar(string value, char c) {
-        if (string.IsNullOrEmpty(value)) return false;
-        for (int i = 0; i < value.Length; i++)
-            if (value[i] != c) return false;
-        return true;
-    }
-
-    internal static bool IsUnderscorePair(Span span) {
-        if (span.Kind != SpanKind.Emphasis || span.CloseLen <= 0) return false;
-        if (span.OpenText == null || span.CloseText == null) return false;
-        if (span.OpenText.Length != span.OpenLen || span.CloseText.Length != span.CloseLen) return false;
-        return AllChar(span.OpenText, '_') && AllChar(span.CloseText, '_');
-    }
-
     internal static bool UnderscoreIntraword(string text, int start, int length, bool opener) {
         if (text == null) return false;
-        HashSet<int> codeEdges = null;
-        return IntrawordNeighbor(text, opener ? start - 1 : start + length, opener, ref codeEdges);
-    }
-
-    static bool IntrawordNeighbor(string text, int index, bool before, ref HashSet<int> codeEdges) {
+        int index = opener ? start - 1 : start + length;
         if (index < 0 || index >= text.Length) return false;
         char c = text[index];
         if (c == '`') {
-            if (codeEdges == null) {
-                codeEdges = new HashSet<int>();
-                foreach (InlineToken token in MarkdownLivePreview.RawInlineTokens(text)) {
-                    if (token.Kind != InlineTokenKind.Code) continue;
-                    codeEdges.Add(token.Start);
-                    codeEdges.Add(~token.End);
-                }
-            }
-            return codeEdges.Contains(before ? ~(index + 1) : index);
+            foreach (InlineToken token in MarkdownLivePreview.RawInlineTokens(text))
+                if (token.Kind == InlineTokenKind.Code && (opener ? token.End == index + 1 : token.Start == index)) return true;
+            return false;
         }
         if (char.IsLowSurrogate(c) && index > 0 && char.IsHighSurrogate(text[index - 1])) index--;
         return char.IsLetterOrDigit(text, index);
     }
 
-    static bool MarkUnderscores(List<Span> spans, string text, string inserted, out List<Span> marked, out string markedText) {
-        marked = null;
-        markedText = text;
-        if (spans == null || spans.Count == 0) return false;
-        bool any = false;
-        for (int i = 0; i < spans.Count; i++)
-            if (IsUnderscorePair(spans[i])) { any = true; break; }
-        if (!any) return false;
-        if (HasSentinel(text) || HasSentinel(inserted)) return false;
-        char[] chars = text.ToCharArray();
-        marked = new List<Span>(spans.Count);
-        int pair = 0;
-        for (int i = 0; i < spans.Count; i++) {
-            Span span = spans[i];
-            if (IsUnderscorePair(span) && pair < MaxSentinels &&
-                span.OpenStart >= 0 && span.OpenStart + span.OpenLen <= chars.Length &&
-                span.CloseStart >= 0 && span.CloseStart + span.CloseLen <= chars.Length) {
-                char sentinel = (char)(SentinelBase + pair);
-                pair++;
-                for (int p = 0; p < span.OpenLen; p++) chars[span.OpenStart + p] = sentinel;
-                for (int p = 0; p < span.CloseLen; p++) chars[span.CloseStart + p] = sentinel;
-                span.OpenText = new string(sentinel, span.OpenLen);
-                span.CloseText = new string(sentinel, span.CloseLen);
-            }
-            marked.Add(span);
+    static bool IsDelimiter(Span span) {
+        return span.Kind == SpanKind.Emphasis && span.OpenLen > 0 && span.OpenLen == span.CloseLen &&
+            !string.IsNullOrEmpty(span.OpenText) && (span.OpenText[0] == '*' || span.OpenText[0] == '_');
+    }
+
+    internal static List<Span> ProjectDelimiters(List<Span> spans, Func<int, int, int> project) {
+        var retained = new List<Span>();
+        if (spans == null) return retained;
+        foreach (Span original in spans) {
+            if (!IsDelimiter(original)) continue;
+            Span span = original;
+            span.OpenStart = project(original.OpenStart, original.OpenLen);
+            span.CloseStart = project(original.CloseStart, original.CloseLen);
+            if (span.OpenStart >= 0 && span.CloseStart > span.OpenStart + span.OpenLen) retained.Add(span);
         }
-        markedText = new string(chars);
-        return true;
+        return retained;
     }
 
-    static string UnmarkUnderscores(string value) {
-        if (!HasSentinel(value)) return value;
-        char[] chars = value.ToCharArray();
-        for (int i = 0; i < chars.Length; i++)
-            if (chars[i] >= SentinelBase && chars[i] < SentinelBase + MaxSentinels) chars[i] = '_';
-        return new string(chars);
+    static Dictionary<int, InlineToken> EmphasisIndex(List<InlineToken> tokens) {
+        var index = new Dictionary<int, InlineToken>();
+        foreach (InlineToken token in tokens) {
+            if (token.Kind != InlineTokenKind.Emphasis && token.Kind != InlineTokenKind.Strong) continue;
+            for (int i = token.Start; i < token.BodyStart; i++) index[i] = token;
+            for (int i = token.BodyEnd; i < token.End; i++) index[i] = token;
+        }
+        return index;
     }
 
-    static bool HasSentinel(string value) {
-        if (value == null) return false;
-        for (int i = 0; i < value.Length; i++)
-            if (value[i] >= SentinelBase && value[i] < SentinelBase + MaxSentinels) return true;
+    static bool JoinsLiteral(string text, Dictionary<int, InlineToken> index, int at, int length, int left, int right) {
+        int end = at + length;
+        return (at == right && at > 0 && text[at - 1] == text[at] && !index.ContainsKey(at - 1)) ||
+            (end == left && end < text.Length && text[end] == text[at] && !index.ContainsKey(end));
+    }
+
+    static bool ExactPair(Dictionary<int, InlineToken> index, int open, int close, int width) {
+        InlineToken token;
+        return index.TryGetValue(open, out token) && token.Start == open && token.BodyStart == open + width &&
+            token.BodyEnd == close && token.End == close + width;
+    }
+
+    static void ReplacePair(Dictionary<int, SourceEdit> edits, Span span, bool stars) {
+        string marker = stars ? new string('*', span.OpenLen) : null;
+        string tag = span.OpenLen == 1 ? "em" : "strong";
+        edits[span.OpenStart] = new SourceEdit(span.OpenStart, span.OpenLen, marker ?? "<" + tag + ">");
+        edits[span.CloseStart] = new SourceEdit(span.CloseStart, span.CloseLen, marker ?? "</" + tag + ">");
+    }
+
+    static bool[] OpaqueMask(List<InlineToken> tokens, int length) {
+        var mask = new bool[length];
+        foreach (var token in tokens) {
+            switch (token.Kind) {
+                case InlineTokenKind.Code:
+                case InlineTokenKind.Math:
+                case InlineTokenKind.Image:
+                case InlineTokenKind.Footnote:
+                case InlineTokenKind.Autolink:
+                case InlineTokenKind.HtmlLiteral:
+                case InlineTokenKind.HtmlComment:
+                    MarkRun(mask, token.Start, token.End - token.Start);
+                    break;
+                case InlineTokenKind.Html:
+                case InlineTokenKind.Link:
+                case InlineTokenKind.Reference:
+                    if (token.Tag != null && (InlineHtml.OpaqueBody(token.Tag.Name) || token.Tag.Name == "img")) {
+                        MarkRun(mask, token.Start, token.End - token.Start);
+                    } else {
+                        MarkRun(mask, token.Start, token.BodyStart - token.Start);
+                        MarkRun(mask, token.BodyEnd, token.End - token.BodyEnd);
+                    }
+                    break;
+            }
+        }
+        return mask;
+    }
+
+    static bool AnyMasked(bool[] mask, int start, int length) {
+        int end = Math.Min(mask.Length, start + length);
+        for (int i = Math.Max(0, start); i < end; i++) if (mask[i]) return true;
         return false;
     }
 
-    static string ResolveUnderscores(string result) {
-        int caret = -1;
-        return ResolveUnderscores(result, false, ref caret);
+    static bool IsEscapedAt(string text, bool[] opaque, int index) {
+        int count = 0;
+        for (int p = index - 1; p >= 0 && text[p] == '\\' && !opaque[p]; p--) count++;
+        return (count & 1) != 0;
     }
 
-    static string ResolveUnderscores(string result, bool allowTags, ref int caret, bool marked = true, List<UnderscoreRepair> flips = null) {
-        if (string.IsNullOrEmpty(result) || (flips == null && (!marked || !HasSentinel(result)))) return result;
-        var firstRun = new Dictionary<int, int[]>();
-        var lastRun = new Dictionary<int, int[]>();
-        int p = 0;
-        while (marked && p < result.Length) {
-            char c = result[p];
-            if (c < SentinelBase || c >= SentinelBase + MaxSentinels) { p++; continue; }
-            int run = 1;
-            while (p + run < result.Length && result[p + run] == c) run++;
-            int pair = c - SentinelBase;
-            int[] found = new int[] { p, run };
-            if (!firstRun.ContainsKey(pair)) firstRun[pair] = found;
-            lastRun[pair] = found;
-            p += run;
+    static bool SameDelimiterRun(string text, int aStart, int aLen, int bStart, int bLen) {
+        if (aLen <= 0 || bLen <= 0 || aStart < 0 || bStart < 0 || aStart >= text.Length || bStart >= text.Length) return false;
+        char ch = text[aStart];
+        if (ch != text[bStart]) return false;
+        int lo = Math.Min(aStart, bStart), hi = Math.Max(aStart + aLen, bStart + bLen);
+        if (hi > text.Length) return false;
+        for (int i = lo; i < hi; i++) if (text[i] != ch) return false;
+        return true;
+    }
+
+    static bool ExactHtmlPair(List<InlineToken> tokens, int open, int close, int width) {
+        string tag = width == 1 ? "em" : "strong";
+        int openLen = tag.Length + 2, closeLen = tag.Length + 3;
+        foreach (InlineToken token in tokens) {
+            if (token.Kind == InlineTokenKind.Html && token.Tag != null && token.Tag.Name == tag &&
+                token.Start == open && token.BodyStart == open + openLen &&
+                token.BodyEnd == close && token.End == close + closeLen) return true;
         }
-        Func<int, int> role = delegate(int index) {
-            if (index < 0 || index >= result.Length) return UnderscoreNone;
-            char c = result[index];
-            if (c == '_') return UnderscoreLiteral;
-            if (c < SentinelBase || c >= SentinelBase + MaxSentinels) return UnderscoreNone;
-            int[] first = firstRun[c - SentinelBase], last = lastRun[c - SentinelBase];
-            if (object.ReferenceEquals(first, last)) return UnderscoreLiteral;
-            if (index < first[0] + first[1]) return UnderscoreOpener;
-            return index >= last[0] ? UnderscoreCloser : UnderscoreLiteral;
-        };
-        var changes = flips ?? new List<UnderscoreRepair>();
-        HashSet<int> codeEdges = null;
-        foreach (var entry in firstRun) {
-            int[] open = entry.Value, close = lastRun[entry.Key];
-            if (object.ReferenceEquals(open, close)) continue;
-            int kind = ResolveUnderscoreConflict(result, open[0], open[1], close[0], close[1], allowTags, role, ref codeEdges);
-            if (kind != UnderscoreKeep) changes.Add(new UnderscoreRepair {
-                Span = new Span { OpenLen = open[1], CloseLen = close[1] },
-                Open = open[0], Close = close[0], Marker = '*', Kind = kind
-            });
+        return false;
+    }
+
+    static Dictionary<int, SourceEdit> DelimiterRepairs(List<Span> retained, string text, bool table, int left, int right, List<InlineToken> tokens = null) {
+        if (retained.Count == 0) return new Dictionary<int, SourceEdit>();
+        var rawTokens = tokens ?? MarkdownLivePreview.RawInlineTokens(text, table);
+        var opaque = OpaqueMask(rawTokens, text.Length);
+        var baseIndex = EmphasisIndex(rawTokens);
+        var excluded = new bool[retained.Count];
+        var escaped = new bool[retained.Count];
+        bool anyEscaped = false;
+        for (int i = 0; i < retained.Count; i++) {
+            Span span = retained[i];
+            if (AnyMasked(opaque, span.OpenStart, span.OpenLen) || AnyMasked(opaque, span.CloseStart, span.CloseLen)) {
+                excluded[i] = true;
+            } else if (IsEscapedAt(text, opaque, span.OpenStart) || IsEscapedAt(text, opaque, span.CloseStart)) {
+                excluded[i] = escaped[i] = anyEscaped = true;
+            }
         }
-        var markers = ValidateDelimiterSwitches(result, changes, marked, allowTags);
-        var built = new StringBuilder(result.Length + 16);
-        int moved = -1;
-        p = 0;
-        while (p < result.Length) {
-            if (p == caret) moved = built.Length;
-            char c = result[p];
-            int run;
-            UnderscoreRepair change;
-            if (markers.TryGetValue(p, out change)) {
-                bool closing = p == change.Close;
-                run = closing ? change.Span.CloseLen : change.Span.OpenLen;
-                if (change.Kind == UnderscoreTags) built.Append(EmphasisTags(run, closing));
-                else built.Append(change.Marker, run);
-            } else if (marked && c >= SentinelBase && c < SentinelBase + MaxSentinels) {
-                run = 1;
-                while (p + run < result.Length && result[p + run] == c) run++;
-                built.Append('_', run);
-            } else { built.Append(c); p++; continue; }
-            if (caret > p && caret < p + run) moved = built.Length;
-            p += run;
+        while (anyEscaped) {
+            anyEscaped = false;
+            for (int i = 0; i < retained.Count; i++) {
+                if (excluded[i]) continue;
+                Span span = retained[i];
+                for (int j = 0; j < retained.Count; j++) {
+                    if (!escaped[j]) continue;
+                    Span other = retained[j];
+                    if (SameDelimiterRun(text, span.OpenStart, span.OpenLen, other.OpenStart, other.OpenLen) ||
+                        SameDelimiterRun(text, span.OpenStart, span.OpenLen, other.CloseStart, other.CloseLen) ||
+                        SameDelimiterRun(text, span.CloseStart, span.CloseLen, other.OpenStart, other.OpenLen) ||
+                        SameDelimiterRun(text, span.CloseStart, span.CloseLen, other.CloseStart, other.CloseLen)) {
+                        excluded[i] = escaped[i] = anyEscaped = true;
+                        break;
+                    }
+                }
+            }
         }
-        if (caret == result.Length) moved = built.Length;
-        if (caret >= 0 && moved >= 0) caret = moved;
+        var activeIdx = new List<int>(retained.Count);
+        for (int attempt = 0; attempt <= retained.Count; attempt++) {
+            activeIdx.Clear();
+            for (int i = 0; i < retained.Count; i++) if (!excluded[i]) activeIdx.Add(i);
+            if (activeIdx.Count == 0) return new Dictionary<int, SourceEdit>();
+            var edits = new Dictionary<int, SourceEdit>();
+            var trials = new List<Span>();
+            foreach (int i in activeIdx) {
+                Span span = retained[i];
+                if (ExactPair(baseIndex, span.OpenStart, span.CloseStart, span.OpenLen) &&
+                    !JoinsLiteral(text, baseIndex, span.OpenStart, span.OpenLen, left, right) &&
+                    !JoinsLiteral(text, baseIndex, span.CloseStart, span.CloseLen, left, right)) continue;
+                bool stars = text[span.OpenStart] == '_';
+                if (stars) trials.Add(span);
+                ReplacePair(edits, span, stars);
+            }
+            if (edits.Count == 0) return edits;
+            int unused = -1;
+            var positions = new int[text.Length];
+            string candidate = ApplyDelimiterRepairs(text, edits, ref unused, positions);
+            var candTokens = MarkdownLivePreview.RawInlineTokens(candidate, table);
+            var index = EmphasisIndex(candTokens);
+            bool retagged = false;
+            foreach (Span span in trials) {
+                int open = positions[span.OpenStart], close = positions[span.CloseStart];
+                if (!ExactPair(index, open, close, span.OpenLen) ||
+                    JoinsLiteral(candidate, index, open, span.OpenLen, open + span.OpenLen, open) ||
+                    JoinsLiteral(candidate, index, close, span.CloseLen, close + span.CloseLen, close)) {
+                    ReplacePair(edits, span, false);
+                    retagged = true;
+                }
+            }
+            if (retagged) {
+                candidate = ApplyDelimiterRepairs(text, edits, ref unused, positions);
+                candTokens = MarkdownLivePreview.RawInlineTokens(candidate, table);
+                index = EmphasisIndex(candTokens);
+            }
+            for (int pass = 0; pass < activeIdx.Count; pass++) {
+                bool added = false;
+                foreach (int i in activeIdx) {
+                    Span span = retained[i];
+                    SourceEdit fix;
+                    if (edits.TryGetValue(span.OpenStart, out fix) && fix.Text.Length != span.OpenLen) continue;
+                    if (!ExactPair(index, positions[span.OpenStart], positions[span.CloseStart], span.OpenLen)) {
+                        ReplacePair(edits, span, false);
+                        added = true;
+                    }
+                }
+                if (!added) break;
+                candidate = ApplyDelimiterRepairs(text, edits, ref unused, positions);
+                candTokens = MarkdownLivePreview.RawInlineTokens(candidate, table);
+                index = EmphasisIndex(candTokens);
+            }
+            bool failed = false;
+            foreach (int i in activeIdx) {
+                Span span = retained[i];
+                SourceEdit fix;
+                if (!edits.TryGetValue(span.OpenStart, out fix) || fix.Text.Length == span.OpenLen) continue;
+                if (!ExactHtmlPair(candTokens, positions[span.OpenStart], positions[span.CloseStart], span.OpenLen)) {
+                    excluded[i] = true;
+                    failed = true;
+                }
+            }
+            if (!failed) return edits;
+        }
+        return new Dictionary<int, SourceEdit>();
+    }
+
+    internal static string RepairVisibleDelimiters(List<Span> retained, string text, bool table, List<SourceEdit> repairs) {
+        int unused = -1;
+        var fixes = DelimiterRepairs(retained, text, table, -1, -1);
+        return ApplyDelimiterRepairs(text, fixes, ref unused, record: repairs);
+    }
+
+    internal static string RepairPlannedDelimiters(List<Span> retained, string edited, bool table, int editStart, int editEnd, int[] trackOffsets = null) {
+        if (retained == null || retained.Count == 0 || string.IsNullOrEmpty(edited)) return null;
+        var fixes = DelimiterRepairs(retained, edited, table, editStart, editEnd);
+        if (fixes.Count == 0) return null;
+        int unused = -1;
+        return ApplyDelimiterRepairs(edited, fixes, ref unused, trackOffsets: trackOffsets);
+    }
+
+    static string ApplyDelimiterRepairs(string text, Dictionary<int, SourceEdit> edits, ref int caret, int[] positions = null, List<SourceEdit> record = null, int[] trackOffsets = null) {
+        if (edits.Count == 0) return text;
+        var built = new StringBuilder(text.Length);
+        int original = caret;
+        int[] originals = trackOffsets == null ? null : (int[])trackOffsets.Clone();
+        for (int p = 0; p < text.Length; ) {
+            if (positions != null) positions[p] = built.Length;
+            SourceEdit edit;
+            if (!edits.TryGetValue(p, out edit)) { built.Append(text[p++]); continue; }
+            if (record != null) record.Add(new SourceEdit(built.Length, edit.Length, edit.Text));
+            built.Append(edit.Text);
+            if (original > p) caret += edit.Text.Length - Math.Min(edit.Length, original - p);
+            if (originals != null)
+                for (int k = 0; k < originals.Length; k++)
+                    if (originals[k] > p) trackOffsets[k] += edit.Text.Length - Math.Min(edit.Length, originals[k] - p);
+            p += edit.Length;
+        }
         return built.ToString();
     }
 
-    const int UnderscoreNone = 0, UnderscoreOpener = 1, UnderscoreCloser = -1, UnderscoreLiteral = 2;
-    const int UnderscoreKeep = 0, UnderscoreSwitch = 1, UnderscoreTags = 2;
-
-    static string EmphasisTags(int run, bool closing) {
-        if (run == 1) return closing ? "</em>" : "<em>";
-        if (run == 2) return closing ? "</strong>" : "<strong>";
-        return closing ? "</strong></em>" : "<em><strong>";
+    static Dictionary<int, SourceEdit> EditRepairs(List<Span> spans, string text, int start, int end, string inserted, bool table, out string edited) {
+        edited = text;
+        if (text == null || start < 0 || end < start || end > text.Length) return new Dictionary<int, SourceEdit>();
+        int shift = inserted.Length - (end - start);
+        var retained = ProjectDelimiters(spans, delegate(int at, int length) {
+            if (at < 0 || at + length > text.Length || (at < end && at + length > start)) return -1;
+            return at < start ? at : at + shift;
+        });
+        if (retained.Count > 0) edited = text.Substring(0, start) + inserted + text.Substring(end);
+        return DelimiterRepairs(retained, edited, table, start, start + inserted.Length);
     }
 
-    static int ResolveUnderscoreConflict(string text, int open, int openLen, int close, int closeLen, bool allowTags, Func<int, int> role, ref HashSet<int> codeEdges) {
-        int openEnd = open + openLen, closeEnd = close + closeLen;
-        int beforeOpen = role(open - 1), afterClose = role(closeEnd);
-        bool merges = beforeOpen == UnderscoreCloser || beforeOpen == UnderscoreLiteral ||
-            afterClose == UnderscoreOpener || afterClose == UnderscoreLiteral ||
-            role(openEnd) == UnderscoreLiteral || role(close - 1) == UnderscoreLiteral;
-        if (!merges && !IntrawordNeighbor(text, open - 1, true, ref codeEdges) && !IntrawordNeighbor(text, closeEnd, false, ref codeEdges)) return UnderscoreKeep;
-        if (!allowTags || openLen != closeLen || openLen > 3) return UnderscoreSwitch;
-        if (StarAt(text, open - 1) || StarAt(text, closeEnd)) return UnderscoreTags;
-        if (!MarkdownLivePreview.StarCanFlank(text, open, openLen, close, closeLen)) return UnderscoreTags;
-        return UnderscoreSwitch;
-    }
-
-    static bool StarAt(string text, int index) {
-        return index >= 0 && index < text.Length && text[index] == '*';
+    internal static CommandResult PlanDelimiterEdit(List<Span> spans, string text, int start, int end, string inserted, bool table) {
+        string edited;
+        var fixes = EditRepairs(spans, text, start, end, inserted, table, out edited);
+        if (fixes.Count == 0) return null;
+        int caret = start + inserted.Length;
+        string updated = ApplyDelimiterRepairs(edited, fixes, ref caret);
+        return PlanMinimalRepair(text, text, text.Length, updated, caret);
     }
 
     internal static CommandResult PlanUnderscoreInsertion(List<Span> spans, string text, int at, string inserted) {
-        var fixes = UnderscoreRepairs(spans, text, at, at, inserted);
-        if (fixes.Count == 0) return null;
-        int caret;
-        string updated = ReplaceWithRepairs(text, at, at, inserted, fixes, out caret);
-        return PlanMinimalRepair(text, text, text.Length, updated, caret);
+        return PlanDelimiterEdit(spans, text, at, at, inserted ?? string.Empty, false);
     }
 
     internal static CommandResult PlanMinimalRepair(string first, string last, int originalLength, string updated, int caret) {
@@ -1416,111 +1617,21 @@ internal static class MarkdownInlineSpans {
         return plan;
     }
 
-    internal sealed class UnderscoreRepair {
-        internal Span Span;
-        internal int Open, Close, Kind;
-        internal char Marker;
+    internal static Dictionary<int, SourceEdit> UnderscoreRepairs(List<Span> spans, string text, int start, int end, string inserted) {
+        string edited;
+        return EditRepairs(spans, text, start, end, inserted ?? string.Empty, false, out edited);
     }
 
-    static bool CanFlipEmphasis(UnderscoreRepair change, int start, Dictionary<int, InlineToken> pairs) {
-        InlineToken match;
-        int open = change.Open - start, close = change.Close - start;
-        return change.Kind != UnderscoreTags && pairs.TryGetValue(open, out match) &&
-            match.BodyStart == open + change.Span.OpenLen && match.BodyEnd == close && match.End == close + change.Span.CloseLen;
-    }
-
-    static Dictionary<int, UnderscoreRepair> ValidateDelimiterSwitches(string text, List<UnderscoreRepair> changes, bool marked, bool allowTags) {
-        var markers = new Dictionary<int, UnderscoreRepair>();
-        foreach (var change in changes) {
-            markers[change.Open] = markers[change.Close] = change;
-        }
-        if (!allowTags || markers.Count == 0) return markers;
-        char[] candidate = text.ToCharArray();
-        var line = new List<UnderscoreRepair>();
-        int start = 0, lastStar = -1;
-        for (int p = 0; p <= candidate.Length; p++) {
-            if (p == candidate.Length || text[p] == '\r' || text[p] == '\n') {
-                if (line.Count > 0) {
-                    var pairs = new Dictionary<int, InlineToken>();
-                    foreach (var token in MarkdownLivePreview.RawInlineTokens(new string(candidate, start, p - start)))
-                        if (token.Kind == InlineTokenKind.Emphasis || token.Kind == InlineTokenKind.Strong) pairs[token.Start] = token;
-                    foreach (var change in line) {
-                        if (CanFlipEmphasis(change, start, pairs)) continue;
-                        foreach (var affected in line) affected.Kind = UnderscoreTags;
-                        break;
-                    }
-                    line.Clear();
-                }
-                start = p + 1;
-                continue;
-            }
-            UnderscoreRepair item;
-            if (markers.TryGetValue(p, out item)) {
-                bool opening = p == item.Open;
-                if (opening) line.Add(item);
-                else if (item.Marker == '*' && lastStar >= item.Open + item.Span.OpenLen) item.Kind = UnderscoreTags;
-                int length = opening ? item.Span.OpenLen : item.Span.CloseLen;
-                for (int k = 0; k < length; k++) candidate[p + k] = item.Marker;
-                p += length - 1;
-            } else {
-                if (text[p] == '*') lastStar = p;
-                if (marked) candidate[p] = RealDelimiterChar(text[p]);
-            }
-        }
-        return markers;
-    }
-
-    internal static List<UnderscoreRepair> UnderscoreRepairs(List<Span> spans, string text, int start, int end, string inserted) {
-        var fixes = new List<UnderscoreRepair>();
-        if (spans == null || text == null) return fixes;
-        if (inserted == null) inserted = string.Empty;
-        if (start < 0 || end < start || end > text.Length) return fixes;
-        string edited = null;
-        HashSet<int> codeEdges = null;
-        int shift = inserted.Length - (end - start);
-        Func<int, int> role = delegate(int index) {
-            return index >= 0 && index < edited.Length && index >= start - 1 && index <= start + inserted.Length &&
-                edited[index] == '_' ? UnderscoreLiteral : UnderscoreNone;
-        };
-        for (int i = 0; i < spans.Count; i++) {
-            Span span = spans[i];
-            if (!IsUnderscorePair(span)) continue;
-            int openEnd = span.OpenStart + span.OpenLen, closeEnd = span.CloseStart + span.CloseLen;
-            if (openEnd > text.Length || closeEnd > text.Length) continue;
-            if (span.OpenStart < end && openEnd > start) continue;
-            if (span.CloseStart < end && closeEnd > start) continue;
-            if (span.OpenStart != end && closeEnd != start && openEnd != start && span.CloseStart != end) continue;
-            if (edited == null) edited = text.Substring(0, start) + inserted + text.Substring(end);
-            int openAt = span.OpenStart < start ? span.OpenStart : span.OpenStart + shift;
-            int closeAt = span.CloseStart < start ? span.CloseStart : span.CloseStart + shift;
-            int kind = ResolveUnderscoreConflict(edited, openAt, span.OpenLen, closeAt, span.CloseLen, true, role, ref codeEdges);
-            if (kind != UnderscoreKeep) fixes.Add(new UnderscoreRepair { Span = span, Open = openAt, Close = closeAt, Marker = '*', Kind = kind });
-        }
-        if (fixes.Count > 0) ValidateDelimiterSwitches(edited, fixes, false, true);
-        return fixes;
-    }
-
-    internal static string ReplaceWithRepairs(string text, int start, int end, string inserted, List<UnderscoreRepair> fixes, out int caret) {
+    internal static string ReplaceWithRepairs(string text, int start, int end, string inserted, Dictionary<int, SourceEdit> fixes, out int caret) {
         if (text == null) text = string.Empty;
         if (inserted == null) inserted = string.Empty;
         if (start < 0) start = 0;
         if (start > text.Length) start = text.Length;
         if (end < start) end = start;
         if (end > text.Length) end = text.Length;
-        var edits = new List<Edit> { new Edit { Start = start, Length = end - start, Text = inserted } };
-        if (fixes != null) foreach (UnderscoreRepair fix in fixes) {
-            Span span = fix.Span;
-            bool tags = fix.Kind == UnderscoreTags;
-            AddReplaceEdit(edits, span.OpenStart, span.OpenLen, tags ? EmphasisTags(span.OpenLen, false) : new string('*', span.OpenLen), edits.Count);
-            AddReplaceEdit(edits, span.CloseStart, span.CloseLen, tags ? EmphasisTags(span.CloseLen, true) : new string('*', span.CloseLen), edits.Count);
-        }
-        List<Restored> tracked;
-        return AssembleRebalanced(text, inserted, edits, new List<Restore>(), new bool[0], out caret, out tracked);
-    }
-
-    static bool SameDelimiter(string left, string right) {
-        if (string.IsNullOrEmpty(left) || string.IsNullOrEmpty(right)) return false;
-        return String.Equals(UnmarkUnderscores(left), UnmarkUnderscores(right), StringComparison.Ordinal);
+        caret = start + inserted.Length;
+        string edited = text.Substring(0, start) + inserted + text.Substring(end);
+        return fixes == null ? edited : ApplyDelimiterRepairs(edited, fixes, ref caret);
     }
 
     internal static bool IsEdgeWhitespaceOnly(string value) { return !HasContent(value); }
@@ -1539,6 +1650,7 @@ internal static class MarkdownInlineSpans {
     }
 
     struct Restore {
+        internal SpanKind Kind;
         internal int Pos, Anchor, Seq, PartnerStart, PartnerLen;
         internal string Text;
         internal bool Opener, Pre, EdgeFlanking;
@@ -1552,7 +1664,6 @@ internal static class MarkdownInlineSpans {
     struct Edit {
         internal int Start, Length, Kind, Seq;
         internal string Text;
-        internal UnderscoreRepair Flip;
     }
 }
 
@@ -1879,10 +1990,13 @@ internal static class InlineHtml {
         }
         return list;
     }
-    internal static double Dimension(string text, Tag tag, string name) {
+    internal static double Dimension(string raw) {
         int value;
-        return int.TryParse(Attribute(text, tag, name), System.Globalization.NumberStyles.None,
+        return int.TryParse(raw, System.Globalization.NumberStyles.None,
             System.Globalization.CultureInfo.InvariantCulture, out value) && value > 0 ? value : 0;
+    }
+    internal static double Dimension(string text, Tag tag, string name) {
+        return Dimension(Attribute(text, tag, name));
     }
     internal static Tag PictureImage(Dictionary<int, Tag> tags, Tag picture) {
         Tag first = null;

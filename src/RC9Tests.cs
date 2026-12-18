@@ -9,6 +9,48 @@ internal void VerifyRecoveryBacklog(RecoveryRecord record){
     Check(System.Threading.Tasks.Task.WhenAll(jobs).Wait(10000)&&RecoveryStore.LastError==null,"Coalesced recovery writes failed");RecoveryStore.ReleaseTestOwner();var records=RecoveryStore.List();bool found=false;foreach(var saved in records)if(RecoveryStore.RecordId(saved.File)==id){Check(RecoveryStore.Read(saved.File).Text=="generated revision 99","Older queued recovery replaced the newest snapshot");found=true;}Check(found,"Latest coalesced recovery was missing");RecoveryStore.Remove(id);
     gate.Wait();try{var pending=RecoveryStore.WriteAsync(id,record,null,"discarded");RecoveryStore.Remove(id);Check(pending.Wait(5000),"Discarded recovery retained a blocked pending write");}finally{gate.Release();}
     RecoveryStore.ReleaseTestOwner();foreach(var saved in RecoveryStore.List())Check(RecoveryStore.RecordId(saved.File)!=id,"Canceled pending recovery resurrected discarded data");
+    VerifyRecoveryInFlight(record);
+}
+static string InFlightDraftText(string id){RecoveryStore.ReleaseTestOwner();foreach(var saved in RecoveryStore.List())if(RecoveryStore.RecordId(saved.File)==id)return RecoveryStore.Read(saved.File).Text;return null;}
+internal void VerifyRecoveryInFlight(RecoveryRecord record){
+    string blockId=null;var entered=new System.Threading.ManualResetEventSlim();var release=new System.Threading.ManualResetEventSlim();
+    RecoveryStore.TestWriteStarted=delegate(string started){if(started!=null&&System.Threading.Interlocked.CompareExchange(ref blockId,null,started)==started){entered.Set();release.Wait(10000);}};
+    try{
+        string id=Guid.NewGuid().ToString("N");entered.Reset();release.Reset();System.Threading.Interlocked.Exchange(ref blockId,id);
+        var jobs=new System.Collections.Generic.List<System.Threading.Tasks.Task<bool>>();
+        jobs.Add(RecoveryStore.WriteAsync(id,record,null,"in-flight 0"));
+        Check(entered.Wait(5000),"In-flight recovery write never started");
+        for(int i=1;i<=20;i++)jobs.Add(RecoveryStore.WriteAsync(id,record,new ICSharpCode.AvalonEdit.Document.StringTextSource("newer "+i),null));
+        Check(System.Threading.Tasks.Task.WhenAll(jobs.GetRange(1,19)).Wait(5000),"Superseded recovery writes stayed queued behind an in-flight write");
+        Check(!jobs[0].IsCompleted&&!jobs[20].IsCompleted,"Newer recovery write cancelled the in-flight write or bypassed writer serialization");
+        release.Set();
+        Check(System.Threading.Tasks.Task.WhenAll(jobs).Wait(10000)&&RecoveryStore.LastError==null,"In-flight coalesced recovery writes failed");
+        int commits=0;foreach(var job in jobs)if(job.Result)commits++;
+        Check(commits==2&&jobs[0].Result&&jobs[20].Result,"In-flight recovery coalescing did not publish the in-flight and latest writes: "+commits);
+        Check(InFlightDraftText(id)=="newer 20","Latest recovery text lost behind an in-flight write");
+        RecoveryStore.Remove(id);
+
+        id=Guid.NewGuid().ToString("N");entered.Reset();release.Reset();System.Threading.Interlocked.Exchange(ref blockId,id);
+        var flight=RecoveryStore.WriteAsync(id,record,null,"stale in-flight");
+        Check(entered.Wait(5000),"In-flight recovery write never started before remove");
+        var queued=RecoveryStore.WriteAsync(id,record,null,"stale pending");
+        RecoveryStore.Remove(id);
+        Check(queued.Wait(5000)&&!queued.Result,"Removed recovery kept a pending write");
+        release.Set();
+        Check(flight.Wait(5000)&&!flight.Result,"Removed recovery let the in-flight write commit");
+        Check(InFlightDraftText(id)==null,"Removed recovery resurrected a stale draft");
+
+        id=Guid.NewGuid().ToString("N");entered.Reset();release.Reset();System.Threading.Interlocked.Exchange(ref blockId,id);
+        flight=RecoveryStore.WriteAsync(id,record,null,"stale in-flight");
+        Check(entered.Wait(5000),"In-flight recovery write never started before sync write");
+        queued=RecoveryStore.WriteAsync(id,record,null,"stale pending");
+        bool synced=RecoveryStore.WriteSync(id,record,null,"sync final");
+        Check(synced&&queued.Wait(5000)&&!queued.Result,"Synchronous recovery write kept an older pending write");
+        release.Set();
+        Check(flight.Wait(5000)&&!flight.Result,"Synchronous recovery write let an older in-flight write commit");
+        Check(InFlightDraftText(id)=="sync final","Older async recovery replaced a newer synchronous draft");
+        RecoveryStore.Remove(id);
+    }finally{RecoveryStore.TestWriteStarted=null;release.Set();}
 }
 internal void VerifyCompoundHistory(){
     VerifyLargeHistoryAndMismatch();

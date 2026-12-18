@@ -114,9 +114,9 @@ internal static class MarkdownCommands {
         bool caretOnly = selectionLength == 0;
         if (caretOnly) {
             if (!CaretInEditableText(document, ref caret)) return null;
-            int offset; string text;
-            if (InlinePieceSlice(document, caret, out offset, out text)) {
-                CommandResult edge = ToggleHtmlAtEdge(document, text, offset, caret, name, alias, trackClosedEdge);
+            int offset; string text; bool table;
+            if (!CaretInsideInlineCode(document, caret) && InlinePieceSlice(document, caret, out offset, out text, out table)) {
+                CommandResult edge = ToggleHtmlAtEdge(document, text, LiteralMask(document, text, offset, table), offset, caret, name, alias, trackClosedEdge);
                 if (edge != null) return RemovalOpensFence(document, edge) ? null : edge;
             }
             int end;
@@ -155,17 +155,25 @@ internal static class MarkdownCommands {
         return RemovalOpensFence(document, result) ? null : result;
     }
 
-    static List<InlineHtml.Tag> MatchingHtmlTags(string text, string primary, string alias) {
+    static List<InlineHtml.Tag> MatchingHtmlTags(string text, bool[] literal, string primary, string alias) {
         var tags = new List<InlineHtml.Tag>();
         foreach (InlineHtml.Tag tag in InlineHtml.Parse(text).Values)
-            if (tag.Name == primary || tag.Name == alias) tags.Add(tag);
+            if ((tag.Name == primary || tag.Name == alias) && !LiteralTag(tag, literal)) tags.Add(tag);
         tags.Sort(delegate(InlineHtml.Tag a, InlineHtml.Tag b) { return a.Start.CompareTo(b.Start); });
         return tags;
     }
 
-    static CommandResult ToggleHtmlAtEdge(TextDocument document, string text, int offset, int caret, string name, string alias, bool trackClosedEdge) {
+    static bool[] LiteralMask(TextDocument document, string text, int offset, bool table) {
+        return new InlinePiece(document, text, offset, table, false).Literal;
+    }
+
+    static bool LiteralTag(InlineHtml.Tag tag, bool[] literal) {
+        return tag.Start < literal.Length && literal[tag.Start] || tag.CloseStart >= 0 && tag.CloseStart < literal.Length && literal[tag.CloseStart];
+    }
+
+    static CommandResult ToggleHtmlAtEdge(TextDocument document, string text, bool[] literal, int offset, int caret, string name, string alias, bool trackClosedEdge) {
         int point = caret - offset;
-        List<InlineHtml.Tag> tags = MatchingHtmlTags(text, name, alias);
+        List<InlineHtml.Tag> tags = MatchingHtmlTags(text, literal, name, alias);
         foreach (InlineHtml.Tag tag in tags) {
             if (tag.End == point && tag.CloseStart == point) {
                 var remove = new CommandResult { SelectionStart=offset + tag.Start };
@@ -221,7 +229,7 @@ internal static class MarkdownCommands {
         while (a < b && char.IsWhiteSpace(text[a])) a++;
         while (b > a && char.IsWhiteSpace(text[b - 1])) b--;
         if (a >= b) return null;
-        List<InlineHtml.Tag> tags = MatchingHtmlTags(text, name, alias);
+        List<InlineHtml.Tag> tags = MatchingHtmlTags(text, LiteralMask(document, text, offset, segment.Table), name, alias);
         var spans = MarkdownInlineSpans.Build(MarkdownLivePreview.ParseCommandInlineText(document, text), text);
         NormalizeHtmlToggleEdges(spans, tags, ref a, ref b);
         bool[] markers = MarkdownInlineSpans.MarkerMask(spans, text.Length);
@@ -1105,11 +1113,15 @@ internal static class MarkdownCommands {
     }
 
     static bool InlinePieceSlice(TextDocument document, int caret, out int sliceOffset, out string slice) {
+        bool table;
+        return InlinePieceSlice(document, caret, out sliceOffset, out slice, out table);
+    }
+
+    static bool InlinePieceSlice(TextDocument document, int caret, out int sliceOffset, out string slice, out bool table) {
         sliceOffset = caret;
         slice = string.Empty;
         DocumentLine line = document.GetLineByOffset(caret);
         int start, end;
-        bool table;
         if (!TryResolvePiece(document, line, caret, MarkdownLivePreview.CommandBlockScanLimit, out start, out end, out table)) return false;
         if (!table && (caret < start || IsRuleRoleLine(document, line))) return false;
         sliceOffset = start;
@@ -1636,6 +1648,7 @@ internal static class MarkdownCommands {
         List<LinkSpan> links;
         List<InlineHtml.Tag> html;
         List<InlineRun> spans;
+        bool[] literal;
 
         internal InlinePiece(TextDocument document, string text, int offset, bool table, bool htmlEmphasis) {
             Document = document;
@@ -1663,16 +1676,24 @@ internal static class MarkdownCommands {
             }
         }
 
+        internal bool[] Literal {
+            get {
+                if (literal != null) return literal;
+                literal = new bool[Text.Length];
+                foreach (InlineRun run in Runs)
+                    if (run.Code) for (int p = run.OpenStart; p < run.CloseEnd; p++) literal[p] = true;
+                foreach (LinkSpan link in Links)
+                    if (link.LabelEnd < 0) for (int p = link.Start; p < link.End; p++) literal[p] = true;
+                return literal;
+            }
+        }
+
         internal List<InlineHtml.Tag> Html {
             get {
                 if (html != null) return html;
                 html = new List<InlineHtml.Tag>();
                 if (Text.IndexOf('<') < 0) return html;
-                var literal = new bool[Text.Length];
-                foreach (InlineRun run in Runs)
-                    if (run.Code) for (int p = run.OpenStart; p < run.CloseEnd; p++) literal[p] = true;
-                foreach (LinkSpan link in Links)
-                    if (link.LabelEnd < 0) for (int p = link.Start; p < link.End; p++) literal[p] = true;
+                bool[] literal = Literal;
                 foreach (InlineHtml.Tag tag in InlineHtml.Parse(Text).Values) {
                     if (tag.Void || tag.CloseEnd <= tag.End || literal[tag.Start] || literal[tag.CloseStart]) continue;
                     html.Add(tag);
@@ -3374,10 +3395,10 @@ internal static class MarkdownCommands {
         return "[" + escapedLabel + "](" + escapedTarget + ")";
     }
 
-    static bool LinkUnderlineContext(string piece, int start, int end, out bool underlined) {
+    static bool LinkUnderlineContext(string piece, bool[] literal, int start, int end, out bool underlined) {
         underlined = false;
         foreach (InlineHtml.Tag tag in InlineHtml.Parse(piece).Values) {
-            if (tag.Name != UnderlineTag && tag.Name != UnderlineAlias) continue;
+            if (tag.Name != UnderlineTag && tag.Name != UnderlineAlias || LiteralTag(tag, literal)) continue;
             TagSelection relation = ClassifyTagSelection(tag, start, end);
             if (relation == TagSelection.Inside) underlined = true;
             else if (relation == TagSelection.Crossing) return false;
@@ -3457,9 +3478,9 @@ internal static class MarkdownCommands {
         if (SelectionTouchesInlineCode(document, selectionStart, selectionLength)) return null;
         CommandResult result = new CommandResult();
         if (selectionLength == 0) {
-            int offset; string piece; bool underlined = false;
-            if (InlinePieceSlice(document, selectionStart, out offset, out piece)
-                && !LinkUnderlineContext(piece, selectionStart - offset, selectionStart - offset, out underlined)) return null;
+            int offset; string piece; bool underlined = false, table;
+            if (InlinePieceSlice(document, selectionStart, out offset, out piece, out table)
+                && !LinkUnderlineContext(piece, LiteralMask(document, piece, offset, table), selectionStart - offset, selectionStart - offset, out underlined)) return null;
             string address = url == null ? string.Empty : url.Trim();
             string link = WithLinkUnderline(AddressLink(address, LinkTargetHasTablePipe(document, selectionStart, address)), underlined);
             int bangShift = AddNewLink(result, selectionStart, 0, link, piece, selectionStart - offset);
@@ -3476,9 +3497,10 @@ internal static class MarkdownCommands {
             string piece = document.GetText(segment.PieceStart, segment.PieceEnd - segment.PieceStart);
             int start = segment.Start - segment.PieceStart, end = segment.End - segment.PieceStart;
             bool underlined;
-            if (!LinkUnderlineContext(piece, start, end, out underlined)) return null;
+            var inline = new InlinePiece(document, piece, segment.PieceStart, segment.Table, false);
+            if (!LinkUnderlineContext(piece, inline.Literal, start, end, out underlined)) return null;
             if (LinkPasteRules.CutsInlinePair(piece, start, end, TableLineKind(document, document.GetLineByOffset(segment.Start)) == 1)) return null;
-            string label = EscapeLinkLabel(piece.Substring(start, end - start), true);
+            string label = EscapeLinkLabel(piece.Substring(start, end - start), true, CodeMask(inline, start, end));
             string destination = LinkTargetHasTablePipe(document, segment.Start, target) ? target.Replace("|", "%7C") : target;
             string link = WithLinkUnderline(LinkMarkdown(label, destination), underlined);
             int bangShift = AddNewLink(result, segment.Start, end - start, link, piece, start);
@@ -3590,7 +3612,19 @@ internal static class MarkdownCommands {
         return value.Replace("\r", "%0D").Replace("\n", "%0A");
     }
 
-    static string EscapeLinkLabel(string label, bool markdownSource = false) {
+    static bool[] CodeMask(InlinePiece piece, int start, int end) {
+        bool[] mask = null;
+        foreach (InlineRun run in piece.Runs) {
+            if (!run.Code) continue;
+            for (int p = Math.Max(start, run.OpenStart); p < Math.Min(end, run.CloseEnd); p++) {
+                if (mask == null) mask = new bool[end - start];
+                mask[p - start] = true;
+            }
+        }
+        return mask;
+    }
+
+    static string EscapeLinkLabel(string label, bool markdownSource = false, bool[] code = null) {
         string value = label ?? string.Empty;
         StringBuilder escaped = new StringBuilder(value.Length + 4);
         for (int i = 0; i < value.Length; i++) {
@@ -3604,7 +3638,7 @@ internal static class MarkdownCommands {
                 char next = atEnd ? '\0' : value[i + 1];
                 if (atEnd || next == '[' || next == ']') escaped.Append('\\');
                 escaped.Append('\\');
-            } else if (c == '[' || c == ']') {
+            } else if ((c == '[' || c == ']') && !(code != null && i < code.Length && code[i])) {
                 escaped.Append('\\').Append(c);
             } else {
                 escaped.Append(c);

@@ -23,6 +23,13 @@ public partial class MainWindow {
     Button outlineButton;MenuItem outlineMenuToggle;TextBlock outlineButtonLabel;
     readonly System.Windows.Controls.Primitives.Thumb outlineGrip=new System.Windows.Controls.Primitives.Thumb {Width=5,Cursor=System.Windows.Input.Cursors.SizeWE,Visibility=Visibility.Collapsed};
     string outlineSignature;double outlineDragOrigin,outlineDragWidth;bool outlineDragMoved;Style outlineRowStyle,outlineHeadingRowStyle;
+    Grid outlineHostGrid;
+    Button sidebarSearchButton,sidebarSearchClear;
+    Border sidebarSearchSlot,sidebarSearchFrame;
+    TextBox sidebarSearchBox;
+    TextBlock sidebarSearchHint,sidebarSearchCount;
+    bool outlineSearchOpen,folderSearchOpen,sidebarSearchSyncing;
+    string outlineSearchQuery=String.Empty,folderSearchQuery=String.Empty,outlineSearchStatus=String.Empty,folderSearchStatus=String.Empty;
     void BeginOutlineDrag(){outlineDragOrigin=outlineDragWidth=ClampedPanelWidth();outlineDragMoved=false;}
     void BuildOutline(DockPanel top){
         outlineButton=CommandIcon("find","목차 열기/닫기",delegate{SetOutlinePanel(outline.Visibility!=Visibility.Visible);});
@@ -32,12 +39,13 @@ public partial class MainWindow {
         var outlineRow=new StackPanel {Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center};outlineRow.Children.Add(outlineGlyph);outlineButtonLabel=new TextBlock {Text="목차",VerticalAlignment=VerticalAlignment.Center};outlineRow.Children.Add(outlineButtonLabel);
         outlineButton.Content=outlineRow;outlineButton.Margin=new Thickness(1,0,1,0);outlineButton.VerticalAlignment=VerticalAlignment.Center;outlineButton.HorizontalAlignment=HorizontalAlignment.Right;DockPanel.SetDock(outlineButton,Dock.Right);top.Children.Insert(0,outlineButton);
         outline.SetResourceReference(Control.BackgroundProperty,"Ribbon");outline.SetResourceReference(Control.ForegroundProperty,"Ink");outline.SetResourceReference(Control.BorderBrushProperty,"Line");outline.BorderThickness=new Thickness(0);outline.HorizontalAlignment=HorizontalAlignment.Left;
-        var tabHeader=new Grid();tabHeader.ColumnDefinitions.Add(new ColumnDefinition());tabHeader.ColumnDefinitions.Add(new ColumnDefinition());
+        var tabHeader=new Grid();tabHeader.ColumnDefinitions.Add(new ColumnDefinition());tabHeader.ColumnDefinitions.Add(new ColumnDefinition());tabHeader.ColumnDefinitions.Add(new ColumnDefinition {Width=GridLength.Auto});
         outlineTabButton=PanelTabButton("목차",false);filesTabButton=PanelTabButton("파일",true);Grid.SetColumn(filesTabButton,1);tabHeader.Children.Add(outlineTabButton);tabHeader.Children.Add(filesTabButton);
+        sidebarSearchButton=CreateSidebarSearchButton();Grid.SetColumn(sidebarSearchButton,2);tabHeader.Children.Add(sidebarSearchButton);
         var tabFrame=new Border {Child=tabHeader,BorderThickness=new Thickness(0,0,0,1)};tabFrame.SetResourceReference(Border.BorderBrushProperty,"Line");
-        var hostGrid=new Grid();hostGrid.RowDefinitions.Add(new RowDefinition {Height=GridLength.Auto});hostGrid.RowDefinitions.Add(new RowDefinition {Height=new GridLength(1,GridUnitType.Star)});hostGrid.Children.Add(tabFrame);Grid.SetRow(outlineBody,1);outlineBody.Children.Add(outline);hostGrid.Children.Add(outlineBody);
+        var hostGrid=new Grid();hostGrid.RowDefinitions.Add(new RowDefinition {Height=GridLength.Auto});hostGrid.RowDefinitions.Add(new RowDefinition {Height=GridLength.Auto});hostGrid.RowDefinitions.Add(new RowDefinition {Height=new GridLength(1,GridUnitType.Star)});hostGrid.Children.Add(tabFrame);Grid.SetRow(outlineBody,2);outlineBody.Children.Add(outline);hostGrid.Children.Add(outlineBody);outlineHostGrid=hostGrid;
         outlineHost.Child=hostGrid;outlineHost.SetResourceReference(Border.BackgroundProperty,"Ribbon");outlineHost.SetResourceReference(Border.BorderBrushProperty,"Line");outlineHost.BorderThickness=new Thickness(1,0,0,0);DockPanel.SetDock(outlineHost,Dock.Right);root.Children.Add(outlineHost);UpdateOutlineTabChrome();
-        outlineGrip.Template=(ControlTemplate)System.Windows.Markup.XamlReader.Parse("<ControlTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' TargetType='Thumb'><Border Background='{TemplateBinding Background}'/></ControlTemplate>");outlineGrip.SetResourceReference(Control.BackgroundProperty,"Line");DockPanel.SetDock(outlineGrip,Dock.Right);root.Children.Add(outlineGrip);outline.IsVisibleChanged+=delegate{bool shown=outline.Visibility==Visibility.Visible;outlinePanelOpen=shown;if(shown)ApplyOutlinePanelWidth();else outlineHost.Width=0;outlineGrip.Visibility=outline.Visibility;if(folderPanel!=null)folderPanel.Visibility=shown&&outlineFilesTab?Visibility.Visible:Visibility.Collapsed;Active(outlineButton,shown);outlineButton.ToolTip=OutlineToggleTip();if(outlineMenuToggle!=null)outlineMenuToggle.IsChecked=shown;System.Windows.Input.KeyboardNavigation.SetTabNavigation(outlineHost,shown?System.Windows.Input.KeyboardNavigationMode.Continue:System.Windows.Input.KeyboardNavigationMode.None);if(!shown&&outlineHost.IsKeyboardFocusWithin&&source!=null&&IsActive)source.Focus();HideImmersionChrome();};outline.SizeChanged+=delegate{if(outline.Visibility==Visibility.Visible&&outlineHost.Width>0&&!Double.IsNaN(outline.Width)&&Math.Abs(outlineHost.Width-outline.Width)>0.1)ApplyOutlinePanelWidth();};
+        outlineGrip.Template=(ControlTemplate)System.Windows.Markup.XamlReader.Parse("<ControlTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' TargetType='Thumb'><Border Background='{TemplateBinding Background}'/></ControlTemplate>");outlineGrip.SetResourceReference(Control.BackgroundProperty,"Line");DockPanel.SetDock(outlineGrip,Dock.Right);root.Children.Add(outlineGrip);outline.IsVisibleChanged+=delegate{bool shown=outline.Visibility==Visibility.Visible;outlinePanelOpen=shown;if(shown)ApplyOutlinePanelWidth();else outlineHost.Width=0;outlineGrip.Visibility=outline.Visibility;if(folderPanel!=null)folderPanel.Visibility=shown&&outlineFilesTab?Visibility.Visible:Visibility.Collapsed;Active(outlineButton,shown);outlineButton.ToolTip=OutlineToggleTip();if(outlineMenuToggle!=null)outlineMenuToggle.IsChecked=shown;System.Windows.Input.KeyboardNavigation.SetTabNavigation(outlineHost,shown?System.Windows.Input.KeyboardNavigationMode.Continue:System.Windows.Input.KeyboardNavigationMode.None);if(!shown&&outlineHost.IsKeyboardFocusWithin&&source!=null&&IsActive)source.Focus();if(!shown)SyncFolderSearch();HideImmersionChrome();};outline.SizeChanged+=delegate{if(outline.Visibility==Visibility.Visible&&outlineHost.Width>0&&!Double.IsNaN(outline.Width)&&Math.Abs(outlineHost.Width-outline.Width)>0.1)ApplyOutlinePanelWidth();};
         outlineGrip.DragStarted+=delegate{BeginOutlineDrag();};
         outlineGrip.DragDelta+=delegate(object sender,System.Windows.Controls.Primitives.DragDeltaEventArgs args){
             if(outlineDragWidth<=0)BeginOutlineDrag();
@@ -66,6 +74,7 @@ public partial class MainWindow {
         Active(outlineButton,show);
         outlineButton.ToolTip=OutlineToggleTip();
         if(outlineMenuToggle!=null)outlineMenuToggle.IsChecked=show;
+        SyncSidebarSearchSlot();
         HideImmersionChrome();
     }
     double PanelWidth(){double width=outline.Width;return Double.IsNaN(width)||width<=0?220:width;}
@@ -98,6 +107,125 @@ public partial class MainWindow {
         outlineFilesTab=files;HookOutlineCaret();UpdateOutlineTabChrome();SyncOutlineTabFont();
         if(files){HandOffSmallOutlineRefresh();EnsureFolderTabContent();if(folderPanel!=null)folderPanel.Visibility=outlinePanelOpen?Visibility.Visible:Visibility.Collapsed;FolderTabPathChanged();SelectCurrentFolderFile();}
         else{if(folderPanel!=null)folderPanel.Visibility=Visibility.Collapsed;if(outlinePanelOpen)RefreshOutline();}
+        SyncSidebarSearchSlot();
+    }
+    Button CreateSidebarSearchButton(){
+        const string tip="사이드바 검색";
+        var button=new Button {Content=Ui.SizedIcon("find",0.75),Width=24,Height=24,MinWidth=24,MinHeight=24,Padding=new Thickness(0),Margin=new Thickness(2,0,4,0),VerticalAlignment=VerticalAlignment.Center,Focusable=false,ToolTip=T(tip)};
+        button.Template=SidebarSearchButtonTemplate();button.Click+=delegate{ToggleSidebarSearch();};
+        System.Windows.Automation.AutomationProperties.SetName(button,T(tip));
+        originalTips.Add(button,tip);originalNames.Add(button,tip);
+        return button;
+    }
+    static ControlTemplate sidebarSearchButtonTemplate;
+    static ControlTemplate SidebarSearchButtonTemplate(){
+        if(sidebarSearchButtonTemplate==null){string xaml=@"<ControlTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' TargetType='Button'><Border x:Name='Surface' Background='Transparent' CornerRadius='4'><ContentPresenter HorizontalAlignment='Center' VerticalAlignment='Center'/></Border><ControlTemplate.Triggers><Trigger Property='IsMouseOver' Value='True'><Setter TargetName='Surface' Property='Background' Value='{DynamicResource Hover}'/></Trigger><Trigger Property='IsPressed' Value='True'><Setter TargetName='Surface' Property='Background' Value='{DynamicResource Pressed}'/></Trigger><Trigger Property='Tag' Value='Active'><Setter TargetName='Surface' Property='Background' Value='{DynamicResource ActiveFill}'/></Trigger><MultiTrigger><MultiTrigger.Conditions><Condition Property='Tag' Value='Active'/><Condition Property='IsMouseOver' Value='True'/></MultiTrigger.Conditions><Setter TargetName='Surface' Property='Background' Value='{DynamicResource ActiveHover}'/></MultiTrigger></ControlTemplate.Triggers></ControlTemplate>";sidebarSearchButtonTemplate=(ControlTemplate)System.Windows.Markup.XamlReader.Parse(xaml);}
+        return sidebarSearchButtonTemplate;
+    }
+    void EnsureSidebarSearchSlot(){
+        if(sidebarSearchSlot!=null)return;
+        var box=new TextBox {BorderThickness=new Thickness(0),Background=Brushes.Transparent,Padding=new Thickness(0),VerticalAlignment=VerticalAlignment.Center,VerticalContentAlignment=VerticalAlignment.Center};
+        box.SetResourceReference(Control.ForegroundProperty,"Ink");box.SetResourceReference(System.Windows.Controls.Primitives.TextBoxBase.CaretBrushProperty,"Ink");
+        var hint=new TextBlock {IsHitTestVisible=false,VerticalAlignment=VerticalAlignment.Center,TextTrimming=TextTrimming.CharacterEllipsis};hint.SetResourceReference(TextBlock.ForegroundProperty,"SearchMuted");
+        var count=new FileSystemLabel {VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(6,0,2,0),Visibility=Visibility.Collapsed};count.SetResourceReference(TextBlock.ForegroundProperty,"SearchMuted");Grid.SetColumn(count,1);
+        var clear=new Button {Content=Ui.SizedIcon("close",0.6),Width=20,Height=20,MinWidth=20,MinHeight=20,Padding=new Thickness(0),Margin=new Thickness(2,0,0,0),Focusable=false,Visibility=Visibility.Collapsed,Template=FolderTree.IconButtonTemplate()};Grid.SetColumn(clear,2);
+        var inner=new Grid();inner.ColumnDefinitions.Add(new ColumnDefinition());inner.ColumnDefinitions.Add(new ColumnDefinition {Width=GridLength.Auto});inner.ColumnDefinitions.Add(new ColumnDefinition {Width=GridLength.Auto});
+        inner.Children.Add(box);inner.Children.Add(hint);inner.Children.Add(count);inner.Children.Add(clear);
+        var frame=new Border {Height=28,BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(4),Padding=new Thickness(8,0,3,0),Child=inner};
+        frame.SetResourceReference(Border.BackgroundProperty,"Paper");frame.SetResourceReference(Border.BorderBrushProperty,"ButtonLine");
+        var slot=new Border {Child=frame,Padding=new Thickness(8,6,8,6),BorderThickness=new Thickness(0,0,0,1),Visibility=Visibility.Collapsed};
+        slot.SetResourceReference(Border.BackgroundProperty,"Ribbon");slot.SetResourceReference(Border.BorderBrushProperty,"Line");Grid.SetRow(slot,1);
+        box.GotKeyboardFocus+=delegate{frame.SetResourceReference(Border.BorderBrushProperty,"Accent");};
+        box.LostKeyboardFocus+=delegate{frame.SetResourceReference(Border.BorderBrushProperty,"ButtonLine");};
+        box.TextChanged+=delegate{
+            if(sidebarSearchSyncing||!ActiveSidebarSearchOpen())return;
+            if(outlineFilesTab)SetFolderSearchQuery(box.Text);else SetOutlineSearchQuery(box.Text);
+            UpdateSidebarSearchChrome();
+        };
+        box.PreviewKeyDown+=delegate(object sender,System.Windows.Input.KeyEventArgs args){
+            bool koreanEscape=args.Key==System.Windows.Input.Key.ImeProcessed&&args.ImeProcessedKey==System.Windows.Input.Key.Escape&&FindEscapeKorean();
+            if(args.Key==System.Windows.Input.Key.Escape||koreanEscape){args.Handled=true;CloseSidebarSearch();}
+            else if(args.Key==System.Windows.Input.Key.Enter){args.Handled=true;SidebarSearchEnter();}
+            else if(args.Key==System.Windows.Input.Key.Down){args.Handled=true;SidebarSearchFocusList();}
+        };
+        clear.Click+=delegate{box.Clear();box.Focus();};
+        sidebarSearchBox=box;sidebarSearchHint=hint;sidebarSearchCount=count;sidebarSearchClear=clear;sidebarSearchFrame=frame;sidebarSearchSlot=slot;
+        outlineHostGrid.Children.Add(slot);
+    }
+    void SyncSidebarSearchSlot(){
+        if(sidebarSearchButton==null)return;
+        bool files=outlineFilesTab;bool open=files?folderSearchOpen:outlineSearchOpen;
+        Active(sidebarSearchButton,open);
+        if(open)EnsureSidebarSearchSlot();
+        if(sidebarSearchSlot!=null){
+            sidebarSearchSlot.Visibility=open?Visibility.Visible:Visibility.Collapsed;
+            if(open){
+                string query=files?folderSearchQuery:outlineSearchQuery;
+                sidebarSearchSyncing=true;
+                try{if(sidebarSearchBox.Text!=query)sidebarSearchBox.Text=query;}finally{sidebarSearchSyncing=false;}
+                sidebarSearchHint.Text=T(files?"파일 이름 검색":"제목 검색");
+                double size=Math.Max(12,Math.Min(14,fontSize));
+                if(sidebarSearchBox.FontFamily.Source!=family){var searchFont=new FontFamily(family);sidebarSearchBox.FontFamily=searchFont;sidebarSearchHint.FontFamily=searchFont;sidebarSearchCount.FontFamily=searchFont;}
+                sidebarSearchBox.FontSize=sidebarSearchHint.FontSize=sidebarSearchCount.FontSize=size;
+                UpdateSidebarSearchChrome();
+            }
+        }
+        RefreshOutlineSearchView();SyncFolderSearch();
+    }
+    void SetSidebarSearchStatus(bool files,string text){
+        if(files)folderSearchStatus=text;else outlineSearchStatus=text;
+        if(files==outlineFilesTab)UpdateSidebarSearchChrome();
+    }
+    void UpdateSidebarSearchChrome(){
+        if(sidebarSearchBox==null)return;
+        bool has=sidebarSearchBox.Text.Length>0;string status=outlineFilesTab?folderSearchStatus:outlineSearchStatus;
+        sidebarSearchHint.Visibility=has?Visibility.Collapsed:Visibility.Visible;
+        sidebarSearchCount.Text=status;sidebarSearchCount.Visibility=has&&status.Length>0?Visibility.Visible:Visibility.Collapsed;
+        sidebarSearchClear.Visibility=has?Visibility.Visible:Visibility.Collapsed;
+    }
+    bool ActiveSidebarSearchOpen(){return outlineFilesTab?folderSearchOpen:outlineSearchOpen;}
+    void FocusSidebarSearchBox(){
+        Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input,new Action(delegate{
+            if(sidebarSearchBox==null||!ActiveSidebarSearchOpen())return;
+            sidebarSearchBox.Focus();sidebarSearchBox.SelectAll();
+        }));
+    }
+    void SetSidebarSearchOpen(bool open){
+        if(outlineFilesTab){folderSearchOpen=open;if(!open)folderSearchQuery=String.Empty;}
+        else{outlineSearchOpen=open;if(!open)outlineSearchQuery=String.Empty;}
+        SyncSidebarSearchSlot();
+        if(open)FocusSidebarSearchBox();
+    }
+    void ToggleSidebarSearch(){
+        if(ActiveSidebarSearchOpen())CloseSidebarSearch();else SetSidebarSearchOpen(true);
+    }
+    void CloseSidebarSearch(){
+        bool files=outlineFilesTab;
+        SetSidebarSearchOpen(false);
+        if(files){if(folderTree!=null&&folderTree.IsVisible)folderTree.Focus();}
+        else if(source!=null&&IsActive)source.Focus();
+    }
+    bool SidebarSearchOwnsEscape(){
+        if(sidebarSearchBox!=null&&sidebarSearchSlot!=null&&sidebarSearchSlot.Visibility==Visibility.Visible&&sidebarSearchBox.IsKeyboardFocusWithin)return true;
+        if(folderSearchList!=null&&folderSearchHost.Visibility==Visibility.Visible&&folderSearchList.IsKeyboardFocusWithin)return true;
+        return outlineFilterTree!=null&&outlineFilterHost.Visibility==Visibility.Visible&&outlineFilterTree.IsKeyboardFocusWithin;
+    }
+    void FocusSidebarSearchList(ListBox list,UIElement host){
+        if(list==null||host==null||host.Visibility!=Visibility.Visible||list.Items.Count==0)return;
+        list.SelectedIndex=0;list.UpdateLayout();list.ScrollIntoView(list.Items[0]);list.UpdateLayout();
+        var item=list.ItemContainerGenerator.ContainerFromIndex(0) as ListBoxItem;
+        if(item!=null)item.Focus();else list.Focus();
+    }
+    void OpenSidebarSearch(){
+        if(readingImmersion)return;
+        if(outline.Visibility!=Visibility.Visible)SetOutlinePanel(true);
+        if(ActiveSidebarSearchOpen())FocusSidebarSearchBox();else SetSidebarSearchOpen(true);
+    }
+    void SidebarSearchEnter(){
+        if(outlineFilesTab)OpenFirstFolderSearchHit();else JumpFirstOutlineMatch();
+    }
+    void SidebarSearchFocusList(){
+        if(outlineFilesTab)FocusFolderSearchList();else FocusOutlineFilterList();
     }
     TreeViewItem OutlineItem(string title,int level){
         var row=new StackPanel {Orientation=Orientation.Horizontal};var mark=new OutlineLevelMark {Level=Math.Max(1,Math.Min(6,level)),Margin=new Thickness(0,0,7,0),VerticalAlignment=VerticalAlignment.Center};mark.SetResourceReference(OutlineLevelMark.InkProperty,"Muted");row.Children.Add(mark);

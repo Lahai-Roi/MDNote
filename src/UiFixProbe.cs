@@ -2455,7 +2455,7 @@ internal static class UiFixProbe {
             Check(ref all,report,"R8-11 immersive search receives the top inset and exit clears it",pinned&&hover&&closed&&editorInset&&exited,"pinned="+pinned+" hover="+hover+" closed="+closed+" editor="+editorInset+" exit="+exited);
             Call(window,"EnsureFolderTabContent");
             FieldSet(window,"folderRootRequest",123);FieldSet(window,"pendingFolderPick",123);
-            Call(window,"RebuildFolderRoot",Path.GetTempPath(),true,null,null,false);
+            Call(window,"RebuildFolderRoot",Path.GetTempPath(),true,null,null,false,false);
             bool folderKept=(int)FieldOf(window,"folderRootRequest")==123&&(int)FieldOf(window,"pendingFolderPick")==123;
             Check(ref all,report,"R8-24 automatic refresh cannot supersede pending manual folder pick",folderKept,"pending="+FieldOf(window,"pendingFolderPick")+" request="+FieldOf(window,"folderRootRequest"));
         }catch(Exception error){all=false;report.Append("FAIL R8 view fixes exception: ").Append(OneLine(error.ToString())).Append('\n');}

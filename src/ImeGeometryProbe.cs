@@ -56,6 +56,10 @@ internal static class ImeGeometryProbe {
             RunHeadingMarkBody();
             RunTableCharacterPositions();
             RunInlineStartCompositionFont();
+            RunRectangleCommit(2);
+            RunRectangleCommit(3);
+            RunRectangleUnselectedForeground();
+            RunKoreanPersistentPark();
         }catch(Exception ex){Check("exception",false,ex.ToString().Replace('\r',' ').Replace('\n',' '));}
         finally{Program.IsSelfTest=oldSelfTest;ProbeDefaults.Live=oldLive;SourceEditor.KoreanLayoutOverride=null;}
         File.WriteAllText(Path.Combine(outFolder,"ime-geometry-probe.txt"),report.ToString(),new UTF8Encoding(false));
@@ -217,6 +221,59 @@ internal static class ImeGeometryProbe {
             SourceEditor.KoreanLayoutOverride=null;
             try{editor.ResetCompositionSimulation();}catch(Exception){}
             if(session!=null)session.Dispose();
+            window.Close();
+        }
+    }
+
+    // B24: Korean IME on a three-row box commits earlier syllables while composing; the final syllable is committed by a click or
+    // shortcut (BeginCompositionCommit) and must still land on every row.
+    static void RunRectangleCommit(int syllables){
+        string name="B24 rectangle IME commit of syllable "+syllables+" by click keeps every row";
+        const long GCS_COMPSTR=0x0008,GCS_RESULTSTR=0x0800;
+        string[] parts={"가","나","다"};
+        var editor=new SourceEditor {FontFamily=new FontFamily("Malgun Gothic"),FontSize=16,WordWrap=false};
+        var window=new Window {Content=editor,Width=700,Height=450,ShowInTaskbar=false,ShowActivated=false,Left=-20000,Top=-20000};
+        try{
+            window.Show();Pump();
+            editor.Text="xa\nxb\nxc";PumpAll();
+            for(int attempt=0;attempt<12&&!editor.TextArea.IsKeyboardFocused;attempt++){
+                window.Activate();if(attempt==4)SetForegroundWindow(new WindowInteropHelper(window).Handle);
+                editor.TextArea.Focus();System.Windows.Input.Keyboard.Focus(editor.TextArea);Pump();
+            }
+            var source=PresentationSource.FromVisual(editor.TextArea) as HwndSource;
+            if(source==null){Check(name,false,"no window handle");return;}
+            IntPtr hwnd=source.Handle;
+            MethodInfo message=typeof(SourceEditor).GetMethod("ImeProc",Members);
+            MethodInfo composition=typeof(SourceEditor).GetMethod("NoteImeComposition",Members);
+            var inline=typeof(SourceEditor).GetMethod("SetImeInline",Members,null,new Type[]{typeof(string)},null);
+            if(message==null||composition==null||inline==null){Check(name,false,"ImeProc/NoteImeComposition/SetImeInline not found");return;}
+            SourceEditor.KoreanLayoutOverride=delegate{return true;};
+            var area=editor.TextArea;
+            var start=new ICSharpCode.AvalonEdit.TextViewPosition(1,1);
+            var end=new ICSharpCode.AvalonEdit.TextViewPosition(3,2);
+            area.Caret.Position=end;
+            area.Selection=new ICSharpCode.AvalonEdit.Editing.RectangleSelection(area,start,end);
+            editor.RefuseRectangleImeStart(IntPtr.Zero);
+            editor.ClearSelectionForImeComposition();
+            editor.SimulateImeComposition();
+            inline.Invoke(editor,new object[]{parts[0]});Pump();
+            for(int i=0;i+1<syllables;i++){
+                composition.Invoke(editor,new object[]{GCS_RESULTSTR|GCS_COMPSTR,parts[i],1});
+                area.PerformTextInput(parts[i]);
+                inline.Invoke(editor,new object[]{parts[i+1]});Pump();
+            }
+            editor.BeginCompositionCommit();
+            composition.Invoke(editor,new object[]{GCS_RESULTSTR,parts[syllables-1],0});
+            area.PerformTextInput(parts[syllables-1]);
+            message.Invoke(editor,new object[]{hwnd,WM_IME_ENDCOMPOSITION,IntPtr.Zero,IntPtr.Zero,false});
+            PumpAll();
+            string typed=String.Join("",parts,0,syllables);
+            string expected=typed+"a\n"+typed+"b\n"+typed+"c";
+            Check(name,editor.Document.Text==expected,"text="+editor.Document.Text.Replace("\n","\\n")+", expected="+expected.Replace("\n","\\n"));
+        }catch(Exception ex){Check(name+" exception",false,ex.ToString().Replace('\r',' ').Replace('\n',' '));}
+        finally{
+            SourceEditor.KoreanLayoutOverride=null;
+            try{editor.ResetCompositionSimulation();}catch(Exception){}
             window.Close();
         }
     }
@@ -554,6 +611,101 @@ internal static class ImeGeometryProbe {
             Check(name+" form is still at the composition start after the lone request",readAfter&&afterRequest.X>-10000&&Math.Abs(afterRequest.X-wantStart.X)<=1.5&&afterRequest.Y>=wantStart.Y-1.5&&afterRequest.Y<=wantBottom.Y+1.5,"form="+FormText(hwnd)+", expected="+N(wantStart.X)+","+N(wantStart.Y));
         }finally{Marshal.FreeHGlobal(buffer);}
         SendMessage(hwnd,WM_IME_ENDCOMPOSITION,IntPtr.Zero,IntPtr.Zero);PumpAll();
+    }
+    static void RunRectangleUnselectedForeground(){
+        var window=new MainWindow {ShowInTaskbar=false,ShowActivated=false,Width=760,Height=540,Left=-20000,Top=-20000};
+        var hideField=typeof(MainWindow).GetField("hideMarkers",Members);
+        bool oldHide=hideField!=null&&(bool)hideField.GetValue(null);
+        try{
+            if(hideField!=null)hideField.SetValue(null,true);
+            window.Show();PumpAll();
+            var editor=(SourceEditor)typeof(MainWindow).GetField("source",Members).GetValue(window);
+            var selectFg=editor.TextArea.SelectionForeground;
+            var setDark=typeof(MainWindow).GetMethod("SetDark",Members);
+            var rectDefaultsType=typeof(SourceEditor).GetNestedType("RectangleDefaults",Members);
+            foreach(bool darkMode in new[]{false,true}){
+                if(setDark!=null)setDark.Invoke(window,new object[]{darkMode});
+                string mode=darkMode?"dark":"light";
+                string sample="같은 단어\n이 문단\n**가나** 다\n**라마** 바\n# 제목하나\n# 제목둘\n";
+                window.SamplePath("rect-fg.md");
+                window.SetText(sample);window.SetMode(true);PumpAll();
+                var doc=editor.Document;
+                var view=editor.TextArea.TextView;
+                var defaults=(System.Windows.Media.TextFormatting.TextRunProperties)Activator.CreateInstance(rectDefaultsType,Members,null,new object[]{editor},null);
+                // 1) Column 0 non-zero rectangle selection (rows 1..2)
+                var box0=new ICSharpCode.AvalonEdit.Editing.RectangleSelection(editor.TextArea,new ICSharpCode.AvalonEdit.TextViewPosition(1,1),new ICSharpCode.AvalonEdit.TextViewPosition(2,2));
+                editor.TextArea.Selection=box0;view.Redraw();PumpAll();
+                var slices0=(IList<ICSharpCode.AvalonEdit.Editing.SelectionSegment>)box0.Segments;
+                var v1=view.GetOrConstructVisualLine(doc.GetLineByNumber(1));
+                bool m1;var e1=ImeInlineStyle.CaretRun(v1,0,out m1);
+                var p1=ImeInlineStyle.UnselectedForegroundProps(editor,v1,slices0,e1,e1==null?defaults:e1.TextRunProperties,defaults);
+                Check("rect-fg "+mode+" col0 strips SelectionForeground",p1!=null&&!Object.Equals(p1.ForegroundBrush,selectFg),"fg="+(p1==null?"null":p1.ForegroundBrush.ToString()));
+                // 2) After hidden bold marker (rows 3..4)
+                int boldStart=doc.GetLineByNumber(3).Offset+2,boldEnd=doc.GetLineByNumber(4).Offset+3;
+                var pStart=new ICSharpCode.AvalonEdit.TextViewPosition(doc.GetLocation(boldStart));
+                var pEnd=new ICSharpCode.AvalonEdit.TextViewPosition(doc.GetLocation(boldEnd));
+                var boxBold=new ICSharpCode.AvalonEdit.Editing.RectangleSelection(editor.TextArea,pStart,pEnd);
+                editor.TextArea.Selection=boxBold;view.Redraw();PumpAll();
+                var slicesBold=(IList<ICSharpCode.AvalonEdit.Editing.SelectionSegment>)boxBold.Segments;
+                var v3=view.GetOrConstructVisualLine(doc.GetLineByNumber(3));
+                bool m3;var e3=ImeInlineStyle.CaretRun(v3,2,out m3);
+                var p3=ImeInlineStyle.UnselectedForegroundProps(editor,v3,slicesBold,e3,e3==null?defaults:e3.TextRunProperties,defaults);
+                Check("rect-fg "+mode+" after-marker strips SelectionForeground and keeps bold",p3!=null&&!Object.Equals(p3.ForegroundBrush,selectFg)&&p3.Typeface.Weight==FontWeights.Bold,"fg="+(p3==null?"null":p3.ForegroundBrush.ToString())+" weight="+(p3==null?"null":p3.Typeface.Weight.ToString()));
+                // 3) Heading line selection (rows 5..6)
+                int hStart=doc.GetLineByNumber(5).Offset+2,hEnd=doc.GetLineByNumber(6).Offset+3;
+                var boxH=new ICSharpCode.AvalonEdit.Editing.RectangleSelection(editor.TextArea,new ICSharpCode.AvalonEdit.TextViewPosition(doc.GetLocation(hStart)),new ICSharpCode.AvalonEdit.TextViewPosition(doc.GetLocation(hEnd)));
+                editor.TextArea.Selection=boxH;view.Redraw();PumpAll();
+                var slicesH=(IList<ICSharpCode.AvalonEdit.Editing.SelectionSegment>)boxH.Segments;
+                var v5=view.GetOrConstructVisualLine(doc.GetLineByNumber(5));
+                bool m5;var e5=ImeInlineStyle.CaretRun(v5,2,out m5);
+                var p5=ImeInlineStyle.UnselectedForegroundProps(editor,v5,slicesH,e5,e5==null?defaults:e5.TextRunProperties,defaults);
+                Check("rect-fg "+mode+" heading strips SelectionForeground",p5!=null&&!Object.Equals(p5.ForegroundBrush,selectFg),"fg="+(p5==null?"null":p5.ForegroundBrush.ToString()));
+            }
+            if(setDark!=null)setDark.Invoke(window,new object[]{false});
+        }finally{
+            if(hideField!=null)hideField.SetValue(null,oldHide);
+            window.SetText("");window.Close();PumpAll();
+        }
+    }
+    static void RunKoreanPersistentPark(){
+        var window=new MainWindow {ShowInTaskbar=false,ShowActivated=true,Width=760,Height=540,Left=-20000,Top=-20000};
+        try{
+            SourceEditor.KoreanLayoutOverride=delegate{return true;};
+            window.Show();PumpAll();
+            var editor=(SourceEditor)typeof(MainWindow).GetField("source",Members).GetValue(window);
+            editor.TextArea.Focus();PumpAll();
+            var hwnd=new WindowInteropHelper(window).Handle;
+            var park=typeof(SourceEditor).GetMethod("ParkImeForm",Members);
+            var release=typeof(SourceEditor).GetMethod("ReleaseImeUiState",Members,null,new Type[]{typeof(IntPtr),typeof(bool),typeof(bool)},null);
+            var parkedField=typeof(SourceEditor).GetField("imeParkedWindow",Members);
+            park.Invoke(null,new object[]{hwnd});
+            IntPtr afterPark=(IntPtr)parkedField.GetValue(null);
+            bool focused=editor.TextArea.IsKeyboardFocused;
+            release.Invoke(editor,new object[]{hwnd,true,false});
+            IntPtr afterSoft=(IntPtr)parkedField.GetValue(null);
+            release.Invoke(editor,new object[]{hwnd,true,true});
+            IntPtr afterForce=(IntPtr)parkedField.GetValue(null);
+            Check("korean-park soft release keeps park while focused",afterPark==hwnd&&(!focused||afterSoft==hwnd),"focused="+focused+" afterPark=0x"+afterPark.ToInt64().ToString("X")+" afterSoft=0x"+afterSoft.ToInt64().ToString("X"));
+            Check("korean-park forced release clears park",afterForce==IntPtr.Zero,"afterForce=0x"+afterForce.ToInt64().ToString("X"));
+            // Off-screen caret forced unpark must still clear park (never leave -32000 stuck)
+            var koreanBoxesField=typeof(SourceEditor).GetField("imeKoreanBoxes",Members);
+            var restoreParked=typeof(SourceEditor).GetMethod("RestoreParkedForm",Members);
+            var manyLines=new StringBuilder();for(int i=0;i<120;i++)manyLines.Append("줄 ").Append(i).Append('\n');
+            window.SetText(manyLines.ToString());window.SetMode(true);PumpAll();
+            editor.CaretOffset=0;editor.ScrollToLine(110);PumpAll();
+            park.Invoke(null,new object[]{hwnd});
+            koreanBoxesField.SetValue(null,true);
+            restoreParked.Invoke(editor,null);
+            bool boxesCleared=!(bool)koreanBoxesField.GetValue(null);
+            park.Invoke(null,new object[]{hwnd});
+            release.Invoke(editor,new object[]{hwnd,true,true});
+            IntPtr afterOffscreen=(IntPtr)parkedField.GetValue(null);
+            Check("korean-park RestoreParkedForm clears hidden-box flag",boxesCleared,"boxesCleared="+boxesCleared);
+            Check("korean-park forced release with off-screen caret clears park",afterOffscreen==IntPtr.Zero,"afterOffscreen=0x"+afterOffscreen.ToInt64().ToString("X"));
+        }finally{
+            SourceEditor.KoreanLayoutOverride=null;
+            window.SetText("");window.Close();PumpAll();
+        }
     }
 }
 }

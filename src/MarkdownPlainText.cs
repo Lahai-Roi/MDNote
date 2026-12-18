@@ -9,6 +9,7 @@ namespace MDNote {
 internal static class MarkdownPlainText {
     const int MaxInlineDepth=12;
     const string ImageLabel="[이미지: ";
+    static readonly Func<string,string> InlineNormalizer=NormalizeInlineText;
 
     internal enum SelectionSegmentKind { Markdown, InlineMarkdown, CodeBlock, LiteralBlock }
     internal sealed class SelectionSourceSlice {
@@ -29,13 +30,13 @@ internal static class MarkdownPlainText {
     }
 
     internal static string Convert(string markdown,string imageLabel=null){
-        return ConvertCore(markdown,imageLabel,true);
+        return new ModeSource(markdown).Plain(imageLabel);
     }
     internal static string ConvertInline(string markdown,string imageLabel=null){
-        return ConvertInline(markdown,imageLabel,new ReferenceTable());
+        return ConvertInline(markdown,imageLabel,null);
     }
     internal static string ConvertInline(string markdown,string imageLabel,ReferenceTable references,bool stripLineEnd=true){
-        return ConvertInlineWithNormalizer(markdown,imageLabel,references,NormalizeInlineText,stripLineEnd);
+        return ConvertInlineWithNormalizer(markdown,imageLabel,references,InlineNormalizer,stripLineEnd);
     }
     internal static string ConvertInlineWithoutEmoji(string markdown,ReferenceTable references){
         return ConvertInlineWithNormalizer(markdown,null,references,delegate(string value){return RestoreEscapes(DecodeEntities(value));},true);
@@ -43,8 +44,9 @@ internal static class MarkdownPlainText {
     static string ConvertInlineWithNormalizer(string markdown,string imageLabel,ReferenceTable references,Func<string,string> normalize,bool stripLineEnd=true){
         if(String.IsNullOrEmpty(markdown))return "";
         string normalized=Canonical(markdown);
+        if(!HasInlineSyntax(normalized,references))return Canonical(normalize(normalized));
         var result=new StringBuilder(normalized.Length+16);
-        AppendInline(result,normalized,references,imageLabel??ImageLabel,normalize,stripLineEnd);
+        AppendPreparedInline(result,normalized,references,imageLabel??ImageLabel,normalize,stripLineEnd);
         return Canonical(result.ToString());
     }
     internal static MarkdownClipboard.PayloadKind SelectionPayloadKind(List<SelectionSegment> segments,bool plainText,string markdown){
@@ -64,16 +66,114 @@ internal static class MarkdownPlainText {
             return MarkdownClipboard.PayloadKind.Literal;
         return MarkdownClipboard.PayloadKind.BlockMarkdown;
     }
-    static string ConvertCore(string markdown,string imageLabel,bool detectFrontMatter,ReferenceTable references=null,int lineOffset=0){
-        if(markdown==null)markdown="";
-        string normalized=markdown.Replace("\r\n","\n").Replace('\r','\n');
-        string[] lines=normalized.Split('\n');
+    enum SourceForm { Bare, Paragraphs, Blocks }
+    static SourceForm LineForm(string value,int start,int end){
+        if(start==end)return SourceForm.Bare;
+        int p=start;
+        while(p<end&&value[p]==' ')p++;
+        if(p==end||p-start>=4)return SourceForm.Blocks;
+        switch(value[p]){
+            case '\t':case '#':case '>':case '-':case '+':case '*':case '_':case '=':case '`':
+            case '~':case '[':case ':':return SourceForm.Blocks;
+        }
+        int digits=p;
+        while(digits<end&&value[digits]>='0'&&value[digits]<='9')digits++;
+        if(digits>p&&digits<end&&(value[digits]=='.'||value[digits]==')'))return SourceForm.Blocks;
+        SourceForm form=SourceForm.Bare;
+        for(int i=digits;i<end;i++){
+            switch(value[i]){
+                case '<':case '|':case '$':return SourceForm.Blocks;
+                case '&':case '#':case '>':case '*':case '_':case '~':case '[':case ']':case '`':
+                case '-':case '+':case '=':case '\\':case ':':case '^':case EscapeLead:form=SourceForm.Paragraphs;break;
+            }
+        }
+        return form;
+    }
+    internal static bool BareLine(string value,int start,int end){return LineForm(value,start,end)==SourceForm.Bare;}
+    static SourceForm DocumentForm(string value,int length){
+        SourceForm form=SourceForm.Bare;
+        for(int start=0;start<length;){
+            int next,end=ModeLines.End(value,start,out next,length);
+            SourceForm line=LineForm(value,start,end);
+            if(line==SourceForm.Blocks)return line;
+            if(line==SourceForm.Paragraphs)form=line;
+            start=next;
+        }
+        return form;
+    }
+    internal struct ModeSource {
+        internal readonly string Text;
+        readonly SourceForm form;
+        readonly string[] lines;
+        internal bool Bare {get{return form==SourceForm.Bare;}}
+        internal ModeSource(string value,string[] prepared=null){
+            Text=value??"";
+            form=DocumentForm(Text,Text.Length);
+            lines=prepared??(form==SourceForm.Blocks?ModeLines.Split(Text,Text.Length):null);
+        }
+        internal string Plain(string imageLabel,bool detectFrontMatter=true,ReferenceTable references=null,int lineOffset=0){
+            if(Bare)return Canonical(Text);
+            if(form==SourceForm.Paragraphs&&Text.IndexOf('\r')<0&&Text.IndexOf('\n')<0)
+                return ConvertInline(Text,imageLabel,references);
+            return Canonical(RenderSource(Text,Text.Length,form,imageLabel,detectFrontMatter,references,lineOffset,lines).ToString());
+        }
+        internal string Marked(int mark,char sentinel,string imageLabel){
+            if(form!=SourceForm.Blocks)
+                return Canonical(RenderSource(Text,Text.Length,form,imageLabel,true,null,0,null,mark,sentinel).ToString());
+            int start,index=ModeLines.Locate(Text,mark,out start)-1;
+            string original=lines[index];
+            lines[index]=original.Insert(mark-start,sentinel.ToString());
+            try{return Plain(imageLabel);}
+            finally{lines[index]=original;}
+        }
+    }
+    internal static int ConvertedPrefixLength(string markdown,int length,string imageLabel){
+        SourceForm form=DocumentForm(markdown,length);
+        if(form==SourceForm.Bare)return ModeLines.CanonicalLength(markdown,length);
+        var result=RenderSource(markdown,length,form,imageLabel,true,null,0,null);
+        int count=result.Length;
+        for(int i=1;i<result.Length;i++)if(result[i]=='\n'&&result[i-1]=='\r')count--;
+        return count;
+    }
+    static StringBuilder RenderSource(string markdown,int length,SourceForm form,string imageLabel,bool detectFrontMatter,ReferenceTable references,int lineOffset,string[] prepared,int mark=-1,char sentinel='\0'){
+        var result=new StringBuilder(length+16);
+        if(form!=SourceForm.Blocks){
+            RenderParagraphs(markdown,length,result,imageLabel??ImageLabel,references,mark,sentinel);
+            return result;
+        }
+        string[] lines=prepared??ModeLines.Split(markdown,length);
         int frontMatter=detectFrontMatter?MarkdownLivePreview.FrontMatterEnd(lines):0;
-        if(references==null){references=new ReferenceTable();references.Scan(lines,frontMatter);}
-        var result=new StringBuilder(normalized.Length+16);
+        if(references==null&&markdown.IndexOf('[',0,length)>=0){
+            references=new ReferenceTable();
+            references.Scan(lines,frontMatter);
+        }
         Render(lines,references,result,imageLabel??ImageLabel,frontMatter,0,lineOffset);
         if(result.Length>0)result.Length--;
-        return Canonical(result.ToString());
+        return result;
+    }
+    static void RenderParagraphs(string value,int length,StringBuilder result,string imageLabel,ReferenceTable references,int mark,char sentinel){
+        int previous=0,previousLength=-1,outputStart=0;
+        string repeat=null;
+        for(int start=0;;){
+            int next,end=ModeLines.End(value,start,out next,length);
+            bool marked=mark>=start&&mark<=end;
+            bool same=!marked&&previousLength==end-start&&String.CompareOrdinal(value,start,value,previous,previousLength)==0;
+            if(same&&repeat==null)repeat=result.ToString(outputStart,result.Length-outputStart);
+            if(start!=0)result.Append('\n');
+            if(same)result.Append(repeat);
+            else{
+                outputStart=result.Length;
+                if(!marked&&BareLine(value,start,end))result.Append(value,start,end-start);
+                else{
+                    string line=value.Substring(start,end-start);
+                    if(marked)line=line.Insert(mark-start,sentinel.ToString());
+                    AppendInline(result,line,references,imageLabel);
+                }
+                previous=start;previousLength=marked?-1:end-start;repeat=null;
+            }
+            if(end==length)break;
+            start=next;
+        }
     }
 
     internal static MarkdownLivePreview.LineBlockInfo BlockAtKnown(TextDocument document,DocumentLine line){
@@ -262,31 +362,49 @@ internal static class MarkdownPlainText {
         internal readonly IReadOnlyDictionary<string,string> DocumentLinks;
         internal CopyReferenceTable(IReadOnlyDictionary<string,string> documentLinks){DocumentLinks=documentLinks;}
     }
-    internal static int SegmentLineCount(SelectionSegment segment){return Canonical(segment.Text??"").Split('\n').Length;}
+    internal static int SegmentLineCount(SelectionSegment segment){
+        int start;
+        string text=segment.Text??"";
+        return ModeLines.Locate(text,text.Length,out start);
+    }
     internal static int SegmentLineOffset(SelectionSegment segment,int fallback){return segment.SourceLine>0?segment.SourceLine-1:fallback;}
     internal static void ScanSegmentReferences(List<SelectionSegment> segments,ReferenceTable references){
+        ScanSegmentSources(segments,references,false);
+    }
+    static string[][] ScanSegmentSources(List<SelectionSegment> segments,ReferenceTable references,bool reuse){
+        string[][] sources=null;
         int lineOffset=0;
-        foreach(SelectionSegment seg in segments){
+        for(int i=0;i<segments.Count;i++){
+            SelectionSegment seg=segments[i];
             int segmentOffset=SegmentLineOffset(seg,lineOffset);
-            if(seg.Kind==SelectionSegmentKind.Markdown)
-                references.Scan(Canonical(seg.Text??"").Split('\n'),0,lineOffset:segmentOffset);
-            lineOffset=segmentOffset+SegmentLineCount(seg);
+            string text=seg.Text??"";
+            if(seg.Kind==SelectionSegmentKind.Markdown&&text.IndexOf('[')>=0){
+                var lines=ModeLines.Split(text,text.Length);
+                references.Scan(lines,0,lineOffset:segmentOffset);
+                if(reuse){
+                    if(sources==null)sources=new string[segments.Count][];
+                    sources[i]=lines;
+                }
+                lineOffset=segmentOffset+lines.Length;
+            }else lineOffset=segmentOffset+SegmentLineCount(seg);
         }
+        return sources;
     }
     internal static string ConvertSegments(List<SelectionSegment> segments,string imageLabel=null,IReadOnlyDictionary<string,string> documentLinks=null){
         if(segments==null||segments.Count==0)return "";
         ReferenceTable references=documentLinks==null?new ReferenceTable():new CopyReferenceTable(documentLinks);
-        ScanSegmentReferences(segments,references);
+        var sources=ScanSegmentSources(segments,references,true);
         var result=new StringBuilder();
         bool hasEmitted=false;
         int lineOffset=0;
         for(int i=0;i<segments.Count;i++){
             SelectionSegment seg=segments[i];
             int segmentOffset=SegmentLineOffset(seg,lineOffset);
-            string rendered=seg.Kind==SelectionSegmentKind.Markdown?ConvertCore(seg.Text,imageLabel,false,references,segmentOffset)
+            string[] lines=sources==null?null:sources[i];
+            string rendered=seg.Kind==SelectionSegmentKind.Markdown?new ModeSource(seg.Text,lines).Plain(imageLabel,false,references,segmentOffset)
                 :seg.Kind==SelectionSegmentKind.InlineMarkdown?ConvertInline(seg.Text,imageLabel,references,!seg.PreserveLineEnd)
                 :seg.Text;
-            lineOffset=segmentOffset+SegmentLineCount(seg);
+            lineOffset=segmentOffset+(lines==null?SegmentLineCount(seg):lines.Length);
             if(seg.Kind==SelectionSegmentKind.Markdown&&rendered.Length==0&&!BlankLine(seg.Text))continue;
             if(hasEmitted)result.Append('\n');
             result.Append(rendered);
@@ -347,10 +465,11 @@ internal static class MarkdownPlainText {
     }
 
     static void AddSourceSlice(SelectionSegment segment,TextDocument document,string line,int start,int end,string piece,int segmentStart,bool table){
-        string original=line.Substring(start,end-start);
         int[] map=null;
-        if(!String.Equals(piece,original,StringComparison.Ordinal)){
-            if(!table||!String.Equals(piece,UnescapeSingleCellPipes(original),StringComparison.Ordinal))return;
+        if(piece.Length!=end-start||String.CompareOrdinal(line,start,piece,0,end-start)!=0){
+            if(!table)return;
+            string original=line.Substring(start,end-start);
+            if(!String.Equals(piece,UnescapeSingleCellPipes(original),StringComparison.Ordinal))return;
             map=new int[original.Length+1];
             int output=0;
             for(int i=0;i<original.Length;i++){
@@ -584,7 +703,7 @@ internal static class MarkdownPlainText {
         result.Text=text.ToString();
         return result;
     }
-    static string Canonical(string value){return value.Replace("\r\n","\n").Replace('\r','\n');}
+    static string Canonical(string value){return ModeLines.Canonical(value);}
 
     static bool Space(char c){return c==' '||c=='\t';}
     static bool WhiteOnly(string value,int start){for(int i=start;i<value.Length;i++)if(!Space(value[i]))return false;return true;}
@@ -811,9 +930,9 @@ internal static class MarkdownPlainText {
         if(String.IsNullOrEmpty(value))return value;
         bool hasBackslash=value.IndexOf('\\')>=0;
         bool hasTicks=value.IndexOf('`')>=0;
-        if(!hasBackslash&&!(hasTicks&&value.IndexOf('[')>=0)&&value.IndexOf(EscapeLead)<0)return value;
-        var result=new StringBuilder(value.Length+4);
         bool scanCode=hasTicks||value.IndexOf('<')>=0;
+        if(!hasBackslash&&!(scanCode&&value.IndexOf('[')>=0)&&value.IndexOf(EscapeLead)<0)return value;
+        var result=new StringBuilder(value.Length+4);
         int lineStart=0,lineEnd=-1,budget=0,linkBudget=0,opaqueEnd=0,labelEnd=-1,suffixEnd=0,htmlOpaqueEnd=0;
         string linkLine=null;
         Stack<KeyValuePair<int,int>> enclosingLinks=null;
@@ -962,13 +1081,6 @@ internal static class MarkdownPlainText {
         }
         return -1;
     }
-    static string[] FitCells(string[] cells,int count){
-        if(cells.Length==count)return cells;
-        var fit=new string[count];
-        for(int i=0;i<count;i++)fit[i]=i<cells.Length?cells[i]:"";
-        return fit;
-    }
-
     static int TrimEndNewlines(StringBuilder value){
         int length=value.Length;
         while(length>0&&(value[length-1]=='\r'||value[length-1]=='\n'))length--;
@@ -1030,13 +1142,14 @@ internal static class MarkdownPlainText {
                 continue;
             }
             if(WhiteOnly(line,0)){result.Append('\n');continue;}
-            if(quoteDepth==0&&MarkdownLivePreview.IsTocAt(block)){
+            bool bracket=references!=null&&line.IndexOf('[')>=0;
+            if(bracket&&quoteDepth==0&&MarkdownLivePreview.IsTocAt(block)){
                 if(tocEntries==null)tocEntries=MainWindow.ScanTocEntries(String.Join("\n",lines));
                 for(int t=0;t<tocEntries.Count;t++)result.Append(tocEntries[t].Title??"").Append('\n');
                 continue;
             }
             string definitionId,definitionBody;bool note;
-            if(ReferenceTable.CanDefine(block,quoteDepth)&&TryDefinition(line,out definitionId,out definitionBody,out note)&&
+            if(bracket&&ReferenceTable.CanDefine(block,quoteDepth)&&TryDefinition(line,out definitionId,out definitionBody,out note)&&
                (note?references.OwnedNoteNumber(definitionId,lineOffset+i,quoteDepth)>0:references.OwnsLink(definitionId,lineOffset+i,quoteDepth))){
                 int definitionLine=lineOffset+i;
                 ReferenceTable.FootnoteBodyRange noteRange;
@@ -1056,8 +1169,7 @@ internal static class MarkdownPlainText {
                 continue;
             }
             if(block.InTable&&block.After.TableHeader){
-                string[] header=Cells(line);
-                AppendRow(result,header,references,imageLabel,HasOpenTrailingCell(line)?header.Length-1:-1);
+                int columns=AppendRow(result,line,references,imageLabel);
                 blockState=MarkdownLivePreview.StepOutputBlock(lines,++i,frontMatter,blockState,out block);
                 stepped=i;
                 while(i+1<lines.Length){
@@ -1065,8 +1177,7 @@ internal static class MarkdownPlainText {
                     var next=MarkdownLivePreview.StepOutputBlock(lines,i+1,frontMatter,blockState,out row);
                     if(!MarkdownLivePreview.IsTableRowStateAt(row))break;
                     blockState=next;stepped=++i;
-                    string[] rawCells=Cells(lines[i]);
-                    AppendRow(result,FitCells(rawCells,header.Length),references,imageLabel,HasOpenTrailingCell(lines[i])?rawCells.Length-1:-1);
+                    AppendRow(result,lines[i],references,imageLabel,columns);
                 }
                 continue;
             }
@@ -1130,16 +1241,21 @@ internal static class MarkdownPlainText {
         }else Render(quoteLines,references,result,imageLabel,0,quoteDepth);
     }
 
-    static void AppendRow(StringBuilder result,string[] cells,ReferenceTable references,string imageLabel,int openTrailingCell=-1){
-        for(int c=0;c<cells.Length;c++){
+    static int AppendRow(StringBuilder result,string line,ReferenceTable references,string imageLabel,int columns=-1){
+        var cells=MarkdownLivePreview.SplitCells(line);
+        if(columns<0)columns=cells.Count;
+        for(int c=0;c<columns;c++){
             if(c>0)result.Append('\t');
-            var content=new StringBuilder();
-            AppendInline(content,cells[c].Trim(),references,imageLabel,NormalizeInlineText,c==openTrailingCell);
-            int length=content.Length;
-            while(length>0&&content[length-1]=='\n')length--;
-            for(int i=0;i<length;i++)result.Append(content[i]=='\n'?' ':content[i]);
+            if(c>=cells.Count)continue;
+            var cell=cells[c];
+            string text=UnescapeSingleCellPipes(line.Substring(cell.InnerStart,cell.InnerEnd-cell.InnerStart));
+            int start=result.Length;
+            AppendInline(result,text.Trim(),references,imageLabel,InlineNormalizer,c==cells.Count-1&&cell.End==line.Length);
+            while(result.Length>start&&result[result.Length-1]=='\n')result.Length--;
+            if(result.Length>start)result.Replace('\n',' ',start,result.Length-start);
         }
         result.Append('\n');
+        return columns;
     }
 
     internal struct PreparedInline {
@@ -1149,40 +1265,67 @@ internal static class MarkdownPlainText {
     internal static string[] SplitLongInlineLines(string value,int limit){
         return value.Length>limit&&value.IndexOf('\n')>=0?value.Split('\n'):null;
     }
-    internal static PreparedInline[] PrepareInline(string value,ReferenceTable references,IReadOnlyDictionary<string,string> documentLinks=null,bool stripLineEnd=true){
+    static bool HasInlineSyntax(string value,ReferenceTable references){
+        bool bracket=false;
+        for(int i=0;i<value.Length;i++){
+            switch(value[i]){
+                case '[':
+                    if(references!=null)return true;
+                    bracket=true;break;
+                case '\\':case '`':case '<':case '*':case '_':case '~':case '$':
+                case '=':case '^':case EscapeLead:case '\n':return true;
+            }
+        }
+        return bracket&&value.IndexOf('(')>=0;
+    }
+    static PreparedInline PrepareInlinePart(string value,ReferenceTable references,IReadOnlyDictionary<string,string> documentLinks,bool stripLineEnd){
         var copyReferences=references as CopyReferenceTable;
         if(copyReferences!=null)documentLinks=copyReferences.DocumentLinks;
+        string expanded=ExpandReferences(value,references,documentLinks:documentLinks);
+        string encoded=ProtectEscapes(expanded);
+        if(stripLineEnd&&encoded.Length>0&&encoded[encoded.Length-1]=='\\')encoded=encoded.Substring(0,encoded.Length-1);
+        long limit=(long)MarkdownLivePreview.ParseLimit+encoded.Length-value.Length;
+        return new PreparedInline {Value=encoded,Limit=(int)Math.Max(0,Math.Min(Int32.MaxValue,limit))};
+    }
+    internal static PreparedInline[] PrepareInline(string value,ReferenceTable references,IReadOnlyDictionary<string,string> documentLinks=null,bool stripLineEnd=true){
         string[] originals=SplitLongInlineLines(value,MarkdownLivePreview.ParseLimit);
-        bool split=originals!=null;
-        if(!split)originals=new[]{value};
+        if(originals==null)return new[]{PrepareInlinePart(value,references,documentLinks,stripLineEnd)};
         var prepared=new PreparedInline[originals.Length];
-        for(int i=0;i<originals.Length;i++){
-            string expanded=ExpandReferences(originals[i],references,documentLinks:documentLinks);
-            string encoded=ProtectEscapes(expanded);
-            if((stripLineEnd||i<originals.Length-1)&&encoded.Length>0&&encoded[encoded.Length-1]=='\\')encoded=encoded.Substring(0,encoded.Length-1);
-            long limit=(long)MarkdownLivePreview.ParseLimit+encoded.Length-originals[i].Length;
-            prepared[i]=new PreparedInline {Value=encoded,Limit=(int)Math.Max(0,Math.Min(Int32.MaxValue,limit))};
-        }
+        for(int i=0;i<originals.Length;i++)
+            prepared[i]=PrepareInlinePart(originals[i],references,documentLinks,stripLineEnd||i<originals.Length-1);
         return prepared;
     }
     static void AppendInline(StringBuilder result,string value,ReferenceTable references,string imageLabel){
-        AppendInline(result,value,references,imageLabel,NormalizeInlineText,true);
+        AppendInline(result,value,references,imageLabel,InlineNormalizer,true);
     }
     static void AppendInline(StringBuilder result,string value,ReferenceTable references,string imageLabel,Func<string,string> normalize,bool stripLineEnd=true){
-        var parts=PrepareInline(value,references,stripLineEnd:stripLineEnd);
-        for(int i=0;i<parts.Length;i++){
-            if(i>0)result.Append('\n');
-            Inline(result,parts[i].Value,references,imageLabel,parts.Length>1?1:0,parts[i].Limit,normalize);
+        if(!HasInlineSyntax(value,references)){result.Append(normalize(value));return;}
+        AppendPreparedInline(result,value,references,imageLabel,normalize,stripLineEnd);
+    }
+    static void AppendPreparedInline(StringBuilder result,string value,ReferenceTable references,string imageLabel,Func<string,string> normalize,bool stripLineEnd){
+        int newline=value.Length>MarkdownLivePreview.ParseLimit?value.IndexOf('\n'):-1;
+        int depth=newline<0?0:1;
+        for(int at=0;;){
+            if(at>0)result.Append('\n');
+            string original=depth==0?value:value.Substring(at,(newline<0?value.Length:newline)-at);
+            var part=PrepareInlinePart(original,references,null,stripLineEnd||newline>=0);
+            Inline(result,part.Value,references,imageLabel,depth,part.Limit,normalize);
+            if(newline<0)break;
+            at=newline+1;
+            newline=value.IndexOf('\n',at);
         }
     }
     static void Inline(StringBuilder result,string value,ReferenceTable references,string imageLabel,int depth,int limit,Func<string,string> normalize){
         if(depth>MaxInlineDepth){result.Append(normalize(value));return;}
         if(depth==0&&value.IndexOf("\\\n",StringComparison.Ordinal)>=0)value=value.Replace("\\\n","\n");
-        string[] lines=SplitLongInlineLines(value,limit);
-        if(lines!=null){
-            for(int i=0;i<lines.Length;i++){
-                if(i>0)result.Append('\n');
-                Inline(result,lines[i],references,imageLabel,depth+1,limit,normalize);
+        int newline=value.Length>limit?value.IndexOf('\n'):-1;
+        if(newline>=0){
+            for(int start=0;;){
+                if(start>0)result.Append('\n');
+                Inline(result,value.Substring(start,(newline<0?value.Length:newline)-start),references,imageLabel,depth+1,limit,normalize);
+                if(newline<0)break;
+                start=newline+1;
+                newline=value.IndexOf('\n',start);
             }
             return;
         }
@@ -1195,7 +1338,7 @@ internal static class MarkdownPlainText {
             string body=value.Substring(token.BodyStart,token.BodyEnd-token.BodyStart);
             switch(token.Kind){
                 case MarkdownLivePreview.InlineTokenKind.Footnote:{
-                    string id=RestoreEscapes(value.Substring(token.BodyStart,token.BodyEnd-token.BodyStart));
+                    string id=RestoreEscapes(body);
                     if(references!=null&&references.Notes.ContainsKey(id))result.Append(references.Number(id));
                     else result.Append(normalize(value.Substring(token.Start,token.End-token.Start)));
                     break;
@@ -1231,10 +1374,9 @@ internal static class MarkdownPlainText {
     }
     internal static int CommentEnd(string value,int start){
         if(start+4>value.Length||String.CompareOrdinal(value,start,"<!--",0,4)!=0)return -1;
-        int close=value.IndexOf("-->",start+4,StringComparison.Ordinal);
-        if(close<0)return -1;
-        int line=value.IndexOf('\n',start+4);
-        return line>=0&&line<close?-1:close+3;
+        for(int i=start+4;i+2<value.Length&&value[i]!='\n';i++)
+            if(value[i]=='-'&&value[i+1]=='-'&&value[i+2]=='>')return i+3;
+        return -1;
     }
     internal static int AutolinkEnd(string value,int start){
         int p=start+1,limit=Math.Min(value.Length,start+2048);
@@ -1274,7 +1416,7 @@ internal static class MarkdownPlainText {
 
     internal static string DecodeEntities(string value){
         if(value.IndexOf('&')<0)return value;
-        var result=new StringBuilder(value.Length);
+        StringBuilder result=null;
         int at=0;
         for(int p=0;p<value.Length;p++){
             if(value[p]!='&')continue;
@@ -1282,10 +1424,11 @@ internal static class MarkdownPlainText {
             if(semicolon<=p+1)continue;
             string decoded=DecodeEntity(value.Substring(p,semicolon+1-p));
             if(decoded==null)continue;
+            if(result==null)result=new StringBuilder(value.Length);
             result.Append(value,at,p-at).Append(decoded);
             at=semicolon+1;p=semicolon;
         }
-        if(at==0)return value;
+        if(result==null)return value;
         if(at<value.Length)result.Append(value,at,value.Length-at);
         return result.ToString();
     }

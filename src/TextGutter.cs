@@ -80,6 +80,7 @@ int CharacterTotal(TextDocument document){
     return documentCharacterTotal.Value;
 }
 int prefixStart;int? prefixCount;
+ITextSourceVersion selVersion;int selStart,selEnd,selCount;bool selValid;
 internal int DocumentCharacters(TextDocument document,int start){
     int total=CharacterTotal(document);
     if(start<=0)return total;
@@ -88,8 +89,29 @@ internal int DocumentCharacters(TextDocument document,int start){
 }
 internal int SelectionCharacters(TextDocument document,int start,int end){
     if(end<=start)return 0;
-    if(end-start<=start+(document.TextLength-end))return TextCount.Characters(document,start,end);
-    return TextCount.SelectionCharacters(document,start,end,CharacterTotal(document));
+    TrackColumns(document);
+    var version=document.Version;
+    if(selValid&&Object.Equals(selVersion,version)){
+        if(start==selStart&&end==selEnd)return selCount;
+        if(start==selStart){
+            int delta=Math.Abs(end-selEnd);
+            if(delta<end-start){
+                int count=end>selEnd?selCount+TextCount.Characters(document,selEnd,end)-(TextCount.SplitsPair(document,selEnd)?1:0)
+                    :selCount-TextCount.Characters(document,end,selEnd)+(TextCount.SplitsPair(document,end)?1:0);
+                selEnd=end;selCount=count;return count;
+            }
+        }else if(end==selEnd){
+            int delta=Math.Abs(start-selStart);
+            if(delta<end-start){
+                int count=start<selStart?selCount+TextCount.Characters(document,start,selStart)-(TextCount.SplitsPair(document,selStart)?1:0)
+                    :selCount-TextCount.Characters(document,selStart,start)+(TextCount.SplitsPair(document,start)?1:0);
+                selStart=start;selCount=count;return count;
+            }
+        }
+    }
+    int result=end-start<=start+(document.TextLength-end)?TextCount.Characters(document,start,end):TextCount.SelectionCharacters(document,start,end,CharacterTotal(document));
+    selVersion=version;selStart=start;selEnd=end;selCount=result;selValid=true;
+    return result;
 }
 void TrackColumns(TextDocument document){
     TextDocument previous=columnDocument==null?null:columnDocument.Target as TextDocument;
@@ -100,7 +122,7 @@ void TrackColumns(TextDocument document){
 void ReleaseColumns(){
     TextDocument previous=columnDocument==null?null:columnDocument.Target as TextDocument;
     if(previous!=null)previous.Changed-=ColumnChanged;
-    columnDocument=null;columnValid=false;columnVersion=null;documentCharacterTotal=null;prefixCount=null;
+    columnDocument=null;columnValid=false;columnVersion=null;documentCharacterTotal=null;prefixCount=null;selValid=false;selVersion=null;
 }
 internal void ReleaseColumns(TextDocument document){
     TextDocument previous=columnDocument==null?null:columnDocument.Target as TextDocument;
@@ -110,6 +132,7 @@ internal void ReleaseColumns(TextDocument document){
 void ColumnChanged(object sender,DocumentChangeEventArgs change){
     TextDocument document=columnDocument==null?null:columnDocument.Target as TextDocument;
     if(!Object.ReferenceEquals(sender,document))return;
+    selValid=false;selVersion=null;
     if(prefixCount.HasValue&&change.Offset<prefixStart)prefixCount=null;
     if(documentCharacterTotal.HasValue)documentCharacterTotal=documentCharacterTotal.Value+TextCount.ChangeDelta(document,change);
     if(!columnValid||Object.Equals(columnVersion,document.Version))return;

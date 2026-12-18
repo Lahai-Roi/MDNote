@@ -1798,5 +1798,297 @@ internal static class MarkdownTableCommands {
         return result;
     }
     #endregion
+
+    #region MoveAxis
+    internal static bool CanMoveTableAxis(TextDocument document, int offset, out bool canMoveColumnLeft, out bool canMoveColumnRight, out bool canMoveRowUp, out bool canMoveRowDown) {
+        canMoveColumnLeft = false;
+        canMoveColumnRight = false;
+        canMoveRowUp = false;
+        canMoveRowDown = false;
+        if (document == null || offset < 0 || offset > document.TextLength) return false;
+        int firstLine, lastLine;
+        bool truncated;
+        if (!FindTable(document, offset, out firstLine, out lastLine, out truncated) || truncated) return false;
+        int columns = ColumnCount(document, firstLine);
+        int column = CellIndexAt(document, offset);
+        int lineNumber = document.GetLineByOffset(offset).LineNumber;
+        canMoveColumnLeft = columns >= 2 && column > 0 && column < columns;
+        canMoveColumnRight = columns >= 2 && column >= 0 && column + 1 < columns;
+        canMoveRowUp = lineNumber >= firstLine + 3 && lineNumber <= lastLine;
+        canMoveRowDown = lineNumber >= firstLine + 2 && lineNumber < lastLine;
+        return true;
+    }
+
+    internal static CommandResult MoveColumnLeft(TextDocument document, int caretOffset) {
+        return MoveColumn(document, caretOffset, -1);
+    }
+
+    internal static CommandResult MoveColumnRight(TextDocument document, int caretOffset) {
+        return MoveColumn(document, caretOffset, 1);
+    }
+
+    internal static CommandResult MoveRowUp(TextDocument document, int caretOffset) {
+        return MoveRow(document, caretOffset, -1);
+    }
+
+    internal static CommandResult MoveRowDown(TextDocument document, int caretOffset) {
+        return MoveRow(document, caretOffset, 1);
+    }
+
+    static CommandResult MoveRow(TextDocument document, int caretOffset, int direction) {
+        if (document == null || caretOffset < 0 || caretOffset > document.TextLength) return null;
+        if (direction != -1 && direction != 1) return null;
+        int firstLine, lastLine;
+        bool truncated;
+        if (!FindTable(document, caretOffset, out firstLine, out lastLine, out truncated) || truncated) return null;
+        DocumentLine caretLine = document.GetLineByOffset(caretOffset);
+        int lineNumber = caretLine.LineNumber;
+        if (lineNumber < firstLine + 2 || lineNumber > lastLine) return null;
+        int targetLineNumber = lineNumber + direction;
+        if (targetLineNumber < firstLine + 2 || targetLineNumber > lastLine) return null;
+        DocumentLine upper = direction < 0 ? document.GetLineByNumber(targetLineNumber) : caretLine;
+        DocumentLine lower = direction < 0 ? caretLine : document.GetLineByNumber(targetLineNumber);
+        MarkdownLivePreview.LineBlockInfo upperBlock = MarkdownLivePreview.BlockAt(document, upper, false, MaxExpandLines);
+        MarkdownLivePreview.LineBlockInfo lowerBlock = MarkdownLivePreview.BlockAt(document, lower, false, MaxExpandLines);
+        if (!upperBlock.StateKnown || !upperBlock.InTable || !lowerBlock.StateKnown || !lowerBlock.InTable) return null;
+        string upperText = LineText(document, upper);
+        string lowerText = LineText(document, lower);
+        string[] swapped = new string[] { lowerText, upperText };
+        bool opened0, opened1;
+        MarkdownLivePreview.BlockState state1 = MarkdownLivePreview.StepPastedBlock(swapped, 0, null, 2, upperBlock.Before, out opened0, document, lower.NextLine, upper.LineNumber);
+        if (!state1.Table || state1.TableHeader || opened0) return null;
+        MarkdownLivePreview.BlockState state2 = MarkdownLivePreview.StepPastedBlock(swapped, 1, null, 2, state1, out opened1, document, lower.NextLine, upper.LineNumber);
+        if (!state2.Table || state2.TableHeader || opened1) return null;
+        if (state2.HtmlDepth != lowerBlock.After.HtmlDepth || state2.Fence != '\0' || state2.Math != 0 || state2.HtmlTable != 0) return null;
+        int relative = caretOffset - caretLine.Offset;
+        int newCaret = direction < 0
+            ? upper.Offset + relative
+            : upper.Offset + lowerText.Length + upper.DelimiterLength + relative;
+        if (upperText == lowerText) return CaretOnly(newCaret);
+        CommandResult result = new CommandResult();
+        result.Add(upper.Offset, upper.Length, lowerText);
+        result.Add(lower.Offset, lower.Length, upperText);
+        result.SelectionStart = newCaret;
+        result.SelectionLength = 0;
+        result.SortEdits();
+        return result;
+    }
+
+    static CommandResult MoveColumn(TextDocument document, int caretOffset, int direction) {
+        if (document == null || caretOffset < 0 || caretOffset > document.TextLength) return null;
+        if (direction != -1 && direction != 1) return null;
+        int firstLine, lastLine;
+        bool truncated;
+        if (!FindTable(document, caretOffset, out firstLine, out lastLine, out truncated) || truncated) return null;
+        int columns = ColumnCount(document, firstLine);
+        if (columns < 2) return null;
+        int column = CellIndexAt(document, caretOffset);
+        int targetColumn = column + direction;
+        if (column < 0 || column >= columns || targetColumn < 0 || targetColumn >= columns) return null;
+        int leftCol = Math.Min(column, targetColumn);
+        int rightCol = leftCol + 1;
+        int rowCount = lastLine - firstLine + 1;
+        if (rowCount < 2) return null;
+
+        DocumentLine headerLine = document.GetLineByNumber(firstLine);
+        DocumentLine lastDocLine = document.GetLineByNumber(lastLine);
+        MarkdownLivePreview.LineBlockInfo firstBlock = MarkdownLivePreview.BlockAt(document, headerLine, false, MaxExpandLines);
+        MarkdownLivePreview.LineBlockInfo lastBlock = MarkdownLivePreview.BlockAt(document, lastDocLine, false, MaxExpandLines);
+        if (!firstBlock.StateKnown || !firstBlock.InTable || !lastBlock.StateKnown || !lastBlock.InTable) return null;
+        MarkdownLivePreview.BlockState beforeTable = firstBlock.Before;
+
+        string[] origRows = new string[rowCount];
+        string[] rebuiltRows = new string[rowCount];
+        for (int i = 0; i < rowCount; i++) origRows[i] = LineText(document, document.GetLineByNumber(firstLine + i));
+        string headerText = origRows[0];
+
+        string newDelim = null;
+        for (int mode = 0; mode < 3; mode++) {
+            string candidate;
+            if (!RebuildSwappedRow(origRows[1], leftCol, rightCol, true, headerText, mode >= 1, mode >= 2, out candidate)) continue;
+            if (MarkdownLivePreview.IsTableDelimiter(candidate) && MarkdownLivePreview.SplitCells(candidate).Count == columns) {
+                newDelim = candidate;
+                break;
+            }
+        }
+        if (newDelim == null) return null;
+
+        string newHeader = null;
+        MarkdownLivePreview.BlockState state = new MarkdownLivePreview.BlockState();
+        for (int mode = 0; mode < 3; mode++) {
+            string candidate;
+            if (!RebuildSwappedRow(origRows[0], leftCol, rightCol, false, headerText, mode >= 1, mode >= 2, out candidate)) continue;
+            if (MarkdownLivePreview.SplitCells(candidate).Count != columns) continue;
+            string[] pair = new string[] { candidate, newDelim };
+            bool opened0, opened1;
+            MarkdownLivePreview.BlockState headerAfter = MarkdownLivePreview.StepPastedBlock(pair, 0, null, 2, beforeTable, out opened0);
+            if (!headerAfter.Table || !headerAfter.TableHeader || opened0) continue;
+            MarkdownLivePreview.BlockState delimAfter = MarkdownLivePreview.StepPastedBlock(pair, 1, null, 2, headerAfter, out opened1);
+            if (!delimAfter.Table || delimAfter.TableHeader || opened1) continue;
+            newHeader = candidate;
+            state = delimAfter;
+            break;
+        }
+        if (newHeader == null) return null;
+        rebuiltRows[0] = newHeader;
+        rebuiltRows[1] = newDelim;
+
+        string[] single = new string[1];
+        for (int i = 2; i < rowCount; i++) {
+            string orig = origRows[i];
+            int origCount = MarkdownLivePreview.SplitCells(orig).Count;
+            if (origCount <= leftCol) {
+                single[0] = orig;
+                bool opened;
+                MarkdownLivePreview.BlockState after = MarkdownLivePreview.StepPastedBlock(single, 0, null, 1, state, out opened);
+                if (!after.Table || after.TableHeader || opened) return null;
+                rebuiltRows[i] = orig;
+                state = after;
+                continue;
+            }
+            int expectedCount = Math.Max(origCount, rightCol + 1);
+            string accepted = null;
+            MarkdownLivePreview.BlockState acceptedState = state;
+            for (int mode = 0; mode < 3; mode++) {
+                string candidate;
+                if (!RebuildSwappedRow(orig, leftCol, rightCol, false, headerText, mode >= 1, mode >= 2, out candidate)) continue;
+                if (MarkdownLivePreview.SplitCells(candidate).Count != expectedCount) continue;
+                single[0] = candidate;
+                bool opened;
+                MarkdownLivePreview.BlockState after = MarkdownLivePreview.StepPastedBlock(single, 0, null, 1, state, out opened);
+                if (!after.Table || after.TableHeader || opened) continue;
+                accepted = candidate;
+                acceptedState = after;
+                break;
+            }
+            if (accepted == null) return null;
+            rebuiltRows[i] = accepted;
+            state = acceptedState;
+        }
+        MarkdownLivePreview.BlockState verified = beforeTable;
+        for (int i = 0; i < rowCount; i++) {
+            bool openedRow;
+            verified = MarkdownLivePreview.StepPastedBlock(rebuiltRows, i, null, rowCount, verified, out openedRow, document, lastDocLine.NextLine, firstLine);
+            if (!verified.Table || openedRow || verified.TableHeader != (i == 0)) return null;
+        }
+        if (verified.HtmlDepth != lastBlock.After.HtmlDepth || verified.Fence != '\0' || verified.Math != 0 || verified.HtmlTable != 0) return null;
+
+        DocumentLine caretLine = document.GetLineByOffset(caretOffset);
+        int caretLineNum = caretLine.LineNumber;
+        int cellDelta = -1;
+        List<MarkdownLivePreview.Cell> origCaretCells = MarkdownLivePreview.SplitCells(origRows[caretLineNum - firstLine]);
+        if (column < origCaretCells.Count) {
+            MarkdownLivePreview.Cell origCell = origCaretCells[column];
+            if (origCell.Start < origCell.End) {
+                int rel = caretOffset - caretLine.Offset;
+                cellDelta = Math.Max(0, Math.Min(rel - origCell.Start, origCell.End - origCell.Start));
+            }
+        }
+
+        CommandResult result = new CommandResult();
+        int shift = 0;
+        int newCaret = caretOffset;
+        for (int i = 0; i < rowCount; i++) {
+            int n = firstLine + i;
+            DocumentLine line = document.GetLineByNumber(n);
+            string oldText = origRows[i];
+            string newText = rebuiltRows[i];
+            if (newText != oldText) result.Add(line.Offset, line.Length, newText);
+            if (n < caretLineNum) {
+                shift += newText.Length - oldText.Length;
+            } else if (n == caretLineNum) {
+                List<MarkdownLivePreview.Cell> afterCells = MarkdownLivePreview.SplitCells(newText);
+                if (targetColumn < afterCells.Count) {
+                    MarkdownLivePreview.Cell targetCell = afterCells[targetColumn];
+                    if (targetCell.Start < targetCell.End && cellDelta >= 0) {
+                        newCaret = line.Offset + shift + Math.Min(targetCell.Start + cellDelta, targetCell.End);
+                    } else {
+                        newCaret = line.Offset + shift + MarkdownLivePreview.CellCaretStart(targetCell);
+                    }
+                } else {
+                    newCaret = line.Offset + shift + CellCaretInRow(newText, SplitRow(newText), targetColumn);
+                }
+            }
+        }
+        if (result.Edits.Count == 0) return CaretOnly(newCaret);
+        result.SelectionStart = newCaret;
+        result.SelectionLength = 0;
+        result.SortEdits();
+        return result;
+    }
+
+    static bool RebuildSwappedRow(string text, int leftCol, int rightCol, bool isDelimiter, string headerText, bool forceLead, bool forceTrail, out string rebuilt) {
+        rebuilt = text;
+        if (text == null) return false;
+        int indentLen = LeadingIndentLength(text);
+        string indent = text.Substring(0, indentLen);
+        List<int> pipes = new List<int>();
+        List<MarkdownLivePreview.Cell> spans = MarkdownLivePreview.SplitCells(text, pipes, null);
+        if (pipes.Count == 0 || spans.Count == 0) return false;
+        bool hasLead = pipes[0] == indentLen;
+        bool hasTrail = IsBlankRange(text, pipes[pipes.Count - 1] + 1, text.Length);
+        string trailingSuffix = hasTrail ? text.Substring(pipes[pipes.Count - 1] + 1) : string.Empty;
+        List<string> cells = new List<string>(Math.Max(spans.Count, rightCol + 1));
+        for (int i = 0; i < spans.Count; i++) {
+            int cs = spans[i].InnerStart;
+            int ce = spans[i].InnerEnd;
+            if (i == 0 && !hasLead && cs < indentLen) cs = indentLen;
+            cells.Add(text.Substring(cs, ce - cs));
+        }
+        if (cells.Count <= leftCol) return true;
+        string padCell = isDelimiter ? NewDelimiterCell : EmptyCellText(headerText);
+        while (cells.Count <= rightCol) cells.Add(padCell);
+
+        bool origFirstEndedSpace = cells[0].Length > 0 && IsAsciiSpace(cells[0][cells[0].Length - 1]);
+        bool origSecondStartedSpace = cells.Count > 1 && cells[1].Length > 0 && IsAsciiSpace(cells[1][0]);
+        bool origLastEndedSpace = cells[cells.Count - 1].Length > 0 && IsAsciiSpace(cells[cells.Count - 1][cells[cells.Count - 1].Length - 1]);
+        bool origPrevLastEndedSpace = cells.Count >= 2 && cells[cells.Count - 2].Length > 0 && IsAsciiSpace(cells[cells.Count - 2][cells[cells.Count - 2].Length - 1]);
+
+        string tmp = cells[leftCol];
+        cells[leftCol] = cells[rightCol];
+        cells[rightCol] = tmp;
+
+        bool emitLead = hasLead || forceLead || IsBlankText(cells[0]);
+        bool emitTrail = hasTrail || forceTrail || IsBlankText(cells[cells.Count - 1]);
+
+        if (!emitLead && leftCol == 0) {
+            int leadTrim = 0;
+            while (leadTrim < cells[0].Length && IsAsciiSpace(cells[0][leadTrim])) leadTrim++;
+            if (leadTrim > 0) cells[0] = cells[0].Substring(leadTrim);
+            if (!hasLead) {
+                if (origFirstEndedSpace && cells[0].Length > 0 && !IsAsciiSpace(cells[0][cells[0].Length - 1])) cells[0] = cells[0] + " ";
+                if (origSecondStartedSpace && cells[1].Length > 0 && !IsAsciiSpace(cells[1][0])) cells[1] = " " + cells[1];
+            }
+        }
+        if (!emitTrail && rightCol == cells.Count - 1) {
+            if (!origLastEndedSpace && !IsBlankText(cells[rightCol])) {
+                int end = cells[rightCol].Length;
+                while (end > 0 && IsAsciiSpace(cells[rightCol][end - 1])) end--;
+                if (end < cells[rightCol].Length) cells[rightCol] = cells[rightCol].Substring(0, end);
+            }
+            if (origPrevLastEndedSpace && cells[leftCol].Length > 0 && !IsAsciiSpace(cells[leftCol][cells[leftCol].Length - 1])) cells[leftCol] = cells[leftCol] + " ";
+        }
+        if (emitLead && !hasLead) {
+            if (cells[0].Length > 0 && !IsAsciiSpace(cells[0][0]) && origSecondStartedSpace) cells[0] = " " + cells[0];
+            if (leftCol == 0 && origSecondStartedSpace && cells[1].Length > 0 && !IsAsciiSpace(cells[1][0])) cells[1] = " " + cells[1];
+        }
+
+        for (int i = 0; i < cells.Count; i++) {
+            bool followedByPipe = (i < cells.Count - 1) || emitTrail;
+            if (followedByPipe && HasOddTrailingBackslashes(cells[i])) cells[i] = cells[i] + " ";
+        }
+
+        StringBuilder sb = new StringBuilder(text.Length + 8);
+        sb.Append(indent);
+        if (emitLead) sb.Append('|');
+        for (int i = 0; i < cells.Count; i++) {
+            if (i > 0) sb.Append('|');
+            sb.Append(cells[i]);
+        }
+        if (emitTrail) sb.Append('|').Append(trailingSuffix);
+        rebuilt = sb.ToString();
+        return true;
+    }
+    #endregion
 }
 }

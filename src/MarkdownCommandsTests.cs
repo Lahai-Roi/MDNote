@@ -82,6 +82,19 @@ internal static class MarkdownCommandsProbe {
                         .Append(references[i][2]).Append("\" actual \"").Append(actual).Append("\"\n");
                 }
             }
+            foreach (KeyValuePair<string, Func<string>> check in Fix280Checks()) {
+                cases++;
+                string detail;
+                try { detail = check.Value(); } catch (Exception ex) { detail = ex.GetType().Name + ": " + ex.Message; }
+                if (detail == null) {
+                    passed++;
+                    report.Append("PASS ").Append(check.Key).Append('\n');
+                } else {
+                    failed++;
+                    all = false;
+                    report.Append("FAIL ").Append(check.Key).Append(": ").Append(detail).Append('\n');
+                }
+            }
         } catch (Exception ex) {
             exit = 2;
             all = false;
@@ -2833,6 +2846,77 @@ internal static class MarkdownCommandsProbe {
             new string[] { "C:\\docs\\doc.md", "C:\\docs\\a(1).png", "a%281%29.png" },
             new string[] { "C:\\docs\\doc.md", "C:\\docs\\img\\a#b% c.png", "img/a%23b%25%20c.png" }
         };
+    }
+
+    static List<KeyValuePair<string, Func<string>>> Fix280Checks() {
+        var checks = new List<KeyValuePair<string, Func<string>>>();
+        checks.Add(new KeyValuePair<string, Func<string>>("E4 link over code keeps index brackets",
+            delegate { return AppliedContains("`a[0]`", 0, 6, Link("u"), "[`a[0]`](u)", false); }));
+        checks.Add(new KeyValuePair<string, Func<string>>("E4 link over code keeps closing bracket",
+            delegate { return AppliedContains("`x](y`", 0, 6, Link("u"), "[`x](y`](u)", false); }));
+        checks.Add(new KeyValuePair<string, Func<string>>("E3 underline leaves ins inside code",
+            delegate { return AppliedContains("a `<ins>text</ins>` b", 0, 21, Underline(), "`<ins>text</ins>`", true); }));
+        checks.Add(new KeyValuePair<string, Func<string>>("E3 script leaves sup inside code",
+            delegate { return AppliedContains("a `<sup>x</sup>` b", 0, 18, Script(true), "`<sup>x</sup>`", true); }));
+        checks.Add(new KeyValuePair<string, Func<string>>("E3 underline with lone u tag", delegate {
+            MarkdownCommands.ToggleUnderline(new TextDocument("x <u>y"), 5, 1);
+            MarkdownCommands.ToggleUnderline(new TextDocument("x <u>y"), 6, 0);
+            return null;
+        }));
+        checks.Add(new KeyValuePair<string, Func<string>>("E10 CR line before emptied list keeps blank line",
+            delegate { return SeamEnter("A\r- \nB", 4); }));
+        checks.Add(new KeyValuePair<string, Func<string>>("E10 CR line before emptied quote keeps blank line",
+            delegate { return SeamEnter("A\r> \nB", 4); }));
+        checks.Add(new KeyValuePair<string, Func<string>>("E10 armed code then bold nests code inside", ArmedCodeThenBold));
+        return checks;
+    }
+
+    static string ArmedCodeThenBold() {
+        var document = new TextDocument(string.Empty);
+        CommandResult code = MarkdownCommands.ToggleInline(document, 0, 0, "`");
+        CommandResult bold = MarkdownCommands.ToggleInline(document, 0, 0, "**");
+        if (code == null || bold == null) return "arm returned null";
+        var armed = new List<MainWindow.ArmedPair>();
+        armed.Add(new MainWindow.ArmedPair { Open=code.TypingOpen, Close=code.TypingClose, Marker=code.TypingMarker });
+        armed.Add(new MainWindow.ArmedPair { Open=bold.TypingOpen, Close=bold.TypingClose, Marker=bold.TypingMarker });
+        CommandResult wrap = MarkdownCommands.WrapTyped(document, 0, MainWindow.CombineArmed(armed, true), MainWindow.CombineArmed(armed, false), "x", "`");
+        if (wrap == null) return "WrapTyped returned null";
+        foreach (SourceEdit edit in wrap.Edits) document.Replace(edit.Offset, edit.Length, edit.Text);
+        return document.Text == "**`x`**" ? null : "got \"" + Escape(document.Text) + "\"";
+    }
+
+    static Func<TextDocument, int, int, CommandResult> Underline() {
+        return delegate(TextDocument document, int start, int length) {
+            return MarkdownCommands.ToggleUnderline(document, start, length);
+        };
+    }
+
+    static Func<TextDocument, int, int, CommandResult> Script(bool superscript) {
+        return delegate(TextDocument document, int start, int length) {
+            return MarkdownCommands.ToggleScript(document, start, length, superscript);
+        };
+    }
+
+    static string AppliedContains(string input, int start, int length, Func<TextDocument, int, int, CommandResult> command, string expected, bool nullAllowed) {
+        var document = new TextDocument(input);
+        CommandResult result = command(document, start, length);
+        if (result == null) return nullAllowed ? null : "command returned null";
+        string invalid = ValidateEdits(document.TextLength, result);
+        if (invalid != null) return invalid;
+        foreach (SourceEdit edit in result.Edits) document.Replace(edit.Offset, edit.Length, edit.Text);
+        return document.Text.IndexOf(expected, StringComparison.Ordinal) >= 0 ? null : "got \"" + Escape(document.Text) + "\"";
+    }
+
+    static string SeamEnter(string input, int caret) {
+        var document = new TextDocument(input);
+        CommandResult result = MarkdownStructuralInput.Enter(document, caret, 0, true);
+        if (result == null) return "Enter returned null";
+        List<DocumentHistory.Edit> parts = MainWindow.PrepareCommandParts(document, result);
+        foreach (DocumentHistory.Edit part in parts) document.Replace(part.At, part.Removed.Length, part.Inserted);
+        string applied = document.Text;
+        foreach (DocumentHistory.Edit part in parts) document.Replace(part.At, part.Inserted.Length, part.Removed);
+        if (ModeLines.Canonical(applied) != "A\n\nB") return "got \"" + Escape(applied) + "\"";
+        return document.Text == input ? null : "undo got \"" + Escape(document.Text) + "\"";
     }
 
     // Rows are operation ("slug" or "target"), input, expected.

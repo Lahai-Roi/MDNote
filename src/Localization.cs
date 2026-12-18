@@ -100,6 +100,10 @@ public partial class MainWindow {
         {"행 제거",new[]{"Remove row","行を削除","删除行","移除列"}},
         {"열 추가",new[]{"Add column","列を追加","添加列","新增欄"}},
         {"열 제거",new[]{"Remove column","列を削除","删除列","移除欄"}},
+        {"열 왼쪽으로 이동",new[]{"Move column left","列を左へ移動","向左移动列","向左移動欄"}},
+        {"열 오른쪽으로 이동",new[]{"Move column right","列を右へ移動","向右移动列","向右移動欄"}},
+        {"행 위로 이동",new[]{"Move row up","行を上へ移動","向上移动行","向上移動列"}},
+        {"행 아래로 이동",new[]{"Move row down","行を下へ移動","向下移动行","向下移動列"}},
         {"표 삭제",new[]{"Delete table","表を削除","删除表格","刪除表格"}},
         {"MD파일 작성방법",new[]{"Writing Markdown","MDファイルの書き方","MD文件编写方法","MD檔案撰寫方法"}},
         {"MDNote 사용법",new[]{"Using MDNote","MDNoteの使い方","MDNote使用说明","MDNote使用說明"}},
@@ -220,6 +224,10 @@ public partial class MainWindow {
         {"현재 항목 바꾸기 (Enter, Alt+R)",new[]{"Replace the current match (Enter, Alt+R)","現在の検索結果を置換 (Enter、Alt+R)","替换当前匹配项 (Enter、Alt+R)","取代目前符合項目 (Enter、Alt+R)"}},
         {"모든 일치 항목 바꾸기 (Alt+A)",new[]{"Replace all matches (Alt+A)","すべての検索結果を置換 (Alt+A)","替换所有匹配项 (Alt+A)","取代所有符合項目 (Alt+A)"}},
         {"찾기/바꾸기 닫기 (Esc)",new[]{"Close find/replace (Esc)","検索/置換を閉じる (Esc)","关闭查找/替换 (Esc)","關閉尋找/取代 (Esc)"}},
+        {"선택 영역만",new[]{"In selection","選択範囲のみ","仅限选区","僅限選取範圍"}},
+        {"선택 영역에서만 찾기 (Alt+L)",new[]{"Find in selection only (Alt+L)","選択範囲内のみ検索 (Alt+L)","仅在选区中查找 (Alt+L)","僅在選取範圍中尋找 (Alt+L)"}},
+        {"찾을 영역을 먼저 선택하세요.",new[]{"Select the text to search in first.","先に検索する範囲を選択してください。","请先选择要查找的范围。","請先選取要尋找的範圍。"}},
+        {"여러 줄 사각형 선택에서는 선택 영역만 찾을 수 없습니다.",new[]{"Find in selection does not work with a multi-line rectangular selection.","複数行の矩形選択では選択範囲内の検索を使えません。","多行矩形选区无法使用仅在选区中查找。","多行矩形選取無法使用僅在選取範圍中尋找。"}},
         {"라이선스 보기",new[]{"View license","ライセンスを表示","查看许可证","檢視授權條款"}},
         {"가벼운 Markdown / TXT 편집기",new[]{"A lightweight Markdown / TXT editor","軽量な Markdown / TXT エディター","轻量的 Markdown / TXT 编辑器","輕巧的 Markdown / TXT 編輯器"}},
         {"파일(_F)",new[]{"File(_F)","ファイル(_F)","文件(_F)","檔案(_F)"}},
@@ -238,6 +246,15 @@ public partial class MainWindow {
         {"다른 이름으로 저장…",new[]{"Save as…","名前を付けて保存…","另存为…","另存新檔…"}},
         {"인쇄…",new[]{"Print…","印刷…","打印…","列印…"}},
         {"이전 세션 계속하기",new[]{"Continue previous session","前のセッションを続行","继续上一个会话","繼續先前的工作階段"}},
+        {"파일별 마지막 위치 이어하기",new[]{"Remember last position per file","ファイルごとの最後の位置を記憶","记住每个文件的上次位置","記住每個檔案的上次位置"}},
+        {"사이드바 검색",new[]{"Sidebar search","サイドバー検索","侧边栏搜索","側邊欄搜尋"}},
+        {"제목 검색",new[]{"Search headings","見出しを検索","搜索标题","搜尋標題"}},
+        {"파일 이름 검색",new[]{"Search file names","ファイル名を検索","搜索文件名","搜尋檔名"}},
+        {"{0}건",new[]{"{0}","{0}件","{0}项","{0}項"}},
+        {"일치하는 항목이 없습니다",new[]{"No matching items","一致する項目がありません","没有匹配项","沒有相符項目"}},
+        {"상위 {0}개 결과만 표시 중",new[]{"Showing first {0} results","先頭 {0} 件の結果のみ表示中","仅显示前 {0} 个结果","僅顯示前 {0} 個結果"}},
+        {"검색 범위 상한에 도달해 일부 결과만 표시 중",new[]{"Search limit reached; showing partial results","検索範囲の上限に達したため一部のみ表示中","已达搜索范围上限，仅显示部分结果","已達搜尋範圍上限，僅顯示部分結果"}},
+        {"더보기",new[]{"Load more","もっと見る","加载更多","載入更多"}},
         {"끝내기",new[]{"Exit","終了","退出","結束"}},
         {"수정 시작/종료",new[]{"Toggle editing","編集の開始 / 終了","开始 / 结束编辑","開始 / 結束編輯"}},
         {"실행 취소",new[]{"Undo","元に戻す","撤销","復原"}},
@@ -311,6 +328,8 @@ public partial class MainWindow {
 {"집중 모드: 문단",new[]{"Paragraph","段落","段落","段落"}},
 {"집중 모드: 줄",new[]{"Line","行","行","行"}},
 {"HTML 파일 (*.html)",new[]{"HTML files (*.html)","HTML ファイル (*.html)","HTML 文件 (*.html)","HTML 檔案 (*.html)"}},
+{"HTML 파일 (이미지 포함) (*.html)",new[]{"HTML files (with images) (*.html)","HTML ファイル (画像を含む) (*.html)","HTML 文件 (包含图片) (*.html)","HTML 檔案 (包含圖片) (*.html)"}},
+{"HTML 저장 완료 (이미지 {0:N0}개는 경로 연결 유지)",new[]{"HTML exported ({0:N0} image(s) kept as links)","HTML を保存しました（画像 {0:N0} 件はリンクのまま）","HTML 已保存（{0:N0} 张图片保留链接）","HTML 已儲存（{0:N0} 張圖片保留連結）"}},
 {"HTML 파일을 저장하지 못했습니다.\n",new[]{"Failed to save the HTML file.\n","HTML ファイルを保存できませんでした。\n","无法保存 HTML 文件。\n","無法儲存 HTML 檔案。\n"}},
 {"다른 프로그램에서 이 파일이 바뀌었습니다.\n{0}\n\n다시 불러올까요?",new[]{"This file has been modified by another program.\n{0}\n\nDo you want to reload it?","このファイルは別のプログラムによって変更されました。\n{0}\n\n再読み込みしますか？","此文件已被其他程序修改。\n{0}\n\n要重新加载吗？","此檔案已被其他程式修改。\n{0}\n\n要重新載入嗎？"}},
 {"다시 불러오기",new[]{"Reload","再読み込み","重新加载","重新載入"}},
@@ -425,7 +444,9 @@ public partial class MainWindow {
         {"밑줄 켜기/끄기",new[]{"Toggle underline","下線の切り替え","切换下划线","切換底線"}},
         {"줄바꿈 형식 전환",new[]{"Change line ending","改行コードの切り替え","切换换行符","切換換行符號"}},
         {"공백 제외 글자 수: {0:N0}\n단어 수: {1:N0}\n줄 수: {2:N0}",new[]{"Characters excluding whitespace: {0:N0}\nWords: {1:N0}\nLines: {2:N0}","空白を除く文字数: {0:N0}\n単語数: {1:N0}\n行数: {2:N0}","不含空格字符数: {0:N0}\n词数: {1:N0}\n行数: {2:N0}","不含空白字元數: {0:N0}\n字詞數: {1:N0}\n行數: {2:N0}"}},
+        {"체크리스트: {0:N0}/{1:N0} ({2}%)",new[]{"Checklist: {0:N0}/{1:N0} ({2}%)","チェックリスト: {0:N0}/{1:N0} ({2}%)","待办清单: {0:N0}/{1:N0} ({2}%)","待辦清單: {0:N0}/{1:N0} ({2}%)"}},
         {"글자 수와 단어 수는 본문 앞 200만 자 기준",new[]{"Character and word counts cover the first 2 million characters of the document body.","文字数と単語数は本文の先頭 200 万文字が対象です。","字符数和词数仅统计正文前 200 万字符。","字元數與字詞數僅統計內文前 200 萬字元。"}},
+        {"글자 수·단어 수·체크리스트는 본문 앞 200만 자 기준",new[]{"Character, word, and checklist counts cover the first 2 million characters of the document body.","文字数・単語数・チェックリストは本文の先頭 200 万文字が対象です。","字符数、词数和待办清单仅统计正文前 200 万字符。","字元數、字詞數與待辦清單僅統計內文前 200 萬字元。"}},
         {"편집",new[]{"Edit","編集","编辑","編輯"}},
         {"보기",new[]{"View","表示","视图","檢視"}},
         {"문단과 서식",new[]{"Paragraph & Formatting","段落と書式","段落与格式","段落與格式"}},
@@ -498,11 +519,11 @@ public partial class MainWindow {
         if(Program.IsSelfTest)probeLanguage=language;
 #endif
         FontFamily=Ui.ChromeFamily(language);Resources["ChromeFont"]=FontFamily;foreach(var chrome in new DependencyObject[]{root.Children[0],documentTabs,ribbonHost,tableToolsBuilt?tableToolsHost:null,searchBuilt?searchHost:null,statusBar,saveMenu,headingMenu,colorPopup.Child})if(chrome!=null)Ui.ToolbarText(chrome,FontFamily);TranslateTree(root);if(colorPopup.Child!=null)TranslateTree(colorPopup.Child);TranslateTree(saveMenu);if(ribbonOverflowMenu!=null)TranslateTree(ribbonOverflowMenu);if(topOverflowMenu!=null)TranslateTree(topOverflowMenu);foreach(var document in documents){var header=document.Item.Header as StackPanel;if(header!=null&&header.Children.Count>1)((Button)header.Children[1]).ToolTip=T("탭 닫기 (Ctrl+W)");}UpdateEditCaption();editButton.ToolTip=EditToggleTip();preview.ToolTip=SourceToggleTip();if(outlineButton!=null)outlineButton.ToolTip=OutlineToggleTip();if(quickText!=null)quickText.ToolTip=TextToggleTip();SyncViewButtonWidths();System.Windows.Automation.AutomationProperties.SetName(editButton,editing?T("수정 종료"):T("수정 시작"));if(sizes.Items.Count>0)sizes.Items[0]=T("크기");UpdateHeadingCaption();UpdateListCaption();UpdateTitle();UpdateLineMenu();foreach(var item in languageItems)item.IsChecked=Object.Equals(item.Tag,language);
-        RefreshSupplementalChrome(false);
+        SyncSidebarSearchSlot();RefreshSupplementalChrome(false);
     }
     void TranslateTree(DependencyObject element){
         if(TranslateFocusChoice(element))return;
-        if(element==status||element==documentTabs||element==source||element==outline||element is FileSystemLabel||element==listBulletMenuItem||element==listNumberMenuItem||element==customLine)return;var menu=element as MenuItem;var content=element as ContentControl;var textBlock=element as TextBlock;
+        if(element==status||element==documentTabs||element==source||element==outline||element==sidebarSearchHint||element is FileSystemLabel||element==listBulletMenuItem||element==listNumberMenuItem||element==customLine)return;var menu=element as MenuItem;var content=element as ContentControl;var textBlock=element as TextBlock;
         string value=menu!=null?menu.Header as string:content!=null?content.Content as string:textBlock!=null?textBlock.Text:null;
         if(value!=null){string original;if(!originalLabels.TryGetValue(element,out original)){original=OriginalKey(value);originalLabels.Remove(element);originalLabels.Add(element,original);}string translated=T(original);if(menu!=null)menu.Header=translated;else if(content!=null)content.Content=translated;else textBlock.Text=translated;}
         var framework=element as FrameworkElement;

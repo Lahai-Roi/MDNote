@@ -19,7 +19,9 @@ static class MermaidRender {
     internal const int BlockLines = 400;
     internal const int SourceLimit = 20000;
     internal const int DebounceMilliseconds = 300;
-    const int Capacity = 64;
+    const int PictureCapacity = 160;
+    const int SvgCapacity = 512;
+    const int SvgBytes = 32 * 1024 * 1024;
     internal const int Unknown = 0, Pending = 1, Ready = 2, Failed = 3;
     internal const string LightSurfaceAlt = "#cfd6e0";
     internal const int PreRenderBlocks = 8;
@@ -49,12 +51,71 @@ static class MermaidRender {
         p += 7;
         return p >= length || text[p] == ' ' || text[p] == '\t';
     }
+    [ThreadStatic] static string lastFamily, lastSuffix;
+    [ThreadStatic] static double lastSize, lastDip;
     internal static string Suffix(string family, double size, double pixelsPerDip) {
-        return "\u0001" + family + "\u0001" + size.ToString("0.###", CultureInfo.InvariantCulture) + "\u0001" + pixelsPerDip.ToString("0.###", CultureInfo.InvariantCulture);
+        if (lastSuffix != null && lastSize == size && lastDip == pixelsPerDip && lastFamily == family) return lastSuffix;
+        lastFamily = family;
+        lastSize = size;
+        lastDip = pixelsPerDip;
+        return lastSuffix = "\u0001" + family + "\u0001" + size.ToString("0.###", CultureInfo.InvariantCulture) + "\u0001" + pixelsPerDip.ToString("0.###", CultureInfo.InvariantCulture);
+    }
+    static readonly char[] FenceTail = new char[] { '\n', ' ', '\t' };
+    internal static string FenceSource(string text) {
+        if (text.IndexOf('\r') >= 0) text = text.Replace("\r\n", "\n").Replace('\r', '\n');
+        return text.TrimEnd(FenceTail);
+    }
+    static string OutputKey(string key, string source, string family, double size, double pixelsPerDip) {
+        string text = FenceSource(source);
+        string suffix = Suffix(string.IsNullOrEmpty(family) ? "Segoe UI" : family, size, pixelsPerDip);
+        if (key.Length == text.Length + suffix.Length && string.CompareOrdinal(key, 0, text, 0, text.Length) == 0 &&
+            string.CompareOrdinal(key, text.Length, suffix, 0, suffix.Length) == 0) return key;
+        return text + suffix;
     }
 
-
-    sealed class Svg { internal string Key, Text; internal long? TimedOutAt; }
+    sealed class Svg {
+        internal string Key, OutputKey, Text;
+        internal long? TimedOutAt;
+        internal double Width, Height;
+        internal bool OutputOnly;
+        internal long Bytes { get { return 2L * Key.Length + (Text == null ? 0 : 2L * Text.Length) + (OutputKey == null ? 0 : 2L * OutputKey.Length); } }
+    }
+    internal sealed class Flight {
+        internal string Key;
+        internal string EngineKey;
+        internal bool Urgent;
+        internal Ticket Live;
+        internal bool Finished, Waiting;
+        internal MermaidResult Result;
+        internal void Finish(MermaidResult result) { Complete(this, result, true); }
+    }
+    internal sealed class Ticket {
+        internal string Key;
+        internal bool Retry;
+        internal Dispatcher Reply;
+        internal Ticket Next;
+        bool Release() {
+            lock (Sync) {
+                Ticket current;
+                if (!pending.TryGetValue(Key, out current) || current != this) return false;
+                pending.Remove(Key);
+                return true;
+            }
+        }
+        void Deliver() { if (Release()) Done(Key); }
+        void Aborted(object sender, EventArgs e) { Release(); }
+        internal void Post() {
+            if (Reply == null) { Deliver(); return; }
+            try {
+                if (!Reply.HasShutdownStarted) {
+                    DispatcherOperation op = Reply.BeginInvoke(DispatcherPriority.Background, new Action(Deliver));
+                    op.Aborted += Aborted;
+                    if (op.Status != DispatcherOperationStatus.Aborted) return;
+                }
+            } catch (InvalidOperationException) { }
+            Release();
+        }
+    }
     static readonly long RetryDelayTicks = 3L * System.Diagnostics.Stopwatch.Frequency;
 #if PROBES
     internal static long? DiagRetryTimestamp;
@@ -65,65 +126,166 @@ static class MermaidRender {
 #endif
         return System.Diagnostics.Stopwatch.GetTimestamp();
     }
+    internal static readonly object Sync = new object();
+    static readonly Dictionary<string, Flight> running = new Dictionary<string, Flight>(StringComparer.Ordinal);
     static readonly Dictionary<string, LinkedListNode<Svg>> svgs = new Dictionary<string, LinkedListNode<Svg>>(StringComparer.Ordinal);
+    static readonly Dictionary<string, LinkedListNode<Svg>> outputKeys = new Dictionary<string, LinkedListNode<Svg>>(StringComparer.Ordinal);
     static readonly LinkedList<Svg> svgOrder = new LinkedList<Svg>();
-    static readonly Dictionary<string, LinkedListNode<MermaidPicture>> pictures = new Dictionary<string, LinkedListNode<MermaidPicture>>(StringComparer.Ordinal);
+    static long svgBytes;
+    static readonly Dictionary<string, LinkedListNode<MermaidPicture>> lightPictures = new Dictionary<string, LinkedListNode<MermaidPicture>>(StringComparer.Ordinal);
+    static readonly Dictionary<string, LinkedListNode<MermaidPicture>> darkPictures = new Dictionary<string, LinkedListNode<MermaidPicture>>(StringComparer.Ordinal);
     static readonly LinkedList<MermaidPicture> pictureOrder = new LinkedList<MermaidPicture>();
-    static readonly HashSet<string> pending = new HashSet<string>(StringComparer.Ordinal);
-    internal static int PendingCount { get { return pending.Count; } }
-    internal static int CachedSvgs { get { return svgs.Count; } }
-    internal static int CachedPictures { get { return pictures.Count; } }
-    internal static void ClearCaches() { svgs.Clear(); svgOrder.Clear(); pictures.Clear(); pictureOrder.Clear(); }
+    static readonly Dictionary<string, Ticket> pending = new Dictionary<string, Ticket>(StringComparer.Ordinal);
+    internal static int PendingCount { get { lock (Sync) return pending.Count; } }
+    internal static int CachedSvgs { get { lock (Sync) return svgs.Count; } }
+    internal static int CachedPictures { get { return pictureOrder.Count; } }
+    internal static void ClearCaches() {
+        lock (Sync) { svgs.Clear(); outputKeys.Clear(); svgOrder.Clear(); svgBytes = 0; }
+        TrimIdle();
+        SvgToWpf.ClearTemplates();
+    }
     internal static readonly IdleEviction Idle = new IdleEviction(TrimIdle, 600);
-    internal static void TrimIdle() { pictures.Clear(); pictureOrder.Clear(); }
+    internal static void TrimIdle() { lightPictures.Clear(); darkPictures.Clear(); pictureOrder.Clear(); }
 
-    static string PictureKey(string key, bool dark) { return key + (dark ? "\u0001D" : "\u0001L"); }
+    static void RemoveSvg(LinkedListNode<Svg> node) {
+        svgBytes -= node.Value.Bytes;
+        svgs.Remove(node.Value.Key);
+        LinkedListNode<Svg> indexed;
+        string key = node.Value.OutputKey;
+        if (key != null && outputKeys.TryGetValue(key, out indexed) && indexed == node) outputKeys.Remove(key);
+        svgOrder.Remove(node);
+    }
+    internal static void ClearOutput() {
+        lock (Sync) {
+            for (LinkedListNode<Svg> node = svgOrder.Last; node != null; ) {
+                LinkedListNode<Svg> previous = node.Previous;
+                if (node.Value.OutputOnly) RemoveSvg(node);
+                node = previous;
+            }
+        }
+    }
+    static Svg LookupLocked(string key, bool output) {
+        LinkedListNode<Svg> node;
+        if (!output || outputKeys.Count == 0 || !outputKeys.TryGetValue(key, out node)) {
+            node = svgOrder.First;
+            if ((node == null || !object.ReferenceEquals(node.Value.Key, key)) && !svgs.TryGetValue(key, out node)) return null;
+            if (output && node.Value.OutputKey != null) return null;
+        }
+        Svg entry = node.Value;
+        if (entry.Text == null && output != entry.OutputOnly) return null;
+        if (!output) entry.OutputOnly = false;
+        if (svgOrder.First != node) { svgOrder.Remove(node); svgOrder.AddFirst(node); }
+        return entry;
+    }
+    internal static bool TryOutputLocked(string key, out string svg, out double width, out double height) {
+        Svg entry = LookupLocked(key, true);
+        svg = entry == null ? null : entry.Text;
+        width = entry == null ? 0 : entry.Width;
+        height = entry == null ? 0 : entry.Height;
+        return entry != null;
+    }
+    static void RememberLocked(Svg entry) {
+        long bytes = entry.Bytes;
+        if (bytes > SvgBytes) {
+            if (entry.OutputOnly) return;
+            entry.Text = null;
+            entry.OutputKey = null;
+            LastError = "too large";
+            bytes = entry.Bytes;
+            if (bytes > SvgBytes) return;
+        }
+        LinkedListNode<Svg> node;
+        if (svgs.TryGetValue(entry.Key, out node)) {
+            if (node.Value.Text != null) {
+                if (!entry.OutputOnly) node.Value.OutputOnly = false;
+                return;
+            }
+            if (entry.OutputOnly && entry.Text == null && !node.Value.OutputOnly) return;
+            RemoveSvg(node);
+        }
+        while (svgs.Count >= SvgCapacity || svgBytes + bytes > SvgBytes) RemoveSvg(svgOrder.Last);
+        node = svgOrder.AddFirst(entry);
+        svgs.Add(entry.Key, node);
+        if (entry.OutputKey != null) outputKeys[entry.OutputKey] = node;
+        svgBytes += bytes;
+    }
+
+    internal static Flight ClaimLocked(string key, out bool owner) {
+        Flight flight;
+        owner = !running.TryGetValue(key, out flight);
+        if (owner) running.Add(key, flight = new Flight { Key = key });
+        return flight;
+    }
+    internal static void Promote(Flight flight) {
+        if (flight == null) return;
+        string engineKey = null;
+        lock (Sync) {
+            if (flight.Finished) return;
+            flight.Urgent = true;
+            engineKey = flight.EngineKey;
+        }
+        if (engineKey != null) {
+            try { MermaidGate.Promote(engineKey); } catch (Exception) { }
+        }
+    }
+    internal static MermaidResult WaitFor(Flight flight, int wait) {
+        int started = Environment.TickCount;
+        lock (Sync) {
+            while (!flight.Finished) {
+                int left = wait - unchecked(Environment.TickCount - started);
+                if (left <= 0) return null;
+                flight.Waiting = true;
+                System.Threading.Monitor.Wait(Sync, left);
+            }
+            return flight.Result;
+        }
+    }
 
     internal static int State(string key) {
         TimeSpan ignored;
         return State(key, out ignored);
     }
     internal static int State(string key, out TimeSpan retryIn) {
-        retryIn = TimeSpan.Zero;
-        if (key == null) return Failed;
+        if (key == null) { retryIn = TimeSpan.Zero; return Failed; }
         Idle.Touch();
-        if (pending.Contains(key)) return Pending;
-        LinkedListNode<Svg> node;
-        if (!svgs.TryGetValue(key, out node)) return Unknown;
-        long? timedOutAt = node.Value.TimedOutAt;
-        svgOrder.Remove(node); svgOrder.AddFirst(node);
+        Svg entry;
+        lock (Sync) return StateLocked(key, out retryIn, out entry);
+    }
+    static int StateLocked(string key, out TimeSpan retryIn, out Svg entry) {
+        retryIn = TimeSpan.Zero;
+        entry = null;
+        if (pending.Count != 0 && pending.ContainsKey(key)) return Pending;
+        entry = LookupLocked(key, false);
+        if (entry == null) return Unknown;
+        long? timedOutAt = entry.TimedOutAt;
         if (timedOutAt.HasValue) {
             long remaining = RetryDelayTicks - (RetryTimestamp() - timedOutAt.Value);
             if (remaining <= 0) return Unknown;
             retryIn = TimeSpan.FromMilliseconds(Math.Ceiling(1000.0 * remaining / System.Diagnostics.Stopwatch.Frequency));
         }
-        return node.Value.Text != null ? Ready : Failed;
+        return entry.Text != null ? Ready : Failed;
     }
-    static void Store(string key, string svg, string error, bool timedOut = false) {
-        LinkedListNode<Svg> node;
-        if (svgs.TryGetValue(key, out node)) { svgOrder.Remove(node); svgs.Remove(key); }
-        while (svgs.Count >= Capacity && svgOrder.Last != null) {
-            svgs.Remove(svgOrder.Last.Value.Key);
-            svgOrder.RemoveLast();
-        }
+    static void StoreLocked(string key, string svg, string error, bool timedOut = false, double width = 0, double height = 0, string outputKey = null) {
         if (svg == null && error == null) error = "no result";
         if (error != null) LastError = error;
-        svgs[key] = svgOrder.AddFirst(new Svg { Key = key, Text = error == null ? svg : null, TimedOutAt = timedOut ? (long?)RetryTimestamp() : null });
+        RememberLocked(new Svg { Key = key, OutputKey = outputKey == key ? null : outputKey, Text = error == null ? svg : null, Width = width, Height = height,
+            TimedOutAt = timedOut ? (long?)RetryTimestamp() : null });
     }
     internal static MermaidPicture Picture(string key, bool dark, string family, double pixelsPerDip) {
         if (key == null) return null;
         Idle.Touch();
-        string pictureKey = PictureKey(key, dark);
+        var pictures = dark ? darkPictures : lightPictures;
         LinkedListNode<MermaidPicture> node;
-        if (pictures.TryGetValue(pictureKey, out node)) {
-            pictureOrder.Remove(node); pictureOrder.AddFirst(node);
+        if (pictures.TryGetValue(key, out node)) {
+            if (pictureOrder.First != node) { pictureOrder.Remove(node); pictureOrder.AddFirst(node); }
 #if PROBES
             DiagPictureHits++;
 #endif
             return node.Value.Drawing == null ? null : node.Value;
         }
-        LinkedListNode<Svg> svg;
-        if (!svgs.TryGetValue(key, out svg) || svg.Value.Text == null) return null;
+        Svg svg;
+        lock (Sync) svg = LookupLocked(key, false);
+        if (svg == null || svg.Text == null) return null;
         var picture = new MermaidPicture { Key = key, Dark = dark };
         try {
 #if PROBES
@@ -131,7 +293,7 @@ static class MermaidRender {
 #endif
             double width, height;
             string error;
-            picture.Drawing = MermaidGate.Convert(svg.Value.Text, dark, family, pixelsPerDip, out width, out height, out error);
+            picture.Drawing = MermaidGate.Convert(svg.Text, dark, family, pixelsPerDip, out width, out height, out error);
             picture.Width = width; picture.Height = height;
             if (picture.Drawing == null) LastError = error;
             else if (!SvgToWpf.IsFinitePositive(width) || !SvgToWpf.IsFinitePositive(height)) { picture.Drawing = null; LastError = "no size"; }
@@ -139,34 +301,73 @@ static class MermaidRender {
             picture.Drawing = null;
             LastError = ex.GetType().Name + ": " + ex.Message;
         }
-        while (pictures.Count >= Capacity && pictureOrder.Last != null) {
+        while (pictureOrder.Count >= PictureCapacity) {
             MermaidPicture last = pictureOrder.Last.Value;
-            pictures.Remove(PictureKey(last.Key, last.Dark));
+            (last.Dark ? darkPictures : lightPictures).Remove(last.Key);
             pictureOrder.RemoveLast();
         }
-        pictures[pictureKey] = pictureOrder.AddFirst(picture);
+        pictures[key] = pictureOrder.AddFirst(picture);
         return picture.Drawing == null ? null : picture;
     }
     internal static void Request(string key, string source, string family, double size, double pixelsPerDip, Dispatcher reply) {
-        if (source == null || State(key) != Unknown) return;
-        if (source.Length > SourceLimit) { Store(key, null, "too large"); return; }
-        LinkedListNode<Svg> cached;
-        bool retry = svgs.TryGetValue(key, out cached) && cached.Value.TimedOutAt.HasValue;
-        pending.Add(key);
+        if (source == null || key == null) return;
+        Idle.Touch();
+        Flight flight;
+        lock (Sync) {
+            Svg cached;
+            TimeSpan retryIn;
+            if (StateLocked(key, out retryIn, out cached) != Unknown) return;
+            if (source.Length > SourceLimit) { StoreLocked(key, null, "too large"); return; }
+            string outputKey = OutputKey(key, source, family, size, pixelsPerDip);
+            bool owner;
+            flight = ClaimLocked(outputKey, out owner);
+            flight.Live = new Ticket { Key = key, Reply = reply, Retry = cached != null, Next = flight.Live };
+            pending.Add(key, flight.Live);
+            if (!owner) return;
+            flight.EngineKey = key;
+        }
 #if PROBES
-        DiagRequests++;
+        System.Threading.Interlocked.Increment(ref DiagRequests);
 #endif
         try {
-            MermaidGate.Request(key, source, family, size, pixelsPerDip, reply,
-                delegate(string k, string svg, string error, bool timedOut) { Done(k, svg, error, timedOut && !retry); });
+            MermaidGate.Request(key, source, family, size, pixelsPerDip, flight.Finish);
         } catch (Exception ex) {
-            pending.Remove(key);
-            Store(key, null, ex.GetType().Name + ": " + ex.Message);
+            flight.Finish(new MermaidResult { Error = ex.GetType().Name + ": " + ex.Message });
+            return;
+        }
+        bool promote;
+        lock (Sync) promote = !flight.Finished && flight.Urgent;
+        if (promote) {
+            try { MermaidGate.Promote(key); } catch (Exception) { }
         }
     }
-    static void Done(string key, string svg, string error, bool timedOut) {
-        pending.Remove(key);
-        Store(key, svg, error, timedOut);
+    internal static bool Cacheable(MermaidResult result) {
+        return result != null && !result.TimedOut && result.Error != "unavailable" && result.Error != "reentrant" &&
+            (result.Error != null || !string.IsNullOrEmpty(result.Svg));
+    }
+    internal static void Complete(Flight flight, MermaidResult result, bool screenRequest) {
+        string error = result == null ? "no result" : result.Error;
+        if (error == null && string.IsNullOrEmpty(result.Svg)) error = "no result";
+        string svg = error == null ? result.Svg : null;
+        double width = error == null ? result.Width : 0, height = error == null ? result.Height : 0;
+        bool timedOut = result != null && result.TimedOut;
+        lock (Sync) {
+            if (screenRequest || Cacheable(result)) {
+                if (flight.Live == null) {
+                    RememberLocked(new Svg { Key = flight.Key, Text = svg, Width = width, Height = height, OutputOnly = true });
+                } else {
+                    for (Ticket live = flight.Live; live != null; live = live.Next)
+                        StoreLocked(live.Key, svg, error, timedOut && !live.Retry, width, height, svg == null ? null : flight.Key);
+                }
+            }
+            running.Remove(flight.Key);
+            flight.Result = result;
+            flight.Finished = true;
+            if (flight.Waiting) System.Threading.Monitor.PulseAll(Sync);
+        }
+        for (Ticket live = flight.Live; live != null; live = live.Next) live.Post();
+    }
+    static void Done(string key) {
         Action<string> completed = Completed;
         if (completed == null) return;
         foreach (Delegate handler in completed.GetInvocationList()) {
@@ -177,11 +378,12 @@ static class MermaidRender {
 
 static class MermaidGate {
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-    internal static void Request(string key, string source, string family, double size, double pixelsPerDip, Dispatcher reply, Action<string, string, string, bool> done) {
-        MermaidEngine.Request(key, source, family, size, pixelsPerDip, reply, delegate(MermaidResult result) {
-            if (result == null) done(key, null, "no result", false);
-            else done(key, result.Svg, result.Error, result.TimedOut);
-        });
+    internal static void Request(string key, string source, string family, double size, double pixelsPerDip, Action<MermaidResult> done) {
+        MermaidEngine.Request(key, source, family, size, pixelsPerDip, null, done);
+    }
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    internal static void Promote(string key) {
+        MermaidEngine.Promote(key);
     }
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
     internal static Drawing Convert(string svg, bool dark, string family, double pixelsPerDip, out double width, out double height, out string error) {
@@ -288,7 +490,7 @@ internal static partial class MarkdownLivePreview {
         bool mermaidFenceEdit, mermaidPreStateKnown, mermaidLongPlain;
         BlockState mermaidPreState;
         bool mermaidEditSeen;
-        int mermaidEditTick;
+        long mermaidEditTick;
         internal int MermaidBlockCount { get { return mermaid == null ? 0 : mermaid.Count; } }
         internal int MermaidFoldCount {
             get {
@@ -305,9 +507,9 @@ internal static partial class MarkdownLivePreview {
                 MermaidKick(true);
             }
         }
-        void MermaidEditing() { mermaidEditSeen = true; mermaidEditTick = Environment.TickCount; }
+        void MermaidEditing() { mermaidEditSeen = true; mermaidEditTick = System.Diagnostics.Stopwatch.GetTimestamp(); }
         bool MermaidEditRecent() {
-            return mermaidEditSeen && unchecked(Environment.TickCount - mermaidEditTick) < MermaidRender.DebounceMilliseconds;
+            return EditRecentSince(mermaidEditSeen, mermaidEditTick, MermaidRender.DebounceMilliseconds);
         }
         bool MermaidFenceStart(DocumentLine line) {
             int length = line.Length, offset = line.Offset, p = 0;
@@ -471,9 +673,7 @@ internal static partial class MarkdownLivePreview {
             block.Closer = closer;
             int start = opener.Offset + opener.TotalLength, length = closer.Offset - start;
             if (count < 2 || length <= 0 || length > MermaidRender.SourceLimit) return;
-            string text = Document.GetText(start, length);
-            if (text.IndexOf('\r') >= 0) text = text.Replace("\r\n", "\n").Replace('\r', '\n');
-            text = text.TrimEnd('\n', ' ', '\t');
+            string text = MermaidRender.FenceSource(Document.GetText(start, length));
             if (text.Trim().Length == 0) return;
             block.Source = text;
             MermaidWatchUpdate(block);

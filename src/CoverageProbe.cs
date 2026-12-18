@@ -74,6 +74,7 @@ namespace MDNote
                 RunSection("emoji-shortcodes", delegate { VerifyEmojiShortcodes(tempRoot, lines, failures); }, lines, failures);
                 RunSection("app-data-paths", delegate { VerifyAppDataPaths(tempRoot, lines, failures, findings); }, lines, failures);
                 RunSection("folder-tree", delegate { VerifyFolderTree(tempRoot, lines, failures, findings); }, lines, failures);
+                RunSection("sidebar-search", delegate { VerifySidebarSearch(tempRoot, lines, failures, findings); }, lines, failures);
                 RunSection("document-activation", delegate { VerifyDocumentActivation(tempRoot, lines, failures); }, lines, failures);
             }
             catch (Exception ex)
@@ -1140,6 +1141,670 @@ namespace MDNote
             {
                 DiscardWindow(window);
             }
+        }
+
+        static void VerifySidebarSearch(string tempRoot, List<string> lines, List<string> failures, List<string> findings)
+        {
+            string ssRoot = Path.Combine(tempRoot, "sidebar-search");
+            string otherRoot = Path.Combine(tempRoot, "sidebar-search-other");
+            string noMatchRoot = Path.Combine(tempRoot, "sidebar-search-nomatch");
+            string d3Dir = Path.Combine(ssRoot, "d1", "d2", "d3");
+            string hiddenDir = Path.Combine(ssRoot, ".hid");
+            Directory.CreateDirectory(d3Dir);
+            Directory.CreateDirectory(hiddenDir);
+            Directory.CreateDirectory(otherRoot);
+            Directory.CreateDirectory(noMatchRoot);
+            File.WriteAllText(Path.Combine(ssRoot, "alpha-note.md"), "# n\n", Encoding.UTF8);
+            File.WriteAllText(Path.Combine(ssRoot, "Alpha.txt"), "t\n", Encoding.UTF8);
+            File.WriteAllText(Path.Combine(ssRoot, "beta.md"), "alpha alpha alpha\n", Encoding.UTF8);
+            File.WriteAllText(Path.Combine(ssRoot, "alpha.png"), "png", Encoding.UTF8);
+            File.WriteAllText(Path.Combine(ssRoot, "d1", "alpha-d1.md"), "# d1\n", Encoding.UTF8);
+            File.WriteAllText(Path.Combine(ssRoot, "d1", "d2", "alpha-d2.md"), "# d2\n", Encoding.UTF8);
+            File.WriteAllText(Path.Combine(d3Dir, "alpha-d3.md"), "# d3\n", Encoding.UTF8);
+            File.WriteAllText(Path.Combine(hiddenDir, "alpha-hidden.md"), "# h\n", Encoding.UTF8);
+            File.SetAttributes(hiddenDir, File.GetAttributes(hiddenDir) | FileAttributes.Hidden);
+            File.WriteAllText(Path.Combine(otherRoot, "alpha-other.md"), "# o\n", Encoding.UTF8);
+            for (int i = 1; i <= 6; i++)
+            {
+                File.WriteAllText(Path.Combine(noMatchRoot, "n" + i.ToString(CultureInfo.InvariantCulture) + ".png"), "x", Encoding.UTF8);
+            }
+
+            VerifyFolderSearchScanner(ssRoot, noMatchRoot, lines, failures);
+            VerifyFolderSearchWindow(ssRoot, otherRoot, lines, failures);
+            VerifySidebarSearchFixes(tempRoot, ssRoot, lines, failures);
+
+            string smallSignature = VerifyOutlineSearch("small", false, lines, failures);
+            string largeSignature = VerifyOutlineSearch("large", true, lines, failures);
+            Check(
+                smallSignature.Length > 0 && smallSignature == largeSignature,
+                "Outline search yields identical filtered hierarchy for small and large documents [small=" + smallSignature + ", large=" + largeSignature + "]",
+                lines,
+                failures);
+            findings.Add("Sidebar search probes never create thousands of files: caps are exercised through FolderTree.Search overloads and the folderSearchResultStep/folderSearchVisitStep instance fields; the absolute ceilings (20,000 results / 100,000 visited) are only checked as constants.");
+        }
+
+        static void VerifySidebarSearchFixes(string tempRoot, string ssRoot, List<string> lines, List<string> failures)
+        {
+            ShortcutGesture altL;
+            ShortcutGesture ctrlL;
+            bool altCreated = ShortcutGesture.TryCreate(ModifierKeys.Alt, Key.L, out altL);
+            bool ctrlCreated = ShortcutGesture.TryCreate(ModifierKeys.Control, Key.L, out ctrlL);
+            Check(
+                altCreated && ctrlCreated && !altL.IsAssignable && ctrlL.IsAssignable,
+                "Alt+L stays reserved for the search bar's selection toggle while Ctrl+L remains assignable",
+                lines,
+                failures);
+
+            string cacheRoot = Path.Combine(tempRoot, "sidebar-cache");
+            Directory.CreateDirectory(cacheRoot);
+            string knownFile = Path.Combine(cacheRoot, "a.md");
+            File.WriteAllText(knownFile, "x", Encoding.UTF8);
+            FolderTree.ClearSearchCache();
+            FolderSearchResult healthy = FolderTree.Search(cacheRoot, "a", 100, 1000, FolderTree.FolderSearchMaxDepth, CancellationToken.None);
+            Check(!healthy.Incomplete && healthy.Hits.Count == 1, "A healthy folder scan is not flagged incomplete", lines, failures);
+            Check(
+                !FolderTree.InvalidateSearchCacheForNewFile(Path.Combine(cacheRoot, "c.png")) &&
+                !FolderTree.InvalidateSearchCacheForNewFile(knownFile) &&
+                !FolderTree.InvalidateSearchCacheForNewFile(Path.Combine(tempRoot, "sidebar-cache-sibling", "z.md")),
+                "A new-file notice keeps the search cache for hidden types, already indexed files and paths outside the cached root",
+                lines,
+                failures);
+            string addedFile = Path.Combine(cacheRoot, "b.md");
+            bool dropped = FolderTree.InvalidateSearchCacheForNewFile(addedFile);
+            bool nothingCached = FolderTree.InvalidateSearchCacheForNewFile(addedFile);
+            Check(dropped && nothingCached, "A new shown file under the cached root drops the cache and still bumps the generation when no cache exists", lines, failures);
+            Check(
+                FolderTree.ShouldSkipReparseDirectory(0u) &&
+                FolderTree.ShouldSkipReparseDirectory(0xA0000003u) &&
+                FolderTree.ShouldSkipReparseDirectory(0xA000000Cu) &&
+                !FolderTree.ShouldSkipReparseDirectory(0x9000001Au),
+                "Folder search skips symlink/junction reparse tags while allowing cloud placeholder reparse tags",
+                lines,
+                failures);
+
+            FolderTree.ClearSearchCache();
+            CancellationTokenSource canceled = new CancellationTokenSource();
+            canceled.Cancel();
+            FolderSearchResult cancelledScan = FolderTree.Search(cacheRoot, "a", 100, 1000, FolderTree.FolderSearchMaxDepth, canceled.Token);
+            Check(
+                cancelledScan.Canceled && FolderTree.InvalidateSearchCacheForNewFile(knownFile),
+                "A scan cancelled before reading any directory never publishes a cache",
+                lines,
+                failures);
+            FolderSearchResult missing = FolderTree.Search(Path.Combine(tempRoot, "sidebar-cache-missing"), "a", 100, 1000, FolderTree.FolderSearchMaxDepth, CancellationToken.None);
+            Check(missing.Incomplete, "An unreadable search root marks the result incomplete instead of empty", lines, failures);
+            FolderTree.ClearSearchCache();
+
+            MainWindow window = OpenOffscreenWindow();
+            try
+            {
+                Type type = typeof(MainWindow);
+                SetField(window, type, "folderManual", true);
+                Call(window, type, "SetOutlinePanel", true);
+                Call(window, type, "ShowOutlineTab", true);
+                Call(window, type, "SetFolderRoot", ssRoot, false);
+                TreeView folderTree = (TreeView)Field(window, type, "folderTree");
+                PumpUntil(delegate
+                {
+                    return String.Equals((string)Field(window, type, "folderRootPath"), ssRoot, StringComparison.OrdinalIgnoreCase) && folderTree.Items.Count == 4;
+                }, 4000);
+                Call(window, type, "SetSidebarSearchOpen", true);
+                TextBox box = (TextBox)Field(window, type, "sidebarSearchBox");
+                Button searchButton = (Button)Field(window, type, "sidebarSearchButton");
+                Check(
+                    ((Dictionary<FrameworkElement, string>)Field(window, type, "shortcutTipIds")).ContainsKey(searchButton) && ((string)searchButton.ToolTip).StartsWith("사이드바 검색", StringComparison.Ordinal),
+                    "The sidebar search toggle shows its shortcut tooltip",
+                    lines,
+                    failures);
+
+                box.Text = "alpha";
+                bool first = WaitFolderSearch(window, "alpha", delegate(FolderSearchResult r) { return r.Hits.Count > 0; });
+                ListBox list = (ListBox)Field(window, type, "folderSearchList");
+                Grid host = (Grid)Field(window, type, "folderSearchHost");
+                string pathBefore = (string)Field(window, type, "path");
+                box.Text = "alph";
+                Call(window, type, "OpenFirstFolderSearchHit");
+                Call(window, type, "FocusFolderSearchList");
+                Check(
+                    first && Call(window, type, "CurrentFolderSearchResult") == null && list.Items.Count > 0 && (string)Field(window, type, "path") == pathBefore &&
+                    (string)Field(window, type, "folderSearchStatus") == "" && !list.IsKeyboardFocusWithin,
+                    "While the debounce is pending the previous rows stay but Enter, Down and the count ignore the stale result",
+                    lines,
+                    failures);
+                bool fresh = WaitFolderSearch(window, "alph", delegate(FolderSearchResult r) { return r.Hits.Count > 0; });
+                string otherCacheDir = Path.Combine(tempRoot, "sidebar-other-window-cache");
+                Directory.CreateDirectory(otherCacheDir);
+                File.WriteAllText(Path.Combine(otherCacheDir, "other.md"), "# other\n", new UTF8Encoding(false));
+                FolderTree.Search(otherCacheDir, "other", 100, 1000, FolderTree.FolderSearchMaxDepth, CancellationToken.None);
+                string newInFirst = Path.Combine(ssRoot, "alph-dual-window.md");
+                File.WriteAllText(newInFirst, "# new\n", new UTF8Encoding(false));
+                Call(window, type, "RefreshFolderSearchAfterNewFile", newInFirst);
+                bool dualRefreshed = WaitFolderSearch(window, "alph", delegate(FolderSearchResult r)
+                {
+                    foreach (FolderSearchHit h in r.Hits) if (String.Equals(h.Name, "alph-dual-window.md", StringComparison.OrdinalIgnoreCase)) return true;
+                    return false;
+                });
+                Check(
+                    fresh && dualRefreshed,
+                    "A new file saved into another window's searched root refreshes that window even when the shared cache holds a different root",
+                    lines,
+                    failures);
+                Call(window, type, "FocusFolderSearchList");
+                Check(fresh && Call(window, type, "CurrentFolderSearchResult") != null && list.SelectedIndex == 0, "A current result accepts Down and selects the first row", lines, failures);
+
+                SetField(window, type, "readingImmersion", true);
+                Call(window, type, "SyncFolderSearch");
+                Check(
+                    !(bool)Call(window, type, "FolderSearchWanted") && Field(window, type, "folderSearchResult") == null && host.Visibility == Visibility.Collapsed,
+                    "Reading immersion cancels and hides the folder search",
+                    lines,
+                    failures);
+                SetField(window, type, "readingImmersion", false);
+                Call(window, type, "SyncFolderSearch");
+                bool resumed = WaitFolderSearch(window, "alph", delegate(FolderSearchResult r) { return r.Hits.Count > 0; });
+                Check(resumed && host.Visibility == Visibility.Visible, "Leaving reading immersion restarts the folder search", lines, failures);
+
+                ((UIElement)Field(window, type, "source")).Focus();
+                Pump();
+                Check(!(bool)Call(window, type, "SidebarSearchOwnsEscape"), "Esc is not claimed by the sidebar search while it has no keyboard focus", lines, failures);
+
+                Call(window, type, "ShowOutlineTab", true);
+                string previousLanguage = (string)Field(window, type, "language");
+                SetField(window, type, "language", "en");
+                Call(window, type, "ApplyLanguage");
+                TextBlock hint = (TextBlock)Field(window, type, "sidebarSearchHint");
+                TextBlock empty = (TextBlock)Field(window, type, "folderSearchEmpty");
+                Button more = (Button)Field(window, type, "folderSearchMoreButton");
+                Check(
+                    hint.Text == "Search file names" && empty.Text == "No matching items" && Object.Equals(more.Content, "Load more"),
+                    "Switching language re-translates the search placeholder, empty caption and More button [hint=" + hint.Text + ", empty=" + empty.Text + ", more=" + Convert.ToString(more.Content, CultureInfo.InvariantCulture) + "]",
+                    lines,
+                    failures);
+                SetField(window, type, "language", previousLanguage);
+                Call(window, type, "ApplyLanguage");
+
+                // A1: clearing query then closing search still invalidates cache so external new file appears
+                box.Text = "";
+                Call(window, type, "CloseSidebarSearch");
+                string postCloseFile = Path.Combine(ssRoot, "alph-after-clear-close.md");
+                File.WriteAllText(postCloseFile, "# post close\n", new UTF8Encoding(false));
+                Call(window, type, "SetSidebarSearchOpen", true);
+                box.Text = "alph-after-clear";
+                bool foundAfterClearClose = WaitFolderSearch(window, "alph-after-clear", delegate(FolderSearchResult r)
+                {
+                    foreach (FolderSearchHit h in r.Hits) if (String.Equals(h.Name, "alph-after-clear-close.md", StringComparison.OrdinalIgnoreCase)) return true;
+                    return false;
+                });
+                Check(foundAfterClearClose, "Clearing folder search query then closing still invalidates the shared cache", lines, failures);
+
+                // A4: closed search ignores late TextChanged; Korean ImeProcessed(Escape) closes while Enter/Down do not
+                Call(window, type, "CloseSidebarSearch");
+                box.Text = "late-ime-commit";
+                Check(
+                    (string)Field(window, type, "folderSearchQuery") == "",
+                    "TextChanged after closing sidebar search does not resurrect the cleared query",
+                    lines,
+                    failures);
+                Call(window, type, "SetSidebarSearchOpen", true);
+                Func<bool> prevKorean = MainWindow.FindEscapeKoreanProbe;
+                try
+                {
+                    PresentationSource src = PresentationSource.FromVisual(box);
+                    if (src != null)
+                    {
+                        MainWindow.FindEscapeKoreanProbe = delegate { return true; };
+                        var imeEnter = new KeyEventArgs(Keyboard.PrimaryDevice, src, 0, Key.ImeProcessed) { RoutedEvent = UIElement.PreviewKeyDownEvent };
+                        typeof(KeyEventArgs).GetField("_realKey", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(imeEnter, Key.Enter);
+                        box.RaiseEvent(imeEnter);
+                        var imeDown = new KeyEventArgs(Keyboard.PrimaryDevice, src, 0, Key.ImeProcessed) { RoutedEvent = UIElement.PreviewKeyDownEvent };
+                        typeof(KeyEventArgs).GetField("_realKey", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(imeDown, Key.Down);
+                        box.RaiseEvent(imeDown);
+                        bool enterDownUnhandled = !imeEnter.Handled && !imeDown.Handled && (bool)Field(window, type, "folderSearchOpen");
+                        MainWindow.FindEscapeKoreanProbe = delegate { return false; };
+                        var nonKoEsc = new KeyEventArgs(Keyboard.PrimaryDevice, src, 0, Key.ImeProcessed) { RoutedEvent = UIElement.PreviewKeyDownEvent };
+                        typeof(KeyEventArgs).GetField("_realKey", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(nonKoEsc, Key.Escape);
+                        box.RaiseEvent(nonKoEsc);
+                        bool nonKoKept = !nonKoEsc.Handled && (bool)Field(window, type, "folderSearchOpen");
+                        MainWindow.FindEscapeKoreanProbe = delegate { return true; };
+                        var koEsc = new KeyEventArgs(Keyboard.PrimaryDevice, src, 0, Key.ImeProcessed) { RoutedEvent = UIElement.PreviewKeyDownEvent };
+                        typeof(KeyEventArgs).GetField("_realKey", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(koEsc, Key.Escape);
+                        box.RaiseEvent(koEsc);
+                        bool koClosed = koEsc.Handled && !(bool)Field(window, type, "folderSearchOpen");
+                        Check(
+                            enterDownUnhandled && nonKoKept && koClosed,
+                            "Sidebar search Korean IME handles ImeProcessed(Escape) only and leaves Enter/Down and non-Korean Escape to IME [ed=" + enterDownUnhandled + ", nonKo=" + nonKoKept + ", ko=" + koClosed + "]",
+                            lines,
+                            failures);
+                    }
+                }
+                finally
+                {
+                    MainWindow.FindEscapeKoreanProbe = prevKorean;
+                }
+            }
+            finally
+            {
+                DiscardWindow(window);
+            }
+        }
+
+        static string NameSet(FolderSearchResult result)
+        {
+            List<string> names = new List<string>();
+            for (int i = 0; i < result.Hits.Count; i++)
+            {
+                names.Add(result.Hits[i].Name);
+            }
+            names.Sort(StringComparer.OrdinalIgnoreCase);
+            return String.Join("|", names.ToArray());
+        }
+
+        static void VerifyFolderSearchScanner(string ssRoot, string noMatchRoot, List<string> lines, List<string> failures)
+        {
+            Check(
+                FolderTree.FolderSearchResultStep == 2000 && FolderTree.FolderSearchVisitStep == 10000 && FolderTree.FolderSearchMaxDepth == 12 &&
+                FolderTree.FolderSearchResultCeiling == 20000 && FolderTree.FolderSearchVisitCeiling == 100000,
+                "Folder search step caps are 2000 results / 10000 visited / depth 12 with 20000 / 100000 ceilings",
+                lines,
+                failures);
+
+            CancellationToken none = CancellationToken.None;
+            FolderSearchResult full = FolderTree.Search(ssRoot, "alpha", 100, 1000, 12, none);
+            string[] expected = new string[] { "alpha-d1.md", "alpha-d2.md", "alpha-d3.md", "alpha-note.md", "Alpha.txt" };
+            Check(
+                full.Hits.Count == 5 && NameSet(full) == String.Join("|", expected) && !full.ResultCapped && !full.VisitCapped && !full.DepthLimited,
+                "Folder search matches only IsShownFile names (not .png, hidden folders or file contents) [names=" + NameSet(full) + "]",
+                lines,
+                failures);
+            Check(
+                full.Visited == 11,
+                "Folder search counts every visited entry before filtering [visited=" + full.Visited.ToString(CultureInfo.InvariantCulture) + "]",
+                lines,
+                failures);
+
+            FolderSearchResult depthOne = FolderTree.Search(ssRoot, "alpha", 100, 1000, 1, none);
+            Check(
+                depthOne.Hits.Count == 3 && depthOne.DepthLimited && NameSet(depthOne).IndexOf("alpha-d2.md", StringComparison.Ordinal) < 0,
+                "Folder search stops descending below the depth cap [hits=" + NameSet(depthOne) + ", depthLimited=" + depthOne.DepthLimited.ToString() + "]",
+                lines,
+                failures);
+
+            FolderSearchResult visitCapped = FolderTree.Search(noMatchRoot, "zzz", 100, 3, 12, none);
+            Check(
+                visitCapped.VisitCapped && visitCapped.Visited == 3 && visitCapped.Hits.Count == 0,
+                "Folder search visited cap counts non-matching entries [visited=" + visitCapped.Visited.ToString(CultureInfo.InvariantCulture) + ", capped=" + visitCapped.VisitCapped.ToString() + "]",
+                lines,
+                failures);
+            FolderSearchResult visitExact = FolderTree.Search(noMatchRoot, "zzz", 100, 6, 12, none);
+            Check(
+                !visitExact.VisitCapped && visitExact.Visited == 6,
+                "Folder search does not report a visited cap when every entry fits [visited=" + visitExact.Visited.ToString(CultureInfo.InvariantCulture) + "]",
+                lines,
+                failures);
+
+            FolderSearchResult resultCapped = FolderTree.Search(ssRoot, "alpha", 2, 1000, 12, none);
+            FolderSearchResult resultExact = FolderTree.Search(ssRoot, "alpha", 5, 1000, 12, none);
+            Check(
+                resultCapped.ResultCapped && resultCapped.Hits.Count == 2 && !resultExact.ResultCapped && resultExact.Hits.Count == 5,
+                "Folder search result cap triggers only when more matches remain [capped=" + resultCapped.Hits.Count.ToString(CultureInfo.InvariantCulture) + ", exact=" + resultExact.Hits.Count.ToString(CultureInfo.InvariantCulture) + "]",
+                lines,
+                failures);
+
+            CancellationTokenSource cancelled = new CancellationTokenSource();
+            cancelled.Cancel();
+            FolderSearchResult canceledResult = FolderTree.Search(ssRoot, "alpha", 100, 1000, 12, cancelled.Token);
+            Check(canceledResult.Canceled && canceledResult.Hits.Count == 0, "Folder search honors a cancelled token", lines, failures);
+
+            FolderTree.SearchGate.Wait();
+            try
+            {
+                CancellationTokenSource waiting = new CancellationTokenSource();
+                System.Threading.Tasks.Task<FolderSearchResult> queued = FolderTree.SearchAsync(ssRoot, "alpha", 100, 1000, 12, waiting.Token);
+                bool blocked = !queued.IsCompleted;
+                waiting.Cancel();
+                bool abandoned = PumpUntil(delegate { return queued.IsCompleted; }, 2000);
+                Check(
+                    blocked && abandoned && queued.IsCanceled,
+                    "Folder search gate keeps a second scan queued and drops it when cancelled [blocked=" + blocked.ToString() + ", completed=" + abandoned.ToString() + ", canceled=" + queued.IsCanceled.ToString() + "]",
+                    lines,
+                    failures);
+            }
+            finally
+            {
+                FolderTree.SearchGate.Release();
+            }
+            Check(FolderTree.SearchGate.CurrentCount == 1, "Folder search gate is released after a cancelled waiter", lines, failures);
+        }
+
+        static void RaiseKey(UIElement target, Key key)
+        {
+            PresentationSource presentation = PresentationSource.FromVisual(target);
+            KeyEventArgs args = new KeyEventArgs(Keyboard.PrimaryDevice, presentation, 0, key);
+            args.RoutedEvent = UIElement.PreviewKeyDownEvent;
+            target.RaiseEvent(args);
+            Pump();
+        }
+
+        static T FindDescendant<T>(DependencyObject root) where T : DependencyObject
+        {
+            if (root == null)
+            {
+                return null;
+            }
+            int count = VisualTreeHelper.GetChildrenCount(root);
+            for (int i = 0; i < count; i++)
+            {
+                DependencyObject child = VisualTreeHelper.GetChild(root, i);
+                T match = child as T;
+                if (match != null)
+                {
+                    return match;
+                }
+                T nested = FindDescendant<T>(child);
+                if (nested != null)
+                {
+                    return nested;
+                }
+            }
+            return null;
+        }
+
+        static bool WaitFolderSearch(MainWindow window, string query, Func<FolderSearchResult, bool> accept)
+        {
+            return PumpUntil(delegate
+            {
+                FolderSearchResult result = (FolderSearchResult)Field(window, typeof(MainWindow), "folderSearchResult");
+                return result != null && result.Query == query && accept(result);
+            }, 5000);
+        }
+
+        static void VerifyFolderSearchWindow(string ssRoot, string otherRoot, List<string> lines, List<string> failures)
+        {
+            MainWindow window = OpenOffscreenWindow();
+            try
+            {
+                Type type = typeof(MainWindow);
+                SetField(window, type, "folderManual", true);
+                SetField(window, type, "folderSearchResultStep", 2);
+                Call(window, type, "ResetFolderSearchLimits");
+                Call(window, type, "SetOutlinePanel", true);
+                Call(window, type, "ShowOutlineTab", true);
+                Call(window, type, "SetFolderRoot", ssRoot, false);
+                TreeView folderTree = (TreeView)Field(window, type, "folderTree");
+                bool rootLoaded = PumpUntil(delegate
+                {
+                    return String.Equals((string)Field(window, type, "folderRootPath"), ssRoot, StringComparison.OrdinalIgnoreCase) &&
+                        folderTree.Items.Count == 4 && (folderTree.Items[0] as TreeViewItem) != null && ((TreeViewItem)folderTree.Items[0]).Tag is FolderTreeEntry;
+                }, 4000);
+                Check(rootLoaded, "Sidebar search fixture root loaded into the file tree [items=" + folderTree.Items.Count.ToString(CultureInfo.InvariantCulture) + "]", lines, failures);
+
+                Call(window, type, "SetSidebarSearchOpen", true);
+                TextBox box = (TextBox)Field(window, type, "sidebarSearchBox");
+                Button searchButton = (Button)Field(window, type, "sidebarSearchButton");
+                Check(
+                    (bool)Field(window, type, "folderSearchOpen") && !(bool)Field(window, type, "outlineSearchOpen") && Object.Equals(searchButton.Tag, "Active"),
+                    "Opening search on the files tab leaves the outline tab search closed and marks the toggle active",
+                    lines,
+                    failures);
+
+                box.Text = "alpha";
+                bool capped = WaitFolderSearch(window, "alpha", delegate(FolderSearchResult r) { return r.Hits.Count == 2 && r.ResultCapped; });
+                ListBox list = (ListBox)Field(window, type, "folderSearchList");
+                Grid host = (Grid)Field(window, type, "folderSearchHost");
+                list.UpdateLayout();
+                Pump();
+                Check(
+                    capped && host.Visibility == Visibility.Visible && list.Items.Count == 2,
+                    "Debounced file name search publishes the first capped page into the result list [capped=" + capped.ToString() + ", items=" + list.Items.Count.ToString(CultureInfo.InvariantCulture) + "]",
+                    lines,
+                    failures);
+                Check(
+                    VirtualizingStackPanel.GetIsVirtualizing(list) && VirtualizingStackPanel.GetVirtualizationMode(list) == VirtualizationMode.Recycling &&
+                    FindDescendant<VirtualizingStackPanel>(list) != null,
+                    "File search results use a recycling virtualized ListBox",
+                    lines,
+                    failures);
+
+                Border notice = (Border)Field(window, type, "folderSearchNotice");
+                Button more = (Button)Field(window, type, "folderSearchMoreButton");
+                Check(
+                    notice.Visibility == Visibility.Visible && more.Visibility == Visibility.Visible && more.IsEnabled && Object.Equals(more.Content, "더보기") &&
+                    (string)Field(window, type, "folderSearchStatus") == "2건",
+                    "Capped file search shows the notice, the 더보기 button and the count [content=" + Convert.ToString(more.Content, CultureInfo.InvariantCulture) + ", status=" + (string)Field(window, type, "folderSearchStatus") + "]",
+                    lines,
+                    failures);
+                Check(list.ContextMenu != null && list.ContextMenu.Items.Count == 2 && folderTree.ContextMenu != null, "File search results keep a reveal/copy-path context menu next to the tree menu", lines, failures);
+
+                more.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                bool secondPage = WaitFolderSearch(window, "alpha", delegate(FolderSearchResult r) { return r.ResultLimit == 4 && r.Hits.Count == 4 && r.ResultCapped; });
+                Check(secondPage, "더보기 raises the result limit by one step and re-runs the same query", lines, failures);
+                more.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                bool lastPage = WaitFolderSearch(window, "alpha", delegate(FolderSearchResult r) { return r.ResultLimit == 6 && r.Hits.Count == 5 && !r.ResultCapped; });
+                Check(
+                    lastPage && notice.Visibility == Visibility.Collapsed && (string)Field(window, type, "folderSearchStatus") == "5건",
+                    "더보기 reaches the full result set and hides the cap notice",
+                    lines,
+                    failures);
+
+                Call(window, type, "ShowOutlineTab", false);
+                Border slot = (Border)Field(window, type, "sidebarSearchSlot");
+                Check(
+                    Field(window, type, "folderSearchResult") == null && host.Visibility == Visibility.Collapsed &&
+                    (string)Field(window, type, "folderSearchQuery") == "alpha" && !(bool)Field(window, type, "outlineSearchOpen") &&
+                    slot.Visibility == Visibility.Collapsed,
+                    "Switching to the outline tab invalidates file search but keeps its query and shows the outline tab's own empty search state",
+                    lines,
+                    failures);
+                Call(window, type, "SetSidebarSearchOpen", true);
+                box.Text = "zz";
+                Check(
+                    (string)Field(window, type, "outlineSearchQuery") == "zz" && (string)Field(window, type, "folderSearchQuery") == "alpha" && (bool)Field(window, type, "folderSearchOpen"),
+                    "Outline and file searches keep separate query and open state",
+                    lines,
+                    failures);
+                Call(window, type, "ShowOutlineTab", true);
+                bool restored = WaitFolderSearch(window, "alpha", delegate(FolderSearchResult r) { return r.Hits.Count == 2; });
+                Check(
+                    restored && box.Text == "alpha" && (string)Field(window, type, "outlineSearchQuery") == "zz",
+                    "Returning to the files tab restores its query in the shared slot and re-runs the search [restored=" + restored.ToString() + ", text=" + box.Text + "]",
+                    lines,
+                    failures);
+
+                int generationBefore = (int)Field(window, type, "folderSearchGeneration");
+                Call(window, type, "SetFolderRoot", otherRoot, false);
+                bool otherRootHits = WaitFolderSearch(window, "alpha", delegate(FolderSearchResult r)
+                {
+                    return String.Equals(r.Root, otherRoot, StringComparison.OrdinalIgnoreCase) && r.Hits.Count == 1 && r.Hits[0].Name == "alpha-other.md";
+                });
+                Check(
+                    otherRootHits && (int)Field(window, type, "folderSearchGeneration") > generationBefore,
+                    "Changing the folder root invalidates the old search generation and searches the new root",
+                    lines,
+                    failures);
+
+                Call(window, type, "InvalidateFolderSearch");
+                Call(window, type, "StartFolderSearch");
+                bool running = (bool)Field(window, type, "folderSearchRunning");
+                Call(window, type, "CancelFolderSearchRun");
+                PumpUntil(delegate { return false; }, 600);
+                Check(
+                    running && Field(window, type, "folderSearchResult") == null && !(bool)Field(window, type, "folderSearchRunning"),
+                    "A search cancelled before it finishes never publishes a stale result [running=" + running.ToString() + "]",
+                    lines,
+                    failures);
+
+                RaiseKey(box, Key.Escape);
+                Check(
+                    !(bool)Field(window, type, "folderSearchOpen") && (string)Field(window, type, "folderSearchQuery") == "" &&
+                    host.Visibility == Visibility.Collapsed && Field(window, type, "folderSearchResult") == null && slot.Visibility == Visibility.Collapsed,
+                    "Esc in the search box clears the query and closes that tab's search",
+                    lines,
+                    failures);
+
+                Call(window, type, "SetSidebarSearchOpen", true);
+                Call(window, type, "ToggleTextModeNow");
+                Pump();
+                Button outlineTabButton = (Button)Field(window, type, "outlineTabButton");
+                Check(
+                    (bool)Field(window, type, "outlineFilesTab") && outlineTabButton.Visibility == Visibility.Collapsed &&
+                    searchButton.Visibility == Visibility.Visible && searchButton.IsEnabled && (bool)Field(window, type, "folderSearchOpen"),
+                    "TXT mode still forces the files tab while the search toggle stays available",
+                    lines,
+                    failures);
+                Call(window, type, "ToggleTextModeNow");
+                Pump();
+                Check(outlineTabButton.Visibility == Visibility.Visible, "Leaving TXT mode restores the outline tab next to the search toggle", lines, failures);
+            }
+            finally
+            {
+                DiscardWindow(window);
+            }
+        }
+
+        static bool FoldFirstOutlineRoot(TreeView outline)
+        {
+            if (outline.Items.Count == 0)
+            {
+                return false;
+            }
+            object first = outline.Items[0];
+            TreeViewItem item = first as TreeViewItem;
+            if (item != null)
+            {
+                item.IsExpanded = false;
+                return true;
+            }
+            PropertyInfo expanded = first.GetType().GetProperty("Expanded", AnyFlags());
+            if (expanded == null)
+            {
+                return false;
+            }
+            expanded.SetValue(first, false, null);
+            return true;
+        }
+
+        static void AppendFilterSignature(List<MainWindow.OutlineFilterRow> rows, StringBuilder builder)
+        {
+            for (int i = 0; i < rows.Count; i++)
+            {
+                builder.Append(rows[i].Matched ? "*" : "").Append(rows[i].Title).Append('[');
+                AppendFilterSignature(rows[i].Children, builder);
+                builder.Append(']');
+            }
+        }
+
+        static string VerifyOutlineSearch(string label, bool large, List<string> lines, List<string> failures)
+        {
+            StringBuilder text = new StringBuilder("# Guide\n\n## Alpha Setup\n\n### Deep alpha detail\n\n## Beta\n\n");
+            if (large)
+            {
+                for (int i = 0; i < 2100; i++)
+                {
+                    text.Append("body line\n");
+                }
+            }
+            string signature = "";
+            MainWindow window = OpenOffscreenWindow();
+            try
+            {
+                Type type = typeof(MainWindow);
+                window.SetText(text.ToString());
+                Call(window, type, "SetOutlinePanel", true);
+                Call(window, type, "ShowOutlineTab", false);
+                Call(window, type, "RefreshOutline");
+                SourceEditor source = (SourceEditor)Field(window, type, "source");
+                bool published = PumpUntil(delegate
+                {
+                    return Field(window, type, "publishedOutlineNodes") != null && Object.ReferenceEquals(Field(window, type, "publishedOutlineDocument"), source.Document);
+                }, 6000);
+                Check(published, "Outline model is published for the " + label + " document", lines, failures);
+                if (!published)
+                {
+                    return signature;
+                }
+
+                TreeView outline = (TreeView)Field(window, type, "outline");
+                bool folded = FoldFirstOutlineRoot(outline);
+                int foldedBefore = ((MainWindow.OutlineState)Call(window, type, "CaptureOutlineState")).Folded.Count;
+                Check(folded && foldedBefore == 1, "[" + label + "] outline fold state captured before searching [folded=" + foldedBefore.ToString(CultureInfo.InvariantCulture) + "]", lines, failures);
+
+                Call(window, type, "SetSidebarSearchOpen", true);
+                TextBox box = (TextBox)Field(window, type, "sidebarSearchBox");
+                box.Text = "alpha";
+                Pump();
+                List<MainWindow.OutlineFilterRow> rows = (List<MainWindow.OutlineFilterRow>)Field(window, type, "outlineFilterRows");
+                StringBuilder shape = new StringBuilder();
+                if (rows != null)
+                {
+                    AppendFilterSignature(rows, shape);
+                }
+                signature = shape.ToString();
+                Check(
+                    signature == "Guide[*Alpha Setup[*Deep alpha detail[]]]" && (string)Field(window, type, "outlineSearchStatus") == "2건",
+                    "[" + label + "] outline search keeps the ancestor chain and counts matches [shape=" + signature + "]",
+                    lines,
+                    failures);
+
+                Grid filterHost = (Grid)Field(window, type, "outlineFilterHost");
+                Check(
+                    filterHost.Visibility == Visibility.Visible && !outline.IsEnabled && Field(window, type, "outlineFilterTree") != null,
+                    "[" + label + "] filtered rows are shown in the overlay while the real outline stays untouched",
+                    lines,
+                    failures);
+
+                MarkdownLivePreview.TocData toc = Field(window, type, "tocData") as MarkdownLivePreview.TocData;
+                Check(
+                    toc != null && toc.Entries.Length == 4,
+                    "[" + label + "] [TOC] still receives the full unfiltered heading list [entries=" + (toc == null ? -1 : toc.Entries.Length).ToString(CultureInfo.InvariantCulture) + "]",
+                    lines,
+                    failures);
+                Check(
+                    ((MainWindow.OutlineState)Call(window, type, "CaptureOutlineState")).Folded.Count == foldedBefore,
+                    "[" + label + "] filtering does not rewrite the saved outline expansion state",
+                    lines,
+                    failures);
+
+                Call(window, type, "JumpFirstOutlineMatch");
+                int headingLineOffset = source.Document.Text.IndexOf("## Alpha Setup", StringComparison.Ordinal);
+                int headingTextOffset = source.Document.Text.IndexOf("Alpha Setup", StringComparison.Ordinal);
+                Check(
+                    source.CaretIndex == headingLineOffset || source.CaretIndex == headingTextOffset,
+                    "[" + label + "] Enter jumps to the first matching heading [caret=" + source.CaretIndex.ToString(CultureInfo.InvariantCulture) + ", expected=" + headingLineOffset.ToString(CultureInfo.InvariantCulture) + " or " + headingTextOffset.ToString(CultureInfo.InvariantCulture) + "]",
+                    lines,
+                    failures);
+
+                box.Text = "zzzz";
+                Pump();
+                TextBlock empty = (TextBlock)Field(window, type, "outlineFilterEmpty");
+                Check(
+                    empty.Visibility == Visibility.Visible && (string)Field(window, type, "outlineSearchStatus") == "0건",
+                    "[" + label + "] outline search shows the empty state for zero matches",
+                    lines,
+                    failures);
+
+                box.Text = "";
+                Pump();
+                Check(
+                    filterHost.Visibility == Visibility.Collapsed && outline.IsEnabled && (bool)Field(window, type, "outlineSearchOpen") &&
+                    ((MainWindow.OutlineState)Call(window, type, "CaptureOutlineState")).Folded.Count == foldedBefore,
+                    "[" + label + "] clearing the query restores the full outline with its real expansion state",
+                    lines,
+                    failures);
+
+                box.Text = "alpha";
+                Pump();
+                RaiseKey(box, Key.Escape);
+                Check(
+                    !(bool)Field(window, type, "outlineSearchOpen") && (string)Field(window, type, "outlineSearchQuery") == "" && filterHost.Visibility == Visibility.Collapsed && outline.IsEnabled,
+                    "[" + label + "] Esc closes the outline search and clears its query",
+                    lines,
+                    failures);
+            }
+            finally
+            {
+                DiscardWindow(window);
+            }
+            return signature;
         }
 
         static void VerifyDocumentActivation(string tempRoot, List<string> lines, List<string> failures)

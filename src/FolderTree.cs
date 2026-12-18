@@ -2,9 +2,11 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Data;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
@@ -54,6 +56,227 @@ public partial class MainWindow {
         folderPanel.SetResourceReference(Border.BackgroundProperty,"Ribbon");
         outlineBody.Children.Add(folderPanel);
     }
+    Grid folderSearchHost;
+    ListBox folderSearchList;
+    TextBlock folderSearchEmpty,folderSearchNoticeText;
+    Border folderSearchNotice;
+    Button folderSearchMoreButton;
+    MenuItem folderSearchRevealMenu,folderSearchCopyMenu;
+    System.Windows.Threading.DispatcherTimer folderSearchTimer;
+    CancellationTokenSource folderSearchCancellation;
+    FolderSearchResult folderSearchResult;
+    bool folderSearchRunning,folderSearchCacheUsed;
+    int folderSearchGeneration,folderSearchResultStep=FolderTree.FolderSearchResultStep,folderSearchVisitStep=FolderTree.FolderSearchVisitStep,folderSearchResultLimit=FolderTree.FolderSearchResultStep,folderSearchVisitLimit=FolderTree.FolderSearchVisitStep;
+    const string FolderSearchMoreText="더보기";
+    bool FolderSearchWanted(){return !readingImmersion&&outlinePanelOpen&&outline.Visibility==Visibility.Visible&&outlineFilesTab&&folderSearchOpen&&folderSearchQuery.Length>0;}
+    FolderSearchResult CurrentFolderSearchResult(){
+        var result=folderSearchResult;
+        return result!=null&&result.Query==folderSearchQuery&&SameFolderPath(result.Root,folderRootPath)?result:null;
+    }
+    void RefreshFolderSearchAfterNewFile(string fullPath){
+        if(String.IsNullOrEmpty(fullPath)||!FolderTree.IsShownFile(System.IO.Path.GetFileName(fullPath)))return;
+        bool alreadyIndexed;
+        FolderTree.InvalidateSearchCacheForNewFile(fullPath,out alreadyIndexed);
+        if(alreadyIndexed||Application.Current==null)return;
+        foreach(Window candidate in Application.Current.Windows){
+            var editor=candidate as MainWindow;
+            if(editor!=null)editor.RestartFolderSearchForNewFile(fullPath);
+        }
+    }
+    void RestartFolderSearchForNewFile(string fullPath){
+        if(fileOpenClosed||!FolderSearchWanted()||!FolderTree.PathUnderFolder(fullPath,folderRootPath))return;
+        CancelFolderSearchRun();StartFolderSearch();
+    }
+    void ResetFolderSearchLimits(){folderSearchResultLimit=folderSearchResultStep;folderSearchVisitLimit=folderSearchVisitStep;}
+    void CancelFolderSearchRun(){
+        folderSearchGeneration++;folderSearchRunning=false;
+        if(folderSearchTimer!=null)folderSearchTimer.Stop();
+        var cancellation=folderSearchCancellation;folderSearchCancellation=null;
+        if(cancellation!=null)cancellation.Cancel();
+    }
+    void ClearFolderSearchResult(){
+        folderSearchResult=null;
+        if(folderSearchList!=null)folderSearchList.ItemsSource=null;
+        UpdateFolderSearchView();
+    }
+    void InvalidateFolderSearch(){
+        bool active=folderSearchCacheUsed||folderSearchResult!=null||folderSearchRunning||folderSearchTimer!=null&&folderSearchTimer.IsEnabled;
+        folderSearchCacheUsed=false;
+        CancelFolderSearchRun();ResetFolderSearchLimits();ClearFolderSearchResult();
+        if(active)FolderTree.ClearSearchCache();
+    }
+    void SetFolderSearchQuery(string query){
+        folderSearchQuery=query??String.Empty;
+        CancelFolderSearchRun();ResetFolderSearchLimits();
+        if(folderSearchQuery.Length==0)ClearFolderSearchResult();
+        SyncFolderSearch();
+    }
+    void SyncFolderSearch(){
+        if(!FolderSearchWanted()){InvalidateFolderSearch();return;}
+        EnsureFolderSearchHost();
+        UpdateFolderSearchView();
+        if(CurrentFolderSearchResult()==null&&!folderSearchRunning&&!String.IsNullOrEmpty(folderRootPath)&&(folderSearchTimer==null||!folderSearchTimer.IsEnabled))ScheduleFolderSearch();
+    }
+    void ScheduleFolderSearch(){
+        if(folderSearchTimer==null){
+            folderSearchTimer=new System.Windows.Threading.DispatcherTimer(System.Windows.Threading.DispatcherPriority.Background,Dispatcher){Interval=TimeSpan.FromMilliseconds(180)};
+            folderSearchTimer.Tick+=delegate{folderSearchTimer.Stop();StartFolderSearch();};
+        }
+        folderSearchTimer.Stop();folderSearchTimer.Start();
+    }
+    void StartFolderSearch(){
+        string root=folderRootPath,query=folderSearchQuery;
+        if(fileOpenClosed||String.IsNullOrEmpty(root)||query.Length==0||!FolderSearchWanted())return;
+        var previous=folderSearchCancellation;if(previous!=null)previous.Cancel();
+        var cancellation=new CancellationTokenSource();folderSearchCancellation=cancellation;
+        int generation=++folderSearchGeneration;
+        folderSearchRunning=true;folderSearchCacheUsed=true;UpdateFolderSearchView();
+        RunFolderSearch(generation,cancellation,root,query,folderSearchResultLimit,folderSearchVisitLimit);
+    }
+    async void RunFolderSearch(int generation,CancellationTokenSource cancellation,string root,string query,int resultLimit,int visitLimit){
+        FolderSearchResult result=null;
+        try{result=await FolderTree.SearchAsync(root,query,resultLimit,visitLimit,FolderTree.FolderSearchMaxDepth,cancellation.Token);}
+        catch(OperationCanceledException){}
+        catch(Exception){result=new FolderSearchResult {Root=root,Query=query,ResultLimit=resultLimit,VisitLimit=visitLimit,Incomplete=true};}
+        finally{if(folderSearchCancellation==cancellation)folderSearchCancellation=null;cancellation.Dispose();}
+        if(result==null||result.Canceled||generation!=folderSearchGeneration||fileOpenClosed)return;
+        if(!FolderSearchWanted()){folderSearchRunning=false;return;}
+        ApplyFolderRowsSafely(root,delegate{ApplyFolderSearchResult(result);});
+    }
+    void ApplyFolderSearchResult(FolderSearchResult result){
+        EnsureFolderSearchHost();
+        folderSearchRunning=false;folderSearchResult=result;
+        string rootName=FolderTree.DisplayName(result.Root);
+        foreach(var hit in result.Hits){
+            hit.Subtitle=hit.Folder.Length==0?rootName:hit.Folder;hit.Query=result.Query;
+            hit.Icon=FolderTree.IconGeometry(FolderTree.IsMarkdown(hit.Name)?FolderTreeIcon.Markdown:FolderTreeIcon.Text);
+        }
+        bool hadFocus=folderSearchList.IsKeyboardFocusWithin;
+        folderSearchList.ItemsSource=result.Hits;
+        UpdateFolderSearchView();
+        if(hadFocus){
+            if(result.Hits.Count>0)FocusSidebarSearchList(folderSearchList,folderSearchHost);
+            else FocusSidebarSearchBox();
+        }
+    }
+    void FolderSearchMore(){
+        if(CurrentFolderSearchResult()==null||folderSearchRunning)return;
+        folderSearchResultLimit=Math.Min(folderSearchResultLimit+folderSearchResultStep,FolderTree.FolderSearchResultCeiling);
+        folderSearchVisitLimit=Math.Min(folderSearchVisitLimit+folderSearchVisitStep,FolderTree.FolderSearchVisitCeiling);
+        if(folderSearchTimer!=null)folderSearchTimer.Stop();
+        StartFolderSearch();
+    }
+    void UpdateFolderSearchView(){
+        bool wanted=FolderSearchWanted();
+        if(folderPanel!=null)folderPanel.IsEnabled=!wanted||folderSearchHost==null;
+        if(folderSearchHost==null){SetSidebarSearchStatus(true,String.Empty);return;}
+        folderSearchHost.Visibility=wanted?Visibility.Visible:Visibility.Collapsed;
+        var result=wanted?CurrentFolderSearchResult():null;
+        if(wanted){
+            if(folderSearchList.FontFamily.Source!=family)folderSearchList.FontFamily=new FontFamily(family);
+            folderSearchList.FontSize=FolderTree.RowFontSize(fontSize);
+        }
+        folderSearchEmpty.Visibility=result!=null&&result.Hits.Count==0&&!result.Incomplete?Visibility.Visible:Visibility.Collapsed;
+        string notice=null;bool more=false;
+        if(result!=null){
+            if(result.ResultCapped){notice=String.Format(T("상위 {0}개 결과만 표시 중"),result.Hits.Count);more=result.ResultLimit<FolderTree.FolderSearchResultCeiling;}
+            else if(result.VisitCapped){notice=T("검색 범위 상한에 도달해 일부 결과만 표시 중");more=result.VisitLimit<FolderTree.FolderSearchVisitCeiling;}
+            else if(result.DepthLimited||result.Incomplete)notice=T("검색 범위 상한에 도달해 일부 결과만 표시 중");
+        }
+        folderSearchNotice.Visibility=notice==null?Visibility.Collapsed:Visibility.Visible;
+        if(notice!=null){folderSearchNoticeText.Text=notice;folderSearchMoreButton.Visibility=more?Visibility.Visible:Visibility.Collapsed;folderSearchMoreButton.IsEnabled=!folderSearchRunning;}
+        SetSidebarSearchStatus(true,result==null?String.Empty:String.Format(T("{0}건"),result.Hits.Count));
+    }
+    void EnsureFolderSearchHost(){
+        if(folderSearchHost!=null)return;
+        var list=new ListBox {BorderThickness=new Thickness(0),Padding=new Thickness(5,4,5,4),HorizontalContentAlignment=HorizontalAlignment.Stretch};
+        list.SetResourceReference(Control.BackgroundProperty,"Ribbon");list.SetResourceReference(Control.ForegroundProperty,"Ink");
+        ScrollViewer.SetHorizontalScrollBarVisibility(list,ScrollBarVisibility.Disabled);
+        VirtualizingStackPanel.SetIsVirtualizing(list,true);VirtualizingStackPanel.SetVirtualizationMode(list,VirtualizationMode.Recycling);ScrollViewer.SetCanContentScroll(list,true);
+        list.ItemTemplate=FolderSearchItemTemplate();list.ItemContainerStyle=FolderSearchItemStyle();
+        list.PreviewMouseLeftButtonDown+=delegate(object sender,MouseButtonEventArgs args){
+            if(args.ChangedButton!=System.Windows.Input.MouseButton.Left)return;
+            var item=FolderSearchRowUnder(args.OriginalSource as DependencyObject);
+            var hit=item==null?null:item.DataContext as FolderSearchHit;
+            if(hit==null)return;
+            args.Handled=true;
+            if(args.ClickCount>1)return;
+            item.IsSelected=true;LoadFile(hit.FullPath);
+        };
+        list.PreviewMouseRightButtonDown+=delegate(object sender,MouseButtonEventArgs args){
+            var item=FolderSearchRowUnder(args.OriginalSource as DependencyObject);
+            if(item!=null)item.IsSelected=true;
+        };
+        list.PreviewKeyDown+=delegate(object sender,KeyEventArgs args){
+            if(args.Key==Key.Escape){args.Handled=true;CloseSidebarSearch();return;}
+            var hit=list.SelectedItem as FolderSearchHit;
+            if(args.Key==Key.Enter&&hit!=null){args.Handled=true;LoadFile(hit.FullPath);}
+            else if(args.Key==Key.Up&&list.SelectedIndex<=0){args.Handled=true;FocusSidebarSearchBox();}
+        };
+        var menu=new ContextMenu();
+        folderSearchRevealMenu=new MenuItem {Header=T("탐색기에서 보기")};folderSearchRevealMenu.Click+=delegate{FolderTreeReveal(folderMenuPath);};menu.Items.Add(folderSearchRevealMenu);
+        folderSearchCopyMenu=new MenuItem {Header=T("경로 복사")};folderSearchCopyMenu.Click+=delegate{FolderTreeCopyPath(folderMenuPath);};menu.Items.Add(folderSearchCopyMenu);
+        menu.Opened+=delegate{folderSearchRevealMenu.Header=T("탐색기에서 보기");folderSearchCopyMenu.Header=T("경로 복사");};
+        list.ContextMenu=menu;
+        list.ContextMenuOpening+=delegate(object sender,ContextMenuEventArgs args){
+            var item=FolderSearchRowUnder(args.OriginalSource as DependencyObject);
+            if(item==null&&args.CursorLeft==-1&&args.CursorTop==-1&&list.SelectedItem!=null)item=list.ItemContainerGenerator.ContainerFromItem(list.SelectedItem) as ListBoxItem;
+            var hit=item==null?null:item.DataContext as FolderSearchHit;
+            if(hit==null){args.Handled=true;return;}
+            folderMenuPath=hit.FullPath;ApplyMenuSkin(menu);menu.FontFamily=FontFamily;
+        };
+        folderSearchEmpty=new TextBlock {Text=T("일치하는 항목이 없습니다"),TextWrapping=TextWrapping.Wrap,TextAlignment=TextAlignment.Center,Margin=new Thickness(12,16,12,0),VerticalAlignment=VerticalAlignment.Top,Visibility=Visibility.Collapsed,IsHitTestVisible=false};
+        folderSearchEmpty.SetResourceReference(TextBlock.ForegroundProperty,"Muted");
+        folderSearchNoticeText=new FileSystemLabel {FontSize=12,TextWrapping=TextWrapping.Wrap,VerticalAlignment=VerticalAlignment.Center};folderSearchNoticeText.SetResourceReference(TextBlock.ForegroundProperty,"Muted");
+        folderSearchMoreButton=new Button {Content=T(FolderSearchMoreText),Margin=new Thickness(8,0,0,0),MinHeight=22,Focusable=false,Template=FolderTree.TextButtonTemplate(),Visibility=Visibility.Collapsed};
+        folderSearchMoreButton.SetResourceReference(Control.ForegroundProperty,"Ink");folderSearchMoreButton.Click+=delegate{FolderSearchMore();};
+        System.Windows.Automation.AutomationProperties.SetName(folderSearchMoreButton,T(FolderSearchMoreText));
+        var noticeRow=new DockPanel {LastChildFill=true};DockPanel.SetDock(folderSearchMoreButton,Dock.Right);noticeRow.Children.Add(folderSearchMoreButton);noticeRow.Children.Add(folderSearchNoticeText);
+        folderSearchNotice=new Border {Child=noticeRow,Padding=new Thickness(8,6,8,6),BorderThickness=new Thickness(0,1,0,0),Visibility=Visibility.Collapsed};
+        folderSearchNotice.SetResourceReference(Border.BackgroundProperty,"Ribbon");folderSearchNotice.SetResourceReference(Border.BorderBrushProperty,"Line");Grid.SetRow(folderSearchNotice,1);
+        var host=new Grid {Visibility=Visibility.Collapsed};host.SetResourceReference(Panel.BackgroundProperty,"Ribbon");
+        host.RowDefinitions.Add(new RowDefinition {Height=new GridLength(1,GridUnitType.Star)});host.RowDefinitions.Add(new RowDefinition {Height=GridLength.Auto});
+        host.Children.Add(list);host.Children.Add(folderSearchEmpty);host.Children.Add(folderSearchNotice);
+        folderSearchList=list;folderSearchHost=host;outlineBody.Children.Add(host);
+        Closed+=delegate{CancelFolderSearchRun();FolderTree.ClearSearchCache();};
+    }
+    static DataTemplate folderSearchItemTemplate;
+    static DataTemplate FolderSearchItemTemplate(){
+        if(folderSearchItemTemplate!=null)return folderSearchItemTemplate;
+        var template=new DataTemplate(typeof(FolderSearchHit));
+        var row=new FrameworkElementFactory(typeof(DockPanel));row.SetBinding(FrameworkElement.ToolTipProperty,new Binding("FullPath"));
+        var canvas=new FrameworkElementFactory(typeof(Canvas));canvas.SetValue(FrameworkElement.WidthProperty,14.0);canvas.SetValue(FrameworkElement.HeightProperty,14.0);canvas.SetValue(FrameworkElement.MarginProperty,new Thickness(0,0,7,0));canvas.SetValue(FrameworkElement.VerticalAlignmentProperty,VerticalAlignment.Center);canvas.SetValue(DockPanel.DockProperty,Dock.Left);
+        var shape=new FrameworkElementFactory(typeof(System.Windows.Shapes.Path));shape.SetBinding(System.Windows.Shapes.Path.DataProperty,new Binding("Icon"));shape.SetValue(Shape.StrokeThicknessProperty,1.1);shape.SetValue(Shape.StrokeStartLineCapProperty,PenLineCap.Round);shape.SetValue(Shape.StrokeEndLineCapProperty,PenLineCap.Round);shape.SetValue(Shape.StrokeLineJoinProperty,PenLineJoin.Round);shape.SetResourceReference(Shape.StrokeProperty,"Muted");
+        canvas.AppendChild(shape);
+        var stack=new FrameworkElementFactory(typeof(StackPanel));stack.SetValue(FrameworkElement.VerticalAlignmentProperty,VerticalAlignment.Center);
+        var name=new FrameworkElementFactory(typeof(FileSystemLabel));name.SetBinding(SidebarHighlight.TextProperty,new Binding("Name"));name.SetBinding(SidebarHighlight.QueryProperty,new Binding("Query"));name.SetValue(TextBlock.TextTrimmingProperty,TextTrimming.CharacterEllipsis);name.SetResourceReference(TextBlock.ForegroundProperty,"Ink");
+        var subtitle=new FrameworkElementFactory(typeof(FileSystemLabel));subtitle.SetBinding(TextBlock.TextProperty,new Binding("Subtitle"));subtitle.SetValue(TextBlock.FontSizeProperty,12.0);subtitle.SetValue(TextBlock.TextTrimmingProperty,TextTrimming.CharacterEllipsis);subtitle.SetResourceReference(TextBlock.ForegroundProperty,"Muted");
+        stack.AppendChild(name);stack.AppendChild(subtitle);
+        row.AppendChild(canvas);row.AppendChild(stack);template.VisualTree=row;
+        folderSearchItemTemplate=template;return template;
+    }
+    static Style folderSearchItemStyle;
+    static Style FolderSearchItemStyle(){
+        if(folderSearchItemStyle==null){string xaml=@"<Style xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' TargetType='ListBoxItem'><Setter Property='Padding' Value='6,3'/><Setter Property='Margin' Value='0,1'/><Setter Property='Foreground' Value='{DynamicResource Ink}'/><Setter Property='HorizontalContentAlignment' Value='Stretch'/><Setter Property='Template'><Setter.Value><ControlTemplate TargetType='ListBoxItem'><Border x:Name='Row' Background='Transparent' CornerRadius='4' Padding='{TemplateBinding Padding}'><ContentPresenter/></Border><ControlTemplate.Triggers><Trigger Property='IsMouseOver' Value='True'><Setter TargetName='Row' Property='Background' Value='{DynamicResource Hover}'/></Trigger><Trigger Property='IsSelected' Value='True'><Setter TargetName='Row' Property='Background' Value='{DynamicResource ActiveFill}'/></Trigger></ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter></Style>";folderSearchItemStyle=(Style)System.Windows.Markup.XamlReader.Parse(xaml);}
+        return folderSearchItemStyle;
+    }
+    static ListBoxItem FolderSearchRowUnder(DependencyObject element){
+        while(element!=null){
+            var item=element as ListBoxItem;
+            if(item!=null)return item;
+            if(element is Visual){element=VisualTreeHelper.GetParent(element);continue;}
+            element=LogicalTreeHelper.GetParent(element);
+        }
+        return null;
+    }
+    void OpenFirstFolderSearchHit(){
+        var result=CurrentFolderSearchResult();
+        if(result!=null&&result.Hits.Count>0)LoadFile(result.Hits[0].FullPath);
+    }
+    void FocusFolderSearchList(){
+        if(folderSearchList==null||CurrentFolderSearchResult()==null)return;
+        FocusSidebarSearchList(folderSearchList,folderSearchHost);
+    }
     Button FolderIconButton(FolderTreeIcon kind,string tip,Action action){
         var button=new Button {Content=FolderTree.Icon(kind),Width=22,Height=22,MinWidth=22,MinHeight=22,Padding=new Thickness(0),Margin=new Thickness(2,0,0,0),ToolTip=T(tip)};
         button.Template=FolderTree.IconButtonTemplate();button.Click+=delegate{action();};
@@ -81,7 +304,7 @@ public partial class MainWindow {
         SelectOrRefreshFolderFile();
     }
     void SetFolderRoot(string folder,bool keepExpanded){RebuildFolderRoot(folder,keepExpanded,null);}
-    async void RebuildFolderRoot(string folder,bool keepExpanded,string expandTo,int? followGeneration=null,bool manual=false){
+    async void RebuildFolderRoot(string folder,bool keepExpanded,string expandTo,int? followGeneration=null,bool manual=false,bool autoRefresh=false){
         bool applied=false;
         try{
         if(folderTree==null||String.IsNullOrEmpty(folder)||(!manual&&pendingFolderPick!=0))return;
@@ -97,7 +320,7 @@ public partial class MainWindow {
             if((asynchronous||followGeneration.HasValue)&&(!outlinePanelOpen||!outlineFilesTab))return;
             if(followGeneration.HasValue&&(followGeneration.Value!=folderFollowGeneration||folderManual||!Object.Equals(folderFollowPath,path)))return;
             if(manual)folderManual=true;
-            BeginFolderRootLoad(tree,newButton,full,keepExpanded,expandTo);
+            BeginFolderRootLoad(tree,newButton,full,keepExpanded,expandTo,autoRefresh);
             applied=true;
         }catch(Exception error){ReportFolderFollowUpError("새로 고침",full,error);}
         finally{
@@ -109,10 +332,13 @@ public partial class MainWindow {
         }
         }finally{if(!applied&&followGeneration.HasValue&&followGeneration.Value==folderFollowGeneration)folderFollowPath=null;}
     }
-    void BeginFolderRootLoad(TreeView tree,Button newButton,string full,bool keepExpanded,string expandTo){
+    void BeginFolderRootLoad(TreeView tree,Button newButton,string full,bool keepExpanded,string expandTo,bool autoRefresh){
         folderGeneration++;
-        HashSet<string> previousExpand=keepExpanded&&folderExpandOnLoad!=null&&folderRootPath!=null&&SameFolderPath(full,folderRootPath)?folderExpandOnLoad:null;
+        bool sameRoot=folderRootPath!=null&&SameFolderPath(full,folderRootPath);
+        HashSet<string> previousExpand=keepExpanded&&folderExpandOnLoad!=null&&sameRoot?folderExpandOnLoad:null;
         folderRootPath=full;newButton.IsEnabled=true;
+        if(!(autoRefresh&&sameRoot)){folderSearchCacheUsed=false;FolderTree.ClearSearchCache();CancelFolderSearchRun();ResetFolderSearchLimits();ClearFolderSearchResult();}
+        SyncFolderSearch();
         if(folderName!=null){folderName.Text=FolderTree.DisplayName(full);folderName.ToolTip=full;folderName.FontSize=FolderTree.RowFontSize(fontSize);}
         folderExpandOnLoad=keepExpanded?FolderTree.ExpandedPaths(tree.Items):null;
         if(previousExpand!=null&&folderExpandOnLoad!=null)FolderTree.MergeUnmaterializedExpanded(folderExpandOnLoad,previousExpand,tree.Items);
@@ -263,6 +489,7 @@ public partial class MainWindow {
         if(fileOpenClosed)return;
         bool keepRoot=String.Equals(root,folderRootPath,StringComparison.OrdinalIgnoreCase);
         if(keepRoot)RebuildFolderRoot(root,true,targetDir);
+        RefreshFolderSearchAfterNewFile(full);
         try{
             MainWindow receiver=this;
             if(!openInTabs&&!CanReuseUntouchedBlankTab()){
@@ -305,7 +532,7 @@ public partial class MainWindow {
         string directory;
         try{directory=System.IO.Path.GetDirectoryName(current);}catch(ArgumentException){return;}catch(PathTooLongException){return;}
         if(String.IsNullOrEmpty(directory))return;
-        if(SameFolderPath(directory,folderRootPath)||FindExpandedFolderItem(folderTree.Items,directory)!=null)RebuildFolderRoot(folderRootPath,true,current);
+        if(SameFolderPath(directory,folderRootPath)||FindExpandedFolderItem(folderTree.Items,directory)!=null)RebuildFolderRoot(folderRootPath,true,current,autoRefresh:true);
     }
     void ClearStaleFolderSelection(string current){
         var selected=folderTree.SelectedItem as TreeViewItem;if(selected==null)return;
@@ -397,19 +624,451 @@ internal sealed class FolderTreeReadResult {
     internal bool Capped;
 }
 
+internal sealed class FolderSearchHit {
+    public string Name {get;internal set;}
+    public string FullPath {get;internal set;}
+    public string Subtitle {get;set;}
+    public string Query {get;set;}
+    public Geometry Icon {get;set;}
+    internal string Folder="";
+}
+
+internal sealed class FolderSearchResult {
+    internal string Root="",Query="";
+    internal List<FolderSearchHit> Hits=new List<FolderSearchHit>();
+    internal bool ResultCapped,VisitCapped,DepthLimited,Canceled,Incomplete;
+    internal int ResultLimit,VisitLimit,Visited;
+}
+
+internal sealed class FolderSearchDirectory {
+    internal string FullPath="",FullPathPrefix="",Relative="",RelativePrefix="";
+    internal int Depth;
+    internal static FolderSearchDirectory CreateRoot(string fullRoot){
+        string prefix=fullRoot.Length>0&&(fullRoot[fullRoot.Length-1]=='\\'||fullRoot[fullRoot.Length-1]=='/')?fullRoot:fullRoot+"\\";
+        return new FolderSearchDirectory {FullPath=fullRoot,FullPathPrefix=prefix};
+    }
+    internal static FolderSearchDirectory CreateChild(FolderSearchDirectory parent,string name){
+        string full=parent.FullPathPrefix+name;
+        string relative=parent.RelativePrefix.Length==0?name:parent.RelativePrefix+name;
+        return new FolderSearchDirectory {FullPath=full,FullPathPrefix=full+"\\",Relative=relative,RelativePrefix=relative+"\\",Depth=parent.Depth+1};
+    }
+}
+
+internal struct FolderSearchFileEntry {
+    internal string Name;
+    internal int DirAndFlags;
+    internal int VisitOrder;
+}
+
+internal sealed class FolderSearchCache {
+    internal string FullRoot="";
+    internal int MaxDepth;
+    internal List<FolderSearchDirectory> Dirs;
+    internal List<FolderSearchFileEntry> Files;
+    internal Queue<FolderSearchDirectory> PendingDirs;
+    internal int IndexedVisited;
+    internal int FirstDepthLimitVisitOrd;
+    internal bool ScanComplete;
+    internal bool PartialDirTruncated;
+    internal bool HasMoreBeyondIndexed;
+    internal static FolderSearchCache Create(string cacheKeyRoot,string fullRoot,int maxDepth,int maxVisited){
+        int initialFiles=maxVisited>0&&maxVisited<256?maxVisited:256;
+        var cache=new FolderSearchCache {
+            FullRoot=cacheKeyRoot,
+            MaxDepth=maxDepth,
+            Dirs=new List<FolderSearchDirectory>(32),
+            Files=new List<FolderSearchFileEntry>(initialFiles),
+            PendingDirs=new Queue<FolderSearchDirectory>(32)
+        };
+        cache.PendingDirs.Enqueue(FolderSearchDirectory.CreateRoot(fullRoot));
+        return cache;
+    }
+    internal bool CanServeWithoutScan(int maxVisited){
+        if(ScanComplete)return true;
+        if(IndexedVisited>maxVisited)return true;
+        if(IndexedVisited==maxVisited&&HasMoreBeyondIndexed)return true;
+        return false;
+    }
+    internal FolderSearchCache CloneForResume(){
+        return new FolderSearchCache {
+            FullRoot=FullRoot,
+            MaxDepth=MaxDepth,
+            Dirs=new List<FolderSearchDirectory>(Dirs),
+            Files=new List<FolderSearchFileEntry>(Files),
+            PendingDirs=PendingDirs==null?new Queue<FolderSearchDirectory>():new Queue<FolderSearchDirectory>(PendingDirs),
+            IndexedVisited=IndexedVisited,
+            FirstDepthLimitVisitOrd=FirstDepthLimitVisitOrd,
+            ScanComplete=ScanComplete,
+            PartialDirTruncated=PartialDirTruncated,
+            HasMoreBeyondIndexed=HasMoreBeyondIndexed
+        };
+    }
+}
+
+internal struct FolderSearchQueryMatcher {
+    internal string Query;
+    internal char[] UpperAscii;
+    internal char Q0Upper;
+    internal char Q0Lower;
+    internal bool Empty;
+    internal bool NullQuery;
+    internal bool UseFastAsciiForAll;
+    internal bool UseFastAsciiForAsciiName;
+    internal static FolderSearchQueryMatcher Create(string query){
+        FolderSearchQueryMatcher m=new FolderSearchQueryMatcher();
+        m.Query=query;
+        if(query==null){m.NullQuery=true;return m;}
+        if(query.Length==0){m.Empty=true;return m;}
+        int len=query.Length;
+        bool ascii=true,hasSpecial=false;
+        for(int i=0;i<len;i++){
+            char c=query[i];
+            if(c>'\x7F'){ascii=false;break;}
+            char u=(c>='a'&&c<='z')?(char)(c-32):c;
+            if(u=='S'||u=='K')hasSpecial=true;
+        }
+        if(ascii){
+            char[] upper=new char[len];
+            for(int i=0;i<len;i++){
+                char c=query[i];
+                upper[i]=(c>='a'&&c<='z')?(char)(c-32):c;
+            }
+            m.UpperAscii=upper;
+            m.Q0Upper=upper[0];
+            m.Q0Lower=(upper[0]>='A'&&upper[0]<='Z')?(char)(upper[0]+32):upper[0];
+            m.UseFastAsciiForAll=!hasSpecial;
+            m.UseFastAsciiForAsciiName=true;
+        }
+        return m;
+    }
+    internal bool Matches(string name,bool isAsciiName){
+        if(Empty)return true;
+        if(NullQuery)return false;
+        if(UseFastAsciiForAll||(UseFastAsciiForAsciiName&&isAsciiName))return ContainsAsciiIgnoreCase(name,UpperAscii,Q0Upper,Q0Lower);
+        return name.IndexOf(Query,StringComparison.OrdinalIgnoreCase)>=0;
+    }
+    static bool ContainsAsciiIgnoreCase(string name,char[] upperQuery,char q0Upper,char q0Lower){
+        int qLen=upperQuery.Length;
+        int maxStart=name.Length-qLen;
+        if(maxStart<0)return false;
+        if(q0Upper==q0Lower){
+            for(int i=0;i<=maxStart;i++){
+                if(name[i]!=q0Upper)continue;
+                int k=1;
+                for(;k<qLen;k++){
+                    char c=name[i+k];
+                    if(c>='a'&&c<='z')c=(char)(c-32);
+                    if(c!=upperQuery[k])break;
+                }
+                if(k==qLen)return true;
+            }
+        }else{
+            for(int i=0;i<=maxStart;i++){
+                char c0=name[i];
+                if(c0!=q0Upper&&c0!=q0Lower)continue;
+                int k=1;
+                for(;k<qLen;k++){
+                    char c=name[i+k];
+                    if(c>='a'&&c<='z')c=(char)(c-32);
+                    if(c!=upperQuery[k])break;
+                }
+                if(k==qLen)return true;
+            }
+        }
+        return false;
+    }
+}
+
+internal sealed class FolderSearchHitComparer : IComparer<FolderSearchHit> {
+    internal static readonly FolderSearchHitComparer Instance=new FolderSearchHitComparer();
+    public int Compare(FolderSearchHit left,FolderSearchHit right){
+        int order=FolderNameComparer.Instance.Compare(left.Name,right.Name);
+        return order!=0?order:String.Compare(left.Folder,right.Folder,StringComparison.OrdinalIgnoreCase);
+    }
+}
+
 internal static class FolderTree {
     internal static double RowFontSize(double baseSize){return Math.Max(12,Math.Min(14,baseSize));}
     internal const int MaxEntries=2000;
     internal const uint FosPickFolders=0x20,FosForceFileSystem=0x40,FosPathMustExist=0x800;
     internal const uint SigdnFileSystemPath=0x80058000;
     static readonly FolderNameComparer NameComparer=FolderNameComparer.Instance;
+    const int FindExInfoBasic=1,FindExSearchNameMatch=0,FindFirstExLargeFetch=2;
+    const int FileAttrHiddenOrSystem=0x6,FileAttrDirectory=0x10,FileAttrReparsePoint=0x400;
+    const uint ReparseTagNameSurrogate=0x20000000u;
+    const int AsciiNameFlag=0x40000000,DirIndexMask=0x3FFFFFFF,PostCapDirBudget=2048;
+    static readonly IntPtr InvalidHandleValue=new IntPtr(-1);
+    static readonly object searchCacheLock=new object();
+    static FolderSearchCache searchCache;
+    static int searchCacheGeneration;
+
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,ExactSpelling=true,SetLastError=true)]
+    static extern IntPtr FindFirstFileExW(string lpFileName,int fInfoLevelId,IntPtr lpFindFileData,int fSearchOp,IntPtr lpSearchFilter,int dwAdditionalFlags);
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern bool FindNextFileW(IntPtr hFindFile,IntPtr lpFindFileData);
+    [DllImport("kernel32.dll",ExactSpelling=true)]
+    static extern bool FindClose(IntPtr hFindFile);
 
     internal static bool IsMarkdown(string name){
-        string extension=System.IO.Path.GetExtension(name);
-        return String.Equals(extension,".md",StringComparison.OrdinalIgnoreCase)||String.Equals(extension,".markdown",StringComparison.OrdinalIgnoreCase);
+        if(name==null)return false;
+        int len=name.Length;
+        if(len<3)return false;
+        int last=name[len-1]|0x20;
+        if(last=='d')return name[len-3]=='.'&&(name[len-2]|0x20)=='m';
+        if(last=='n')return len>=9&&name[len-9]=='.'&&(name[len-8]|0x20)=='m'&&(name[len-7]|0x20)=='a'&&(name[len-6]|0x20)=='r'&&(name[len-5]|0x20)=='k'&&(name[len-4]|0x20)=='d'&&(name[len-3]|0x20)=='o'&&(name[len-2]|0x20)=='w';
+        return false;
     }
     internal static bool IsShownFile(string name){
-        return IsMarkdown(name)||String.Equals(System.IO.Path.GetExtension(name),".txt",StringComparison.OrdinalIgnoreCase);
+        if(name==null)return false;
+        int len=name.Length;
+        if(len<3)return false;
+        int last=name[len-1]|0x20;
+        if(last=='d')return name[len-3]=='.'&&(name[len-2]|0x20)=='m';
+        if(last=='t')return len>=4&&name[len-4]=='.'&&(name[len-3]|0x20)=='t'&&(name[len-2]|0x20)=='x';
+        if(last=='n')return len>=9&&name[len-9]=='.'&&(name[len-8]|0x20)=='m'&&(name[len-7]|0x20)=='a'&&(name[len-6]|0x20)=='r'&&(name[len-5]|0x20)=='k'&&(name[len-4]|0x20)=='d'&&(name[len-3]|0x20)=='o'&&(name[len-2]|0x20)=='w';
+        return false;
+    }
+    static bool IsShownFile(char[] buf,int start,int length){
+        if(length<3)return false;
+        int end=start+length;
+        int last=buf[end-1]|0x20;
+        if(last=='d')return buf[end-3]=='.'&&(buf[end-2]|0x20)=='m';
+        if(last=='t')return length>=4&&buf[end-4]=='.'&&(buf[end-3]|0x20)=='t'&&(buf[end-2]|0x20)=='x';
+        if(last=='n')return length>=9&&buf[end-9]=='.'&&(buf[end-8]|0x20)=='m'&&(buf[end-7]|0x20)=='a'&&(buf[end-6]|0x20)=='r'&&(buf[end-5]|0x20)=='k'&&(buf[end-4]|0x20)=='d'&&(buf[end-3]|0x20)=='o'&&(buf[end-2]|0x20)=='w';
+        return false;
+    }
+    internal const int FolderSearchResultStep=2000,FolderSearchVisitStep=10000,FolderSearchMaxDepth=12,FolderSearchResultCeiling=20000,FolderSearchVisitCeiling=100000;
+    internal static readonly SemaphoreSlim SearchGate=new SemaphoreSlim(1,1);
+    internal static void ClearSearchCache(){
+        lock(searchCacheLock){
+            searchCacheGeneration++;
+            searchCache=null;
+        }
+    }
+    internal static bool PathUnderFolder(string fullPath,string folder){
+        if(String.IsNullOrEmpty(fullPath)||String.IsNullOrEmpty(folder))return false;
+        return fullPath.StartsWith(folder.TrimEnd('\\','/')+"\\",StringComparison.OrdinalIgnoreCase);
+    }
+    internal static bool ShouldSkipReparseDirectory(uint reparseTag){return reparseTag==0||(reparseTag&ReparseTagNameSurrogate)!=0;}
+    internal static bool InvalidateSearchCacheForNewFile(string fullPath){
+        bool alreadyIndexed;
+        return InvalidateSearchCacheForNewFile(fullPath,out alreadyIndexed);
+    }
+    internal static bool InvalidateSearchCacheForNewFile(string fullPath,out bool alreadyIndexed){
+        alreadyIndexed=false;
+        if(String.IsNullOrEmpty(fullPath)||!IsShownFile(System.IO.Path.GetFileName(fullPath)))return false;
+        lock(searchCacheLock){
+            var cache=searchCache;
+            if(cache==null){searchCacheGeneration++;return true;}
+            if(!PathUnderFolder(fullPath,cache.FullRoot))return false;
+            string name=System.IO.Path.GetFileName(fullPath);
+            var files=cache.Files;var dirs=cache.Dirs;
+            for(int i=0;i<files.Count;i++){
+                FolderSearchFileEntry entry=files[i];
+                if(String.Equals(entry.Name,name,StringComparison.OrdinalIgnoreCase)&&String.Equals(dirs[entry.DirAndFlags&DirIndexMask].FullPathPrefix+entry.Name,fullPath,StringComparison.OrdinalIgnoreCase)){alreadyIndexed=true;return false;}
+            }
+            searchCache=null;searchCacheGeneration++;
+            return true;
+        }
+    }
+    static void PublishSearchCache(FolderSearchCache cache,int expectedGeneration){
+        lock(searchCacheLock){
+            if(searchCacheGeneration==expectedGeneration)searchCache=cache;
+        }
+    }
+    static string NormalizeCacheRoot(string fullRoot){
+        if(fullRoot.Length>3){
+            int end=fullRoot.Length;
+            while(end>3&&(fullRoot[end-1]=='\\'||fullRoot[end-1]=='/'))end--;
+            if(end!=fullRoot.Length)return fullRoot.Substring(0,end);
+        }
+        return fullRoot;
+    }
+    internal static async Task<FolderSearchResult> SearchAsync(string root,string query,int maxResults,int maxVisited,int maxDepth,CancellationToken token){
+        await SearchGate.WaitAsync(token);
+        try{return await Task.Run(delegate{return Search(root,query,maxResults,maxVisited,maxDepth,token);});}
+        finally{SearchGate.Release();}
+    }
+    internal static FolderSearchResult Search(string root,string query,int maxResults,int maxVisited,int maxDepth,CancellationToken token){
+        var result=new FolderSearchResult {Root=root,Query=query,ResultLimit=maxResults,VisitLimit=maxVisited};
+        if(String.IsNullOrEmpty(root))return result;
+        string fullRoot;
+        try{fullRoot=System.IO.Path.GetFullPath(root);}
+        catch(ArgumentException){return result;}
+        catch(NotSupportedException){return result;}
+        catch(PathTooLongException){return result;}
+        catch(System.Security.SecurityException){return result;}
+        string cacheKeyRoot=NormalizeCacheRoot(fullRoot);
+        var matcher=FolderSearchQueryMatcher.Create(query);
+        FolderSearchCache cached;
+        int cacheGen;
+        lock(searchCacheLock){
+            cacheGen=searchCacheGeneration;
+            cached=searchCache;
+        }
+        bool sameCache=cached!=null&&cached.MaxDepth==maxDepth&&String.Equals(cached.FullRoot,cacheKeyRoot,StringComparison.OrdinalIgnoreCase);
+        if(sameCache&&cached.CanServeWithoutScan(maxVisited)){
+            ReplayFromCache(result,cached,ref matcher,maxResults,maxVisited,token);
+        }else if(sameCache&&!cached.PartialDirTruncated){
+            if(!ReplayFromCache(result,cached,ref matcher,maxResults,maxVisited,token)){
+                var resumed=cached.CloneForResume();
+                bool valid=ScanDirectories(result,resumed,ref matcher,maxResults,maxVisited,maxDepth,token);
+                if(valid&&!result.Canceled)PublishSearchCache(resumed,cacheGen);
+            }
+        }else{
+            var fresh=FolderSearchCache.Create(cacheKeyRoot,fullRoot,maxDepth,maxVisited);
+            bool valid=ScanDirectories(result,fresh,ref matcher,maxResults,maxVisited,maxDepth,token);
+            if(valid&&!result.Canceled)PublishSearchCache(fresh,cacheGen);
+        }
+        if(result.Hits.Count>1)result.Hits.Sort(FolderSearchHitComparer.Instance);
+        return result;
+    }
+    static bool ReplayFromCache(FolderSearchResult result,FolderSearchCache cache,ref FolderSearchQueryMatcher matcher,int maxResults,int maxVisited,CancellationToken token){
+        if(cache.IndexedVisited==0&&cache.ScanComplete)return true;
+        bool checkCancel=token.CanBeCanceled;
+        if(checkCancel&&token.IsCancellationRequested){result.Canceled=true;return true;}
+        if(maxVisited<=0){result.VisitCapped=true;return true;}
+        var files=cache.Files;
+        var dirs=cache.Dirs;
+        int fileCount=files.Count;
+        for(int i=0;i<fileCount;i++){
+            FolderSearchFileEntry entry=files[i];
+            if(entry.VisitOrder>maxVisited)break;
+            if(checkCancel&&(i&255)==255&&token.IsCancellationRequested){result.Canceled=true;return true;}
+            bool isAscii=(entry.DirAndFlags&AsciiNameFlag)!=0;
+            if(!matcher.Matches(entry.Name,isAscii))continue;
+            if(result.Hits.Count>=maxResults){
+                result.ResultCapped=true;
+                result.Visited=entry.VisitOrder;
+                result.DepthLimited=cache.FirstDepthLimitVisitOrd>0&&cache.FirstDepthLimitVisitOrd<=entry.VisitOrder;
+                return true;
+            }
+            FolderSearchDirectory dir=dirs[entry.DirAndFlags&DirIndexMask];
+            result.Hits.Add(new FolderSearchHit {Name=entry.Name,FullPath=dir.FullPathPrefix+entry.Name,Folder=dir.Relative});
+        }
+        if(cache.IndexedVisited>maxVisited||(cache.IndexedVisited==maxVisited&&cache.HasMoreBeyondIndexed)){
+            if(checkCancel&&token.IsCancellationRequested){result.Canceled=true;return true;}
+            result.Visited=maxVisited;
+            result.VisitCapped=true;
+            result.DepthLimited=cache.FirstDepthLimitVisitOrd>0&&cache.FirstDepthLimitVisitOrd<=maxVisited;
+            return true;
+        }
+        result.Visited=cache.IndexedVisited;
+        result.DepthLimited=cache.FirstDepthLimitVisitOrd>0;
+        return cache.ScanComplete;
+    }
+    static bool ScanDirectories(FolderSearchResult result,FolderSearchCache cache,ref FolderSearchQueryMatcher matcher,int maxResults,int maxVisited,int maxDepth,CancellationToken token){
+        bool checkCancel=token.CanBeCanceled;
+        bool resultDone=false;
+        bool cacheRootValid=true;
+        int postCapScanned=0;
+        var pending=cache.PendingDirs;
+        var dirs=cache.Dirs;
+        var files=cache.Files;
+        // WIN32_FIND_DATAW is 592 bytes: dwFileAttributes at chars [0..1], cFileName[260] at chars [22..281].
+        char[] findBuf=new char[304];
+        GCHandle pin=GCHandle.Alloc(findBuf,GCHandleType.Pinned);
+        try{
+            IntPtr findPtr=pin.AddrOfPinnedObject();
+            while(pending.Count>0){
+                if(resultDone)break;
+                if(checkCancel&&token.IsCancellationRequested){
+                    result.Canceled=true;
+                    cache.PartialDirTruncated=true;
+                    return false;
+                }
+                FolderSearchDirectory dir=pending.Dequeue();
+                string pattern=dir.FullPathPrefix+"*";
+                IntPtr handle=FindFirstFileExW(pattern,FindExInfoBasic,findPtr,FindExSearchNameMatch,IntPtr.Zero,FindFirstExLargeFetch);
+                if(handle==InvalidHandleValue){
+                    int err=Marshal.GetLastWin32Error();
+                    if(err==87||err==50){
+                        handle=FindFirstFileExW(pattern,0,findPtr,FindExSearchNameMatch,IntPtr.Zero,0);
+                        if(handle==InvalidHandleValue)err=Marshal.GetLastWin32Error();
+                    }
+                    if(handle==InvalidHandleValue){
+                        bool expectedSkip=dir.Depth==0?err==2:(err==2||err==3||err==5||err==123||err==206);
+                        if(!expectedSkip){cacheRootValid=false;result.Incomplete=true;}
+                        continue;
+                    }
+                }
+                int dirIndex=dirs.Count;
+                dirs.Add(dir);
+                try{
+                    do{
+                        if(findBuf[22]=='.'){
+                            char c1=findBuf[23];
+                            if(c1=='\0'||(c1=='.'&&findBuf[24]=='\0'))continue;
+                        }
+                        if(checkCancel&&token.IsCancellationRequested){
+                            if(!resultDone)result.Canceled=true;
+                            cache.PartialDirTruncated=true;
+                            return false;
+                        }
+                        if(cache.IndexedVisited>=maxVisited){
+                            if(!resultDone)result.VisitCapped=true;
+                            cache.HasMoreBeyondIndexed=true;
+                            cache.PartialDirTruncated=true;
+                            return cacheRootValid;
+                        }
+                        if(resultDone&&postCapScanned>=PostCapDirBudget){
+                            cache.HasMoreBeyondIndexed=true;
+                            cache.PartialDirTruncated=true;
+                            return cacheRootValid;
+                        }
+                        cache.IndexedVisited++;
+                        if(!resultDone)result.Visited=cache.IndexedVisited;
+                        else postCapScanned++;
+                        int attrs=(int)findBuf[0]|((int)findBuf[1]<<16);
+                        if((attrs&FileAttrHiddenOrSystem)!=0)continue;
+                        if((attrs&FileAttrDirectory)!=0){
+                            if((attrs&FileAttrReparsePoint)!=0){
+                                uint reparseTag=(uint)findBuf[18]|((uint)findBuf[19]<<16);
+                                if(ShouldSkipReparseDirectory(reparseTag))continue;
+                            }
+                            if(dir.Depth>=maxDepth){
+                                if(cache.FirstDepthLimitVisitOrd==0)cache.FirstDepthLimitVisitOrd=cache.IndexedVisited;
+                                if(!resultDone)result.DepthLimited=true;
+                                continue;
+                            }
+                            int dirNameEnd=22;
+                            while(dirNameEnd<282&&findBuf[dirNameEnd]!='\0')dirNameEnd++;
+                            string subName=new string(findBuf,22,dirNameEnd-22);
+                            pending.Enqueue(FolderSearchDirectory.CreateChild(dir,subName));
+                            continue;
+                        }
+                        int nameEnd=22;
+                        int orChars=0;
+                        while(nameEnd<282){
+                            char ch=findBuf[nameEnd];
+                            if(ch=='\0')break;
+                            orChars|=ch;
+                            nameEnd++;
+                        }
+                        int nameLen=nameEnd-22;
+                        if(!IsShownFile(findBuf,22,nameLen))continue;
+                        string fileName=new string(findBuf,22,nameLen);
+                        bool isAsciiName=(orChars&~0x7F)==0;
+                        files.Add(new FolderSearchFileEntry {Name=fileName,DirAndFlags=dirIndex|(isAsciiName?AsciiNameFlag:0),VisitOrder=cache.IndexedVisited});
+                        if(!resultDone&&matcher.Matches(fileName,isAsciiName)){
+                            if(result.Hits.Count>=maxResults){
+                                result.ResultCapped=true;
+                                resultDone=true;
+                            }else{
+                                result.Hits.Add(new FolderSearchHit {Name=fileName,FullPath=dir.FullPathPrefix+fileName,Folder=dir.Relative});
+                            }
+                        }
+                    }while(FindNextFileW(handle,findPtr));
+                    if(Marshal.GetLastWin32Error()!=18){cacheRootValid=false;result.Incomplete=true;}
+                }finally{
+                    FindClose(handle);
+                }
+            }
+        }finally{
+            pin.Free();
+        }
+        if(pending.Count==0&&!cache.PartialDirTruncated)cache.ScanComplete=true;
+        return cacheRootValid;
     }
     internal static FolderTreeReadResult ReadFolder(string folder){
         var result=new FolderTreeReadResult();
@@ -509,16 +1168,28 @@ internal static class FolderTree {
             AddExpandedPaths(item.Items,paths);
         }
     }
-    internal static FrameworkElement Icon(FolderTreeIcon kind){
-        string data;
+    static string IconData(FolderTreeIcon kind){
         switch(kind){
-            case FolderTreeIcon.Markdown:data="M3 1.6 H8.1 L10.9 4.4 V12.4 H3 Z M8.1 1.6 V4.4 H10.9 M4.6 10.4 V6.8 L5.9 8.4 L7.2 6.8 V10.4";break;
-            case FolderTreeIcon.Text:data="M3 1.6 H8.1 L10.9 4.4 V12.4 H3 Z M8.1 1.6 V4.4 H10.9 M4.8 6.4 H9.1 M4.8 8.4 H9.1 M4.8 10.4 H7.6";break;
-            case FolderTreeIcon.Refresh:data="M11.7 5.4 A4.6 4.6 0 1 0 12.2 9.3 M11.7 2.3 V5.5 H8.5";break;
-            case FolderTreeIcon.NewFile:data="M3 7 H11 M7 3 V11";break;
-            default:data="M1.5 3.5 H5.2 L6.8 5.3 H12.5 V11.4 H1.5 Z";break;
+            case FolderTreeIcon.Markdown:return "M3 1.6 H8.1 L10.9 4.4 V12.4 H3 Z M8.1 1.6 V4.4 H10.9 M4.6 10.4 V6.8 L5.9 8.4 L7.2 6.8 V10.4";
+            case FolderTreeIcon.Text:return "M3 1.6 H8.1 L10.9 4.4 V12.4 H3 Z M8.1 1.6 V4.4 H10.9 M4.8 6.4 H9.1 M4.8 8.4 H9.1 M4.8 10.4 H7.6";
+            case FolderTreeIcon.Refresh:return "M11.7 5.4 A4.6 4.6 0 1 0 12.2 9.3 M11.7 2.3 V5.5 H8.5";
+            case FolderTreeIcon.NewFile:return "M3 7 H11 M7 3 V11";
+            default:return "M1.5 3.5 H5.2 L6.8 5.3 H12.5 V11.4 H1.5 Z";
         }
-        var shape=new System.Windows.Shapes.Path {Data=Geometry.Parse(data),StrokeThickness=1.1,StrokeStartLineCap=PenLineCap.Round,StrokeEndLineCap=PenLineCap.Round,StrokeLineJoin=PenLineJoin.Round};
+    }
+    static readonly Dictionary<FolderTreeIcon,Geometry> iconGeometries=new Dictionary<FolderTreeIcon,Geometry>();
+    internal static Geometry IconGeometry(FolderTreeIcon kind){
+        Geometry geometry;
+        if(!iconGeometries.TryGetValue(kind,out geometry)){geometry=Geometry.Parse(IconData(kind));geometry.Freeze();iconGeometries[kind]=geometry;}
+        return geometry;
+    }
+    static ControlTemplate textButtonTemplate;
+    internal static ControlTemplate TextButtonTemplate(){
+        if(textButtonTemplate==null){string xaml=@"<ControlTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' TargetType='Button'><Border x:Name='Surface' Background='{DynamicResource Paper}' BorderBrush='{DynamicResource ButtonLine}' BorderThickness='1' CornerRadius='4' Padding='8,2'><ContentPresenter HorizontalAlignment='Center' VerticalAlignment='Center'/></Border><ControlTemplate.Triggers><Trigger Property='IsMouseOver' Value='True'><Setter TargetName='Surface' Property='Background' Value='{DynamicResource Hover}'/></Trigger><Trigger Property='IsPressed' Value='True'><Setter TargetName='Surface' Property='Background' Value='{DynamicResource Pressed}'/></Trigger><Trigger Property='IsEnabled' Value='False'><Setter Property='Foreground' Value='{DynamicResource SearchMuted}'/></Trigger></ControlTemplate.Triggers></ControlTemplate>";textButtonTemplate=(ControlTemplate)System.Windows.Markup.XamlReader.Parse(xaml);}
+        return textButtonTemplate;
+    }
+    internal static FrameworkElement Icon(FolderTreeIcon kind){
+        var shape=new System.Windows.Shapes.Path {Data=Geometry.Parse(IconData(kind)),StrokeThickness=1.1,StrokeStartLineCap=PenLineCap.Round,StrokeEndLineCap=PenLineCap.Round,StrokeLineJoin=PenLineJoin.Round};
         shape.SetResourceReference(System.Windows.Shapes.Shape.StrokeProperty,"Muted");
         var canvas=new Canvas {Width=14,Height=14,HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center};
         canvas.Children.Add(shape);
@@ -537,28 +1208,40 @@ internal sealed class FolderNameComparer : IComparer<string> {
         if(Object.ReferenceEquals(left,right))return 0;
         if(left==null)return right==null?0:-1;
         if(right==null)return 1;
-        int i=0,j=0;
-        while(i<left.Length&&j<right.Length){
+        int leftLen=left.Length,rightLen=right.Length,i=0,j=0;
+        while(i<leftLen&&j<rightLen){
             char a=left[i],b=right[j];
-            if(Char.IsDigit(a)&&Char.IsDigit(b)){
-                int startA=i,startB=j;
-                while(i<left.Length&&Char.IsDigit(left[i]))i++;
-                while(j<right.Length&&Char.IsDigit(right[j]))j++;
-                int endA=i,endB=j;
-                while(startA<endA-1&&left[startA]=='0')startA++;
-                while(startB<endB-1&&right[startB]=='0')startB++;
-                int lengthA=endA-startA,lengthB=endB-startB;
-                if(lengthA!=lengthB)return lengthA<lengthB?-1:1;
-                for(int k=0;k<lengthA;k++){char ca=left[startA+k],cb=right[startB+k];if(ca!=cb)return ca<cb?-1:1;}
+            bool da=a<='\x7F'?(a>='0'&&a<='9'):Char.IsDigit(a);
+            if(da){
+                bool db=b<='\x7F'?(b>='0'&&b<='9'):Char.IsDigit(b);
+                if(db){
+                    int startA=i,startB=j;
+                    while(i<leftLen){char c=left[i];if(!(c<='\x7F'?(c>='0'&&c<='9'):Char.IsDigit(c)))break;i++;}
+                    while(j<rightLen){char c=right[j];if(!(c<='\x7F'?(c>='0'&&c<='9'):Char.IsDigit(c)))break;j++;}
+                    int endA=i,endB=j;
+                    while(startA<endA-1&&left[startA]=='0')startA++;
+                    while(startB<endB-1&&right[startB]=='0')startB++;
+                    int lengthA=endA-startA,lengthB=endB-startB;
+                    if(lengthA!=lengthB)return lengthA<lengthB?-1:1;
+                    for(int k=0;k<lengthA;k++){char ca=left[startA+k],cb=right[startB+k];if(ca!=cb)return ca<cb?-1:1;}
+                }else{
+                    char ca=a<='\x7F'?a:Char.ToUpperInvariant(a);
+                    char cb=b<='\x7F'?((b>='a'&&b<='z')?(char)(b-32):b):Char.ToUpperInvariant(b);
+                    if(ca!=cb)return ca<cb?-1:1;
+                    i++;j++;
+                }
             }else{
-                char ca=Char.ToUpperInvariant(a),cb=Char.ToUpperInvariant(b);
-                if(ca!=cb)return ca<cb?-1:1;
+                if(a!=b){
+                    char ca=a<='\x7F'?((a>='a'&&a<='z')?(char)(a-32):a):Char.ToUpperInvariant(a);
+                    char cb=b<='\x7F'?((b>='a'&&b<='z')?(char)(b-32):b):Char.ToUpperInvariant(b);
+                    if(ca!=cb)return ca<cb?-1:1;
+                }
                 i++;j++;
             }
         }
-        int restA=left.Length-i,restB=right.Length-j;
+        int restA=leftLen-i,restB=rightLen-j;
         if(restA!=restB)return restA<restB?-1:1;
-        return StringComparer.OrdinalIgnoreCase.Compare(left,right);
+        return String.Compare(left,right,StringComparison.OrdinalIgnoreCase);
     }
 }
 

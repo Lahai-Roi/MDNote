@@ -747,7 +747,7 @@ internal static class MonkeyProbe {
             text.Append(section.IsCollapsed ? "=" + section.Start.LineNumber + ".." + section.End.LineNumber : "=open");
         }
         FieldInfo references = typeof(MarkdownLivePreview.Session).GetField("referenceSections", BindingFlags.Instance | BindingFlags.NonPublic);
-        var sections = references == null ? null : references.GetValue(live) as System.Collections.IList;
+        var sections = references == null ? null : references.GetValue(live) as System.Collections.IEnumerable;
         text.Append("\n  referenceSections:");
         if (sections != null) foreach (object item in sections) {
             var section = (ICSharpCode.AvalonEdit.Rendering.CollapsedLineSection)item;
@@ -924,7 +924,7 @@ internal static class MonkeyProbe {
         Func<TextDocument, int, int, CommandResult> command = delegate(TextDocument document, int start, int length) {
             return MarkdownCommands.InsertLink(document, start, length, "https://example.invalid/monkey");
         };
-        Invoke(window, "RunLiveCommand", command);
+        Invoke(window, "RunLiveCommand", command, false);
     }
     // The toolbar table commands: InsertTable counts the header row (2..5 columns, 2..4 rows), and
     // EditTable(0..3) adds/removes a row or column at the caret. Tab/Shift+Tab use the probe seam

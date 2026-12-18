@@ -463,36 +463,60 @@ public partial class MainWindow {
         string tail=document.GetText(at,right);
         return OutlineStructuralText(tail)||MarkdownLivePreview.SetextPairLevel(tail,OutlineLineText(document,line.NextLine))>0;
     }
+    static char LiveCaretSentinel(string markdown){
+        const int first=0xE100,count=0xF900-first;
+        int[] used=null;
+        for(int i=0;i<markdown.Length;i++){
+            int n=markdown[i]-first;
+            if(n<0||n>=count)continue;
+            if(used==null)used=new int[count/32];
+            used[n>>5]|=1<<(n&31);
+        }
+        if(used==null)return (char)first;
+        for(int i=0;i<used.Length;i++){
+            if(used[i]==-1)continue;
+            int bit=0;
+            while((used[i]&(1<<bit))!=0)bit++;
+            return (char)(first+(i<<5)+bit);
+        }
+        return '\0';
+    }
     internal static int LivePlainCaret(string markdown,int rawOffset,string imageLabel=null,string plainFull=null){
-        if(markdown==null)markdown="";
+        if(rawOffset<=0||String.IsNullOrEmpty(markdown))return 0;
+        return MapPlainCaret(new MarkdownPlainText.ModeSource(markdown),rawOffset,imageLabel,plainFull);
+    }
+    static int MapPlainCaret(MarkdownPlainText.ModeSource input,int rawOffset,string imageLabel,string plainFull){
+        string markdown=input.Text;
         rawOffset=Math.Max(0,Math.Min(rawOffset,markdown.Length));
         if(rawOffset==0)return 0;
         if(rawOffset>0&&rawOffset<markdown.Length&&markdown[rawOffset-1]=='\r'&&markdown[rawOffset]=='\n')rawOffset++;
         else if(rawOffset>0&&rawOffset<markdown.Length&&Char.IsHighSurrogate(markdown[rawOffset-1])&&Char.IsLowSurrogate(markdown[rawOffset]))rawOffset--;
-        int lineStart=rawOffset==0?0:markdown.LastIndexOf('\n',rawOffset-1)+1;
-        if(rawOffset>lineStart){
-            char sentinel='\0';
-            for(int code=0xE100;code<=0xF8FF;code++){char c=(char)code;if(markdown.IndexOf(c)<0){sentinel=c;break;}}
-            if(sentinel!='\0'){
-                string full=plainFull!=null?Canonical(plainFull):Canonical(MarkdownPlainText.Convert(markdown,imageLabel));
-                string marked=Canonical(MarkdownPlainText.Convert(markdown.Insert(rawOffset,sentinel.ToString()),imageLabel));
-                int at=marked.IndexOf(sentinel);
-                if(at>=0&&marked.Length==full.Length+1&&marked.Remove(at,1)==full)return at;
-            }
+        int lineStart;
+        ModeLines.Locate(markdown,rawOffset,out lineStart);
+        if(input.Bare&&rawOffset==lineStart)
+            return lineStart==0?0:ModeLines.CanonicalLength(markdown,lineStart);
+        char sentinel=LiveCaretSentinel(markdown);
+        if(sentinel!='\0'){
+            if(input.Bare&&(plainFull==null||Object.ReferenceEquals(plainFull,markdown)||ModeLines.SameCanonical(markdown,0,markdown.Length,plainFull)))
+                return ModeLines.CanonicalLength(markdown,rawOffset);
+            string full=plainFull??input.Plain(imageLabel);
+            string marked=input.Marked(rawOffset,sentinel,imageLabel);
+            int at=marked.IndexOf(sentinel);
+            if(at>=0&&ModeLines.SameCanonical(full,0,full.Length,marked,at))return at;
         }
-        int plainLineStart=lineStart==0?0:Canonical(MarkdownPlainText.Convert(markdown.Substring(0,lineStart),imageLabel)).Length+1;
+        int plainLineStart=lineStart==0?0:MarkdownPlainText.ConvertedPrefixLength(markdown,lineStart,imageLabel);
         if(rawOffset==lineStart)return plainLineStart;
-        return Math.Max(plainLineStart,Canonical(MarkdownPlainText.Convert(markdown.Substring(0,rawOffset),imageLabel)).Length);
+        return Math.Max(plainLineStart,MarkdownPlainText.ConvertedPrefixLength(markdown,rawOffset,imageLabel));
     }
-    void PlaceLiveLiteralCaret(string plain,int caret){
-        string canonical=Canonical(plain);caret=Math.Max(0,Math.Min(caret,canonical.Length));
-        int line=0,lineStart=0;for(int i=0;i<caret;i++)if(canonical[i]=='\n'){line++;lineStart=i+1;}
-        var document=source.Document;var target=document.GetLineByNumber(Math.Min(document.LineCount,line+1));
-        int lineEnd=canonical.IndexOf('\n',lineStart);if(lineEnd<0)lineEnd=canonical.Length;
-        string plainLine=canonical.Substring(lineStart,lineEnd-lineStart);
-        bool kept=document.GetText(target.Offset,target.Length)==plainLine;
-        int prefix=caret-lineStart;
-        int column=prefix>0?(kept?prefix:FullLiteralMarkdownPrefixLength(plainLine,prefix)):0;
+    void PlaceLiveLiteralCaret(string plain,int rawOffset){
+        int lineStart;
+        int line=ModeLines.Locate(plain,rawOffset,out lineStart);
+        var document=source.Document;var target=document.GetLineByNumber(Math.Min(document.LineCount,line));
+        int column=Math.Max(0,rawOffset-lineStart);
+        if(column>0){
+            int next,end=ModeLines.End(plain,lineStart,out next);
+            if(target.Length!=end-lineStart)column=FullLiteralMarkdownPrefixLength(plain.Substring(lineStart,end-lineStart),column);
+        }
         source.CaretIndex=target.Offset+Math.Min(column,target.Length);
     }
     void MenuKeyCommitComposition(object sender,System.Windows.Input.KeyEventArgs e){
@@ -545,11 +569,13 @@ public partial class MainWindow {
         int line=source.GetFirstVisibleLineIndex();
         return line<0?0:source.GetCharacterIndexFromLineIndex(line);
     }
-    int TextLineAt(int offset){return TextLineAt(Canonical(documentText),offset);}
+    int TextLineAt(int offset){
+        string value=documentText;
+        return TextLineAt(value,ActualSourceOffset(value,offset));
+    }
     static int TextLineAt(string value,int offset){
-        int line=1,end=Math.Max(0,Math.Min(offset,value.Length));
-        for(int i=0;i<end;i++)if(value[i]=='\n')line++;
-        return line;
+        int start;
+        return ModeLines.Locate(value,offset,out start);
     }
     void RestoreReadingAnchor(ReadingAnchor anchor,bool firstLayoutOnly=false){
         if(anchor==null)return;

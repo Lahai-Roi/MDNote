@@ -96,6 +96,34 @@ static class MermaidEngine {
         if (job.Key != null && latest.TryGetValue(job.Key, out current) && current == job) latest.Remove(job.Key);
     }
 
+#if PROBES
+    internal static long DiagPromotes;
+#endif
+    internal static void Promote(object key) {
+        if (key == null) return;
+        lock (gate) {
+            LinkedListNode<Job> target = null;
+            for (LinkedListNode<Job> node = waiting.First; node != null; node = node.Next) {
+                if (!node.Value.Sync && object.Equals(node.Value.Key, key)) { target = node; break; }
+            }
+            if (target == null) return;
+            LinkedListNode<Job> afterSync = null;
+            for (LinkedListNode<Job> node = waiting.First; node != null && node.Value.Sync; node = node.Next) afterSync = node;
+            if (afterSync == null) {
+                if (target == waiting.First) return;
+                waiting.Remove(target);
+                waiting.AddFirst(target);
+            } else {
+                if (afterSync.Next == target) return;
+                waiting.Remove(target);
+                waiting.AddAfter(afterSync, target);
+            }
+#if PROBES
+            DiagPromotes++;
+#endif
+        }
+    }
+
     internal static MermaidResult RenderSync(string source, string fontFamily, double fontSize, double pixelsPerDip, int waitMilliseconds) {
         if (IsEngineThread()) return Fail("reentrant");
         if (Unavailable) return Fail("unavailable");

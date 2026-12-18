@@ -179,6 +179,12 @@ internal static class LiveSyncProbe {
         File.WriteAllText(all?passFile:failFile,report.ToString(),new UTF8Encoding(false));
         return all?0:1;
     }
+    static string PlainLineStartCaret(string markdown,string line){
+        string plain=new MarkdownPlainText.ModeSource(markdown).Plain(null);
+        int caret=MainWindow.LivePlainCaret(markdown,markdown.IndexOf(line,StringComparison.Ordinal),null,plain);
+        bool ok=caret>=0&&caret<=plain.Length&&(caret==0||plain[caret-1]=='\n')&&String.CompareOrdinal(plain,caret,line,0,line.Length)==0;
+        return ok?null:caret+" in \""+plain.Replace("\n","\\n")+"\"";
+    }
     static void CheckTransitionAfterTabSwitch(MainWindow window,Action<string,bool,string> check){
         Invoke(window,"BeginViewTransition");
         var mask=ReadField<Canvas>(window,"transitionMask");
@@ -366,6 +372,23 @@ internal static class LiveSyncProbe {
             int linkCaret=MainWindow.LivePlainCaret("[click](https://example.com) tail",3,null,"click tail");
             check("R45-01 LivePlainCaret keeps exact caret inside bold and link",boldCaret==2&&linkCaret==2,
                 "boldCaret="+boldCaret+", linkCaret="+linkCaret);
+            int lsLf=MainWindow.LivePlainCaret("ab\ncd",3);
+            int lsCrlf=MainWindow.LivePlainCaret("ab\r\ncd",4);
+            int lsBlank=MainWindow.LivePlainCaret("ab\n\ncd",3);
+            int lsHead=MainWindow.LivePlainCaret("# ab\ncd",5);
+            int lsInline=MainWindow.LivePlainCaret("a **b**\ncd",8);
+            int lsHeadCrlf=MainWindow.LivePlainCaret("# ab\r\ncd",6);
+            int lsFence=MainWindow.LivePlainCaret("```\na\nb\n```",6);
+            check("rev280 LivePlainCaret preserves exact line-start offsets",
+                lsLf==3&&lsCrlf==3&&lsBlank==3&&lsHead==3&&lsInline==4&&lsHeadCrlf==3&&lsFence==2,
+                "lf="+lsLf+" crlf="+lsCrlf+" blank="+lsBlank+" head="+lsHead+" inline="+lsInline+" headCrlf="+lsHeadCrlf+" fence="+lsFence);
+            string tocCaret=PlainLineStartCaret("[toc]\n\n# A\n\nab","ab");
+            string refCaret=PlainLineStartCaret("[a][r]\n\ncd\n\n[r]: http://x","cd");
+            string crCaret=PlainLineStartCaret("# ab\rcd","cd");
+            check("B28 LivePlainCaret line start with toc, trailing reference and CR-only lines",tocCaret==null&&refCaret==null&&crCaret==null,
+                "toc="+tocCaret+" ref="+refCaret+" cr="+crCaret);
+            string codeLabel=new MarkdownPlainText.ModeSource("[see <code>[0,1)</code>](u)").Plain(null);
+            check("A2 ProtectEscapes scans link label with html code brackets",codeLabel.IndexOf("see [0,1)",StringComparison.Ordinal)>=0,"plain="+codeLabel);
 
             // R45-02: Link reference definition is recognized as outline-structural text.
             check("R45-02 PossibleLinkDefinitionText matches link def and excludes footnote",

@@ -57,7 +57,7 @@ namespace MDNote {
                 if(alt&&(MainKey==Key.F4||MainKey==Key.Space||MainKey==Key.Tab))return false;
                 if(Modifiers==ModifierKeys.Alt&&(MainKey==Key.F||MainKey==Key.E||MainKey==Key.V||MainKey==Key.H||MainKey==Key.Back))return false;
                 if(ctrl&&alt&&(MainKey==Key.Delete||MainKey==Key.Enter))return false;
-                if(alt&&!ctrl&&(MainKey==Key.A||MainKey==Key.R))return false;
+                if(alt&&!ctrl&&(MainKey==Key.A||MainKey==Key.R||MainKey==Key.L))return false;
                 if(Modifiers==ModifierKeys.Control&&(MainKey==Key.C||MainKey==Key.X||MainKey==Key.V||MainKey==Key.A||
                     MainKey==Key.Z||MainKey==Key.Y||MainKey==Key.Insert||MainKey==Key.Back||MainKey==Key.Delete))return false;
                 if(Modifiers==(ModifierKeys.Control|ModifierKeys.Shift)&&MainKey==Key.Z)return false;
@@ -239,7 +239,11 @@ namespace MDNote {
         static bool Allowed(ShortcutGesture gesture){return gesture.IsEmpty||gesture.IsAssignable;}
         static bool TryReadBinding(string primary,string secondary,out ShortcutBinding binding){
             binding=default(ShortcutBinding);ShortcutGesture first,second;
-            if(!ShortcutGesture.TryParse(primary,out first)||!Allowed(first)||!ShortcutGesture.TryParse(secondary,out second)||!Allowed(second))return false;
+            if(!ShortcutGesture.TryParse(primary,out first)||!ShortcutGesture.TryParse(secondary,out second))return false;
+            bool firstAllowed=Allowed(first),secondAllowed=Allowed(second);
+            if(!firstAllowed)first=default(ShortcutGesture);
+            if(!secondAllowed)second=default(ShortcutGesture);
+            if((!firstAllowed||!secondAllowed)&&first.IsEmpty&&second.IsEmpty)return false;
             if(!first.IsEmpty&&first.Equals(second))return false;
             binding=new ShortcutBinding(first,second);return true;
         }

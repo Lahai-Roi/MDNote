@@ -11,7 +11,7 @@ internal sealed class SearchHighlight : Adorner {
     internal int RectCount;
 #endif
     const int MaxRectangles=2000,MaxMeasuredCharacters=LongLineWindow.Threshold;
-    List<Rect> geometry=new List<Rect>();
+    List<Rect> geometry=new List<Rect>(),nextGeometry=new List<Rect>();
     readonly List<int> visibleSpans=new List<int>(),realSpans=new List<int>();
 #if PROBES
     internal int MeasuredCharacters;
@@ -48,46 +48,88 @@ internal sealed class SearchHighlight : Adorner {
     internal sealed class MatchRanges {
         readonly MainWindow.SearchMap map;
         readonly List<int> matches;
-        readonly int plainLength;
+        readonly int plainLength,documentLength;
         readonly int[] starts,ends,maxEnds,order;
-        readonly bool[] protectedMatches;
+        readonly uint[] protectedMatches;
         internal readonly List<int> ExtraStarts,ExtraLengths;
         internal MatchRanges(MainWindow.SearchMap map,List<int> matches,int plainLength,int documentLength){
-            this.map=map;this.matches=matches;this.plainLength=plainLength;
+            this.map=map;this.matches=matches;this.plainLength=plainLength;this.documentLength=documentLength;
             if(matches.Count<=IndexedThreshold){
-                ExtraStarts=new List<int>(matches.Count);ExtraLengths=new List<int>(matches.Count);
-            }
-            if(map.SourceOffsets!=null){
-                starts=new int[matches.Count];ends=new int[matches.Count];
-                if(map.Protected!=null)protectedMatches=new bool[matches.Count];
-            }else if(ExtraStarts==null)return;
-            bool sorted=true;
+                ExtraLengths=new List<int>(matches.Count);
+                if(map.SourceOffsets==null&&map.Lengths==null&&plainLength>0){
+                    ExtraStarts=matches;
+                    for(int i=0;i<matches.Count;i++)ExtraLengths.Add(plainLength);
+                    return;
+                }
+                ExtraStarts=new List<int>(matches.Count);
+            }else if(map.SourceOffsets==null)return;
+            bool sorted=true,endsSorted=true;
+            int lastStart=0,lastEnd=0;
             for(int i=0;i<matches.Count;i++){
                 int at,length;bool isProtected;
                 MainWindow.MapMatchSourceRange(map,matches[i],Length(i),documentLength,out at,out length,out isProtected);
                 if(ExtraStarts!=null&&length>0){ExtraStarts.Add(at);ExtraLengths.Add(length);}
-                if(starts==null)continue;
-                starts[i]=at;ends[i]=at+length;
-                if(protectedMatches!=null)protectedMatches[i]=isProtected;
-                if(i>0&&at<starts[i-1])sorted=false;
+                if(map.SourceOffsets==null)continue;
+                int end=at+length;
+                if(starts==null&&(at!=DirectStart(i)||end!=DirectEnd(i))){
+                    starts=new int[matches.Count];ends=new int[matches.Count];
+                    for(int j=0;j<i;j++){starts[j]=DirectStart(j);ends[j]=DirectEnd(j);}
+                }
+                if(starts!=null){starts[i]=at;ends[i]=end;}
+                if(isProtected){
+                    if(protectedMatches==null)protectedMatches=new uint[(matches.Count-1)/32+1];
+                    protectedMatches[i>>5]|=1u<<(i&31);
+                }
+                if(at<lastStart)sorted=false;
+                if(end<lastEnd)endsSorted=false;
+                lastStart=at;lastEnd=end;
             }
-            if(ExtraStarts!=null)return;
             if(!sorted){
                 order=new int[matches.Count];
                 for(int i=0;i<order.Length;i++)order[i]=i;
-                Array.Sort(order,delegate(int a,int b){return starts[a].CompareTo(starts[b]);});
+                Array.Sort(order,delegate(int a,int b){
+                    int cmp=SourceStart(a).CompareTo(SourceStart(b));
+                    if(cmp!=0)return cmp;
+                    cmp=SourceEnd(a).CompareTo(SourceEnd(b));
+                    return cmp!=0?cmp:a.CompareTo(b);
+                });
             }
-            maxEnds=new int[matches.Count];
-            int end=0;
-            for(int i=0;i<ends.Length;i++){end=Math.Max(end,End(i));maxEnds[i]=end;}
+            if(ExtraStarts!=null||sorted&&endsSorted)return;
+            int maximum=0;
+            for(int i=0;i<matches.Count;i++){
+                int current=End(i);
+                if(current<maximum&&maxEnds==null){
+                    maxEnds=new int[matches.Count];
+                    for(int j=0;j<i;j++)maxEnds[j]=End(j);
+                }
+                maximum=Math.Max(maximum,current);
+                if(maxEnds!=null)maxEnds[i]=maximum;
+            }
         }
+        int DirectStart(int index){
+            int pos=matches[index];
+            if(map.SourceOffsets==null)return map.DocumentOffset(pos);
+            return pos<map.SourceOffsets.Length?map.SourceOffsets[pos]:(map.SourceEndOffset>=0?map.SourceEndOffset:documentLength);
+        }
+        int DirectEnd(int index){
+            int length=Length(index);
+            if(length==0)return DirectStart(index);
+            int end=matches[index]+length;
+            if(map.SourceOffsets==null)return map.DocumentOffset(end);
+            return map.SourceEnds!=null?map.SourceEnds[end-1]:map.SourceOffsets[end-1]+1;
+        }
+        internal int SourceStart(int index){return starts==null?DirectStart(index):starts[index];}
+        internal int SourceEnd(int index){return ends==null?DirectEnd(index):ends[index];}
+        internal bool IsProtected(int index){return protectedMatches!=null&&(protectedMatches[index>>5]&(1u<<(index&31)))!=0;}
         internal void GetSourceRange(int index,out int start,out int length,out bool isProtected){
-            start=starts[index];length=ends[index]-start;isProtected=protectedMatches!=null&&protectedMatches[index];
+            start=SourceStart(index);length=SourceEnd(index)-start;isProtected=IsProtected(index);
         }
         internal int Count{get{return matches.Count;}}
         int Length(int index){return map.Lengths==null?plainLength:map.Lengths[index];}
-        internal int Start(int index){return starts!=null?starts[order==null?index:order[index]]:map.DocumentOffset(matches[index]);}
-        internal int End(int index){return ends!=null?ends[order==null?index:order[index]]:map.DocumentOffset(matches[index]+Length(index));}
+        int Index(int index){return order==null?index:order[index];}
+        internal int DescendingIndex(int index){return Index(Count-1-index);}
+        internal int Start(int index){return SourceStart(Index(index));}
+        internal int End(int index){return SourceEnd(Index(index));}
         internal int FirstOverlapping(int offset){
             int lo=0,hi=Count;
             while(lo<hi){int mid=lo+(hi-lo)/2;if((maxEnds!=null?maxEnds[mid]:End(mid))<=offset)lo=mid+1;else hi=mid;}
@@ -102,7 +144,7 @@ internal sealed class SearchHighlight : Adorner {
         if(extrasDocument!=null&&(source==null||source.Document!=extrasDocument||!Object.ReferenceEquals(source.Document.Version,extrasVersion)))ClearExtras();
         bool hasMatches=SourceStart>=0&&SourceLength>0||extraStarts.Count>0||indexedExtras!=null;
         if(!hasMatches&&geometry.Count==0)return;
-        var rectangles=new List<Rect>();
+        var rectangles=nextGeometry;rectangles.Clear();
         if(hasMatches&&source!=null){
             BuildVisibleSpans(source);
             if(visibleSpans.Count>0){
@@ -116,7 +158,7 @@ internal sealed class SearchHighlight : Adorner {
             }
         }
         bool changed=rectangles.Count!=geometry.Count;if(!changed)for(int i=0;i<rectangles.Count;i++)if(rectangles[i]!=geometry[i]){changed=true;break;}
-        if(changed){geometry=rectangles;InvalidateVisual();}
+        if(changed){nextGeometry=geometry;geometry=rectangles;InvalidateVisual();}
     }
     void BuildVisibleSpans(SourceEditor source){
         visibleSpans.Clear();

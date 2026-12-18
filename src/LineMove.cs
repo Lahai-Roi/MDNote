@@ -929,6 +929,8 @@ public partial class MainWindow {
             length = end - start;
             lastSelectedLine = lastNumber;
         }
+        if (LivePreviewAttached && livePreview != null &&
+            !livePreview.ResolveEditThrough(Math.Min(start + length, document.TextLength), MarkdownLivePreview.CommandBlockScanLimit)) return true;
         bool markdown = LiveFormat;
         CommandResult result = duplicate
             ? LineMoveCommands.Duplicate(document, start, length, up, markdown, documentNewline, lastSelectedLine)

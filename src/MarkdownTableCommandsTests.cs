@@ -263,6 +263,38 @@ internal static class MarkdownTableCommandsTests {
         };
     }
 
+    static Func<TextDocument, int, CommandResult> MoveColumnLeftCommand() {
+        return delegate(TextDocument document, int caret) {
+            return MarkdownTableCommands.MoveColumnLeft(document, caret);
+        };
+    }
+
+    static Func<TextDocument, int, CommandResult> MoveColumnRightCommand() {
+        return delegate(TextDocument document, int caret) {
+            return MarkdownTableCommands.MoveColumnRight(document, caret);
+        };
+    }
+
+    static Func<TextDocument, int, CommandResult> MoveRowUpCommand() {
+        return delegate(TextDocument document, int caret) {
+            return MarkdownTableCommands.MoveRowUp(document, caret);
+        };
+    }
+
+    static Func<TextDocument, int, CommandResult> MoveRowDownCommand() {
+        return delegate(TextDocument document, int caret) {
+            return MarkdownTableCommands.MoveRowDown(document, caret);
+        };
+    }
+
+    static Func<TextDocument, int, string> CanMoveAxisCheck() {
+        return delegate(TextDocument document, int caret) {
+            bool cl, cr, ru, rd;
+            bool inTable = MarkdownTableCommands.CanMoveTableAxis(document, caret, out cl, out cr, out ru, out rd);
+            return (inTable ? "T:" : "F:") + (cl ? 'L' : '-') + (cr ? 'R' : '-') + (ru ? 'U' : '-') + (rd ? 'D' : '-');
+        };
+    }
+
     static Func<TextDocument, int, CommandResult> Align(int alignment) {
         return delegate(TextDocument document, int caret) {
             return MarkdownTableCommands.AlignColumn(document, caret, alignment);
@@ -1370,7 +1402,108 @@ internal static class MarkdownTableCommandsTests {
         Add(cases, "outdent outside a table is unavailable",
             "- item\n  ‸text", null, OutdentTableCommand());
 
+        // F4: move table columns and rows
+        Add(cases, "F4 move column right carries alignment and caret",
+            "| A | B | C |\n| :--- | :---: | ---: |\n| 1 | 2‸ | 3 |",
+            "| A | C | B |\n| :--- | ---: | :---: |\n| 1 | 3 | 2‸ |",
+            MoveColumnRightCommand());
+        Add(cases, "F4 move column left carries alignment and caret",
+            "| A | B | C |\n| :--- | :---: | ---: |\n| 1 | ‸2 | 3 |",
+            "| B | A | C |\n| :---: | :--- | ---: |\n| ‸2 | 1 | 3 |",
+            MoveColumnLeftCommand());
+        Add(cases, "F4 move column left refuses first column",
+            "| A | B |\n| --- | --- |\n| ‸1 | 2 |",
+            null,
+            MoveColumnLeftCommand());
+        Add(cases, "F4 move column right refuses last column",
+            "| A | B |\n| --- | --- |\n| 1 | ‸2 |",
+            null,
+            MoveColumnRightCommand());
+        Add(cases, "F4 move column refuses single-column table",
+            "| A |\n| --- |\n| ‸1 |",
+            null,
+            MoveColumnRightCommand());
+        Add(cases, "F4 move column pipeless table preserves clean style",
+            "A | B\n--- | ---\n1 | ‸2",
+            "B | A\n--- | ---\n‸2 | 1",
+            MoveColumnLeftCommand());
+        Add(cases, "F4 move column pipeless blank edge adds outer pipe",
+            "A | B\n--- | ---\n|  | ‸b",
+            "B | A\n--- | ---\n| ‸b|  |",
+            MoveColumnLeftCommand());
+        Add(cases, "F4 move column block-starter moving to first pipeless cell adds leading pipe",
+            "A | B\n--- | ---\n1 | ‸- item\n2 | # title\n3 | > quote",
+            "B | A\n--- | ---\n| ‸- item | 1\n| # title | 2\n| > quote | 3",
+            MoveColumnLeftCommand());
+        Add(cases, "F4 move column protects odd trailing backslash and keeps escaped pipe",
+            "A | B\n--- | ---\na\\|x | ‸b\\",
+            "B | A\n--- | ---\n‸b\\ | a\\|x",
+            MoveColumnLeftCommand());
+        Add(cases, "F4 move column pads short body row and preserves hidden extra column",
+            "| H1 | H2 | H3 |\n| --- | --- | --- |\n| a | ‸b |\n| x | y | z | extra |",
+            "| H1 | H3 | H2 |\n| --- | --- | --- |\n| a |  | ‸b |\n| x | z | y | extra |",
+            MoveColumnRightCommand());
+        Add(cases, "F4 move column refuses caret in hidden extra column",
+            "| H1 | H2 |\n| --- | --- |\n| x | y | ‸extra |",
+            null,
+            MoveColumnLeftCommand());
+        Add(cases, "F4 move column preserves 3-space indent without creating code block",
+            "   A | B\n   --- | ---\n   1 | ‸2",
+            "   B | A\n   --- | ---\n   ‸2 | 1",
+            MoveColumnLeftCommand());
+        Add(cases, "F4 move row down swaps body rows and keeps mixed CRLF/LF",
+            "| A | B |\r\n| --- | --- |\n| r1‸a | b1 |\r\n| r2a | b2 |",
+            "| A | B |\r\n| --- | --- |\n| r2a | b2 |\r\n| r1‸a | b1 |",
+            MoveRowDownCommand());
+        Add(cases, "F4 move row up swaps body rows and keeps caret offset",
+            "| A | B |\n| --- | --- |\n| r1 | b1 |\n| r2 | b‸2 |",
+            "| A | B |\n| --- | --- |\n| r2 | b‸2 |\n| r1 | b1 |",
+            MoveRowUpCommand());
+        Add(cases, "F4 move row refuses header, delimiter, first-up, and last-down",
+            "| ‸A | B |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |",
+            null,
+            MoveRowDownCommand());
+        Add(cases, "F4 move row refuses delimiter row",
+            "| A | B |\n| -‸-- | --- |\n| 1 | 2 |\n| 3 | 4 |",
+            null,
+            MoveRowDownCommand());
+        Add(cases, "F4 move row up refuses first body row",
+            "| A | B |\n| --- | --- |\n| ‸1 | 2 |\n| 3 | 4 |",
+            null,
+            MoveRowUpCommand());
+        Add(cases, "F4 move row down refuses last body row",
+            "| A | B |\n| --- | --- |\n| 1 | 2 |\n| ‸3 | 4 |",
+            null,
+            MoveRowDownCommand());
+        string farClose = HtmlFiller(230) + "</details>";
+        Add(cases, "B22 move row down inside details whose close is past the HTML line limit",
+            "<details>\n\n| A | B |\n| --- | --- |\n| r1‸ | b1 |\n| r2 | b2 |\n\n" + farClose,
+            "<details>\n\n| A | B |\n| --- | --- |\n| r2 | b2 |\n| r1‸ | b1 |\n\n" + farClose,
+            MoveRowDownCommand());
+        Add(cases, "B22 move column right inside details whose close is past the HTML line limit",
+            "<details>\n\n| A | B |\n| --- | --- |\n| 1‸ | 2 |\n| 3 | 4 |\n\n" + farClose,
+            "<details>\n\n| B | A |\n| --- | --- |\n| 2 | 1‸ |\n| 4 | 3 |\n\n" + farClose,
+            MoveColumnRightCommand());
+        Add(cases, "B22 move row up borderless table before an HTML table close",
+            "A | B\n--- | ---\nr1 | b1\nr2 | b‸2\n\n</table>",
+            "A | B\n--- | ---\nr2 | b‸2\nr1 | b1\n\n</table>",
+            MoveRowUpCommand());
+        Add(cases, "B22 move column left borderless table before an HTML table close",
+            "A | B\n--- | ---\n1 | ‸2\n\n</table>",
+            "B | A\n--- | ---\n‸2 | 1\n\n</table>",
+            MoveColumnLeftCommand());
+        Add(cases, "B22 move column left refuses turning row into HTML table before close",
+            "A | B\n--- | ---\n1 | ‸<table>\n\n</table>",
+            null,
+            MoveColumnLeftCommand());
+
         return cases;
+    }
+
+    static string HtmlFiller(int count) {
+        StringBuilder text = new StringBuilder();
+        for (int i = 0; i < count; i++) text.Append("filler ").Append(i.ToString(CultureInfo.InvariantCulture)).Append('\n');
+        return text.ToString();
     }
 
     static List<RichCase> BuildRichCases() {
@@ -1452,6 +1585,9 @@ internal static class MarkdownTableCommandsTests {
         });
         AddRich(cases, "live and basic cell delete wall keeps the row", delegate(MainWindow window) {
             return window.TableCellWallProbe();
+        });
+        AddRich(cases, "F4 live column and row move undo in one step", delegate(MainWindow window) {
+            return window.TableMoveAxisLiveProbe();
         });
         return cases;
     }
@@ -1550,6 +1686,18 @@ internal static class MarkdownTableCommandsTests {
             "‸| a \\| b | c |\n| --- | --- |", "cols=2", BasicTableColumnsCheck());
         AddHelper(cases, "history: six consecutive mode entries each undo and redo as one step",
             "‸a", "depth=7 popped=7 redone=7 restored=yes", ModeRunHistoryCheck());
+        AddHelper(cases, "F4 axis state on header col 0",
+            "| ‸A | B | C |\n| --- | --- | --- |\n| 1 | 2 | 3 |\n| 4 | 5 | 6 |", "T:-R--", CanMoveAxisCheck());
+        AddHelper(cases, "F4 axis state on middle body cell",
+            "| A | B | C |\n| --- | --- | --- |\n| 1 | ‸2 | 3 |\n| 4 | 5 | 6 |\n| 7 | 8 | 9 |", "T:LR-D", CanMoveAxisCheck());
+        AddHelper(cases, "F4 axis state on second of three body rows",
+            "| A | B | C |\n| --- | --- | --- |\n| 1 | 2 | 3 |\n| 4 | ‸5 | 6 |\n| 7 | 8 | 9 |", "T:LRUD", CanMoveAxisCheck());
+        AddHelper(cases, "F4 axis state on last body cell",
+            "| A | B | C |\n| --- | --- | --- |\n| 1 | 2 | 3 |\n| 4 | 5 | ‸6 |", "T:L-U-", CanMoveAxisCheck());
+        AddHelper(cases, "F4 axis state on hidden extra column allows row move only",
+            "| A | B |\n| --- | --- |\n| 1 | 2 | ‸extra |\n| 3 | 4 |", "T:---D", CanMoveAxisCheck());
+        AddHelper(cases, "F4 axis state outside table",
+            "plain ‸text", "F:----", CanMoveAxisCheck());
         return cases;
     }
 }
@@ -2800,6 +2948,26 @@ public partial class MainWindow {
         source.Select(source.Document.GetLineByNumber(5).Offset + 1, 0); LongLineBench.Idle();
         UpdateTools(); LongLineBench.Idle();
         if (!quoteButton.IsEnabled) return "the quote button stayed disabled after returning to the live view";
+        return null;
+    }
+    internal string TableMoveAxisLiveProbe() {
+        EnsureProbeEditSurface();
+        if (!LivePreviewAttached || !LiveFormat) return "live surface did not attach";
+        string fixture = "| A | B | C |\n| :--- | :---: | ---: |\n| r1 | r2 | r3 |\n| s1 | s2 | s3 |";
+        SetText(fixture); LongLineBench.Idle();
+        int atR2 = fixture.IndexOf("r2", StringComparison.Ordinal);
+        source.Select(atR2, 0); LongLineBench.Idle();
+        MoveTableAxis(1); LongLineBench.Idle();
+        string afterCol = "| A | C | B |\n| :--- | ---: | :---: |\n| r1 | r3 | r2 |\n| s1 | s3 | s2 |";
+        if (text != afterCol) return "column right wrote \"" + Flat(text) + "\"";
+        Undo(); LongLineBench.Idle();
+        if (text != fixture) return "column move undo did not restore in one step: \"" + Flat(text) + "\"";
+        source.Select(atR2, 0); LongLineBench.Idle();
+        MoveTableAxis(3); LongLineBench.Idle();
+        string afterRow = "| A | B | C |\n| :--- | :---: | ---: |\n| s1 | s2 | s3 |\n| r1 | r2 | r3 |";
+        if (text != afterRow) return "row down wrote \"" + Flat(text) + "\"";
+        Undo(); LongLineBench.Idle();
+        if (text != fixture) return "row move undo did not restore in one step: \"" + Flat(text) + "\"";
         return null;
     }
 }

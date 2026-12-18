@@ -1368,7 +1368,7 @@ internal static class ModeSwitchAbuseProbe {
                 if (at >= 0 && marked.Length == full.Length + 1 && marked.Remove(at, 1) == full) return at;
             }
         }
-        int plainLineStart = lineStart == 0 ? 0 : Canonical(MarkdownPlainText.Convert(markdown.Substring(0, lineStart))).Length + 1;
+        int plainLineStart = lineStart == 0 ? 0 : Canonical(MarkdownPlainText.Convert(markdown.Substring(0, lineStart))).Length;
         if (rawCaret == lineStart) return plainLineStart;
         return Math.Max(plainLineStart, Canonical(MarkdownPlainText.Convert(markdown.Substring(0, rawCaret))).Length);
     }

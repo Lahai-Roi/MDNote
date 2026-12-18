@@ -96,6 +96,7 @@ internal static class HtmlPasteProbeRunner {
             UnderlineToggleRoundTrips();
             LinkDestinations();
             ButtonCases();
+            CustomTagNames();
             UnchangedCases();
         } catch (Exception ex) {
             exit = 1;
@@ -107,6 +108,21 @@ internal static class HtmlPasteProbeRunner {
         File.WriteAllText(Path.Combine(dir, "html-paste-probe.txt"), text, new UTF8Encoding(false));
         File.WriteAllText(Path.Combine(dir, all && exit == 0 ? "html-paste-probe-PASS.txt" : "html-paste-probe-FAIL.txt"), text, new UTF8Encoding(false));
         return all && exit == 0 ? 0 : 1;
+    }
+
+    static void CustomTagNames() {
+        string group = Convert("<p><button-group>Save</button-group> now</p>");
+        Check("E2: <button-group> is not a <button>", group.IndexOf("Save", StringComparison.Ordinal) >= 0, group);
+        string guide = Convert("<p>A <style-guide>Text</style-guide> B</p>");
+        Check("E2: <style-guide> is not raw-text <style>", guide.IndexOf("Text", StringComparison.Ordinal) >= 0 && guide.IndexOf(" B", StringComparison.Ordinal) >= 0, guide);
+        string wrapper = Convert("<table-wrapper><table><tr><th>H</th></tr><tr><td>Cell</td></tr></table></table-wrapper><p>After</p>");
+        Check("E2: <table-wrapper> does not close the table early", wrapper.IndexOf("Cell", StringComparison.Ordinal) >= 0 && wrapper.IndexOf("After", StringComparison.Ordinal) >= 0, wrapper);
+        string card = Convert("<p-card><p>Hi</p></p-card><p>Next</p>");
+        Check("E2: <p-card> is not <p>", card.IndexOf("Hi", StringComparison.Ordinal) >= 0 && card.IndexOf("Next", StringComparison.Ordinal) >= 0, card);
+        string word = Convert("<p>Word<o:p></o:p> line</p>");
+        Check("E2: <o:p> keeps its namespaced name", word.IndexOf("Word", StringComparison.Ordinal) >= 0 && word.IndexOf("<o", StringComparison.Ordinal) < 0, word);
+        string raw = Convert("<style>.a{} /* </style-guide> */ .b{}</style><p>Body</p>");
+        Check("E2: </style-guide> does not end a real <style>", raw.IndexOf("Body", StringComparison.Ordinal) >= 0 && raw.IndexOf(".b{}", StringComparison.Ordinal) < 0 && raw.IndexOf("style-guide", StringComparison.Ordinal) < 0, raw);
     }
 
     static void GoogleExample() {
@@ -784,6 +800,24 @@ internal static class HtmlPasteProbeRunner {
         string r13RelaxVerbatimNested = MainWindow.HtmlPasteProbeRelaxBrackets("- ```\n  ~~~\n  ~~~\n  \\[x\\]\n  ```");
         Check("fb18r13-sol1 RelaxPasteBrackets keeps nested fence across verbatim lines",
             r13RelaxVerbatimNested.Contains("\\[x\\]"), r13RelaxVerbatimNested);
+        Exact("rev280 style raw text with lt keeps following paragraph",
+            "<p>Before</p><style>@media (width < 600px) { .x { color:red; } }</style><p>After</p>",
+            "Before\n\nAfter");
+        Exact("rev280 script raw text with lt and fake close tag keeps following paragraph",
+            "<p>Before</p><script>if (a < b && c > d) { var s = \"</p>\"; }</script><p>After</p>",
+            "Before\n\nAfter");
+        Exact("rev280 word commented style keeps following paragraph",
+            "<style><!-- p { color:red; } --></style><p>Keep</p>",
+            "Keep");
+        Exact("rev280 unquoted href ending in slash keeps link",
+            "<a href=https://example.org/>Visit</a>",
+            "[Visit](https://example.org/)");
+        Exact("rev280 custom style-guide element does not swallow following paragraph",
+            "<p>Before</p><style-guide>Guide</style-guide><p>After</p>",
+            "Before\n\nGuide\n\nAfter");
+        string unclosedStyleFrag = MainWindow.HtmlPasteProbeMarkdown("<html><body><style>.a{color:red}<!--StartFragment--><p>Visible</p><!--EndFragment--></body></html>", true);
+        Check("rev280 unclosed style before StartFragment does not swallow fragment",
+            unclosedStyleFrag != null && unclosedStyleFrag.Contains("Visible") && !unclosedStyleFrag.Contains("color:red"), unclosedStyleFrag ?? "<null>");
     }
 }
 }

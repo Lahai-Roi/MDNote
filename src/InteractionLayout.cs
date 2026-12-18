@@ -15,9 +15,9 @@ namespace MDNote {public partial class MainWindow {
     bool wrapQueued,wrapWanted;
     void SetWrapNow(bool value){
         if(wrapQueued||StoreGuardLive()){wrapWanted=value;if(wrapQueued)return;wrapQueued=true;DeferViewAction(delegate(bool ready){wrapQueued=false;if(ready)ApplyWrapNow(wrapWanted);});return;}
-        ApplyWrapNow(value);SavePreferences();
+        ApplyWrapNow(value);
     }
-    void ApplyWrapNow(bool value){wordWrap=value;bool keepCaret=CaretLineOnScreen();var anchor=keepCaret?null:CaptureReadingAnchor();ApplyWrap();UpdateLivePreview();if(wrapToggle!=null)wrapToggle.IsChecked=value;if(keepCaret)PositionCaretInView();else RestoreReadingAnchor(anchor);QueueSettingsHorizontalClamp();}
+    void ApplyWrapNow(bool value){wordWrap=value;bool keepCaret=CaretLineOnScreen();var anchor=keepCaret?null:CaptureReadingAnchor();ApplyWrap();UpdateLivePreview();if(wrapToggle!=null)wrapToggle.IsChecked=value;SavePreferences();if(keepCaret)PositionCaretInView();else RestoreReadingAnchor(anchor);QueueSettingsHorizontalClamp();}
 }
 internal static class WordBoundary {
     internal static bool IsWordChar(char value){return char.IsLetter(value)||char.IsDigit(value)||value=='_';}

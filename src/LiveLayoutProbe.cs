@@ -104,6 +104,7 @@ internal static class LiveLayoutProbeRunner {
             CheckCodeCopyChrome();
             CheckLongCodeCopyHover();
             CheckR48TocAndHtmlOl();
+            CheckFix280W6();
             MeasureContinuationIndent();
         } catch (Exception ex) { Check("exception", false, ex.ToString()); }
         report.Append("TOTAL PASS=").Append(passes).Append(" FAIL=").Append(failures).Append('\n');
@@ -3151,6 +3152,273 @@ internal static class LiveLayoutProbeRunner {
                 handReleased&&!handHeld&&handRestored,
                 "released="+handReleased+" held="+handHeld+" restored="+handRestored);
         } finally {r18HoverSession.Dispose();r18HoverWin.Close();}
+    }
+    static MarkdownLivePreview.Settings W6Settings(bool readOnly) {
+        return new MarkdownLivePreview.Settings {FontSize=16,Family="Malgun Gothic",LinePercent=150,WordWrap=true,HideMarkers=true,ReadOnly=readOnly};
+    }
+    static MarkdownLivePreview.Style W6StyleAt(MarkdownLivePreview.Session session,SourceEditor editor,int offset) {
+        DocumentLine line=editor.Document.GetLineByOffset(offset);
+        var info=session.Info(line);
+        int relative=offset-line.Offset;
+        var style=MarkdownLivePreview.Style.None;
+        foreach (MarkdownLivePreview.StyledPart part in info.Styles)
+            if (relative>=part.Start && relative<part.Start+part.Length) style|=part.Style;
+        return style;
+    }
+    static void W6Step(string name,Action body) {
+        try { body(); } catch (Exception ex) { Check(name,false,ex.GetType().Name+": "+ex.Message); }
+    }
+    static void CheckFix280W6() {
+        var editor=new SourceEditor {FontFamily=new FontFamily("Malgun Gothic"),FontSize=16,WordWrap=true};
+        editor.Document.UndoStack.SizeLimit=20;
+        var session=MarkdownLivePreview.Attach(editor,W6Settings(false));
+        Window window=Host(editor,700);
+        try {
+            window.Show();Pump(editor);
+            W6Step("w6-b9 replace batch",delegate { W6ReplaceBatch(editor,session); });
+            W6Step("w6-e1 long line replace",delegate { W6LongLine(editor,session); });
+            W6Step("w6-e9 cold cache replace",delegate { W6ColdCache(editor,session); });
+            W6Step("w6-b26 partial close",delegate { W6PartialClose(editor,session); });
+            W6Step("w6-e5 fence delete",delegate { W6FenceDelete(editor,session); });
+            W6Step("w6-b3 fence delete paragraph edge",delegate { W6FenceParagraphDelete(editor,session); });
+            W6Step("w6-b4 partial close repair",delegate { W6PartialCloseRepair(editor,session); });
+            W6Step("w6-b5 close space repair",delegate { W6CloseSpaceRepair(editor,session); });
+            W6Step("w6-c1 table remeasure under caret",delegate { W6TableRemeasureUnderCaret(editor,session); });
+            W6Step("w6-b29b reading remeasure",delegate { W6ReadingRemeasure(editor,session); });
+        } finally {session.Dispose();window.Close();}
+    }
+    static void W6ReplaceBatch(SourceEditor editor,MarkdownLivePreview.Session session) {
+        editor.Text="abc abc";Pump(editor);
+        bool later,overlap;
+        session.BeginVisibleReplaceBatch();
+        try {
+            later=session.ReplaceVisible(4,7,"X");
+            overlap=session.ReplaceVisible(2,5,"Y");
+        } finally {session.EndVisibleReplaceBatch();}
+        Check("w6-b9 batch refuses an edit reaching an applied match",later&&!overlap&&editor.Text=="abc X",
+            "later="+later+" overlap="+overlap+" text="+editor.Text);
+        const string twin="**ab**c**ab**";
+        editor.Text=twin;Pump(editor);
+        bool second;
+        int floor;
+        session.BeginVisibleReplaceBatch();
+        try {
+            second=session.ReplaceVisible(9,11," x");
+            floor=(int)Field(session,"replaceBatchMinAppliedOffset");
+        } finally {session.EndVisibleReplaceBatch();}
+        string after=editor.Text;
+        int changed=0;
+        while (changed<Math.Min(twin.Length,after.Length) && twin[changed]==after[changed]) changed++;
+        Check("w6-b9 batch floor covers repair edits",!second || floor<=changed,
+            "applied="+second+" floor="+floor+" firstChange="+changed+" text="+after);
+        editor.Text="**hello**";Pump(editor);
+        bool edge=session.ReplaceVisible(2,2," ",2,7);
+        string scoped=editor.Text;
+        bool inside=edge ? scoped.StartsWith("**",StringComparison.Ordinal) && scoped.EndsWith("**",StringComparison.Ordinal) : scoped=="**hello**";
+        Check("w6-b9 zero-width replace at scope edge stays inside scope",inside,"applied="+edge+" text="+scoped);
+    }
+    static void W6LongLine(SourceEditor editor,MarkdownLivePreview.Session session) {
+        string text="**Note:** "+new string('a',17000)+"TARGET"+new string('b',3000);
+        editor.Text=text;editor.Select(0,0);Pump(editor);
+        int at=text.IndexOf("TARGET",StringComparison.Ordinal);
+        bool replaced=false;
+        string error="";
+        try { replaced=session.ReplaceVisible(at,at+6,"DONE"); } catch (Exception ex) { error=ex.GetType().Name; }
+        Check("w6-e1 replace past parse limit on a long line",
+            replaced && error.Length==0 && editor.Text.IndexOf("DONE",StringComparison.Ordinal)==at && editor.Text.Length==text.Length-2,
+            "replaced="+replaced+" error="+error+" at="+at);
+    }
+    static void W6ColdCache(SourceEditor editor,MarkdownLivePreview.Session session) {
+        var source=new StringBuilder("top\n");
+        for (int i=0;i<1150;i++) source.Append("filler ").Append(i).Append('\n');
+        source.Append("\n- item\n\n<table>\n<tr><td>cell</td></tr>\n</table>\n\nend\n");
+        editor.Text=source.ToString();editor.Select(0,0);Pump(editor);
+        editor.Document.Insert(0,"x\n");
+        session.QueueBlockWarmup(editor.Document.LineCount);
+        DocumentLine item=editor.Document.GetLineByNumber(FindLine(editor,"- item"));
+        string before=editor.Text;
+        bool marker=session.ReplaceVisible(item.Offset,item.Offset+2,"");
+        Check("w6-e9 cold block cache keeps the list marker guard",!marker && editor.Text==before,"replaced="+marker);
+        editor.Document.Insert(0,"y\n");
+        session.QueueBlockWarmup(editor.Document.LineCount);
+        int cell=editor.Text.IndexOf("<td>cell",StringComparison.Ordinal)+4;
+        bool html=session.ReplaceVisible(cell,cell+4,"a<b");
+        Check("w6-e9 cold block cache keeps HTML table escaping",editor.Text.IndexOf("a<b",StringComparison.Ordinal)<0,
+            "replaced="+html);
+        Pump(editor);
+    }
+    static void W6PartialClose(SourceEditor editor,MarkdownLivePreview.Session session) {
+        const MarkdownLivePreview.Style bold=MarkdownLivePreview.Style.Bold, italic=MarkdownLivePreview.Style.Italic, strike=MarkdownLivePreview.Style.Strike;
+        W6EndedTyping("w6-b26 italic reopens before a Korean particle",editor,session,"**_사과_**를",8,"**","나무",false,italic,bold,"를","사과",bold|italic);
+        W6EndedTyping("w6-b26 italic reopens after strike ends before a particle",editor,session,"~~_사과_~~를",8,"~~","나무",false,italic,strike,"를","사과",strike|italic);
+        W6EndedTyping("w6-b26 close space commits before a Korean particle",editor,session,"**_사과_**를",8,"**","나무",true,italic,bold,"를","사과",bold|italic);
+        W6EndedTyping("w6-b26 partial close keeps the adjacent italic span",editor,session,"**_a_**_b_",7,"**","x",false,italic,bold,null,"b",italic);
+        W6EndedTyping("w6-b26 triple run ends bold",editor,session,"***a***",7,"**","x",false,italic,bold,null,"a",bold|italic);
+        W6EndedTyping("w6-b26 triple run ends italic",editor,session,"***a***",7,"*","x",false,bold,italic,null,"a",bold|italic);
+    }
+    static void W6EndedTyping(string name,SourceEditor editor,MarkdownLivePreview.Session session,string source,int caret,string ended,string typed,bool viaSpace,
+        MarkdownLivePreview.Style want,MarkdownLivePreview.Style drop,string plainTail,string keepText,MarkdownLivePreview.Style keep) {
+        editor.Text=source;editor.Document.UndoStack.ClearAll();editor.Select(caret,0);Pump(editor);
+        session.NoteStyleEnded(editor.CaretOffset,ended);
+        if (viaSpace) editor.TextArea.PerformTextInput(" ");
+        string beforeCommit=editor.Text;
+        editor.TextArea.PerformTextInput(typed);
+        int placed=editor.CaretOffset;
+        Pump(editor);
+        string text=editor.Text;
+        int at=text.IndexOf(typed,StringComparison.Ordinal);
+        var style=at<0 ? MarkdownLivePreview.Style.None : W6StyleAt(session,editor,at);
+        bool styled=at>=0 && (style&want)==want && (style&drop)==0;
+        bool tail=plainTail==null || (text.EndsWith(plainTail,StringComparison.Ordinal) &&
+            (W6StyleAt(session,editor,text.Length-plainTail.Length)&(want|drop))==0);
+        int keepAt=text.LastIndexOf(keepText,StringComparison.Ordinal);
+        bool kept=keepAt>=0 && (W6StyleAt(session,editor,keepAt)&keep)==keep;
+        bool caretOk=at>=0 && placed==at+typed.Length;
+        editor.Undo();Pump(editor);
+        bool undone=editor.Text==beforeCommit;
+        Check(name,styled&&tail&&kept&&caretOk&&undone,
+            "text="+text+" style="+style+" tail="+tail+" kept="+kept+" caret="+placed+"/"+(at+typed.Length)+" undo="+editor.Text);
+    }
+    static void W6FenceDelete(SourceEditor editor,MarkdownLivePreview.Session session) {
+        editor.Text="```\ncode\n```\n**abcdef**\n";editor.Document.UndoStack.ClearAll();Pump(editor);
+        string original=editor.Text;
+        editor.Select(6,12);
+        var outcome=session.TryGuardedReplace(6,12,null,MarkdownLivePreview.EditOrigin.Delete);Pump(editor);
+        string text=editor.Text;
+        int def=text.IndexOf("def",StringComparison.Ordinal);
+        bool kept=text.StartsWith("co",StringComparison.Ordinal) && def>=0 && text.IndexOf("abc",StringComparison.Ordinal)<0 &&
+            text.IndexOf("code",StringComparison.Ordinal)<0 && text.IndexOf("```",StringComparison.Ordinal)<0 &&
+            (W6StyleAt(session,editor,def)&MarkdownLivePreview.Style.Bold)!=0;
+        editor.Undo();Pump(editor);
+        Check("w6-e5 fence delete into half-selected bold keeps unselected text",
+            outcome==MarkdownLivePreview.GuardOutcome.Applied && kept && editor.Text==original,
+            "outcome="+outcome+" text="+text+" undo="+(editor.Text==original));
+        editor.Text="__bold__\n```\ncode\n```\n";editor.Document.UndoStack.ClearAll();Pump(editor);
+        original=editor.Text;
+        editor.Select(4,11);
+        outcome=session.TryGuardedReplace(4,11,null,MarkdownLivePreview.EditOrigin.Delete);Pump(editor);
+        text=editor.Text;
+        kept=text.IndexOf("bo",StringComparison.Ordinal)>=0 && text.IndexOf("de",StringComparison.Ordinal)>=0 &&
+            text.IndexOf("ld",StringComparison.Ordinal)<0 && text.IndexOf("code",StringComparison.Ordinal)<0 &&
+            text.IndexOf("```",StringComparison.Ordinal)<0;
+        editor.Undo();Pump(editor);
+        Check("w6-e5 fence delete from half-selected bold into code keeps unselected text",
+            outcome==MarkdownLivePreview.GuardOutcome.Applied && kept && editor.Text==original,
+            "outcome="+outcome+" text="+text+" undo="+(editor.Text==original));
+    }
+    static int W6MarkerPairs(string text) {
+        int count=0;
+        for (int at=text.IndexOf("**",StringComparison.Ordinal);at>=0;at=text.IndexOf("**",at+2,StringComparison.Ordinal)) count++;
+        return count;
+    }
+    static void W6FenceParagraphDelete(SourceEditor editor,MarkdownLivePreview.Session session) {
+        editor.Text="**alpha beta**\n```\ncode\n```\nnext";editor.Document.UndoStack.ClearAll();Pump(editor);
+        editor.Select(8,20);
+        var outcome=session.TryGuardedReplace(8,20,null,MarkdownLivePreview.EditOrigin.Delete);Pump(editor);
+        string text=editor.Text;
+        Check("w6-b3 delete from bold into the closing fence rebalances the closer",
+            outcome==MarkdownLivePreview.GuardOutcome.Applied && text=="**alpha** next","outcome="+outcome+" text="+text);
+        editor.Text="intro\n```\ncode\n```\n**bold text**";editor.Document.UndoStack.ClearAll();Pump(editor);
+        string original=editor.Text;
+        int fenceEnd=original.IndexOf("**bold",StringComparison.Ordinal)-1;
+        editor.Select(fenceEnd,8);
+        outcome=session.TryGuardedReplace(fenceEnd,8,null,MarkdownLivePreview.EditOrigin.Delete);Pump(editor);
+        text=editor.Text;
+        bool held=outcome==MarkdownLivePreview.GuardOutcome.Applied ||
+            (text==original && editor.SelectionStart==fenceEnd && editor.SelectionLength==8);
+        Check("w6-b3 delete from the closing fence into bold keeps balanced markers or restores the selection",
+            held && (W6MarkerPairs(text)&1)==0,"outcome="+outcome+" text="+text+" selection="+editor.SelectionStart+"/"+editor.SelectionLength);
+    }
+    static void W6PartialCloseRepair(SourceEditor editor,MarkdownLivePreview.Session session) {
+        editor.Text="**_안녕_**하세요";editor.Document.UndoStack.ClearAll();editor.Select(8,0);Pump(editor);
+        session.NoteStyleEnded(editor.CaretOffset,"**");
+        editor.TextArea.PerformTextInput("하");Pump(editor);
+        string text=editor.Text;
+        Check("w6-b4 partial close repairs CJK reopened italic cleanly",
+            text=="**_안녕_***하*하세요","text="+text);
+        editor.Text="***hi***there";editor.Document.UndoStack.ClearAll();editor.Select(8,0);Pump(editor);
+        session.NoteStyleEnded(editor.CaretOffset,"**");
+        editor.TextArea.PerformTextInput("a");Pump(editor);
+        string ascii=editor.Text;
+        Check("w6-b4 partial close keeps valid markers on triple-star ASCII boundary",
+            ascii=="***hi**a*there","text="+ascii);
+        editor.Text="**~~hi~~**";editor.Document.UndoStack.ClearAll();editor.Select(6,0);Pump(editor);
+        editor.TextArea.PerformTextInput(" ");Pump(editor);
+        session.NoteStyleEnded(editor.CaretOffset,"~~");
+        int armedCaret;
+        bool armedOk=session.CommitArmedWithCloseSpace(editor.CaretOffset,"*","a","*",out armedCaret);Pump(editor);
+        Check("w6-r4 partial close with armed italic keeps markdown triple-star without html",
+            armedOk&&editor.Text=="**~~hi~~** ***a***","ok="+armedOk+" text="+editor.Text);
+        editor.Text="**ha ha** world";Pump(editor);
+        bool staleSplit=true;
+        session.BeginVisibleReplaceBatch();
+        try {
+            session.ReplaceVisible(5,10,"");
+            staleSplit=session.ReplaceVisible(2,5,"");
+        } finally {session.EndVisibleReplaceBatch();}
+        Check("w6-r6 unanchored stale match splitting moved closer is refused",
+            !staleSplit&&editor.Text=="**ha** world","staleSplit="+staleSplit+" text="+editor.Text);
+    }
+    static void W6CloseSpaceRepair(SourceEditor editor,MarkdownLivePreview.Session session) {
+        editor.Text="**Required**";editor.Document.UndoStack.ClearAll();editor.Select(10,0);Pump(editor);
+        editor.TextArea.PerformTextInput(" ");
+        editor.TextArea.PerformTextInput("*");Pump(editor);
+        string text=editor.Text;
+        Check("w6-b5 close space commit repairs the literal marker without raw closers",
+            text=="<strong>Required *</strong>","text="+text);
+    }
+    static void W6TableRemeasureUnderCaret(SourceEditor editor,MarkdownLivePreview.Session session) {
+        editor.Text="intro\n\n| h | v |\n| --- | --- |\n| 1 | c |\n\nend";Pump(editor);
+        DocumentLine row=editor.Document.GetLineByNumber(5);
+        editor.Select(row.Offset+2,0);Pump(editor);
+        var layout=session.Info(row).Row;
+        if (layout==null) { Check("w6-c1 multi-cell edit under the caret remeasures other columns",false,"table row missing"); return; }
+        var table=layout.Table;
+        var idle=(DispatcherTimer)Field(session,"tableIdle");
+        MethodInfo tick=typeof(MarkdownLivePreview.Session).GetMethod("TableIdle",Members);
+        idle.Stop();
+        tick.Invoke(session,new object[] {null,EventArgs.Empty});Pump(editor);
+        double before=table.Widths.Length>1 ? table.Widths[1] : 0;
+        editor.Document.Replace(row.Offset,row.Length,"| 1 | a much longer second column cell |");
+        editor.Select(row.Offset+2,0);
+        bool queued=table.PendingRemeasure && table.NeedsFull;
+        idle.Stop();
+        tick.Invoke(session,new object[] {null,EventArgs.Empty});Pump(editor);
+        double after=table.Widths.Length>1 ? table.Widths[1] : 0;
+        Check("w6-c1 multi-cell edit under the caret remeasures other columns",queued && !table.PendingRemeasure && after>before+1,
+            "queued="+queued+" pending="+table.PendingRemeasure+" before="+N(before)+" after="+N(after));
+        editor.Select(0,0);Pump(editor);
+        table.Restart();
+        table.Work=(double[])table.Widths.Clone();
+        table.WorkMinima=(double[])table.Minima.Clone();
+        table.WorkAlign=(int[])table.Align.Clone();
+        table.Count=table.Widths.Length+1;
+        int version=table.Version;
+        typeof(MarkdownLivePreview.Session).GetMethod("CompleteTable",Members).Invoke(session,new object[] {table,true});
+        Check("w6-c1 an empty column count change bumps the table version",table.Version>version,
+            "version="+version+"->"+table.Version+" count="+table.Count);
+    }
+    static void W6ReadingRemeasure(SourceEditor editor,MarkdownLivePreview.Session session) {
+        editor.Text="intro\n\n| h | v |\n| --- | --- |\n| 1 | cell |\n\nend";Pump(editor);
+        DocumentLine row=editor.Document.GetLineByNumber(5);
+        editor.Select(row.Offset+2,0);Pump(editor);
+        var layout=session.Info(row).Row;
+        if (layout==null) { Check("w6-b29b reading-mode switch resumes pending table remeasure",false,"table row missing"); return; }
+        var idle=(DispatcherTimer)Field(session,"tableIdle");
+        MethodInfo tick=typeof(MarkdownLivePreview.Session).GetMethod("TableIdle",Members);
+        idle.Stop();
+        layout.Table.PendingRemeasure=true;
+        tick.Invoke(session,new object[] {null,EventArgs.Empty});
+        bool held=layout.Table.PendingRemeasure;
+        idle.Stop();
+        try {
+            session.Update(W6Settings(true));
+            bool resumed=idle.IsEnabled;
+            tick.Invoke(session,new object[] {null,EventArgs.Empty});
+            bool remeasured=!layout.Table.PendingRemeasure;
+            Check("w6-b29b reading-mode switch resumes pending table remeasure",held&&resumed&&remeasured,
+                "heldWhileEditing="+held+" timer="+resumed+" remeasured="+remeasured);
+        } finally {session.Update(W6Settings(false));Pump(editor);}
     }
     static Run FirstRun(InlineCollection inlines) { foreach(Inline inline in inlines) { var run=inline as Run; if(run!=null&&!Object.Equals(run.Tag,"marker"))return run; var span=inline as Span; if(span!=null) { run=FirstRun(span.Inlines); if(run!=null)return run; } } return null; }
     static bool DiscMarker(string text) { return text=="•"||text=="●"||text==""||text=="·"||text=="\u009f"; }

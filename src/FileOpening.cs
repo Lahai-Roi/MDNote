@@ -1,7 +1,7 @@
 using System;using System.IO;using System.Text;using System.Collections.Generic;using System.Threading;using System.Threading.Tasks;using System.Windows;using System.Windows.Controls;using System.Windows.Documents;using System.Windows.Media;using System.Windows.Threading;
 namespace MDNote {public partial class MainWindow {
 sealed class FileOperation {internal string Name;internal int? CodePage;internal bool ConvertMode,ForceTab,ForceEditing,Reopen,Requeued,BringToForeground;internal DocumentTab Document;internal MainWindow HandoffWindow;internal ModeConversionToken ConversionToken;
-internal OpenedFile Prepared;
+internal OpenedFile Prepared;internal bool SuppressPositionRestore;
 internal bool SaveMode,TargetPlain,Started;internal string SaveTarget,SaveApprovedPath,SaveApprovedVersion,SaveExpectedPath,SaveExpectedVersion;internal DiskFile.Target SaveResolvedTarget;internal bool HasBeforeView,BeforeEditing,BeforePreview;internal Encoding SaveEncoding;internal Action<bool> AfterWrite;internal System.Threading.Tasks.TaskCompletionSource<bool> Completion;}
 #if PROBES
 internal Action<string> FileOpenMeasurement;
@@ -402,13 +402,24 @@ async Task OpenPreparedFileCoreAsync(string name,int? codePage,CancellationToken
     if(operation!=null)operation.Document=activeDocument;
     ApplyLoadedFile(full,loaded.Text,loaded.Encoding,loaded.Fingerprint,loaded.Bytes,loaded.Buffer,loaded.Newline,codePage,loaded.Stamp,operation!=null&&operation.ForceEditing?(bool?)true:null);
     if(operation!=null)operation.Prepared=null;
-    MeasureFileOpen("apply-loaded-done");RememberRecent(full);CaptureTab();RefreshTabCaption();MeasureFileOpen("open-refresh-done");
-    await Dispatcher.InvokeAsync(new Action(delegate{}),DispatcherPriority.Background);
-    await Dispatcher.InvokeAsync(new Action(delegate{if(fileOpenClosed||cancellation.IsCancellationRequested)return;UpdateLayout();MeasureFileOpen("first-layout-done");}),DispatcherPriority.Loaded);
-    await DrainFileOpenBackgroundWorkAsync(operation);
-    await Dispatcher.InvokeAsync(new Action(delegate{if(fileOpenClosed||cancellation.IsCancellationRequested)return;if(OwnsOpenView(operation))PrepareFileOpenLayout();CompleteFileOpenUnlock(operation);}),DispatcherPriority.Loaded);
+    MeasureFileOpen("apply-loaded-done");MarkFilePositionBaseline(activeDocument);RememberRecent(full);CaptureTab();RefreshTabCaption();MeasureFileOpen("open-refresh-done");
+    DocumentTab restoreTab=operation!=null&&operation.SuppressPositionRestore?null:activeDocument;var restoreDocument=source==null?null:source.Document;object restoreVersion=restoreDocument==null?null:restoreDocument.Version;
+    if(rememberFilePosition&&restoreTab!=null&&restoreDocument!=null)restoreTab.PositionPending=true;
+    try{
+        await Dispatcher.InvokeAsync(new Action(delegate{}),DispatcherPriority.Background);
+        await Dispatcher.InvokeAsync(new Action(delegate{if(fileOpenClosed||cancellation.IsCancellationRequested)return;UpdateLayout();MeasureFileOpen("first-layout-done");}),DispatcherPriority.Loaded);
+        await DrainFileOpenBackgroundWorkAsync(operation);
+        await Dispatcher.InvokeAsync(new Action(delegate{
+            if(fileOpenClosed||cancellation.IsCancellationRequested)return;
+            bool untouchedBeforeLayout=source!=null&&Object.ReferenceEquals(source.Document,restoreDocument)&&IsInitialHomeCaret(source,restoreDocument)&&source.SelectionLength==0&&source.VerticalOffset<=.5&&source.HorizontalOffset<=.5;
+            if(OwnsOpenView(operation))PrepareFileOpenLayout();
+            int expectedHome=untouchedBeforeLayout&&source!=null&&Object.ReferenceEquals(source.Document,restoreDocument)&&source.SelectionLength==0&&source.VerticalOffset<=.5&&source.HorizontalOffset<=.5?source.CaretIndex:-1;
+            if(!TryRestoreFilePosition(restoreTab,full,restoreDocument,restoreVersion,expectedHome)&&untouchedBeforeLayout&&Object.ReferenceEquals(restoreTab,activeDocument))MarkFilePositionBaseline(restoreTab);
+            CompleteFileOpenUnlock(operation);
+        }),DispatcherPriority.Loaded);
+    }finally{if(restoreTab!=null)restoreTab.PositionPending=false;}
 }
-void OpenFileInNewWindow(string full,int? codePage,OpenedFile prepared,bool reopen,bool forceEditing,FileOperation handoff=null){var other=new MainWindow();other.SetOpenInTabs(false);other.Show();other.EnsureVisibleForeground();var next=new FileOperation {Name=full,CodePage=codePage,Prepared=prepared,Reopen=reopen,ForceEditing=forceEditing};if(handoff!=null&&handoff.Completion!=null){handoff.HandoffWindow=other;next.Completion=handoff.Completion;handoff.Completion=null;}other.EnqueueFileOperation(next);}
+void OpenFileInNewWindow(string full,int? codePage,OpenedFile prepared,bool reopen,bool forceEditing,FileOperation handoff=null){var other=new MainWindow();other.SetOpenInTabs(false);other.Show();other.EnsureVisibleForeground();var next=new FileOperation {Name=full,CodePage=codePage,Prepared=prepared,Reopen=reopen,ForceEditing=forceEditing,SuppressPositionRestore=handoff!=null&&handoff.SuppressPositionRestore};if(handoff!=null&&handoff.Completion!=null){handoff.HandoffWindow=other;next.Completion=handoff.Completion;handoff.Completion=null;}other.EnqueueFileOperation(next);}
 void ApplyLoadedFile(string name,string value,Encoding encoding,string fingerprint,byte[] originalBytes,string normalizedBuffer=null,string newline=null,int? explicitCodePage=null,DiskStamp stamp=null,bool? openEditing=null,bool restoreSourceView=false){recoveredDocument=false;documentEncoding=encoding;this.explicitCodePage=explicitCodePage;documentFingerprint=fingerprint;documentFingerprintPath=Path.GetFullPath(name);TakeLoadedFileStamp(documentFingerprintPath,stamp);documentNewline=newline??DetectNewline(value);string buffer=normalizedBuffer??NormalizeLineEndings(value,documentNewline);documentOriginalBytes=normalizedBuffer!=null?originalBytes:buffer==value?null:originalBytes;textMode=String.Equals(Path.GetExtension(name),".txt",StringComparison.OrdinalIgnoreCase);path=Path.GetFullPath(name);ClearSavedState();SetPreviewSilently(false);bool previous=applyingLoadedFile;applyingLoadedFile=true;bool targetEditing=openEditing??alwaysEditing;try{loading=true;editing=targetEditing;loading=false;SetText(buffer);SetModeRestoring(targetEditing,restoreSourceView);source.ScrollToHome();}finally{applyingLoadedFile=previous;}StoreSavedBaseline(buffer,true);UpdateTitle();RefreshSearch();}
 Window fileOpenBarStand;
 System.Threading.Thread fileOpenBarStandThread;

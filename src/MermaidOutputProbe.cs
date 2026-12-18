@@ -71,6 +71,7 @@ static class MermaidOutputProbe {
             PrintChecks();
             RichCopyChecks();
             BudgetChecks();
+            PromoteChecks();
         } catch (Exception ex) {
             All = false;
             Report.Append("FAIL probe exception: ").Append(ex).Append('\n');
@@ -345,6 +346,19 @@ static class MermaidOutputProbe {
         Check("d. a url() paint keeps its colour fallback",
             fallback != null && fallback.IndexOf("url(", StringComparison.OrdinalIgnoreCase) < 0 && fallback.IndexOf("#4e79a7", StringComparison.Ordinal) >= 0,
             fallback == null ? "null" : fallback);
+        string prefixedAttrs = MermaidOutput.SanitizeSvg(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:foo=\"urn:foo\" width=\"10\" height=\"10\">" +
+            "<rect x=\"0\" foo:x=\"1\" y=\"1\" width=\"8\" height=\"8\" foo:fill=\"red\"/>" +
+            "</svg>");
+        Check("d. prefixed attributes neither collide with nor become plain SVG attributes",
+            prefixedAttrs != null && prefixedAttrs.IndexOf("x=\"0\"", StringComparison.Ordinal) >= 0 &&
+                prefixedAttrs.IndexOf("x=\"1\"", StringComparison.Ordinal) < 0 && prefixedAttrs.IndexOf("fill=\"red\"", StringComparison.Ordinal) < 0 &&
+                prefixedAttrs.IndexOf("<rect", StringComparison.Ordinal) >= 0,
+            prefixedAttrs == null ? "null" : prefixedAttrs);
+        Check("d. a repeated prefixed attribute is still not well-formed",
+            MermaidOutput.SanitizeSvg(
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:foo=\"urn:foo\" width=\"10\" height=\"10\">" +
+                "<rect foo:x=\"1\" foo:x=\"2\" width=\"8\" height=\"8\"/></svg>") == null, null);
         // A style that would lay the picture over the whole exported page.
         string overlay = MermaidOutput.SanitizeSvg(
             "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\" " +
@@ -685,6 +699,26 @@ static class MermaidOutputProbe {
             "block=" + blockContainers + " images=" + images);
         Check("h. print: the inline formula, two check boxes and the key are InlineUIContainers", mathInlines == 1 && boxes == 2 && inlineContainers == 4,
             "inline=" + inlineContainers + " math=" + mathInlines + " boxes=" + boxes);
+    }
+
+    static void PromoteChecks() {
+        MermaidRender.ClearCaches();
+        long callsBefore = MermaidOutput.DiagEngineCalls;
+        long promotesBefore = MermaidEngine.DiagPromotes;
+        string tailSource = "flowchart LR\n  P0[PromoteTarget] --> P1[Done]";
+        string tailKey = MermaidRender.FenceSource(tailSource) + MermaidRender.Suffix("Segoe UI", 16, 1.0);
+        for (int i = 0; i < 8; i++) {
+            string filler = "flowchart TD\n  A" + i + " --> B" + i + " --> C" + i + " --> D" + i;
+            string fk = MermaidRender.FenceSource(filler) + MermaidRender.Suffix("Segoe UI", 16, 1.0);
+            MermaidRender.Request(fk, filler, "Segoe UI", 16, 1.0, null);
+        }
+        MermaidRender.Request(tailKey, tailSource, "Segoe UI", 16, 1.0, null);
+        double pw, ph;
+        string promotedSvg = MermaidOutput.RenderSvg(tailSource, "Segoe UI", 16, out pw, out ph);
+        Check("i. export joining queued preview flight promotes and reuses SVG",
+            !string.IsNullOrEmpty(promotedSvg) && pw > 0 && ph > 0 && MermaidOutput.DiagEngineCalls == callsBefore && MermaidEngine.DiagPromotes > promotesBefore,
+            "len=" + (promotedSvg == null ? 0 : promotedSvg.Length) + " w=" + N(pw) + " callsDelta=" + (MermaidOutput.DiagEngineCalls - callsBefore)
+                + " promotesDelta=" + (MermaidEngine.DiagPromotes - promotesBefore));
     }
 
     // ---- report ----------------------------------------------------------------------------

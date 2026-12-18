@@ -25,6 +25,16 @@ static class HtmlExportProbe {
         Report.Append('\n');
     }
     static string Norm(string html){return html.Replace("\r\n","\n");}
+    static bool MakeJunction(string link,string target){
+        try{
+            var info=new ProcessStartInfo("cmd.exe","/c mklink /J \""+link+"\" \""+target+"\""){CreateNoWindow=true,UseShellExecute=false,RedirectStandardOutput=true,RedirectStandardError=true,WindowStyle=ProcessWindowStyle.Hidden};
+            using(var process=Process.Start(info)){
+                process.StandardOutput.ReadToEnd();process.StandardError.ReadToEnd();
+                process.WaitForExit(10000);
+            }
+            return Directory.Exists(link);
+        }catch(Exception){return false;}
+    }
     // One check per fragment; the first missing one names itself in the report.
     static void Has(string name,string html,params string[] fragments){
         string page=Norm(html);
@@ -841,6 +851,149 @@ static class HtmlExportProbe {
             string written=File.Exists(changed)?Read(changed):"";
             Check("saveas-html-existing-changed-retry-yes",!res4&&(bool)Peek(window,"LastSaveCancelled")&&!(bool)Peek(window,"LastSaveReported")&&MainWindow.ConflictPrompts==1&&written.IndexOf("<h1 id=\"제목\">제목</h1>",StringComparison.Ordinal)>=0,
                 "res="+res4+" prompts="+MainWindow.ConflictPrompts+" hasTitle="+(written.IndexOf("<h1 id=\"제목\">제목</h1>",StringComparison.Ordinal)>=0));
+
+            // F7: Embedded single-file HTML export tests.
+            string f7Dir=Path.Combine(exportDir,"f7-embed-"+stamp);
+            string f7ImgDir=Path.Combine(f7Dir,"assets");
+            Directory.CreateDirectory(f7ImgDir);
+            byte[] pngBytes=new byte[]{0x89,0x50,0x4E,0x47,0x0D,0x0A,0x1A,0x0A,0,0,0,0};
+            byte[] svgBytes=new UTF8Encoding(false).GetBytes("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"></svg>");
+            string pngPath=Path.Combine(f7ImgDir,"sample pic.png");
+            string svgPath=Path.Combine(f7ImgDir,"icon.svg");
+            string bigPath=Path.Combine(f7ImgDir,"big.png");
+            string txtPath=Path.Combine(f7ImgDir,"note.txt");
+            File.WriteAllBytes(pngPath,pngBytes);
+            File.WriteAllBytes(svgPath,svgBytes);
+            File.WriteAllBytes(bigPath,new byte[2048]);
+            File.WriteAllText(txtPath,"not an image",new UTF8Encoding(false));
+            string docPath=Path.Combine(f7Dir,"doc.md");
+            string htmlOut=Path.Combine(f7Dir,"out.html");
+            string f7Md="[TOC]\n\n# ![hdr](assets/sample%20pic.png) Title\n\n"
+                +"![png](assets/sample%20pic.png)\n\n"
+                +"<img src=\"assets/icon.svg\" alt=\"svg\">\n\n"
+                +"![miss](assets/missing.png)\n\n"
+                +"![txt](assets/note.txt)\n\n"
+                +"![unc](\\\\server\\share\\x.png)\n";
+            var linkedRes=HtmlExporter.ConvertWithReport(f7Md,docPath,htmlOut,"ko","[이미지: ",false,false);
+            Check("f7-linked-keeps-paths",linkedRes.EmbeddedCount==0&&linkedRes.SkippedCount==0&&linkedRes.Html.IndexOf("data:image/",StringComparison.Ordinal)<0,
+                "emb="+linkedRes.EmbeddedCount+" skip="+linkedRes.SkippedCount);
+            var embRes=HtmlExporter.ConvertWithReport(f7Md,docPath,htmlOut,"ko","[이미지: ",false,true);
+            string pngB64="data:image/png;base64,"+Convert.ToBase64String(pngBytes);
+            string svgB64="data:image/svg+xml;base64,"+Convert.ToBase64String(svgBytes);
+            Check("f7-embed-png-and-svg-base64",
+                embRes.EmbeddedCount==3&&embRes.SkippedCount==3&&
+                embRes.Html.IndexOf(pngB64,StringComparison.Ordinal)>=0&&
+                embRes.Html.IndexOf(svgB64,StringComparison.Ordinal)>=0&&
+                embRes.Html.IndexOf("<svg xmlns",StringComparison.Ordinal)<0&&
+                embRes.Html.IndexOf("assets/missing.png",StringComparison.Ordinal)>=0&&
+                File.Exists(pngPath),
+                "emb="+embRes.EmbeddedCount+" skip="+embRes.SkippedCount);
+            int oldFileCap=HtmlExporter.ProbeMaxImageBytes;
+            long oldTotalCap=HtmlExporter.ProbeMaxTotalBytes;
+            try{
+                HtmlExporter.ProbeMaxImageBytes=1024;
+                HtmlExporter.ProbeMaxTotalBytes=25;
+                string capMd="![a](assets/sample%20pic.png) ![b](assets/sample%20pic.png) ![c](assets/sample%20pic.png) ![big](assets/big.png)";
+                var capRes=HtmlExporter.ConvertWithReport(capMd,docPath,htmlOut,"ko","[이미지: ",false,true);
+                Check("f7-per-file-and-total-budget-caps",capRes.EmbeddedCount==2&&capRes.SkippedCount==2,
+                    "emb="+capRes.EmbeddedCount+" skip="+capRes.SkippedCount);
+            }finally{
+                HtmlExporter.ProbeMaxImageBytes=oldFileCap;
+                HtmlExporter.ProbeMaxTotalBytes=oldTotalCap;
+            }
+            string saveAsEmbOut=Path.Combine(f7Dir,"saveas-emb.html");
+            File.WriteAllText(docPath,"![p](assets/sample%20pic.png)\n![m](assets/missing.png)\n",new UTF8Encoding(false));
+            Call(window,"LoadFileCore",docPath);Pump();
+            MainWindow.SaveTargetPicker=delegate(string name){return saveAsEmbOut;};
+            MainWindow.SaveTargetHtmlMode=NativeSaveDialog.HtmlExportMode.Embedded;
+            try{
+                bool embSaveRet=(bool)Call(window,"Save",true);Pump();
+                string embWritten=File.Exists(saveAsEmbOut)?Read(saveAsEmbOut):"";
+                int skipped=(int)Peek(window,"LastHtmlExportSkipped");
+                Check("f7-saveas-embedded-mode-roundtrip",!embSaveRet&&skipped==1&&embWritten.IndexOf(pngB64,StringComparison.Ordinal)>=0&&embWritten.IndexOf("assets/missing.png",StringComparison.Ordinal)>=0,
+                    "ret="+embSaveRet+" skipped="+skipped+" hasPng="+(embWritten.IndexOf(pngB64,StringComparison.Ordinal)>=0));
+            }finally{
+                MainWindow.SaveTargetHtmlMode=NativeSaveDialog.HtmlExportMode.None;
+            }
+
+            File.WriteAllBytes(Path.Combine(f7ImgDir,"pic.jfif"),pngBytes);
+            File.WriteAllBytes(Path.Combine(f7ImgDir,"copy.png"),pngBytes);
+            var jfifRes=HtmlExporter.ConvertWithReport("![j](assets/pic.jfif)",docPath,htmlOut,"ko","[이미지: ",false,true);
+            Check("f7-jfif-embeds-as-jpeg",jfifRes.EmbeddedCount==1&&jfifRes.Html.IndexOf("data:image/jpeg;base64,"+Convert.ToBase64String(pngBytes),StringComparison.Ordinal)>=0,
+                "emb="+jfifRes.EmbeddedCount);
+            var rootRes=HtmlExporter.ConvertWithReport("![r](/assets/x.png)",docPath,htmlOut,"ko","[이미지: ",false,true);
+            Check("f7-root-relative-not-embedded",rootRes.EmbeddedCount==0&&rootRes.Html.IndexOf("data:image/",StringComparison.Ordinal)<0&&rootRes.Html.IndexOf("\"/assets/x.png\"",StringComparison.Ordinal)>=0,
+                "emb="+rootRes.EmbeddedCount);
+            var rootRebase=HtmlExporter.ConvertWithReport("![r](/assets/x.png)",docPath,Path.Combine(f7Dir,"sub","out.html"),"ko","[이미지: ",false,false);
+            Check("f7-root-relative-kept-on-rebase",rootRebase.Html.IndexOf("\"/assets/x.png\"",StringComparison.Ordinal)>=0&&rootRebase.Html.IndexOf("../assets/x.png",StringComparison.Ordinal)<0&&rootRebase.Html.IndexOf("file:///",StringComparison.Ordinal)<0,
+                "html lacks preserved root path");
+            var wildRes=HtmlExporter.ConvertWithReport("![w](assets/s*.png)",docPath,htmlOut,"ko","[이미지: ",false,true);
+            Check("f7-wildcard-image-name-rejected",wildRes.EmbeddedCount==0&&wildRes.Html.IndexOf("data:image/",StringComparison.Ordinal)<0&&!HtmlExporter.HasReparsePoint(pngPath,f7Dir)&&HtmlExporter.HasReparsePoint(Path.Combine(f7ImgDir,"*.png"),f7Dir),
+                "emb="+wildRes.EmbeddedCount);
+            int oldEncodes=HtmlExporter.ProbeEncodeCount;
+            int oldCapFile=HtmlExporter.ProbeMaxImageBytes;
+            long oldCapTotal=HtmlExporter.ProbeMaxTotalBytes;
+            try{
+                HtmlExporter.ProbeMaxImageBytes=1024;
+                HtmlExporter.ProbeMaxTotalBytes=13;
+                HtmlExporter.ProbeEncodeCount=0;
+                var budgetRes=HtmlExporter.ConvertWithReport("![a](assets/sample%20pic.png) ![b](assets/copy.png) ![c](assets/pic.jfif)",docPath,htmlOut,"ko","[이미지: ",false,true);
+                Check("f7-budget-rejected-image-never-encoded",budgetRes.EmbeddedCount==1&&budgetRes.SkippedCount==2&&HtmlExporter.ProbeEncodeCount==1,
+                    "emb="+budgetRes.EmbeddedCount+" skip="+budgetRes.SkippedCount+" encodes="+HtmlExporter.ProbeEncodeCount);
+            }finally{
+                HtmlExporter.ProbeMaxImageBytes=oldCapFile;
+                HtmlExporter.ProbeMaxTotalBytes=oldCapTotal;
+                HtmlExporter.ProbeEncodeCount=oldEncodes;
+            }
+            Check("f7-reparse-name-surrogate-tags-only",
+                HtmlExporter.IsNameSurrogateReparse(0x400u,0xA000000Cu)&&HtmlExporter.IsNameSurrogateReparse(0x400u,0xA0000003u)&&
+                !HtmlExporter.IsNameSurrogateReparse(0x400u,0x9000001Au)&&!HtmlExporter.IsNameSurrogateReparse(0x400u,0x80000013u)&&
+                !HtmlExporter.IsNameSurrogateReparse(0u,0xA000000Cu),"tag classification");
+            string junctionInside=Path.Combine(f7Dir,"jlink-"+stamp);
+            if(MakeJunction(junctionInside,f7ImgDir)){
+                var jInside=HtmlExporter.ConvertWithReport("![j](jlink-"+stamp+"/sample%20pic.png)",docPath,htmlOut,"ko","[이미지: ",false,true);
+                Check("f7-junction-under-docdir-skipped",jInside.EmbeddedCount==0&&jInside.SkippedCount==1&&jInside.Html.IndexOf("data:image/",StringComparison.Ordinal)<0,
+                    "emb="+jInside.EmbeddedCount+" skip="+jInside.SkippedCount);
+            }
+            string junctionDocDir=Path.Combine(exportDir,"f7-jdoc-"+stamp);
+            if(MakeJunction(junctionDocDir,f7Dir)){
+                var jDoc=HtmlExporter.ConvertWithReport("![p](assets/sample%20pic.png)",Path.Combine(junctionDocDir,"doc.md"),Path.Combine(junctionDocDir,"out.html"),"ko","[이미지: ",false,true);
+                Check("f7-junctioned-docdir-itself-embeds",jDoc.EmbeddedCount==1&&jDoc.SkippedCount==0,
+                    "emb="+jDoc.EmbeddedCount+" skip="+jDoc.SkippedCount);
+            }
+            // HTML table <img> export + default-parse invariance
+            var m1=HtmlTableModel.Parse("<table><tr><td><p>a</p><img src=\"x.png\"></td></tr></table>");
+            var m2=HtmlTableModel.Parse("<table><tr><td>foo <img src=\"x.png\"></td></tr></table>");
+            var m3=HtmlTableModel.Parse("<table><tr><td>foo <img src=x> bar</td></tr></table>");
+            var m4=HtmlTableModel.Parse("<table><caption><img src=\"x.png\"></caption><tr><td>c</td></tr></table>");
+            var m5=HtmlTableModel.Parse("<table><tr><td>a<img src=x alt=\" \"></td></tr></table>");
+            Check("html-table-img-default-parse-unchanged",
+                m1!=null&&m1.Rows[0].Cells[0].Runs.Length==1&&m1.Rows[0].Cells[0].Runs[0].Text=="a"&&
+                m2!=null&&m2.Rows[0].Cells[0].Runs.Length==1&&m2.Rows[0].Cells[0].Runs[0].Text=="foo"&&
+                m3!=null&&m3.Rows[0].Cells[0].Runs.Length==1&&m3.Rows[0].Cells[0].Runs[0].Text=="foo bar"&&
+                m4!=null&&m4.Caption==null&&
+                m5!=null&&m5.Rows[0].Cells[0].Runs.Length==1&&m5.Rows[0].Cells[0].Runs[0].Text=="a",
+                "default parse changed");
+            string noImgTbl="<table><caption>Title</caption><tr><td><b>plain</b> text</td></tr></table>";
+            var pDef=HtmlTableModel.Parse(noImgTbl);var pExp=HtmlTableModel.Parse(noImgTbl,true);
+            Check("html-table-img-no-img-same-runs",
+                pDef!=null&&pExp!=null&&pDef.Caption.Length==pExp.Caption.Length&&pDef.Rows[0].Cells[0].Runs.Length==pExp.Rows[0].Cells[0].Runs.Length&&
+                pDef.Rows[0].Cells[0].Runs[0].Text==pExp.Rows[0].Cells[0].Runs[0].Text&&pDef.Rows[0].Cells[0].Runs[1].Text==pExp.Rows[0].Cells[0].Runs[1].Text,
+                "image-free table runs diverged");
+            string tblMd="<table><caption><img src=\"assets/sample%20pic.png\" alt=\"cap\"></caption><tr><td><img src=\"assets/sample%20pic.png\" alt=\"A &amp; B\" width=\"120\" height=\"60\"></td><td><img src=\"javascript:alert(1)\" alt=\"A &amp; :smile:\"></td></tr></table>\n";
+            string tblLinked=HtmlExporter.Convert(tblMd,docPath,htmlOut,"ko","[이미지: ",false);
+            Check("html-table-img-linked-export",
+                tblLinked.IndexOf("<caption><img src=\"assets/sample%20pic.png\" alt=\"cap\"></caption>",StringComparison.Ordinal)>=0&&
+                tblLinked.IndexOf("<img src=\"assets/sample%20pic.png\" alt=\"A &amp; B\" width=\"120\" height=\"60\">",StringComparison.Ordinal)>=0&&
+                tblLinked.IndexOf("javascript:",StringComparison.OrdinalIgnoreCase)<0&&
+                tblLinked.IndexOf("[이미지: A &amp; :smile:]",StringComparison.Ordinal)>=0,
+                "linked html table img mismatch");
+            var tblEmb=HtmlExporter.ConvertWithReport(tblMd,docPath,htmlOut,"ko","[이미지: ",false,true);
+            Check("html-table-img-embedded-export",
+                tblEmb.EmbeddedCount==2&&tblEmb.SkippedCount==0&&
+                tblEmb.Html.IndexOf("<caption><img src=\""+pngB64+"\" alt=\"cap\"></caption>",StringComparison.Ordinal)>=0&&
+                tblEmb.Html.IndexOf("<img src=\""+pngB64+"\" alt=\"A &amp; B\" width=\"120\" height=\"60\">",StringComparison.Ordinal)>=0,
+                "emb="+tblEmb.EmbeddedCount+" skip="+tblEmb.SkippedCount);
         }finally{
             HtmlExporter.WriteObserver=null;
             MainWindow.SaveTargetPicker=null;

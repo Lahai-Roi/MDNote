@@ -14,7 +14,8 @@ namespace MDNote {
 internal enum HtmlTableAlign { None = 0, Left = 1, Center = 2, Right = 3 }
 
 internal sealed class HtmlTableRun {
-    internal string Text;
+    internal string Text, ImageSrc, ImageAlt;
+    internal double ImageWidth, ImageHeight;
     internal bool Break, Bold, Italic, Code, Strike, Underline;
 }
 
@@ -38,6 +39,8 @@ internal sealed class HtmlTableModel {
     internal HtmlTableRun[] Caption;
     internal HtmlTableRow[] Rows;
     internal int ColumnCount;
+    internal HtmlTableLayout.Measurements Intrinsic;
+    internal DocumentLine Opener;
 
     internal static bool IsTableOpener(string text) {
         if (text == null || text.Length < 6) return false;
@@ -112,8 +115,20 @@ internal sealed class HtmlTableModel {
         return c == '>' || c == '/' || c == ' ' || c == '\t' || c == '\r' || c == '\n';
     }
 
+    static bool SliceEquals(string src, int start, int end, string name) {
+        return end - start == name.Length &&
+            string.Compare(src, start, name, 0, name.Length, StringComparison.OrdinalIgnoreCase) == 0;
+    }
+
+    static string RunText(HtmlTableRun run) {
+        return run.Break ? "\n" : run.Text ?? string.Empty;
+    }
+
     internal static string RunsPlainText(HtmlTableRun[] runs) {
         if (runs == null || runs.Length == 0) return string.Empty;
+        if (runs.Length == 1) return RunText(runs[0]);
+        if (runs.Length == 2) return RunText(runs[0]) + RunText(runs[1]);
+        if (runs.Length == 3) return RunText(runs[0]) + RunText(runs[1]) + RunText(runs[2]);
         var sb = new StringBuilder();
         for (int i = 0; i < runs.Length; i++) {
             HtmlTableRun r = runs[i];
@@ -149,6 +164,53 @@ internal sealed class HtmlTableModel {
         int headDepth;
 
         internal bool InIgnoredSubtree { get { return rawTextTag != null || headDepth > 0; } }
+
+        static string TagName(string src, int start, int end) {
+            int first = src[start] | 32;
+            int length = end - start;
+            if (length == 1) {
+                switch (first) {
+                    case 'a': return "a";
+                    case 'b': return "b";
+                    case 'i': return "i";
+                    case 'p': return "p";
+                    case 's': return "s";
+                    case 'u': return "u";
+                }
+            } else if (length == 2) {
+                int last = src[start + 1] | 32;
+                if (first == 't') {
+                    if (last == 'd') return "td";
+                    if (last == 'h') return "th";
+                    if (last == 'r') return "tr";
+                }
+                if (first == 'b' && last == 'r') return "br";
+                if (first == 'e' && last == 'm') return "em";
+                if (first == 'l' && last == 'i') return "li";
+                if (first == 'u' && last == 'l') return "ul";
+                if (first == 'o' && last == 'l') return "ol";
+            } else if (length == 3) {
+                if (first == 'i' && SliceEquals(src, start, end, "img")) return "img";
+                if (first == 'd' && SliceEquals(src, start, end, "div")) return "div";
+                if (first == 'd' && SliceEquals(src, start, end, "del")) return "del";
+            } else if (length == 4) {
+                if (first == 'c' && (src[start + 1] | 32) == 'o' && (src[start + 2] | 32) == 'd' &&
+                    (src[start + 3] | 32) == 'e') return "code";
+                if (first == 'h' && SliceEquals(src, start, end, "head")) return "head";
+            } else if (length == 5) {
+                if (first == 't') {
+                    if (SliceEquals(src, start, end, "table")) return "table";
+                    if (SliceEquals(src, start, end, "thead")) return "thead";
+                    if (SliceEquals(src, start, end, "tbody")) return "tbody";
+                    if (SliceEquals(src, start, end, "tfoot")) return "tfoot";
+                }
+                if (first == 's' && SliceEquals(src, start, end, "style")) return "style";
+            } else if (length == 6 && first == 's') {
+                if (SliceEquals(src, start, end, "script")) return "script";
+                if (SliceEquals(src, start, end, "strong")) return "strong";
+            } else if (length == 7 && first == 'c' && SliceEquals(src, start, end, "caption")) return "caption";
+            return src.Substring(start, length).ToLowerInvariant();
+        }
 
         internal int Feed(string src, bool stopOnTableSignal, bool trackCrossLineStart, IHtmlTagSink sink) {
             pendingSelfClosing = false;
@@ -245,7 +307,7 @@ internal sealed class HtmlTableModel {
                     }
                     continue;
                 }
-                int lt = src.IndexOf('<', pos);
+                int lt = src[pos] == '<' ? pos : src.IndexOf('<', pos);
                 if (lt < 0) {
                     if (sink != null && !InIgnoredSubtree && pos < len) {
                         if (!sink.OnText(pos, len)) return 0;
@@ -271,7 +333,7 @@ internal sealed class HtmlTableModel {
                     }
                     continue;
                 }
-                int nameStart = q;
+                int nameStart = q++;
                 while (q < len && (IsAsciiLetterOrDigit(src[q]) || src[q] == '-' || src[q] == '_')) q++;
                 if (q < len && !IsTagDelimiter(src[q])) {
                     pos++;
@@ -280,7 +342,12 @@ internal sealed class HtmlTableModel {
                     }
                     continue;
                 }
-                string name = src.Substring(nameStart, q - nameStart).ToLowerInvariant();
+                string name = TagName(src, nameStart, q);
+                if (q < len && src[q] == '>' && headDepth == 0 && name.Length <= 4 && name != "head") {
+                    pos = q + 1;
+                    if (sink != null && !sink.OnTag(name, isClosing, false, trackCrossLineStart ? -1 : lt, pos)) return 0;
+                    continue;
+                }
                 int kindNow = 0;
                 if (name == "table") kindNow = isClosing ? 2 : 1;
                 InTag = true;
@@ -459,30 +526,21 @@ internal sealed class HtmlTableModel {
     }
 
     struct SpanToken {
-        internal char Ch;
+        internal int PlainLength;
         internal int Start;
         internal int End;
         internal int MinCover;
         internal bool Protected;
     }
 
-    sealed class RawCell {
-        internal int Row, Col, ColSpan, RowSpan;
-        internal bool IsTh, IsHeader;
-        internal HtmlTableAlign Align;
-        internal readonly List<HtmlTableRun> Runs = new List<HtmlTableRun>();
-        internal List<SpanToken> Spans;
-        internal int CloseTagOffset = -1;
-        internal int CloseTagEnd = -1;
-        internal bool AtLineStart = true;
-        internal bool PendingBreak;
-        internal int PendingBreakStart, PendingBreakEnd;
+    struct CellSource {
+        internal int SpanStart, SpanCount, CloseTagOffset, CloseTagEnd;
     }
 
     sealed class RawRow {
         internal bool InHead;
         internal HtmlTableAlign Align;
-        internal readonly List<RawCell> Cells = new List<RawCell>();
+        internal HtmlTableCell[] Cells;
         internal int CloseTagOffset = -1;
         internal int CloseTagEnd = -1;
         internal bool ClosedByCaption;
@@ -493,26 +551,22 @@ internal sealed class HtmlTableModel {
         internal bool Bold, Italic, Code, Strike, Underline, Skip;
     }
 
-    internal static HtmlTableModel Parse(string source) {
+    internal static HtmlTableModel Parse(string source, bool keepImages = false) {
         HtmlTableVisibleMap unused;
-        return ParseCore(source, false, 0, out unused);
+        return ParseCore(source, false, 0, out unused, keepImages);
     }
 
     internal static bool ParseVisible(string source, int baseOffset, out HtmlTableVisibleMap visibleMap) {
-        return ParseCore(source, true, baseOffset, out visibleMap) != null;
+        return ParseCore(source, true, baseOffset, out visibleMap, false) != null;
     }
 
-    static HtmlTableModel ParseCore(string source, bool recordMap, int baseOffset, out HtmlTableVisibleMap visibleMap) {
+    static HtmlTableModel ParseCore(string source, bool recordMap, int baseOffset, out HtmlTableVisibleMap visibleMap, bool keepImages) {
         visibleMap = null;
         if (string.IsNullOrEmpty(source) || source.Length > SourceLimit) return null;
         int lineCount = 1;
-        for (int i = 0; i < source.Length; i++) {
-            if (source[i] == '\n') {
-                lineCount++;
-                if (lineCount > BlockLines) return null;
-            }
-        }
-        var parser = new Parser(source, recordMap, baseOffset);
+        for (int i = source.IndexOf('\n'); i >= 0; i = source.IndexOf('\n', i + 1))
+            if (++lineCount > BlockLines) return null;
+        var parser = new Parser(source, recordMap, baseOffset, keepImages && !recordMap);
         return parser.Run(out visibleMap);
     }
 
@@ -523,8 +577,14 @@ internal sealed class HtmlTableModel {
         readonly int baseOffset;
         bool inTable, tableClosed, inThead, inCaption, hasCaption;
         readonly List<RawRow> rows = new List<RawRow>();
+        readonly List<HtmlTableCell> rowCells = new List<HtmlTableCell>();
         readonly List<HtmlTableRun> captionRuns = new List<HtmlTableRun>();
-        readonly List<SpanToken> captionSpans;
+        readonly List<HtmlTableRun> cellRuns = new List<HtmlTableRun>();
+        readonly List<SpanToken> spans;
+        readonly List<CellSource> cellSources;
+        List<SpanToken> segmentSpans;
+        StringBuilder segmentText;
+        int captionSpanStart, captionSpanCount, cellSpanStart, units;
         int captionOpenOffset = -1;
         int captionCloseOffset = -1;
         int captionCloseEnd = -1;
@@ -533,15 +593,22 @@ internal sealed class HtmlTableModel {
         bool captionPendingBreak;
         int captionBreakStart, captionBreakEnd;
         RawRow currentRow;
-        RawCell currentCell;
+        HtmlTableCell currentCell;
+        bool cellLineStart, cellPendingBreak;
+        int cellBreakStart, cellBreakEnd;
         readonly List<InlineFrame> inlineStack = new List<InlineFrame>();
+        readonly bool keepImages;
 
-        internal Parser(string source, bool recordMap, int baseOffset) {
+        internal Parser(string source, bool recordMap, int baseOffset, bool keepImages) {
             src = source;
             len = source.Length;
+            this.keepImages = keepImages;
             this.recordMap = recordMap;
             this.baseOffset = baseOffset;
-            if (recordMap) captionSpans = new List<SpanToken>();
+            if (recordMap) {
+                spans = new List<SpanToken>();
+                cellSources = new List<CellSource>();
+            }
         }
 
         internal HtmlTableModel Run(out HtmlTableVisibleMap visibleMap) {
@@ -555,11 +622,6 @@ internal sealed class HtmlTableModel {
 
         public bool ShouldConsumeIgnoredSubtrees() { return inTable; }
         public bool OnText(int start, int end) { HandleTextSegment(start, end); return true; }
-        public bool OnTag(string tag, bool closing, bool selfClosing, int tagStart, int tagEnd) {
-            string rawTag = src.Substring(tagStart, tagEnd - tagStart);
-            return HandleTag(tag, closing, selfClosing, rawTag, tagStart, tagEnd);
-        }
-
         static int FindEntitySemicolon(string s, int ampPos, int limitEnd) {
             int p = ampPos + 1;
             if (p >= limitEnd) return -1;
@@ -576,6 +638,22 @@ internal sealed class HtmlTableModel {
             }
             return -1;
         }
+
+        static string Entity(string s, int amp, int semi) {
+            int length = semi - amp;
+            if (length == 3 && s[amp + 2] == 't') {
+                if (s[amp + 1] == 'l') return "<";
+                if (s[amp + 1] == 'g') return ">";
+            }
+            if (length == 4) {
+                if (s[amp + 1] == 'a' && s[amp + 2] == 'm' && s[amp + 3] == 'p') return "&";
+                if (s[amp + 1] == '#' && s[amp + 2] == '3' && s[amp + 3] == '9') return "'";
+            }
+            if (length == 5 && s[amp + 1] == 'n' && s[amp + 2] == 'b' &&
+                s[amp + 3] == 's' && s[amp + 4] == 'p') return "\u00A0";
+            return MarkdownPlainText.DecodeEntity(s.Substring(amp, length + 1));
+        }
+
         static string DecodeAllEntities(string s) {
             if (string.IsNullOrEmpty(s) || s.IndexOf('&') < 0) return s;
             var result = new StringBuilder(s.Length);
@@ -584,7 +662,7 @@ internal sealed class HtmlTableModel {
                 if (s[p] != '&') continue;
                 int semi = FindEntitySemicolon(s, p, s.Length);
                 if (semi <= p + 1) continue;
-                string decoded = MarkdownPlainText.DecodeEntity(s.Substring(p, semi + 1 - p));
+                string decoded = Entity(s, p, semi);
                 if (decoded == null) continue;
                 result.Append(s, at, p - at).Append(decoded);
                 at = semi + 1;
@@ -604,104 +682,98 @@ internal sealed class HtmlTableModel {
             if (inlineStack.Count > 0 && inlineStack[inlineStack.Count - 1].Skip) return;
             if (segEnd <= segStart) return;
             InlineFrame style = inlineStack.Count > 0 ? inlineStack[inlineStack.Count - 1] : new InlineFrame();
-            List<HtmlTableRun> targetRuns = inCaption ? captionRuns : currentCell.Runs;
-            List<SpanToken> targetSpans = recordMap ? (inCaption ? captionSpans : currentCell.Spans) : null;
-            if (!recordMap) {
-                bool needsTransform = false;
-                bool prevSpace = false;
-                for (int p = segStart; p < segEnd; p++) {
-                    char c = src[p];
-                    if (c == '&' || c == '\t' || c == '\r' || c == '\n') { needsTransform = true; break; }
-                    if (c == ' ') {
-                        if (prevSpace) { needsTransform = true; break; }
-                        prevSpace = true;
-                    } else prevSpace = false;
+            int p = segStart, plain = segStart;
+            while (p < segEnd) {
+                char ch = src[p];
+                if (ch > ' ' && ch != '&') { p++; continue; }
+                int start = p++;
+                string decoded;
+                if (ch == '&') {
+                    int semi = FindEntitySemicolon(src, start, segEnd);
+                    if (semi <= start + 1) continue;
+                    decoded = Entity(src, start, semi);
+                    if (string.IsNullOrEmpty(decoded)) continue;
+                    p = semi + 1;
+                } else {
+                    if (!IsSpace(ch)) continue;
+                    while (p < segEnd && IsSpace(src[p])) p++;
+                    if (ch == ' ' && p == start + 1) continue;
+                    decoded = " ";
                 }
-                if (!needsTransform) {
-                    string plain = (segStart == 0 && segEnd == src.Length) ? src : src.Substring(segStart, segEnd - segStart);
-                    if (inCaption) AppendTextRun(targetRuns, null, ref captionLineStart, ref captionPendingBreak, captionBreakStart, captionBreakEnd, plain, style, null, 0, 0);
-                    else AppendTextRun(targetRuns, null, ref currentCell.AtLineStart, ref currentCell.PendingBreak, currentCell.PendingBreakStart, currentCell.PendingBreakEnd, plain, style, null, 0, 0);
-                    return;
-                }
-            }
-            var sb = new StringBuilder(segEnd - segStart);
-            List<SpanToken> tokenBuf = recordMap ? new List<SpanToken>(segEnd - segStart) : null;
-            int posNow = segStart;
-            while (posNow < segEnd) {
-                char c = src[posNow];
-                if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
-                    int wsEnd = posNow + 1;
-                    while (wsEnd < segEnd) {
-                        char wc = src[wsEnd];
-                        if (wc != ' ' && wc != '\t' && wc != '\r' && wc != '\n') break;
-                        wsEnd++;
+                if (plain == segStart) {
+                    if (segmentText == null) segmentText = new StringBuilder(segEnd - segStart);
+                    else segmentText.Clear();
+                    if (recordMap) {
+                        if (segmentSpans == null) segmentSpans = new List<SpanToken>();
+                        else segmentSpans.Clear();
                     }
-                    sb.Append(' ');
-                    if (tokenBuf != null) {
-                        tokenBuf.Add(new SpanToken {
-                            Ch = ' ',
-                            Start = baseOffset + posNow,
-                            End = baseOffset + wsEnd,
-                            MinCover = baseOffset + posNow + 1,
-                            Protected = false
+                }
+                CopyPlain(plain, start);
+                segmentText.Append(decoded);
+                if (recordMap) {
+                    int minCover = baseOffset + start + Math.Min(decoded.Length, p - start);
+                    for (int i = 0; i < decoded.Length; i++) {
+                        segmentSpans.Add(new SpanToken {
+                            Start = baseOffset + Math.Min(start + i, p - 1),
+                            End = baseOffset + p, MinCover = minCover
                         });
                     }
-                    posNow = wsEnd;
-                    continue;
                 }
-                if (c == '&') {
-                    int semi = FindEntitySemicolon(src, posNow, segEnd);
-                    if (semi > posNow + 1) {
-                        string decoded = MarkdownPlainText.DecodeEntity(src.Substring(posNow, semi + 1 - posNow));
-                        if (!string.IsNullOrEmpty(decoded)) {
-                            sb.Append(decoded);
-                            if (tokenBuf != null) {
-                                int docStart = baseOffset + posNow;
-                                int docEnd = baseOffset + semi + 1;
-                                int spanLen = docEnd - docStart;
-                                int minCover = docStart + Math.Min(decoded.Length, spanLen);
-                                for (int k = 0; k < decoded.Length; k++) {
-                                    tokenBuf.Add(new SpanToken {
-                                        Ch = decoded[k],
-                                        Start = docStart + Math.Min(k, Math.Max(0, spanLen - 1)),
-                                        End = docEnd,
-                                        MinCover = minCover,
-                                        Protected = false
-                                    });
-                                }
-                            }
-                            posNow = semi + 1;
-                            continue;
-                        }
-                    }
-                }
-                sb.Append(c);
-                if (tokenBuf != null) {
-                    tokenBuf.Add(new SpanToken {
-                        Ch = c,
-                        Start = baseOffset + posNow,
-                        End = baseOffset + posNow + 1,
-                        MinCover = baseOffset + posNow + 1,
-                        Protected = false
-                    });
-                }
-                posNow++;
+                plain = p;
             }
-            if (sb.Length == 0) return;
-            string finalText = sb.ToString();
-            SpanToken[] tokenArr = tokenBuf != null ? tokenBuf.ToArray() : null;
-            if (inCaption) AppendTextRun(targetRuns, targetSpans, ref captionLineStart, ref captionPendingBreak, captionBreakStart, captionBreakEnd, finalText, style, tokenArr, 0, 0);
-            else AppendTextRun(targetRuns, targetSpans, ref currentCell.AtLineStart, ref currentCell.PendingBreak, currentCell.PendingBreakStart, currentCell.PendingBreakEnd, finalText, style, tokenArr, 0, 0);
+            if (plain == segStart) {
+                AppendSegment(src.Substring(segStart, segEnd - segStart), style, null, baseOffset + segStart);
+            } else {
+                CopyPlain(plain, segEnd);
+                AppendSegment(segmentText.ToString(), style, segmentSpans, baseOffset + segStart);
+            }
+        }
+
+        static bool IsSpace(char c) {
+            return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+        }
+
+        void CopyPlain(int start, int end) {
+            if (start == end) return;
+            segmentText.Append(src, start, end - start);
+            if (recordMap) segmentSpans.Add(new SpanToken { Start = baseOffset + start, PlainLength = end - start });
+        }
+
+        void AppendSegment(string text, InlineFrame style, List<SpanToken> tokens, int start) {
+            if (inCaption) AppendTextRun(captionRuns, spans, ref captionLineStart, ref captionPendingBreak, captionBreakStart, captionBreakEnd, text, style, tokens, start, null);
+            else AppendTextRun(cellRuns, spans, ref cellLineStart, ref cellPendingBreak, cellBreakStart, cellBreakEnd, text, style, tokens, start, null);
         }
         bool tableFailed;
 
-        bool HandleTag(string tag, bool closing, bool selfClosing, string rawTag, int tagStart, int tagEnd) {
+        public bool OnTag(string tag, bool closing, bool selfClosing, int tagStart, int tagEnd) {
             if (tableFailed) return false;
             if (!inTable) {
                 if (tableClosed) { tableFailed = true; return false; }
                 if (closing || selfClosing || tag != "table") { tableFailed = true; return false; }
                 inTable = true;
                 return true;
+            }
+            if (!inCaption && tag.Length == 2 && tag[0] == 't') {
+                if (tag[1] == 'd' || tag[1] == 'h') {
+                    if (currentCell != null) CloseCell(tagStart, tagEnd);
+                    if (closing) return true;
+                    if (currentRow == null) {
+                        currentRow = new RawRow { InHead = inThead };
+                        rows.Add(currentRow);
+                    }
+                    OpenCell(tag, tagStart, tagEnd);
+                    if (selfClosing) CloseCell(tagStart, tagEnd);
+                    return true;
+                }
+                if (tag[1] == 'r') {
+                    CloseRow(tagStart, tagEnd);
+                    if (!closing) {
+                        currentRow = new RawRow { InHead = inThead };
+                        if (tagEnd > tagStart + 4) currentRow.Align = ReadAttributes(tag, tagStart, tagEnd).Align;
+                        rows.Add(currentRow);
+                    }
+                    return true;
+                }
             }
             if (tag == "table") {
                 if (closing) {
@@ -722,32 +794,8 @@ internal sealed class HtmlTableModel {
                     inCaption = true;
                     hasCaption = true;
                     captionOpenOffset = tagStart;
+                    if (recordMap) captionSpanStart = spans.Count;
                     inlineStack.Clear();
-                }
-                return true;
-            }
-            if (currentCell == null && !inCaption) {
-                if (tag == "thead") { CloseRow(tagStart, tagEnd); inThead = !closing; return true; }
-                if (tag == "tbody" || tag == "tfoot") {
-                    CloseRow(tagStart, tagEnd);
-                    inThead = false;
-                    return true;
-                }
-                if (tag == "tr") {
-                    if (closing) { CloseRow(tagStart, tagEnd); return true; }
-                    CloseRow(tagStart, tagEnd);
-                    currentRow = new RawRow { InHead = inThead, Align = ParseAlign(rawTag) };
-                    rows.Add(currentRow);
-                    return true;
-                }
-                if ((tag == "td" || tag == "th") && !closing) {
-                    if (currentRow == null) {
-                        currentRow = new RawRow { InHead = inThead };
-                        rows.Add(currentRow);
-                    }
-                    OpenCell(tag, rawTag);
-                    if (selfClosing) CloseCell(tagStart, tagEnd);
-                    return true;
                 }
                 return true;
             }
@@ -758,59 +806,46 @@ internal sealed class HtmlTableModel {
                 }
                 if (tag == "tr" || tag == "thead" || tag == "tbody" || tag == "tfoot" || tag == "td" || tag == "th") {
                     CloseCaption(tagStart, tagEnd, false);
-                    return HandleTag(tag, closing, selfClosing, rawTag, tagStart, tagEnd);
+                    return OnTag(tag, closing, selfClosing, tagStart, tagEnd);
                 }
-                HandleInlineTag(tag, closing, selfClosing, rawTag, tagStart, tagEnd, captionRuns, captionSpans, ref captionLineStart, ref captionPendingBreak, ref captionBreakStart, ref captionBreakEnd);
-                return true;
-            }
-            if (closing && (tag == "td" || tag == "th")) {
-                CloseCell(tagStart, tagEnd);
-                return true;
-            }
-            if (!closing && (tag == "td" || tag == "th")) {
-                CloseCell(tagStart, tagEnd);
-                OpenCell(tag, rawTag);
-                if (selfClosing) CloseCell(tagStart, tagEnd);
-                return true;
-            }
-            if (tag == "tr") {
-                CloseCell(tagStart, tagEnd);
-                CloseRow(tagStart, tagEnd);
-                if (!closing) {
-                    currentRow = new RawRow { InHead = inThead, Align = ParseAlign(rawTag) };
-                    rows.Add(currentRow);
-                }
+                HandleInlineTag(tag, closing, selfClosing, tagStart, tagEnd, captionRuns, ref captionLineStart, ref captionPendingBreak, ref captionBreakStart, ref captionBreakEnd);
                 return true;
             }
             if (tag == "thead" || tag == "tbody" || tag == "tfoot") {
-                CloseCell(tagStart, tagEnd);
                 CloseRow(tagStart, tagEnd);
                 inThead = !closing && tag == "thead";
                 return true;
             }
-            HandleInlineTag(tag, closing, selfClosing, rawTag, tagStart, tagEnd, currentCell.Runs, currentCell.Spans, ref currentCell.AtLineStart, ref currentCell.PendingBreak, ref currentCell.PendingBreakStart, ref currentCell.PendingBreakEnd);
+            if (currentCell != null)
+                HandleInlineTag(tag, closing, selfClosing, tagStart, tagEnd, cellRuns, ref cellLineStart, ref cellPendingBreak, ref cellBreakStart, ref cellBreakEnd);
             return true;
         }
 
-        void OpenCell(string tag, string rawTag) {
-            inlineStack.Clear();
-            bool isTh = tag == "th";
-            HtmlTableAlign align = ParseAlign(rawTag);
-            if (align == HtmlTableAlign.None && currentRow != null) align = currentRow.Align;
-            currentCell = new RawCell {
-                IsTh = isTh,
-                IsHeader = isTh || (currentRow != null && currentRow.InHead),
-                ColSpan = ParseSpan(rawTag, "colspan", MaxColumns + 1),
-                RowSpan = ParseSpan(rawTag, "rowspan", BlockLines),
-                Align = align,
-                Spans = recordMap ? new List<SpanToken>() : null
+        void OpenCell(string tag, int tagStart, int tagEnd) {
+            bool isTh = tag[1] == 'h';
+            currentCell = new HtmlTableCell {
+                IsTh = isTh, IsHeader = isTh || currentRow.InHead,
+                ColSpan = 1, RowSpan = 1, Align = currentRow.Align
             };
-            currentRow.Cells.Add(currentCell);
+            if (tagEnd > tagStart + 4) {
+                TagAttributes attrs = ReadAttributes(tag, tagStart, tagEnd);
+                if (attrs.Align != HtmlTableAlign.None) currentCell.Align = attrs.Align;
+                currentCell.ColSpan = attrs.ColSpan;
+                currentCell.RowSpan = attrs.RowSpan;
+            }
+            cellLineStart = true;
+            cellPendingBreak = false;
+            if (recordMap) cellSpanStart = spans.Count;
+            rowCells.Add(currentCell);
         }
 
         void CloseCaption(int tagStart, int tagEnd, bool explicitClose) {
             if (!inCaption) return;
-            TrimTrailingSpace(captionRuns, captionSpans);
+            TrimTrailingSpace(captionRuns, spans);
+            if (recordMap) {
+                captionSpanCount = spans.Count - captionSpanStart;
+                if (captionSpanCount > 0) units++;
+            }
             if (captionCloseOffset < 0) {
                 captionCloseOffset = tagStart;
                 captionCloseEnd = tagEnd;
@@ -822,18 +857,26 @@ internal sealed class HtmlTableModel {
 
         void CloseCell(int tagStart, int tagEnd) {
             if (currentCell == null) return;
-            TrimTrailingSpace(currentCell.Runs, currentCell.Spans);
-            if (currentCell.CloseTagOffset < 0) {
-                currentCell.CloseTagOffset = tagStart;
-                currentCell.CloseTagEnd = tagEnd;
+            TrimTrailingSpace(cellRuns, spans);
+            if (recordMap) {
+                int count = spans.Count - cellSpanStart;
+                if (count > 0) units++;
+                cellSources.Add(new CellSource {
+                    SpanStart = cellSpanStart, SpanCount = count,
+                    CloseTagOffset = tagStart, CloseTagEnd = tagEnd
+                });
             }
+            currentCell.Runs = cellRuns.Count == 1 ? new[] { cellRuns[0] } : cellRuns.ToArray();
+            cellRuns.Clear();
             currentCell = null;
-            inlineStack.Clear();
+            if (inlineStack.Count != 0) inlineStack.Clear();
         }
 
         void CloseRow(int tagStart, int tagEnd, bool closedByCaption = false) {
             CloseCell(tagStart, tagEnd);
             if (currentRow != null && currentRow.CloseTagOffset < 0) {
+                currentRow.Cells = rowCells.ToArray();
+                rowCells.Clear();
                 currentRow.CloseTagOffset = tagStart;
                 currentRow.CloseTagEnd = tagEnd;
                 currentRow.ClosedByCaption = closedByCaption;
@@ -852,7 +895,6 @@ internal sealed class HtmlTableModel {
             runs.Add(new HtmlTableRun { Break = true, Text = "" });
             if (spans != null) {
                 spans.Add(new SpanToken {
-                    Ch = '\n',
                     Start = spanStart,
                     End = spanEnd,
                     MinCover = spanEnd,
@@ -862,8 +904,8 @@ internal sealed class HtmlTableModel {
             lineStart = true;
         }
 
-        void HandleInlineTag(string tag, bool closing, bool selfClosing, string rawTag, int tagStart, int tagEnd,
-            List<HtmlTableRun> runs, List<SpanToken> spans, ref bool lineStart,
+        void HandleInlineTag(string tag, bool closing, bool selfClosing, int tagStart, int tagEnd,
+            List<HtmlTableRun> runs, ref bool lineStart,
             ref bool pendingBreak, ref int breakStart, ref int breakEnd) {
             bool skip = inlineStack.Count > 0 && inlineStack[inlineStack.Count - 1].Skip;
             if (closing) {
@@ -892,9 +934,21 @@ internal sealed class HtmlTableModel {
             }
             if (tag == "img") {
                 if (!skip) {
-                    string alt = Attribute(rawTag, "alt");
-                    if (!string.IsNullOrEmpty(alt)) {
-                        string clean = CollapseAsciiWhitespace(alt);
+                    TagAttributes attrs = ReadAttributes(tag, tagStart, tagEnd);
+                    string imgSrc = keepImages && attrs.Src != null ? attrs.Src.Trim() : "";
+                    if (keepImages && imgSrc.Length > 0) {
+                        if (pendingBreak) {
+                            EmitLineBreak(runs, spans, breakStart, breakEnd, ref lineStart);
+                            pendingBreak = false;
+                        }
+                        InlineFrame style = inlineStack.Count > 0 ? inlineStack[inlineStack.Count - 1] : new InlineFrame();
+                        runs.Add(new HtmlTableRun {
+                            Text = "", ImageSrc = imgSrc, ImageAlt = attrs.Alt ?? "", ImageWidth = attrs.Width, ImageHeight = attrs.Height,
+                            Bold = style.Bold, Italic = style.Italic, Code = style.Code, Strike = style.Strike, Underline = style.Underline
+                        });
+                        lineStart = false;
+                    } else if (!string.IsNullOrEmpty(attrs.Alt)) {
+                        string clean = CollapseAsciiWhitespace(attrs.Alt);
                         InlineFrame style = inlineStack.Count > 0 ? inlineStack[inlineStack.Count - 1] : new InlineFrame();
                         AppendTextRun(runs, spans, ref lineStart, ref pendingBreak, breakStart, breakEnd, clean, style, null, baseOffset + tagStart, baseOffset + tagEnd);
                     }
@@ -948,7 +1002,7 @@ internal sealed class HtmlTableModel {
 
         static void AppendTextRun(List<HtmlTableRun> runs, List<SpanToken> spans, ref bool lineStart,
             ref bool pendingBreak, int breakStart, int breakEnd,
-            string text, InlineFrame style, SpanToken[] segSpans, int tagSpanStart, int tagSpanEnd) {
+            string text, InlineFrame style, List<SpanToken> segSpans, int sourceStart, int? imageEnd) {
             int skip = 0;
             if ((lineStart || pendingBreak) && text.Length > 0 && text[0] == ' ') skip = 1;
             if (skip >= text.Length) return;
@@ -967,22 +1021,28 @@ internal sealed class HtmlTableModel {
             string appended = skip == 0 ? text : text.Substring(skip);
             if (spans != null) {
                 if (segSpans != null) {
-                    for (int i = skip; i < segSpans.Length; i++) spans.Add(segSpans[i]);
-                } else {
-                    for (int i = 0; i < appended.Length; i++) {
-                        spans.Add(new SpanToken {
-                            Ch = appended[i],
-                            Start = tagSpanStart,
-                            End = tagSpanEnd,
-                            MinCover = tagSpanEnd,
-                            Protected = true
-                        });
+                    for (int i = 0; i < segSpans.Count; i++) {
+                        SpanToken part = segSpans[i];
+                        if (skip > 0) {
+                            if (part.PlainLength <= 1) { skip--; continue; }
+                            part.Start++;
+                            part.PlainLength--;
+                            skip--;
+                        }
+                        spans.Add(part);
                     }
+                } else if (!imageEnd.HasValue) {
+                    spans.Add(new SpanToken { Start = sourceStart + skip, PlainLength = appended.Length });
+                } else {
+                    spans.Add(new SpanToken {
+                        Start = sourceStart, End = imageEnd.Value, MinCover = imageEnd.Value,
+                        Protected = true, PlainLength = appended.Length
+                    });
                 }
             }
             if (runs.Count > 0) {
                 HtmlTableRun last = runs[runs.Count - 1];
-                if (!last.Break && last.Bold == style.Bold && last.Italic == style.Italic && last.Code == style.Code && last.Strike == style.Strike && last.Underline == style.Underline) {
+                if (!last.Break && last.ImageSrc == null && last.Bold == style.Bold && last.Italic == style.Italic && last.Code == style.Code && last.Strike == style.Strike && last.Underline == style.Underline) {
                     last.Text += appended;
                     return;
                 }
@@ -998,236 +1058,268 @@ internal sealed class HtmlTableModel {
                 if (last.Break) break;
                 if (last.Text.Length > 0 && last.Text[last.Text.Length - 1] == ' ') {
                     last.Text = last.Text.Substring(0, last.Text.Length - 1);
-                    if (spans != null && spans.Count > 0) spans.RemoveAt(spans.Count - 1);
+                    if (spans != null && spans.Count > 0) {
+                        int index = spans.Count - 1;
+                        SpanToken token = spans[index];
+                        if (token.PlainLength > 1) { token.PlainLength--; spans[index] = token; }
+                        else spans.RemoveAt(index);
+                    }
                     if (last.Text.Length == 0) { runs.RemoveAt(runs.Count - 1); continue; }
                 }
                 break;
             }
         }
 
-        static string Attribute(string rawTag, string name) {
-            int p = 1;
-            int stop = rawTag.Length - 1;
-            while (p < stop && !IsTagDelimiter(rawTag[p])) p++;
-            while (p < stop) {
-                while (p < stop && char.IsWhiteSpace(rawTag[p])) p++;
-                int keyStart = p;
-                while (p < stop && (char.IsLetterOrDigit(rawTag[p]) || rawTag[p] == '-' || rawTag[p] == '_' || rawTag[p] == ':')) p++;
-                if (p == keyStart) { p++; continue; }
-                string key = rawTag.Substring(keyStart, p - keyStart);
-                while (p < stop && char.IsWhiteSpace(rawTag[p])) p++;
-                if (p >= stop || rawTag[p] != '=') continue;
-                p++;
-                while (p < stop && char.IsWhiteSpace(rawTag[p])) p++;
-                if (p >= stop) break;
-                char quote = rawTag[p] == '"' || rawTag[p] == '\'' ? rawTag[p++] : '\0';
-                int valStart = p;
-                while (p < stop && (quote != '\0' ? rawTag[p] != quote : (!char.IsWhiteSpace(rawTag[p]) && !(rawTag[p] == '/' && p + 1 == stop)))) p++;
-                int valEnd = p;
-                if (quote != '\0' && p < stop) p++;
-                if (string.Equals(key, name, StringComparison.OrdinalIgnoreCase))
-                    return DecodeAllEntities(rawTag.Substring(valStart, valEnd - valStart));
-            }
-            return string.Empty;
+        struct TagAttributes {
+            internal int ColSpan, RowSpan;
+            internal HtmlTableAlign Align;
+            internal string Alt, Src;
+            internal double Width, Height;
         }
 
-        static HtmlTableAlign ParseAlign(string rawTag) {
-            string style = Attribute(rawTag, "style");
-            if (!string.IsNullOrEmpty(style)) {
-                HtmlTableAlign cssAlign = ParseCssTextAlign(style);
-                if (cssAlign != HtmlTableAlign.None) return cssAlign;
+        TagAttributes ReadAttributes(string tag, int tagStart, int tagEnd) {
+            var attrs = new TagAttributes { ColSpan = 1, RowSpan = 1 };
+            HtmlTableAlign css = HtmlTableAlign.None;
+            int seen = 0;
+            int p = tagStart + 1 + tag.Length;
+            int stop = tagEnd - 1;
+            while (p < stop) {
+                while (p < stop && char.IsWhiteSpace(src[p])) p++;
+                int keyStart = p;
+                while (p < stop && (char.IsLetterOrDigit(src[p]) || src[p] == '-' || src[p] == '_' || src[p] == ':')) p++;
+                if (p == keyStart) { p++; continue; }
+                int keyEnd = p;
+                while (p < stop && char.IsWhiteSpace(src[p])) p++;
+                if (p >= stop || src[p] != '=') continue;
+                p++;
+                while (p < stop && char.IsWhiteSpace(src[p])) p++;
+                if (p >= stop) break;
+                char quote = src[p] == '"' || src[p] == '\'' ? src[p++] : '\0';
+                int valStart = p;
+                while (p < stop && (quote != '\0' ? src[p] != quote : (!char.IsWhiteSpace(src[p]) && !(src[p] == '/' && p + 1 == stop)))) p++;
+                int valEnd = p;
+                if (quote != '\0' && p < stop) p++;
+                if (tag == "img") {
+                    if (!keepImages) {
+                        if (!SliceEquals(src, keyStart, keyEnd, "alt")) continue;
+                        attrs.Alt = DecodeAllEntities(src.Substring(valStart, valEnd - valStart));
+                        break;
+                    }
+                    int imgKey = SliceEquals(src, keyStart, keyEnd, "alt") ? 1 :
+                        SliceEquals(src, keyStart, keyEnd, "src") ? 2 :
+                        SliceEquals(src, keyStart, keyEnd, "width") ? 4 :
+                        SliceEquals(src, keyStart, keyEnd, "height") ? 8 : 0;
+                    if (imgKey == 0 || (seen & imgKey) != 0) continue;
+                    seen |= imgKey;
+                    if (imgKey == 1) attrs.Alt = DecodeAllEntities(src.Substring(valStart, valEnd - valStart));
+                    else if (imgKey == 2) attrs.Src = DecodeAllEntities(src.Substring(valStart, valEnd - valStart));
+                    else if (imgKey == 4) attrs.Width = InlineHtml.Dimension(src.Substring(valStart, valEnd - valStart));
+                    else attrs.Height = InlineHtml.Dimension(src.Substring(valStart, valEnd - valStart));
+                    continue;
+                }
+                int key = SliceEquals(src, keyStart, keyEnd, "align") ? 1 :
+                    SliceEquals(src, keyStart, keyEnd, "style") ? 2 :
+                    tag == "tr" ? 0 :
+                    SliceEquals(src, keyStart, keyEnd, "colspan") ? 4 :
+                    SliceEquals(src, keyStart, keyEnd, "rowspan") ? 8 : 0;
+                if (key == 0 || (seen & key) != 0) continue;
+                seen |= key;
+                string value = src;
+                if (value.IndexOf('&', valStart, valEnd - valStart) >= 0) {
+                    value = DecodeAllEntities(src.Substring(valStart, valEnd - valStart));
+                    valStart = 0;
+                    valEnd = value.Length;
+                }
+                if (key == 1) attrs.Align = ParseAlign(value, valStart, valEnd);
+                else if (key == 2) css = ParseCssTextAlign(value, valStart, valEnd);
+                else if (key == 4) attrs.ColSpan = ParseSpan(value, valStart, valEnd, MaxColumns + 1);
+                else attrs.RowSpan = ParseSpan(value, valStart, valEnd, BlockLines);
             }
-            string align = Attribute(rawTag, "align").Trim();
-            if (string.Equals(align, "left", StringComparison.OrdinalIgnoreCase)) return HtmlTableAlign.Left;
-            if (string.Equals(align, "center", StringComparison.OrdinalIgnoreCase)) return HtmlTableAlign.Center;
-            if (string.Equals(align, "right", StringComparison.OrdinalIgnoreCase)) return HtmlTableAlign.Right;
+            if (css != HtmlTableAlign.None) attrs.Align = css;
+            return attrs;
+        }
+
+        static void Trim(string value, ref int start, ref int end) {
+            while (start < end && char.IsWhiteSpace(value[start])) start++;
+            while (end > start && char.IsWhiteSpace(value[end - 1])) end--;
+        }
+
+        static HtmlTableAlign ParseAlign(string value, int start, int end) {
+            Trim(value, ref start, ref end);
+            if (SliceEquals(value, start, end, "left")) return HtmlTableAlign.Left;
+            if (SliceEquals(value, start, end, "center")) return HtmlTableAlign.Center;
+            if (SliceEquals(value, start, end, "right")) return HtmlTableAlign.Right;
             return HtmlTableAlign.None;
         }
 
-        static HtmlTableAlign ParseCssTextAlign(string style) {
-            string[] parts = style.Split(';');
+        static HtmlTableAlign ParseCssTextAlign(string style, int start, int end) {
             HtmlTableAlign found = HtmlTableAlign.None;
-            for (int i = 0; i < parts.Length; i++) {
-                string part = parts[i];
-                int colon = part.IndexOf(':');
-                if (colon <= 0) continue;
-                string key = part.Substring(0, colon).Trim();
-                if (!string.Equals(key, "text-align", StringComparison.OrdinalIgnoreCase)) continue;
-                string val = part.Substring(colon + 1).Trim();
+            while (start < end) {
+                int part = start;
+                int stop = style.IndexOf(';', start, end - start);
+                if (stop < 0) stop = end;
+                start = stop + 1;
+                int colon = style.IndexOf(':', part, stop - part);
+                if (colon <= part) continue;
+                int value = colon + 1;
+                Trim(style, ref part, ref colon);
+                if (!SliceEquals(style, part, colon, "text-align")) continue;
+                Trim(style, ref value, ref stop);
                 const string important = "important";
-                if (val.EndsWith(important, StringComparison.OrdinalIgnoreCase)) {
-                    int bang = val.Length - important.Length - 1;
-                    while (bang >= 0 && char.IsWhiteSpace(val[bang])) bang--;
-                    if (bang >= 0 && val[bang] == '!') val = val.Substring(0, bang).TrimEnd();
+                if (stop - value >= important.Length && SliceEquals(style, stop - important.Length, stop, important)) {
+                    int bang = stop - important.Length - 1;
+                    while (bang >= value && char.IsWhiteSpace(style[bang])) bang--;
+                    if (bang >= value && style[bang] == '!') stop = bang;
                 }
-                if (string.Equals(val, "left", StringComparison.OrdinalIgnoreCase)) found = HtmlTableAlign.Left;
-                else if (string.Equals(val, "center", StringComparison.OrdinalIgnoreCase)) found = HtmlTableAlign.Center;
-                else if (string.Equals(val, "right", StringComparison.OrdinalIgnoreCase)) found = HtmlTableAlign.Right;
+                HtmlTableAlign align = ParseAlign(style, value, stop);
+                if (align != HtmlTableAlign.None) found = align;
             }
             return found;
         }
 
-        static int ParseSpan(string rawTag, string name, int cap) {
-            string val = Attribute(rawTag, name).Trim();
-            int n;
-            if (!int.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out n) || n <= 1) return 1;
-            return Math.Min(cap, n);
+        static int ParseSpan(string value, int start, int end, int cap) {
+            Trim(value, ref start, ref end);
+            int n = 0;
+            for (int i = start; i < end; i++) {
+                int digit = value[i] - '0';
+                if (digit < 0 || digit > 9) {
+                    if (!int.TryParse(value.Substring(start, end - start), NumberStyles.Integer, CultureInfo.InvariantCulture, out n)) return 1;
+                    break;
+                }
+                if (n > (int.MaxValue - digit) / 10) return 1;
+                n = n * 10 + digit;
+            }
+            return n <= 1 ? 1 : Math.Min(cap, n);
         }
 
         HtmlTableModel BuildModel(out HtmlTableVisibleMap visibleMap) {
             visibleMap = null;
             if (tableFailed) return null;
-            while (rows.Count > 0 && rows[rows.Count - 1].Cells.Count == 0) rows.RemoveAt(rows.Count - 1);
+            while (rows.Count > 0 && rows[rows.Count - 1].Cells.Length == 0) rows.RemoveAt(rows.Count - 1);
             if (rows.Count == 0) return null;
-            int[] carry = new int[MaxColumns];
-            int maxCols = 0;
-            int cellCount = 0;
-            var outList = new List<HtmlTableRow>(rows.Count);
-            List<RawRow> keptRows = recordMap ? new List<RawRow>(rows.Count) : null;
+            int[] carry = null;
+            int maxCols = 0, carryUntil = 0, outIndex = 0;
+            var outRows = new HtmlTableRow[rows.Count];
             for (int r = 0; r < rows.Count; r++) {
                 RawRow row = rows[r];
-                bool hasCarry = false;
-                for (int c = 0; c < MaxColumns; c++) {
-                    if (carry[c] > 0) { hasCarry = true; break; }
-                }
-                if (row.Cells.Count == 0 && !hasCarry) continue;
-                int outIndex = outList.Count;
+                if (row.Cells.Length == 0 && outIndex >= carryUntil) continue;
                 int col = 0;
-                for (int i = 0; i < row.Cells.Count; i++) {
-                    RawCell cell = row.Cells[i];
-                    while (col < MaxColumns && carry[col] > 0) col++;
-                    if (col >= MaxColumns || col + cell.ColSpan > MaxColumns) return null;
-                    for (int k = 1; k < cell.ColSpan; k++) {
-                        if (carry[col + k] > 0) { cell.ColSpan = k; break; }
+                for (int i = 0; i < row.Cells.Length; i++) {
+                    HtmlTableCell cell = row.Cells[i];
+                    if (outIndex < carryUntil) {
+                        while (col < MaxColumns && carry[col] > outIndex) col++;
+                        if (col + cell.ColSpan > MaxColumns) return null;
+                        for (int k = 1; k < cell.ColSpan; k++) {
+                            if (carry[col + k] > outIndex) { cell.ColSpan = k; break; }
+                        }
+                    } else if (col + cell.ColSpan > MaxColumns) return null;
+                    if (cell.RowSpan > 1) {
+                        cell.RowSpan = Math.Min(cell.RowSpan, rows.Count - r);
+                        if (carry == null) carry = new int[MaxColumns];
+                        int until = outIndex + cell.RowSpan;
+                        for (int k = 0; k < cell.ColSpan; k++) carry[col + k] = until;
+                        if (until > carryUntil) carryUntil = until;
                     }
                     cell.Row = outIndex;
                     cell.Col = col;
-                    int effRowSpan = Math.Min(cell.RowSpan, rows.Count - r);
-                    if (effRowSpan < 1) effRowSpan = 1;
-                    cell.RowSpan = effRowSpan;
-                    if (effRowSpan > 1) {
-                        for (int k = 0; k < cell.ColSpan; k++) {
-                            if (carry[col + k] < effRowSpan) carry[col + k] = effRowSpan;
-                        }
-                    }
                     col += cell.ColSpan;
-                    if (col > maxCols) maxCols = col;
-                    cellCount++;
                 }
-                for (int c = col; c < MaxColumns; c++) {
-                    if (carry[c] > 0 && c + 1 > maxCols) maxCols = c + 1;
-                }
-                for (int c = 0; c < MaxColumns; c++) {
-                    if (carry[c] > 0) carry[c]--;
-                }
-                var outCells = new HtmlTableCell[row.Cells.Count];
-                for (int i = 0; i < row.Cells.Count; i++) {
-                    RawCell c = row.Cells[i];
-                    outCells[i] = new HtmlTableCell {
-                        Row = c.Row,
-                        Col = c.Col,
-                        ColSpan = c.ColSpan,
-                        RowSpan = c.RowSpan,
-                        IsTh = c.IsTh,
-                        IsHeader = c.IsHeader,
-                        Align = c.Align,
-                        Runs = c.Runs.ToArray()
-                    };
-                }
-                outList.Add(new HtmlTableRow { InHead = row.InHead, Cells = outCells });
-                if (keptRows != null) keptRows.Add(row);
+                if (col > maxCols) maxCols = col;
+                if (recordMap && r != outIndex) rows[outIndex] = row;
+                outRows[outIndex++] = new HtmlTableRow { InHead = row.InHead, Cells = row.Cells };
             }
-            if (cellCount == 0 || maxCols <= 0 || maxCols > MaxColumns || outList.Count == 0) return null;
-            HtmlTableRow[] outRows = outList.ToArray();
-            for (int r = 0; r < outRows.Length; r++) {
-                HtmlTableCell[] cells = outRows[r].Cells;
-                for (int i = 0; i < cells.Length; i++) {
-                    if (cells[i].Row + cells[i].RowSpan > outRows.Length)
-                        cells[i].RowSpan = outRows.Length - cells[i].Row;
-                }
-            }
+            if (outIndex != outRows.Length) Array.Resize(ref outRows, outIndex);
             var model = new HtmlTableModel {
                 Caption = captionRuns.Count > 0 ? captionRuns.ToArray() : null,
                 Rows = outRows,
                 ColumnCount = maxCols
             };
-            if (recordMap) visibleMap = BuildVisibleMap(model, keptRows);
+            if (recordMap) visibleMap = BuildVisibleMap(model);
             return model;
         }
 
-        static void AppendRecordedTokens(List<SpanToken> tokens, int unitId, StringBuilder text,
-            List<int> starts, List<int> ends, List<int> minCovers, List<bool> prot, List<int> unitIds,
-            ref int pendingSepKind, ref int pendingSepStart, ref int pendingSepEnd,
-            ref bool pendingSepFromCaption, ref int captionImplicitRowSep) {
-            if (pendingSepKind > 0 && text.Length > 0) {
-                if (pendingSepFromCaption) captionImplicitRowSep = starts.Count;
-                char sep = pendingSepKind >= 2 ? '\n' : ' ';
-                text.Append(sep);
-                starts.Add(pendingSepStart);
-                ends.Add(pendingSepEnd);
-                minCovers.Add(pendingSepEnd);
-                prot.Add(true);
-                unitIds.Add(-1);
-            }
-            pendingSepKind = 0;
-            pendingSepFromCaption = false;
-            for (int i = 0; i < tokens.Count; i++) {
-                SpanToken tok = tokens[i];
-                text.Append(tok.Ch);
-                starts.Add(tok.Start);
-                ends.Add(tok.End);
-                minCovers.Add(tok.MinCover);
-                prot.Add(tok.Protected);
-                unitIds.Add(unitId);
+        void AppendUnit(HtmlTableVisibleMap map, StringBuilder text, int unitId, int row, int cell,
+            HtmlTableRun[] runs, int spanStart, int spanCount) {
+            int at = text.Length;
+            map.UnitRows[unitId] = row;
+            map.UnitCells[unitId] = cell;
+            map.UnitTokenStarts[unitId] = at;
+            map.UnitTexts[unitId] = RunsPlainText(runs);
+            text.Append(map.UnitTexts[unitId]);
+            for (int i = spanStart; i < spanStart + spanCount; i++) {
+                SpanToken token = spans[i];
+                if (token.PlainLength > 0 && !token.Protected) {
+                    for (int k = 0; k < token.PlainLength; k++, at++) {
+                        map.SourceStarts[at] = token.Start + k;
+                        map.SourceEnds[at] = map.MinCoverEnds[at] = token.Start + k + 1;
+                        map.UnitIds[at] = unitId;
+                    }
+                } else {
+                    int length = Math.Max(1, token.PlainLength);
+                    for (int k = 0; k < length; k++, at++) {
+                        map.SourceStarts[at] = token.Start;
+                        map.SourceEnds[at] = token.End;
+                        map.MinCoverEnds[at] = token.MinCover;
+                        map.Protected[at] = token.Protected;
+                        map.UnitIds[at] = unitId;
+                    }
+                }
             }
         }
 
-        HtmlTableVisibleMap BuildVisibleMap(HtmlTableModel model, List<RawRow> keptRows) {
-            var text = new StringBuilder();
-            var starts = new List<int>();
-            var ends = new List<int>();
-            var minCovers = new List<int>();
-            var prot = new List<bool>();
-            var unitIds = new List<int>();
-            var unitRows = new List<int>();
-            var unitCells = new List<int>();
-            var unitTokenStarts = new List<int>();
-            var unitTexts = new List<string>();
+        HtmlTableVisibleMap BuildVisibleMap(HtmlTableModel model) {
+            int count = Math.Max(0, units - 1);
+            for (int i = 0; i < spans.Count; i++) count += Math.Max(1, spans[i].PlainLength);
+            var map = new HtmlTableVisibleMap {
+                OpenerOffset = baseOffset,
+                CloserEndOffset = baseOffset + len,
+                Source = src,
+                Model = model,
+                SourceStarts = new int[count],
+                SourceEnds = new int[count],
+                MinCoverEnds = new int[count],
+                Protected = new bool[count],
+                UnitIds = new int[count],
+                UnitRows = new int[units],
+                UnitCells = new int[units],
+                UnitTokenStarts = new int[units],
+                UnitTexts = new string[units],
+                CaptionSourceStart = hasCaption && captionOpenOffset >= 0 && captionSourceEndOffset >= 0 ? baseOffset + captionOpenOffset : -1,
+                CaptionSourceEnd = hasCaption && captionOpenOffset >= 0 && captionSourceEndOffset >= 0 ? baseOffset + captionSourceEndOffset : -1
+            };
+            var text = new StringBuilder(count);
+            int unitId = 0;
             int pendingSepKind = 0;
             int pendingSepStart = 0;
             int pendingSepEnd = 0;
             bool pendingSepFromCaption = false;
-            int captionImplicitRowSep = -1;
-            if (captionSpans != null && captionSpans.Count > 0) {
-                int u = unitTexts.Count;
-                unitRows.Add(-1);
-                unitCells.Add(-1);
-                unitTokenStarts.Add(text.Length);
-                unitTexts.Add(HtmlTableModel.RunsPlainText(model.Caption));
-                AppendRecordedTokens(captionSpans, u, text, starts, ends, minCovers, prot, unitIds, ref pendingSepKind, ref pendingSepStart, ref pendingSepEnd, ref pendingSepFromCaption, ref captionImplicitRowSep);
-                if (text.Length > 0) {
-                    pendingSepKind = 2;
-                    pendingSepStart = baseOffset + Math.Max(0, captionCloseOffset);
-                    pendingSepEnd = baseOffset + Math.Max(1, captionCloseEnd);
-                }
+            if (captionSpanCount > 0) {
+                AppendUnit(map, text, unitId++, -1, -1, model.Caption, captionSpanStart, captionSpanCount);
+                map.CaptionTokenCount = text.Length;
+                pendingSepKind = 2;
+                pendingSepStart = baseOffset + Math.Max(0, captionCloseOffset);
+                pendingSepEnd = baseOffset + Math.Max(1, captionCloseEnd);
             }
-            for (int r = 0; r < keptRows.Count; r++) {
-                RawRow row = keptRows[r];
-                for (int c = 0; c < row.Cells.Count; c++) {
-                    RawCell cell = row.Cells[c];
-                    if (cell.Spans != null && cell.Spans.Count > 0) {
-                        int u = unitTexts.Count;
-                        unitRows.Add(r);
-                        unitCells.Add(c);
-                        int tokenStart = pendingSepKind > 0 && text.Length > 0 ? text.Length + 1 : text.Length;
-                        unitTokenStarts.Add(tokenStart);
-                        unitTexts.Add(HtmlTableModel.RunsPlainText(model.Rows[r].Cells[c].Runs));
-                        AppendRecordedTokens(cell.Spans, u, text, starts, ends, minCovers, prot, unitIds, ref pendingSepKind, ref pendingSepStart, ref pendingSepEnd, ref pendingSepFromCaption, ref captionImplicitRowSep);
-                        pendingSepKind = 1;
-                        pendingSepStart = baseOffset + Math.Max(0, cell.CloseTagOffset);
-                        pendingSepEnd = baseOffset + Math.Max(1, cell.CloseTagEnd);
-                        pendingSepFromCaption = false;
+            int sourceIndex = 0;
+            for (int r = 0; r < model.Rows.Length; r++) {
+                RawRow row = rows[r];
+                for (int c = 0; c < row.Cells.Length; c++) {
+                    CellSource cell = cellSources[sourceIndex++];
+                    if (cell.SpanCount == 0) continue;
+                    if (pendingSepKind > 0) {
+                        int at = text.Length;
+                        if (pendingSepFromCaption) map.CaptionImplicitRowSep = at;
+                        map.SourceStarts[at] = pendingSepStart;
+                        map.SourceEnds[at] = map.MinCoverEnds[at] = pendingSepEnd;
+                        map.Protected[at] = true;
+                        map.UnitIds[at] = -1;
+                        text.Append(pendingSepKind >= 2 ? '\n' : ' ');
                     }
+                    AppendUnit(map, text, unitId++, r, c, row.Cells[c].Runs, cell.SpanStart, cell.SpanCount);
+                    pendingSepKind = 1;
+                    pendingSepStart = baseOffset + Math.Max(0, cell.CloseTagOffset);
+                    pendingSepEnd = baseOffset + Math.Max(1, cell.CloseTagEnd);
+                    pendingSepFromCaption = false;
                 }
                 if (text.Length > 0 && pendingSepKind < 2) {
                     pendingSepKind = 2;
@@ -1236,48 +1328,41 @@ internal sealed class HtmlTableModel {
                     pendingSepFromCaption = row.ClosedByCaption;
                 }
             }
-            bool outOfOrder = false;
-            for (int i = 1; i < starts.Count; i++) {
-                if (starts[i] < starts[i - 1]) { outOfOrder = true; break; }
+            map.Text = text.ToString();
+            int[] starts = map.SourceStarts;
+            for (int i = 1; i < starts.Length; i++) {
+                if (starts[i] < starts[i - 1]) { map.OutOfOrder = true; break; }
             }
-            int[] sourceOrder = null;
-            if (outOfOrder && starts.Count > 0) {
-                sourceOrder = new int[starts.Count];
+            if (map.OutOfOrder) {
+                int[] sourceOrder = new int[starts.Length];
                 for (int i = 0; i < sourceOrder.Length; i++) sourceOrder[i] = i;
                 Array.Sort(sourceOrder, delegate(int a, int b) {
                     int cmp = starts[a].CompareTo(starts[b]);
                     return cmp != 0 ? cmp : a.CompareTo(b);
                 });
+                map.SourceOrder = sourceOrder;
             }
-            return new HtmlTableVisibleMap {
-                OpenerOffset = baseOffset,
-                CloserEndOffset = baseOffset + len,
-                Source = src,
-                Model = model,
-                Text = text.ToString(),
-                SourceStarts = starts.ToArray(),
-                SourceEnds = ends.ToArray(),
-                MinCoverEnds = minCovers.ToArray(),
-                Protected = prot.ToArray(),
-                UnitIds = unitIds.ToArray(),
-                UnitRows = unitRows.ToArray(),
-                UnitCells = unitCells.ToArray(),
-                UnitTokenStarts = unitTokenStarts.ToArray(),
-                UnitTexts = unitTexts.ToArray(),
-                OutOfOrder = outOfOrder,
-                SourceOrder = sourceOrder,
-                CaptionSourceStart = hasCaption && captionOpenOffset >= 0 && captionSourceEndOffset >= 0 ? baseOffset + captionOpenOffset : -1,
-                CaptionSourceEnd = hasCaption && captionOpenOffset >= 0 && captionSourceEndOffset >= 0 ? baseOffset + captionSourceEndOffset : -1,
-                CaptionTokenCount = captionSpans != null ? captionSpans.Count : 0,
-                CaptionImplicitRowSep = captionImplicitRowSep
-            };
+            return map;
         }
     }
 }
 
 internal sealed class HtmlTableLayout {
-    internal Drawing Drawing;
+    internal const double MinimumWidth = 80;
+    const double padX = 10.5, padY = 6.5, topMargin = 4, bottomMargin = 4;
+    internal const int ActiveLimit = 24;
+    internal bool Natural;
+    Measurements metrics;
+    Grid grid;
+    MarkdownLivePreview.Palette colors;
+    bool dark;
+    internal Drawing Drawing { get { return metrics.Paint(this); } }
     internal double Width, Height;
+
+    internal bool IsReleased { get { return metrics == null || metrics.Link == null; } }
+    internal void Touch() { metrics.Touch(); }
+    internal void ReleaseDrawing() { metrics.ReleaseDrawing(); }
+    internal void Release() { metrics.Release(); }
 
     static Pen MakeRulePen(byte r, byte g, byte b) {
         var brush = new SolidColorBrush(Color.FromRgb(r, g, b));
@@ -1290,263 +1375,630 @@ internal sealed class HtmlTableLayout {
     static readonly Pen LightRulePen = MakeRulePen(0xAD, 0xB8, 0xC6);
     static readonly Pen DarkRulePen = MakeRulePen(0x70, 0x7C, 0x8E);
 
-    [ThreadStatic] static string cachedFamilyName;
-    [ThreadStatic] static FontFamily cachedFontFamily;
-    [ThreadStatic] static Typeface cachedNormalFace;
+    internal struct RunKey : IEquatable<RunKey> {
+        internal readonly HtmlTableRun[] Runs;
+        internal readonly bool Th, Caption;
+        internal readonly TextAlignment Alignment;
 
-    static void ResolveFace(string family, out Typeface normalFace) {
-        string name = string.IsNullOrEmpty(family) ? "Malgun Gothic" : family;
-        if (cachedNormalFace != null && string.Equals(cachedFamilyName, name, StringComparison.Ordinal)) {
-            normalFace = cachedNormalFace;
-            return;
+        internal RunKey(HtmlTableRun[] runs, HtmlTableCell cell) {
+            Runs = runs;
+            Th = cell != null && cell.IsTh;
+            Caption = cell == null;
+            Alignment = Caption || cell.Align == HtmlTableAlign.Center || (cell.Align == HtmlTableAlign.None && Th)
+                ? TextAlignment.Center : cell.Align == HtmlTableAlign.Right ? TextAlignment.Right : TextAlignment.Left;
         }
-        cachedFontFamily = new FontFamily(name);
-        cachedNormalFace = new Typeface(cachedFontFamily, FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);
-        cachedFamilyName = name;
-        normalFace = cachedNormalFace;
+
+        public bool Equals(RunKey other) {
+            if (Th != other.Th || Caption != other.Caption || Alignment != other.Alignment) return false;
+            if (Runs == other.Runs) return true;
+            if (Runs == null || other.Runs == null || Runs.Length != other.Runs.Length) return false;
+            for (int i = 0; i < Runs.Length; i++) {
+                HtmlTableRun a = Runs[i], b = other.Runs[i];
+                if (a.Text != b.Text || a.Break != b.Break || a.Bold != b.Bold || a.Italic != b.Italic ||
+                    a.Code != b.Code || a.Strike != b.Strike || a.Underline != b.Underline) return false;
+            }
+            return true;
+        }
+
+        public override bool Equals(object obj) { return obj is RunKey && Equals((RunKey)obj); }
+
+        public override int GetHashCode() {
+            int hash = (int)Alignment | (Th ? 4 : 0) | (Caption ? 8 : 0);
+            if (Runs != null) {
+                for (int i = 0; i < Runs.Length; i++) {
+                    HtmlTableRun run = Runs[i];
+                    int style = (run.Bold ? 1 : 0) | (run.Italic ? 2 : 0) | (run.Code ? 4 : 0) |
+                        (run.Strike ? 8 : 0) | (run.Underline ? 16 : 0) | (run.Break ? 32 : 0);
+                    hash = unchecked(hash * 31 + style + (run.Text == null ? 0 : run.Text.GetHashCode()));
+                }
+            }
+            return hash;
+        }
     }
 
-    sealed class CellMeasure {
-        internal HtmlTableCell Cell;
-        internal string Text;
-        internal FormattedText Formatted;
-        internal int[] CodeStarts, CodeLengths;
-        internal double MinWidth, NatWidth, ReqHeight;
+    internal sealed class TextPool {
+        readonly Dictionary<RunKey, CellMeasure> texts = new Dictionary<RunKey, CellMeasure>();
+        readonly LinkedList<Measurements> active = new LinkedList<Measurements>();
+        readonly string family;
+        internal readonly CultureInfo Culture;
+        internal readonly Typeface Face;
+        internal readonly FontFamily CodeFamily;
+        internal readonly double Em, Dip, EmptyHeight;
+
+        internal TextPool(string family, double fontSize, double dip) {
+            this.family = family;
+            Culture = CultureInfo.CurrentCulture;
+            Em = Math.Max(6, fontSize);
+            Dip = dip;
+            CodeFamily = MarkdownLivePreview.InlineCodeFamily;
+            Face = new Typeface(new FontFamily(string.IsNullOrEmpty(family) ? "Malgun Gothic" : family),
+                FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);
+            EmptyHeight = Math.Max(Em, CreateText(" ").Height);
+        }
+
+        internal bool Matches(string name, double size, double dip) {
+            return family == name && Em == Math.Max(6, size) && Dip == dip &&
+                Culture.Equals(CultureInfo.CurrentCulture) && CodeFamily == MarkdownLivePreview.InlineCodeFamily;
+        }
+
+        internal FormattedText CreateText(string text) {
+            return new FormattedText(text, Culture, FlowDirection.LeftToRight, Face, Em, Brushes.Black,
+                (NumberSubstitution)null, TextFormattingMode.Display, Dip);
+        }
+
+        internal CellMeasure Acquire(RunKey key) {
+            CellMeasure measure;
+            if (!texts.TryGetValue(key, out measure)) {
+                measure = new CellMeasure(this, key);
+                texts.Add(key, measure);
+            }
+            measure.Users++;
+            return measure;
+        }
+
+        internal void Release(CellMeasure measure) {
+            if (--measure.Users == 0) texts.Remove(measure.Key);
+        }
+
+        internal Measurements Resolve(HtmlTableModel model, Predicate<HtmlTableModel> canEvict = null) {
+            Measurements current = model.Intrinsic;
+            if (current != null && current.Pool == this) {
+                current.Touch();
+                return current;
+            }
+            if (active.Count >= ActiveLimit) {
+                for (LinkedListNode<Measurements> node = active.Last; node != null; node = node.Previous) {
+                    if (canEvict != null && !canEvict(node.Value.Model)) continue;
+                    node.Value.Release();
+                    break;
+                }
+            }
+            current = new Measurements(model, this);
+            current.Link = active.AddFirst(current);
+            try { current.Measure(); }
+            catch { current.Release(); throw; }
+            model.Intrinsic = current;
+            return current;
+        }
+
+        internal void Trim(Predicate<HtmlTableModel> canEvict) {
+            for (LinkedListNode<Measurements> node = active.Last; node != null && active.Count > ActiveLimit; ) {
+                LinkedListNode<Measurements> prev = node.Previous;
+                if (canEvict == null || canEvict(node.Value.Model)) node.Value.Release();
+                node = prev;
+            }
+        }
+
+        internal void Clear() {
+            while (active.Last != null) active.Last.Value.Release();
+        }
     }
 
-    static FormattedText MakeText(HtmlTableRun[] runs, Typeface normalFace, FontFamily codeFamily, double fontSize, Brush foreground, double dip, bool isTh, out string plainText, out int[] codeStarts, out int[] codeLengths) {
-        var sb = new StringBuilder();
-        var starts = new List<int>();
-        var lengths = new List<int>();
+    internal sealed class CellMeasure {
+        struct WrapRange {
+            internal double Min, Max, Height;
+        }
+
+        internal readonly RunKey Key;
+        internal int Users;
+        readonly TextPool pool;
+        readonly string plain;
+        internal readonly bool HasText;
+        FormattedText formatted;
+        internal readonly double NaturalWidth;
+        int[] codeStarts, codeLengths;
+        readonly double naturalHeight, defaultWidth;
+        readonly TextTrimming defaultTrimming;
+        double minimum;
+        WrapRange[] wraps;
+        int wrapCount;
+        Brush foreground = Brushes.Black, inkCodeBg;
+        DrawingGroup ink;
+        double inkWidth;
+
+        internal CellMeasure(TextPool pool, RunKey key) {
+            this.pool = pool;
+            Key = key;
+            plain = HtmlTableModel.RunsPlainText(key.Runs);
+            if (plain.Length == 0) return;
+            HasText = true;
+            formatted = MakeText(pool, key.Runs, plain, key.Th, out codeStarts, out codeLengths);
+            NaturalWidth = Math.Ceiling(formatted.WidthIncludingTrailingWhitespace);
+            naturalHeight = formatted.Height;
+            defaultWidth = formatted.MaxTextWidth;
+            defaultTrimming = formatted.Trimming;
+        }
+
+        internal FormattedText EnsureFormatted() {
+            if (formatted == null && HasText) {
+                formatted = MakeText(pool, Key.Runs, plain, Key.Th, out codeStarts, out codeLengths);
+                foreground = Brushes.Black;
+            }
+            return formatted;
+        }
+
+        internal void ReleaseHeavy() {
+            formatted = null;
+            ink = null;
+        }
+
+        internal double NatWidth { get { return Math.Max(padX * 2 + 8, NaturalWidth + padX * 2); } }
+
+        internal double Minimum(double em) {
+            if (minimum > 0) return minimum;
+            if (NaturalWidth <= em) return Math.Min(NatWidth, padX * 2 + em);
+            FormattedText ft = EnsureFormatted();
+            if (ft.MaxTextWidth != defaultWidth) ft.MaxTextWidth = defaultWidth;
+            if (ft.Trimming != defaultTrimming) ft.Trimming = defaultTrimming;
+            if (ft.TextAlignment != TextAlignment.Left) ft.TextAlignment = TextAlignment.Left;
+            minimum = Math.Min(NatWidth, Math.Max(Math.Ceiling(ft.MinWidth) + padX * 2, padX * 2 + em));
+            return minimum;
+        }
+
+        internal void SetForeground(Brush brush) {
+            FormattedText ft = EnsureFormatted();
+            if (foreground == brush) return;
+            ft.SetForegroundBrush(brush);
+            foreground = brush;
+            ink = null;
+        }
+
+        internal void SetWidth(double width) {
+            FormattedText ft = EnsureFormatted();
+            if (ft.MaxTextWidth != width) ft.MaxTextWidth = width;
+            if (!Key.Caption && ft.Trimming != TextTrimming.None) ft.Trimming = TextTrimming.None;
+            if (ft.TextAlignment != Key.Alignment) ft.TextAlignment = Key.Alignment;
+        }
+
+        internal double HeightAt(double width) {
+            if (width >= NaturalWidth) return naturalHeight;
+            for (int i = wrapCount - 1; i >= 0; i--) {
+                if (width >= wraps[i].Min && width <= wraps[i].Max) return wraps[i].Height;
+            }
+            SetWidth(width);
+            FormattedText ft = EnsureFormatted();
+            double height = ft.Height;
+            double actual = ft.WidthIncludingTrailingWhitespace;
+            double min = Key.Caption ? width : Math.Min(width, actual + 0.0001);
+            double max = width;
+            if (wraps == null) wraps = new WrapRange[12];
+            int kept = 0;
+            for (int i = 0; i < wrapCount; i++) {
+                WrapRange item = wraps[i];
+                if (item.Height == height && item.Max >= min && item.Min <= max) {
+                    min = Math.Min(min, item.Min);
+                    max = Math.Max(max, item.Max);
+                } else wraps[kept++] = item;
+            }
+            if (kept == wraps.Length) Array.Copy(wraps, 1, wraps, 0, --kept);
+            wraps[kept] = new WrapRange { Min = min, Max = max, Height = height };
+            wrapCount = kept + 1;
+            return height;
+        }
+
+        internal void Paint(DrawingContext dc, Rect rect, Brush fg, Brush codeBg) {
+            double width = NatWidth <= rect.Width && Key.Alignment == TextAlignment.Left
+                ? defaultWidth : Math.Max(4, rect.Width - padX * 2);
+            SetForeground(fg);
+            if (ink == null || inkWidth != width || inkCodeBg != codeBg) {
+                SetWidth(width);
+                FormattedText ft = EnsureFormatted();
+                var content = new DrawingGroup();
+                using (DrawingContext text = content.Open()) {
+                    if (codeStarts != null && codeBg != null) {
+                        for (int k = 0; k < codeStarts.Length; k++) {
+                            Geometry hi = ft.BuildHighlightGeometry(new Point(), codeStarts[k], codeLengths[k]);
+                            if (hi != null) text.DrawGeometry(codeBg, null, hi);
+                        }
+                    }
+                    text.DrawText(ft, new Point());
+                }
+                content.Freeze();
+                ink = content;
+                inkWidth = width;
+                inkCodeBg = codeBg;
+            }
+            double inset = Padding(rect.Width);
+            var bounds = new Rect(-inset, -padY, rect.Width, rect.Height);
+            bool clip = !bounds.Contains(ink.Bounds);
+            dc.PushTransform(new TranslateTransform(rect.X + inset, rect.Y + padY));
+            if (clip) dc.PushClip(new RectangleGeometry(bounds));
+            dc.DrawDrawing(ink);
+            if (clip) dc.Pop();
+            dc.Pop();
+        }
+    }
+
+    static double Padding(double width) {
+        return Math.Min(padX, Math.Max(0, (width - 4) / 2));
+    }
+
+    static FormattedText MakeText(TextPool pool, HtmlTableRun[] runs, string plainText, bool isTh, out int[] codeStarts, out int[] codeLengths) {
+        int codes = 0;
         if (runs != null) {
             for (int i = 0; i < runs.Length; i++) {
                 HtmlTableRun r = runs[i];
-                if (r.Break) { sb.Append('\n'); continue; }
-                if (string.IsNullOrEmpty(r.Text)) continue;
-                int s = sb.Length;
-                sb.Append(r.Text);
-                if (r.Code) { starts.Add(s); lengths.Add(r.Text.Length); }
+                if (r.Code && !r.Break && !string.IsNullOrEmpty(r.Text)) codes++;
             }
         }
-        plainText = sb.ToString();
-        codeStarts = starts.Count > 0 ? starts.ToArray() : null;
-        codeLengths = lengths.Count > 0 ? lengths.ToArray() : null;
-        var ft = new FormattedText(plainText, CultureInfo.CurrentCulture, FlowDirection.LeftToRight,
-            normalFace, fontSize, foreground, (NumberSubstitution)null, TextFormattingMode.Display, dip);
+        codeStarts = codes > 0 ? new int[codes] : null;
+        codeLengths = codes > 0 ? new int[codes] : null;
+        var ft = pool.CreateText(plainText);
         if (isTh && plainText.Length > 0) ft.SetFontWeight(FontWeights.Bold, 0, plainText.Length);
         if (runs != null && plainText.Length > 0) {
-            int offset = 0;
+            int offset = 0, code = 0;
             for (int i = 0; i < runs.Length; i++) {
                 HtmlTableRun r = runs[i];
                 if (r.Break) { offset += 1; continue; }
                 if (string.IsNullOrEmpty(r.Text)) continue;
                 int len = r.Text.Length;
-                if (r.Bold) ft.SetFontWeight(FontWeights.Bold, offset, len);
+                if (r.Bold && !isTh) ft.SetFontWeight(FontWeights.Bold, offset, len);
                 if (r.Italic) ft.SetFontStyle(FontStyles.Italic, offset, len);
-                if (r.Code) ft.SetFontFamily(codeFamily, offset, len);
-                if (r.Strike || r.Underline) {
-                    var decorations = new TextDecorationCollection();
-                    if (r.Strike) decorations.Add(TextDecorations.Strikethrough[0]);
-                    if (r.Underline) decorations.Add(TextDecorations.Underline[0]);
-                    ft.SetTextDecorations(decorations, offset, len);
+                if (r.Code) {
+                    codeStarts[code] = offset;
+                    codeLengths[code++] = len;
+                    ft.SetFontFamily(pool.CodeFamily, offset, len);
                 }
+                if (r.Strike && r.Underline) {
+                    var decorations = new TextDecorationCollection();
+                    decorations.Add(TextDecorations.Strikethrough[0]);
+                    decorations.Add(TextDecorations.Underline[0]);
+                    ft.SetTextDecorations(decorations, offset, len);
+                } else if (r.Strike) ft.SetTextDecorations(TextDecorations.Strikethrough, offset, len);
+                else if (r.Underline) ft.SetTextDecorations(TextDecorations.Underline, offset, len);
                 offset += len;
             }
         }
         return ft;
     }
 
+    [ThreadStatic] static WeakReference<TextPool> buildPool;
+
+    internal static void ClearBuildPool() {
+        TextPool pool;
+        if (buildPool != null && buildPool.TryGetTarget(out pool)) pool.Clear();
+        buildPool = null;
+    }
+
     internal static HtmlTableLayout Build(HtmlTableModel model, double availableWidth, string family, double fontSize, MarkdownLivePreview.Palette colors, bool dark, double dip) {
         if (model == null || model.Rows == null || model.Rows.Length == 0 || model.ColumnCount <= 0) return null;
-#if PROBES
-        HtmlTableRender.DiagLayouts++;
-#endif
-        double avail = Math.Max(80, availableWidth);
-        double em = Math.Max(6, fontSize);
-        double padX = 10.5;
-        double padY = 6.5;
-        double topMargin = 4;
-        double bottomMargin = 4;
-        Typeface normalFace;
-        ResolveFace(family, out normalFace);
-        FontFamily codeFamily = MarkdownLivePreview.InlineCodeFamily;
-        Brush fg = colors != null && colors.Foreground != null ? colors.Foreground : (dark ? Brushes.White : Brushes.Black);
-        Brush headBg = colors != null ? colors.TableHead : null;
-        Brush cellBg = colors != null ? colors.TableCell : null;
-        Brush codeBg = colors != null ? colors.InlineCode : null;
-        var emptySample = new FormattedText(" ", CultureInfo.CurrentCulture, FlowDirection.LeftToRight,
-            normalFace, em, fg, (NumberSubstitution)null, TextFormattingMode.Display, dip);
-        double emptyLineHeight = Math.Max(em, emptySample.Height);
+        TextPool pool;
+        if (buildPool == null || !buildPool.TryGetTarget(out pool) || !pool.Matches(family, fontSize, dip)) {
+            ClearBuildPool();
+            pool = new TextPool(family, fontSize, dip);
+            buildPool = new WeakReference<TextPool>(pool);
+        }
+        return pool.Resolve(model).Arrange(availableWidth, colors, dark, null);
+    }
 
-        int colCount = model.ColumnCount;
-        int rowCount = model.Rows.Length;
-        var measures = new List<CellMeasure>();
-        var colMin = new double[colCount];
-        var colNat = new double[colCount];
+    internal sealed class Grid {
+        internal double[] ColX, RowY;
+        internal double Width, Available;
 
-        for (int r = 0; r < rowCount; r++) {
-            HtmlTableCell[] cells = model.Rows[r].Cells;
-            for (int i = 0; i < cells.Length; i++) {
-                HtmlTableCell cell = cells[i];
-                string plain;
-                int[] cStarts, cLengths;
-                FormattedText ft = MakeText(cell.Runs, normalFace, codeFamily, em, fg, dip, cell.IsTh, out plain, out cStarts, out cLengths);
-                double natW = Math.Max(padX * 2 + 8, Math.Ceiling(ft.WidthIncludingTrailingWhitespace) + padX * 2);
-                double minW = Math.Min(natW, Math.Max(Math.Ceiling(ft.MinWidth) + padX * 2, padX * 2 + em));
-                var cm = new CellMeasure {
-                    Cell = cell, Text = plain, Formatted = ft,
-                    CodeStarts = cStarts, CodeLengths = cLengths,
-                    MinWidth = minW, NatWidth = natW
-                };
-                measures.Add(cm);
-                if (cell.ColSpan == 1) {
-                    if (minW > colMin[cell.Col]) colMin[cell.Col] = minW;
-                    if (natW > colNat[cell.Col]) colNat[cell.Col] = natW;
+        internal bool Matches(double[] edges, double width) {
+            if (Width != width || ColX.Length != edges.Length) return false;
+            for (int i = 1; i < edges.Length; i++) if (ColX[i] != edges[i]) return false;
+            return true;
+        }
+    }
+
+    internal sealed class Measurements {
+        const int GridLimit = 16;
+        struct CellSlot {
+            internal HtmlTableCell Cell;
+            internal CellMeasure Text;
+        }
+
+        internal readonly TextPool Pool;
+        internal LinkedListNode<Measurements> Link;
+        readonly HtmlTableModel model;
+        internal HtmlTableModel Model { get { return model; } }
+        readonly List<Grid> grids = new List<Grid>();
+        CellSlot[] measures;
+        readonly double em;
+        double captionNatural;
+        readonly int rowCount, colCount;
+        double[] colNat, colMin, edges;
+        CellMeasure caption;
+        HtmlTableLayout drawn;
+        Drawing drawing;
+        bool checkSpans, cacheDrawing = true;
+        double totalNat, totalMin;
+
+        internal Measurements(HtmlTableModel model, TextPool pool) {
+            this.model = model;
+            Pool = pool;
+            em = pool.Em;
+            colCount = model.ColumnCount;
+            rowCount = model.Rows.Length;
+            colMin = new double[colCount];
+            colNat = new double[colCount];
+            edges = new double[colCount + 1];
+            int count = 0;
+            for (int r = 0; r < rowCount; r++) count += model.Rows[r].Cells.Length;
+            measures = new CellSlot[count];
+        }
+
+        internal void Measure() {
+            int index = 0;
+            for (int r = 0; r < rowCount; r++) {
+                HtmlTableCell[] cells = model.Rows[r].Cells;
+                for (int i = 0; i < cells.Length; i++) {
+                    HtmlTableCell cell = cells[i];
+                    CellMeasure text = Pool.Acquire(new RunKey(cell.Runs, cell));
+                    measures[index++] = new CellSlot { Cell = cell, Text = text };
+                    if (cell.ColSpan == 1 && text.NatWidth > colNat[cell.Col]) colNat[cell.Col] = text.NatWidth;
                 }
             }
-        }
-        for (int i = 0; i < measures.Count; i++) {
-            CellMeasure cm = measures[i];
-            int span = cm.Cell.ColSpan;
-            if (span <= 1) continue;
-            double sumMin = 0, sumNat = 0;
-            for (int k = 0; k < span; k++) {
-                sumMin += colMin[cm.Cell.Col + k];
-                sumNat += colNat[cm.Cell.Col + k];
-            }
-            if (cm.MinWidth > sumMin) {
-                double add = (cm.MinWidth - sumMin) / span;
-                for (int k = 0; k < span; k++) colMin[cm.Cell.Col + k] += add;
-            }
-            if (cm.NatWidth > sumNat) {
-                double add = (cm.NatWidth - sumNat) / span;
-                for (int k = 0; k < span; k++) colNat[cm.Cell.Col + k] += add;
+            NaturalColumns();
+            if (model.Caption != null && model.Caption.Length > 0) {
+                CellMeasure text = Pool.Acquire(new RunKey(model.Caption, null));
+                if (!text.HasText) Pool.Release(text);
+                else { caption = text; captionNatural = text.NaturalWidth; }
             }
         }
 
-        double totalMin = 0, totalNat = 0;
-        for (int c = 0; c < colCount; c++) {
-            if (colMin[c] < padX * 2 + 8) colMin[c] = padX * 2 + 8;
-            if (colNat[c] < colMin[c]) colNat[c] = colMin[c];
-            totalMin += colMin[c];
-            totalNat += colNat[c];
+        internal void Touch() {
+            if (Link == null) return;
+            cacheDrawing = true;
+            LinkedList<Measurements> active = Link.List;
+            if (Link == active.First) return;
+            active.Remove(Link);
+            active.AddFirst(Link);
         }
 
-        var colW = new double[colCount];
-        if (totalNat <= avail) {
-            for (int c = 0; c < colCount; c++) colW[c] = Math.Ceiling(colNat[c]);
-        } else if (totalMin <= avail) {
+        internal void ReleaseDrawing() {
+            drawn = null;
+            drawing = null;
+            if (measures != null)
+                for (int i = 0; i < measures.Length; i++)
+                    if (measures[i].Text != null) measures[i].Text.ReleaseHeavy();
+            if (caption != null) caption.ReleaseHeavy();
+        }
+
+        internal void Release() {
+            cacheDrawing = false;
+            drawn = null;
+            drawing = null;
+            if (Link == null) return;
+            Link.List.Remove(Link);
+            Link = null;
+            if (model.Intrinsic == this) model.Intrinsic = null;
+            for (int i = 0; i < measures.Length && measures[i].Text != null; i++) Pool.Release(measures[i].Text);
+            if (caption != null) Pool.Release(caption);
+            measures = null;
+            caption = null;
+            colNat = colMin = edges = null;
+            grids.Clear();
+        }
+
+        static double SpanWidth(double[] widths, HtmlTableCell cell) {
+            double sum = 0;
+            for (int k = 0; k < cell.ColSpan; k++) sum += widths[cell.Col + k];
+            return sum;
+        }
+
+        static void Expand(double[] widths, HtmlTableCell cell, double sum, double needed) {
+            if (needed <= sum) return;
+            double add = (needed - sum) / cell.ColSpan;
+            for (int k = 0; k < cell.ColSpan; k++) widths[cell.Col + k] += add;
+        }
+
+        void NaturalColumns() {
+            for (int c = 0; c < colCount; c++) colMin[c] = Math.Min(colNat[c], padX * 2 + em);
+            for (int i = 0; i < measures.Length; i++) {
+                HtmlTableCell cell = measures[i].Cell;
+                if (cell.ColSpan <= 1) continue;
+                checkSpans = true;
+                Expand(colNat, cell, SpanWidth(colNat, cell), measures[i].Text.NatWidth);
+            }
+            for (int c = 0; c < colCount; c++) {
+                colNat[c] = Math.Max(colNat[c], padX * 2 + 8);
+                totalNat += colNat[c];
+            }
+        }
+
+        bool SpansMayGrow() {
+            // A spanning minimum can raise a narrow column even when the table fits.
+            for (int i = 0; i < measures.Length; i++) {
+                HtmlTableCell cell = measures[i].Cell;
+                if (cell.ColSpan <= 1) continue;
+                CellMeasure cm = measures[i].Text;
+                double floor = SpanWidth(colMin, cell);
+                if (cm.NatWidth <= floor) continue;
+                double limit = double.PositiveInfinity;
+                for (int c = cell.Col; c < cell.Col + cell.ColSpan; c++)
+                    limit = Math.Min(limit, colNat[c] + (floor - colMin[c]));
+                if (cm.NatWidth >= limit && cm.Minimum(em) >= limit) return true;
+            }
+            return false;
+        }
+
+        void MinimumColumns() {
+            for (int i = 0; i < measures.Length; i++) {
+                HtmlTableCell cell = measures[i].Cell;
+                CellMeasure cm = measures[i].Text;
+                int c = cell.Col;
+                if (cell.ColSpan == 1 && cm.NatWidth > colMin[c])
+                    colMin[c] = Math.Max(colMin[c], cm.Minimum(em));
+            }
+            for (int i = 0; i < measures.Length; i++) {
+                HtmlTableCell cell = measures[i].Cell;
+                if (cell.ColSpan <= 1) continue;
+                CellMeasure cm = measures[i].Text;
+                double sum = SpanWidth(colMin, cell);
+                if (cm.NatWidth > sum) Expand(colMin, cell, sum, cm.Minimum(em));
+            }
+            totalNat = 0;
+            for (int c = 0; c < colCount; c++) {
+                colMin[c] = Math.Max(colMin[c], padX * 2 + 8);
+                colNat[c] = Math.Max(colNat[c], colMin[c]);
+                totalMin += colMin[c];
+                totalNat += colNat[c];
+            }
+        }
+
+        double[] Columns(double avail) {
+            if (totalMin == 0 && (totalNat > avail || (checkSpans && SpansMayGrow()))) MinimumColumns();
+            checkSpans = false;
             double extra = avail - totalMin;
             double diff = totalNat - totalMin;
             for (int c = 0; c < colCount; c++) {
-                colW[c] = Math.Floor(colMin[c] + (diff > 0 ? extra * (colNat[c] - colMin[c]) / diff : 0));
+                double width;
+                if (totalNat <= avail) width = Math.Ceiling(colNat[c]);
+                else if (totalMin <= avail) width = Math.Floor(colMin[c] + (diff > 0 ? extra * (colNat[c] - colMin[c]) / diff : 0));
+                else width = Math.Max(12, Math.Floor(avail * (colMin[c] / totalMin)));
+                edges[c + 1] = edges[c] + width;
             }
-        } else {
-            for (int c = 0; c < colCount; c++) {
-                colW[c] = Math.Max(12, Math.Floor(avail * (totalMin > 0 ? colMin[c] / totalMin : 1.0 / colCount)));
-            }
+            return edges;
         }
 
-        var colX = new double[colCount + 1];
-        for (int c = 0; c < colCount; c++) colX[c + 1] = colX[c] + colW[c];
-        double tableWidth = colX[colCount];
-
-        var rowH = new double[rowCount];
-        for (int r = 0; r < rowCount; r++) rowH[r] = emptyLineHeight + padY * 2;
-
-        for (int i = 0; i < measures.Count; i++) {
-            CellMeasure cm = measures[i];
-            HtmlTableCell cell = cm.Cell;
-            double boxW = colX[cell.Col + cell.ColSpan] - colX[cell.Col];
-            double cellPadX = Math.Min(padX, Math.Max(0, (boxW - 4) / 2));
-            double contentMax = Math.Max(4, boxW - cellPadX * 2);
-            cm.Formatted.MaxTextWidth = contentMax;
-            cm.Formatted.Trimming = TextTrimming.None;
-            TextAlignment ta = TextAlignment.Left;
-            if (cell.Align == HtmlTableAlign.Center || (cell.Align == HtmlTableAlign.None && cell.IsTh)) ta = TextAlignment.Center;
-            else if (cell.Align == HtmlTableAlign.Right) ta = TextAlignment.Right;
-            cm.Formatted.TextAlignment = ta;
-            double contentH = cm.Text.Length == 0 ? emptyLineHeight : Math.Max(emptyLineHeight, cm.Formatted.Height);
-            cm.ReqHeight = Math.Ceiling(contentH + padY * 2);
-            if (cell.RowSpan == 1 && cm.ReqHeight > rowH[cell.Row]) rowH[cell.Row] = cm.ReqHeight;
-        }
-        for (int i = 0; i < measures.Count; i++) {
-            CellMeasure cm = measures[i];
-            int rSpan = cm.Cell.RowSpan;
-            if (rSpan <= 1) continue;
-            double sumH = 0;
-            for (int k = 0; k < rSpan; k++) sumH += rowH[cm.Cell.Row + k];
-            if (cm.ReqHeight > sumH) {
-                double add = (cm.ReqHeight - sumH) / rSpan;
-                for (int k = 0; k < rSpan; k++) rowH[cm.Cell.Row + k] += add;
+        internal HtmlTableLayout Arrange(double availableWidth, MarkdownLivePreview.Palette colors, bool dark, HtmlTableLayout previous) {
+            double avail = Math.Max(MinimumWidth, availableWidth);
+            Grid found = null;
+            for (int i = grids.Count - 1; i >= 0; i--) {
+                if (grids[i].Available != avail) continue;
+                found = grids[i];
+                grids.RemoveAt(i);
+                break;
             }
-        }
-
-        FormattedText captionFt = null;
-        double captionHeight = 0;
-        double totalWidth = tableWidth;
-        if (model.Caption != null && model.Caption.Length > 0) {
-            string capPlain;
-            int[] capStarts, capLengths;
-            captionFt = MakeText(model.Caption, normalFace, codeFamily, em, fg, dip, false, out capPlain, out capStarts, out capLengths);
-            if (capPlain.Length > 0) {
-                double capMax = Math.Max(tableWidth, Math.Min(avail, Math.Max(tableWidth, Math.Ceiling(captionFt.WidthIncludingTrailingWhitespace))));
-                captionFt.MaxTextWidth = Math.Max(40, capMax);
-                captionFt.TextAlignment = TextAlignment.Center;
-                captionHeight = Math.Ceiling(captionFt.Height) + 4;
-                if (captionFt.MaxTextWidth > totalWidth) totalWidth = captionFt.MaxTextWidth;
-            } else {
-                captionFt = null;
+            if (found == null) {
+                double[] colX = Columns(avail);
+                double tableWidth = colX[colCount];
+                double width = caption == null ? tableWidth : Math.Max(40, Math.Max(tableWidth, Math.Min(avail, captionNatural)));
+                if (previous != null && previous.metrics == this && previous.grid.Matches(colX, width)) return previous;
+                for (int i = grids.Count - 1; i >= 0; i--) {
+                    if (!grids[i].Matches(colX, width)) continue;
+                    found = grids[i];
+                    grids.RemoveAt(i);
+                    break;
+                }
+                if (found == null) {
+                    found = new Grid { ColX = (double[])colX.Clone(), RowY = Rows(colX, width), Width = width };
+                    if (grids.Count == GridLimit) grids.RemoveAt(0);
+                }
+                found.Available = avail;
             }
+            grids.Add(found);
+            if (previous != null && previous.grid == found) return previous;
+#if PROBES
+            HtmlTableRender.DiagLayouts++;
+#endif
+            return new HtmlTableLayout {
+                metrics = this, colors = colors, dark = dark, grid = found,
+                Width = found.Width, Height = found.RowY[rowCount] + bottomMargin,
+                Natural = totalNat <= avail && captionNatural <= found.Width
+            };
         }
 
-        double tableTop = topMargin + captionHeight;
-        var rowY = new double[rowCount + 1];
-        rowY[0] = tableTop;
-        for (int r = 0; r < rowCount; r++) rowY[r + 1] = rowY[r] + Math.Ceiling(rowH[r]);
-        double tableHeight = rowY[rowCount] - tableTop;
-
-        Pen rulePen = dark ? DarkRulePen : LightRulePen;
-        double tableLeft = Math.Max(0, Math.Floor((totalWidth - tableWidth) / 2));
-
-        var group = new DrawingGroup();
-        using (DrawingContext dc = group.Open()) {
-            if (captionFt != null) {
-                dc.DrawText(captionFt, new Point(0, topMargin));
+        double[] Rows(double[] colX, double width) {
+            var rowY = new double[rowCount + 1];
+            for (int r = 1; r <= rowCount; r++) rowY[r] = Pool.EmptyHeight + padY * 2;
+            for (int pass = 0; pass < 2; pass++) {
+                for (int i = 0; i < measures.Length; i++) {
+                    HtmlTableCell cell = measures[i].Cell;
+                    if ((cell.RowSpan == 1) != (pass == 0)) continue;
+                    double boxW = colX[cell.Col + cell.ColSpan] - colX[cell.Col];
+                    double height = measures[i].Text.HeightAt(Math.Max(4, boxW - padX * 2));
+                    double need = Math.Ceiling(Math.Max(Pool.EmptyHeight, height) + padY * 2);
+                    int row = cell.Row + 1;
+                    if (cell.RowSpan == 1) {
+                        if (need > rowY[row]) rowY[row] = need;
+                        continue;
+                    }
+                    double sum = 0;
+                    for (int k = 0; k < cell.RowSpan; k++) sum += rowY[row + k];
+                    if (need > sum) {
+                        double add = (need - sum) / cell.RowSpan;
+                        for (int k = 0; k < cell.RowSpan; k++) rowY[row + k] += add;
+                    }
+                }
             }
-            for (int i = 0; i < measures.Count; i++) {
-                CellMeasure cm = measures[i];
-                HtmlTableCell cell = cm.Cell;
-                double x = tableLeft + colX[cell.Col];
-                double y = rowY[cell.Row];
-                double w = colX[cell.Col + cell.ColSpan] - colX[cell.Col];
-                double h = rowY[cell.Row + cell.RowSpan] - y;
-                var rect = new Rect(x, y, w, h);
-                Brush bg = cell.IsHeader ? headBg : cellBg;
-                if (bg != null) dc.DrawRectangle(bg, null, rect);
-                if (cm.Text.Length > 0) {
-                    double cellPadX = Math.Min(padX, Math.Max(0, (w - 4) / 2));
-                    var textOrigin = new Point(x + cellPadX, y + padY);
-                    dc.PushClip(new RectangleGeometry(rect));
-                    if (cm.CodeStarts != null && codeBg != null) {
-                        for (int k = 0; k < cm.CodeStarts.Length; k++) {
-                            Geometry hi = cm.Formatted.BuildHighlightGeometry(textOrigin, cm.CodeStarts[k], cm.CodeLengths[k]);
-                            if (hi != null) dc.DrawGeometry(codeBg, null, hi);
+            rowY[0] = topMargin;
+            if (caption != null) rowY[0] += Math.Ceiling(caption.HeightAt(width)) + 4;
+            for (int r = 1; r <= rowCount; r++) rowY[r] = rowY[r - 1] + Math.Ceiling(rowY[r]);
+            return rowY;
+        }
+
+        static void Outline(StreamGeometryContext lines, Rect rect) {
+            lines.BeginFigure(rect.TopLeft, false, true);
+            lines.LineTo(rect.TopRight, true, false);
+            lines.LineTo(rect.BottomRight, true, false);
+            lines.LineTo(rect.BottomLeft, true, false);
+        }
+
+        internal Drawing Paint(HtmlTableLayout layout) {
+            if (drawn == layout) return drawing;
+            Grid grid = layout.grid;
+            MarkdownLivePreview.Palette colors = layout.colors;
+            Brush fg = colors != null && colors.Foreground != null ? colors.Foreground : (layout.dark ? Brushes.White : Brushes.Black);
+            Brush headBg = colors != null ? colors.TableHead : null;
+            Brush cellBg = colors != null ? colors.TableCell : null;
+            Brush codeBg = colors != null ? colors.InlineCode : null;
+            double[] colX = grid.ColX, rowY = grid.RowY;
+            double tableWidth = colX[colCount];
+            double tableLeft = Math.Max(0, Math.Floor((grid.Width - tableWidth) / 2));
+            var group = new DrawingGroup();
+            var rules = new StreamGeometry();
+            using (DrawingContext dc = group.Open()) {
+                CellMeasure title = caption;
+                if (measures == null && model.Caption != null && model.Caption.Length > 0)
+                    title = new CellMeasure(Pool, new RunKey(model.Caption, null));
+                if (title != null && title.HasText) {
+                    title.SetForeground(fg);
+                    title.SetWidth(grid.Width);
+                    dc.DrawText(title.EnsureFormatted(), new Point(0, topMargin));
+                }
+                using (StreamGeometryContext lines = rules.Open()) {
+                    int index = 0;
+                    for (int r = 0; r < rowCount; r++) {
+                        HtmlTableCell[] cells = model.Rows[r].Cells;
+                        for (int i = 0; i < cells.Length; i++, index++) {
+                            HtmlTableCell cell = cells[i];
+                            CellMeasure cm = measures != null ? measures[index].Text : new CellMeasure(Pool, new RunKey(cell.Runs, cell));
+                            double x = tableLeft + colX[cell.Col];
+                            double y = rowY[cell.Row];
+                            double w = colX[cell.Col + cell.ColSpan] - colX[cell.Col];
+                            double h = rowY[cell.Row + cell.RowSpan] - y;
+                            var rect = new Rect(x, y, w, h);
+                            Brush bg = cell.IsHeader ? headBg : cellBg;
+                            if (bg != null) dc.DrawRectangle(bg, null, rect);
+                            if (cm.HasText) cm.Paint(dc, rect, fg, codeBg);
+                            Outline(lines, rect);
                         }
                     }
-                    dc.DrawText(cm.Formatted, textOrigin);
-                    dc.Pop();
+                    Outline(lines, new Rect(tableLeft, rowY[0], tableWidth, rowY[rowCount] - rowY[0]));
                 }
-                dc.DrawRectangle(null, rulePen, rect);
+                rules.Freeze();
+                dc.DrawGeometry(null, layout.dark ? DarkRulePen : LightRulePen, rules);
             }
-            dc.DrawRectangle(null, rulePen, new Rect(tableLeft, tableTop, tableWidth, tableHeight));
+            group.Freeze();
+            if (cacheDrawing) {
+                drawn = layout;
+                drawing = group;
+            }
+            return group;
         }
-        group.Freeze();
-        return new HtmlTableLayout {
-            Drawing = group,
-            Width = totalWidth,
-            Height = topMargin + captionHeight + tableHeight + bottomMargin
-        };
     }
 }
 
@@ -1629,9 +2081,10 @@ internal sealed class HtmlTableObjectRun : TextEmbeddedObject {
     }
 
     public override void Draw(DrawingContext drawingContext, Point origin, bool rightToLeft, bool sideways) {
-        if (layout == null || layout.Drawing == null) return;
+        if (layout == null) return;
+        Drawing drawing = layout.Drawing;
         drawingContext.PushTransform(new TranslateTransform(origin.X, origin.Y - layout.Height));
-        drawingContext.DrawDrawing(layout.Drawing);
+        drawingContext.DrawDrawing(drawing);
         drawingContext.Pop();
     }
 }
@@ -1735,8 +2188,8 @@ internal static partial class MarkdownLivePreview {
             internal string Source;
             internal HtmlTableModel Model;
             internal HtmlTableLayout Layout;
-            internal string LayoutSource, LayoutFamily;
-            internal double LayoutWidth, LayoutSize, LayoutDip;
+            internal LinkedListNode<HtmlTableBlock> LayoutNode;
+            internal double LayoutWidth;
             internal bool LayoutDark;
             internal Color? LayoutTextColor;
             internal bool Dirty, Folded, Wait;
@@ -1744,6 +2197,10 @@ internal static partial class MarkdownLivePreview {
         }
 
         Dictionary<DocumentLine, HtmlTableBlock> htmlTables;
+        const int HtmlTableIdleLimit = 12;
+        LinkedList<HtmlTableBlock> htmlTableLayouts;
+        HtmlTableLayout.TextPool htmlTableTexts;
+        DispatcherOperation htmlTableIdleEviction;
         readonly RenderSuffix htmlTableSuffix = new RenderSuffix();
         List<HtmlTableBlock> htmlTableOrder;
         HashSet<HtmlTableBlock> htmlTableWatch;
@@ -1765,7 +2222,7 @@ internal static partial class MarkdownLivePreview {
         bool htmlTablePreStateKnown, htmlTableLongPlain;
         BlockState htmlTablePreState;
         bool htmlTableEditSeen;
-        int htmlTableEditTick;
+        long htmlTableEditTick;
         DocumentLine htmlTableChangeOpener;
         bool htmlTableChangeKnown;
         bool htmlTableChangeTag;
@@ -1982,13 +2439,17 @@ internal static partial class MarkdownLivePreview {
             return false;
         }
 
-        void HtmlTableEditing() { htmlTableEditSeen = true; htmlTableEditTick = Environment.TickCount; }
+        static bool EditRecentSince(bool seen, long stamp, int debounceMilliseconds) {
+            return seen && System.Diagnostics.Stopwatch.GetTimestamp() - stamp < (long)debounceMilliseconds * System.Diagnostics.Stopwatch.Frequency / 1000L;
+        }
+        void HtmlTableEditing() { htmlTableEditSeen = true; htmlTableEditTick = System.Diagnostics.Stopwatch.GetTimestamp(); }
         bool HtmlTableEditRecent() {
-            return htmlTableEditSeen && unchecked(Environment.TickCount - htmlTableEditTick) < HtmlTableRender.DebounceMilliseconds;
+            return EditRecentSince(htmlTableEditSeen, htmlTableEditTick, HtmlTableRender.DebounceMilliseconds);
         }
 
         void HtmlTableStart() {
             htmlTables = new Dictionary<DocumentLine, HtmlTableBlock>();
+            htmlTableLayouts = new LinkedList<HtmlTableBlock>();
             htmlTableOrder = new List<HtmlTableBlock>();
             htmlTableWatch = new HashSet<HtmlTableBlock>();
             htmlTableWorkList = new List<HtmlTableBlock>();
@@ -2000,6 +2461,9 @@ internal static partial class MarkdownLivePreview {
 
         void HtmlTableDispose() {
             htmlTableSuffix.From = null;
+            HtmlTableClearLayouts();
+            HtmlTableLayout.ClearBuildPool();
+            htmlTableLayouts = null;
             if (htmlTableTimer != null) { htmlTableTimer.Stop(); htmlTableTimer.Tick -= HtmlTableTick; htmlTableTimer = null; }
             if (htmlTableTopWork != null) { htmlTableTopWork.Abort(); htmlTableTopWork = null; }
             HtmlTableAnchorCancel();
@@ -2020,6 +2484,7 @@ internal static partial class MarkdownLivePreview {
 
         void HtmlTableRebuilt() {
             htmlTableSuffix.From = null;
+            HtmlTableClearLayouts();
             if (htmlTableTimer != null) htmlTableTimer.Stop();
             HtmlTableAnchorCancel();
             if (htmlTables != null) htmlTables.Clear();
@@ -2169,16 +2634,16 @@ internal static partial class MarkdownLivePreview {
             block.Dirty = false;
             block.Wait = false;
             block.Closer = null;
-            block.Source = null;
-            block.Model = null;
             DocumentLine closer;
             string text;
             HtmlTableModel model = ParseHtmlTableRange(block.Opener, true, out closer, out text);
             if (closer != null) block.Closer = closer;
-            if (model == null) { block.Layout = null; HtmlTableUpdateWatch(block); return; }
-            block.Source = text;
-            block.Model = model;
-            if (!string.Equals(block.LayoutSource, text, StringComparison.Ordinal)) block.Layout = null;
+            if (model == null || !string.Equals(block.Source, text, StringComparison.Ordinal)) {
+                HtmlTableReleaseLayout(block);
+                block.Source = model == null ? null : text;
+                block.Model = model;
+                if (model != null) model.Opener = block.Opener;
+            }
             HtmlTableUpdateWatch(block);
         }
 
@@ -2243,6 +2708,7 @@ internal static partial class MarkdownLivePreview {
 
         void HtmlTableDiscard(HtmlTableBlock block) {
             HtmlTableUnfold(block);
+            HtmlTableReleaseLayout(block);
             if (htmlTables != null) htmlTables.Remove(block.Opener);
             if (htmlTableWatch != null) htmlTableWatch.Remove(block);
         }
@@ -2303,32 +2769,112 @@ internal static partial class MarkdownLivePreview {
             return new HtmlTableElement(opener.Length, opener, HtmlTableLayoutFor, MathAvailable);
         }
 
+        void HtmlTableDropLayout(HtmlTableBlock block) {
+            if (block.LayoutNode != null) {
+                htmlTableLayouts.Remove(block.LayoutNode);
+                block.LayoutNode = null;
+            }
+            if (block.Layout != null) block.Layout.ReleaseDrawing();
+            block.Layout = null;
+            block.Source = null;
+        }
+
+        void HtmlTableReleaseLayout(HtmlTableBlock block) {
+            if (block.LayoutNode != null) {
+                htmlTableLayouts.Remove(block.LayoutNode);
+                block.LayoutNode = null;
+            }
+            if (block.Layout != null) block.Layout.Release();
+            block.Layout = null;
+            block.Source = null;
+        }
+
+        void HtmlTableClearLayouts() {
+            if (htmlTableIdleEviction != null) { htmlTableIdleEviction.Abort(); htmlTableIdleEviction = null; }
+            if (htmlTableLayouts != null)
+                while (htmlTableLayouts.First != null) HtmlTableReleaseLayout(htmlTableLayouts.First.Value);
+            if (htmlTableTexts != null) { htmlTableTexts.Clear(); htmlTableTexts = null; }
+        }
+
+        void HtmlTableTrimLayouts(bool idle) {
+            int keep = idle ? HtmlTableIdleLimit : HtmlTableLayout.ActiveLimit;
+            LinkedListNode<HtmlTableBlock> node = htmlTableLayouts.Last;
+            while (node != null) {
+                if (!idle && (htmlTableLayouts.Count <= keep || node == htmlTableLayouts.First)) break;
+                HtmlTableBlock block = node.Value;
+                node = node.Previous;
+                if (block.Opener.IsDeleted) { HtmlTableReleaseLayout(block); continue; }
+                if (HtmlTableInViewport(block.Opener)) { block.Layout.Touch(); continue; }
+                if (htmlTableLayouts.Count > keep) HtmlTableDropLayout(block);
+                else if (idle) {
+                    block.Layout.ReleaseDrawing();
+                    block.Source = null;
+                }
+            }
+            if (idle && htmlTableTexts != null) htmlTableTexts.Trim(HtmlTableCanEvictModel);
+        }
+
+        bool HtmlTableInViewport(DocumentLine opener) {
+            if (opener == null || opener.IsDeleted) return false;
+            double height = View.ActualHeight;
+            if (!(height > 0)) return View.VisualLinesValid && HtmlTableLineVisible(opener.LineNumber);
+            double top = View.VerticalOffset, bottom = top + height;
+            double y = View.GetVisualTopByDocumentLine(opener.LineNumber);
+            return y >= top - 200 && y <= bottom;
+        }
+
+        bool HtmlTableCanEvictModel(HtmlTableModel model) {
+            return model == null || !HtmlTableInViewport(model.Opener);
+        }
+
+        void HtmlTableTouchLayout(HtmlTableBlock block) {
+            block.Layout.Touch();
+            if (block.LayoutNode == null) block.LayoutNode = htmlTableLayouts.AddFirst(block);
+            else if (block.LayoutNode != htmlTableLayouts.First) {
+                htmlTableLayouts.Remove(block.LayoutNode);
+                htmlTableLayouts.AddFirst(block.LayoutNode);
+            }
+        }
+
+        void HtmlTableEvictIdle() {
+            htmlTableIdleEviction = null;
+            if (!disposed && htmlTableLayouts != null && View.VisualLinesValid) HtmlTableTrimLayouts(true);
+        }
+
+        void HtmlTableQueueTrim() {
+            if (!disposed && htmlTableIdleEviction == null && htmlTableLayouts != null && htmlTableLayouts.Count > 0)
+                htmlTableIdleEviction = View.Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle, new Action(HtmlTableEvictIdle));
+        }
+
         HtmlTableLayout HtmlTableLayoutFor(DocumentLine opener, double availableWidth) {
             if (htmlTables == null || opener == null) return null;
-            availableWidth = Math.Max(80, availableWidth);
+            availableWidth = Math.Max(HtmlTableLayout.MinimumWidth, availableWidth);
             HtmlTableBlock block;
             if (!htmlTables.TryGetValue(opener, out block) || block.Model == null || HtmlTablePending(block)) return null;
             double dip = PixelsPerDip();
-            if (block.Layout != null &&
-                string.Equals(block.LayoutSource, block.Source, StringComparison.Ordinal) &&
-                Math.Abs(block.LayoutWidth - availableWidth) < 0.5 &&
-                string.Equals(block.LayoutFamily, Options.Family, StringComparison.Ordinal) &&
-                block.LayoutSize == Options.FontSize &&
+            if (htmlTableTexts == null || !htmlTableTexts.Matches(Options.Family, Options.FontSize, dip)) {
+                if (htmlTableTexts != null) HtmlTableClearLayouts();
+                htmlTableTexts = new HtmlTableLayout.TextPool(Options.Family, Options.FontSize, dip);
+            }
+            bool compatible = block.Layout != null && !block.Layout.IsReleased &&
                 block.LayoutDark == Options.Dark &&
-                block.LayoutTextColor == Options.TextColor &&
-                Math.Abs(block.LayoutDip - dip) < 0.001) {
+                block.LayoutTextColor == Options.TextColor;
+            bool sameConstraint = (block.LayoutWidth == HtmlTableLayout.MinimumWidth) == (availableWidth == HtmlTableLayout.MinimumWidth);
+            if (compatible && (block.LayoutWidth == availableWidth ||
+                (sameConstraint && block.Layout.Natural && block.Layout.Width <= availableWidth))) {
+                block.LayoutWidth = availableWidth;
+                HtmlTableTouchLayout(block);
                 return block.Layout;
             }
-            HtmlTableLayout built = HtmlTableLayout.Build(block.Model, availableWidth, Options.Family, Options.FontSize, Colors, Options.Dark, dip);
-            if (built == null) return null;
+            HtmlTableLayout built = htmlTableTexts.Resolve(block.Model, HtmlTableCanEvictModel).Arrange(availableWidth, Colors,
+                Options.Dark, compatible && sameConstraint ? block.Layout : null);
             block.Layout = built;
-            block.LayoutSource = block.Source;
             block.LayoutWidth = availableWidth;
-            block.LayoutFamily = Options.Family;
-            block.LayoutSize = Options.FontSize;
             block.LayoutDark = Options.Dark;
             block.LayoutTextColor = Options.TextColor;
-            block.LayoutDip = dip;
+            HtmlTableTouchLayout(block);
+            if (htmlTableLayouts.Count > HtmlTableLayout.ActiveLimit) HtmlTableTrimLayouts(false);
+            HtmlTableQueueTrim();
             return built;
         }
 
@@ -2378,6 +2924,7 @@ internal static partial class MarkdownLivePreview {
         }
 
         internal void HtmlTableSeeTop() {
+            HtmlTableQueueTrim();
             if (disposed || htmlTableTopWork != null) return;
             if (Document == null || Editor.Document != Document) return;
             if (frozen || Options.Busy || compositionLive || Editor.ImeBusy) return;

@@ -24,7 +24,8 @@ public partial class MainWindow {
     internal void ProbeBodyRaw(bool raw){loading=true;preview.IsChecked=raw;loading=false;SwitchSurface();}
     // code, cut, copy, copy plain, paste, paste plain, select all, link (the order BuildBodyMenu adds them)
     internal MenuItem[] ProbeBodyItems(){return new[]{bodyCodeCopy,bodyCut,bodyCopy,bodyCopyPlain,bodyPaste,bodyPastePlain,bodySelectAll,bodyLink};}
-    internal Separator[] ProbeBodySeparators(){return new[]{bodySepCode,bodySepAll,bodySepPaste,bodySepLink};}
+    internal MenuItem[] ProbeBodyTableItems(){return new[]{bodyTableColumnLeft,bodyTableColumnRight,bodyTableRowUp,bodyTableRowDown};}
+    internal Separator[] ProbeBodySeparators(){return new[]{bodySepCode,bodySepAll,bodySepPaste,bodySepLink,bodySepTable};}
     // A right press over the character at offset (a TextView point; no real pointer, no clipboard).
     internal bool ProbeBodyPressAt(int offset){
         var view=source.TextArea.TextView;view.EnsureVisualLines();
@@ -106,6 +107,11 @@ static class BodyMenuProbe {
         foreach(MenuItem item in window.ProbeBodyItems())text.Append(item.Visibility!=Visibility.Visible?'H':item.IsEnabled?'E':'D');
         return text.ToString();
     }
+    static string TableState(MainWindow window){
+        var text=new StringBuilder();
+        foreach(MenuItem item in window.ProbeBodyTableItems())text.Append(item.Visibility!=Visibility.Visible?'H':item.IsEnabled?'E':'D');
+        return text.ToString();
+    }
     // A separator never ends a group: hidden at an edge or next to another separator.
     static bool SeparatorsTidy(MainWindow window){
         var entries=new List<Control>();
@@ -164,6 +170,7 @@ static class BodyMenuProbe {
             DrawnChecks(window,folder);
             ReleaseChecks(window);
             window.ProbeBodyLive(!oldHide);Pump(window);
+            TableMenuChecks(window,folder);
 
             window.ProbeBodyLoad(txtFile);Pump(window);
             Locate(window);
@@ -565,6 +572,54 @@ static class BodyMenuProbe {
         window.SetMode(false);Pump(window);
         editor.Select(bodyAt,4);Pump(window);
         Menu(window,"TXT reading: copy items and select all",true,"HHEEHHEH");
+        window.SetMode(true);Pump(window);
+    }
+
+    static void TableMenuChecks(MainWindow window,string folder){
+        string tableFile=Path.Combine(folder,"body-menu-table-probe.md");
+        const string tableText="앞 문단.\n\n| A | B | C |\n| --- | --- | --- |\n| r1 | r2 | r3 |\n| s1 | s2 | s3 |\n";
+        File.WriteAllText(tableFile,tableText,new UTF8Encoding(false));
+        window.ProbeBodyLoad(tableFile);Pump(window);
+        window.SetMode(true);window.ProbeBodyLive(true);Pump(window);
+        SourceEditor editor=window.ProbeBodyEditor;
+        string doc=editor.Document.Text;
+        int paraAt=doc.IndexOf("문단",StringComparison.Ordinal);
+        int headA=doc.IndexOf("| A",StringComparison.Ordinal)+2;
+        int cellR2=doc.IndexOf("r2",StringComparison.Ordinal);
+        int cellS3=doc.IndexOf("s3",StringComparison.Ordinal);
+        editor.Select(paraAt,0);Pump(window);
+        window.ProbeBodyOpen(true);
+        Check("F4 outside table hides table move items",TableState(window)=="HHHH"&&SeparatorsTidy(window),"table="+TableState(window));
+        editor.Select(headA,0);Pump(window);
+        window.ProbeBodyOpen(true);
+        Check("F4 header col 0 enables only column right",TableState(window)=="DEDD"&&SeparatorsTidy(window),"table="+TableState(window));
+        editor.Select(cellR2,0);Pump(window);
+        window.ProbeBodyOpen(true);
+        Check("F4 first body row middle col enables left, right, down",TableState(window)=="EEDE"&&SeparatorsTidy(window),"table="+TableState(window));
+        editor.Select(cellS3,0);Pump(window);
+        window.ProbeBodyOpen(true);
+        Check("F4 last body row last col enables left and up",TableState(window)=="EDED"&&SeparatorsTidy(window),"table="+TableState(window));
+        // Selection spans across col 0..col 1 with caret at col 0; right-click inside selection on col 1 moves col 1 left.
+        int cellR1=doc.IndexOf("r1",StringComparison.Ordinal);
+        editor.Select(cellR1,(cellR2+2)-cellR1);Pump(window);
+        editor.TextArea.Caret.Offset=cellR1;
+        window.ProbeBodyPrepare(cellR2);
+        Check("F4 right-click offset inside selection targets clicked cell rather than caret",TableState(window)=="EEDE"&&SeparatorsTidy(window),"table="+TableState(window));
+        window.ProbeBodyTableItems()[0].RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));Pump(window);
+        string after=editor.Document.Text;
+        Check("F4 clicking move column left swaps clicked column 1 with column 0",after.IndexOf("| B | A | C |",StringComparison.Ordinal)>=0&&after.IndexOf("| r2 | r1 | r3 |",StringComparison.Ordinal)>=0,"after="+after.Replace("\r","\\r").Replace("\n","\\n"));
+        window.ProbeBodyRaw(true);Pump(window);
+        SourceEditor rawEditor=window.ProbeBodyEditor;
+        window.ProbeBodyPrepare(rawEditor.Document.Text.IndexOf("r2",StringComparison.Ordinal));
+        Check("B23 Source View right-click inside a table hides table move items",TableState(window)=="HHHH"&&SeparatorsTidy(window),"table="+TableState(window));
+        window.ProbeBodyRaw(false);Pump(window);
+        window.ProbeBodyLive(true);Pump(window);
+        window.ProbeBodyPrepare(window.ProbeBodyEditor.Document.Text.IndexOf("r2",StringComparison.Ordinal));
+        Check("B23 live right-click inside a table still shows table move items",TableState(window)=="DEDE"&&SeparatorsTidy(window),"table="+TableState(window));
+        // Reading mode hides table move items
+        window.SetMode(false);Pump(window);
+        window.ProbeBodyPrepare(editor.Document.Text.IndexOf("r2",StringComparison.Ordinal));
+        Check("F4 reading mode hides table move items",TableState(window)=="HHHH"&&SeparatorsTidy(window),"table="+TableState(window));
         window.SetMode(true);Pump(window);
     }
 }

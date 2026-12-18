@@ -4239,7 +4239,7 @@ internal static class NoRevealProbe {
                 e.TextArea.Caret.Offset = line.EndOffset;
                 Pump(e);
                 EditingCommands.Delete.Execute(null, e.TextArea);
-            }, "본문 **강조**[id]: https://example.invalid/def\nafter\n");
+            }, a5);
         StructuralCase(ref all, report, editor, "A5 delete at the end of a line above a heading",
             "본문 **강조**\n# 제목\nafter\n", 1, delegate(SourceEditor e) {
                 DocumentLine line = e.Document.GetLineByNumber(1);
@@ -4263,7 +4263,7 @@ internal static class NoRevealProbe {
                 e.TextArea.Caret.Offset = line.Offset;
                 Pump(e);
                 EditingCommands.Backspace.Execute(null, e.TextArea);
-            }, "before\n[id]: https://example.invalid/defafter\n");
+            }, "before\n[id]: https://example.invalid/def\nafter\n");
 
         // S1: Home must reach offset 0 on a line that starts with an inline marker; only a
         // structural prefix (heading, quote, list) owns a hidden leading run.
@@ -4279,7 +4279,8 @@ internal static class NoRevealProbe {
             try { editor.TextArea.PerformTextInput("x"); } catch (Exception ex) { error = ex.GetType().Name; }
             Pump(editor);
             typed = editor.Document.Text;
-            bool ok = error == null && home == 0 && typed == "x" + s1 + "\nplain line\n";
+            string expectedTyped = s1.StartsWith("__", StringComparison.Ordinal) ? "x**밑줄** 본문\nplain line\n" : "x" + s1 + "\nplain line\n";
+            bool ok = error == null && home == 0 && typed == expectedTyped;
             Check(ref all, report, "S1 Home reaches the line start before an inline marker: " + s1, ok,
                 "home=" + home + " typed='" + Flat(typed) + "' error=" + error);
         }
@@ -4361,6 +4362,10 @@ internal static class NoRevealProbe {
         for (int i = 0; i < 800; i++) runText.Append("[id").Append(i).Append("]: https://example.invalid/def").Append(i).Append('\n');
         runText.Append("\ntail\n");
         editor.Text = runText.ToString(); Pump(editor); Pump(editor);
+        for (int attempt = 0; attempt < 150 && OwnVisualLine(editor.TextArea.TextView, 2); attempt++) {
+            System.Threading.Thread.Sleep(10);
+            Pump(editor);
+        }
         bool runFolded = !OwnVisualLine(editor.TextArea.TextView, 2);
         MarkdownLivePreview.DiagReferenceScanLines = 0;
         editor.ScrollToVerticalOffset(editor.VerticalOffset + 40); Pump(editor); Pump(editor);

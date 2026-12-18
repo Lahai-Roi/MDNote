@@ -287,6 +287,7 @@ internal static class Ui {
         case "listNumber":return "@24:M3.5 5.5 L5.5 4 V10.5 M3.5 14.5 C3.5 13 7.5 12.5 7.5 15 C7.5 16.5 3.5 18 3.5 20 H7.5 M11 6.5 H21 M11 12 H21 M11 17.5 H21";
         case "find":return "M13.5 8 A5.5 5.5 0 1 1 2.5 8 A5.5 5.5 0 1 1 13.5 8 M12 12 L18 18";
         case "replace":return "M2.5 6 H17 L13 2 M17 6 V9 M17.5 14 H3 L7 18 M3 14 V11";
+        case "selection":return "M2.65 8.00 V3.88 H6.76 M13.24 3.88 H17.35 V8.00 M17.35 14.47 V18.58 H13.24 M6.76 18.58 H2.65 V14.47 M6.47 9.17 H13.53 M6.47 13.29 H11.18";
         case "edit":return "M4 13.5 L12.5 5 L16 8.5 L7.5 17 L3 18 Z M11.5 6 L15 9.5 M14 3.5 L15 2.5 Q16 1.5 17 2.5 L18 3.5 Q19 4.5 18 5.5 L17 6.5";
         case "dark":return "M17.45 10.84 A7.5 7.5 0 1 1 9.16 2.55 A5.1 5.1 0 0 0 17.45 10.84 Z";
         case "close":return "@24:M17.5 6.5 L6.5 17.5 M6.5 6.5 L17.5 17.5";
@@ -356,9 +357,11 @@ internal static class Ui {
         if(key=="bold")return GridGlyph("B","Segoe UI",FontStyles.Normal,FontWeights.Bold,19,10,false);
         if(key=="italic")return GridGlyph("I","Georgia",FontStyles.Italic,FontWeights.Normal,19.5,10,false);
         if(key=="strike")return GridGlyph("S","Segoe UI",FontStyles.Normal,FontWeights.Normal,19,10,true);
+        if(key=="case")return GridGlyph("Aa","Segoe UI",FontStyles.Normal,FontWeights.Normal,19.5,10.8,false);
         string[] pair=GridTableData(key);if(pair!=null)return GridCanvas(GridStroke(pair[0],IconLine,null),GridStroke(pair[1],1.75,pair[2]));
         if(key=="listBullet")return GridCanvas(GridStroke("@24:M9.5 6 H20.5 M9.5 12 H20.5 M9.5 18 H20.5",IconLine,null),GridStroke("@24:M4.5 6 H4.51 M4.5 12 H4.51 M4.5 18 H4.51",2.6,null));
         if(key=="regex")return GridCanvas(GridStroke("@24:M7 19.8 H7.01",3.8,null),GridStroke("@24:M15.99 5.43 V16.18 M11.34 8.11 L20.64 13.49 M11.34 13.49 L20.64 8.11",IconLine,null));
+        if(key=="selection")return GridCanvas(GridStroke(GridData("selection"),1.35,null));
         string data=GridData(key);if(data==null){key="chevron";data=GridData("chevron");}
         var line=GridStroke(data,IconLine,null);if(key=="open")line.SetResourceReference(Shape.FillProperty,"OpenIconFill");if(key=="dark")line.SetResourceReference(Shape.FillProperty,"MoonIconFill");return GridCanvas(line);
     }

@@ -8,6 +8,7 @@ internal static int? TestMaxDraftCharacters=null;
 internal static string TestRoot=null;
 internal static bool Enabled {get{return !Program.IsSelfTest||TestRoot!=null;}}
 internal static SemaphoreSlim TestWriter {get{if(!Program.IsSelfTest)throw new InvalidOperationException();return writer;}}
+internal static Action<string> TestWriteStarted;
 #endif
 static int EffectiveMaxCharacters{get{
 #if PROBES
@@ -16,7 +17,7 @@ static int EffectiveMaxCharacters{get{
     return MaxDraftCharacters;
 }}
 static void ValidateDraftLength(int count){if(count<0||count>EffectiveMaxCharacters)throw new InvalidDataException("Recovery document is too large");}
-static readonly object gate=new object();static readonly Dictionary<string,int> versions=new Dictionary<string,int>();static readonly SemaphoreSlim writer=new SemaphoreSlim(1,1);static readonly Dictionary<string,CancellationTokenSource> pendingWriters=new Dictionary<string,CancellationTokenSource>();static readonly string owner=Guid.NewGuid().ToString("N");static FileStream ownerLock;static string lockRoot;internal static Exception LastError;
+static readonly object gate=new object();static readonly Dictionary<string,int> hardVersions=new Dictionary<string,int>();static readonly SemaphoreSlim writer=new SemaphoreSlim(1,1);static readonly Dictionary<string,CancellationTokenSource> pendingWriters=new Dictionary<string,CancellationTokenSource>();static readonly string owner=Guid.NewGuid().ToString("N");static FileStream ownerLock;static string lockRoot;internal static Exception LastError;
 #if !PROBES
 internal const bool Enabled=true;
 #endif
@@ -81,9 +82,11 @@ static void WriteHeader(BinaryWriter output,RecoveryRecord record,int count){
     output.Write(Magic);output.Write(FormatVersion);Put(output,record.Name);Put(output,record.OriginalPath);output.Write(record.PlainText);output.Write(record.CodePage);output.Write(record.Bom);Put(output,record.Newline);output.Write(record.Caret);Put(output,record.Fingerprint);output.Write((record.Clean?1:0)|(record.Active?2:0));output.Write(record.ExplicitCodePage);Put(output,record.RecoveryOriginalPath);output.Write(DateTime.UtcNow.Ticks);output.Write(count);
 }
 static void CancelPending(CancellationTokenSource pending){if(pending!=null)try{pending.Cancel();}catch(ObjectDisposedException){}}
+static int HardVersion(string id){int value;hardVersions.TryGetValue(id,out value);return value;}
+static int InvalidateWrites(string id,out CancellationTokenSource pending){int value=HardVersion(id)+1;hardVersions[id]=value;pendingWriters.TryGetValue(id,out pending);return value;}
 internal static Task<bool> WriteAsync(string id,RecoveryRecord record,ITextSource snapshot,string text){
     if(!Enabled)return Task.FromResult(false);int revision;CancellationTokenSource previous;var pending=new CancellationTokenSource();
-    lock(gate){int old;versions.TryGetValue(id,out old);versions[id]=revision=old+1;pendingWriters.TryGetValue(id,out previous);pendingWriters[id]=pending;}
+    lock(gate){revision=HardVersion(id);pendingWriters.TryGetValue(id,out previous);pendingWriters[id]=pending;}
     CancelPending(previous);string root=Root,target=Target(root,owner,id);return SaveAsync(id,revision,root,target,record,snapshot,text,pending);
 }
 internal static bool WriteSync(string id,RecoveryRecord record,ITextSource snapshot,string text){
@@ -100,7 +103,7 @@ internal static bool WriteOfferedDraft(RecoveryRecord record){
 static bool WriteSyncCore(string id,RecoveryRecord record,ITextSource snapshot,string text,bool owned){
     if(!Enabled)return false;
     int revision=0;
-    if(owned)lock(gate){int old;versions.TryGetValue(id,out old);versions[id]=revision=old+1;}
+    if(owned){CancellationTokenSource pending;lock(gate){revision=InvalidateWrites(id,out pending);}CancelPending(pending);}
     string root=Root,target=Target(root,owned?owner:Guid.NewGuid().ToString("N"),id),temp=null;
     try{
         int count=snapshot!=null?snapshot.TextLength:(text==null?0:text.Length);
@@ -115,14 +118,42 @@ static bool WriteSyncCore(string id,RecoveryRecord record,ITextSource snapshot,s
             }
             output.Flush();stream.Flush(true);
         }
-        if(owned){lock(gate){if(versions[id]!=revision)return false;if(File.Exists(target))File.Replace(temp,target,null);else File.Move(temp,target);}}
+        if(owned){lock(gate){if(HardVersion(id)!=revision)return false;if(File.Exists(target))File.Replace(temp,target,null);else File.Move(temp,target);}}
         else File.Move(temp,target);
         temp=null;LastError=null;return true;
     }catch(Exception error){LastError=error;}finally{if(temp!=null)try{File.Delete(temp);}catch(IOException){}catch(UnauthorizedAccessException){}}
     return false;
 }
-static async Task<bool> SaveAsync(string id,int revision,string root,string target,RecoveryRecord record,ITextSource snapshot,string text,CancellationTokenSource pending){bool acquired=false,committed=false;try{await writer.WaitAsync(pending.Token).ConfigureAwait(false);acquired=true;await Task.Run(delegate{string temp=null;try{lock(gate){if(versions[id]!=revision)return;}int count=snapshot!=null?snapshot.TextLength:(text==null?0:text.Length);ValidateDraftLength(count);OwnerLock(root);temp=target+"."+Guid.NewGuid().ToString("N")+".tmp";using(var stream=new FileStream(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None))using(var output=new BinaryWriter(stream,Encoding.UTF8)){WriteHeader(output,record,count);using(var reader=snapshot!=null?snapshot.CreateReader():new StringReader(text)){char[] chars=new char[16384];byte[] bytes=new byte[chars.Length*2];int read;while((read=reader.Read(chars,0,chars.Length))>0){lock(gate){if(versions[id]!=revision)return;}Buffer.BlockCopy(chars,0,bytes,0,read*2);output.Write(bytes,0,read*2);}}output.Flush();stream.Flush(true);}lock(gate){if(versions[id]!=revision)return;if(File.Exists(target))File.Replace(temp,target,null);else File.Move(temp,target);temp=null;committed=true;}LastError=null;}catch(Exception error){LastError=error;}finally{if(temp!=null)try{File.Delete(temp);}catch(IOException){}catch(UnauthorizedAccessException){}}}).ConfigureAwait(false);}catch(OperationCanceledException){}finally{if(acquired)writer.Release();lock(gate){CancellationTokenSource current;if(pendingWriters.TryGetValue(id,out current)&&Object.ReferenceEquals(current,pending))pendingWriters.Remove(id);}pending.Dispose();}return committed;}
-internal static void Remove(string id){if(!Enabled)return;string target=Target(id);CancellationTokenSource pending;lock(gate){localRestores.Remove(target);int old;versions.TryGetValue(id,out old);versions[id]=old+1;pendingWriters.TryGetValue(id,out pending);try{File.Delete(target);}catch(IOException){}catch(UnauthorizedAccessException){}}CancelPending(pending);}
+static async Task<bool> SaveAsync(string id,int revision,string root,string target,RecoveryRecord record,ITextSource snapshot,string text,CancellationTokenSource pending){
+    bool acquired=false,committed=false;
+    try{
+        await writer.WaitAsync(pending.Token).ConfigureAwait(false);acquired=true;
+        bool latest;
+        lock(gate){CancellationTokenSource queued;latest=pendingWriters.TryGetValue(id,out queued)&&Object.ReferenceEquals(queued,pending);if(latest)pendingWriters.Remove(id);}
+        if(latest)await Task.Run(delegate{
+            string temp=null;
+            try{
+#if PROBES
+                var started=TestWriteStarted;if(started!=null)started(id);
+#endif
+                lock(gate){if(HardVersion(id)!=revision)return;}
+                int count=snapshot!=null?snapshot.TextLength:(text==null?0:text.Length);ValidateDraftLength(count);OwnerLock(root);
+                temp=target+"."+Guid.NewGuid().ToString("N")+".tmp";
+                using(var stream=new FileStream(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None))using(var output=new BinaryWriter(stream,Encoding.UTF8)){
+                    WriteHeader(output,record,count);
+                    using(var reader=snapshot!=null?snapshot.CreateReader():new StringReader(text)){char[] chars=new char[16384];byte[] bytes=new byte[chars.Length*2];int read;while((read=reader.Read(chars,0,chars.Length))>0){lock(gate){if(HardVersion(id)!=revision)return;}Buffer.BlockCopy(chars,0,bytes,0,read*2);output.Write(bytes,0,read*2);}}
+                    output.Flush();stream.Flush(true);
+                }
+                lock(gate){if(HardVersion(id)!=revision)return;if(File.Exists(target))File.Replace(temp,target,null);else File.Move(temp,target);temp=null;committed=true;}
+                LastError=null;
+            }catch(Exception error){LastError=error;}
+            finally{if(temp!=null)try{File.Delete(temp);}catch(IOException){}catch(UnauthorizedAccessException){}}
+        }).ConfigureAwait(false);
+    }catch(OperationCanceledException){}
+    finally{if(acquired)writer.Release();lock(gate){CancellationTokenSource queued;if(pendingWriters.TryGetValue(id,out queued)&&Object.ReferenceEquals(queued,pending))pendingWriters.Remove(id);}pending.Dispose();}
+    return committed;
+}
+internal static void Remove(string id){if(!Enabled)return;string target=Target(id);CancellationTokenSource pending;lock(gate){localRestores.Remove(target);InvalidateWrites(id,out pending);try{File.Delete(target);}catch(IOException){}catch(UnauthorizedAccessException){}}CancelPending(pending);}
 static bool OwnerIsLive(string file){string name=Path.GetFileName(file);if(name.Length<33)return true;return OwnerLockIsLive(Path.Combine(Path.GetDirectoryName(file),name.Substring(0,32)+".lock"));}
 static FileStream OpenOwnerLock(string file,FileOptions options){return new FileStream(file,FileMode.Open,FileAccess.ReadWrite,FileShare.None,4096,options);}
 static bool OwnerLockIsLive(string file){try{using(var stream=OpenOwnerLock(file,FileOptions.None))return false;}catch(FileNotFoundException){return false;}catch(DirectoryNotFoundException){return false;}catch(IOException){return true;}catch(UnauthorizedAccessException){return true;}}
