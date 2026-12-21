@@ -180,7 +180,201 @@ internal static class ImeProbeRunner {
         VerifyClickCommitCaret(window,editor,check,message,composition,hwnd);
         VerifyClauseCommitUndo(window,editor,check,message,composition,hwnd);
         VerifyFormattedSelectionComposition(window,editor,check,message,composition,hwnd);
+        VerifyJapaneseSelection(window,editor,check,message,composition,hwnd);
+        VerifyRectangleComposition(window,editor,check,message,composition,hwnd);
+        VerifyMultilineFormattedCommit(window,editor,check,message,composition,hwnd);
         editor.ResetCompositionSimulation();
+    }
+    static void VerifyJapaneseSelection(MainWindow window,SourceEditor editor,Action<string,int,string> check,MethodInfo message,MethodInfo composition,IntPtr hwnd){
+        var process=typeof(SourceEditor).GetMethod("ProcessImeMessage",Members);
+        bool oldHide=ReadStatic<bool>("hideMarkers");
+        const string original="start hello end";
+        try{
+            foreach(string mode in new[]{"basic","live","detached"}){
+                Invoke(window,"SetLiveMode",mode=="live");
+                editor.ResetCompositionSimulation();window.SetText(original);window.SetMode(true);Pump();
+                if(!FocusSource(window,editor)){check("Japanese selection "+mode,0,"keyboard focus unavailable");continue;}
+                if(mode=="detached")Invoke(window,"DetachLivePreview",false);
+                var history=ReadProperty<DocumentHistory>(window,"History");
+                editor.Select(6,5);
+                var version=editor.Document.Version;
+                int caret=editor.CaretOffset;
+                bool attached=MarkdownLivePreview.SessionFor(editor)!=null;
+                foreach(bool commit in new[]{false,true}){
+                    string name="Japanese selection "+mode+(commit?" commit":" cancel");
+                    process.Invoke(editor,new object[]{hwnd,WM_IME_STARTCOMPOSITION,IntPtr.Zero,IntPtr.Zero,false,true});
+                    composition.Invoke(editor,new object[]{(long)GCS_COMPSTR,null,2});
+                    bool retained=attached==(mode!="detached")&&editor.ImeBusy&&editor.Document.Version==version&&
+                        editor.SelectionStart==6&&editor.SelectionLength==5&&editor.CaretOffset==caret&&!history.CanUndo;
+                    if(commit){
+                        composition.Invoke(editor,new object[]{(long)GCS_RESULTSTR,"日本",0});
+                        editor.TextArea.PerformTextInput("日");
+                        editor.TextArea.PerformTextInput("本");
+                    }
+                    message.Invoke(editor,new object[]{hwnd,WM_IME_ENDCOMPOSITION,IntPtr.Zero,IntPtr.Zero,false});
+                    Pump();
+                    if(!commit){
+                        check(name,retained&&SourceIdle(window,editor)&&editor.Document.Version==version&&editor.Document.Text==original&&
+                            editor.SelectionStart==6&&editor.SelectionLength==5&&editor.CaretOffset==caret&&!history.CanUndo&&!history.CanRedo?1:-1,
+                            "retained="+retained+" selection="+editor.SelectionStart+"+"+editor.SelectionLength+" undo="+history.CanUndo);
+                    }else{
+                        bool replaced=editor.Document.Text=="start 日本 end"&&editor.SelectionLength==0&&editor.CaretOffset==8&&SourceIdle(window,editor);
+                        Invoke(window,"RestoreEditorHistory",false);
+                        check(name+" one undo",retained&&replaced&&editor.Document.Text==original&&!history.CanUndo&&history.CanRedo?1:-1,
+                            "retained="+retained+" replaced="+replaced+" after undo=["+editor.Document.Text+"]");
+                    }
+                }
+                if(mode=="basic"){
+                    const string fenced="```text\ncode\n```\nafter";
+                    window.SetText(fenced);Pump();
+                    int start=fenced.IndexOf("de",StringComparison.Ordinal);
+                    editor.Select(start,editor.Document.GetLineByNumber(3).EndOffset-start);
+                    process.Invoke(editor,new object[]{hwnd,WM_IME_STARTCOMPOSITION,IntPtr.Zero,IntPtr.Zero,false,true});
+                    bool preserved=editor.Document.Text==fenced&&!history.CanUndo;
+                    composition.Invoke(editor,new object[]{(long)GCS_RESULTSTR,"日",0});
+                    editor.TextArea.PerformTextInput("日");
+                    message.Invoke(editor,new object[]{hwnd,WM_IME_ENDCOMPOSITION,IntPtr.Zero,IntPtr.Zero,false});
+                    string result=editor.Document.Text;
+                    Invoke(window,"RestoreEditorHistory",false);
+                    check("Japanese selection paired fence one undo",preserved&&result=="co日after"&&editor.Document.Text==fenced&&!history.CanUndo?1:-1,
+                        "preserved="+preserved+" committed=["+result+"]");
+                }
+            }
+        }finally{
+            editor.ResetCompositionSimulation();
+            SetHideMarkers(window,oldHide);
+        }
+    }
+    // RC-03: a single-row box keeps its selection through a cancelled Japanese composition and is replaced
+    // as one linear selection at commit; a multi-row box applies a result split over several text events
+    // once, so one undo restores the source (also by click commit, on a zero-width box and while the
+    // composition continues), and a result whose box went stale never lands on only some rows.
+    static void VerifyRectangleComposition(MainWindow window,SourceEditor editor,Action<string,int,string> check,MethodInfo message,MethodInfo composition,IntPtr hwnd){
+        var process=typeof(SourceEditor).GetMethod("ProcessImeMessage",Members);
+        var inline=typeof(SourceEditor).GetMethod("SetImeInline",Members,null,new Type[]{typeof(string)},null);
+        if(process==null||inline==null){check("RC-03 rectangle composition seam",-1,"ProcessImeMessage/SetImeInline(string) not found");return;}
+        bool oldHide=ReadStatic<bool>("hideMarkers");
+        const string original="abcdef\nabcdef\nabcdef";
+        try{
+            foreach(string mode in new[]{"live","detached"}){
+                foreach(bool commit in new[]{false,true}){
+                    string name="RC-03 "+mode+" single-row box Japanese "+(commit?"commit":"cancel");
+                    DocumentHistory history=RectangleCase(window,editor,original,mode,1,2,1,5);
+                    if(history==null){check(name,0,"keyboard focus unavailable");continue;}
+                    var box=editor.TextArea.Selection;
+                    process.Invoke(editor,new object[]{hwnd,WM_IME_STARTCOMPOSITION,IntPtr.Zero,IntPtr.Zero,false,true});
+                    composition.Invoke(editor,new object[]{(long)GCS_COMPSTR,null,2});
+                    bool retained=Lf(editor)==original&&Object.ReferenceEquals(editor.TextArea.Selection,box)&&!history.CanUndo;
+                    if(commit){
+                        composition.Invoke(editor,new object[]{(long)GCS_RESULTSTR,"日本",0});
+                        editor.TextArea.PerformTextInput("日");
+                        editor.TextArea.PerformTextInput("本");
+                    }
+                    message.Invoke(editor,new object[]{hwnd,WM_IME_ENDCOMPOSITION,IntPtr.Zero,IntPtr.Zero,false});
+                    Pump();
+                    if(!commit){
+                        check(name+" restores the box",retained&&Lf(editor)==original&&Object.ReferenceEquals(editor.TextArea.Selection,box)&&!history.CanUndo&&SourceIdle(window,editor)?1:-1,
+                            "retained="+retained+" selection="+editor.TextArea.Selection.GetType().Name+" undo="+history.CanUndo+", "+editor.CompositionState());
+                    }else{
+                        string committed=Lf(editor);
+                        bool replaced=committed=="a日本ef\nabcdef\nabcdef"&&editor.SelectionLength==0&&SourceIdle(window,editor);
+                        Invoke(window,"RestoreEditorHistory",false);
+                        check(name+" one undo",retained&&replaced&&Lf(editor)==original&&!history.CanUndo?1:-1,
+                            "retained="+retained+" committed=["+committed.Replace("\n","|")+"] after undo=["+Lf(editor).Replace("\n","|")+"]");
+                    }
+                }
+                foreach(string variant in new[]{"split result","click commit","zero-width","stale version","result + new preedit"})
+                    RectangleCommit(window,editor,check,message,composition,process,inline,hwnd,mode,variant);
+            }
+        }finally{
+            editor.ResetCompositionSimulation();
+            SetHideMarkers(window,oldHide);
+        }
+    }
+    static void RectangleCommit(MainWindow window,SourceEditor editor,Action<string,int,string> check,MethodInfo message,MethodInfo composition,MethodInfo process,MethodInfo inline,IntPtr hwnd,string mode,string variant){
+        const string original="abcdef\nabcdef\nabcdef";
+        string name="RC-03 "+mode+" multi-row box "+variant;
+        bool zero=variant=="zero-width";
+        DocumentHistory history=RectangleCase(window,editor,original,mode,1,2,3,zero?2:4);
+        if(history==null){check(name,0,"keyboard focus unavailable");return;}
+        process.Invoke(editor,new object[]{hwnd,WM_IME_STARTCOMPOSITION,IntPtr.Zero,IntPtr.Zero,false,true});
+        composition.Invoke(editor,new object[]{(long)GCS_COMPSTR,null,2});
+        inline.Invoke(editor,new object[]{"日本"});
+        bool retained=Lf(editor)==original&&!history.CanUndo;
+        string row=zero?"a日本bcdef":"a日本def";
+        string expected=row+"\n"+row+"\n"+row;
+        if(variant=="result + new preedit"){
+            inline.Invoke(editor,new object[]{"本"});
+            composition.Invoke(editor,new object[]{(long)(GCS_RESULTSTR|GCS_COMPSTR),"日",1});
+            editor.TextArea.PerformTextInput("日");
+            string first=Lf(editor);
+            composition.Invoke(editor,new object[]{(long)GCS_RESULTSTR,"本",0});
+            editor.TextArea.PerformTextInput("本");
+            message.Invoke(editor,new object[]{hwnd,WM_IME_ENDCOMPOSITION,IntPtr.Zero,IntPtr.Zero,false});
+            Pump();
+            check(name+" keeps every row for the continuing composition",retained&&first=="a日def\na日def\na日def"&&Lf(editor)==expected&&SourceIdle(window,editor)?1:-1,
+                "first=["+first.Replace("\n","|")+"] text=["+Lf(editor).Replace("\n","|")+"], "+editor.CompositionState());
+            return;
+        }
+        if(variant=="stale version")editor.Document.Insert(editor.Document.TextLength,"z");
+        if(variant=="click commit")editor.BeginCompositionCommit();
+        composition.Invoke(editor,new object[]{(long)GCS_RESULTSTR,"日本",0});
+        editor.TextArea.PerformTextInput("日");
+        editor.TextArea.PerformTextInput("本");
+        message.Invoke(editor,new object[]{hwnd,WM_IME_ENDCOMPOSITION,IntPtr.Zero,IntPtr.Zero,false});
+        Pump();
+        string committed=Lf(editor);
+        if(variant=="stale version"){
+            int whole=IntlCount(committed,"日本"),lone=IntlCount(committed,"日")-whole;
+            check(name+" lands on every row or on none",(whole==0||whole==3)&&lone==0&&SourceIdle(window,editor)?1:-1,
+                "text=["+committed.Replace("\n","|")+"], "+editor.CompositionState());
+            return;
+        }
+        bool replaced=committed==expected&&SourceIdle(window,editor);
+        Invoke(window,"RestoreEditorHistory",false);
+        check(name+" applies the split result once and one undo restores it",retained&&replaced&&Lf(editor)==original&&!history.CanUndo?1:-1,
+            "retained="+retained+" committed=["+committed.Replace("\n","|")+"] after undo=["+Lf(editor).Replace("\n","|")+"], "+editor.CompositionState());
+    }
+    static DocumentHistory RectangleCase(MainWindow window,SourceEditor editor,string text,string mode,int line1,int column1,int line2,int column2){
+        Invoke(window,"SetLiveMode",true);
+        editor.ResetCompositionSimulation();window.SetText(text);window.SetMode(true);Pump();
+        if(!FocusSource(window,editor))return null;
+        if(mode=="detached")Invoke(window,"DetachLivePreview",false);
+        var area=editor.TextArea;
+        var end=new ICSharpCode.AvalonEdit.TextViewPosition(line2,column2);
+        area.Caret.Position=end;
+        area.Selection=new ICSharpCode.AvalonEdit.Editing.RectangleSelection(area,new ICSharpCode.AvalonEdit.TextViewPosition(line1,column1),end);
+        Pump();
+        return ReadProperty<DocumentHistory>(window,"History");
+    }
+    static string Lf(SourceEditor editor){return editor.Document.Text.Replace("\r\n","\n");}
+    // RC-12d: a multi-line commit over part of a bold run in the basic view keeps every line's markers paired.
+    static void VerifyMultilineFormattedCommit(MainWindow window,SourceEditor editor,Action<string,int,string> check,MethodInfo message,MethodInfo composition,IntPtr hwnd){
+        const string name="RC-12d basic multi-line commit over **hello world** keeps markers balanced";
+        bool oldHide=ReadStatic<bool>("hideMarkers");
+        try{
+            Invoke(window,"SetLiveMode",false);
+            editor.ResetCompositionSimulation();
+            window.SetText("**hello world**");window.SetMode(true);Pump();
+            editor.Select(2,5);
+            editor.ClearSelectionForImeComposition();
+            editor.SimulateImeComposition();
+            composition.Invoke(editor,new object[]{(long)GCS_COMPSTR,null,1});
+            const string result="가\n나";
+            composition.Invoke(editor,new object[]{(long)GCS_RESULTSTR,result,0});
+            editor.TextArea.PerformTextInput(result);
+            message.Invoke(editor,new object[]{hwnd,WM_IME_ENDCOMPOSITION,IntPtr.Zero,IntPtr.Zero,false});
+            Pump();
+            string text=editor.Document.Text.Replace("\r\n","\n").Replace('\r','\n');
+            bool balanced=true;
+            foreach(string row in text.Split('\n'))if(IntlCount(row,"**")%2!=0)balanced=false;
+            bool content=text.IndexOf("hello",StringComparison.Ordinal)<0&&text.IndexOf('가')>=0&&text.IndexOf('나')>=0&&
+                text.IndexOf("world",StringComparison.Ordinal)>=0&&text.IndexOf('\n')>=0;
+            check(name,balanced&&content&&SourceIdle(window,editor)?1:-1,"text=["+text.Replace("\n","|")+"], "+editor.CompositionState());
+        }finally{
+            editor.ResetCompositionSimulation();
+            SetHideMarkers(window,oldHide);
+        }
     }
     static void VerifyFormattedSelectionComposition(MainWindow window,SourceEditor editor,Action<string,int,string> check,MethodInfo message,MethodInfo composition,IntPtr hwnd){
         bool oldHide=ReadStatic<bool>("hideMarkers");

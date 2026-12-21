@@ -88,6 +88,7 @@ internal static class RecoveryProbe {
             VerifyRevertedTextRecovery(check);
             VerifyDirtySessionDiskChanges(check);
             VerifyFailedOpenKeepsDocument(outDir,check);
+            VerifyPublishStagedFile(outDir,check);
         }catch(Exception ex){all=false;report.Append("EXCEPTION ").Append(ex).Append('\n');}
         finally{
             try{RecoveryStore.ReleaseTestOwner();}catch(Exception){}
@@ -96,6 +97,31 @@ internal static class RecoveryProbe {
         }
         File.WriteAllText(all?passFile:failFile,report.ToString(),new UTF8Encoding(false));
         return all?0:1;
+    }
+    static void VerifyPublishStagedFile(string outDir,Action<string,bool,string> check){
+        string dir=Path.Combine(outDir,"publish-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(dir);
+        string target=Path.Combine(dir,"target.txt");
+        Func<string,string> stage=delegate(string text){string temp=Path.Combine(dir,Guid.NewGuid().ToString("N")+".tmp");File.WriteAllText(temp,text);return temp;};
+        Func<int> leftovers=delegate{return Directory.GetFiles(dir).Length;};
+        try{
+            DiskFile.PublishStagedFile(stage("one"),target,null);
+            DiskFile.PublishStagedFile(stage("two"),target,null);
+            check("publish creates then replaces",File.ReadAllText(target)=="two"&&leftovers()==1,"text="+File.ReadAllText(target)+", files="+leftovers());
+            DiskFile.PublishReplaceOverride=delegate(string t,string d,string b){throw new IOException("unsupported",unchecked((int)0x80070001));};
+            DiskFile.PublishStagedFile(stage("three"),target,null);
+            check("unsupported replace falls back to replace-existing move",File.ReadAllText(target)=="three"&&leftovers()==1,"text="+File.ReadAllText(target)+", files="+leftovers());
+            DiskFile.PublishMoveOverride=delegate(string t,string d){return 17;};
+            DiskFile.PublishStagedFile(stage("four"),target,null);
+            check("unsupported move falls back to displaced swap",File.ReadAllText(target)=="four"&&leftovers()==1,"text="+File.ReadAllText(target)+", files="+leftovers());
+            DiskFile.PublishMoveOverride=null;
+            DiskFile.PublishReplaceOverride=delegate(string t,string d,string b){throw new IOException("sharing",unchecked((int)0x80070020));};
+            string blocked=stage("five");bool thrown=false;
+            try{DiskFile.PublishStagedFile(blocked,target,null);}catch(IOException){thrown=true;}
+            check("sharing violation does not fall back",thrown&&File.ReadAllText(target)=="four"&&File.Exists(blocked),"thrown="+thrown+", text="+File.ReadAllText(target));
+        }finally{
+            DiskFile.PublishReplaceOverride=null;DiskFile.PublishMoveOverride=null;
+            try{foreach(string file in Directory.GetFiles(dir))File.Delete(file);Directory.Delete(dir);}catch(IOException){}catch(UnauthorizedAccessException){}
+        }
     }
     static void VerifyOrphanOwnerLocks(string referencedDraft,Action<string,bool,string> check){
         string root=RecoveryStore.Root;
@@ -464,17 +490,13 @@ internal static class RecoveryProbe {
             check("a periodic capture after the save does not bring the draft back",!offered&&!File.Exists(crashed),
                 "listed="+offered+", draft="+File.Exists(crashed));
         }finally{
-            try{if(File.Exists(saved))File.Delete(saved);}catch(IOException){}catch(UnauthorizedAccessException){}
             RecoveryStore.Remove(id);
             /* Clear the flags the restored tab set or the self-test close prompt would open a box. */
             if(window!=null){try{
-                typeof(MainWindow).GetField("saved",Members).SetValue(window,SourceText(window));
-                typeof(MainWindow).GetField("recoveredDocument",Members).SetValue(window,false);
-                typeof(MainWindow).GetField("sourceSnapshotDirty",Members).SetValue(window,false);
-                var tabs=(System.Collections.IList)typeof(MainWindow).GetField("documents",Members).GetValue(window);
-                foreach(object tab in tabs){tab.GetType().GetField("Saved",Members).SetValue(tab,tab.GetType().GetField("Text",Members).GetValue(tab));tab.GetType().GetField("Recovered",Members).SetValue(tab,false);}
+                typeof(MainWindow).GetField("closeApproved",Members).SetValue(window,true);
                 window.Close();
             }catch(Exception){}}
+            try{if(File.Exists(saved))File.Delete(saved);}catch(IOException){}catch(UnauthorizedAccessException){}
         }
     }
     static void VerifyOneLineDraftNewline(Action<string,bool,string> check){

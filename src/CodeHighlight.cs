@@ -32,6 +32,7 @@ public static partial class Markdown {
     static class CodeTokenRegex {
         const string NumWord=@"|(?<num>\b\d+(?:\.\d+)?\b)|(?<word>\b[A-Za-z_][A-Za-z_0-9]*\b)";
         const string QuotesAll=@"""(?:\\.|[^""\\])*""|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`";
+        const string QuotesPowerShell=@"""(?:`[^\r\n]|[^""`\r\n])*""|'(?:''|[^'\r\n])*'";
         const string QuotesCss=@"""(?:\\.|[^""\\])*""|'(?:\\.|[^'\\])*'";
         const string QuotesMarkup=@"""[^""]*""|'(?<=<[^<>]*=\s*')[^'<>]*'";
         const string QuotesJson=@"""(?:\\.|[^""\\])*""";
@@ -42,7 +43,7 @@ public static partial class Markdown {
                 Build(@"//[^\r\n]*|/\*[\s\S]*?\*/",QuotesAll),
                 Build(@"\#[^\r\n]*",QuotesAll),
                 Build(@"(?<=^|[\s;|&(])\#[^\r\n]*",QuotesAll),
-                Build(@"(?<=^|[\s;|&(])\#[^\r\n]*|<\#[\s\S]*?\#>",QuotesAll),
+                Build(@"(?<=^|[\s;|&(])\#[^\r\n]*|<\#[\s\S]*?\#>",QuotesPowerShell),
                 Build(@"/\*[\s\S]*?\*/",QuotesCss),
                 Build(@"--[^\r\n]*|/\*[\s\S]*?\*/",QuotesAll),
                 Build(@"<!--[\s\S]*?-->",QuotesMarkup),

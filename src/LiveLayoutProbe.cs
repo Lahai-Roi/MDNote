@@ -105,6 +105,7 @@ internal static class LiveLayoutProbeRunner {
             CheckLongCodeCopyHover();
             CheckR48TocAndHtmlOl();
             CheckFix280W6();
+            CheckW5Preview();
             MeasureContinuationIndent();
         } catch (Exception ex) { Check("exception", false, ex.ToString()); }
         report.Append("TOTAL PASS=").Append(passes).Append(" FAIL=").Append(failures).Append('\n');
@@ -2501,8 +2502,39 @@ internal static class LiveLayoutProbeRunner {
             } finally {session.Dispose();window.Close();}
         }
     }
+    static void CheckStandaloneHtmlItems(bool hide) {
+        var editor=new SourceEditor {FontFamily=new FontFamily("Malgun Gothic"),FontSize=16,WordWrap=true};
+        editor.Text="<ul>\n<li>\nFirst item\n</li>\n<li>\nSecond item\ncontinued\n</li>\n</ul>\n"+
+            "<ol start=\"3\">\n<li>\nThree\n</li>\n<li value=\"7\">\n\nSeven\nmore\n</li>\n</ol>\n";
+        var session=MarkdownLivePreview.Attach(editor,new MarkdownLivePreview.Settings {FontSize=16,Family="Malgun Gothic",LinePercent=150,WordWrap=true,HideMarkers=hide});
+        Window host=Host(editor,900);
+        try {
+            editor.CaretOffset=editor.Document.TextLength;
+            host.Show();Pump(editor);
+            var expected=new Dictionary<string,string>{{"First item","•"},{"Second item","•"},{"continued",null},{"Three","3."},{"Seven","7."},{"more",null}};
+            foreach(var item in expected) {
+                var visual=editor.TextArea.TextView.GetVisualLine(FindLine(editor,item.Key));
+                var labels=new List<string>();
+                if(visual!=null)foreach(var element in visual.Elements) {
+                    var marker=element as MarkdownLivePreview.MarkerElement;
+                    if(marker!=null&&marker.DocumentLength==0&&marker.Label!=null)labels.Add(marker.Label);
+                }
+                Check("standalone li "+item.Key+" hide="+hide,visual!=null&&(item.Value==null?labels.Count==0:labels.Count==1&&labels[0]==item.Value),
+                    "labels="+String.Join(",",labels));
+            }
+            var inks=new List<Ink>();CollectInk(editor,Transform.Identity,inks);
+            int discs=0,three=0,seven=0;
+            foreach(Ink ink in inks) {
+                if(DiscMarker(ink.Text))discs++;
+                if(ink.Text=="3.")three++;
+                if(ink.Text=="7.")seven++;
+            }
+            Check("standalone li marker ink hide="+hide,discs==2&&three==1&&seven==1,"discs="+discs+" three="+three+" seven="+seven);
+        }finally{session.Dispose();host.Close();}
+    }
     static void CheckR48TocAndHtmlOl() {
         foreach(bool hide in new[]{false,true}){
+            CheckStandaloneHtmlItems(hide);
             var tocEditor=new SourceEditor {FontFamily=new FontFamily("Malgun Gothic"),FontSize=16,WordWrap=true};
             tocEditor.Text="[TOC]\n\n# Alpha\n\n# Beta\n";
             var tocEntries=new[]{
@@ -3186,6 +3218,86 @@ internal static class LiveLayoutProbeRunner {
             W6Step("w6-c1 table remeasure under caret",delegate { W6TableRemeasureUnderCaret(editor,session); });
             W6Step("w6-b29b reading remeasure",delegate { W6ReadingRemeasure(editor,session); });
         } finally {session.Dispose();window.Close();}
+    }
+    static void CheckW5Preview() {
+        var editor=new SourceEditor {FontFamily=new FontFamily("Malgun Gothic"),FontSize=16,WordWrap=true};
+        editor.Document.UndoStack.SizeLimit=20;
+        var session=MarkdownLivePreview.Attach(editor,W6Settings(false));
+        Window window=Host(editor,700);
+        try {
+            window.Show();Pump(editor);
+            W6Step("w5-12a inline math touch",delegate { W5InlineMath(editor,session); });
+            W6Step("w5-12b padded code typing",delegate { W5PaddedCode(editor,session); });
+            W6Step("w5-12c one-line details summary",delegate { W5DetailsSummary(editor,session); });
+            W6Step("w5-07b image delete between CR and LF",delegate { W5ImageDeleteJoin(editor,session); });
+        } finally {session.Dispose();window.Close();}
+    }
+    static int W5MathElements(SourceEditor editor,int lineNumber) {
+        editor.TextArea.TextView.EnsureVisualLines();
+        VisualLine visual=editor.TextArea.TextView.GetVisualLine(lineNumber);
+        if (visual==null) return -1;
+        int count=0;
+        foreach (VisualLineElement element in visual.Elements) if (element is MathElement) count++;
+        return count;
+    }
+    static void W5InlineMath(SourceEditor editor,MarkdownLivePreview.Session session) {
+        const string text="a $x^2$ b $y^2$ c\n\nnext";
+        session.Update(W6Settings(true));
+        editor.Text=text;editor.Select(text.Length,0);Pump(editor);
+        int rendered=W5MathElements(editor,1);
+        editor.Select(4,0);Pump(editor);
+        int clicked=W5MathElements(editor,1);
+        bool touched=false;
+        DocumentLine first=editor.Document.GetLineByNumber(1);
+        foreach (MarkdownLivePreview.Replacement item in session.Info(first).Replacements) if (session.MathTouched(first,item)) touched=true;
+        Check("w5-12a read-only caret inside inline math keeps the formula rendered",rendered==2&&clicked==2&&!touched,
+            "rendered="+rendered+" clicked="+clicked+" touched="+touched);
+        session.Update(W6Settings(false));
+        editor.Select(text.Length,0);Pump(editor);
+        editor.Select(4,0);Pump(editor);
+        int caretInFirst=W5MathElements(editor,1);
+        editor.Select(3,9);Pump(editor);
+        int expanded=W5MathElements(editor,1);
+        Check("w5-12a selection growing into a second formula on the caret line unfolds both",caretInFirst==1&&expanded==0,
+            "caretInFirst="+caretInFirst+" expanded="+expanded);
+    }
+    static void W5PaddedCode(SourceEditor editor,MarkdownLivePreview.Session session) {
+        var visible=W6Settings(false);visible.HideMarkers=false;
+        session.Update(visible);
+        const string text="x `` `a` `` y";
+        editor.Text=text;editor.Document.UndoStack.ClearAll();
+        editor.Select(text.IndexOf(" y",StringComparison.Ordinal),0);Pump(editor);
+        editor.TextArea.PerformTextInput("Z");Pump(editor);
+        Check("w5-12b typing after a padded code closer lands outside the code span",editor.Text=="x `` `a` ``Z y","text="+editor.Text);
+        session.Update(W6Settings(false));Pump(editor);
+    }
+    static void W5DetailsSummary(SourceEditor editor,MarkdownLivePreview.Session session) {
+        const string text="<details><summary>Title</summary>\n\nBody\n</details>\n";
+        session.Update(W6Settings(false));
+        editor.Text=text;editor.Document.UndoStack.ClearAll();
+        editor.Select(editor.Document.GetLineByNumber(1).EndOffset,0);Pump(editor);
+        editor.TextArea.PerformTextInput("X");Pump(editor);
+        string typed=editor.Document.GetText(editor.Document.GetLineByNumber(1));
+        Check("w5-12c typing at the end of a one-line summary stays inside </summary>",typed=="<details><summary>TitleX</summary>","line="+typed);
+        foreach (bool atTitle in new[] { false, true }) {
+            editor.Text=text;editor.Document.UndoStack.ClearAll();
+            DocumentLine first=editor.Document.GetLineByNumber(1);
+            editor.Select(atTitle ? first.Offset+"<details><summary>".Length : first.EndOffset,0);Pump(editor);
+            EditingCommands.Backspace.Execute(null,editor.TextArea);Pump(editor);
+            string after=editor.Text;
+            bool kept=after.StartsWith("<details>",StringComparison.Ordinal)&&after.IndexOf("</details>",StringComparison.Ordinal)>=0&&
+                after.IndexOf("<summary>",StringComparison.Ordinal)<0==(after.IndexOf("</summary>",StringComparison.Ordinal)<0);
+            Check("w5-12c Backspace "+(atTitle?"before the title":"after </summary>")+" keeps <details> and pairs the summary tags",kept,"text="+after.Replace("\n","|"));
+        }
+    }
+    static void W5ImageDeleteJoin(SourceEditor editor,MarkdownLivePreview.Session session) {
+        session.Update(W6Settings(false));
+        editor.Text="A\r![alt](pic.png)\nB";editor.Document.UndoStack.ClearAll();
+        editor.Select(2,0);Pump(editor);
+        EditingCommands.Delete.Execute(null,editor.TextArea);Pump(editor);
+        string after=editor.Text;
+        Check("w5-07b Delete before an image between CR and LF never joins them into CRLF",editor.Document.LineCount==3&&after.IndexOf("\r\n",StringComparison.Ordinal)<0,
+            "lines="+editor.Document.LineCount+" text="+after.Replace("\r","\\r").Replace("\n","\\n"));
     }
     static void W6ReplaceBatch(SourceEditor editor,MarkdownLivePreview.Session session) {
         editor.Text="abc abc";Pump(editor);

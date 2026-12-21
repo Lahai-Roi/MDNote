@@ -84,23 +84,27 @@ public static partial class Markdown {
         if(String.Equals(align,"right",StringComparison.OrdinalIgnoreCase))return 2;
         return 0;
     }
-    static int HtmlBodyEnd(string[] lines,int opener,int frontMatter,ref MarkdownLivePreview.BlockState state,ref int stepped,Action checkpoint,out int last){
-        int depth=state.HtmlDepth,since=state.HtmlOriginLine();
+    static int HtmlBodyEnd(string[] lines,int opener,string name,int frontMatter,ref MarkdownLivePreview.BlockState state,ref int stepped,Action checkpoint,out int last){
+        int depth=state.HtmlDepth,since=state.HtmlOriginLine(),nested=1;bool list=name=="ul"||name=="ol",expired=false;
         for(int next=opener+1;next<lines.Length;next++){
             if(checkpoint!=null)CheckPrintParse(checkpoint);
             MarkdownLivePreview.LineBlockInfo block;
             var following=MarkdownLivePreview.StepOutputBlock(lines,next,frontMatter,state,out block);
-            if(following.HtmlDepth<depth||following.HtmlOriginLine()!=since){
-                InlineHtml.Tag tag=HtmlTagLine(lines[next]);
-                if(tag!=null&&tag.Closing&&next+1-since<=MarkdownLivePreview.HtmlLineLimit&&following.HtmlDepth==depth-1){state=following;stepped=last=next;}
-                else last=next-1;
-                return next;
+            InlineHtml.Tag tag=HtmlTagLine(lines[next]);
+            if(!expired&&(following.HtmlDepth<depth||following.HtmlOriginLine()!=since)){
+                if(tag!=null&&tag.Closing&&next+1-since<=MarkdownLivePreview.HtmlLineLimit&&following.HtmlDepth==depth-1){state=following;stepped=last=next;return next;}
+                if(!list||since<=0||next+1-since<=MarkdownLivePreview.HtmlLineLimit){last=next-1;return next;}
+                expired=true;
+            }
+            if(list&&tag!=null&&tag.Name==name&&block.Before.Fence=='\0'&&block.Before.Math==0&&block.Before.HtmlTable==0&&!MarkdownLivePreview.IsHtmlPre(block.Before)){
+                if(!tag.Closing)nested++;
+                else if(--nested==0&&expired){state=following;stepped=last=next;return next;}
             }
             state=following;stepped=next;
         }
         last=lines.Length-1;return lines.Length;
     }
-    static bool TryHtmlLiStart(string line,out InlineHtml.Tag tag,out string inlineBody,out bool closedOnLine){
+    internal static bool TryHtmlLiStart(string line,out InlineHtml.Tag tag,out string inlineBody,out bool closedOnLine){
         tag=HtmlTagLine(line);
         if(tag!=null&&!tag.Closing&&tag.Name=="li"){inlineBody=null;closedOnLine=false;return true;}
         tag=HtmlSingleLine(line);
@@ -130,19 +134,23 @@ public static partial class Markdown {
         }
         state=savedState;stepped=savedStepped;last=opener;return -1;
     }
-    static int HtmlLiBodyEnd(string[] lines,int opener,int frontMatter,bool inHtmlList,ref MarkdownLivePreview.BlockState state,ref int stepped,Action checkpoint,out int last,out bool foundEnd){
+    static int HtmlLiBodyEnd(string[] lines,int opener,int frontMatter,bool inHtmlList,ref MarkdownLivePreview.BlockState state,ref int stepped,Action checkpoint,out int last,out bool foundEnd,out bool trailingClose){
         int depth=state.HtmlDepth,since=state.HtmlOriginLine();
         var savedState=state;int savedStepped=stepped;
         int maxNext=Math.Min(lines.Length,opener+1+MarkdownLivePreview.HtmlLineLimit);
-        foundEnd=false;
+        foundEnd=false;trailingClose=false;
         for(int next=opener+1;next<maxNext;next++){
             if(checkpoint!=null)CheckPrintParse(checkpoint);
             MarkdownLivePreview.LineBlockInfo block;
             var following=MarkdownLivePreview.StepOutputBlock(lines,next,frontMatter,state,out block);
+            bool plain=block.Before.Fence=='\0'&&block.Before.Math==0&&block.Before.HtmlTable==0&&!MarkdownLivePreview.IsHtmlPre(block.Before);
             if(depth>0&&(following.HtmlDepth<depth||following.HtmlOriginLine()!=since)){
                 last=next-1;foundEnd=true;return next;
             }
-            if(block.Before.Fence=='\0'&&block.Before.Math==0&&block.Before.HtmlTable==0&&!MarkdownLivePreview.IsHtmlPre(block.Before)&&following.HtmlDepth==depth){
+            if(plain&&following.HtmlDepth==depth){
+                if(HtmlTagLine(lines[next])==null&&MarkdownPlainText.HtmlLiItems(lines[next])==null&&MarkdownPlainText.TrailingLiClose(lines[next])>=0){
+                    state=following;stepped=last=next;foundEnd=true;trailingClose=true;return next+1;
+                }
                 InlineHtml.Tag tag=HtmlTagLine(lines[next]);
                 if(tag!=null&&tag.Name=="li"){
                     if(tag.Closing){state=following;stepped=last=next;foundEnd=true;return next;}
@@ -156,8 +164,21 @@ public static partial class Markdown {
         if(!inHtmlList){state=savedState;stepped=savedStepped;last=opener;return opener;}
         last=maxNext-1;foundEnd=true;return maxNext;
     }
+    static string JoinLiBody(string[] lines,int from,int end,bool trailingClose){
+        if(end<=from)return "";
+        int close=trailingClose?MarkdownPlainText.TrailingLiClose(lines[end-1]):-1;
+        if(close<0)return String.Join("\n",lines,from,end-from);
+        string head=end-1>from?String.Join("\n",lines,from,end-1-from)+"\n":"";
+        return head+lines[end-1].Substring(0,close).TrimEnd(' ','\t');
+    }
     static void MoveBlocks(FlowDocument source,BlockCollection target){
         while(source.Blocks.FirstBlock!=null){Block block=source.Blocks.FirstBlock;source.Blocks.Remove(block);target.Add(block);}
+    }
+    static void StyleHeading(Paragraph paragraph,double size,int level){
+        paragraph.FontSize=size*HeadingScale(level);
+        paragraph.FontWeight=FontWeights.Bold;
+        paragraph.LineHeight=Double.NaN;
+        paragraph.Margin=new Thickness(0,level==1?8:18,0,10);
     }
     static void ApplyHtmlAlignment(Block block,TextAlignment align){
         if(block.Resources.Contains("HtmlAligned"))return;
@@ -321,10 +342,10 @@ public static partial class Markdown {
         finally{printParseCheckpoint=previous;printParseImages=previousImages;}
     }
     static void CheckPrintParse(Action checkpoint){
-        var references=referenceContext;var documentLinks=richCopyDocumentLinks;var images=printParseImages;int coreDepth=parseCoreDepth,quotes=quoteDepth,lineOffset=parseLineOffset,htmlLists=htmlListDepth;bool rich=RichCopy,skip=skipFrontMatter;
+        var references=referenceContext;var documentLinks=richCopyDocumentLinks;var images=printParseImages;int coreDepth=parseCoreDepth,quotes=quoteDepth,lineOffset=parseLineOffset,htmlLists=htmlListDepth;bool rich=RichCopy,skip=skipFrontMatter;var mermaidScope=MermaidOutput.SuspendDocument();
         referenceContext=null;richCopyDocumentLinks=null;parseCoreDepth=0;parseLineOffset=0;quoteDepth=0;htmlListDepth=0;RichCopy=false;skipFrontMatter=false;printParseCheckpoint=null;printParseImages=null;
         try{checkpoint();}
-        finally{referenceContext=references;richCopyDocumentLinks=documentLinks;parseCoreDepth=coreDepth;parseLineOffset=lineOffset;quoteDepth=quotes;htmlListDepth=htmlLists;RichCopy=rich;skipFrontMatter=skip;printParseCheckpoint=checkpoint;printParseImages=images;}
+        finally{MermaidOutput.ResumeDocument(mermaidScope);referenceContext=references;richCopyDocumentLinks=documentLinks;parseCoreDepth=coreDepth;parseLineOffset=lineOffset;quoteDepth=quotes;htmlListDepth=htmlLists;RichCopy=rich;skipFrontMatter=skip;printParseCheckpoint=checkpoint;printParseImages=images;}
     }
     static FlowDocument ParseCore(string text,double size,string family,Brush foreground,bool dark,string file,string imageLabel) {
         MermaidOutput.BeginDocument();bool frontMatterRoot=parseCoreDepth++==0;int previousHtmlListDepth=htmlListDepth;if(frontMatterRoot)htmlListDepth=0;try{
@@ -374,8 +395,23 @@ public static partial class Markdown {
                 if(!RichCopy&&MermaidOutput.IsMermaidInfo(language)){FrameworkElement picture=MermaidOutput.CreatePicture(body,family,size,dark);if(picture!=null){picture.HorizontalAlignment=HorizontalAlignment.Center;var diagram=new BlockUIContainer(picture){Margin=new Thickness(0,8,0,12)};Add(doc,diagram,lines,start,i,"mermaid");if(blockInfo.After.List!=null)listOwners[diagram]=blockInfo.After.List;continue;}}
                 var codeBlock=CodeParagraph(body,size,dark,language);Add(doc,codeBlock,lines,start,i,"code:"+language);if(blockInfo.After.List!=null)listOwners[codeBlock]=blockInfo.After.List;continue;
             }
-            InlineHtml.Tag liTag;string liInlineBody;bool liClosedOnLine;
-            if(TryHtmlLiStart(line,out liTag,out liInlineBody,out liClosedOnLine)){
+            InlineHtml.Tag liTag=null;string liInlineBody=null;bool liClosedOnLine=false,isHtmlLi=false;
+            var liItems=htmlListDepth>0?MarkdownPlainText.HtmlLiItems(line):null;
+            if(liItems!=null){
+                for(int k=0;k<liItems.Count-1;k++){
+                    int itemValue;bool hasItemValue=MarkdownLivePreview.TryHtmlLiValue(line,liItems[k].Tag,out itemValue);
+                    var itemPara=Para(liItems[k].Body??"",size,dark,file,imageLabel);
+                    InsertFirst(itemPara,new Run("•  "){Tag="marker"});
+                    itemPara.Resources["HtmlLi"]=true;
+                    if(hasItemValue)itemPara.Resources["HtmlLiValue"]=itemValue;
+                    itemPara.Margin=new Thickness(18,2,0,4);
+                    Add(doc,itemPara,lines,start,i,"html:li");
+                }
+                var lastItem=liItems[liItems.Count-1];
+                liTag=lastItem.Tag;liInlineBody=lastItem.Body;liClosedOnLine=lastItem.Closed;isHtmlLi=true;
+                if(liClosedOnLine&&liInlineBody==null)liInlineBody="";
+            }else if(htmlListDepth>0)isHtmlLi=TryHtmlLiStart(line,out liTag,out liInlineBody,out liClosedOnLine);
+            if(isHtmlLi){
                 int liValue;bool hasLiValue=MarkdownLivePreview.TryHtmlLiValue(line,liTag,out liValue);
                 if(liClosedOnLine){
                     var liPara=Para(liInlineBody,size,dark,file,imageLabel);
@@ -386,8 +422,8 @@ public static partial class Markdown {
                     Add(doc,liPara,lines,start,i,"html:li");continue;
                 }
                 bool inHtmlList=htmlListDepth>0||blockInfo.After.HtmlDepth>0;
-                int liClose;bool liFoundEnd;
-                int liEnd=HtmlLiBodyEnd(lines,i,frontMatter,inHtmlList,ref blockState,ref stepped,checkpoint,out liClose,out liFoundEnd);
+                int liClose;bool liFoundEnd,liTrailingClose;
+                int liEnd=HtmlLiBodyEnd(lines,i,frontMatter,inHtmlList,ref blockState,ref stepped,checkpoint,out liClose,out liFoundEnd,out liTrailingClose);
                 if(liInlineBody!=null){
                     var firstPara=Para(liInlineBody,size,dark,file,imageLabel);
                     InsertFirst(firstPara,new Run("•  "){Tag="marker"});
@@ -396,7 +432,7 @@ public static partial class Markdown {
                     firstPara.Margin=new Thickness(18,2,0,4);
                     Add(doc,firstPara,lines,start,liFoundEnd?liClose:i,"html:li");
                     if(liFoundEnd&&liEnd>i+1){
-                        string liRest=String.Join("\n",lines,i+1,liEnd-i-1);
+                        string liRest=JoinLiBody(lines,i+1,liEnd,liTrailingClose);
                         FlowDocument liChild=parseCoreDepth>=MaxParseDepth?null:ParseAtLineOffset(liRest,parseLineOffset+start+1,size,family,foreground,dark,file,imageLabel);
                         if(liChild!=null)MoveBlocks(liChild,doc.Blocks);
                         else if(liRest.Length>0)Add(doc,Para(liRest,size,dark,file,imageLabel),lines,start+1,liClose,"html:li");
@@ -411,7 +447,7 @@ public static partial class Markdown {
                     Add(doc,markerOnly,lines,start,i,"html:li");
                     continue;
                 }
-                string liInner=liEnd>i+1?String.Join("\n",lines,i+1,liEnd-i-1):"";
+                string liInner=JoinLiBody(lines,i+1,liEnd,liTrailingClose);
                 FlowDocument liBlockChild=parseCoreDepth>=MaxParseDepth?null:ParseAtLineOffset(liInner,parseLineOffset+start+1,size,family,foreground,dark,file,imageLabel);
                 Paragraph firstBlockPara=liBlockChild!=null?liBlockChild.Blocks.FirstBlock as Paragraph:null;
                 bool canAttach=firstBlockPara!=null&&!firstBlockPara.Resources.Contains("HtmlLi")&&!firstBlockPara.Resources.Contains("HtmlCode");
@@ -440,12 +476,14 @@ public static partial class Markdown {
                 if(htmlTag.Closing)continue;
                 int htmlClose;int htmlEnd;
                 int htmlAlign=HtmlAlignValue(htmlTag,line);
+                string htmlTagName=htmlTag.Name;
+                int htmlHeadingLevel=htmlTagName.Length==2&&htmlTagName[0]=='h'&&htmlTagName[1]>='1'&&htmlTagName[1]<='6'?htmlTagName[1]-'0':0;
                 if(blockInfo.After.HtmlDepth<=blockInfo.Before.HtmlDepth){
-                    if(htmlAlign==0)continue;
+                    if(htmlAlign==0&&htmlHeadingLevel==0)continue;
                     htmlEnd=HtmlAlignedTagEnd(lines,i,htmlTag.Name,frontMatter,ref blockState,ref stepped,checkpoint,out htmlClose);
                     if(htmlEnd<0)continue;
                 }else{
-                    htmlEnd=HtmlBodyEnd(lines,i,frontMatter,ref blockState,ref stepped,checkpoint,out htmlClose);
+                    htmlEnd=HtmlBodyEnd(lines,i,htmlTag.Name,frontMatter,ref blockState,ref stepped,checkpoint,out htmlClose);
                 }
                 string htmlInner=String.Join("\n",lines,i+1,htmlEnd-i-1);
                 if(htmlTag.Name=="blockquote"){
@@ -462,17 +500,10 @@ public static partial class Markdown {
                 FlowDocument htmlChild;
                 try{htmlChild=ParseAtLineOffset(htmlInner,parseLineOffset+start+1,size,family,foreground,dark,file,imageLabel);}
                 finally{if(entersHtmlList)htmlListDepth--;}
-                if(htmlAlign!=0){
-                    if(htmlTag.Name=="ol")NumberHtmlItems(htmlChild,line,htmlTag);
-                    else if(htmlTag.Name=="ul")MarkHtmlListItemsOwned(htmlChild);
-                    var aligned=new Section();
-                    aligned.Resources["HtmlListContainer"]=true;
-                    MoveBlocks(htmlChild,aligned.Blocks);
-                    ApplyHtmlAlignment(aligned,htmlAlign==2?TextAlignment.Right:TextAlignment.Center);
-                    aligned.Resources["HtmlAligned"]=true;
-                    Add(doc,aligned,lines,start,htmlClose,"htmlalign");i=htmlClose;continue;
-                }
-                if(htmlTag.Name=="details"){
+                if(htmlTag.Name=="ol")NumberHtmlItems(htmlChild,line,htmlTag);
+                else if(htmlTag.Name=="ul")MarkHtmlListItemsOwned(htmlChild);
+                if(htmlHeadingLevel>0)foreach(Block headingBlock in htmlChild.Blocks){var headingPara=headingBlock as Paragraph;if(headingPara!=null)StyleHeading(headingPara,size,htmlHeadingLevel);}
+                if(htmlAlign!=0||htmlTag.Name=="details"||htmlHeadingLevel>0){
                     var group=new Section();
                     group.Resources["HtmlListContainer"]=true;
                     if(htmlSummary!=null){
@@ -483,12 +514,12 @@ public static partial class Markdown {
                         group.Blocks.Add(summaryPara);
                     }
                     MoveBlocks(htmlChild,group.Blocks);
-                    Add(doc,group,lines,start,htmlClose,"htmldetails");
-                }else{
-                    if(htmlTag.Name=="ol")NumberHtmlItems(htmlChild,line,htmlTag);
-                    else if(htmlTag.Name=="ul")MarkHtmlListItemsOwned(htmlChild);
-                    MoveBlocks(htmlChild,doc.Blocks);
-                }
+                    if(htmlAlign!=0){
+                        ApplyHtmlAlignment(group,htmlAlign==2?TextAlignment.Right:TextAlignment.Center);
+                        group.Resources["HtmlAligned"]=true;
+                    }
+                    Add(doc,group,lines,start,htmlClose,htmlAlign!=0?"htmlalign":htmlHeadingLevel>0?"htmlheading":"htmldetails");
+                }else MoveBlocks(htmlChild,doc.Blocks);
                 i=htmlClose;continue;
             }
             InlineHtml.Tag htmlOpen;
@@ -501,10 +532,9 @@ public static partial class Markdown {
                 if(MarkdownLivePreview.TryHtmlHeading(htmlOpen,out htmlHeading)){
                     int htmlLevel=htmlHeading.Level;
                     htmlParagraph=Para(htmlHeading.Body(line),size,dark,file,imageLabel);
-                    htmlParagraph.FontSize=size*HeadingScale(htmlLevel);
-                    htmlParagraph.FontWeight=FontWeights.Bold;
-                    htmlParagraph.LineHeight=Double.NaN;
-                    htmlParagraph.Margin=new Thickness(0,htmlLevel==1?8:18,0,10);
+                    StyleHeading(htmlParagraph,size,htmlLevel);
+                    int headingAlign=HtmlAlignValue(htmlOpen,line);
+                    if(headingAlign!=0){ApplyHtmlAlignment(htmlParagraph,headingAlign==2?TextAlignment.Right:TextAlignment.Center);htmlParagraph.Resources["HtmlAligned"]=true;}
                 }else if(htmlName=="dt"){
                     htmlParagraph=Para(htmlBody,size,dark,file,imageLabel);
                     htmlParagraph.FontWeight=FontWeights.Bold;
@@ -534,7 +564,14 @@ public static partial class Markdown {
                 int htmlTableClose=i+blockInfo.After.HtmlTable;
                 string htmlTableSource=HtmlTableModel.JoinSource(lines,i,htmlTableClose);
                 HtmlTableModel htmlTable=htmlTableSource!=null?HtmlTableModel.Parse(htmlTableSource):null;
-                if(htmlTable!=null){AddHtmlTable(doc,htmlTable,lines,start,htmlTableClose,size,dark);listOwners[doc.Blocks.LastBlock]=MarkdownLivePreview.OutputTableOwner(blockInfo);i=htmlTableClose;continue;}
+                if(htmlTable!=null){
+                    AddHtmlTable(doc,htmlTable,lines,start,htmlTableClose,size,dark);
+                    var owner=MarkdownLivePreview.OutputTableOwner(blockInfo);
+                    Block table=doc.Blocks.LastBlock;
+                    listOwners[table]=owner;
+                    if(htmlTable.Caption!=null&&htmlTable.Caption.Length>0)listOwners[table.PreviousBlock]=owner;
+                    i=htmlTableClose;continue;
+                }
             }
             if(MarkdownPlainText.BlankLine(line)){var blank=Para("",size,dark,file,imageLabel);int indent=line.Replace("\t","    ").Length;if(indent>0)blank.Margin=new Thickness(indent*size*.5,0,0,0);Add(doc,blank,lines,start,i,indent>0?"unlisted-indent:"+indent:"blank");if(blockInfo.After.List!=null)listOwners[blank]=blockInfo.After.List;continue;}
             if(quoteDepth==0&&MarkdownLivePreview.IsTocAt(blockInfo)){
@@ -1229,8 +1266,10 @@ public partial class MainWindow {
     }
     void GoToLinkAnchor(string file,string fragment,DiskFile.Target target){
         if(String.IsNullOrEmpty(fragment))return;
-        if(DeferExternalTabActivation){
+        if(DeferExternalTabActivation||EditorOwnsComposition()||pendingActivateTab!=null){
+            if(pendingActivateTab!=null&&!TabMatchesFile(pendingActivateTab,file,target))return;
             pendingActivateAnchorFile=file;pendingActivateAnchorFragment=fragment;pendingActivateAnchorTarget=target;
+            SchedulePendingTabActivation();
             return;
         }
         TryGoToLinkAnchor(file,fragment,target,true);
@@ -1312,6 +1351,7 @@ public static class Program {
         if(args.Length==2&&args[0]=="--edit-extras-probe"){IsSelfTest=true;return EditExtrasProbe.Run(args[1]);}
         if(args.Length==2&&args[0]=="--document-stats-probe"){IsSelfTest=true;return MainWindow.VerifyDocumentStats(args[1]);}
         if(args.Length==2&&args[0]=="--line-move-probe"){IsSelfTest=true;return MainWindow.VerifyLineMove(args[1]);}
+        if(args.Length==2&&args[0]=="--v290-probe"){IsSelfTest=true;return MainWindow.VerifyV290(args[1]);}
         if(args.Length==2&&args[0]=="--mermaid-undo-probe"){IsSelfTest=true;return MainWindow.VerifyMermaidUndo(args[1]);}
         if(args.Length==2&&args[0]=="--md2txt-probe"){IsSelfTest=true;return MainWindow.VerifyMarkdownPlainText(args[1]);}
         if(args.Length==2&&args[0]=="--commands-probe"){IsSelfTest=true;return MainWindow.VerifyMarkdownCommands(args[1]);}

@@ -201,6 +201,59 @@ static class HtmlExportProbe {
         Check("r44-01-bullet-x-link-not-task",r44BulletXLink.Contains("<li><a href=\"https://x.com\">X</a></li>")&&!r44BulletXLink.Contains("checkbox"),r44BulletXLink);
         string r44DetailsOneLine=HtmlExporter.Convert("<details><summary>제목</summary>\n\n내용\n</details>","","");
         Has("r44-03-details-summary-same-line",r44DetailsOneLine,"<details><summary>제목</summary>","<p>내용</p>","</details>");
+        string r56Li=Norm(HtmlExporter.Convert("<ul>\n<li>one\n<li>two\n</ul>","",""));
+        Has("r56-html-omitted-li-close",r56Li,"<ul>\n<li>one\n</li>\n<li>two\n</li>\n</ul>");
+        string r56Ol=Norm(HtmlExporter.Convert("<ol reversed start=\"5\">\n<li value=\"3\">three\n<li>two\n</ol>","",""));
+        Has("r56-html-omitted-li-ol-attributes",r56Ol,"<ol reversed start=\"5\">\n<li value=\"3\">three\n</li>\n<li>two\n</li>\n</ol>");
+        string r56Nested=Norm(HtmlExporter.Convert("<ul>\n<li>outer\n<ul>\n<li>inner\n</ul>\n<li>next\n</ul>","",""));
+        Has("r56-html-omitted-li-nested",r56Nested,"<li>outer\n<ul>\n<li>inner\n</li>\n</ul>\n</li>\n<li>next\n</li>\n</ul>");
+        string w290LongUl=Norm(HtmlExporter.Convert("<ul>\n"+String.Concat(System.Linq.Enumerable.Repeat("<li>x\n",MarkdownLivePreview.HtmlLineLimit+50))+"</ul>\nafter","",""));
+        Check("w290-html-long-ul",Count(w290LongUl,"<li>")==MarkdownLivePreview.HtmlLineLimit+50&&Count(w290LongUl,"</li>")==MarkdownLivePreview.HtmlLineLimit+50&&w290LongUl.Contains("</li>\n</ul>\n<p>after</p>"),w290LongUl.Length>400?w290LongUl.Substring(w290LongUl.Length-400):w290LongUl);
+        string w290LongOl=Norm(HtmlExporter.Convert("<ol>\n"+String.Concat(System.Linq.Enumerable.Repeat("<li>x\n",MarkdownLivePreview.HtmlLineLimit+50))+"</ol>","",""));
+        Check("w290-html-long-ol",Count(w290LongOl,"</li>")==MarkdownLivePreview.HtmlLineLimit+50&&w290LongOl.Contains("</li>\n</ol>"),w290LongOl.Length>400?w290LongOl.Substring(w290LongOl.Length-400):w290LongOl);
+        Has("w290-html-div-closes-list",Norm(HtmlExporter.Convert("<div>\n<ul>\n<li>a\n</div>\nafter","","")),"<li>a\n</li>\n</ul>\n</div>");
+        string w290Adjacent=Norm(HtmlExporter.Convert("<ul>\n<li>one</li><li>two</li><!-- c -->\n</ul>","",""));
+        Has("w290-html-adjacent-li",w290Adjacent,"<li>one</li>\n<li>two</li>\n</ul>");
+        Lacks("w290-html-adjacent-li-no-literal",w290Adjacent,"&lt;/li&gt;","&lt;li&gt;");
+        string w290MultiLi=Norm(HtmlExporter.Convert("<ul>\n<li>First\n second</li>\n<li>Next</li>\n</ul>","",""));
+        Has("w290-html-multiline-li",w290MultiLi,"second</p>\n</li>\n<li>Next</li>\n</ul>");
+        Lacks("w290-html-multiline-li-no-literal",w290MultiLi,"&lt;/li&gt;");
+        string w290Heading=Norm(HtmlExporter.Convert("[TOC]\n\n<h1 align=\"center\">\nTitle\n</h1>","",""));
+        Has("w290-html-multiline-heading",w290Heading,"<h1 id=\"title\" align=\"center\">Title</h1>","<a href=\"#title\">Title</a>","<title>Title</title>");
+        Lacks("w290-html-multiline-heading-no-p",w290Heading,"<p>Title</p>");
+        Has("w290-quote-then-details",Norm(HtmlExporter.Convert("> quote\n<details>\n<summary>S</summary>\n\nbody\n</details>","","")),"</blockquote>\n<details>");
+        Has("w290-quote-then-h1",Norm(HtmlExporter.Convert("> quote\n<h1>T</h1>","","")),"</blockquote>\n<h1");
+        string w290Table=Norm(HtmlExporter.Convert("| a | b |\n| --- | --- |\n| <code>x | <b>b</b> |","",""));
+        Has("w290-table-cell-html-isolated",w290Table,"<b>b</b>");
+        string w290Math=Norm(HtmlExporter.Convert("<b>$x<i + 1$ and $j>0$</b>","",""));
+        Check("w290-inline-math-hides-tags",w290Math.Contains("<b>")&&w290Math.Contains("</b>")&&!w290Math.Contains("<i>"),w290Math);
+        string w290Txt=MarkdownPlainText.Convert("<ul>\n<li>First item\ncontinued</li>\n<li>one</li><li>two</li>\n</ul>");
+        Check("w290-txt-unclosed-li",!w290Txt.Contains("<li")&&!w290Txt.Contains("</li>")&&w290Txt.Contains("First item\ncontinued\none\ntwo"),w290Txt);
+        string w290LiHeading=Norm(HtmlExporter.Convert("<ul>\n<li>\n## Setup</li>\n</ul>","",""));
+        Check("w290-li-heading-close",w290LiHeading.Contains("<h2 id=\"setup\">Setup</h2>")&&!w290LiHeading.Contains("&lt;/li&gt;"),w290LiHeading);
+        string w290TxtLiHeading=MarkdownPlainText.Convert("<ul>\n<li>\n## Setup</li>\n</ul>");
+        Check("w290-txt-li-heading-close",w290TxtLiHeading.Trim()=="Setup"&&!w290TxtLiHeading.Contains("</li>"),w290TxtLiHeading);
+        string w290QuoteLiSrc="<ul>\n<li>\n> First\n> Second</li>\n</ul>";
+        string w290QuoteLiHtml=Norm(HtmlExporter.Convert(w290QuoteLiSrc,"",""));
+        string w290QuoteLiTxt=MarkdownPlainText.Convert(w290QuoteLiSrc);
+        Check("w290-html-txt-li-multiline-quote-close",
+            w290QuoteLiHtml.Contains("<blockquote>")&&w290QuoteLiHtml.Contains("Second")&&!w290QuoteLiHtml.Contains("&lt;/li&gt;")&&
+            w290QuoteLiTxt.Contains("First")&&w290QuoteLiTxt.Contains("Second")&&!w290QuoteLiTxt.Contains("</li>"),
+            "html=["+w290QuoteLiHtml+"] txt=["+w290QuoteLiTxt+"]");
+        string w290QuoteCodeSrc="<ul>\n<li>\n> ```html\n> <li>Example</li>\n> ```\n</li>\n</ul>";
+        string w290QuoteCodeHtml=Norm(HtmlExporter.Convert(w290QuoteCodeSrc,"",""));
+        string w290QuoteCodeTxt=MarkdownPlainText.Convert(w290QuoteCodeSrc);
+        Check("w290-html-txt-li-quoted-code-keeps-li",
+            w290QuoteCodeHtml.Contains("&lt;li&gt;Example&lt;/li&gt;")&&w290QuoteCodeTxt.Contains("<li>Example</li>"),
+            "html=["+w290QuoteCodeHtml+"] txt=["+w290QuoteCodeTxt+"]");
+        string w290DetList=Norm(HtmlExporter.Convert("<details><summary>Items</summary>\n<ul>\n<li>One\n<li>Two\n</details>","",""));
+        Check("w290-details-summary-closes-list",w290DetList.Contains("</ul>\n</details>")&&!w290DetList.EndsWith("</li>\n",StringComparison.Ordinal),w290DetList);
+        var w290Unicode=new ICSharpCode.AvalonEdit.Document.TextDocument("a\u2028![p](x.png)");
+        var w290UnicodeImages=MarkdownLivePreview.ImageSpans(w290Unicode);
+        Check("w290-unicode-line-separator-image",w290UnicodeImages.Count==1,"count="+w290UnicodeImages.Count);
+        string w290LongLine=new String('a',MarkdownLivePreview.ParseLimit+10)+" ![p](x.png)";
+        var w290LongImages=MarkdownLivePreview.ImageSpans(new ICSharpCode.AvalonEdit.Document.TextDocument(w290LongLine),w290LongLine);
+        Check("w290-long-line-image-span",w290LongImages.Count==1,"count="+w290LongImages.Count);
         Has("r6-list-carries-over-table",HtmlExporter.Convert("1. a\n| h |\n| --- |\n1. b","",""),"</table></div>\n<ol start=\"2\">\n<li>b</li>");
         Has("r6-list-gap-before-table-resets",HtmlExporter.Convert("1. a\n\n| h |\n| --- |\n1. b","",""),"</table></div>\n<ol>\n<li>b</li>");
         string looseOrdered=Norm(HtmlExporter.Convert("1. 첫째\n2. 둘째\n\n9. 셋째","",""));

@@ -150,6 +150,7 @@ internal static class InputFormatProbeRunner {
             // The picker polling and save-dialog ownership checks do not use the removed rich
             // surface; the source-only window still runs their product paths.
             VerifyPickerTimer(window,check);VerifySaveDialog(window,check);
+            VerifyDirectClosers(window,check);
             FieldSet(window,"saved",Property<string>(window,"text"));FieldSet(window,"savedTextMode",Property<bool>(window,"PlainText"));window.Close();window=null;
         }catch(Exception ex){check("exception",false,ex.ToString());}
         finally{if(window!=null){FieldSet(window,"imeComposing",false);FieldSet(window,"saved",Property<string>(window,"text"));FieldSet(window,"savedTextMode",Property<bool>(window,"PlainText"));window.Close();}ProbeDefaults.Live=old;}
@@ -546,8 +547,8 @@ internal static class InputFormatProbeRunner {
         check("bug C toggles keep the line balanced and rendered",
             colored&&afterBold&&afterItalic&&bugC.IndexOf("****",StringComparison.Ordinal)<0&&EvenStars(bugC)&&EvenTildes(bugC),
             "colored="+colored+", after B="+afterBold+", after I="+afterItalic+", visible=["+Visible(window)+"], text=["+bugC+"]");
-        // A selection inside inline code never takes a marker between the backticks: the emphasis
-        // takes the whole run, and the pen toggles the run itself.
+        // A selection inside inline code never takes emphasis markers between the backticks:
+        // emphasis wraps the whole run, while code toggles only the selected part and round-trips.
         Reset(window,"`{행, 원문, ...}`");
         editor.Select(2,1);Pump();
         Click(window,"boldButton");
@@ -560,9 +561,12 @@ internal static class InputFormatProbeRunner {
         editor.Select(2,1);Pump();
         Click(window,"codeButton");
         string penInCode=editor.Document.Text;
+        bool penDrawn=NoVisibleMarker(window,"{행, 원문, ...}");
+        Click(window,"codeButton");
+        string penRestored=editor.Document.Text;
         check("a selection inside inline code keeps its backticks whole",
-            insideWhole&&penInCode=="{행, 원문, ...}"&&penInCode.IndexOf('`')<0,
-            "bold=["+aroundCode+"] strike=["+strikeCode+"] pen=["+penInCode+"]");
+            insideWhole&&penInCode=="`{`행`, 원문, ...}`"&&penDrawn&&penRestored=="`{행, 원문, ...}`",
+            "bold=["+aroundCode+"] strike=["+strikeCode+"] pen=["+penInCode+"] drawn="+penDrawn+" restored=["+penRestored+"]");
         // The user's 14:26 video: a drag from the line start takes the hidden "**[" too, and the
         // pen turned the whole bold link into raw code. The label takes the code inside the link,
         // the line still draws as text, and a second press restores the source.
@@ -2091,6 +2095,46 @@ internal static class InputFormatProbeRunner {
         window.SetText(text);Pump();window.Activate();
         var editor=Field<SourceEditor>(window,"source");editor.Select(editor.Document.TextLength,0);editor.Focus();Keyboard.Focus(editor.TextArea);
         Pump();
+    }
+    static void VerifyDirectClosers(MainWindow window,Action<string,bool,string> check){
+        var editor=Field<SourceEditor>(window,"source");
+        foreach(bool live in new[]{false,true}){
+            Call(window,"SetLiveMode",live);Pump();
+            string mode=live?"live ":"basic ";
+            foreach(string source in new[]{"`code`","``a`b``","`````a`````","**a**","__a__","*a*","_a_","~~a~~","==a==",
+                "<ins>a</ins>","<u>a</u>","<span style=\"color:red\">a</span>","<sup>a</sup>","<sub>a</sub>",
+                "<b>a</b>","<strong>a</strong>","<i>a</i>","<em>a</em>","<s>a</s>","<del>a</del>","<mark>a</mark>"}){
+                Reset(window,"seed ");
+                foreach(char ch in source)Type(window,ch.ToString());
+                Type(window," ");Type(window,"x");
+                check(mode+"typed closer "+source,editor.Document.Text=="seed "+source+" x",editor.Document.Text);
+            }
+            Reset(window,"seed ");Click(window,"codeButton");Type(window,"a");Type(window," ");Type(window,"b");
+            bool extended=editor.Document.Text=="seed `a b`"&&FormatLit(window,"codeButton");
+            Click(window,"codeButton");Type(window,"c");
+            check(mode+"armed code extends then exits",extended&&editor.Document.Text=="seed `a b`c",editor.Document.Text);
+            foreach(bool code in new[]{false,true}){
+                string open=code?"**`":"<em>*",outer=code?"**":"</em>",close=code?"`":"*";
+                Reset(window,open+"a"+outer);editor.Select(open.Length+1,0);Pump();
+                Type(window,close);
+                bool active=FormatLit(window,code?"boldButton":"italicButton");
+                Type(window,"x");
+                check(mode+"nested direct "+close,active&&editor.Document.Text==open+"a"+close+"x"+outer,editor.Document.Text);
+            }
+            Reset(window,"<ins>**a</ins>");editor.Select(8,0);Pump();Type(window,"*");Type(window,"*");
+            check(mode+"nested promotion",editor.Document.Text=="<ins>**a**</ins>",editor.Document.Text);
+            Reset(window,"seed ***a**");Type(window,"*");Type(window," ");Type(window,"x");
+            check(mode+"triple promotion",editor.Document.Text=="seed ***a*** x",editor.Document.Text);
+            Reset(window,"seed `a");
+            int placed;bool committed=editor.TryInsertCommittedText(editor.CaretIndex,"`",out placed);
+            Pump();Type(window," ");Type(window,"x");
+            check(mode+"IME commit closes code",committed&&placed==8&&editor.Document.Text=="seed `a` x",editor.Document.Text);
+            Reset(window,"seed ");Type(window,"**`a`**");Click(window,"codeButton");
+            bool resumed=FormatLit(window,"codeButton");
+            Click(window,"codeButton");
+            bool ended=!FormatLit(window,"codeButton");Type(window,"x");
+            check(mode+"resumed code toggles off",resumed&&ended&&editor.Document.Text=="seed **`a`**x",editor.Document.Text);
+        }
     }
     static void Type(MainWindow window,string value){
         Field<SourceEditor>(window,"source").TextArea.PerformTextInput(value);

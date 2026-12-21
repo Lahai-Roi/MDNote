@@ -2,6 +2,7 @@
 namespace MDNote {public partial class MainWindow {
 CancellationTokenSource parallelSearchCancellation;TextDocument parallelSearchDocument;ITextSourceVersion parallelSearchVersion;string parallelSearchQuery;StringComparison parallelSearchComparison;SearchProjectionKey parallelSearchKey;SearchMap parallelSearchMap;List<int> parallelSearchMatches;int pendingSearchDirection;bool pendingSearchStrictAfter;TextAnchor pendingSearchAnchor;TextDocument pendingSearchAnchorDocument;bool pendingSearchAfterCaption;int pendingSearchAfterVis=-1;bool searchWindowClosed;
 const int ParallelSearchThreshold=32*1024;
+bool pendingSearchRecordNavHistory;
 bool LargeSourceSearch {get{
     if(!CodeMode||source==null||source.Document==null)return false;
     int start,end;
@@ -112,12 +113,14 @@ bool RefreshParallelSearch(bool retryTimeout=false){
     var key=CurrentSearchProjectionKey();
     bool sameRefOnly=ParallelSearchReferenceGenerationChanged(key);
     int direction=sameRefOnly?pendingSearchDirection:0;
+    bool recordNavHistory=direction!=0&&pendingSearchRecordNavHistory;
     bool strictAfter=sameRefOnly&&pendingSearchStrictAfter;
     TextAnchor anchor=sameRefOnly?pendingSearchAnchor:null;
     TextDocument anchorDocument=sameRefOnly?pendingSearchAnchorDocument:null;
     bool afterCaption=sameRefOnly&&pendingSearchAfterCaption;
     CancelParallelSearch();
     pendingSearchDirection=direction;
+    pendingSearchRecordNavHistory=recordNavHistory;
     pendingSearchStrictAfter=strictAfter;
     pendingSearchAnchor=anchor;
     pendingSearchAnchorDocument=anchorDocument;
@@ -132,7 +135,7 @@ bool CanPublishParallelSearch(CancellationTokenSource request){return !searchWin
 void PublishParallelSearch(SearchMap map,List<int> matches){
     parallelSearchMap=map;parallelSearchMatches=matches;
     ApplySearchDisplay(map,matches,Current(map,matches));
-    int direction=pendingSearchDirection;bool strictAfter=pendingSearchStrictAfter;TextAnchor anchor=pendingSearchAnchor;TextDocument anchorDocument=pendingSearchAnchorDocument;bool afterCaption=pendingSearchAfterCaption;int afterVis=pendingSearchAfterVis;pendingSearchDirection=0;pendingSearchStrictAfter=false;pendingSearchAnchor=null;pendingSearchAnchorDocument=null;pendingSearchAfterCaption=false;pendingSearchAfterVis=-1;if(direction!=0&&!map.TimedOut)FindNextStep(direction<0,strictAfter,anchor,anchorDocument,afterCaption,afterVis,parallelSearchKey);
+    int direction=pendingSearchDirection;bool strictAfter=pendingSearchStrictAfter;TextAnchor anchor=pendingSearchAnchor;TextDocument anchorDocument=pendingSearchAnchorDocument;bool afterCaption=pendingSearchAfterCaption;int afterVis=pendingSearchAfterVis;bool recordNavHistory=pendingSearchRecordNavHistory;pendingSearchDirection=0;pendingSearchRecordNavHistory=false;pendingSearchStrictAfter=false;pendingSearchAnchor=null;pendingSearchAnchorDocument=null;pendingSearchAfterCaption=false;pendingSearchAfterVis=-1;if(direction!=0&&!map.TimedOut)FindNextStep(direction<0,strictAfter,anchor,anchorDocument,afterCaption,afterVis,parallelSearchKey,recordNavHistory);
 }
 void StartLargeSearch(CancellationTokenSource cancellation,ITextSource snapshot,SearchProjectionKey key,string needle,StringComparison comparison){
     var previous=SynchronizationContext.Current;

@@ -30,9 +30,13 @@ static class MermaidOutput {
     internal static Action<string> DiagStyleDropped;
 #endif
     static readonly object Sync = MermaidRender.Sync;
-    static int documentDepth, documentSpent;
-    internal static void BeginDocument() { lock (Sync) { if (documentDepth++ == 0) documentSpent = 0; } }
-    internal static void EndDocument() { lock (Sync) { if (documentDepth > 0) documentDepth--; } }
+    [ThreadStatic] static int documentDepth;
+    [ThreadStatic] static int documentSpent;
+    internal struct DocumentScope { internal int Depth, Spent; }
+    internal static DocumentScope SuspendDocument() { var s = new DocumentScope { Depth = documentDepth, Spent = documentSpent }; documentDepth = 0; documentSpent = 0; return s; }
+    internal static void ResumeDocument(DocumentScope scope) { documentDepth = scope.Depth; documentSpent = scope.Spent; }
+    internal static void BeginDocument() { if (documentDepth++ == 0) documentSpent = 0; }
+    internal static void EndDocument() { if (documentDepth > 0) documentDepth--; }
     internal static void ClearCache() { MermaidRender.ClearOutput(); }
     internal static readonly IdleEviction Idle = new IdleEviction(ClearCache, 600);
 
@@ -40,10 +44,9 @@ static class MermaidOutput {
         width = 0;
         height = 0;
         try {
+            if (!MermaidRender.WithinSourceLimits(source) || string.IsNullOrWhiteSpace(source)) return null;
             Idle.Touch();
             if (MermaidEngine.Unavailable) return null;
-            if (string.IsNullOrWhiteSpace(source)) return null;
-            if (source.Length > MermaidEngine.MaxSourceChars) return null;
             if (!SvgToWpf.IsFinitePositive(fontSize) || fontSize < 4) fontSize = 16;
             string family = string.IsNullOrEmpty(fontFamily) ? "Segoe UI" : fontFamily;
             source = MermaidRender.FenceSource(source);
@@ -105,7 +108,7 @@ static class MermaidOutput {
                 else if (scoped) System.Threading.Interlocked.Increment(ref DiagBudgetSkips);
 #endif
             } finally {
-                if (scoped) lock (Sync) { documentSpent += Math.Max(0, unchecked(Environment.TickCount - started)); }
+                if (scoped) documentSpent += Math.Max(0, unchecked(Environment.TickCount - started));
                 if (owner) MermaidRender.Complete(flight, result, false);
             }
             if (result == null || result.Error != null) return null;

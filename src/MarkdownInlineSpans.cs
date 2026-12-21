@@ -120,7 +120,7 @@ internal static class MarkdownInlineSpans {
             Replacement open = info.Replacements[openIndex];
             Replacement close = info.Replacements[closeIndex];
             if (open.Kind != ReplacementKind.Hidden || close.Kind != ReplacementKind.Hidden) continue;
-            if (open.Length <= 0 || close.Length <= 0 || open.Length > 4 || open.Length != close.Length) continue;
+            if (open.Start < 0 || open.Start >= text.Length || open.Length <= 0 || open.Length != close.Length || (open.Length > 4 && text[open.Start] != '`')) continue;
             if (open.Start >= 0 && open.Start < text.Length && text[open.Start] == '<') continue;
             if (!seen.Add(open.Start)) continue;
             SpanKind kind = open.Start >= 0 && open.Start < text.Length && text[open.Start] == '`'
@@ -1363,6 +1363,37 @@ internal static class MarkdownInlineSpans {
         return index;
     }
 
+    internal static bool IsDelimiterPromotion(List<Span> spans, string text, int at, string inserted, bool table, out List<Span> promoted) {
+        promoted = null;
+        if (String.IsNullOrEmpty(inserted) || text == null || at < 0 || at > text.Length) return false;
+        char ch = inserted[0];
+        if (ch != '*' && ch != '_') return false;
+        for (int i = 1; i < inserted.Length; i++) if (inserted[i] != ch) return false;
+        Dictionary<int, InlineToken> index = null;
+        foreach (Span span in spans) {
+            if (!IsDelimiter(span) || span.OpenText[0] != ch || span.CloseStart + span.CloseLen != at) continue;
+            int first = span.OpenStart - inserted.Length, body = span.OpenStart + span.OpenLen;
+            if (first < 0) continue;
+            int p = first;
+            while (p < span.OpenStart && text[p] == ch) p++;
+            if (p != span.OpenStart) continue;
+            if (index == null) index = EmphasisIndex(MarkdownLivePreview.RawInlineTokens(text.Insert(at, inserted), table));
+            int last = at + inserted.Length;
+            // A triple run can consist of nested strong/emphasis tokens around the same body.
+            int left = first, right = last;
+            while (left < body) {
+                InlineToken token;
+                if (!index.TryGetValue(left, out token) || token.Start != left || token.End != right ||
+                    token.BodyStart <= left || token.BodyStart > body || token.BodyEnd < span.CloseStart) break;
+                left = token.BodyStart; right = token.BodyEnd;
+            }
+            if (left != body || right != span.CloseStart) continue;
+            if (promoted == null) promoted = new List<Span>();
+            promoted.Add(span);
+        }
+        return promoted != null;
+    }
+
     static bool JoinsLiteral(string text, Dictionary<int, InlineToken> index, int at, int length, int left, int right) {
         int end = at + length;
         return (at == right && at > 0 && text[at - 1] == text[at] && !index.ContainsKey(at - 1)) ||
@@ -1443,12 +1474,15 @@ internal static class MarkdownInlineSpans {
         return false;
     }
 
-    static Dictionary<int, SourceEdit> DelimiterRepairs(List<Span> retained, string text, bool table, int left, int right, List<InlineToken> tokens = null) {
+    static Dictionary<int, SourceEdit> DelimiterRepairs(List<Span> retained, string text, bool table, int left, int right, List<InlineToken> tokens = null, bool allowPromotion = false, string original = null, string inserted = null) {
         if (retained.Count == 0) return new Dictionary<int, SourceEdit>();
         var rawTokens = tokens ?? MarkdownLivePreview.RawInlineTokens(text, table);
         var opaque = OpaqueMask(rawTokens, text.Length);
         var baseIndex = EmphasisIndex(rawTokens);
         var excluded = new bool[retained.Count];
+        List<Span> promoted;
+        if (allowPromotion && IsDelimiterPromotion(retained, original, left, inserted, table, out promoted))
+            foreach (Span span in promoted) excluded[retained.IndexOf(span)] = true;
         var escaped = new bool[retained.Count];
         bool anyEscaped = false;
         for (int i = 0; i < retained.Count; i++) {
@@ -1579,7 +1613,7 @@ internal static class MarkdownInlineSpans {
         return built.ToString();
     }
 
-    static Dictionary<int, SourceEdit> EditRepairs(List<Span> spans, string text, int start, int end, string inserted, bool table, out string edited) {
+    static Dictionary<int, SourceEdit> EditRepairs(List<Span> spans, string text, int start, int end, string inserted, bool table, out string edited, bool allowPromotion = false) {
         edited = text;
         if (text == null || start < 0 || end < start || end > text.Length) return new Dictionary<int, SourceEdit>();
         int shift = inserted.Length - (end - start);
@@ -1588,12 +1622,12 @@ internal static class MarkdownInlineSpans {
             return at < start ? at : at + shift;
         });
         if (retained.Count > 0) edited = text.Substring(0, start) + inserted + text.Substring(end);
-        return DelimiterRepairs(retained, edited, table, start, start + inserted.Length);
+        return DelimiterRepairs(retained, edited, table, start, start + inserted.Length, allowPromotion: allowPromotion, original: text, inserted: inserted);
     }
 
-    internal static CommandResult PlanDelimiterEdit(List<Span> spans, string text, int start, int end, string inserted, bool table) {
+    internal static CommandResult PlanDelimiterEdit(List<Span> spans, string text, int start, int end, string inserted, bool table, bool allowPromotion = false) {
         string edited;
-        var fixes = EditRepairs(spans, text, start, end, inserted, table, out edited);
+        var fixes = EditRepairs(spans, text, start, end, inserted, table, out edited, allowPromotion);
         if (fixes.Count == 0) return null;
         int caret = start + inserted.Length;
         string updated = ApplyDelimiterRepairs(edited, fixes, ref caret);
@@ -1817,32 +1851,40 @@ internal static class InlineHtml {
         summary = pair;
         return true;
     }
-    internal static Dictionary<int, Tag> Parse(string text) {
+    internal static Dictionary<int, Tag> Parse(string text, int[] nextPipe = null) {
         var result = new Dictionary<int, Tag>();
         if (string.IsNullOrEmpty(text) || text.IndexOf('<') < 0) return result;
         var stack = new List<Tag>(); int budget = text.Length * 4;
         for (int p = 0; p < text.Length;) {
             char c = text[p];
             if (c == '\r' || c == '\n') { stack.Clear(); p++; continue; }
+            int cellEnd = nextPipe != null ? nextPipe[p] : text.Length;
+            if (nextPipe != null && cellEnd == p) { stack.Clear(); p++; continue; }
             bool raw = stack.Count > 0 && RawBody(stack[stack.Count - 1].Name);
             if (!raw && c == '\\') { p += Math.Min(2, text.Length - p); continue; }
             if (!raw && c == '`') {
                 int run = 1; while (p + run < text.Length && text[p + run] == '`') run++;
-                int close = MarkdownPlainText.CodeClose(text, p + run, run, ref budget);
-                if (close >= 0) { p = close + run; continue; }
+                int close = MarkdownPlainText.CodeClose(text, p + run, run, ref budget, cellEnd);
+                if (close >= 0 && close + run <= cellEnd) { p = close + run; continue; }
                 p += run; continue;
+            }
+            if (!raw && c == '$') {
+                if (p + 1 < text.Length && text[p + 1] == '$') { p += 2; continue; }
+                int mathClose = MathRender.InlineEnd(text, p, ref budget);
+                if (mathClose > p + 1 && mathClose < cellEnd) { p = mathClose + 1; continue; }
+                p++; continue;
             }
             if (!raw && c == ']' && p + 1 < text.Length && text[p + 1] == '(') {
                 int end = MarkdownPlainText.TargetEnd(text, p + 2);
-                if (end >= 0) { p = end + 1; continue; }
+                if (end >= 0 && end < cellEnd) { p = end + 1; continue; }
             }
             if (c != '<') { p++; continue; }
             if (!raw) {
                 int comment = MarkdownPlainText.CommentEnd(text, p);
-                if (comment > p) { p = comment; continue; }
+                if (comment > p && comment <= cellEnd) { p = comment; continue; }
             }
             Tag tag = Read(text, p);
-            if (tag == null) { p++; continue; }
+            if (tag == null || tag.End > cellEnd) { p++; continue; }
             if (raw && (!tag.Closing || tag.Name != stack[stack.Count - 1].Name)) { p++; continue; }
             p = tag.End;
             if (tag.Void) { if (!tag.Closing) result[tag.Start] = tag; continue; }

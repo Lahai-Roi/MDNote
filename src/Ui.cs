@@ -188,6 +188,18 @@ internal static class Ui {
     // WPF cannot share formatted runs with mutable brushes, causing whole-paragraph reformatting.
     internal static SolidColorBrush Brush(string hex) {var brush=(SolidColorBrush)new BrushConverter().ConvertFromString(hex);brush.Freeze();return brush;}
     internal static SolidColorBrush OutlineCurrentBrush(bool dark){return Brush(dark?"#2F4868":"#D6E6FF");}
+    internal static void ApplyDiffBrushes(ResourceDictionary resources,bool dark){
+        resources["DiffAddBg"]=Brush(dark?"#274730":"#E6F7EC");
+        resources["DiffDelBg"]=Brush(dark?"#55302E":"#FDECEC");
+        resources["DiffAddWordBg"]=Brush(dark?"#2E6A3D":"#BCEAC9");
+        resources["DiffDelWordBg"]=Brush(dark?"#853A36":"#F7C0C0");
+        resources["DiffPadBg"]=Brush(dark?"#34373C":"#ECEEF1");
+        resources["DiffFoldBg"]=Brush(dark?"#383838":"#ECEEF1");
+        resources["DiffMarkAdd"]=Brush(dark?"#46A758":"#9AD8AC");
+        resources["DiffMarkDel"]=Brush(dark?"#E5534B":"#EAA3A3");
+        resources["DiffStatAdd"]=Brush(dark?"#7CE38B":"#2B6E43");
+        resources["DiffStatDel"]=Brush(dark?"#FF817A":"#B53D3D");
+    }
     internal static FrameworkElement HistoryIcon(bool redo){var canvas=new Canvas {Width=20,Height=20};var path=new Path {Data=Geometry.Parse("M6 5 L2.5 8.5 L6 12 M3 8.5 H11 Q17 8.5 17 14 V16"),StrokeThickness=1.8,StrokeLineJoin=PenLineJoin.Round,StrokeStartLineCap=PenLineCap.Round,StrokeEndLineCap=PenLineCap.Round};path.SetBinding(Shape.StrokeProperty,new Binding("Foreground"){RelativeSource=new RelativeSource(RelativeSourceMode.FindAncestor,typeof(Button),1)});canvas.Children.Add(path);if(redo){canvas.RenderTransform=new ScaleTransform(-1,1);canvas.RenderTransformOrigin=new Point(.5,.5);}return new Viewbox {Width=20,Height=20,Child=canvas};}
     internal const string GridTag="G20";
     internal const double LabelSize=13;

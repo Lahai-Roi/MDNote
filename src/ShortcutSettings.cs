@@ -110,6 +110,7 @@ namespace MDNote {public partial class MainWindow {
             case "file.openEncoding":OpenWithEncoding();break;
             case "file.save":SaveFromUi(false);break;
             case "file.saveAs":SaveFromUi(true);break;
+            case "file.compare":ShowDocumentDiff();break;
             case "file.print":Print();break;
             case "edit.toggleEdit":Toggle();break;
             case "edit.undo":RestoreEditorHistory(false);break;
@@ -120,6 +121,8 @@ namespace MDNote {public partial class MainWindow {
             case "edit.find":ToggleSearch(false);break;
             case "edit.replace":ToggleSearch(true);break;
             case "edit.goToLine":ShowGoToLine();break;
+            case "edit.navigateBack":return NavigateBack();
+            case "edit.navigateForward":return NavigateForward();
             case "edit.moveLineUp":RunLineMove(false,true);break;
             case "edit.moveLineDown":RunLineMove(false,false);break;
             case "edit.duplicateLineUp":RunLineMove(true,true);break;
@@ -129,6 +132,9 @@ namespace MDNote {public partial class MainWindow {
             case "view.wordWrap":SetWrap(!wordWrap);SavePreferences();break;
             case "view.headingMarks":ToggleHeadingMarksFromHeader();break;
             case "view.outline":SetOutlinePanel(outline.Visibility!=Visibility.Visible);break;
+            case "view.toggleHeadingFold":ToggleCurrentHeadingFold();break;
+            case "view.foldAllHeadings":FoldAllDocumentHeadings();break;
+            case "view.unfoldAllHeadings":UnfoldAllDocumentHeadings();break;
             case "view.sidebarSearch":OpenSidebarSearch();break;
             case "view.zoomIn":Zoom(2);break;
             case "view.zoomOut":Zoom(-2);break;

@@ -42,6 +42,11 @@ internal sealed class HtmlTableModel {
     internal HtmlTableLayout.Measurements Intrinsic;
     internal DocumentLine Opener;
 
+    internal static int ClampRowSpan(int rawSpan, int rowIndex, int groupEnd, int maxSpan) {
+        int remaining = Math.Max(1, Math.Min(maxSpan, groupEnd - rowIndex));
+        return rawSpan == 0 ? remaining : Math.Min(rawSpan, remaining);
+    }
+
     internal static bool IsTableOpener(string text) {
         if (text == null || text.Length < 6) return false;
         int p = 0;
@@ -544,6 +549,7 @@ internal sealed class HtmlTableModel {
         internal int CloseTagOffset = -1;
         internal int CloseTagEnd = -1;
         internal bool ClosedByCaption;
+        internal int Group;
     }
 
     struct InlineFrame {
@@ -576,6 +582,7 @@ internal sealed class HtmlTableModel {
         readonly bool recordMap;
         readonly int baseOffset;
         bool inTable, tableClosed, inThead, inCaption, hasCaption;
+        int rowGroup;
         readonly List<RawRow> rows = new List<RawRow>();
         readonly List<HtmlTableCell> rowCells = new List<HtmlTableCell>();
         readonly List<HtmlTableRun> captionRuns = new List<HtmlTableRun>();
@@ -622,23 +629,6 @@ internal sealed class HtmlTableModel {
 
         public bool ShouldConsumeIgnoredSubtrees() { return inTable; }
         public bool OnText(int start, int end) { HandleTextSegment(start, end); return true; }
-        static int FindEntitySemicolon(string s, int ampPos, int limitEnd) {
-            int p = ampPos + 1;
-            if (p >= limitEnd) return -1;
-            if (s[p] == '#') {
-                p++;
-                if (p < limitEnd && (s[p] == 'x' || s[p] == 'X')) p++;
-            }
-            int limit = Math.Min(limitEnd, ampPos + 64);
-            while (p < limit) {
-                char c = s[p];
-                if (c == ';') return p;
-                if (!IsAsciiLetterOrDigit(c)) return -1;
-                p++;
-            }
-            return -1;
-        }
-
         static string Entity(string s, int amp, int semi) {
             int length = semi - amp;
             if (length == 3 && s[amp + 2] == 't') {
@@ -660,7 +650,7 @@ internal sealed class HtmlTableModel {
             int at = 0;
             for (int p = 0; p < s.Length; p++) {
                 if (s[p] != '&') continue;
-                int semi = FindEntitySemicolon(s, p, s.Length);
+                int semi = MarkdownPlainText.FindEntityEnd(s, p, s.Length);
                 if (semi <= p + 1) continue;
                 string decoded = Entity(s, p, semi);
                 if (decoded == null) continue;
@@ -689,7 +679,7 @@ internal sealed class HtmlTableModel {
                 int start = p++;
                 string decoded;
                 if (ch == '&') {
-                    int semi = FindEntitySemicolon(src, start, segEnd);
+                    int semi = MarkdownPlainText.FindEntityEnd(src, start, segEnd);
                     if (semi <= start + 1) continue;
                     decoded = Entity(src, start, semi);
                     if (string.IsNullOrEmpty(decoded)) continue;
@@ -758,7 +748,7 @@ internal sealed class HtmlTableModel {
                     if (currentCell != null) CloseCell(tagStart, tagEnd);
                     if (closing) return true;
                     if (currentRow == null) {
-                        currentRow = new RawRow { InHead = inThead };
+                        currentRow = new RawRow { InHead = inThead, Group = rowGroup };
                         rows.Add(currentRow);
                     }
                     OpenCell(tag, tagStart, tagEnd);
@@ -768,7 +758,7 @@ internal sealed class HtmlTableModel {
                 if (tag[1] == 'r') {
                     CloseRow(tagStart, tagEnd);
                     if (!closing) {
-                        currentRow = new RawRow { InHead = inThead };
+                        currentRow = new RawRow { InHead = inThead, Group = rowGroup };
                         if (tagEnd > tagStart + 4) currentRow.Align = ReadAttributes(tag, tagStart, tagEnd).Align;
                         rows.Add(currentRow);
                     }
@@ -814,6 +804,7 @@ internal sealed class HtmlTableModel {
             if (tag == "thead" || tag == "tbody" || tag == "tfoot") {
                 CloseRow(tagStart, tagEnd);
                 inThead = !closing && tag == "thead";
+                rowGroup++;
                 return true;
             }
             if (currentCell != null)
@@ -1133,7 +1124,7 @@ internal sealed class HtmlTableModel {
                 if (key == 1) attrs.Align = ParseAlign(value, valStart, valEnd);
                 else if (key == 2) css = ParseCssTextAlign(value, valStart, valEnd);
                 else if (key == 4) attrs.ColSpan = ParseSpan(value, valStart, valEnd, MaxColumns + 1);
-                else attrs.RowSpan = ParseSpan(value, valStart, valEnd, BlockLines);
+                else attrs.RowSpan = IsExplicitZero(value, valStart, valEnd) ? 0 : ParseSpan(value, valStart, valEnd, BlockLines);
             }
             if (css != HtmlTableAlign.None) attrs.Align = css;
             return attrs;
@@ -1177,6 +1168,13 @@ internal sealed class HtmlTableModel {
             return found;
         }
 
+        static bool IsExplicitZero(string value, int start, int end) {
+            Trim(value, ref start, ref end);
+            if (end <= start) return false;
+            for (int i = start; i < end; i++) if (value[i] != '0') return false;
+            return true;
+        }
+
         static int ParseSpan(string value, int start, int end, int cap) {
             Trim(value, ref start, ref end);
             int n = 0;
@@ -1198,10 +1196,14 @@ internal sealed class HtmlTableModel {
             while (rows.Count > 0 && rows[rows.Count - 1].Cells.Length == 0) rows.RemoveAt(rows.Count - 1);
             if (rows.Count == 0) return null;
             int[] carry = null;
-            int maxCols = 0, carryUntil = 0, outIndex = 0;
+            int maxCols = 0, carryUntil = 0, outIndex = 0, groupEnd = 0;
             var outRows = new HtmlTableRow[rows.Count];
             for (int r = 0; r < rows.Count; r++) {
                 RawRow row = rows[r];
+                if (r == groupEnd) {
+                    groupEnd = r + 1;
+                    while (groupEnd < rows.Count && rows[groupEnd].Group == row.Group) groupEnd++;
+                }
                 if (row.Cells.Length == 0 && outIndex >= carryUntil) continue;
                 int col = 0;
                 for (int i = 0; i < row.Cells.Length; i++) {
@@ -1213,8 +1215,8 @@ internal sealed class HtmlTableModel {
                             if (carry[col + k] > outIndex) { cell.ColSpan = k; break; }
                         }
                     } else if (col + cell.ColSpan > MaxColumns) return null;
+                    cell.RowSpan = ClampRowSpan(cell.RowSpan, r, groupEnd, BlockLines);
                     if (cell.RowSpan > 1) {
-                        cell.RowSpan = Math.Min(cell.RowSpan, rows.Count - r);
                         if (carry == null) carry = new int[MaxColumns];
                         int until = outIndex + cell.RowSpan;
                         for (int k = 0; k < cell.ColSpan; k++) carry[col + k] = until;
@@ -2663,7 +2665,7 @@ internal static partial class MarkdownLivePreview {
 
         void HtmlTableFoldCore(HtmlTableBlock block, bool show) {
             DocumentLine opener = block.Opener;
-            if (show && HtmlTablePending(block)) show = false;
+            if (show && (HtmlTablePending(block) || IsUserCollapsedLine(opener))) show = false;
             if (show && block.Folded && block.Section == null && block.Closer == opener && !mathSections.ContainsKey(opener)) return;
             if (show && block.Closer != null && block.Closer != opener && OwnsFoldSection(opener, block.Section) &&
                 block.Section.Start == opener.NextLine && block.Section.End == block.Closer) {
@@ -2721,7 +2723,7 @@ internal static partial class MarkdownLivePreview {
         internal void PrepareHtmlTable(DocumentLine line, LineInfo info) {
             HtmlTableBlock block = null;
             if (htmlTables != null) htmlTables.TryGetValue(line, out block);
-            if ((!info.HtmlTable && block == null) || IsDetailsCollapsedLine(line)) return;
+            if ((!info.HtmlTable && block == null) || IsUserCollapsedLine(line)) return;
             if (block != null && HtmlTablePending(block)) { HtmlTableDefer(block); return; }
             if (!info.HtmlTable) {
                 HtmlTableUnfold(block);
@@ -2954,7 +2956,7 @@ internal static partial class MarkdownLivePreview {
                 LineInfo info = Info(cur);
                 if (info.Code) return;
                 if (info.HtmlTable) {
-                    if (IsDetailsCollapsedLine(cur)) return;
+                    if (IsUserCollapsedLine(cur)) return;
                     HtmlTableBlock block;
                     if (htmlTables != null && htmlTables.TryGetValue(cur, out block)) {
                         if (HtmlTablePending(block)) { HtmlTableDefer(block); return; }
@@ -3151,7 +3153,7 @@ internal static partial class MarkdownLivePreview {
             List<bool> shows = null;
             for (int i = 0; i < htmlTableWorkList.Count; i++) {
                 HtmlTableBlock block = htmlTableWorkList[i];
-                if (IsDetailsCollapsedLine(block.Opener)) continue;
+                if (IsUserCollapsedLine(block.Opener)) continue;
                 if (HtmlTablePending(block)) continue;
                 if (HtmlTableAlive(block.Opener) && !blocks.TryEnsure(block.Opener.LineNumber, HtmlTableRender.BlockLines)) {
                     HtmlTableKick(false);
@@ -3221,7 +3223,7 @@ internal static partial class MarkdownLivePreview {
             double before = snapOpenerTop ? 0 : (above ? View.GetVisualTopByDocumentLine(anchorNumber) - View.VerticalOffset : 0);
             for (int i = 0; i < changed.Count; i++) {
                 HtmlTableBlock block = changed[i];
-                if (IsDetailsCollapsedLine(block.Opener)) continue;
+                if (IsUserCollapsedLine(block.Opener)) continue;
                 HtmlTableFold(block, shows[i]);
                 int start = block.Opener.Offset;
                 int end = HtmlTableAlive(block.Closer) ? block.Closer.EndOffset : block.Opener.EndOffset;
@@ -3278,7 +3280,7 @@ internal static partial class MarkdownLivePreview {
             double anchorY = 0;
             for (int i = 0; i < candidates.Count; i++) {
                 HtmlTableBlock block = candidates[i];
-                if (IsDetailsCollapsedLine(block.Opener)) continue;
+                if (IsUserCollapsedLine(block.Opener)) continue;
 #if PROBES
                 HtmlTableRender.DiagCaretChecks++;
 #endif

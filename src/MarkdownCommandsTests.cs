@@ -628,6 +628,17 @@ internal static class MarkdownCommandsProbe {
         Add(cases, "code over text touching an inner span joins them", "«a``b``c»", "`«abc»`", Inline("`"));
         Add(cases, "code over a long-fence span touching a word joins them", "«``foo``bar»", "`«foobar»`", Inline("`"));
         Add(cases, "code on a word touching an unselected span joins it", "`foo`«bar»", "`foo«bar»`", Inline("`"));
+        Add(cases, "code twice on a word touching an unselected span restores it", "`foo`«bar»", "`foo`«bar»", Inline("`"), 2);
+        Add(cases, "code removes only the selected prefix of a span", "`«foo»bar`", "«foo»`bar`", Inline("`"));
+        Add(cases, "code removes only the selected interior of a span", "`a«b»c`", "`a`«b»`c`", Inline("`"));
+        Add(cases, "code removes only the selected word of a spaced span", "`foo «bar»`", "`foo` «bar»", Inline("`"));
+        Add(cases, "code removes only the selected parts of two spans", "`red «apple` `green» pear`", "`red` «apple green» `pear`", Inline("`"));
+        Add(cases, "code removes only the selected prefix when the opening tick is selected", "«`foo» bar`", "«foo» `bar`", Inline("`"));
+        Add(cases, "code removes only the selected suffix when the closing tick is selected", "`foo «bar`»", "`foo` «bar»", Inline("`"));
+        Add(cases, "code keeps a span whose opening tick alone is selected", "«`foo` `»bar`", "«foo» `bar`", Inline("`"));
+        Add(cases, "code refuses a partial removal that opens a fence", "`«~~~ a» b`", null, Inline("`"));
+        Add(cases, "code refuses a partial removal whose trailing backslash would escape the remaining tick", "`«C:\\Temp\\»report.txt`", null, Inline("`"));
+        Add(cases, "code refuses a backtick-only fallback removal that opens a fence", "`` ```«foo» ``", null, Inline("`"));
         Add(cases, "code between adjacent spans in a cell preserves both pairs", "| h |\n|---|\n| `foo` «and» `bar` |", "| h |\n|---|\n| `foo` `«and»` `bar` |", Inline("`"));
         Add(cases, "code removes one pair around literal HTML after an unmatched tick in another cell",
             "| h | h |\n|---|---|\n| a` | «`<b>x</b>`» |", "| h | h |\n|---|---|\n| a` | «<b>x</b>» |", Inline("`"));

@@ -47,6 +47,7 @@ internal static class TableCaretProbe {
             RunCaretFrameSuite(900);
             RunTableBoundarySuite(900);
             RunBoundaryReplacementSuite(900);
+            RunWholeTableTypingSuite(900);
             RunUnicodeCaretSuite(900);
             RunR48TableRegressions(900);
         }catch(Exception ex){all=false;report.Append("EXCEPTION ").Append(ex).Append('\n');}
@@ -2109,6 +2110,32 @@ internal static class TableCaretProbe {
             }
         }finally{hideMarkers=hide;ProbeDefaults.Live=live;}
     }
+    // RC-09c: typing over a selection that starts inside bold text and covers the whole trailing table
+    // replaces the table and keeps the unselected bold text paired.
+    static void RunWholeTableTypingSuite(int width){
+        bool hide=hideMarkers,live=ProbeDefaults.Live;
+        MainWindow window=null;
+        const string tag="basic typing over partial bold and a whole trailing table";
+        try{
+            hideMarkers=true;ProbeDefaults.Live=true;
+            window=new MainWindow{ShowInTaskbar=false,ShowActivated=false,Left=-20000,Width=width,Height=760};
+            window.Show();window.textMode=false;window.SetMode(true);LongLineBench.Idle();
+            bool attached=window.LivePreviewAttached&&window.livePreview.Options.HideMarkers;
+            Check(tag+" surface",attached,"attached="+window.LivePreviewAttached);
+            if(!attached)return;
+            const string fixture="note **KEEPdrop**\n\n| A | B |\n| --- | --- |\n| 1 | 2 |";
+            window.SetText(fixture);LongLineBench.Idle();
+            int start=fixture.IndexOf("drop",StringComparison.Ordinal);
+            window.source.Select(start,fixture.Length-start);
+            window.source.TextArea.PerformTextInput("x");
+            LongLineBench.Idle();
+            string actual=window.source.Document.Text;
+            bool kept=actual.StartsWith("note **KEEP",StringComparison.Ordinal)&&actual.IndexOf('x')>=0&&actual.IndexOf('|')<0&&
+                actual.IndexOf("drop",StringComparison.Ordinal)<0&&actual.Split(new[]{"**"},StringSplitOptions.None).Length==3;
+            Check(tag+" keeps KEEP bold",kept&&window.source.SelectionLength==0,"text=["+FlatText(actual)+"]");
+        }catch(Exception ex){Check(tag,false,ex.ToString());}
+        finally{CloseWindow(window);hideMarkers=hide;ProbeDefaults.Live=live;}
+    }
     static void CheckBoundaryReplacement(MainWindow window,string tag,string key,string fixture,int start,int length,string expected){
         window.SetText(fixture);LongLineBench.Idle();
         window.source.Select(start,length);
@@ -2609,6 +2636,43 @@ internal static class TableCaretProbe {
         for(int i=0;i<rects.Count;i++){if(i>0)text.Append(' ');text.Append('[').Append(Fmt(rects[i])).Append(']');}
         return text.ToString();
     }
+    static void CheckBlankDoubleClick(MainWindow window,string name,Point point,int expected,bool wrapEnd){
+        var session=window.livePreview;
+        session.View.EnsureVisualLines();
+        session.CacheClick(point);
+        session.PlaceTableCaret(point,false);
+        bool handled=session.TryMultiClick(2);
+        var caret=window.source.TextArea.Caret;
+        Check("table double click "+name,handled&&window.source.SelectionLength==0&&caret.Offset==expected&&
+            (!wrapEnd||caret.Position.IsAtEndOfLine),"handled="+handled+" length="+window.source.SelectionLength+
+            " caret="+caret.Offset+" expected="+expected+" wrapEnd="+caret.Position.IsAtEndOfLine);
+    }
+    static void RunBlankDoubleClicks(MainWindow window){
+        var body=new StringBuilder("| A | B |\n| --- | --- |\n| ");
+        for(int i=0;i<60;i++)body.Append("wrapped ");
+        body.Append("word | short |\n|   | next |\n");
+        window.SetText(body.ToString());LongLineBench.Idle();window.UpdateLayout();
+        var session=window.livePreview;
+        var view=session.View;view.EnsureVisualLines();
+        var visual=view.GetVisualLine(3);
+        var line=window.source.Document.GetLineByNumber(3);
+        var row=session.Info(line).Row;
+        if(visual==null||row==null||row.Slices[0].Count<2||row.Slices[1].Count!=1||visual.TextLines.Count<2){
+            Check("table double click wrapped fixture",false,"missing wrapped/short cell");return;
+        }
+        double y0=visual.GetTextLineVisualYPosition(visual.TextLines[0],VisualYPosition.LineMiddle);
+        double y1=visual.GetTextLineVisualYPosition(visual.TextLines[1],VisualYPosition.LineMiddle);
+        var past=new Point(row.Boundaries[1]-row.Padding/2,y0)-view.ScrollOffset;
+        var below=new Point(row.Boundaries[1]+row.Padding,y1)-view.ScrollOffset;
+        CheckBlankDoubleClick(window,"past wrapped slice",past,line.Offset+2+row.Slices[0][0].Length,true);
+        CheckBlankDoubleClick(window,"below short cell",below,line.EndOffset-2,false);
+        view.EnsureVisualLines();
+        var empty=view.GetVisualLine(4);
+        if(empty==null){Check("table double click empty fixture",false,"missing row");return;}
+        var box=session.TableCellBox(empty,0);
+        CheckBlankDoubleClick(window,"padded empty cell",new Point(box.Left+box.Width/2,box.Top+box.Height/2),
+            empty.FirstDocumentLine.Offset+3,false);
+    }
     static void RunR48TableRegressions(int width){
         MainWindow window=null;
         try{
@@ -2764,6 +2828,7 @@ internal static class TableCaretProbe {
                 hideMarkers=true;ProbeDefaults.Live=true;
                 r56Win=new MainWindow{ShowInTaskbar=false,ShowActivated=false,Left=-20000,Width=width,Height=760};
                 r56Win.Show();r56Win.textMode=false;r56Win.SetMode(true);
+                RunBlankDoubleClicks(r56Win);
                 r56Win.SetText("| A | B |\n| --- | --- |\n| 1 | 2 | 3 |\n");LongLineBench.Idle();
                 var r56Row=r56Win.source.Document.GetLineByNumber(3);
                 string r56RowText=r56Win.source.Document.GetText(r56Row);

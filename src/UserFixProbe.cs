@@ -812,6 +812,7 @@ public partial class MainWindow {
     // there. (The basic rich surface this case also covered is gone; the TXT half is the remaining one.)
     static void VerifySearchRevealHorizontal(Action<string, bool, string> check, string dir) {
         MainWindow window = null;
+        string txtFile = System.IO.Path.Combine(dir, "search-wide.txt");
         try {
             // Two matches, at roughly columns 2,000 and 10,000 of one paragraph (generated text only).
             var narrow = new StringBuilder();
@@ -820,7 +821,6 @@ public partial class MainWindow {
             for (int i = 0; i < 8000; i++) narrow.Append('b');
             narrow.Append("테스트");
             for (int i = 0; i < 300; i++) narrow.Append('c');
-            string txtFile = System.IO.Path.Combine(dir, "search-wide.txt");
             System.IO.File.WriteAllText(txtFile, narrow.ToString() + "\n", new UTF8Encoding(false));
             window = new MainWindow { ShowInTaskbar = false, ShowActivated = false, Width = 900, Height = 700 }; window.Show(); window.Left = -20000;
             window.LoadFileCore(txtFile); SearchPump(window); window.SetMode(true); SearchPump(window);
@@ -838,9 +838,8 @@ public partial class MainWindow {
                     && txtFirstOffset > 50 && txtSecondOffset > 50 && Math.Abs(txtSecondOffset - txtFirstOffset) > 1000,
                 "code=" + window.CodeMode + ", wrap=" + window.source.WordWrap + ", first=" + txtFirst + "/" + txtFirstVisible + " @" + txtFirstOffset.ToString("0")
                 + ", second=" + txtSecond + "/" + txtSecondVisible + " @" + txtSecondOffset.ToString("0") + ", viewport=" + window.source.ViewportWidth.ToString("0"));
-            try { System.IO.File.Delete(txtFile); } catch (IOException) { }
         } catch (Exception ex) { check("#13 reveal exception", false, ex.ToString()); }
-        finally { if (window != null) { try { if (window.searchHost.Visibility == System.Windows.Visibility.Visible) window.CloseSearch(); window.saved = window.text; window.savedTextMode = window.PlainText; window.Close(); } catch (Exception) { } } }
+        finally { if (window != null) { try { if (window.searchHost.Visibility == System.Windows.Visibility.Visible) window.CloseSearch(); window.saved = window.text; window.savedTextMode = window.PlainText; window.Close(); } catch (Exception) { } } try { if (System.IO.File.Exists(txtFile)) System.IO.File.Delete(txtFile); } catch (IOException) { } }
     }
     // The selection's own geometry, in the editor's client space: both ends must sit inside the viewport.
     static bool SearchMatchVisible(MainWindow window) {

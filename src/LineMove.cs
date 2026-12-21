@@ -68,15 +68,46 @@ internal static class LineMoveCommands {
 
     #region Move
     internal static CommandResult Move(TextDocument document, int selectionStart, int selectionLength, bool up, bool markdown, int lastSelectedLine = 0) {
-        return MoveCore(document, selectionStart, selectionLength, up, markdown, lastSelectedLine);
+        return Prepare(document, selectionStart, selectionLength, up, markdown, lastSelectedLine, false, null).Command;
     }
 
-    static CommandResult MoveCore(TextDocument document, int selectionStart, int selectionLength, bool up, bool markdown, int lastSelectedLine) {
+    internal sealed class LinePlan {
+        internal CommandResult Command;
+        internal int First, Last, UpperLast, LowerFirst, InsertBefore;
+        internal int MapLine(int line) {
+            if (InsertBefore != 0) return line < InsertBefore ? line : line + (Last - First + 1);
+            if (line < First || line > Last) return line;
+            if (line <= UpperLast) return line + (Last - UpperLast);
+            if (line >= LowerFirst) return line - (LowerFirst - First);
+            return line + (Last - LowerFirst) - (UpperLast - First);
+        }
+    }
+
+    internal static LinePlan Prepare(TextDocument document, int selectionStart, int selectionLength, bool up, bool markdown,
+        int lastSelectedLine, bool duplicate, string selectedNewline) {
+        var plan = new LinePlan();
         Unit unit = FindUnit(document, selectionStart, selectionLength, markdown, lastSelectedLine);
-        if (unit == null || unit.Blocked) return null;
-        int nFirst;
-        int nLast;
-        if (!FindNeighbour(document, unit, up, out nFirst, out nLast)) return null;
+        if (unit == null) return plan;
+        plan.First = unit.First;
+        plan.Last = unit.Last;
+        if (unit.Blocked) return plan;
+        if (duplicate) {
+            plan.InsertBefore = up ? unit.First : unit.Last + 1;
+            plan.Command = DuplicateCore(document, selectionStart, selectionLength, up, markdown, selectedNewline, unit);
+        } else {
+            int nFirst, nLast;
+            if (!FindNeighbour(document, unit, up, out nFirst, out nLast)) return plan;
+            plan.First = up ? nFirst : unit.First;
+            plan.UpperLast = up ? nLast : unit.Last;
+            plan.LowerFirst = up ? unit.First : nFirst;
+            plan.Last = up ? unit.Last : nLast;
+            plan.Command = MoveCore(document, selectionStart, selectionLength, up, markdown, unit, nFirst, nLast);
+        }
+        return plan;
+    }
+
+    static CommandResult MoveCore(TextDocument document, int selectionStart, int selectionLength, bool up, bool markdown,
+        Unit unit, int nFirst, int nLast) {
         DocumentLine unitFirst = document.GetLineByNumber(unit.First);
         DocumentLine unitLast = document.GetLineByNumber(unit.Last);
         DocumentLine neighbourFirst = document.GetLineByNumber(nFirst);
@@ -526,8 +557,11 @@ internal static class LineMoveCommands {
 
     #region Duplicate
     internal static CommandResult Duplicate(TextDocument document, int selectionStart, int selectionLength, bool up, bool markdown, string selectedNewline, int lastSelectedLine = 0) {
-        Unit unit = FindUnit(document, selectionStart, selectionLength, markdown, lastSelectedLine);
-        if (unit == null || unit.Blocked) return null;
+        return Prepare(document, selectionStart, selectionLength, up, markdown, lastSelectedLine, true, selectedNewline).Command;
+    }
+
+    static CommandResult DuplicateCore(TextDocument document, int selectionStart, int selectionLength, bool up, bool markdown,
+        string selectedNewline, Unit unit) {
         DocumentLine unitFirst = document.GetLineByNumber(unit.First);
         DocumentLine unitLast = document.GetLineByNumber(unit.Last);
         int us = unitFirst.Offset;
@@ -539,6 +573,12 @@ internal static class LineMoveCommands {
         List<SourceEdit> following = null;
         if (unit.Rich && !unit.InTable && unit.Info.Ordered) DuplicateShift(document, unit, text, out shift, out following);
 
+        string lowerText = text;
+        if (unit.Rich && MarkdownLivePreview.IsThematicBreakAt(document, unitFirst, MarkdownLivePreview.CommandBlockScanLimit)) {
+            string stars = MarkdownLivePreview.NeutralizeDashRule(LineText(document, unitFirst));
+            if (stars != null && BlockAtCommand(document, unitLast).After.Setext) lowerText = ReplaceFirstLine(text, stars);
+        }
+
         int selectionEnd = selectionStart + selectionLength;
         bool tail = selectionEnd > ue;
         int rel = selectionStart - us;
@@ -548,19 +588,23 @@ internal static class LineMoveCommands {
             string copy = text + newline;
             List<NumberEdit> seams = NewlineSeamMarks(copy, CharAt(document, us - 1), CharAt(document, us), 0, text.Length, copy.Length);
             copy = ApplyMarks(copy, seams);
-            if (shift == null) {
+            string lowerFinal = ApplyMarks(lowerText, shift);
+            if (markdown && us == 0 && CreatesFrontMatterOnMove(document, ue, copy + lowerFinal)) return null;
+            if (shift == null && lowerText == text) {
                 result.Add(us, 0, copy);
             } else {
-                result.Add(us, ue - us, copy + ApplyMarks(text, shift));
+                result.Add(us, ue - us, copy + lowerFinal);
             }
             int a = us + MapMark(seams, rel);
             int b = us + MapMark(seams, selectionEnd - us);
             result.SelectionStart = a;
             result.SelectionLength = Math.Max(0, b - a);
         } else {
-            string copy = newline + ApplyMarks(text, shift);
+            string copy = newline + ApplyMarks(lowerText, shift);
             List<NumberEdit> seams = NewlineSeamMarks(copy, CharAt(document, ue - 1), CharAt(document, ue), 0, newline.Length, copy.Length);
-            result.Add(ue, 0, ApplyMarks(copy, seams));
+            string finalCopy = ApplyMarks(copy, seams);
+            if (markdown && us == 0 && CreatesFrontMatterOnMove(document, ue, text + finalCopy)) return null;
+            result.Add(ue, 0, finalCopy);
             int a = MapMark(seams, newline.Length + MapMark(shift, rel));
             int b = MapMark(seams, newline.Length + MapMark(shift, relEnd) + (tail ? unitLast.DelimiterLength : 0));
             a += ue;
@@ -872,7 +916,8 @@ public partial class MainWindow {
 
     void LineMoveKeys(object sender, System.Windows.Input.KeyEventArgs e) {
         if (e.Handled || source == null || !Object.ReferenceEquals(sender, source.TextArea)) return;
-        System.Windows.Input.Key key = e.Key == System.Windows.Input.Key.System ? e.SystemKey : e.Key;
+        System.Windows.Input.Key key = ShortcutGesture.EventKey(e, false);
+        if (key == System.Windows.Input.Key.None || source.ImeComposing || source.NativeEditorCompositionActive()) return;
 #if PROBES
         System.Windows.Input.ModifierKeys modifiers = LineMoveModifiersProbe.HasValue ? LineMoveModifiersProbe.Value : System.Windows.Input.Keyboard.Modifiers;
 #else
@@ -880,30 +925,20 @@ public partial class MainWindow {
 #endif
         if (key == System.Windows.Input.Key.D && modifiers == System.Windows.Input.ModifierKeys.Control) { e.Handled = true; return; }
         if (key != System.Windows.Input.Key.Up && key != System.Windows.Input.Key.Down) return;
-        if (modifiers == (System.Windows.Input.ModifierKeys.Control | System.Windows.Input.ModifierKeys.Shift | System.Windows.Input.ModifierKeys.Alt)) {
-            e.Handled = true;
-            if (LineMoveImeBusy()) return;
-            System.Windows.Input.RoutedCommand box = key == System.Windows.Input.Key.Up ? (System.Windows.Input.RoutedCommand)ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectUpByLine : ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectDownByLine;
-            if (box.CanExecute(null, source.TextArea)) box.Execute(null, source.TextArea);
-            return;
-        }
+        bool rectangle = modifiers == (System.Windows.Input.ModifierKeys.Control | System.Windows.Input.ModifierKeys.Shift | System.Windows.Input.ModifierKeys.Alt);
         bool move = modifiers == System.Windows.Input.ModifierKeys.Alt;
         bool copy = modifiers == (System.Windows.Input.ModifierKeys.Alt | System.Windows.Input.ModifierKeys.Shift);
-        if (!move && !copy) return;
+        if (!rectangle && !move && !copy) return;
         e.Handled = true;
         bool up = key == System.Windows.Input.Key.Up;
-        SourceEditor owner = source;
-        if (owner.ImeComposing) return;
-        if (owner.ImeBusy) {
-            // An IME commit can still change the selection after composition ends; wait for the commit before reading it.
-            TextDocument document = owner.Document;
-            owner.RunAfterComposition(delegate {
-                if (!Object.ReferenceEquals(owner, source) || !Object.ReferenceEquals(document, source.Document)) return;
-                RunLineMove(copy, up);
-            });
-            return;
-        }
-        RunLineMove(copy, up);
+        Action run = delegate {
+            if (LineMoveImeBusy()) return;
+            if (!rectangle) { RunLineMove(copy, up); return; }
+            System.Windows.Input.RoutedCommand box = up ? (System.Windows.Input.RoutedCommand)ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectUpByLine : ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectDownByLine;
+            if (box.CanExecute(null, source.TextArea)) box.Execute(null, source.TextArea);
+        };
+        if (source.PendingCommitOnly) RunAfterEditorComposition("line move", run, captureCommitTarget:false);
+        else run();
     }
 
     bool LineMoveImeBusy() {
@@ -932,10 +967,17 @@ public partial class MainWindow {
         if (LivePreviewAttached && livePreview != null &&
             !livePreview.ResolveEditThrough(Math.Min(start + length, document.TextLength), MarkdownLivePreview.CommandBlockScanLimit)) return true;
         bool markdown = LiveFormat;
-        CommandResult result = duplicate
-            ? LineMoveCommands.Duplicate(document, start, length, up, markdown, documentNewline, lastSelectedLine)
-            : LineMoveCommands.Move(document, start, length, up, markdown, lastSelectedLine);
-        if (result != null) ApplyCommandResult(result, start, length);
+        var plan = LineMoveCommands.Prepare(document, start, length, up, markdown, lastSelectedLine, duplicate, documentNewline);
+        if (plan.Command == null) return true;
+        if (markdown && LivePreviewAttached && livePreview != null && livePreview.ExpandLineMoveHeadings(plan.First, plan.Last)) return true;
+        if (!markdown) { ApplyCommandResult(plan.Command, start, length); return true; }
+        var headings = HeadingFold.CaptureRemap(document);
+        var details = DetailsFold.CaptureRemap(document);
+        if (ApplyCommandResult(plan.Command, start, length)) {
+            headings(plan.MapLine);
+            details(plan.MapLine);
+            if (LivePreviewAttached && livePreview != null) livePreview.RefreshDetailsFoldsAfterRemap();
+        }
         return true;
     }
 }

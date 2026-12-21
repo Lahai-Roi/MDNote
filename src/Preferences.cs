@@ -174,7 +174,7 @@ internal sealed class ViewPreferences {
         if(disk.RecentOff)disk.Recent.Clear();
         return disk;
     }
-    static List<string> MergeRecents(List<string> mine,List<string> baseline,List<string> disk){
+    internal static List<string> MergeRecents(List<string> mine,List<string> baseline,List<string> disk){
         var merged=new List<string>();
         if(mine!=null)for(int i=0;i<mine.Count;i++){string path=mine[i];int before=IndexRecent(baseline,path);if(before<0||i<before)AddRecentPath(merged,path);}
         if(disk!=null)foreach(string path in disk)AddRecentPath(merged,path);
@@ -184,8 +184,7 @@ internal sealed class ViewPreferences {
     static int IndexRecent(List<string> paths,string path){if(paths==null)return -1;for(int i=0;i<paths.Count;i++)if(String.Equals(paths[i],path,StringComparison.OrdinalIgnoreCase))return i;return -1;}
     static void AddRecentPath(List<string> paths,string path){if(String.IsNullOrEmpty(path)||paths.Count>=10)return;if(IndexRecent(paths,path)>=0)return;paths.Add(path);}
     internal static void Save(string path,string xml){
-        Directory.CreateDirectory(Path.GetDirectoryName(path));string temp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
-        try{File.WriteAllText(temp,xml,new UTF8Encoding(false));if(File.Exists(path))File.Replace(temp,path,null);else File.Move(temp,path);}finally{if(File.Exists(temp))File.Delete(temp);}
+        DiskFile.WriteTextAtomic(path,xml,new UTF8Encoding(false));
     }
 }
 public partial class MainWindow {
@@ -230,7 +229,25 @@ public partial class MainWindow {
         var mutex=preferencesFileMutex;if(!held||mutex==null)return;
         try{mutex.ReleaseMutex();}catch(ApplicationException){}
     }
-    void LoadPreferences(){if(SkipSelfTestPreferences())return;bool unreadable=false;ViewPreferences value=null;/* A concurrent settings-file replacement can make reads fail transiently. */bool held=LockPreferencesFile();try{for(int attempt=0;attempt<3&&value==null;attempt++){if(!File.Exists(PreferencesPath)){value=ViewPreferences.Load(PreferencesPath);break;}bool ioFailure;value=ViewPreferences.Load(PreferencesPath,out unreadable,out ioFailure);if(ioFailure){value=null;if(attempt<2)System.Threading.Thread.Sleep(10);}}if(value==null){value=new ViewPreferences();value.HideMarkers=true;value.AlwaysEditing=true;value.ApplyDefaultFirstRunLanguage();}}finally{UnlockPreferencesFile(held);}if(unreadable){try{string backup=PreferencesPath+".bak";if(File.Exists(backup))File.Delete(backup);File.Move(PreferencesPath,backup);}catch(IOException){preferencesUnreadable=true;}catch(UnauthorizedAccessException){preferencesUnreadable=true;}}recentFiles.AddRange(value.Recent);recentOff=value.RecentOff;language=value.Language;rememberedWindow=value.WindowPlacement;newDocumentsText=value.NewDocumentsText;alwaysEditing=value.AlwaysEditing;hideMarkers=value.HideMarkers;LoadShortcutProfile(value);lastHeadingLevel=value.HeadingLevel;numberedList=value.NumberedList;openInTabs=value.OpenInTabs;family=value.Family;fontSize=value.Size;customColor=value.Color;dark=value.Dark;linePercent=value.LinePercent;customLinePercent=value.CustomLinePercent;wordWrap=value.WordWrap;gpuAcceleration=value.GpuAcceleration;continueSession=value.ContinueSession;rememberFilePosition=value.RememberFilePosition;focusMode=value.FocusMode;focusLastLevel=value.FocusLastLevel;typewriterMode=value.TypewriterMode;readingWidth=value.ReadingWidth;immersionBarPinned=value.ImmersionBarPinned;headingMarkStyle=value.HeadingMarkStyle;headingMarkLast=value.HeadingMarkLast;autoUpdateChoice=value.AutoUpdateChoice;updateCheckedDate=value.UpdateCheckedDate;skippedUpdateVersion=value.SkippedUpdateVersion;savedPreferences=value.Copy();lastPreferences=null;Loaded+=delegate{if(wrapToggle!=null){wrapToggle.IsChecked=wordWrap;}if(focusMode!=0||typewriterMode)SyncFocusModes();};}
+    void LoadPreferences(){
+        if(SkipSelfTestPreferences())return;
+        bool unreadable=false;ViewPreferences value=null;bool held=LockPreferencesFile();
+        try{
+            // A concurrent settings-file replacement can make reads fail transiently.
+            for(int attempt=0;attempt<3&&value==null;attempt++){
+                if(!File.Exists(PreferencesPath)){value=ViewPreferences.Load(PreferencesPath);break;}
+                bool ioFailure;value=ViewPreferences.Load(PreferencesPath,out unreadable,out ioFailure);
+                if(ioFailure){value=null;if(attempt<2)System.Threading.Thread.Sleep(10);}
+            }
+            if(value==null){value=new ViewPreferences();value.HideMarkers=true;value.AlwaysEditing=true;value.ApplyDefaultFirstRunLanguage();}
+            if(unreadable){
+                if(!held)preferencesUnreadable=true;
+                else try{string backup=PreferencesPath+".bak";if(File.Exists(backup))File.Delete(backup);File.Move(PreferencesPath,backup);}
+                catch(IOException){preferencesUnreadable=true;}catch(UnauthorizedAccessException){preferencesUnreadable=true;}
+            }
+        }finally{UnlockPreferencesFile(held);}
+        recentFiles.AddRange(value.Recent);recentOff=value.RecentOff;language=value.Language;rememberedWindow=value.WindowPlacement;newDocumentsText=value.NewDocumentsText;alwaysEditing=value.AlwaysEditing;hideMarkers=value.HideMarkers;LoadShortcutProfile(value);lastHeadingLevel=value.HeadingLevel;numberedList=value.NumberedList;openInTabs=value.OpenInTabs;family=value.Family;fontSize=value.Size;customColor=value.Color;dark=value.Dark;linePercent=value.LinePercent;customLinePercent=value.CustomLinePercent;wordWrap=value.WordWrap;gpuAcceleration=value.GpuAcceleration;continueSession=value.ContinueSession;rememberFilePosition=value.RememberFilePosition;focusMode=value.FocusMode;focusLastLevel=value.FocusLastLevel;typewriterMode=value.TypewriterMode;readingWidth=value.ReadingWidth;immersionBarPinned=value.ImmersionBarPinned;headingMarkStyle=value.HeadingMarkStyle;headingMarkLast=value.HeadingMarkLast;autoUpdateChoice=value.AutoUpdateChoice;updateCheckedDate=value.UpdateCheckedDate;skippedUpdateVersion=value.SkippedUpdateVersion;savedPreferences=value.Copy();lastPreferences=null;Loaded+=delegate{if(wrapToggle!=null){wrapToggle.IsChecked=wordWrap;}if(focusMode!=0||typewriterMode)SyncFocusModes();};
+    }
     ViewPreferences WindowPreferences(){return new ViewPreferences {WindowPlacement=rememberedWindow,NewDocumentsText=newDocumentsText,AlwaysEditing=alwaysEditing,HideMarkers=hideMarkers,ContinueSession=continueSession,RememberFilePosition=rememberFilePosition,FocusMode=focusMode,FocusLastLevel=focusLastLevel,TypewriterMode=typewriterMode,ReadingWidth=readingWidth,ImmersionBarPinned=immersionBarPinned,HeadingMarkStyle=headingMarkStyle,HeadingMarkLast=headingMarkLast,AutoUpdateChoice=autoUpdateChoice,UpdateCheckedDate=updateCheckedDate,SkippedUpdateVersion=skippedUpdateVersion,Shortcuts=ShortcutStore.Current,HeadingLevel=lastHeadingLevel,NumberedList=numberedList,Recent=new List<string>(recentFiles),RecentOff=recentOff,Language=language,OpenInTabs=openInTabs,Family=family,Size=fontSize,Color=customColor,Dark=dark,LinePercent=linePercent,CustomLinePercent=customLinePercent,WordWrap=wordWrap,GpuAcceleration=gpuAcceleration};}
     bool PreferencesDirty(){if(savedPreferences==null)return true;ViewPreferences mine=WindowPreferences();mine.WindowPlacement=savedPreferences.WindowPlacement;return mine.Serialize()!=savedPreferences.Serialize();}
     ViewPreferences ReadPreferencesFromDisk(){
@@ -259,7 +276,8 @@ public partial class MainWindow {
     }
     void SavePreferences(){
         if((SkipSelfTestPreferences())||preferencesUnreadable)return;
-        bool held=LockPreferencesFile();string broadcastLanguage=null;ShortcutProfile persistedShortcuts=null;
+        bool held=LockPreferencesFile();string broadcastLanguage=null;ShortcutProfile persistedShortcuts=null;ViewPreferences persistedRecent=null;
+        if(!held)return;
         try{
             ViewPreferences mine=WindowPreferences(),disk=ReadPreferencesFromDisk();if(disk==null&&File.Exists(PreferencesPath))return;
             string diskXml=disk==null?null:disk.Serialize();
@@ -269,11 +287,18 @@ public partial class MainWindow {
             if(shortcutSavePending)merged.Shortcuts=mine.Shortcuts;
             string xml=merged.Serialize();
             if(!migrate&&!shortcutSavePending&&xml==diskXml){
-                savedPreferences=mine.Copy();savedPreferences.Shortcuts=merged.Shortcuts;return;
+                savedPreferences=mine.Copy();savedPreferences.Shortcuts=merged.Shortcuts;
+                persistedRecent=merged;
+                if(!merged.Shortcuts.ContentEquals(mine.Shortcuts))persistedShortcuts=merged.Shortcuts;
+            }else{
+                string previousLanguage=savedPreferences==null?null:savedPreferences.Language;
+                try{ViewPreferences.Save(PreferencesPath,xml);lastPreferences=xml;savedPreferences=mine.Copy();savedPreferences.Shortcuts=merged.Shortcuts;persistedRecent=merged;if(migrate||shortcutSavePending||!merged.Shortcuts.ContentEquals(diskShortcuts)||!merged.Shortcuts.ContentEquals(mine.Shortcuts))persistedShortcuts=merged.Shortcuts;if(previousLanguage!=null&&!String.Equals(mine.Language,previousLanguage,StringComparison.Ordinal))broadcastLanguage=mine.Language;}catch(IOException){}catch(UnauthorizedAccessException){}
             }
-            string previousLanguage=savedPreferences==null?null:savedPreferences.Language;
-            try{ViewPreferences.Save(PreferencesPath,xml);lastPreferences=xml;savedPreferences=mine.Copy();savedPreferences.Shortcuts=merged.Shortcuts;AdoptRecent(merged);if(migrate||shortcutSavePending||!merged.Shortcuts.ContentEquals(diskShortcuts)||!merged.Shortcuts.ContentEquals(mine.Shortcuts))persistedShortcuts=merged.Shortcuts;if(previousLanguage!=null&&!String.Equals(mine.Language,previousLanguage,StringComparison.Ordinal))broadcastLanguage=mine.Language;}catch(IOException){}catch(UnauthorizedAccessException){}
         }finally{UnlockPreferencesFile(held);}
+        if(persistedRecent!=null){
+            AdoptRecent(persistedRecent,false);
+            SyncOtherWindowPreferences(delegate(MainWindow other){other.AdoptRecent(persistedRecent,true);});
+        }
         if(persistedShortcuts!=null)AdoptSavedShortcuts(persistedShortcuts);
         if(broadcastLanguage!=null)ApplyLanguageToOtherWindows(broadcastLanguage);
     }
@@ -302,6 +327,7 @@ public partial class MainWindow {
         if((SkipSelfTestPreferences())||preferencesUnreadable)return;
         if(shortcutSavePending||savedPreferences!=null&&savedPreferences.ShortcutsMigrated||PreferencesDirty()){SavePreferences();return;}
         bool defaultsOnly=false;bool held=LockPreferencesFile();
+        if(!held)return;
         try{
             ViewPreferences disk=ReadPreferencesFromDisk();
             if(disk==null)defaultsOnly=!File.Exists(PreferencesPath);

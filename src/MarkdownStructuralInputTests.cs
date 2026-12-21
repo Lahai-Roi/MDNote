@@ -1040,6 +1040,39 @@ internal static class MarkdownStructuralInputProbe {
             string got = ApplyEditsForTest(doc, MarkdownStructuralInput.Enter(doc, doc.TextLength, 0));
             if (LeadSpaces(got, 3) != 0) { detail = "b09-empty-enter got=[" + Escape(got) + "]"; return false; }
         }
+        if (!TabChain("b10-first-child", "1. Parent\n   1. Child", 2, "+-- ", new[] { 5, 3, 0 }, "", out detail)) return false;
+        if (!TabChain("b10-repeat", "1. Parent\n   1. Child", 2, "++---", new[] { 5, 7, 5, 3, 0 }, "", out detail)) return false;
+        if (!TabChain("b10-established", "1. P\n     1. A\n2. B", 3, "+-", new[] { 5, 0 }, "", out detail)) return false;
+        if (!TabChain("b10-quoted", "> 1. Parent\n>    1. Child", 2, "+--", new[] { 5, 3, 0 }, "> ", out detail)) return false;
+        {
+            var doc = new TextDocument("1. P\n\t1. A");
+            string tabbed = ApplyEditsForTest(doc, MarkdownStructuralInput.Tab(doc, doc.GetLineByNumber(2).Offset, 0, false));
+            if (tabbed != "1. P\n\t\t1. A") { detail = "b10-tab got=[" + Escape(tabbed) + "]"; return false; }
+            var back = new TextDocument(tabbed);
+            string once = ApplyEditsForTest(back, MarkdownStructuralInput.Tab(back, back.GetLineByNumber(2).Offset, 0, true));
+            if (once != "1. P\n\t1. A") { detail = "b10-tab-back got=[" + Escape(once) + "]"; return false; }
+            var last = new TextDocument(once);
+            string got = ApplyEditsForTest(last, MarkdownStructuralInput.Tab(last, last.GetLineByNumber(2).Offset, 0, true));
+            if (got != "1. P\n1. A" && got != "1. P\n2. A") { detail = "b10-tab-out got=[" + Escape(got) + "]"; return false; }
+        }
+        return true;
+    }
+
+    static bool TabChain(string name, string input, int lineNumber, string steps, int[] want, string prefix, out string detail) {
+        detail = null;
+        string text = input;
+        int w = 0;
+        for (int i = 0; i < steps.Length; i++) {
+            if (steps[i] == ' ') continue;
+            var doc = new TextDocument(text);
+            text = ApplyEditsForTest(doc, MarkdownStructuralInput.Tab(doc, doc.GetLineByNumber(lineNumber).Offset + prefix.Length, 0, steps[i] == '-'));
+            string line = text.Split('\n')[lineNumber - 1];
+            if (!line.StartsWith(prefix, StringComparison.Ordinal)) { detail = name + " lost prefix got=[" + Escape(text) + "]"; return false; }
+            int n = prefix.Length;
+            while (n < line.Length && line[n] == ' ') n++;
+            if (n - prefix.Length != want[w]) { detail = name + " step " + w + " got=[" + Escape(text) + "] want indent " + want[w]; return false; }
+            w++;
+        }
         return true;
     }
 
@@ -1993,6 +2026,24 @@ internal static class MarkdownStructuralInputProbe {
         Add(cases, "tab indent continues the new level run", "1. a\n   1. x\n2. b‸", "1. a\n   1. x\n   2. b‸", TabKey(false));
         Add(cases, "shift tab bullet CRLF", "  - a‸\r\nb", "- a‸\r\nb", TabKey(true));
         Add(cases, "shift tab removes indent on one line only", "«- a\n  - b»", "«- a\n- b»", TabKey(true));
+        Add(cases, "RC-05 tab moves a selected child with its parent's step",
+            "1. a\n«2. b\n   1. c»", "1. a\n   «1. b\n      1. c»", TabKey(false));
+        Add(cases, "RC-05 tab moves selected children siblings with their parent's step",
+            "1. a\n«2. b\n   1. c\n   2. d»", "1. a\n   «1. b\n      1. c\n      2. d»", TabKey(false));
+        Add(cases, "RC-05 shift tab moves a selected grandchild with its parent",
+            "- parent\n«  1. child\n     1. grandchild»", "- parent\n«1. child\n   1. grandchild»", TabKey(true));
+        Add(cases, "RC-05 shift tab keeps equally indented selected siblings together",
+            "1. Parent\n«    1. Apple\n    2. Pear»", "1. Parent\n«   1. Apple\n   2. Pear»", TabKey(true));
+        Add(cases, "RC-05 tab nests a bullet under an ordered item at its content column",
+            "1. parent\n- child‸", "1. parent\n   - child‸", TabKey(false));
+        Add(cases, "RC-05 tab nests a task under an ordered item at its content column",
+            "1. parent\n- [ ] task‸", "1. parent\n   - [ ] task‸", TabKey(false));
+        Add(cases, "RC-05 tab nests a bullet under a two-digit ordered item",
+            "10. parent\n- child‸", "10. parent\n    - child‸", TabKey(false));
+        Add(cases, "RC-05 shift tab outdents a bullet nested under an ordered item cleanly",
+            "1. parent\n   - child‸", "1. parent\n- child‸", TabKey(true));
+        Add(cases, "RC-05 shift tab outdents a bullet nested under a two-digit ordered item cleanly",
+            "10. parent\n    - child‸", "10. parent\n- child‸", TabKey(true));
         Add(cases, "shift tab in fence not handled", "```\n  - a‸\n```", null, TabKey(true));
         Add(cases, "shift tab plain line not handled", "  text‸", null, TabKey(true));
 

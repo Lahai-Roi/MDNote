@@ -8,6 +8,7 @@ For headings, lists, and tables, see **Help → Writing Markdown**.
 | Menu | Shortcut | Description |
 | --- | --- | --- |
 | Continue previous session | | Closes unsaved documents without prompting and reopens them on next launch. |
+| Remember last position per file | | Reopening a file returns to its last position. |
 | Recent files | | Shows a list of recently used documents. |
 | Recover Unsaved Documents… | | Recover or delete documents closed without saving. |
 | ![New](guide-new.png) New | Ctrl+N, Ctrl+T | Open a new document. |
@@ -15,6 +16,7 @@ For headings, lists, and tables, see **Help → Writing Markdown**.
 | Open with Encoding… | | Reopen a file with a chosen encoding when text looks garbled. |
 | ![Save](guide-save.png) Save | Ctrl+S | Save the current document. |
 | Save as… | Ctrl+Shift+S | Save with a new name and encoding. Choosing **HTML files (*.html)** creates only a separate .html file and keeps the open document unchanged. |
+| Compare Documents… | | Compare two documents side by side. |
 | Print… | Ctrl+P | Print the document (also used for saving as PDF). |
 | Exit | Alt+F4 | Close the current window only (other windows stay open). |
 
@@ -42,6 +44,7 @@ For headings, lists, and tables, see **Help → Writing Markdown**.
 | ![find](guide-find.png) Find… | Ctrl+F | Search text. |
 | ![replace](guide-replace.png) Replace… | Ctrl+H | Find and replace text. |
 | Go To Line… | Ctrl+G | Jump to the entered line number. |
+| Navigate Back / Navigate Forward | Alt+← / Alt+→ | Move back or forward between recent positions. |
 
 - Switching to **TXT mode** strips formatting symbols and leaves only visible text, separating table cells with Tabs.
       Switching from TXT back to MD does not turn existing symbols into formatting; press `Ctrl+Z` to undo an accidental switch.
@@ -60,6 +63,7 @@ For headings, lists, and tables, see **Help → Writing Markdown**.
 | Word wrap | | Wrap lines automatically to fit the window width. |
 | Heading level marks | | Choose how to show each ![guide-heading](guide-heading.png) heading level. |
 | ![outline](guide-outline.png) Outline | F10 | Open or close the Outline and file tree panel. |
+| Heading Folding | | Fold or unfold sections by heading on screen without changing the file. |
 | Increase text size / Decrease text size | Ctrl++ / Ctrl+- | Also adjusted with `Ctrl+mouse wheel`. |
 | Reset text size | Ctrl+0 | Reset text to the default size (100%). |
 | Line spacing | | Set the line spacing. |

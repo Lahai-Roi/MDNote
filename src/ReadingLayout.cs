@@ -13,7 +13,15 @@ public partial class MainWindow {
     void BuildLineMenu(MenuItem view){
         var menu=new MenuItem {Header="줄 간격"};view.Items.Add(menu);
         foreach(int value in new[]{100,125,150,200}){int percent=value;var item=new MenuItem {Header=percent+"%",IsCheckable=true};item.Click+=delegate{SetLinePercent(percent);};linePresets.Add(percent,item);menu.Items.Add(item);}
-        menu.Items.Add(new Separator());customLine=new MenuItem {IsCheckable=true};customLine.Click+=delegate{string value=Input(T("줄 간격 (%)"),customLinePercent.ToString("0.##",CultureInfo.CurrentCulture));double percent;if(value!=null){if(TryLinePercent(value,out percent))SetCustomLinePercent(percent);else ShowDocumentNotice(T("50~400% 사이의 숫자를 입력해 주세요."),T("줄 간격"));}UpdateLineMenu();};menu.Items.Add(customLine);UpdateLineMenu();
+        menu.Items.Add(new Separator());customLine=new MenuItem {IsCheckable=true};customLine.Click+=delegate{RunAfterCompositionOrNow(PromptCustomLinePercent);};menu.Items.Add(customLine);UpdateLineMenu();
+    }
+    void PromptCustomLinePercent(){
+        if(fileOpenClosed||placementClosed||DocumentActionBlocked)return;
+        string value=Input(T("줄 간격 (%)"),customLinePercent.ToString("0.##",CultureInfo.CurrentCulture));
+        if(fileOpenClosed||placementClosed)return;
+        double percent;
+        if(value!=null){if(TryLinePercent(value,out percent))SetCustomLinePercent(percent);else ShowDocumentNotice(T("50~400% 사이의 숫자를 입력해 주세요."),T("줄 간격"));}
+        if(!fileOpenClosed&&!placementClosed)UpdateLineMenu();
     }
     void BuildLiveViewItem(MenuItem view){
         liveModeMenu=new MenuItem {Header="Markdown 라이브 미리보기",IsCheckable=true,IsChecked=!hideMarkers,ToolTip="커서가 있는 줄만 원문으로 보여 줍니다."};

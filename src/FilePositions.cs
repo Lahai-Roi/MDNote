@@ -232,8 +232,18 @@ public partial class MainWindow {
     internal static int ClampFilePositionOffset(TextDocument doc,int lineNumber,int column){
         DocumentLine line=doc.GetLineByNumber(Math.Max(1,Math.Min(lineNumber,doc.LineCount)));
         int col=Math.Max(0,Math.Min(column,line.Length));
-        if(col>0&&col<line.Length&&Char.IsLowSurrogate(doc.GetCharAt(line.Offset+col))&&Char.IsHighSurrogate(doc.GetCharAt(line.Offset+col-1)))col--;
-        return line.Offset+col;
+        return ClampCaretOffset(doc,line.Offset+col);
+    }
+    internal static int ClampCaretOffset(TextDocument document,int offset){
+        offset=Math.Max(0,Math.Min(offset,document.TextLength));
+        if(offset>0&&offset<document.TextLength&&Char.IsLowSurrogate(document.GetCharAt(offset))&&Char.IsHighSurrogate(document.GetCharAt(offset-1)))offset--;
+        return offset;
+    }
+    internal static void SelectClamped(SourceEditor editor,int start,int length){
+        var document=editor.Document;
+        int from=ClampCaretOffset(document,start);
+        int to=length>0?Math.Max(from,ClampCaretOffset(document,start+length)):from;
+        editor.Select(from,to-from);
     }
     static void ApplyFilePositionScroll(SourceEditor editor,TextDocument doc,FilePositionEntry entry){
         var view=editor.TextArea.TextView;
@@ -269,7 +279,7 @@ public partial class MainWindow {
         var entry=filePositions.Find(fullPath);if(entry==null)return false;
         int offset=ClampFilePositionOffset(expectedDoc,entry.Line,entry.Column);
         int generation=tabSwitchGeneration;
-        editor.Select(offset,0);
+        RunWithoutNavigationHistory(delegate{editor.Select(offset,0);});
         ApplyFilePositionScroll(editor,expectedDoc,entry);
         try{var validated=editor.TextArea.Caret.Position;if(validated.Line<0)return false;}catch(InvalidOperationException){}
         int appliedCaret=editor.CaretIndex;

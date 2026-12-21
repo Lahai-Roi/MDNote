@@ -392,8 +392,7 @@ namespace MDNote {
                     staged=true;
                     stream.Write(bytes,0,bytes.Length);stream.Flush(true);
                 }
-                if(File.Exists(target))File.Replace(temp,target,null);
-                else File.Move(temp,target);
+                DiskFile.PublishStagedFile(temp,target,null);
                 staged=false;
             }finally{if(staged)try{File.Delete(temp);}catch(IOException){}catch(UnauthorizedAccessException){}}
         }

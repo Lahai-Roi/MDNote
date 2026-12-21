@@ -270,7 +270,11 @@ void UpdateTextModeButtonLayout(){
         quickText.ClearValue(Control.PaddingProperty);quickText.ClearValue(FrameworkElement.MinWidthProperty);quickText.Content=quickTextLabel;SyncViewButtonWidths();
     }
 }
-void ToggleTextMode(){if(StoreGuardLive()){var token=CaptureModeConversionToken();source.RunAfterComposition(delegate{if(!ModeConversionIdentityCurrent(token)){UpdateTextModeMenu();return;}ToggleTextModeNow();});return;}ToggleTextModeNow();}
+void ToggleTextMode(){
+    if(!StoreGuardLive()){ToggleTextModeNow();return;}
+    UpdateTextModeMenu();
+    RunAfterEditorComposition("toggle text mode",delegate{if(!StoreGuardLive())ToggleTextModeNow();});
+}
 void ToggleTextModeNow(){if(documentOperationBusy||(SaveAlreadyPending&&!saveConversionDeferred)||source==null||source.Document==null){UpdateTextModeMenu();return;}bool beforeEditing=editing,beforePreview=preview.IsChecked==true;FinishComposition();FlushDocumentChanges();if(source.Document.TextLength>=256*1024){QueueModeConversion(beforeEditing,beforePreview);UpdateTextModeMenu();return;}if(!editing)SetMode(true);bool beforeMode=PlainText;string before=text;int caret;string after=ConvertModeText(before,beforeMode,source.CaretIndex,T("[이미지: "),CancellationToken.None,out caret);CommitTextMode(beforeMode,before,after,caret,beforeEditing,beforePreview);}
 static string ConvertModeText(string before,bool beforeMode,int rawCaret,string imageLabel,CancellationToken cancellation,out int caret){
     if(beforeMode){
@@ -306,7 +310,18 @@ void CommitTextMode(bool beforeMode,string before,string after,int caret,bool be
             BeforeMode=beforeMode,BeforeEditing=beforeEditing,BeforePreview=beforePreview,Dirty=TabHasUnsavedChanges(activeDocument),
             Caret=source.CaretIndex,Selection=NewlineConverter.SelectionState.Capture(source)};
     }else History.Record(before,after,beforeMode,!beforeMode);
-    textMode=!beforeMode;text=after;SetPreviewSilently(false);Render();LayoutMode();if(PlainText)source.CaretIndex=ActualSourceOffset(after,caret);else PlaceLiveLiteralCaret(before,caret);source.Focus();PositionCaretInView();Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background,new Action(delegate{PositionCaretInView();EndViewTransition();}));UpdateTextModeMenu();CaptureTab();}
+    textMode=!beforeMode;text=after;SetPreviewSilently(false);Render();LayoutMode();
+    RunWithoutNavigationHistory(delegate{if(PlainText)source.CaretIndex=ActualSourceOffset(after,caret);else PlaceLiveLiteralCaret(before,caret);});
+    source.Focus();PositionCaretAfterTextModeChange();UpdateTextModeMenu();CaptureTab();
+}
+void PositionCaretAfterTextModeChange(){
+    PositionCaretInView();
+    var token=CaptureModeConversionToken();int transition=viewTransitionVersion;
+    Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background,new Action(delegate{
+        try{if(ModeConversionIdentityCurrent(token))PositionCaretInView();}
+        finally{EndViewTransitionIfCurrent(transition);}
+    }));
+}
 sealed class ModeConversionToken {
     internal DocumentTab Tab;
     internal int TabSwitch;
@@ -406,8 +421,8 @@ void RollbackSaveConversion(DocumentTab state){
 }
 void RestoreSaveConversion(SaveConversionSnapshot held){
     BeginViewTransition();text=held.Before;textMode=held.BeforeMode;RestoreTextModeView(held.BeforeEditing,held.BeforePreview);Render();LayoutMode();
-    held.Selection.Restore(source);
-    source.Focus();PositionCaretInView();Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background,new Action(delegate{PositionCaretInView();EndViewTransition();}));UpdateTextModeMenu();CaptureTab();
+    RunWithoutNavigationHistory(delegate{held.Selection.Restore(source);});
+    source.Focus();PositionCaretAfterTextModeChange();UpdateTextModeMenu();CaptureTab();
 }
 void RollbackSaveConversionView(bool beforeEditing,bool beforePreview){
     bool held=RecoverySnapshotUntilSaveCommit(activeDocument)!=null;

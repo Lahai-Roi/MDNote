@@ -33,6 +33,13 @@ public partial class MainWindow {
     void SyncImmersionToggle(){if(readingImmersionToggle!=null&&readingImmersionToggle.IsChecked!=readingImmersion)readingImmersionToggle.IsChecked=readingImmersion;}
     internal async void SetReadingImmersion(bool on){
         if(immersionTransitioning){immersionPendingTarget=on;return;}
+        if(EditorOwnsComposition()){
+            RunAfterEditorComposition("reading immersion",delegate{
+                if(!EditorOwnsComposition())SetReadingImmersion(on);
+                else SyncImmersionToggle();
+            });
+            return;
+        }
         immersionTransitioning=true;
         try{
             do{
@@ -51,15 +58,9 @@ public partial class MainWindow {
     }
 
     async System.Threading.Tasks.Task EnterImmersionFromEditing(){
-        CommitCompositionBeforeViewChange();
         var tab=activeDocument;
         bool editSourceView=preview!=null&&preview.IsChecked==true;
-        if(!HasConfirmedUnsavedChanges())SetMode(false);
-        else{
-            var choice=AskSave();
-            if(fileOpenClosed||!Object.ReferenceEquals(tab,activeDocument))return;
-            if(!(await ApplyEditExitAsync(choice)))return;
-        }
+        if(!(await ConfirmAndExitEditingAsync()))return;
         if(fileOpenClosed||DocumentActionBlocked||editing||readingImmersion||!IsLoaded||!Object.ReferenceEquals(tab,activeDocument))return;
         EnterReadingImmersion();
         if(fileOpenClosed)return;
@@ -353,9 +354,14 @@ public partial class MainWindow {
         FadeImmersionBar(1);
     }
     void RefreshSupplementalChrome(bool themeChanged){
-        if(themeChanged){var focus=FocusSurface.Of(source);if(focus!=null)focus.RefreshTheme();return;}
+        if(themeChanged){
+            var focus=FocusSurface.Of(source);if(focus!=null)focus.RefreshTheme();
+            if(diffWindow!=null)diffWindow.RefreshTheme(dark);
+            return;
+        }
         if(immersionBar!=null&&immersionBar.IsOpen)RefreshImmersionBarLanguage();
         RefreshUpdateStripLanguage();
+        if(diffWindow!=null&&diffWindow.IsLoaded)diffWindow.RefreshChrome(true,false);
     }
     void PrepareImmersionBar(double width){
         immersionBarBack.Width=width;
@@ -657,8 +663,17 @@ public partial class MainWindow {
         label.SetResourceReference(TextBlock.ForegroundProperty,"Ink");
         button.MouseEnter+=delegate{button.SetResourceReference(Border.BackgroundProperty,close?"CloseHover":"Hover");if(close)label.Foreground=Brushes.White;};
         button.MouseLeave+=delegate{button.Background=Brushes.Transparent;if(close)label.SetResourceReference(TextBlock.ForegroundProperty,"Ink");};
-        button.MouseLeftButtonDown+=delegate(object sender,MouseButtonEventArgs args){args.Handled=true;};
-        button.MouseLeftButtonUp+=delegate(object sender,MouseButtonEventArgs args){args.Handled=true;click();};
+        bool pressed=false;
+        button.MouseLeftButtonDown+=delegate(object sender,MouseButtonEventArgs args){args.Handled=true;pressed=button.CaptureMouse();};
+        button.LostMouseCapture+=delegate{pressed=false;};
+        button.MouseLeftButtonUp+=delegate(object sender,MouseButtonEventArgs args){
+            args.Handled=true;
+            Point point=args.GetPosition(button);
+            bool activate=pressed&&new Rect(0,0,button.ActualWidth,button.ActualHeight).Contains(point);
+            pressed=false;
+            if(button.IsMouseCaptured)button.ReleaseMouseCapture();
+            if(activate)click();
+        };
         return button;
     }
 #if PROBES

@@ -1,6 +1,15 @@
 ﻿using System;using System.IO;using System.Text;using System.Threading;using System.Windows;using System.Windows.Controls;
 using ICSharpCode.AvalonEdit;using ICSharpCode.AvalonEdit.Document;using ICSharpCode.AvalonEdit.Editing;
 namespace MDNote {
+internal static class DocumentEncoding {
+    internal static bool IsLegacyCodePage(int codePage){
+        return codePage>0&&codePage!=65001&&codePage!=1200&&codePage!=1201&&codePage!=12000&&codePage!=12001;
+    }
+    internal static int? InferredLegacyCodePage(int? explicitCodePage,Encoding knownEncoding){
+        if(explicitCodePage.HasValue||knownEncoding==null)return null;
+        return IsLegacyCodePage(knownEncoding.CodePage)?(int?)knownEncoding.CodePage:null;
+    }
+}
 internal static class NewlineConverter {
     internal static string Caption(string newline){return newline=="\r\n"?"CRLF":newline=="\r"?"CR":"LF";}
     internal const string DefaultNewline="\n";
@@ -184,7 +193,7 @@ static string ReadTextFileVersion(string name,out Encoding encoding,out string v
 static string ReadTextFileVersion(string name,out Encoding encoding,out string version,out byte[] bytes){string newline;bool alreadyNormalized;return ReadTextStreamVersion(name,null,true,out encoding,out version,out bytes,out newline,out alreadyNormalized);}
 static string ReadTextFileForOpen(string name,int? codePage,out Encoding encoding,out string version,out byte[] bytes,out string newline,out bool alreadyNormalized){return ReadTextStreamVersion(name,codePage,true,out encoding,out version,out bytes,out newline,out alreadyNormalized);}
 const int ReadChunkBytes=16384;
-static string ReadTextStreamVersion(string name,int? codePage,bool needMixedBytes,out Encoding encoding,out string version,out byte[] bytes,out string newline,out bool alreadyNormalized,Action<DiskStamp> takeStamp=null,CancellationToken cancellation=default(CancellationToken)){
+static string ReadTextStreamVersion(string name,int? codePage,bool needMixedBytes,out Encoding encoding,out string version,out byte[] bytes,out string newline,out bool alreadyNormalized,Action<DiskStamp> takeStamp=null,CancellationToken cancellation=default(CancellationToken),int? inferredCodePage=null,string expectedFingerprint=null){
     cancellation.ThrowIfCancellationRequested();
     using(var stream=new FileStream(name,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete,ReadChunkBytes,FileOptions.SequentialScan)){
         cancellation.ThrowIfCancellationRequested();
@@ -200,7 +209,8 @@ static string ReadTextStreamVersion(string name,int? codePage,bool needMixedByte
         else if(firstCount>=2&&byteBuf[0]==0xFE&&byteBuf[1]==0xFF){offset=2;detected=1201;}
         bool bom=offset>0;
         if(bom&&codePage.HasValue&&detected!=codePage.Value)throw new InvalidDataException(TranslatedText(SavedLanguage(),"선택한 인코딩과 파일의 BOM이 다릅니다. 자동 감지 또는 BOM에 맞는 인코딩을 선택해 주세요."));
-        int selectedPage=codePage??(bom?detected:65001);
+        int? inferredLegacy=!codePage.HasValue&&!bom&&inferredCodePage.HasValue&&!String.IsNullOrEmpty(expectedFingerprint)&&DocumentEncoding.IsLegacyCodePage(inferredCodePage.Value)?inferredCodePage:null;
+        int selectedPage=codePage??(bom?detected:(inferredLegacy??65001));
         switch(selectedPage){
             case 65001:encoding=new UTF8Encoding(bom,true);break;
             case 1200:encoding=new UnicodeEncoding(false,bom,true);break;
@@ -209,16 +219,36 @@ static string ReadTextStreamVersion(string name,int? codePage,bool needMixedByte
             case 12001:encoding=new UTF32Encoding(true,bom,true);break;
             default:encoding=Encoding.GetEncoding(selectedPage,EncoderFallback.ExceptionFallback,DecoderFallback.ExceptionFallback);break;
         }
-        string text;
-        int crlf,lf,cr;
+        string text=null;
+        version=null;
+        int crlf=0,lf=0,cr=0;
+        bool retryAuto=false;
         try{
             text=DecodeStreamText(stream,byteBuf,firstCount,offset,limit,encoding,out version,out crlf,out lf,out cr,cancellation);
+            if(inferredLegacy.HasValue&&!String.Equals(version,expectedFingerprint,StringComparison.Ordinal))retryAuto=true;
         }catch(DecoderFallbackException){
             if(bom||codePage.HasValue)throw;
-            encoding=StrictEncoding(3);
-            stream.Position=0;
-            firstCount=ReadStreamChunk(stream,byteBuf,(int)Math.Min(byteBuf.Length,limit),cancellation);
-            text=DecodeStreamText(stream,byteBuf,firstCount,0,limit,encoding,out version,out crlf,out lf,out cr,cancellation);
+            retryAuto=true;
+        }
+        if(retryAuto){
+            if(inferredLegacy.HasValue){
+                encoding=new UTF8Encoding(false,true);
+                stream.Position=0;
+                firstCount=ReadStreamChunk(stream,byteBuf,(int)Math.Min(byteBuf.Length,limit),cancellation);
+                try{
+                    text=DecodeStreamText(stream,byteBuf,firstCount,0,limit,encoding,out version,out crlf,out lf,out cr,cancellation);
+                }catch(DecoderFallbackException){
+                    encoding=StrictEncoding(3);
+                    stream.Position=0;
+                    firstCount=ReadStreamChunk(stream,byteBuf,(int)Math.Min(byteBuf.Length,limit),cancellation);
+                    text=DecodeStreamText(stream,byteBuf,firstCount,0,limit,encoding,out version,out crlf,out lf,out cr,cancellation);
+                }
+            }else{
+                encoding=StrictEncoding(3);
+                stream.Position=0;
+                firstCount=ReadStreamChunk(stream,byteBuf,(int)Math.Min(byteBuf.Length,limit),cancellation);
+                text=DecodeStreamText(stream,byteBuf,firstCount,0,limit,encoding,out version,out crlf,out lf,out cr,cancellation);
+            }
         }
         newline=ChooseNewline(crlf,lf,cr);
         alreadyNormalized=newline=="\r"||(newline=="\r\n"?(lf==0&&cr==0):(crlf==0&&cr==0));
@@ -439,7 +469,7 @@ async System.Threading.Tasks.Task WriteConvertedToPathAsync(string target,Encodi
     StoreCommittedBaseline(original,snapshot,newline,plain,saveCompletedCurrentState,assetBaseChanged);
     if(saveCompletedCurrentState){if(source!=null)source.BreakTypingRun();History.SealTypingRun();ForgetRecovery(activeDocument);}
     if(assetBaseChanged)UpdateUndoRedoTools();
-    RememberRecent(target);CaptureTab();SaveFilePositionAfterPublish(pathChanged);if(pathChanged)RefreshFolderSearchAfterNewFile(target);FolderDocumentSaved();UpdateTitle();
+    RememberRecent(target);CaptureTab();SaveFilePositionAfterPublish(pathChanged);if(pathChanged||!resolvedTarget.Exists)RefreshFolderSearchAfterNewFile(target);FolderDocumentSaved();UpdateTitle();
 }
 bool WaitForSaveTask(System.Threading.Tasks.Task<bool> task,int timeoutMilliseconds=300000){
     if(task.IsCompleted)return task.GetAwaiter().GetResult();

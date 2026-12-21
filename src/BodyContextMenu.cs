@@ -64,7 +64,7 @@ public partial class MainWindow {
             bodyMenuPressAnchor=pressDocument.CreateAnchor(Math.Max(0,Math.Min(offset,pressDocument.TextLength)));
             bodyMenuPressAnchor.MovementType=offset<pressCaret?AnchorMovementType.BeforeInsertion:AnchorMovementType.AfterInsertion;
         }
-        if(editor.OwnsActiveComposition){
+        if(EditorOwnsComposition()){
             bool keep=BodySelectionContains(local);
             bodyMenuPressDrawn=!keep&&BodyDrawnBlockAt(local);
             DeferBodyPress(editor,offset,keep,bodyMenuPressDrawn);
@@ -108,13 +108,13 @@ public partial class MainWindow {
         changed=delegate{cleanup();};
         area.PreviewMouseDown+=pressed;area.PreviewKeyDown+=typed;editor.DocumentChanged+=changed;
         bodyPressCleanup=cleanup;bodyPressOwner=editor;
-        editor.RunAfterComposition(delegate{
+        RunAfterEditorComposition("body press",delegate{
             cleanup();
             if(generation!=bodyPressGeneration)return;
             if(!Object.ReferenceEquals(source,editor)||!Object.ReferenceEquals(editor.Document,document)||anchor.IsDeleted||editor.Visibility!=Visibility.Visible)return;
             if(drawn){if(editor.SelectionLength>0)editor.Select(editor.CaretIndex,0);return;}
             editor.Select(Math.Max(0,Math.Min(anchor.Offset,document.TextLength)),0);
-        });
+        },captureCommitTarget:false);
     }
     // AvalonEdit can map whitespace outside the painted selection to a selected offset; hit-test the painted rectangles.
     bool BodySelectionContains(Point local){
@@ -205,10 +205,10 @@ public partial class MainWindow {
         bodyMenu.Closed+=BodyMenuClosed;
         bodyCodeCopy=BodyItem("코드 복사","",delegate{CopyBodyCode();});
         bodySepCode=BodySeparator();
-        bodySelectAll=BodyItem("모두 선택","edit.selectAll",delegate{bodyPressGeneration++;source.SelectAll();});
+        bodySelectAll=BodyItem("모두 선택","edit.selectAll",delegate{bodyPressGeneration++;SelectAllFromMenu();});
         bodySepAll=BodySeparator();
-        bodyCopy=BodyItem("복사","edit.copy",delegate{source.Copy();});
-        bodyCopyPlain=BodyItem("서식 없이 복사","edit.copyPlain",delegate{CopyReadable();});
+        bodyCopy=BodyItem("복사","edit.copy",CopyFromMenu);
+        bodyCopyPlain=BodyItem("서식 없이 복사","edit.copyPlain",CopyPlainFromMenu);
         bodyCut=BodyItem("잘라내기","edit.cut",CutFromMenu);
         bodySepPaste=BodySeparator();
         bodyPaste=BodyItem("붙여넣기","edit.paste",delegate{PasteClipboard(false);});

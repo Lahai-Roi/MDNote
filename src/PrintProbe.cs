@@ -212,6 +212,10 @@ internal static class PrintProbe {
         string r53NestedUlText=new TextRange(r53NestedUl.ContentStart,r53NestedUl.ContentEnd).Text;
         Check("shared-parser","r53-html-ol-preserves-nested-ul",
             r53NestedUlText.Contains("1.  first")&&r53NestedUlText.Contains("•  nested bullet")&&r53NestedUlText.Contains("2.  second")&&!r53NestedUlText.Contains("3.  "),r53NestedUlText);
+        var w290NestedLi=ParseSharedFixture("<ul>\n<li>outer\n<ul>\n<li>inner\ncontinued</li>\n</ul>\n</li>\n</ul>");
+        string w290NestedLiText=new TextRange(w290NestedLi.ContentStart,w290NestedLi.ContentEnd).Text;
+        Check("shared-parser","w290-html-nested-li-depth-guard",
+            w290NestedLiText.Contains("outer")&&w290NestedLiText.Contains("inner")&&w290NestedLiText.Contains("continued")&&!w290NestedLiText.Contains("</li>"),w290NestedLiText);
         var r53MdBullet=ParseSharedFixture("<ol>\n<li>first</li>\n\n- md bullet\n\n<li>second</li>\n</ol>");
         string r53MdBulletText=new TextRange(r53MdBullet.ContentStart,r53MdBullet.ContentEnd).Text;
         Check("shared-parser","r53-html-ol-ignores-markdown-bullet",
@@ -238,6 +242,19 @@ internal static class PrintProbe {
         Check("shared-parser","r55-html-multiline-h2-align-center",
             r55AlignP!=null&&r55AlignP.TextAlignment==TextAlignment.Center&&new TextRange(r55AlignP.ContentStart,r55AlignP.ContentEnd).Text.Contains("Centered Title"),
             r55AlignP==null?"null":r55AlignP.TextAlignment.ToString());
+        foreach(bool rich in new[]{false,true}){
+            foreach(string headingSource in new[]{"<h2 align=\"center\">\nTitle **bold**\n</h2>","<h2>\nTitle **bold**\n</h2>"}){
+                bool aligned=headingSource.Contains("align");
+                var headingDoc=rich?Markdown.ParseSelectionForRichCopy(new ICSharpCode.AvalonEdit.Document.TextDocument(headingSource),0,headingSource.Length,true,14,"Segoe UI",Brushes.Black,false,null):ParseSharedFixture(headingSource);
+                Paragraph headingP=null;
+                foreach(Block b in headingDoc.Blocks){var sec=b as Section;if(sec!=null)headingP=sec.Blocks.FirstBlock as Paragraph;else if(b is Paragraph)headingP=(Paragraph)b;if(headingP!=null)break;}
+                string written=MarkdownWriter.Write(headingDoc);
+                Check("shared-parser","r56-html-multiline-heading-styled-"+(aligned?"aligned-":"plain-")+rich,
+                    headingP!=null&&headingP.FontSize>14&&headingP.FontWeight==FontWeights.Bold&&(!aligned||headingP.TextAlignment==TextAlignment.Center)&&
+                    new TextRange(headingP.ContentStart,headingP.ContentEnd).Text.Contains("Title bold")&&written==headingSource,
+                    (headingP==null?"null":headingP.FontSize+" "+headingP.FontWeight+" "+headingP.TextAlignment)+" | "+written);
+            }
+        }
         var r55NestedAlign=ParseSharedFixture("<div align=\"right\">\n<h2 align=\"center\">\nInner Center\n</h2>\nOuter Right\n</div>");
         TextAlignment innerAlign=TextAlignment.Left,outerAlign=TextAlignment.Left;
         var alignWalk=new Stack<Block>();
@@ -777,6 +794,8 @@ internal static class PrintProbe {
         Check("rules","heading-c-hash",heading!=null&&ParagraphText(heading)=="C#"&&Math.Abs(heading.FontSize-size*Markdown.HeadingScale(3))<0.01,"text=["+ParagraphText(heading)+"] size="+F(heading==null?0:heading.FontSize));
         Paragraph closing=FirstParagraph(Markdown.Parse("## 제목 ##",size,"Malgun Gothic",Brushes.Black,false,""));
         Check("rules","heading-closing-run",ParagraphText(closing)=="제목","text=["+ParagraphText(closing)+"]");
+        Paragraph alignedHeading=FirstParagraph(Markdown.Parse("<h1 align=\"center\">Title</h1>",size,"Malgun Gothic",Brushes.Black,false,""));
+        Check("rules","w290-html-heading-align",alignedHeading!=null&&ParagraphText(alignedHeading)=="Title"&&alignedHeading.TextAlignment==TextAlignment.Center,"text=["+ParagraphText(alignedHeading)+"]");
         Paragraph entity=FirstParagraph(Markdown.Parse("&copy; 2026",size,"Malgun Gothic",Brushes.Black,false,""));
         Check("rules","entity-decode",ParagraphText(entity)=="© 2026","text=["+ParagraphText(entity)+"]");
         Paragraph link=FirstParagraph(Markdown.Parse("[w](https://x/A_(b))",size,"Malgun Gothic",Brushes.Black,false,""));

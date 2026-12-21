@@ -109,6 +109,10 @@ internal static class MarkdownClipboard {
         MarkdownLivePreview.ListPrefix list;
         bool canIncludeList=MarkdownLivePreview.ReadList(lineText,quote.BodyStart,out list)&&
             start<=line.Offset+list.Body&&start+length>line.Offset+list.MarkerEnd;
+        if(!extendPrefix){
+            string mixed=MixedCodeSelection(document,start,length);
+            if(mixed!=null)return mixed;
+        }
         if(!extendPrefix&&(!canIncludeList||start>line.Offset+list.Start))return document.GetText(start,length);
         var block=MarkdownPlainText.BlockAtKnown(document,line);
         if(!block.StateKnown)return null;
@@ -120,6 +124,33 @@ internal static class MarkdownClipboard {
         }
         startsWithList=canIncludeList&&!block.InTable&&copyStart<=line.Offset+list.Start;
         return document.GetText(copyStart,length+(start-copyStart));
+    }
+    static string MixedCodeSelection(TextDocument document,int start,int length){
+        if(!MarkdownLivePreview.HasAttachedSession(document))return null;
+        var block=MarkdownPlainText.BlockAtKnown(document,document.GetLineByOffset(start));
+        if(!block.StateKnown||block.Kind!=MarkdownLivePreview.LineBlockKind.Code)return null;
+        var segments=MarkdownPlainText.ClassifySelection(document,start,length,false);
+        bool mixed=false;
+        for(int i=0;i<segments.Count&&!mixed;i++)
+            mixed=segments[i].Kind==MarkdownPlainText.SelectionSegmentKind.Markdown||segments[i].Kind==MarkdownPlainText.SelectionSegmentKind.InlineMarkdown;
+        if(!mixed)return null;
+        var result=new System.Text.StringBuilder(length+16);
+        for(int i=0;i<segments.Count;i++){
+            if(i>0)result.Append('\n');
+            string text=segments[i].Text??"";
+            if(segments[i].Kind!=MarkdownPlainText.SelectionSegmentKind.CodeBlock){result.Append(text);continue;}
+            bool trailing=text.EndsWith("\n",StringComparison.Ordinal);
+            string body=trailing?text.Substring(0,text.Length-1):text;
+            int run=0,longest=0;
+            for(int c=0;c<body.Length;c++){
+                run=body[c]=='`'?run+1:0;
+                if(run>longest)longest=run;
+            }
+            string fence=new string('`',Math.Max(3,longest+1));
+            result.Append(fence).Append(segments[i].Language??"").Append('\n').Append(body).Append('\n').Append(fence);
+            if(trailing)result.Append('\n');
+        }
+        return result.ToString();
     }
     internal static int LivePrefixEnd(string line){
         MarkdownLivePreview.HeadingRange heading;

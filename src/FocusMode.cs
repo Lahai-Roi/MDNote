@@ -248,8 +248,21 @@ public partial class MainWindow {
 
         void KeyPressed(object sender,KeyEventArgs e){
             if(!typeOn)return;
-            Key key=e.Key==Key.System?e.SystemKey:e.Key;
-            switch(key){case Key.LeftCtrl:case Key.RightCtrl:case Key.LeftShift:case Key.RightShift:case Key.LeftAlt:case Key.RightAlt:case Key.LWin:case Key.RWin:case Key.ImeProcessed:case Key.None:return;}
+            Key key=ShortcutGesture.EventKey(e,false);
+            ModifierKeys modifiers=CommandModifiers();
+            if((modifiers&(ModifierKeys.Alt|ModifierKeys.Windows))!=0)return;
+            switch(key){
+                case Key.Up:case Key.Down:case Key.Left:case Key.Right:
+                case Key.Home:case Key.End:case Key.PageUp:case Key.PageDown:break;
+                default:
+                    if(!owner.editing)return;
+                    if((modifiers&ModifierKeys.Control)!=0){
+                        if(key!=Key.V&&key!=Key.Z&&key!=Key.Y&&key!=Key.X&&key!=Key.Back&&key!=Key.Delete)return;
+                    }else if(key!=Key.Back&&key!=Key.Delete&&key!=Key.Enter&&key!=Key.Tab&&key!=Key.Space&&
+                             !(key>=Key.D0&&key<=Key.D9)&&!(key>=Key.A&&key<=Key.Z)&&
+                             !(key>=Key.NumPad0&&key<=Key.Divide)&&!(key>=Key.Oem1&&key<=Key.OemBackslash))return;
+                    break;
+            }
             centrePending=true;QueueCentre();
         }
         void MouseUsed(object sender,EventArgs e){if(!typeOn)return;CancelCentre();centredRowTop=Double.NaN;}

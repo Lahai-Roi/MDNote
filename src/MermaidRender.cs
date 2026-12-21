@@ -60,6 +60,18 @@ static class MermaidRender {
         lastDip = pixelsPerDip;
         return lastSuffix = "\u0001" + family + "\u0001" + size.ToString("0.###", CultureInfo.InvariantCulture) + "\u0001" + pixelsPerDip.ToString("0.###", CultureInfo.InvariantCulture);
     }
+    internal static bool WithinSourceLimits(int length, int bodyLines) {
+        return length <= SourceLimit && bodyLines < BlockLines;
+    }
+    internal static bool WithinSourceLimits(string rawSource) {
+        if (rawSource == null || rawSource.Length > SourceLimit) return false;
+        int bodyLines = 1;
+        for (int i = 0; i < rawSource.Length; i++) {
+            char c = rawSource[i];
+            if (c == '\r' || (c == '\n' && (i == 0 || rawSource[i - 1] != '\r'))) bodyLines++;
+        }
+        return WithinSourceLimits(rawSource.Length, bodyLines);
+    }
     static readonly char[] FenceTail = new char[] { '\n', ' ', '\t' };
     internal static string FenceSource(string text) {
         if (text.IndexOf('\r') >= 0) text = text.Replace("\r\n", "\n").Replace('\r', '\n');
@@ -672,7 +684,7 @@ internal static partial class MarkdownLivePreview {
             if (closer == null) return;
             block.Closer = closer;
             int start = opener.Offset + opener.TotalLength, length = closer.Offset - start;
-            if (count < 2 || length <= 0 || length > MermaidRender.SourceLimit) return;
+            if (count < 2 || length <= 0 || !MermaidRender.WithinSourceLimits(length, count - 1)) return;
             string text = MermaidRender.FenceSource(Document.GetText(start, length));
             if (text.Trim().Length == 0) return;
             block.Source = text;
@@ -737,7 +749,7 @@ internal static partial class MarkdownLivePreview {
         }
         void MermaidFold(MermaidBlock block, bool show) {
             DocumentLine opener = block.Opener;
-            if (show && MermaidPending(block)) show = false;
+            if (show && (MermaidPending(block) || IsUserCollapsedLine(opener))) show = false;
             if (show && OwnsFoldSection(opener, block.Section) && block.Section.Start == opener.NextLine && block.Section.End == block.Closer) { block.Folded = true; return; }
             ReleaseOwnedFoldSection(opener, block.Section);
             block.Section = null;
@@ -785,7 +797,7 @@ internal static partial class MarkdownLivePreview {
         internal void PrepareMermaid(DocumentLine line, LineInfo info) {
             MermaidBlock block = null;
             if (mermaid != null) mermaid.TryGetValue(line, out block);
-            if ((!info.Mermaid && block == null) || IsDetailsCollapsedLine(line)) return;
+            if ((!info.Mermaid && block == null) || IsUserCollapsedLine(line)) return;
             if (block != null && MermaidPending(block)) { MermaidDefer(block); return; }
             if (!info.Mermaid) {
                 MermaidUnfold(block);
@@ -855,7 +867,7 @@ internal static partial class MarkdownLivePreview {
                 before = blocks.Before(opener.LineNumber);
             }
             LineInfo info = Info(opener);
-            if (!info.FenceLine || !info.Mermaid || IsDetailsCollapsedLine(opener)) return;
+            if (!info.FenceLine || !info.Mermaid || IsUserCollapsedLine(opener)) return;
             MermaidBlock block;
             if (mermaid != null && mermaid.TryGetValue(opener, out block)) {
                 if (MermaidPending(block)) { MermaidDefer(block); return; }
@@ -953,7 +965,7 @@ internal static partial class MarkdownLivePreview {
                 state = after;
                 if (!opens) continue;
                 DocumentLine line = Document.GetLineByNumber(number);
-                if (IsDetailsCollapsedLine(line)) continue;
+                if (IsUserCollapsedLine(line)) continue;
                 LineInfo info = Info(line);
                 if (!info.Mermaid) continue;
                 if (mermaid != null && mermaid.ContainsKey(line)) continue;
@@ -1129,7 +1141,7 @@ internal static partial class MarkdownLivePreview {
             List<MermaidBlock> dead = null, changed = null;
             List<bool> shows = null;
             foreach (MermaidBlock block in mermaid.Values) {
-                if (IsDetailsCollapsedLine(block.Opener)) continue;
+                if (IsUserCollapsedLine(block.Opener)) continue;
                 if (MermaidPending(block)) continue;
                 if (retryOnly && (block.Dirty || !MermaidInViewport(block))) continue;
                 if (MermaidAlive(block.Opener) && !blocks.TryEnsure(block.Opener.LineNumber, MermaidRender.BlockLines)) {
@@ -1199,7 +1211,7 @@ internal static partial class MarkdownLivePreview {
             double before = snapOpenerTop ? 0 : (above ? View.GetVisualTopByDocumentLine(anchorNumber) - View.VerticalOffset : 0);
             for (int i = 0; i < changed.Count; i++) {
                 MermaidBlock block = changed[i];
-                if (IsDetailsCollapsedLine(block.Opener)) continue;
+                if (IsUserCollapsedLine(block.Opener)) continue;
                 MermaidFold(block, shows[i]);
                 int start = block.Opener.Offset;
                 int end = MermaidAlive(block.Closer) ? block.Closer.EndOffset : block.Opener.EndOffset;
@@ -1277,7 +1289,7 @@ internal static partial class MarkdownLivePreview {
             double anchorY = 0;
             for (int c = 0; c < candidates.Count; c++) {
                 MermaidBlock block = candidates[c];
-                if (IsDetailsCollapsedLine(block.Opener)) continue;
+                if (IsUserCollapsedLine(block.Opener)) continue;
 #if PROBES
                 MermaidRender.DiagCaretBlockVisits++;
 #endif

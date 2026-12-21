@@ -22,6 +22,7 @@ public partial class MainWindow {
     DiskStamp documentStamp;
     bool diskFileMissing {get{return IsMissingDiskStamp(documentStamp);}}
     static bool IsMissingDiskStamp(DiskStamp stamp){return stamp!=null&&!stamp.Exists&&stamp.Fingerprint=="missing"&&(stamp.Declined==null||!stamp.Declined.Exists);}
+    static bool IsKnownPresentDiskStamp(DiskStamp stamp){return stamp!=null&&(stamp.Exists||(stamp.Declined!=null&&stamp.Declined.Exists));}
     bool externalChecking,externalCheckQueued;
 #if PROBES
     internal static Func<string,string,bool> ExternalChangeDialog;
@@ -54,8 +55,7 @@ public partial class MainWindow {
         if(activeDocument==null||ExternalCheckBlocked())return;
         DiskStamp stamp=documentStamp;
         if(stamp==null||path==null||path.Length==0||!SameFullPath(stamp.FullPath,path))return;
-        SourceEditor owner=source;
-        if(owner!=null&&owner.Visibility==Visibility.Visible&&owner.ImeBusy){owner.RunAfterComposition(delegate{RunExternalCheck();});return;}
+        if(EditorOwnsComposition()){RunAfterEditorComposition("external file check",delegate{if(!EditorOwnsComposition())RunExternalCheck();});return;}
         int generation=tabSwitchGeneration;
         externalChecking=true;
         try{await EvaluateExternalChange(stamp,generation);}
@@ -77,8 +77,7 @@ public partial class MainWindow {
         if(!ExternalCheckCurrent(stamp,generation)||(!Program.IsSelfTest&&!IsActive))return;
         if(now.Unavailable)return;
         if(!now.Exists){
-            bool knownPresent=stamp.Exists||(stamp.Declined!=null&&stamp.Declined.Exists);
-            if(!knownPresent)return;
+            if(!IsKnownPresentDiskStamp(stamp))return;
             now.LastContent=stamp.Exists?(documentFingerprint=="missing"?null:documentFingerprint):stamp.LastContent;
             now.Fingerprint="missing";documentStamp=now;documentFingerprint="missing";documentFingerprintPath=full;
             CaptureTab();UpdateTitle();
@@ -104,7 +103,7 @@ public partial class MainWindow {
         if(reload){
             now.Fingerprint=disk;stamp.FailedReload=now;
             try{if(await ReloadFromDisk(full,stamp,generation))stamp.FailedReload=null;}
-            catch(Exception error){if(ExternalCheckCurrent(stamp,generation))ReportFileOpenError(error);}
+            catch(Exception error){if(ExternalCheckCurrent(stamp,generation)){if(error is IOException||error is UnauthorizedAccessException)stamp.FailedReload=null;ReportFileOpenError(error);}}
             return;
         }
         RecordDeclinedExternalChange(stamp,now,disk);
@@ -151,8 +150,8 @@ public partial class MainWindow {
         ForgetRecovery(activeDocument);
         if(source!=null&&source.Document!=null){
             var document=source.Document;int target=Math.Max(1,Math.Min(line,document.LineCount));
-            var placed=document.GetLineByNumber(target);int offset=placed.Offset+Math.Max(0,Math.Min(column,placed.Length));
-            RestoreMovedTabView(offset,top);
+            var placed=document.GetLineByNumber(target);int offset=ClampCaretOffset(document,placed.Offset+Math.Max(0,Math.Min(column,placed.Length)));
+            RunWithoutNavigationHistory(delegate{RestoreMovedTabView(offset,top);});
         }
         CaptureTab();UpdateTitle();
         return true;

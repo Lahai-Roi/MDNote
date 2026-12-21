@@ -81,9 +81,14 @@ void UpdateTableTools(){
     HookTableLevelEdits();
     int first=0;bool table=false;
     if(shown&&source!=null&&source.Document!=null){
-        var info=MarkdownLivePreview.BlockAt(source.Document,source.Document.GetLineByOffset(source.CaretIndex),false,MarkdownLivePreview.KeystrokeBlockScanLimit);
-        table=info.InTable&&info.TableFirstLine>0;
-        first=info.TableFirstLine;
+        var caretLine=source.Document.GetLineByOffset(source.CaretIndex);
+        var head=livePreview.Info(caretLine).TableStart;
+        if(head!=null&&!head.IsDeleted&&head.LineNumber>0&&head.LineNumber<=caretLine.LineNumber){table=true;first=head.LineNumber;}
+        else{
+            var info=MarkdownLivePreview.BlockAt(source.Document,caretLine,false,MarkdownLivePreview.KeystrokeBlockScanLimit);
+            table=info.InTable&&info.TableFirstLine>0;
+            first=info.TableFirstLine;
+        }
     }
     int alignment=shown?LiveColumnAlignment(table,first):-1;
     for(int i=6;i<9&&i<tableActions.Count;i++)tableActions[i].Tag=i-6==alignment?"Active":null;

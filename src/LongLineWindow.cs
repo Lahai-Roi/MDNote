@@ -362,10 +362,11 @@ internal static class LongLineWindow {
             if (state == null) {
                 if (line.EndOffset == e.Offset + e.InsertionLength) CurrentWindow(line, line.Length);
             } else if (changingTail || (!state.Horizontal && changingEnd == line.EndOffset)) {
-                int width = state.Horizontal ? Math.Max(WindowChars, state.End - state.Start) : WindowChars;
+                int width = state.Horizontal ? Math.Max(WindowChars, state.End - state.Start) : VerticalCapacity(state);
                 state.Range = new WindowRange(document, line, line.Length - width, line.Length, width);
             } else {
-                state.Range = new WindowRange(document, line, changingStart - line.Offset, state.Horizontal ? changingEnd - line.Offset : -1);
+                state.Range = state.Horizontal ? new WindowRange(document, line, changingStart - line.Offset, changingEnd - line.Offset)
+                    : Starting(state, line, changingStart - line.Offset);
             }
         }
 
@@ -383,8 +384,8 @@ internal static class LongLineWindow {
                 double width = View.ActualWidth > 1 ? View.ActualWidth : Math.Max(100, editor.ActualWidth);
                 double space = Math.Max(1, View.WideSpaceWidth);
                 state = new LineWindow { Line = line, Horizontal = !lastWrap, RowHeight = View.DefaultLineHeight,
-                    CharsPerRow = Math.Max(8, width / space), CharWidth = space,
-                    Range = new WindowRange(document, line, target - WindowChars / 2) };
+                    CharsPerRow = Math.Max(8, width / space), CharWidth = space };
+                state.Range = Centered(state, line, target);
                 windows.Add(line, state);
                 cacheOrder.AddLast(line);
             }
@@ -428,8 +429,8 @@ internal static class LongLineWindow {
             if (state.Horizontal && finish - beginning <= MaxHorizontalWindowChars) {
                 int padding = Math.Min(Margin, (MaxHorizontalWindowChars - (finish - beginning)) / 2);
                 range = new WindowRange(document, line, beginning - padding, finish + Math.Min(padding, line.Length - finish));
-            } else if (!state.Horizontal && finish - beginning <= WindowChars && (range.Start > beginning || range.End < finish))
-                range = new WindowRange(document, line, range.Start > beginning ? beginning : finish - WindowChars);
+            } else if (!state.Horizontal && finish - beginning <= VerticalCapacity(state) && (range.Start > beginning || range.End < finish))
+                range = Starting(state, line, range.Start > beginning ? beginning : finish - VerticalCapacity(state));
             Rebuild(state, range, anchor, screen, anchor == beginning ? finish : beginning);
             if (!state.Horizontal) QueueLayout(true);
             return true;
@@ -497,9 +498,29 @@ internal static class LongLineWindow {
 
         WindowRange Around(LineWindow state, int at, double screen) {
             double bias = state.Horizontal ? 0 : (Viewport / 2 - screen) * state.CharsPerRow / state.RowHeight;
-            int room = WindowChars / 2 - Margin;
-            int start = at - WindowChars / 2 + (int)Math.Round(Math.Max(-room, Math.Min(room, bias)));
-            return new WindowRange(document, state.Line, start);
+            int room = VerticalCapacity(state) / 2 - Margin;
+            return Centered(state, state.Line, at + (int)Math.Round(Math.Max(-room, Math.Min(room, bias))));
+        }
+
+        int VerticalCapacity(LineWindow state) {
+            if (state.Horizontal) return WindowChars;
+            double height = Scroll.ViewportHeight;
+            if (!IsFinite(height) || height <= 1 || !(state.RowHeight > 0) || !(state.CharsPerRow > 0)) return WindowChars;
+            double needed = Math.Ceiling(height / state.RowHeight + 1) * state.CharsPerRow;
+            if (!(needed > WindowChars)) return WindowChars;
+            return (int)Math.Min(MaxHorizontalWindowChars, Math.Ceiling(needed) + 2 * Margin);
+        }
+
+        WindowRange Starting(LineWindow state, DocumentLine line, int start) {
+            int capacity = VerticalCapacity(state);
+            if (capacity <= WindowChars) return new WindowRange(document, line, start);
+            capacity = Math.Min(capacity, line.Length);
+            start = Math.Max(0, Math.Min(line.Length - capacity, start));
+            return new WindowRange(document, line, start, start + capacity);
+        }
+
+        WindowRange Centered(LineWindow state, DocumentLine line, int center) {
+            return Starting(state, line, center - VerticalCapacity(state) / 2);
         }
 
         void RememberCaret() {
@@ -707,10 +728,10 @@ internal static class LongLineWindow {
                     if (!folded && !metrics) continue;
                     at = OffsetAt(visual, (first + last) / 2, out screen);
                     if (folded) {
-                        range = new WindowRange(document, line, at - WindowChars / 2);
+                        range = Centered(state, line, at);
                         bool fits = (state.End - state.Start) * state.RowHeight / state.CharsPerRow >= last - first;
-                        double hysteresis = fits ? Math.Min(Margin, state.CharsPerRow * 2) : Margin;
-                        if (state.Range.Contains(at) && Math.Abs(range.Start - state.Start) < hysteresis) range = state.Range;
+                        double hysteresis = Math.Min(Margin, state.CharsPerRow * 2);
+                        if (fits && state.Range.Contains(at) && Math.Abs(range.Start - state.Start) < hysteresis) range = state.Range;
                     }
                     double y = Screen(state, caret);
                     if (y >= 0 && y <= viewport && (!folded || !range.Contains(caret))) {
@@ -765,7 +786,7 @@ internal static class LongLineWindow {
             int relative = OffsetAt(visual, Axis(point) + Origin, out screen, true);
             if (relative < 0) return;
             LineWindow state = CurrentWindow(visual.FirstDocumentLine);
-            Rebuild(state, new WindowRange(document, state.Line, relative - WindowChars / 2), relative, screen);
+            Rebuild(state, Centered(state, state.Line, relative), relative, screen);
         }
 
         void PreviewExecuted(object sender, ExecutedRoutedEventArgs e) {
@@ -794,7 +815,7 @@ internal static class LongLineWindow {
                 forward ? LogicalDirection.Forward : LogicalDirection.Backward, CaretPositioningMode.WordStart);
             if (target < line.Offset || target > line.EndOffset || state.Range.Contains(target - line.Offset)) return;
             double screen = editor.WordWrap && IsFinite(lastCaretY) ? lastCaretY : Viewport / 2;
-            Rebuild(state, new WindowRange(document, line, target - line.Offset - WindowChars / 2), target - line.Offset, screen);
+            Rebuild(state, Centered(state, line, target - line.Offset), target - line.Offset, screen);
             MoveCaret(new TextViewPosition(document.GetLocation(target)), c == EditingCommands.SelectLeftByWord || c == EditingCommands.SelectRightByWord, double.NaN);
             e.Handled = true;
         }
@@ -821,7 +842,7 @@ internal static class LongLineWindow {
             if (relative < 0) return;
             if (!(screen >= HorizontalInset && screen <= Viewport - HorizontalInset)) screen = Viewport / 2;
             LineWindow state = CurrentWindow(target);
-            Rebuild(state, new WindowRange(document, target, relative - WindowChars / 2), relative, screen);
+            Rebuild(state, Centered(state, target, relative), relative, screen);
             MoveCaret(new TextViewPosition(document.GetLocation(target.Offset + relative)), select, x);
             QueueLayout(true);
             e.Handled = true;

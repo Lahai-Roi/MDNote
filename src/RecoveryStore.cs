@@ -44,13 +44,12 @@ internal static bool TryClaimForRestore(string sourceFile,out string claimedFile
         lock(gate){
             bool claimed;
             if(localRestores.TryGetValue(target,out claimed)&&claimed)return false;
-            using(var source=OpenDraft(sourceFile)){
-                OwnerLock(root);
-                if(IsOwnFile(sourceFile))target=sourceFile;
-                else{
-                    string sourceOwner=Path.GetFileName(sourceFile).Substring(0,32);
-                    using(var abandoned=AcquireOwnerLock(root,sourceOwner))File.Move(sourceFile,target);
-                }
+            using(OpenDraft(sourceFile)){}
+            OwnerLock(root);
+            if(IsOwnFile(sourceFile))target=sourceFile;
+            else{
+                string sourceOwner=Path.GetFileName(sourceFile).Substring(0,32);
+                using(var abandoned=AcquireOwnerLock(root,sourceOwner))File.Move(sourceFile,target);
             }
             localRestores[target]=true;
             claimedFile=target;recordId=id;
@@ -118,7 +117,7 @@ static bool WriteSyncCore(string id,RecoveryRecord record,ITextSource snapshot,s
             }
             output.Flush();stream.Flush(true);
         }
-        if(owned){lock(gate){if(HardVersion(id)!=revision)return false;if(File.Exists(target))File.Replace(temp,target,null);else File.Move(temp,target);}}
+        if(owned){lock(gate){if(HardVersion(id)!=revision)return false;DiskFile.PublishStagedFile(temp,target,null);}}
         else File.Move(temp,target);
         temp=null;LastError=null;return true;
     }catch(Exception error){LastError=error;}finally{if(temp!=null)try{File.Delete(temp);}catch(IOException){}catch(UnauthorizedAccessException){}}
@@ -144,7 +143,7 @@ static async Task<bool> SaveAsync(string id,int revision,string root,string targ
                     using(var reader=snapshot!=null?snapshot.CreateReader():new StringReader(text)){char[] chars=new char[16384];byte[] bytes=new byte[chars.Length*2];int read;while((read=reader.Read(chars,0,chars.Length))>0){lock(gate){if(HardVersion(id)!=revision)return;}Buffer.BlockCopy(chars,0,bytes,0,read*2);output.Write(bytes,0,read*2);}}
                     output.Flush();stream.Flush(true);
                 }
-                lock(gate){if(HardVersion(id)!=revision)return;if(File.Exists(target))File.Replace(temp,target,null);else File.Move(temp,target);temp=null;committed=true;}
+                lock(gate){if(HardVersion(id)!=revision)return;DiskFile.PublishStagedFile(temp,target,null);temp=null;committed=true;}
                 LastError=null;
             }catch(Exception error){LastError=error;}
             finally{if(temp!=null)try{File.Delete(temp);}catch(IOException){}catch(UnauthorizedAccessException){}}

@@ -83,7 +83,7 @@ namespace MDNote {public partial class MainWindow {
         return true;
     }
     bool HasConfirmedUnsavedChanges(){SyncCleanFromSource();return HasUnsavedChanges;}
-    void QueueEditorRefresh(bool content,bool preserveBlockCache=false){if(loading||pipelineBusy)return;if(refreshOperation==null||refreshOperation.Status!=DispatcherOperationStatus.Pending)refreshOperation=Dispatcher.BeginInvoke(DispatcherPriority.Background,new Action(delegate{refreshOperation=null;if(MenuOwnsFocus()){if(ImeTrace.Enabled)ImeTrace.Write("editor refresh deferred menu focus focus="+FocusName());QueueRefreshAfterMenu();return;}if(!RichCompositionLive)FlushDocumentChanges();}));}
+    void QueueEditorRefresh(bool content,bool preserveBlockCache=false){if(loading||pipelineBusy)return;if(refreshOperation==null||refreshOperation.Status!=DispatcherOperationStatus.Pending)refreshOperation=Dispatcher.BeginInvoke(DispatcherPriority.Background,new Action(delegate{refreshOperation=null;if(MenuOwnsFocus()){if(ImeTrace.Enabled)ImeTrace.Write("editor refresh deferred menu focus focus="+FocusName());QueueRefreshAfterMenu();return;}FlushDocumentChanges();}));}
 #if PROBES
     internal Action<string,double> PipelineMeasurement=null;
     void MeasurePipeline(string stage,ref long timestamp){if(PipelineMeasurement==null)return;long now=System.Diagnostics.Stopwatch.GetTimestamp();PipelineMeasurement(stage,(now-timestamp)*1000.0/System.Diagnostics.Stopwatch.Frequency);timestamp=now;}
@@ -134,7 +134,7 @@ namespace MDNote {public partial class MainWindow {
                 if(!menuRefreshDeferred){menuRefreshTimer.Stop();return;}
                 if(MenuOwnsFocus())return;
                 menuRefreshTimer.Stop();menuRefreshDeferred=false;
-                if(!RichCompositionLive)FlushDocumentChanges();
+                FlushDocumentChanges();
             };
             Closed+=delegate{if(menuRefreshTimer!=null)menuRefreshTimer.Stop();menuRefreshDeferred=false;};
         }

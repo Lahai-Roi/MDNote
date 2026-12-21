@@ -1,4 +1,4 @@
-using System;using System.IO;using System.Text;using System.Collections.Generic;using System.Diagnostics;using System.Runtime.InteropServices;using System.Threading.Tasks;using System.Windows;using System.Windows.Threading;
+using System;using System.IO;using System.Text;using System.Collections.Generic;using System.Diagnostics;using System.Runtime.InteropServices;using System.Threading;using System.Threading.Tasks;using System.Windows;using System.Windows.Threading;
 using ICSharpCode.AvalonEdit.Document;
 namespace MDNote {
 static class ImageTempCleanup {
@@ -130,6 +130,29 @@ static class ImageTempCleanup {
         }
         return remaining;
     }
+    enum RecoveryDirectoryState {Present,Missing,Unknown}
+    static RecoveryDirectoryState RecoveryRootState(string root){
+        try{
+            string current=root,child=null;
+            while(!String.IsNullOrEmpty(current)){
+                FileAttributes attributes;
+                try{attributes=File.GetAttributes(current);}
+                catch(FileNotFoundException){
+                    if(child==null)return RecoveryDirectoryState.Missing;
+                    child=current;current=Path.GetDirectoryName(current);continue;
+                }
+                catch(DirectoryNotFoundException){child=current;current=Path.GetDirectoryName(current);continue;}
+                if((attributes&FileAttributes.Directory)==0)return RecoveryDirectoryState.Unknown;
+                if(child==null)return RecoveryDirectoryState.Present;
+                string name=Path.GetFileName(child);
+                if(String.IsNullOrEmpty(name))return RecoveryDirectoryState.Unknown;
+                foreach(string entry in Directory.EnumerateFileSystemEntries(current))
+                    if(String.Equals(Path.GetFileName(entry),name,StringComparison.OrdinalIgnoreCase))return RecoveryDirectoryState.Unknown;
+                return RecoveryDirectoryState.Missing;
+            }
+        }catch(Exception){return RecoveryDirectoryState.Unknown;}
+        return RecoveryDirectoryState.Unknown;
+    }
     static void Sweep(string folder,List<ITextSource> openSnapshots,List<string> openTexts,Dispatcher ui){
         if(!Directory.Exists(folder))return;
         string full=Path.GetFullPath(folder);
@@ -155,18 +178,23 @@ static class ImageTempCleanup {
         foreach(var snapshot in openSnapshots)if(MarkReferenced(snapshot,variants,keep,maxVariantLength)==0)return;
         foreach(string openText in openTexts)if(MarkReferenced(openText,variants,keep)==0)return;
         string root=RecoveryStore.Root;
-        if(Directory.Exists(root)){
-            foreach(string draft in Directory.GetFiles(root,"*.draft",SearchOption.AllDirectories)){
-                byte[] bytes=null;
+        var rootState=RecoveryRootState(root);
+        if(rootState==RecoveryDirectoryState.Unknown)return;
+        if(rootState==RecoveryDirectoryState.Present){
+            string[] drafts;
+            try{drafts=Directory.GetFiles(root,"*.draft",SearchOption.AllDirectories);}catch(Exception){return;}
+            foreach(string draft in drafts){
+                byte[] bytes;
                 try{
                     using(var stream=new FileStream(draft,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete)){
-                        if(stream.Length>ReadCap)return;
-                        bytes=new byte[(int)stream.Length];
+                        long length=stream.Length;
+                        if(length>ReadCap)return;
+                        bytes=new byte[(int)length];
                         int got=0;
                         while(got<bytes.Length){int count=stream.Read(bytes,got,bytes.Length-got);if(count<=0)break;got+=count;}
-                        if(got<bytes.Length)Array.Resize(ref bytes,got);
+                        if(got<bytes.Length||stream.Length!=bytes.Length)return;
                     }
-                }catch(FileNotFoundException){continue;}catch(DirectoryNotFoundException){continue;}catch(Exception){return;}
+                }catch(Exception){return;}
                 if(MarkReferenced(Encoding.Unicode.GetString(bytes),variants,keep)==0)return;
                 if(bytes.Length>1&&MarkReferenced(Encoding.Unicode.GetString(bytes,1,bytes.Length-1),variants,keep)==0)return;
             }
@@ -178,6 +206,7 @@ static class ImageTempCleanup {
 #if PROBES
             if(RecycleOverride!=null){RecycleOverride(doomed);return;}
 #endif
+            if(OtherInstanceRunning())return;
             ToRecycleBin(doomed);
         }
     }
@@ -191,12 +220,15 @@ static class ImageTempCleanup {
     }
     // SHFileOperation requires paths shorter than MAX_PATH and a double-NUL list; the marshaller supplies the final NUL.
     static void ToRecycleBin(List<string> files){
-        foreach(string file in files){
-            try{
-                if(file==null||file.Length>=260||!SupportsRecycleBin(file))continue;
-                RecycleBatch(file+"\0");
-            }catch(Exception){}
-        }
+        var thread=new Thread(new ThreadStart(delegate{
+            foreach(string file in files){
+                try{
+                    if(file==null||file.Length>=260||!SupportsRecycleBin(file))continue;
+                    RecycleBatch(file+"\0");
+                }catch(Exception){}
+            }
+        }));
+        thread.SetApartmentState(ApartmentState.STA);thread.IsBackground=true;thread.Start();thread.Join();
     }
     const uint FO_DELETE=3;
     // FOF_WANTNUKEWARNING prompts before permanent deletion even with FOF_NOCONFIRMATION set.

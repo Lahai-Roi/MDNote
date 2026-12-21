@@ -1055,11 +1055,13 @@ static class SvgToWpf {
                     Scalar opacity;
                     if (text != null) {
                         if (name == "tspan") {
-                            text.Flush(parent);
+                            text.Flush(parent, ctx);
                             SvgStyle style = ApplyAttributes(reader, parent.Style, ctx, out opacity);
-                            open = true;
                             text.Move(reader);
-                            if (!empty) frames[depth] = new Frame { Style = style, Opacity = ctx.Product(parent.Opacity, opacity) };
+                            if (!empty) {
+                                frames[depth] = new Frame { Style = style, Opacity = ctx.Product(parent.Opacity, opacity), Mark = mark, Scoped = true };
+                                open = true;
+                            }
                             continue;
                         }
                     } else if (name == "g" || name == "svg" || name == "text") {
@@ -1090,15 +1092,17 @@ static class SvgToWpf {
                 Frame frame = frames[depth];
                 try {
                     if (text != null) {
-                        text.Flush(frame);
+                        text.Flush(frame, ctx);
                         if (depth != text.Depth) continue;
                         TextCollector complete = text;
                         text = null;
                         if (!complete.Compile(ctx)) ctx.Skip();
                     }
                 } catch (Exception) { ctx.Skip(); }
-                if (frame.Scoped) ctx.Unscope(frame.Mark);
-                if (frame.Pushed) ctx.Pop();
+                finally {
+                    if (frame.Scoped) ctx.Unscope(frame.Mark);
+                    if (frame.Pushed) ctx.Pop();
+                }
             } else if (text != null && IsText(type)) text.Append(reader.Value);
         }
     }
@@ -1276,9 +1280,11 @@ static class SvgToWpf {
             if (parts == null) parts = new StringBuilder(plain);
             parts.Append(value);
         }
-        internal void Flush(Frame frame) {
+        internal void Flush(Frame frame, Ctx ctx) {
             if (plain == null) return;
-            runs.Add(new TextRun(parts == null ? plain : parts.ToString(), X, Y, Dx, Dy, frame.Style, frame.Opacity));
+            runs.Add(new TextRun(parts == null ? plain : parts.ToString(), X, Y, Dx, Dy, frame.Style, frame.Opacity) {
+                Fill = PaintSlot(frame.Style.Fill, frame.Style.FillOpacity, frame.Style, ctx)
+            });
             plain = null;
             parts = null;
             X = Y = double.NaN;
@@ -1287,10 +1293,8 @@ static class SvgToWpf {
         internal bool Compile(Ctx ctx) {
             PruneWhitespaceRuns(runs);
             if (runs.Count == 0) return false;
-            foreach (TextRun run in runs) {
-                run.Fill = PaintSlot(run.Style.Fill, run.Style.FillOpacity, run.Style, ctx);
+            foreach (TextRun run in runs)
                 ctx.Target.Bytes += 640L + 32L * run.Text.Length;
-            }
             ctx.Commands.Add(new DrawCmd { Kind = Op.Label, Label = this });
             return true;
         }

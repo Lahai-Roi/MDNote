@@ -440,6 +440,23 @@ internal static class MarkdownTableCommandsTests {
         };
     }
 
+    static Func<TextDocument, int, string> DeclaredColumnCheck() {
+        return delegate(TextDocument document, int caret) {
+            return "remove=" + (MarkdownTableCommands.RemoveColumn(document, caret) == null ? "null" : "edit")
+                + " add=" + (MarkdownTableCommands.AddColumnRight(document, caret) == null ? "null" : "edit")
+                + " align=" + (MarkdownTableCommands.AlignColumn(document, caret, 1) == null ? "null" : "edit");
+        };
+    }
+
+    static Func<TextDocument, int, string> PasteRefusalCheck(int selectionLength, string insert) {
+        return delegate(TextDocument document, int caret) {
+            List<MarkdownLivePreview.Cell> cells = MarkdownTableCommands.CellsAt(document, caret);
+            bool refused;
+            CommandResult result = MarkdownTableCommands.PasteInCell(document, caret, selectionLength, insert, cells, out refused);
+            return (result == null ? "null" : "edit") + " refused=" + (refused ? "true" : "false");
+        };
+    }
+
     static Func<TextDocument, int, string> DelimiterAlignmentCheck(int column) {
         return delegate(TextDocument document, int caret) {
             return MainWindow.DelimiterAlignment(document.Text, column).ToString(CultureInfo.InvariantCulture);
@@ -1102,8 +1119,8 @@ internal static class MarkdownTableCommandsTests {
         Add(cases, "add column right one column",
             "| ‸a |\n|---|",
             "| a | ‸  |\n|---| --- |", AddColumn());
-        Add(cases, "add column right keeps caret on zero-cell row",
-            "| a |\n|---|\n‸|", "| a |   |\n|---| --- |\n‸|", AddColumn());
+        Add(cases, "RC-09a add column right on a zero-cell row has no column and is refused",
+            "| a |\n|---|\n‸|", null, AddColumn());
         Add(cases, "add column right outside table returns null",
             "plain ‸text", null, AddColumn());
 
@@ -1644,6 +1661,20 @@ internal static class MarkdownTableCommandsTests {
         AddHelper(cases, "delimiter alignment explicit left", "| :--- | --- |‸", "0", DelimiterAlignmentCheck(0));
         AddHelper(cases, "delimiter alignment plain left", "| --- | --- |‸", "0", DelimiterAlignmentCheck(0));
         AddHelper(cases, "delimiter alignment missing column", "| --- |‸", "0", DelimiterAlignmentCheck(3));
+        AddHelper(cases, "RC-09a overflow cell of a one-column table is refused by remove, add and align",
+            "| a |\n| --- |\n| x | ‸y |\n\nafter", "remove=null add=null align=null", DeclaredColumnCheck());
+        AddHelper(cases, "RC-09a declared cell of a one-column table still plans remove, add and align",
+            "| a |\n| --- |\n| ‸x | y |", "remove=edit add=edit align=edit", DeclaredColumnCheck());
+        AddHelper(cases, "RC-09a overflow cell of a two-column table is refused",
+            "| a | b |\n| --- | --- |\n| x | y | ‸z |", "remove=null add=null align=null", DeclaredColumnCheck());
+        AddHelper(cases, "RC-09b multiline paste with a fence backtick inside a code span is refused",
+            "| h | i |\n| --- | --- |\n| `ab‸cd` | x |", "null refused=true", PasteRefusalCheck(0, "x`y\nz"));
+        AddHelper(cases, "RC-09b multi-cell paste past the table end is refused",
+            "| a | b |\n| --- | --- |\n| ‸c | d |\n\npara", "null refused=true", PasteRefusalCheck(11, "x"));
+        AddHelper(cases, "RC-09b paste over the whole table is not a cell paste",
+            "‸| a | b |\n| --- | --- |\n| c | d |", "null refused=false", PasteRefusalCheck(33, "x"));
+        AddHelper(cases, "RC-09b plain paste in a cell is planned",
+            "| a | b |\n| --- | --- |\n| ‸c | d |", "edit refused=false", PasteRefusalCheck(0, "x"));
 
         // Button state: enabled only when the command would do something, and the tooltip carries
         // the reason whenever it would not (the user report was a dead button with no hint).

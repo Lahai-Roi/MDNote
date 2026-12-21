@@ -234,9 +234,10 @@ internal static partial class MarkdownLivePreview {
             if (ask != null) { try { style = ask(); } catch (Exception) { style = null; } }
             if (style != null) {
                 key.Append(style.Bold ? 'B' : '-').Append(style.Italic ? 'I' : '-').Append(style.Strike ? 'S' : '-')
-                    .Append(style.Highlight ? 'H' : '-').Append(style.Code ? 'C' : '-')
+                    .Append(style.Highlight ? 'H' : '-').Append(style.Code ? 'C' : '-').Append(style.Underline ? 'U' : '-')
                     .Append(style.NoBold ? 'b' : '-').Append(style.NoItalic ? 'i' : '-').Append(style.NoStrike ? 's' : '-')
-                    .Append(style.NoHighlight ? 'h' : '-').Append(style.Size);
+                    .Append(style.NoHighlight ? 'h' : '-').Append(style.NoCode ? 'c' : '-').Append(style.NoUnderline ? 'u' : '-')
+                    .Append(style.NoColor ? 'f' : '-').Append(style.NoSize ? 'z' : '-').Append(style.Size);
                 if (style.Color != null) key.Append(style.Color.ToString());
             }
             return key.ToString();
@@ -275,11 +276,20 @@ internal static partial class MarkdownLivePreview {
         internal bool ImeCompositionSpan(out Rect span, out double target) {
             span = Rect.Empty; target = 0;
             Rect start;
-            if (!CompositionStartRect(out start)) return false;
+            string text = Editor.ImeCompositionText;
+            if (String.IsNullOrEmpty(text) || !CompositionStartRect(out start)) return false;
             bool pending;
-            Rect end = Rect.Empty, hot = Rect.Empty;
-            try { end = ComputeTableCaretRect(out pending, 0); hot = ComputeTableCaretRect(out pending, 2); } catch (Exception) { }
-            double width = !end.IsEmpty && end.Y == start.Y && end.X > start.X ? end.X - start.X : 1;
+            Rect end, hot = Rect.Empty;
+            CompositionCharacterRect(text.Length, out end);
+            try {
+                if (end.IsEmpty) end = ComputeTableCaretRect(out pending, 0);
+                hot = ComputeTableCaretRect(out pending, 2);
+            } catch (Exception) { }
+            if (!hot.IsEmpty && hot.Y != start.Y) start = hot;
+            double width = !end.IsEmpty && end.Y == start.Y && end.X > start.X ? end.X - start.X : Math.Max(1, start.Width);
+            double cellLeft, cellRight;
+            if (!end.IsEmpty && end.Y != start.Y && CaretCellHorizontal(out cellLeft, out cellRight))
+                width = Math.Max(1, cellRight - start.X);
             span = new Rect(start.X, start.Y, width, start.Height);
             if (!hot.IsEmpty && hot.Y == start.Y && hot.X >= start.X) target = hot.X - start.X;
             return true;

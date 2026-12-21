@@ -855,8 +855,8 @@ internal static class LineMoveHostProbe {
             note("Ctrl+Shift+Alt+Down is handled (box selection) and never edits", handled && editor.Document.Text == Alpha, "handled=" + handled + " text=[" + editor.Document.Text + "]");
 
             handled = SendKey(window, down, System.Windows.Input.ModifierKeys.None);
-            bool left = SendKey(window, System.Windows.Input.Key.Left, alt);
-            note("plain Down and Alt+Left are left to the editor", !handled && !left, "down=" + handled + " altLeft=" + left);
+            bool home = SendKey(window, System.Windows.Input.Key.Home, alt);
+            note("plain Down and Alt+Home are left to the editor", !handled && !home, "down=" + handled + " altHome=" + home);
 
             ResetCase(window, "alpha\nbeta\ngamma\ndelta", false);
             var area = editor.TextArea;

@@ -21,6 +21,9 @@ namespace MDNote {public partial class MainWindow {
         return line;
     }
     internal bool GoToLineNumber(int line){
+        return RunNavigationJump(delegate{return GoToLineNumberCore(line);});
+    }
+    bool GoToLineNumberCore(int line){
         if(source==null||source.Document==null)return false;
         var document=source.Document;
         if(line<1||line>document.LineCount)return false;
@@ -42,7 +45,7 @@ namespace MDNote {public partial class MainWindow {
         if(PlainText||livePreview==null||source==null||source.Document==null)return false;
         if(line<1||line>source.Document.LineCount)return false;
         var target=source.Document.GetLineByNumber(line);
-        return livePreview.IsHiddenCaretRow(target)||(!livePreview.IsDetailsCollapsedLine(target)&&livePreview.IsCollapsedLine(target));
+        return livePreview.IsHiddenCaretRow(target)||(!livePreview.IsUserCollapsedLine(target)&&livePreview.IsCollapsedLine(target));
     }
     static bool OnlyDigits(string value){
         if(String.IsNullOrEmpty(value))return false;

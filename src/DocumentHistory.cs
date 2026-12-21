@@ -20,7 +20,16 @@ internal sealed class DocumentHistory {
     }
 #endif
     internal enum DeletionKind {None,Backspace,Untyped}
-    internal class Edit {internal bool? BeforeMode,AfterMode;internal int At;internal string Removed,Inserted;internal List<Edit> Parts;internal int BeforeCaret=-1,AfterCaret=-1;internal int BeforeSelStart=-1,BeforeSelLength,AfterSelStart=-1,AfterSelLength,TypedEnd=-1;internal bool Source,Typed,Atomic,ReadingCheckboxTick;internal DeletionKind Deletion;internal bool NewlineToggle {get{return this is NewlineEdit;}}internal virtual long Bytes {get{if(Parts==null)return ((long)Removed.Length+Inserted.Length)*2L;long result=0;foreach(var part in Parts)result+=part.Bytes;return result;}}}
+    internal sealed class ChapterMoveDescriptor {
+        internal readonly int SourceFirstLine, LineCount, TargetFirstLine;
+        internal ChapterMoveDescriptor(int sourceFirstLine, int lineCount, int targetFirstLine) {
+            SourceFirstLine = sourceFirstLine; LineCount = lineCount; TargetFirstLine = targetFirstLine;
+        }
+        internal ChapterMoveDescriptor Reversed() {
+            return new ChapterMoveDescriptor(TargetFirstLine, LineCount, SourceFirstLine);
+        }
+    }
+    internal class Edit {internal bool? BeforeMode,AfterMode;internal int At;internal string Removed,Inserted;internal List<Edit> Parts;internal ChapterMoveDescriptor ChapterMove;internal int BeforeCaret=-1,AfterCaret=-1;internal int BeforeSelStart=-1,BeforeSelLength,AfterSelStart=-1,AfterSelLength,TypedEnd=-1;internal bool Source,Typed,Atomic,ReadingCheckboxTick;internal DeletionKind Deletion;internal bool NewlineToggle {get{return this is NewlineEdit;}}internal virtual long Bytes {get{if(Parts==null)return ((long)Removed.Length+Inserted.Length)*2L;long result=0;foreach(var part in Parts)result+=part.Bytes;return result;}}}
     sealed class NewlineEdit:Edit {
         internal string BeforeNewline,AfterNewline,BeforeBufferNewline;
         internal byte[] BeforeMixed;
@@ -242,12 +251,12 @@ internal sealed class DocumentHistory {
         ClearRedo();undo.Add(edit);bytes+=edit.Bytes;
         while(undo.Count>1&&(undo.Count>512||bytes>8*1024*1024)){if(savePointKnown&&(saveAnchor==null||Object.ReferenceEquals(undo[0],saveAnchor)))ResetSavePoint();if(provisional!=null){if(provisional.ProvisionalEvicted==null)provisional.ProvisionalEvicted=new List<Edit>();provisional.ProvisionalEvicted.Add(undo[0]);}bytes-=undo[0].Bytes;undo.RemoveAt(0);}
     }
-    internal void RecordChanges(IList<Edit> changes,int beforeCaret=-1,int afterCaret=-1,int beforeSelectionStart=-1,int beforeSelectionLength=0,int afterSelectionStart=-1,int afterSelectionLength=0){
+    internal void RecordChanges(IList<Edit> changes,int beforeCaret=-1,int afterCaret=-1,int beforeSelectionStart=-1,int beforeSelectionLength=0,int afterSelectionStart=-1,int afterSelectionLength=0,ChapterMoveDescriptor chapterMove=null){
         if(changes==null)throw new ArgumentNullException("changes");var parts=new List<Edit>();
         foreach(var part in changes){if(part==null||part.At<0||part.Removed==null||part.Inserted==null||part.Parts!=null||part.BeforeMode.HasValue||part.AfterMode.HasValue)throw new ArgumentException("Invalid compound history part");if(part.Removed!=part.Inserted)parts.Add(new Edit {At=part.At,Removed=part.Removed,Inserted=part.Inserted});}
         if(parts.Count==0)return;parts.Sort(delegate(Edit a,Edit b){return a.At.CompareTo(b.At);});
         for(int i=1;i<parts.Count;i++)if(parts[i].At==parts[i-1].At||(long)parts[i-1].At+parts[i-1].Removed.Length>parts[i].At)throw new ArgumentException("Compound history parts overlap");
-        Add(new Edit {At=parts[0].At,Removed="",Inserted="",Parts=parts,BeforeCaret=beforeCaret,AfterCaret=afterCaret,BeforeSelStart=beforeSelectionStart,BeforeSelLength=beforeSelectionLength,AfterSelStart=afterSelectionStart,AfterSelLength=afterSelectionLength,Source=beforeSelectionStart>=0});
+        Add(new Edit {At=parts[0].At,Removed="",Inserted="",Parts=parts,ChapterMove=chapterMove,BeforeCaret=beforeCaret,AfterCaret=afterCaret,BeforeSelStart=beforeSelectionStart,BeforeSelLength=beforeSelectionLength,AfterSelStart=afterSelectionStart,AfterSelLength=afterSelectionLength,Source=beforeSelectionStart>=0});
     }
     static string ApplyParts(string value,Edit edit,bool forward){
         if(edit.Parts==null){string expected=forward?edit.Removed:edit.Inserted;if(edit.At<0||edit.At>value.Length-expected.Length||String.CompareOrdinal(value,edit.At,expected,0,expected.Length)!=0)throw new MismatchException("History does not match its source");return value.Remove(edit.At,expected.Length).Insert(edit.At,forward?edit.Inserted:edit.Removed);}
@@ -365,6 +374,10 @@ internal sealed class DocumentHistory {
         Add(new NewlineEdit {BeforeNewline=before,AfterNewline=after,BeforeBufferNewline=beforeBuffer,BeforeMixed=beforeMixed,Selection=selection,Atomic=true,Source=true,Removed="",Inserted=""});
     }
     internal bool IsNewlineStep(bool forward){var stack=forward?redo:undo;return stack.Count>0&&stack[stack.Count-1].NewlineToggle;}
+    internal ChapterMoveDescriptor PendingChapterMove(bool forward){
+        var stack=forward?redo:undo;if(stack.Count==0)return null;var move=stack[stack.Count-1].ChapterMove;
+        return move==null?null:forward?move:move.Reversed();
+    }
     internal bool ApplySource(bool forward,SourceEditor editor){string newline=null;return ApplySource(forward,editor,ref newline);}
     internal bool ApplySource(bool forward,SourceEditor editor,ref string newline){bool was=Applying;Applying=true;try{return ApplySourceCore(forward,editor,ref newline);}finally{Applying=was;}}
     bool ApplySourceCore(bool forward,SourceEditor editor,ref string newline){
@@ -396,10 +409,10 @@ internal sealed class DocumentHistory {
     // Setting AvalonEdit's caret alone does not synchronously clear an existing selection; restore even an empty selection explicitly.
     static void RestoreSourceSelection(SourceEditor editor,bool forward,Edit edit,int at,int removedLength,int insertedLength){
         int start=forward?edit.AfterSelStart:edit.BeforeSelStart,length=forward?edit.AfterSelLength:edit.BeforeSelLength;
-        if(start>=0){int total=editor.Document.TextLength;if(start>total)start=total;if(length>total-start)length=total-start;editor.Select(start,length);return;}
-        int caret=forward?edit.AfterCaret:edit.BeforeCaret;if(caret>=0){editor.CaretIndex=caret;return;}
-        if(edit.Source&&edit.Parts==null&&removedLength>0&&insertedLength>0){editor.Select(at,forward?insertedLength:removedLength);return;}
-        editor.CaretIndex=at+(forward?insertedLength:removedLength);
+        if(start>=0){MainWindow.SelectClamped(editor,start,length);return;}
+        int caret=forward?edit.AfterCaret:edit.BeforeCaret;if(caret>=0){editor.CaretIndex=MainWindow.ClampCaretOffset(editor.Document,caret);return;}
+        if(edit.Source&&edit.Parts==null&&removedLength>0&&insertedLength>0){MainWindow.SelectClamped(editor,at,forward?insertedLength:removedLength);return;}
+        editor.CaretIndex=MainWindow.ClampCaretOffset(editor.Document,at+(forward?insertedLength:removedLength));
     }
     internal string Undo(string value){if(!CanUndo)return value;var edit=undo[undo.Count-1];string result=ApplyParts(value,edit,false);undo.RemoveAt(undo.Count-1);redo.Add(edit);return result;}
     internal string Redo(string value){if(!CanRedo)return value;var edit=redo[redo.Count-1];string result=ApplyParts(value,edit,true);redo.RemoveAt(redo.Count-1);undo.Add(edit);return result;}
@@ -437,14 +450,22 @@ public partial class MainWindow {
         var restoredMode=redo?History.RedoMode:History.UndoMode;
         if(SaveAlreadyPending&&(newlineStep||(restoredMode.HasValue&&restoredMode.Value!=PlainText)))return;
         double top=newlineStep?source.VerticalOffset:0,left=newlineStep?source.HorizontalOffset:0;
-        loading=true;try{applied=History.ApplySource(redo,source,ref documentNewline);}finally{loading=false;}
+        var chapterMove=newlineStep?null:History.PendingChapterMove(redo);
+        if(chapterMove!=null&&source!=null&&source.Document!=null){
+            var doc=source.Document;bool moved=false;Func<int,int> mapLine=ChapterMoveLineMap(chapterMove);
+            RunWithoutNavigationHistory(delegate{
+                moved=ApplyChapterMoveRemap(doc,delegate{loading=true;try{return History.ApplySource(redo,source,ref documentNewline);}finally{loading=false;}},ChapterMoveOffsetMap(doc,chapterMove,mapLine),mapLine);
+            });
+            applied=moved;
+        }else{loading=true;try{applied=History.ApplySource(redo,source,ref documentNewline);}finally{loading=false;}}
         if(applied){
             SyncSourceHistorySnapshot();
             if(newlineStep){RefreshAfterNewlineChange(top,left);return;}
             UpdateTitle();if(searchTextPending)RefreshSearchNow();RefreshOutline();source.Focus();
             QueueCaretRowVisible();return;
         }
-        int start=source.SelectionStart,length=source.SelectionLength;double scroll=source.VerticalOffset;text=redo?History.Redo(text):History.Undo(text);if(restoredMode.HasValue)textMode=restoredMode;Render();bool clean=SourceMatchesSaved();if(source!=null&&source.Document!=null&&(savedBaseline!=null||source.Document.TextLength>=SavedBaseline.LargeThresholdChars)){if(clean&&savedBaseline!=null)savedBaseline.CleanVersion=new WeakReference(source.Document.Version);documentText="";bufferTextElided=true;sourceSnapshotDirty=!clean;}LayoutMode();source.Select(Math.Min(start,source.Document.TextLength),Math.Min(length,Math.Max(0,source.Document.TextLength-start)));source.ScrollToVerticalOffset(scroll);source.Focus();
+        int start=source.SelectionStart,length=source.SelectionLength;double scroll=source.VerticalOffset;text=redo?History.Redo(text):History.Undo(text);if(restoredMode.HasValue)textMode=restoredMode;Render();bool clean=SourceMatchesSaved();if(source!=null&&source.Document!=null&&(savedBaseline!=null||source.Document.TextLength>=SavedBaseline.LargeThresholdChars)){if(clean&&savedBaseline!=null)savedBaseline.CleanVersion=new WeakReference(source.Document.Version);documentText="";bufferTextElided=true;sourceSnapshotDirty=!clean;}LayoutMode();
+        RunWithoutNavigationHistory(delegate{SelectClamped(source,start,length);});source.ScrollToVerticalOffset(scroll);source.Focus();
     }
     void SyncSourceHistorySnapshot(){
         if(!SourceMatchesSaved()){sourceSnapshotDirty=true;return;}

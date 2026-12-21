@@ -16,13 +16,25 @@ public partial class MainWindow {
     readonly Border colorSwatch=new Border {Height=2,VerticalAlignment=VerticalAlignment.Bottom,Background=Brushes.Red};
     internal static readonly string[] TextColorValues={"#000000","#4B5563","#9CA3AF","#FFFFFF","#FF0000","#F97316","#FACC15","#22C55E","#14B8A6","#06B6D4","#3B82F6","#2563EB","#7C3AED","#C026D3","#EC4899","#92400E","#7F1D1D","#9A3412","#854D0E","#14532D","#134E4A","#164E63","#1E3A8A","#581C87","#FECACA","#FED7AA","#FEF08A","#BBF7D0","#99F6E4","#A5F3FC","#BFDBFE","#DDD6FE"};
     readonly Popup colorPopup=new Popup {StaysOpen=false,AllowsTransparency=true,Placement=PlacementMode.Bottom};
+    int? colorPopupClosedTick;
     void BuildColorControl(Panel group){
         var main=colorMain=new Button {Width=16,Focusable=false,ToolTip=T("마지막 글자색 적용")};
         main.Content=Ui.ColorGlyph(colorSwatch);main.Click+=delegate{if(lastColorNone)ClearTextColor();else SetTextColor(lastTextColor);};
         var arrow=colorArrow=new Button {Focusable=false,ToolTip=T("글자색 선택")};var split=colorHover=Ui.SplitButton(main,arrow,28);Ui.Dropdown(split,colorPopup);
-        arrow.Click+=delegate{if(LiveFormat){if(!colorPopup.IsOpen){EnsureColorPopupBuilt();colorKeyboardMode=false;}colorPopup.IsOpen=!colorPopup.IsOpen;}};
+        arrow.Click+=delegate{
+            if(!CanRunFormatCommand)return;
+            if(colorPopup.IsOpen){colorPopup.IsOpen=false;return;}
+            if(SourceEditor.RecentTick(colorPopupClosedTick.HasValue,colorPopupClosedTick.GetValueOrDefault(),Environment.TickCount,200)){
+                colorPopupClosedTick=null;return;
+            }
+            EnsureColorPopupBuilt();colorKeyboardMode=false;colorPopup.IsOpen=true;
+        };
         colorPopup.Opened+=delegate{EnsureColorPopupBuilt();};
-        colorPopup.Closed+=delegate{colorKeyboardMode=false;ClearColorKeyboardSelection();};
+        colorPopup.Closed+=delegate{
+            Point pointer=Mouse.GetPosition(arrow);
+            colorPopupClosedTick=Mouse.LeftButton==MouseButtonState.Pressed&&new Rect(arrow.RenderSize).Contains(pointer)?(int?)Environment.TickCount:null;
+            colorKeyboardMode=false;ClearColorKeyboardSelection();
+        };
         group.Children.Add(split);
         PreviewKeyDown+=ColorPopupEscape;
     }
@@ -52,7 +64,7 @@ public partial class MainWindow {
         e.Handled=true;
     }
     void OpenColorPaletteFromKeyboard(){
-        if(!LiveFormat)return;
+        if(!CanRunFormatCommand)return;
         if(colorPopup.IsOpen){colorPopup.IsOpen=false;return;}
         EnsureColorPopupBuilt();
         colorKeyboardMode=true;colorKeyboardIndex=TextColorIndex(lastTextColor);colorPopup.IsOpen=true;ShowColorKeyboardSelection();
@@ -81,11 +93,12 @@ public partial class MainWindow {
         if(source!=null)source.Focus();
     }
     void RecordTextColorChoice(Color color){lastTextColor=color;lastColorNone=false;colorSwatch.Background=new SolidColorBrush(color);colorPopup.IsOpen=false;}
-    void ChooseTextColor(Color color){if(!LiveFormat){colorPopup.IsOpen=false;return;}RecordTextColorChoice(color);SetTextColor(color);}
-    void ChooseNoColor(){if(!LiveFormat){colorPopup.IsOpen=false;return;}lastColorNone=true;lastTextColor=Colors.Black;colorSwatch.SetResourceReference(Border.BackgroundProperty,"Ink");colorPopup.IsOpen=false;ClearTextColor();}
+    void ChooseTextColor(Color color){if(!CanRunFormatCommand){colorPopup.IsOpen=false;return;}RecordTextColorChoice(color);SetTextColor(color);}
+    void ChooseNoColor(){if(!CanRunFormatCommand){colorPopup.IsOpen=false;return;}lastColorNone=true;lastTextColor=Colors.Black;colorSwatch.SetResourceReference(Border.BackgroundProperty,"Ink");colorPopup.IsOpen=false;ClearTextColor();}
     internal void ChooseCustomTextColor(){
+        if(DocumentActionBlocked)return;
         CommitCompositionForKeyboardCommand();
-        if(!LiveFormat)return;
+        if(!CanRunFormatCommand)return;
         LivePromptTarget initial=CaptureLivePromptTarget();
         RunAfterCompositionOrNow(delegate{
             if(!IsLivePromptTargetCurrent(initial,false))return;
@@ -94,6 +107,7 @@ public partial class MainWindow {
             using(var dialog=new Forms.ColorDialog()){
                 dialog.Color=System.Drawing.Color.FromArgb(lastTextColor.R,lastTextColor.G,lastTextColor.B);
                 Forms.DialogResult picked=RunModalDialog(delegate{return dialog.ShowDialog(new FormsDialogOwner(this));});
+                if(fileOpenClosed||placementClosed)return;
                 if(picked!=Forms.DialogResult.OK){
                     if(IsLivePromptTargetCurrent(target,false))source.Focus();
                     return;
@@ -108,6 +122,7 @@ public partial class MainWindow {
     void UpdateEditCaption(){UpdateEditCaption(editButton);}
     void UpdateEditCaption(Button button){
         string caption=editing?T("수정 중"):T("수정");double widest=0;
+        System.Windows.Automation.AutomationProperties.SetName(button,editing?T("수정 종료"):T("수정 시작"));
         button.MinWidth=0;
         foreach(string text in new[]{T("수정"),T("수정 중")}){
             button.Content=EditCaptionRow(text);

@@ -12,10 +12,16 @@ namespace MDNote {
 public partial class MainWindow {
     TabStripDrag tabStripDrag;
     TabItem tabMiddlePressed;
-    ContextMenu tabMenu;Separator tabMenuNewSep,tabMenuFileSep;MenuItem tabMenuNew,tabMenuClose,tabMenuOthers,tabMenuRight,tabMenuMove,tabMenuReveal,tabMenuCopy;DocumentTab tabMenuTarget;
+    ContextMenu tabMenu;Separator tabMenuNewSep,tabMenuFileSep;MenuItem tabMenuNew,tabMenuClose,tabMenuOthers,tabMenuRight,tabMenuMove,tabMenuCompare,tabMenuReveal,tabMenuCopy;DocumentTab tabMenuTarget;
     int tabMenuOpens;
     bool reopeningClosedTab;
-    sealed class ClosedTab {internal string Path;internal int? CodePage;}
+    sealed class ClosedTab {
+        internal string Path,Fingerprint,SavedNewline;
+        internal int? ExplicitCodePage,InferredCodePage;
+#if PROBES
+        internal int? CodePage {get{return ExplicitCodePage;}}
+#endif
+    }
     List<ClosedTab> closedTabs;
     const int ClosedTabLimit=20;
     void SetupTabStripInput(){
@@ -42,12 +48,19 @@ public partial class MainWindow {
         }finally{switchingTabs=previous;}
         state.Item.BringIntoView();
         FocusActiveSource();
+        NotifyDiffSourcesChanged();
         return true;
     }
     void TabStripButtonDown(MouseButtonEventArgs args){
+        bool onButton;
+        if(args.ChangedButton==MouseButton.Left){
+            var clicked=TabStripDrag.ItemAt(args.OriginalSource as DependencyObject,documentTabs,out onButton);
+            if(!onButton&&clicked!=null&&Object.ReferenceEquals(clicked.Tag,activeDocument))tabSelectionIntent++;
+            return;
+        }
         if(args.ChangedButton!=MouseButton.Middle)return;
         if(tabStripDrag!=null&&tabStripDrag.IsDragging){args.Handled=true;return;}
-        bool onButton;tabMiddlePressed=TabStripDrag.ItemAt(args.OriginalSource as DependencyObject,documentTabs,out onButton);
+        tabMiddlePressed=TabStripDrag.ItemAt(args.OriginalSource as DependencyObject,documentTabs,out onButton);
         if(tabMiddlePressed!=null)args.Handled=true;
     }
     void TabStripButtonUp(MouseButtonEventArgs args){
@@ -57,7 +70,7 @@ public partial class MainWindow {
             var item=TabStripDrag.ItemAt(args.OriginalSource as DependencyObject,documentTabs,out onButton);
             if(item==null||!Object.ReferenceEquals(item,pressed))return;
             args.Handled=true;
-            CloseTab(item.Tag as DocumentTab);
+            CloseTabFromUi(item.Tag as DocumentTab);
             return;
         }
         if(args.ChangedButton!=MouseButton.Right)return;
@@ -67,24 +80,31 @@ public partial class MainWindow {
         ShowTabMenu(target==null?null:target.Tag as DocumentTab,target);
     }
     string TabFilePath(DocumentTab state){if(state==null)return "";string file=Object.ReferenceEquals(state,activeDocument)?path:state.Path;return file??"";}
-    MenuItem TabMenuItem(string key,string commandId,Action click){
+    MenuItem TabMenuItem(string key,string commandId,Action<DocumentTab> click){
         var item=new MenuItem {Header=T(key),Tag=key};BindShortcutMenu(item,commandId);
-        item.Click+=delegate{if(CanRunTabAction())click();else TakeTabMenuTarget();};
+        item.Click+=delegate{
+            var target=TakeTabMenuTarget();
+            if(!CanRunTabAction())return;
+            RunAfterEditorComposition("tab menu",delegate{
+                if(CanRunTabAction()&&(target==null||documents.Contains(target)))click(target);
+            });
+        };
         tabMenu.Items.Add(item);return item;
     }
     void BuildTabMenu(){
         if(tabMenu!=null)return;
         tabMenu=new ContextMenu();
         tabMenu.Closed+=TabMenuClosed;
-        tabMenuNew=TabMenuItem("새로 만들기","file.new",delegate{TakeTabMenuTarget();NewFile();});
+        tabMenuNew=TabMenuItem("새로 만들기","file.new",delegate{NewFileAfterComposition();});
         tabMenuNewSep=new Separator();tabMenu.Items.Add(tabMenuNewSep);
-        tabMenuClose=TabMenuItem("닫기","tabs.close",delegate{CloseTab(TakeTabMenuTarget());});
-        tabMenuOthers=TabMenuItem("다른 탭 모두 닫기","tabs.closeOthers",delegate{CloseOtherTabs(TakeTabMenuTarget(),false);});
-        tabMenuRight=TabMenuItem("오른쪽 탭 닫기","tabs.closeRight",delegate{CloseOtherTabs(TakeTabMenuTarget(),true);});
-        tabMenuMove=TabMenuItem("새 창으로 옮기기","tabs.moveToNewWindow",delegate{MoveTabToNewWindow(TakeTabMenuTarget());});
+        tabMenuClose=TabMenuItem("닫기","tabs.close",delegate(DocumentTab state){CloseTab(state);});
+        tabMenuOthers=TabMenuItem("다른 탭 모두 닫기","tabs.closeOthers",delegate(DocumentTab state){CloseOtherTabsAfterComposition(state,false);});
+        tabMenuRight=TabMenuItem("오른쪽 탭 닫기","tabs.closeRight",delegate(DocumentTab state){CloseOtherTabsAfterComposition(state,true);});
+        tabMenuMove=TabMenuItem("새 창으로 옮기기","tabs.moveToNewWindow",delegate(DocumentTab state){MoveTabToNewWindow(state);});
+        tabMenuCompare=TabMenuItem("다른 문서와 비교…","file.compare",delegate(DocumentTab state){if(state!=null)ShowDocumentDiff(state,null);});
         tabMenuFileSep=new Separator();tabMenu.Items.Add(tabMenuFileSep);
-        tabMenuReveal=TabMenuItem("탐색기에서 보기","tabs.revealInExplorer",delegate{var state=TakeTabMenuTarget();if(state!=null&&documents.Contains(state))FolderTreeReveal(TabFilePath(state));});
-        tabMenuCopy=TabMenuItem("경로 복사","tabs.copyPath",delegate{var state=TakeTabMenuTarget();if(state==null||!documents.Contains(state))return;string file=TabFilePath(state);if(file.Length>0)ClipboardRetry.TrySetText(file);});
+        tabMenuReveal=TabMenuItem("탐색기에서 보기","tabs.revealInExplorer",delegate(DocumentTab state){if(state!=null)FolderTreeReveal(TabFilePath(state));});
+        tabMenuCopy=TabMenuItem("경로 복사","tabs.copyPath",delegate(DocumentTab state){string file=TabFilePath(state);if(file.Length>0)ClipboardRetry.TrySetText(file);});
     }
     DocumentTab TakeTabMenuTarget(){var state=tabMenuTarget;tabMenuTarget=null;return state;}
     void TabMenuClosed(object sender,RoutedEventArgs e){
@@ -113,9 +133,10 @@ public partial class MainWindow {
         tabMenuOthers.IsEnabled=index>=0&&documents.Count>1;
         tabMenuRight.IsEnabled=index>=0&&index<documents.Count-1;
         tabMenuMove.IsEnabled=CanMoveTabToNewWindow(state);
+        tabMenuCompare.IsEnabled=index>=0;
         tabMenuReveal.IsEnabled=onDisk;tabMenuCopy.IsEnabled=hasFile;
         Visibility shown=state!=null?Visibility.Visible:Visibility.Collapsed;
-        tabMenuNewSep.Visibility=shown;tabMenuClose.Visibility=shown;tabMenuOthers.Visibility=shown;tabMenuRight.Visibility=shown;tabMenuMove.Visibility=shown;
+        tabMenuNewSep.Visibility=shown;tabMenuClose.Visibility=shown;tabMenuOthers.Visibility=shown;tabMenuRight.Visibility=shown;tabMenuMove.Visibility=shown;tabMenuCompare.Visibility=shown;
         tabMenuFileSep.Visibility=shown;tabMenuReveal.Visibility=shown;tabMenuCopy.Visibility=shown;
         ApplyMenuSkin(tabMenu);
     }
@@ -136,6 +157,9 @@ public partial class MainWindow {
         tabMenu.IsOpen=true;
     }
     void CloseOtherTabs(DocumentTab keep,bool rightOnly){
+        if(CanRunTabAction())RunAfterEditorComposition("close other tabs",delegate{CloseOtherTabsAfterComposition(keep,rightOnly);});
+    }
+    void CloseOtherTabsAfterComposition(DocumentTab keep,bool rightOnly){
         if(!CanRunTabAction()||keep==null||!documents.Contains(keep))return;
         int index=documents.IndexOf(keep);
         var targets=new List<DocumentTab>();
@@ -147,33 +171,39 @@ public partial class MainWindow {
             if(!CloseTab(state)||!documents.Contains(keep))break;
         }
     }
-    void RememberClosedTab(string file){RememberClosedTab(file,null);}
-    void RememberClosedTab(string file,int? codePage){
+    void RememberClosedTab(DocumentTab state){
+        RememberClosedTab(state.Path,state.ExplicitCodePage,DocumentEncoding.InferredLegacyCodePage(state.ExplicitCodePage,state.Encoding),state.Fingerprint,state.History.SavedNewline);
+    }
+    void RememberClosedTab(string file,int? explicitCodePage=null,int? inferredCodePage=null,string fingerprint=null,string savedNewline=null){
         if(String.IsNullOrEmpty(file))return;
         if(closeApproved||placementClosed||fileOpenClosed||sessionEnding)return;
         var app=Application.Current;if(app!=null&&app.Dispatcher.HasShutdownStarted)return;
         if(closedTabs==null)closedTabs=new List<ClosedTab>();
         closedTabs.RemoveAll(delegate(ClosedTab entry){return String.Equals(entry.Path,file,StringComparison.OrdinalIgnoreCase);});
-        closedTabs.Add(new ClosedTab {Path=file,CodePage=codePage});
+        closedTabs.Add(new ClosedTab {Path=file,ExplicitCodePage=explicitCodePage,InferredCodePage=inferredCodePage,Fingerprint=fingerprint,SavedNewline=savedNewline});
         if(closedTabs.Count>ClosedTabLimit)closedTabs.RemoveRange(0,closedTabs.Count-ClosedTabLimit);
     }
     async void ReopenClosedTab(){
         if(closedTabs==null||reopeningClosedTab||!CanRunTabAction())return;
         reopeningClosedTab=true;
         try{
-            while(closedTabs.Count>0){
-                var entry=closedTabs[closedTabs.Count-1];string file=entry.Path;
-                bool exists=FolderTree.MayUseNetwork(file)?await System.Threading.Tasks.Task.Run(delegate{return TabFileExists(file);}):TabFileExists(file);
+            bool retainedNetworkTab=false;
+            for(int index=closedTabs.Count-1;index>=0;index--){
+                var entry=closedTabs[index];string file=entry.Path;
+                bool network=FolderTree.MayUseNetwork(file);
+                bool exists=network?await System.Threading.Tasks.Task.Run(delegate{return TabFileExists(file);}):TabFileExists(file);
                 if(fileOpenClosed||placementClosed||!CanRunTabAction())return;
-                int last=closedTabs.Count-1;
-                if(last<0||!Object.ReferenceEquals(entry,closedTabs[last]))return;
-                closedTabs.RemoveAt(last);
+                if(index>=closedTabs.Count||!Object.ReferenceEquals(entry,closedTabs[index]))return;
+                if(!exists&&network){retainedNetworkTab=true;continue;}
+                closedTabs.RemoveAt(index);
                 if(!exists)continue;
                 if(ActivateOpenFile(file))return;
-                if(entry.CodePage.HasValue){EnqueueFileOperation(new FileOperation {Name=file,CodePage=entry.CodePage});return;}
-                LoadFile(file);
+                var operation=new FileOperation {Name=file,CodePage=entry.ExplicitCodePage,InferredCodePage=entry.InferredCodePage,Fingerprint=entry.Fingerprint,SavedNewline=entry.SavedNewline,Reopen=false};
+                if(Program.IsSelfTest&&!entry.ExplicitCodePage.HasValue)LoadFileSynchronously(file,operation:operation);
+                else EnqueueFileOperation(operation);
                 return;
             }
+            if(retainedNetworkTab)ShowStatusNotice(T("파일에 연결할 수 없어 탭을 다시 열지 못했습니다."));
         }finally{reopeningClosedTab=false;}
     }
 }

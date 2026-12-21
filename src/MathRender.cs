@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -20,25 +21,34 @@ internal sealed class IdleEviction {
     readonly Action evict;
     readonly int seconds;
     System.Windows.Threading.DispatcherTimer timer;
-    bool used;
+    int used, armPending;
 #if PROBES
     internal static int DiagEvictions;
 #endif
     internal IdleEviction(Action evict, int seconds) { this.evict = evict; this.seconds = seconds; }
     internal bool Armed { get { return timer != null; } }
     internal void Touch() {
-        used = true;
-        if (timer != null) return;
+        Interlocked.Exchange(ref used, 1);
         Application app = Application.Current;
-        if (app == null || !app.Dispatcher.CheckAccess()) return;
-        timer = new System.Windows.Threading.DispatcherTimer(System.Windows.Threading.DispatcherPriority.Background, app.Dispatcher);
+        if (app == null) return;
+        var dispatcher = app.Dispatcher;
+        if (dispatcher.CheckAccess()) { Arm(dispatcher); return; }
+        if (Interlocked.CompareExchange(ref armPending, 1, 0) != 0) return;
+        dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, new Action(delegate {
+            try { Arm(dispatcher); }
+            finally { Interlocked.Exchange(ref armPending, 0); }
+        }));
+    }
+    void Arm(System.Windows.Threading.Dispatcher dispatcher) {
+        if (timer != null) return;
+        timer = new System.Windows.Threading.DispatcherTimer(System.Windows.Threading.DispatcherPriority.Background, dispatcher);
         timer.Interval = TimeSpan.FromSeconds(seconds);
         timer.Tick += Tick;
         timer.Start();
     }
     void Tick(object sender, EventArgs e) { CheckNow(); }
     internal bool CheckNow() {
-        if (used) { used = false; return false; }
+        if (Interlocked.Exchange(ref used, 0) != 0) return false;
         if (timer != null) { timer.Stop(); timer.Tick -= Tick; timer = null; }
 #if PROBES
         DiagEvictions++;

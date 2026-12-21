@@ -46,7 +46,7 @@ public partial class MainWindow {
             throw;
         }catch(Exception ex){
             LastSaveReported=true;LastSaveFailure=T("HTML 파일을 저장하지 못했습니다.\n")+ex.Message;
-            if(!Program.IsSelfTest){EnsureVisibleForeground();ShowDocumentNotice(LastSaveFailure,"MDNote");}
+            if(!fileOpenClosed&&!Program.IsSelfTest){EnsureVisibleForeground();ShowDocumentNotice(LastSaveFailure,"MDNote");}
         }finally{
             htmlExporting=false;
         }
@@ -354,12 +354,16 @@ internal static class HtmlExporter {
             return false;
         }catch(Exception){return true;}
     }
-    static string TryEmbedImage(Context context,string location,bool absolute){
+    static string LocalImageFullPath(Context context,string location,bool absolute){
         if(!absolute&&(String.IsNullOrEmpty(context.DocDir)||IsRootRelative(location)))return null;
         string full;
         try{full=Path.GetFullPath(absolute?location:Path.Combine(context.DocDir,location));}
         catch(ArgumentException){return null;}catch(NotSupportedException){return null;}catch(PathTooLongException){return null;}
-        if(String.IsNullOrEmpty(full)||full.StartsWith(@"\\",StringComparison.Ordinal))return null;
+        return String.IsNullOrEmpty(full)||full.StartsWith(@"\\",StringComparison.Ordinal)?null:full;
+    }
+    static string TryEmbedImage(Context context,string location,bool absolute){
+        string full=LocalImageFullPath(context,location,absolute);
+        if(full==null)return null;
         string mime=ImageMimeType(full);
         if(mime==null)return null;
         int maxFile=MaxEmbeddedImageBytes;
@@ -412,16 +416,25 @@ internal static class HtmlExporter {
         string source=address.Trim();
         if(source.Length==0)return null;
         if(source.StartsWith("data:image/",StringComparison.OrdinalIgnoreCase))return address;
-        bool absolute;Uri remote;
-        string location=MarkdownCommands.ImageDestinationPath(source,out absolute,out remote);
+        bool absolute;Uri remote;string suffix;
+        string location=MarkdownCommands.ImageDestinationPath(source,out absolute,out remote,out suffix);
         if(remote!=null)return address;
+        if(suffix.Length>0){
+            bool unsplitAbsolute;Uri unsplitRemote;
+            string unsplit=MarkdownCommands.ImageDestinationPath(source,out unsplitAbsolute,out unsplitRemote);
+            string full=LocalImageFullPath(context,unsplit,unsplitAbsolute);
+            if(full!=null&&!HasReparsePoint(full,context.DocDir)&&File.Exists(full)){
+                location=unsplit;absolute=unsplitAbsolute;suffix="";
+            }
+        }
         if(String.IsNullOrEmpty(location))return null;
         if(context.EmbedImages&&!quiet&&!context.CollectToc){
             string embedded=TryEmbedImage(context,location,absolute);
             if(embedded!=null)return embedded;
             context.SkippedCount++;
         }
-        return RebasePath(context,location,absolute,EncodePath(location));
+        string rebased=RebasePath(context,location,absolute,EncodePath(location));
+        return rebased==null?null:rebased+suffix;
     }
     static bool IsRootRelative(string location){
         return location.Length>0&&(location[0]=='/'||location[0]=='\\');
@@ -506,7 +519,8 @@ internal static class HtmlExporter {
     }
 
     sealed class BlockWriter {
-        sealed class State {internal readonly List<MarkdownLivePreview.ListState> Levels=new List<MarkdownLivePreview.ListState>();internal bool Paragraph,Soft;}
+        sealed class HtmlFrame {internal string Name;internal bool OpenLi;}
+        sealed class State {internal readonly List<MarkdownLivePreview.ListState> Levels=new List<MarkdownLivePreview.ListState>();internal readonly List<HtmlFrame> Html=new List<HtmlFrame>();internal bool Paragraph,Soft,CloseLiAfter;}
         readonly Context context;readonly StringBuilder sb;readonly bool quiet;
         internal BlockWriter(Context context,StringBuilder sb,bool quiet=false){this.context=context;this.sb=sb;this.quiet=quiet;}
 
@@ -521,11 +535,33 @@ internal static class HtmlExporter {
             if(s.Levels.Count==0)sb.Append('\n');
         }
         void CloseLists(State s){while(s.Levels.Count>0)Pop(s);}
+        static bool IsHtmlList(string name){return name=="ul"||name=="ol";}
+        static HtmlFrame HtmlListTop(State s){var top=s.Html.Count>0?s.Html[s.Html.Count-1]:null;return top!=null&&IsHtmlList(top.Name)?top:null;}
+        void CloseHtmlLi(HtmlFrame frame){
+            if(frame!=null&&frame.OpenLi){if(!context.CollectToc)sb.Append("</li>\n");frame.OpenLi=false;}
+        }
+        void PopHtml(State s,bool closeList){
+            var top=s.Html[s.Html.Count-1];CloseHtmlLi(top);
+            if(closeList&&IsHtmlList(top.Name)&&!context.CollectToc)sb.Append("</").Append(top.Name).Append(">\n");
+            s.Html.RemoveAt(s.Html.Count-1);
+        }
+        int HtmlHeadingClose(string[] lines,int opener,string name,MarkdownLivePreview.BlockState state){
+            int max=Math.Min(lines.Length,opener+1+MarkdownLivePreview.HtmlLineLimit);
+            for(int next=opener+1;next<max;next++){
+                MarkdownLivePreview.LineBlockInfo block;
+                state=MarkdownLivePreview.StepOutputBlock(lines,next,0,state,out block);
+                if(block.After.Fence!='\0'||block.After.Math!=0||block.After.HtmlTable!=0||MarkdownLivePreview.IsHtmlPre(block.After))return -1;
+                int at;InlineHtml.Tag tag=InlineHtml.BlockTagLine(lines[next],out at);
+                if(tag!=null)return tag.Closing&&tag.Name==name?next:-1;
+            }
+            return -1;
+        }
 
         internal void Render(string[] lines,int depth){
             var s=new State();
             var blockState=new MarkdownLivePreview.BlockState();
             for(int i=0;i<lines.Length;i++){
+                if(s.CloseLiAfter){s.CloseLiAfter=false;Flush(s);CloseLists(s);CloseHtmlLi(HtmlListTop(s));}
                 string line=lines[i];
                 int lineStart=i;
                 MarkdownLivePreview.LineBlockInfo blockInfo;
@@ -566,12 +602,60 @@ internal static class HtmlExporter {
                     i=end;
                     continue;
                 }
+                HtmlFrame htmlListTop=HtmlListTop(s);
+                var liItems=htmlListTop!=null?MarkdownPlainText.HtmlLiItems(line):null;
+                InlineHtml.Tag liTag;string liBody;bool liClosed;
+                if(liItems==null&&htmlListTop!=null&&Markdown.TryHtmlLiStart(line,out liTag,out liBody,out liClosed))
+                    liItems=new List<MarkdownPlainText.HtmlLiItem>{new MarkdownPlainText.HtmlLiItem {Tag=liTag,Body=liBody,Closed=liClosed}};
+                if(liItems!=null){
+                    Flush(s);CloseLists(s);
+                    foreach(var item in liItems){
+                        CloseHtmlLi(htmlListTop);
+                        if(!context.CollectToc){
+                            WriteHtmlOpen(line,item.Tag);
+                            if(item.Body!=null)AppendInline(item.Body);
+                            sb.Append(item.Closed?"</li>\n":"\n");
+                        }
+                        htmlListTop.OpenLi=!item.Closed;
+                    }
+                    continue;
+                }
                 int htmlTagStart;
                 InlineHtml.Tag htmlTag=InlineHtml.BlockTagLine(line,out htmlTagStart);
+                if(htmlTag==null&&htmlListTop!=null&&htmlListTop.OpenLi&&blockInfo.Before.Fence=='\0'&&blockInfo.Before.Math==0&&blockInfo.Before.HtmlTable==0&&!MarkdownLivePreview.IsHtmlPre(blockInfo.Before)){
+                    int liClose=MarkdownPlainText.TrailingLiClose(line);
+                    if(liClose>=0){
+                        line=line.Substring(0,liClose);
+                        if(WhiteOnly(line,0)){Flush(s);CloseLists(s);CloseHtmlLi(htmlListTop);continue;}
+                        s.CloseLiAfter=true;
+                    }
+                }
                 if(htmlTag!=null){
                     Flush(s);CloseLists(s);
                     if(htmlTag.Name=="pre"&&htmlTag.Closing)continue;
+                    MarkdownLivePreview.HeadingRange blockHeading;
+                    if(!htmlTag.Closing&&MarkdownLivePreview.TryHtmlHeading(htmlTag,out blockHeading)){
+                        int headingClose=HtmlHeadingClose(lines,i,htmlTag.Name,blockState);
+                        if(headingClose>i){
+                            var headingBody=new StringBuilder();
+                            for(int k=i+1;k<headingClose;k++){string part=lines[k].Trim(' ','\t');if(part.Length==0)continue;if(headingBody.Length>0)headingBody.Append(' ');headingBody.Append(part);}
+                            WriteHeading(blockHeading.Level,headingBody.ToString(),line,htmlTag);
+                            blockState=MarkdownLivePreview.AdvanceBlocks(lines,i+1,headingClose,0,blockState);
+                            i=headingClose;
+                            continue;
+                        }
+                    }
+                    if(htmlTag.Closing){
+                        if(htmlTag.Name=="li"&&htmlListTop!=null&&htmlListTop.OpenLi){CloseHtmlLi(htmlListTop);continue;}
+                        int frame=s.Html.Count-1;
+                        while(frame>=0&&s.Html[frame].Name!=htmlTag.Name)frame--;
+                        if(frame>=0){
+                            while(s.Html.Count-1>frame)PopHtml(s,true);
+                            PopHtml(s,false);
+                        }
+                    }
                     if(!context.CollectToc){WriteHtmlOpen(line,htmlTag);sb.Append('\n');}
+                    if(!htmlTag.Closing&&!htmlTag.Void&&htmlTag.Name!="li"&&htmlTag.Name!="hr")s.Html.Add(new HtmlFrame {Name=htmlTag.Name});
                     continue;
                 }
                 InlineHtml.Tag htmlDet,htmlSum;
@@ -583,6 +667,7 @@ internal static class HtmlExporter {
                         AppendInline(line.Substring(htmlSum.End,htmlSum.CloseStart-htmlSum.End));
                         sb.Append("</summary>\n");
                     }
+                    s.Html.Add(new HtmlFrame {Name="details"});
                     continue;
                 }
                 InlineHtml.Tag htmlOpen;
@@ -684,7 +769,7 @@ internal static class HtmlExporter {
                 }
                 MarkdownLivePreview.HeadingRange heading;
                 MarkdownLivePreview.LineBlockInfo underline;
-                bool hasHeading=MarkdownLivePreview.TryOutputHeading(lines,i,0,blockInfo,out heading,out underline);
+                bool hasHeading=MarkdownLivePreview.TryOutputHeading(s.CloseLiAfter?new[]{line}:lines,s.CloseLiAfter?0:i,0,blockInfo,out heading,out underline);
                 MarkdownLivePreview.ListPrefix list;
                 bool isItem=MarkdownLivePreview.TryOutputListItem(line,blockInfo,out list);
                 if(hasHeading&&!isItem){
@@ -700,7 +785,9 @@ internal static class HtmlExporter {
                 if(explicitQuoteStart){
                     var itemOwner=MarkdownLivePreview.ItemQuoteOwnerAt(blockInfo);
                     Flush(s);KeepList(s,itemOwner);
-                    string quote=MarkdownLivePreview.CollectQuoteRun(lines,0,depth,itemOwner,quoteBody,false,ref i,ref blockState);
+                    bool quoteClosedLi=false;
+                    string quote=s.CloseLiAfter?quoteBody:MarkdownLivePreview.CollectQuoteRun(lines,0,depth,itemOwner,quoteBody,false,ref i,ref blockState,htmlListTop!=null&&htmlListTop.OpenLi,out quoteClosedLi);
+                    if(quoteClosedLi)s.CloseLiAfter=true;
                     WriteQuote(quote,depth,false);
                     continue;
                 }
@@ -728,7 +815,9 @@ internal static class HtmlExporter {
                     bool isItemQuote=QuoteLine(listBody,depth,out firstQuote);
                     if(isItemQuote){
                         var itemOwner=MarkdownLivePreview.ItemQuoteOwnerAt(blockInfo);
-                        string itemQuote=MarkdownLivePreview.CollectQuoteRun(lines,0,depth,itemOwner,firstQuote,true,ref i,ref blockState);
+                        bool quoteClosedLi=false;
+                        string itemQuote=s.CloseLiAfter?firstQuote:MarkdownLivePreview.CollectQuoteRun(lines,0,depth,itemOwner,firstQuote,true,ref i,ref blockState,htmlListTop!=null&&htmlListTop.OpenLi,out quoteClosedLi);
+                        if(quoteClosedLi)s.CloseLiAfter=true;
                         WriteQuote(itemQuote,depth,true);
                     }else if(hasHeading)WriteHeading(heading.Level,heading.Body(line));
                     else if(!context.CollectToc){s.Soft=true;AppendInline(listBody);}
@@ -750,7 +839,7 @@ internal static class HtmlExporter {
                     AppendInline(line);
                 }
             }
-            Flush(s);CloseLists(s);
+            Flush(s);CloseLists(s);while(s.Html.Count>0)PopHtml(s,false);
         }
         void WriteCode(string body,string info){
             info=info??"";
@@ -836,7 +925,7 @@ internal static class HtmlExporter {
             if(id!=null)AppendAttribute(sb,"id",id);
             if(tag.Name!="hr"){
                 foreach(KeyValuePair<string,string> attribute in InlineHtml.Attributes(value,tag)){
-                    if(!HtmlAttributeAllowed(attribute.Key))continue;
+                    if(!HtmlAttributeAllowed(tag.Name,attribute.Key))continue;
                     string name=attribute.Key.ToLowerInvariant();
                     if(attribute.Value==null)sb.Append(' ').Append(name);
                     else{
@@ -847,10 +936,12 @@ internal static class HtmlExporter {
             }
             sb.Append('>');
         }
-        static bool HtmlAttributeAllowed(string name){
-            switch(name.ToLowerInvariant()){
+        static bool HtmlAttributeAllowed(string tagName,string attrName){
+            switch(attrName.ToLowerInvariant()){
                 case "align":case "open":case "width":case "height":
                 case "src":case "alt":case "href":case "title":return true;
+                case "start":case "reversed":return tagName=="ol";
+                case "value":return tagName=="li";
                 default:return false;
             }
         }
@@ -923,10 +1014,8 @@ internal static class HtmlExporter {
                 if(run.Code)sb.Append("<code>");
                 if(isImage){
                     string alt=run.ImageAlt??"";
-                    if(!AppendHtmlImage(run.ImageSrc,alt,run.ImageWidth,run.ImageHeight)){
-                        string fallback=context.ImageLabel+alt+"]";
-                        AppendEscaped(sb,fallback,0,fallback.Length,false);
-                    }
+                    if(!AppendHtmlImage(run.ImageSrc,alt,run.ImageWidth,run.ImageHeight))
+                        AppendMissingImageFallback(alt);
                 }else AppendEscaped(sb,run.Text,0,run.Text.Length,false);
                 if(run.Code)sb.Append("</code>");
                 if(run.Underline)sb.Append("</u>");
@@ -934,6 +1023,10 @@ internal static class HtmlExporter {
                 if(run.Italic)sb.Append("</em>");
                 if(run.Bold)sb.Append("</strong>");
             }
+        }
+        void AppendMissingImageFallback(string alt){
+            string fallback=context.ImageLabel+alt+"]";
+            AppendEscaped(sb,fallback,0,fallback.Length,false);
         }
         bool AppendHtmlImage(string src,string alt,double w,double h){
             string source=ResolveImage(context,src,quiet);
@@ -1020,10 +1113,10 @@ internal static class HtmlExporter {
                 return;
             }
             if(name=="img"){
-                string alt=RestoreEscapes(InlineHtml.Attribute(value,tag,"alt"));
+                string alt=RestoreCodeEscapes(InlineHtml.Attribute(value,tag,"alt"));
                 double w=InlineHtml.Dimension(value,tag,"width"),h=InlineHtml.Dimension(value,tag,"height");
                 if(!AppendHtmlImage(RestoreCodeEscapes(InlineHtml.Attribute(value,tag,"src")),alt,w,h))
-                    AppendText(sb,context.ImageLabel+alt+"]",false);
+                    AppendMissingImageFallback(alt);
                 return;
             }
             if(name=="br"||name=="wbr"){sb.Append('<').Append(name).Append('>');return;}
@@ -1050,7 +1143,7 @@ internal static class HtmlExporter {
                 sb.Append('<').Append(name);
                 if(href!=null)AppendAttribute(sb,"href",AnchorHref(href));
                 string attribute=name=="time"?"datetime":name=="abbr"||name=="dfn"?"title":null;
-                if(attribute!=null){string title=RestoreEscapes(InlineHtml.Attribute(value,tag,attribute));if(title.Length>0)AppendAttribute(sb,attribute,title);}
+                if(attribute!=null){string title=RestoreCodeEscapes(InlineHtml.Attribute(value,tag,attribute));if(title.Length>0)AppendAttribute(sb,attribute,title);}
                 sb.Append('>');
             }
             if(InlineHtml.Code(name))AppendTextValue(sb,MarkdownPlainText.HtmlCodeText(content,name));else Inline(content,depth+1,insideLink||href!=null,limit);

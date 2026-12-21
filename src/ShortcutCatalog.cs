@@ -57,6 +57,7 @@ namespace MDNote {
             Add(list,group,"file.openEncoding","인코딩을 지정하여 열기…");
             Add(list,group,"file.save","저장","Ctrl+S");
             Add(list,group,"file.saveAs","다른 이름으로 저장…","Ctrl+Shift+S");
+            Add(list,group,"file.compare","문서 비교…");
             Add(list,group,"file.print","인쇄…","Ctrl+P");
             Add(list,group,"file.exit","끝내기","Alt+F4",scope:ShortcutScope.Native,fixedKeys:true);
 
@@ -73,6 +74,8 @@ namespace MDNote {
             Add(list,group,"edit.find","찾기…","Ctrl+F");
             Add(list,group,"edit.replace","바꾸기…","Ctrl+H");
             Add(list,group,"edit.goToLine","줄 번호로 이동…","Ctrl+G");
+            Add(list,group,"edit.navigateBack","이전 위치로 이동","Alt+Left",scope:editor);
+            Add(list,group,"edit.navigateForward","다음 위치로 이동","Alt+Right",scope:editor);
             Add(list,group,"edit.moveLineUp","줄 위로 이동","Alt+Up",scope:editing);
             Add(list,group,"edit.moveLineDown","줄 아래로 이동","Alt+Down",scope:editing);
             Add(list,group,"edit.duplicateLineUp","줄 위로 복제","Shift+Alt+Up",scope:editing);
@@ -84,6 +87,9 @@ namespace MDNote {
             Add(list,group,"view.wordWrap","자동 줄바꿈",legacy:"wrap");
             Add(list,group,"view.headingMarks","제목 단계 표시");
             Add(list,group,"view.outline","목차","F10",legacy:"outline");
+            Add(list,group,"view.toggleHeadingFold","현재 제목 접기/펼치기",scope:editor);
+            Add(list,group,"view.foldAllHeadings","모든 제목 접기",scope:editor);
+            Add(list,group,"view.unfoldAllHeadings","모든 제목 펼치기",scope:editor);
             Add(list,group,"view.sidebarSearch","사이드바 검색");
             Add(list,group,"view.zoomIn","글자 확대","Ctrl+Plus",legacy:"zoomIn");
             Add(list,group,"view.zoomOut","글자 축소","Ctrl+Minus",legacy:"zoomOut");

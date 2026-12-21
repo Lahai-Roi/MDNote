@@ -23,15 +23,19 @@ internal sealed class SearchHighlight : Adorner {
     List<int> extraMatchList;
     ICSharpCode.AvalonEdit.Document.TextDocument extrasDocument;
     object extrasVersion;
+    ICSharpCode.AvalonEdit.Document.TextDocument activeDocument;
+    object activeVersion;
 #if PROBES
     internal int ExtraCount{get{return indexedExtras!=null?indexedExtras.Count:extraStarts.Count;}}
 #endif
     internal SearchHighlight(UIElement element):base(element){IsHitTestVisible=false;}
-    internal void Clear(){SourceStart=-1;SourceLength=0;ClearExtras();Reposition();}
+    internal void Clear(){ClearActive();ClearExtras();Reposition();}
+    internal void ClearActive(){SourceStart=-1;SourceLength=0;activeDocument=null;activeVersion=null;}
+    internal void SetActive(int start,int length){var editor=AdornedElement as SourceEditor;SourceStart=start;SourceLength=length;activeDocument=editor==null?null:editor.Document;activeVersion=activeDocument==null?null:activeDocument.Version;}
     internal void ClearExtras(){extraStarts=extraLengths=EmptyExtras;indexedExtras=null;extraMatchList=null;extrasDocument=null;extrasVersion=null;}
     internal void SetMatches(MainWindow.SearchMap map,List<int> matches,int plainLength){
         if(Object.ReferenceEquals(extraMatchList,matches)){Reposition();return;}
-        SourceStart=-1;SourceLength=0;ClearExtras();
+        ClearActive();ClearExtras();
         var source=(SourceEditor)AdornedElement;
         extrasDocument=source.Document;extrasVersion=extrasDocument.Version;extraMatchList=matches;
         PrepareMatches(map,matches,plainLength,extrasDocument.TextLength);
@@ -141,6 +145,7 @@ internal sealed class SearchHighlight : Adorner {
         MeasuredCharacters=0;
 #endif
         var source=AdornedElement as SourceEditor;
+        if(activeDocument!=null&&(source==null||source.Document!=activeDocument||!Object.ReferenceEquals(source.Document.Version,activeVersion)))ClearActive();
         if(extrasDocument!=null&&(source==null||source.Document!=extrasDocument||!Object.ReferenceEquals(source.Document.Version,extrasVersion)))ClearExtras();
         bool hasMatches=SourceStart>=0&&SourceLength>0||extraStarts.Count>0||indexedExtras!=null;
         if(!hasMatches&&geometry.Count==0)return;
@@ -258,7 +263,7 @@ public partial class MainWindow {
         var created=EnsureSourceHighlight();
         if(created!=null)created.Clear();
         if(index<0||searchHost.Visibility!=Visibility.Visible)return;
-        if(created!=null){created.SourceStart=index;created.SourceLength=QueryText().Length;created.Reposition();}
+        if(created!=null){created.SetActive(index,QueryText().Length);created.Reposition();}
     }
     void UpdateSearchHighlightAll(SearchMap map,List<int> matches){
         var highlight=EnsureSourceHighlight();if(highlight==null)return;

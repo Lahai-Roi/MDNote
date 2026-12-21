@@ -2353,9 +2353,9 @@ internal static class WindowAbuseProbe {
                     editor.SimulateImeCommit(1);
                     SaveChoices(window,1,MainWindow.SaveChoice.Cancel);
                     ClickTabClose(window,active); Pump();
-                    if (SaveChoiceCount(window)>0) ClearSaveChoices(window);
                     bool asked=editor.CompositionRequests>requests&&editor.CompositionRequestCaret==caret;
                     Type(window,"글"); Pump();
+                    if (SaveChoiceCount(window)>0) ClearSaveChoices(window);
                     bool kept=ContainsTab(window,active)&&String.Equals(Buffer(window),"IME first\n한글",StringComparison.Ordinal);
                     Check("tabs:ime","tabs:ime-close",asked&&kept,
                         "Cancel keeps the tab and the committed syllable after a close",

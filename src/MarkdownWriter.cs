@@ -80,6 +80,7 @@ internal static class MarkdownWriter {
                 int held;while(carry.TryGetValue(column,out held)&&held>0){placed[column]="";if(held>1)carry[column]=held-1;else carry.Remove(column);column++;}
                 int colspan=cell.ColumnSpan>1?Math.Min(64,cell.ColumnSpan):1;
                 if(!PasteTableFits(rowCount,column+colspan))return null;
+                for(int k=1;k<colspan;k++)if(carry.TryGetValue(column+k,out held)&&held>0){colspan=k;break;}
                 var content=new List<string>();AppendTableCellBlocks(cell.Blocks,content);
                 string text=MarkdownTableCommands.SerializeTableCell(String.Join("\n",content),false);
                 int rowspan=cell.RowSpan>1?Math.Min(64,cell.RowSpan):1;

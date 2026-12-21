@@ -323,12 +323,14 @@ internal static class DiskFile {
                             string displaced=TempPath(target,".old");
                             try{ReplaceTarget(temp,target.Path,displaced);tempCreated=false;}
                             catch(Exception error){
+                                current.Dispose();
                                 if(File.Exists(displaced))throw RestoreDisplaced(target,displaced,error);
                                 if(!File.Exists(target.Path))throw new IOException(error.Message+Environment.NewLine+displaced,error);
                                 var io=error as IOException;
                                 if(error is UnauthorizedAccessException||(io!=null&&IsReplaceUnsupported(io)))overwrite=true;
                                 else throw;
                             }
+                            current.Dispose();
                             if(!overwrite){
                                 var published=VerifyPublication(target,stagedVersion,displaced,expectedDisplacedVersion,stableIds);
                                 if(captureStamp)stamp=published;
@@ -367,6 +369,49 @@ internal static class DiskFile {
     internal static bool IsReplaceUnsupported(IOException error){
         int code=error.HResult;
         return code==unchecked((int)0x80070001)||code==unchecked((int)0x80070032)||code==unchecked((int)0x80070078);
+    }
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true,ExactSpelling=true)]
+    static extern bool MoveFileExW(string existing,string replacement,uint flags);
+#if PROBES
+    internal static Action<string,string,string> PublishReplaceOverride;
+    internal static Func<string,string,int> PublishMoveOverride;
+#endif
+    internal static void WriteTextAtomic(string path,string content,Encoding encoding){
+        string dir=Path.GetDirectoryName(path);if(!String.IsNullOrEmpty(dir))Directory.CreateDirectory(dir);
+        string temp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
+        try{File.WriteAllText(temp,content,encoding);PublishStagedFile(temp,path,null);}finally{DiscardTemp(temp);}
+    }
+    internal static void PublishStagedFile(string temp,string target,string backup){
+        if(!File.Exists(target)){File.Move(temp,target);return;}
+        try{
+#if PROBES
+            if(PublishReplaceOverride!=null){PublishReplaceOverride(temp,target,backup);return;}
+#endif
+            File.Replace(temp,target,backup);return;
+        }catch(IOException error){if(!IsReplaceUnsupported(error))throw;}
+        if(backup==null){
+            int code=MoveReplaceExisting(temp,target);
+            if(code==0)return;
+            if(code!=1&&code!=17&&code!=50&&code!=120)throw new IOException(new System.ComponentModel.Win32Exception(code).Message,unchecked((int)0x80070000)|code);
+        }
+        string displaced=backup??Path.Combine(Path.GetDirectoryName(Path.GetFullPath(target)),".mdnote-"+Guid.NewGuid().ToString("N")+".old");
+        File.Move(target,displaced);
+        try{File.Move(temp,target);}
+        catch(Exception error){
+            if(!File.Exists(target)){
+                try{File.Move(displaced,target);}
+                catch(IOException){throw new IOException(error.Message+Environment.NewLine+displaced,error);}
+                catch(UnauthorizedAccessException){throw new IOException(error.Message+Environment.NewLine+displaced,error);}
+            }
+            throw;
+        }
+        if(backup==null)DiscardTemp(displaced);
+    }
+    static int MoveReplaceExisting(string temp,string target){
+#if PROBES
+        if(PublishMoveOverride!=null)return PublishMoveOverride(temp,target);
+#endif
+        return MoveFileExW(temp,target,1)?0:Marshal.GetLastWin32Error();
     }
     static DiskStamp WriteLinked(Target target,Stream staged,string expectedVersion,bool captureStamp,string backup){
         string metadata=backup+".meta";

@@ -151,7 +151,9 @@ static async void ProcessWindowCloses(){
         if(!TryCloseSessionBatch(batch))foreach(var window in batch){
             if(window.placementClosed||!window.IsLoaded)continue;
             if(window.CloseBlockedByDialog){window.closeDeferred=true;if(!closeRequests.Contains(window))closeRequests.Enqueue(window);continue;}
-            if(window.PrepareCloseDeferralCore(IsLastOpenWindow(window))){window.closeDeferred=true;if(!closeRequests.Contains(window))closeRequests.Enqueue(window);continue;}
+            var deferral=window.PrepareCloseDeferralCore(IsLastOpenWindow(window));
+            if(deferral==CloseDeferral.Cancel){DropDeferredRequests(batch);break;}
+            if(deferral==CloseDeferral.Wait){window.closeDeferred=true;if(!closeRequests.Contains(window))closeRequests.Enqueue(window);continue;}
             window.ResetCloseDeferral();window.FinishComposition();window.FlushDocumentChanges();
             bool confirmed;if(window.WindowState==WindowState.Minimized)confirmed=await window.ConfirmTabsMinimized();else confirmed=await window.ConfirmTabsAsync();
             if(window.placementClosed||!window.IsLoaded)continue;
@@ -199,7 +201,11 @@ static bool TryCloseSessionBatch(List<MainWindow> batch){
         return true;
     }
     bool deferred=HasActivePendingLinkedRead(2000);
-    if(!deferred)foreach(var window in remaining)if(window.PrepareCloseDeferralCore(false))deferred=true;
+    if(!deferred)foreach(var window in remaining){
+        var deferral=window.PrepareCloseDeferralCore(false);
+        if(deferral==CloseDeferral.Cancel){DropDeferredRequests(batch);return true;}
+        if(deferral==CloseDeferral.Wait)deferred=true;
+    }
     if(deferred){
         foreach(var window in remaining){window.closeDeferred=true;if(!closeRequests.Contains(window))closeRequests.Enqueue(window);}
         return true;
@@ -223,37 +229,47 @@ static bool TryCloseSessionBatch(List<MainWindow> batch){
     return true;
 }
 static void DropDeferredRequests(List<MainWindow> cancelledBatch){foreach(var cancelled in cancelledBatch)cancelled.ResetCloseDeferral();if(closeRequests.Count==0)return;var kept=new List<MainWindow>();while(closeRequests.Count>0){var window=closeRequests.Dequeue();if(window.closeDeferred||cancelledBatch.Contains(window))window.ResetCloseDeferral();else kept.Add(window);}foreach(var window in kept)closeRequests.Enqueue(window);}
-bool closeDeferred;long closeOpenSince,closeComposeSince,closeSettleSince;bool closeCompositionRequested;bool closeOpenCancelled;System.Threading.CancellationTokenSource closeCancelledOpen;
+bool closeDeferred;long closeOpenSince,closeComposeSince,closeSettleSince;bool closeCompositionRequested,closeCompositionForced;bool closeOpenCancelled;System.Threading.CancellationTokenSource closeCancelledOpen;
 static double CloseWaitMilliseconds(long since){return (System.Diagnostics.Stopwatch.GetTimestamp()-since)*1000.0/System.Diagnostics.Stopwatch.Frequency;}
-bool PrepareCloseDeferral(){return PrepareCloseDeferralCore(false);}
-bool PrepareCloseDeferralCore(bool lastWindow){
+enum CloseDeferral{Ready,Wait,Cancel}
+bool PrepareCloseDeferral(){return PrepareCloseDeferralCore(false)!=CloseDeferral.Ready;}
+CloseDeferral PrepareCloseDeferralCore(bool lastWindow){
     long now=System.Diagnostics.Stopwatch.GetTimestamp();
     if(SaveAlreadyPending){
         closeOpenSince=0;closeOpenCancelled=false;closeCancelledOpen=null;
-        return true;
+        return CloseDeferral.Wait;
     }
-    if(lastWindow&&HasActivePendingLinkedRead(2000))return true;
+    if(lastWindow&&HasActivePendingLinkedRead(2000))return CloseDeferral.Wait;
     if(fileOpenRunning||fileOpenCancellation!=null){
         if(closeOpenSince==0)closeOpenSince=now;
         if(!closeOpenCancelled||(fileOpenCancellation!=null&&!Object.ReferenceEquals(closeCancelledOpen,fileOpenCancellation))){closeOpenCancelled=true;closeCancelledOpen=fileOpenCancellation;CancelFileOpen();}
-        if((!fileOpenRunning&&fileOpenCancellation!=null)||CloseWaitMilliseconds(closeOpenSince)<2000)return true;
+        if((!fileOpenRunning&&fileOpenCancellation!=null)||CloseWaitMilliseconds(closeOpenSince)<2000)return CloseDeferral.Wait;
     }
     closeOpenSince=0;closeOpenCancelled=false;closeCancelledOpen=null;
-    bool composing=imeComposing||source!=null&&(source.ImeBusy||source.ImeCompositionActive());
+    bool composing=imeComposing||source!=null&&source.OwnsActiveComposition;
     if(composing||closeCompositionRequested){
         if(closeComposeSince==0)closeComposeSince=now;
         double waited=CloseWaitMilliseconds(closeComposeSince);
-        if(composing){closeSettleSince=0;if(waited<500){if(!closeCompositionRequested){closeCompositionRequested=true;FinishComposition();}return true;}}
-        else{
+        if(composing){
+            closeSettleSince=0;
+            if(waited<500){if(!closeCompositionRequested){closeCompositionRequested=true;FinishComposition();}return CloseDeferral.Wait;}
+            if(!sessionEnding){
+                if(!closeCompositionForced){closeCompositionForced=true;FinishCompositionCore(true);}
+                if(waited<1200)return CloseDeferral.Wait;
+                if(imeComposing||source!=null&&source.OwnsActiveComposition){ResetCloseDeferral();return CloseDeferral.Cancel;}
+                composing=false;
+            }
+        }
+        if(!composing){
             // IME commit can arrive after composition ends; start the settling delay when composition first appears inactive.
             if(closeSettleSince==0)closeSettleSince=now;
-            if(CloseWaitMilliseconds(closeSettleSince)<25)return true;
+            if(CloseWaitMilliseconds(closeSettleSince)<25)return CloseDeferral.Wait;
         }
-        closeCompositionRequested=false;closeComposeSince=0;closeSettleSince=0;
+        closeCompositionRequested=closeCompositionForced=false;closeComposeSince=0;closeSettleSince=0;
     }
-    return false;
+    return CloseDeferral.Ready;
 }
-void ResetCloseDeferral(){closeDeferred=false;closeOpenSince=0;closeComposeSince=0;closeSettleSince=0;closeCompositionRequested=false;closeOpenCancelled=false;closeCancelledOpen=null;}
+void ResetCloseDeferral(){closeDeferred=false;closeOpenSince=0;closeComposeSince=0;closeSettleSince=0;closeCompositionRequested=closeCompositionForced=false;closeOpenCancelled=false;closeCancelledOpen=null;}
 }
 internal static class MonitorArea{
     [StructLayout(LayoutKind.Sequential)]struct RECT{internal int Left;internal int Top;internal int Right;internal int Bottom;}

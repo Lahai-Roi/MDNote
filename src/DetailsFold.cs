@@ -43,6 +43,23 @@ internal static class DetailsFold {
     }
     static Overrides CreateOverrides(TextDocument document) { return new Overrides(document); }
 
+    internal static Action<Func<int, int>> CaptureRemap(TextDocument document) {
+        Overrides state;
+        var captured = new List<KeyValuePair<int, bool>>();
+        if (overrides.TryGetValue(document, out state))
+            foreach (var entry in state.Expanded)
+                captured.Add(new KeyValuePair<int, bool>(entry.Key.LineNumber, entry.Value));
+        return delegate(Func<int, int> mapLine) {
+            if (!overrides.TryGetValue(document, out state)) return;
+            state.Expanded.Clear();
+            foreach (var entry in captured) {
+                int mappedLine = mapLine(entry.Key);
+                if (mappedLine >= 1 && mappedLine <= document.LineCount)
+                    state.Expanded[document.GetLineByNumber(mappedLine)] = entry.Value;
+            }
+        };
+    }
+
     static bool HasOpenAttribute(string text, InlineHtml.Tag opener) {
         foreach (KeyValuePair<string, string> attribute in InlineHtml.Attributes(text, opener))
             if (String.Equals(attribute.Key, "open", StringComparison.OrdinalIgnoreCase)) return true;
@@ -126,7 +143,7 @@ internal static class DetailsFold {
         return false;
     }
 
-    internal static List<Block> EnclosingBlocks(TextDocument document, DocumentLine target, Func<DocumentLine, bool> literal) {
+    internal static List<Block> EnclosingBlocks(TextDocument document, DocumentLine target, Func<DocumentLine, bool> literal, bool headingBoundary = false) {
         var found = new List<Block>();
         if (document == null || target == null || target.IsDeleted) return found;
         int depth = 0, floor = target.LineNumber - MarkdownLivePreview.HtmlLineLimit;
@@ -138,7 +155,8 @@ internal static class DetailsFold {
             if (depth > 0) { depth--; continue; }
             Block block;
             if (TryFindBlockFromOpener(document, line, literal, out block) &&
-                block.Summary.LineNumber < target.LineNumber && target.LineNumber <= block.Closer.LineNumber) {
+                (headingBoundary ? target.LineNumber < block.Closer.LineNumber :
+                block.Summary.LineNumber < target.LineNumber && target.LineNumber <= block.Closer.LineNumber)) {
                 found.Add(block);
                 if (found.Count >= MarkdownLivePreview.HtmlMaxLevels) break;
             }
@@ -243,35 +261,34 @@ internal sealed class DetailsToggleElement : VisualLineElement {
 
 internal static partial class MarkdownLivePreview {
     internal sealed partial class Session {
-        sealed class DetailsSection {
-            internal DetailsFold.Block Block;
+        class FoldInterval {
             internal CollapsedLineSection Section;
             internal TextAnchor OpenerAnchor, CloserAnchor, MaxCloser;
-            internal DetailsSection Left, Right;
+            internal FoldInterval Left, Right;
             internal int Height;
 
-            static int Depth(DetailsSection node) { return node == null ? 0 : node.Height; }
+            static int Depth(FoldInterval node) { return node == null ? 0 : node.Height; }
             void Update() {
                 Height = Math.Max(Depth(Left), Depth(Right)) + 1;
                 MaxCloser = CloserAnchor;
                 if (Left != null && Left.MaxCloser.Offset > MaxCloser.Offset) MaxCloser = Left.MaxCloser;
                 if (Right != null && Right.MaxCloser.Offset > MaxCloser.Offset) MaxCloser = Right.MaxCloser;
             }
-            DetailsSection RotateLeft() {
-                DetailsSection next = Right;
+            FoldInterval RotateLeft() {
+                FoldInterval next = Right;
                 Right = next.Left;
                 next.Left = this;
                 Update(); next.Update();
                 return next;
             }
-            DetailsSection RotateRight() {
-                DetailsSection next = Left;
+            FoldInterval RotateRight() {
+                FoldInterval next = Left;
                 Left = next.Right;
                 next.Right = this;
                 Update(); next.Update();
                 return next;
             }
-            DetailsSection Balance() {
+            FoldInterval Balance() {
                 Update();
                 if (Depth(Left) > Depth(Right) + 1) {
                     if (Depth(Left.Right) > Depth(Left.Left)) Left = Left.RotateLeft();
@@ -283,17 +300,17 @@ internal static partial class MarkdownLivePreview {
                 }
                 return this;
             }
-            internal static DetailsSection Insert(DetailsSection node, DetailsSection fold) {
+            internal static FoldInterval Insert(FoldInterval node, FoldInterval fold) {
                 if (node == null) { fold.Update(); return fold; }
                 if (fold.OpenerAnchor.Offset < node.OpenerAnchor.Offset) node.Left = Insert(node.Left, fold);
                 else node.Right = Insert(node.Right, fold);
                 return node.Balance();
             }
-            internal static DetailsSection Remove(DetailsSection node, DetailsSection fold) {
+            internal static FoldInterval Remove(FoldInterval node, FoldInterval fold) {
                 if (node == fold) {
                     if (node.Left == null) return node.Right;
                     if (node.Right == null) return node.Left;
-                    DetailsSection next = node.Right;
+                    FoldInterval next = node.Right;
                     while (next.Left != null) next = next.Left;
                     next.Right = Remove(node.Right, next);
                     next.Left = node.Left;
@@ -303,9 +320,9 @@ internal static partial class MarkdownLivePreview {
                 else node.Right = Remove(node.Right, fold);
                 return node.Balance();
             }
-            internal static DetailsSection Overlap(DetailsSection node, int from, int to, bool bodyOnly, List<DetailsSection> hits) {
+            internal static FoldInterval Overlap(FoldInterval node, int from, int to, bool bodyOnly, List<FoldInterval> hits) {
                 if (node == null || node.MaxCloser.Line < from) return null;
-                DetailsSection hit = Overlap(node.Left, from, to, bodyOnly, hits);
+                FoldInterval hit = Overlap(node.Left, from, to, bodyOnly, hits);
                 if (hit != null || node.OpenerAnchor.Line > to) return hit;
                 if (node.CloserAnchor.Line >= from && (!bodyOnly || node.Section.IsCollapsed && node.Section.Start.LineNumber <= to)) {
                     if (hits == null) return node;
@@ -313,7 +330,7 @@ internal static partial class MarkdownLivePreview {
                 }
                 return Overlap(node.Right, from, to, bodyOnly, hits);
             }
-            internal static TextAnchor NextOpener(DetailsSection node, int after) {
+            internal static TextAnchor NextOpener(FoldInterval node, int after) {
                 TextAnchor next = null;
                 while (node != null) {
                     if (node.OpenerAnchor.Line <= after) node = node.Right;
@@ -322,8 +339,9 @@ internal static partial class MarkdownLivePreview {
                 return next;
             }
         }
+        sealed class DetailsSection : FoldInterval { internal DetailsFold.Block Block; }
         Dictionary<DocumentLine, DetailsSection> detailsSections;
-        DetailsSection detailsIndex;
+        FoldInterval detailsIndex;
         TextAnchor detailsCheckFrom;
         bool detailsCheckQueued;
         HashSet<DocumentLine> detailsRedraw;
@@ -394,6 +412,10 @@ internal static partial class MarkdownLivePreview {
             ClearDetailsSections();
             detailsRedraw = null; detailsTopSeen = null; detailsTopSeenOffset = Double.NaN; detailsSeen = false;
         }
+        internal void RefreshDetailsFoldsAfterRemap() {
+            ResetDetailsLayout();
+            View.Redraw();
+        }
         bool DetailsVisibleCandidate(out DocumentLine candidate) {
             candidate = null;
             int limit = Math.Min(View.VisualLines.Count, 10);
@@ -440,7 +462,7 @@ internal static partial class MarkdownLivePreview {
             int caret, start, end;
             ReadActive(out caret, out start, out end);
             foreach (DetailsFold.Block block in enclosing) {
-                if (!DetailsDepthAllowed(block)) continue;
+                if (!DetailsDepthAllowed(block) || DetailsHeadingConflict(block)) continue;
                 if (DetailsIsExpanded(block)) continue;
                 if (BlockActive(block.Summary.LineNumber + 1, block.Closer.LineNumber, caret, start, end)) {
                     RememberDetails(block, true);
@@ -490,7 +512,7 @@ internal static partial class MarkdownLivePreview {
                 return;
             }
             info.Details = block;
-            if (DetailsIsExpanded(block)) { ReleaseDetailsBelow(summary); return; }
+            if (DetailsIsExpanded(block) || DetailsHeadingConflict(block)) { ReleaseDetailsBelow(summary); return; }
             int caret, start, end;
             ReadActive(out caret, out start, out end);
             if (BlockActive(summary.LineNumber + 1, block.Closer.LineNumber, caret, start, end)) {
@@ -505,7 +527,7 @@ internal static partial class MarkdownLivePreview {
         DetailsSection DetailsCovering(DocumentLine line) {
             if (detailsIndex == null || line == null || line.IsDeleted) return null;
             int target = line.LineNumber;
-            return DetailsSection.Overlap(detailsIndex, target, target, true, null);
+            return (DetailsSection)FoldInterval.Overlap(detailsIndex, target, target, true, null);
         }
         void RedrawDetails(DetailsFold.Block block) {
             View.Redraw(block.Summary.Offset, block.Closer.EndOffset - block.Summary.Offset);
@@ -520,6 +542,7 @@ internal static partial class MarkdownLivePreview {
                     RememberDetails(child, true);
                 }
             RedrawDetails(fold.Block);
+            QueueHeadingRestore();
         }
         void EnsureDetailsExpandedAt() {
             if (detailsSections == null || detailsSections.Count == 0) return;
@@ -534,13 +557,13 @@ internal static partial class MarkdownLivePreview {
                 while ((fold = DetailsCovering(target)) != null) ExpandDetails(fold, target);
                 return;
             }
-            var hits = new List<DetailsSection>();
+            var hits = new List<FoldInterval>();
             DetailsSection.Overlap(detailsIndex, start, end, true, hits);
             foreach (DetailsSection section in hits) ExpandDetails(section);
         }
         internal bool HasFoldedTail(DocumentLine line, LineInfo info) {
             return (info.Header && HideDelimiter(line)) || (info.Setext && HideDelimiter(line)) ||
-                DetailsBelow(line) != null || ReferenceBelow(line) != null || MathBelow(line) != null;
+                HeadingFoldBelow(line) != null || DetailsBelow(line) != null || ReferenceBelow(line) != null || MathBelow(line) != null;
         }
         bool PlaceFoldHostTailCaret(Point point, bool extend) {
             if (!View.VisualLinesValid) return false;
@@ -610,53 +633,74 @@ internal static partial class MarkdownLivePreview {
                     e.Handled = true;
                     return;
                 }
-                DetailsSection wordFold;
-                if (detailsSections != null && detailsSections.TryGetValue(line, out wordFold) && wordFold.Section.IsCollapsed && line.NextLine != null) {
-                    ExpandDetails(wordFold);
-                    caret.Offset = line.NextLine.Offset;
+                DetailsSection wordFold = null;
+                HeadingSection headingFold;
+                if ((headingSections.TryGetValue(line, out headingFold) ||
+                    detailsSections != null && detailsSections.TryGetValue(line, out wordFold)) && line.NextLine != null) {
+                    DocumentLine body = ExpandArrowFold(line, headingFold, wordFold);
+                    caret.Offset = body.Offset;
                     if (extend) Editor.TextArea.Selection = Editor.TextArea.Selection.StartSelectionOrSetEndpoint(prevPos, caret.Position);
-                    else Editor.TextArea.Selection = ICSharpCode.AvalonEdit.Editing.Selection.Create(Editor.TextArea, line.NextLine.Offset, line.NextLine.Offset);
+                    else Editor.TextArea.Selection = ICSharpCode.AvalonEdit.Editing.Selection.Create(Editor.TextArea, body.Offset, body.Offset);
                     SafeBringCaretToView(Editor.TextArea);
                     e.Handled = true;
                 }
                 return;
             }
-            if (detailsSections == null || detailsSections.Count == 0) return;
-            DetailsSection fold;
+            DetailsSection fold = null;
+            HeadingSection heading = null;
             if (down || right) {
-                if (!detailsSections.TryGetValue(line, out fold) || !fold.Section.IsCollapsed) return;
+                if (!headingSections.TryGetValue(line, out heading) &&
+                    (detailsSections == null || !detailsSections.TryGetValue(line, out fold) || !fold.Section.IsCollapsed)) return;
             } else {
+                heading = HeadingCovering(line.PreviousLine);
                 fold = DetailsCovering(line.PreviousLine);
-                if (fold == null) return;
+                if (fold == null && heading == null && (!left || line.PreviousLine == null || caret.Offset == line.Offset)) return;
             }
             VisualLine visual = View.GetOrConstructVisualLine(line);
             int column = caret.VisualColumn;
             var row = visual.GetTextLine(column, caret.Position.IsAtEndOfLine);
             if (down && row != visual.TextLines[visual.TextLines.Count - 1] || up && row != visual.TextLines[0]) return;
-            if (right) {
-                if (e.Command == EditingCommands.MoveRightByCharacter && !Editor.TextArea.Selection.IsEmpty) return;
-                int next = visual.GetNextCaretPosition(column, LogicalDirection.Forward, CaretPositioningMode.Normal, false);
-                if (next >= 0 && (visual.FirstDocumentLine.Offset + visual.GetRelativeOffset(next) < line.EndOffset || !OnlyInvisibleBetween(visual, column, next))) return;
+            if (right || down && heading != null) {
+                if (right) {
+                    if (e.Command == EditingCommands.MoveRightByCharacter && !Editor.TextArea.Selection.IsEmpty) return;
+                    int next = visual.GetNextCaretPosition(column, LogicalDirection.Forward, CaretPositioningMode.Normal, false);
+                    if (next >= 0 && (visual.FirstDocumentLine.Offset + visual.GetRelativeOffset(next) < line.EndOffset || !OnlyInvisibleBetween(visual, column, next))) return;
+                }
                 ICSharpCode.AvalonEdit.TextViewPosition previous = caret.Position;
-                ExpandDetails(fold);
-                caret.Offset = line.NextLine.Offset;
-                if (e.Command == EditingCommands.SelectRightByCharacter)
+                caret.Offset = ExpandArrowFold(line, heading, fold).Offset;
+                if (e.Command == EditingCommands.SelectRightByCharacter || e.Command == EditingCommands.SelectDownByLine)
                     Editor.TextArea.Selection = Editor.TextArea.Selection.StartSelectionOrSetEndpoint(previous, caret.Position);
+                else Editor.TextArea.Selection = ICSharpCode.AvalonEdit.Editing.Selection.Create(Editor.TextArea, caret.Offset, caret.Offset);
                 SafeBringCaretToView(Editor.TextArea);
                 e.Handled = true;
                 return;
             }
             if (left) {
-                if (caret.Offset != line.Offset) return;
+                if (caret.Offset != line.Offset && !OnlyInvisibleBetween(visual, 0, column)) return;
                 if (e.Command == EditingCommands.MoveLeftByCharacter && !Editor.TextArea.Selection.IsEmpty) return;
+                var previous = caret.Position;
+                if (heading != null) ExpandHeading(heading); else if (fold != null) ExpandDetails(fold);
+                caret.Offset = line.PreviousLine.EndOffset;
+                if (e.Command == EditingCommands.SelectLeftByCharacter)
+                    Editor.TextArea.Selection = Editor.TextArea.Selection.StartSelectionOrSetEndpoint(previous, caret.Position);
+                SafeBringCaretToView(Editor.TextArea);
+                e.Handled = true;
+                return;
             }
-            ExpandDetails(fold);
+            if (heading != null) ExpandHeading(heading); else ExpandDetails(fold);
+        }
+        DocumentLine ExpandArrowFold(DocumentLine line, HeadingSection heading, DetailsSection details) {
+            if (heading == null) { ExpandDetails(details); return line.NextLine; }
+            ExpandHeading(heading);
+            if (Info(line).Setext && HideDelimiter(line)) PrepareDelimiter(line, true);
+            return FirstExpandedBodyLine(line);
         }
         static bool OnlyInvisibleBetween(VisualLine visual, int fromColumn, int toColumn) {
             bool saw = false;
             foreach (VisualLineElement element in visual.Elements) {
                 int end = element.VisualColumn + element.VisualLength;
                 if (end <= fromColumn || element.VisualColumn >= toColumn) continue;
+                if (element is StrutElement && element.DocumentLength == 0) continue;
                 if (!(element is InvisibleElement)) return false;
                 saw = true;
             }
@@ -729,6 +773,7 @@ internal static partial class MarkdownLivePreview {
             RememberDetails(block, !expanded);
             ReleaseDetailsBelow(block.Summary);
             RedrawDetails(block);
+            if (!expanded) QueueHeadingRestore();
             return true;
         }
         void DetailsBeforeEdit(DocumentLine first, DocumentLine last, bool lineBreak, bool whole) {
@@ -736,7 +781,7 @@ internal static partial class MarkdownLivePreview {
             if (!detailsSeen) return;
             int from = first.LineNumber, to = last.LineNumber, after = lineBreak ? 1 : 0;
             if (detailsIndex != null) {
-                var affected = new List<DetailsSection>();
+                var affected = new List<FoldInterval>();
                 DetailsSection.Overlap(detailsIndex, from - after, to + 1, false, affected);
                 foreach (DetailsSection fold in affected) {
                     ReleaseDetailsBelow(fold.Block.Summary);
@@ -757,7 +802,7 @@ internal static partial class MarkdownLivePreview {
         }
         void CheckDetailsRange(int first, bool local) {
             int limit = Math.Min(Document.LineCount, first + HtmlLineLimit);
-            var affected = new List<DetailsSection>();
+            var affected = new List<FoldInterval>();
             DetailsSection.Overlap(detailsIndex, first, limit, false, affected);
             if (local && affected.Count > 0) blocks.TryEnsure(limit, HtmlLineLimit + 1);
             foreach (DetailsSection fold in affected) {

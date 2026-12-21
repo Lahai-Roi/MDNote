@@ -26,6 +26,7 @@ internal static class MarkdownPlainText {
         internal int SourceLine;
         internal bool PureInlineCode;
         internal bool PreserveLineEnd;
+        internal bool OmittedHiddenCells;
         internal List<SelectionSourceSlice> SourceSlices;
     }
 
@@ -302,6 +303,9 @@ internal static class MarkdownPlainText {
                         AppendSegmentLine(segments,ref current,ref currentBuffer,ref currentGroup,SelectionSegmentKind.LiteralBlock,mathOpener,null,lineText.Substring(colStart,colEnd-colStart),n);
                         continue;
                     }
+                }else if(mathOpener!=null&&after.Math>0&&afterStates[count-1].Math>0&&Object.ReferenceEquals(afterStates[count-1].MathStart,after.MathStart)){
+                    AppendSegmentLine(segments,ref current,ref currentBuffer,ref currentGroup,SelectionSegmentKind.LiteralBlock,mathOpener,null,lineText.Substring(colStart,colEnd-colStart),n);
+                    continue;
                 }
             }
 
@@ -335,6 +339,7 @@ internal static class MarkdownPlainText {
 
             bool inlineFragment=count==1&&!trailingNewline&&!after.Table&&(!AllWhitespaceRange(lineText,0,colStart)||
                 (readable&&repaired&&lazyQuotePrefix.Length==0&&MarkdownClipboard.LivePrefixEnd(lineText)==0));
+            if(count>1&&n==firstNum&&!after.Table&&lazyQuotePrefix.Length==0&&!AllWhitespaceRange(lineText,0,colStart))inlineFragment=true;
             bool preserveLineEnd=(singleTableCell||inlineFragment)&&(colEnd<lineText.Length||(singleTableCell&&!HasOpenTrailingCell(lineText)));
             AppendSegmentLine(segments,ref current,ref currentBuffer,ref currentGroup,singleTableCell||inlineFragment?SelectionSegmentKind.InlineMarkdown:SelectionSegmentKind.Markdown,"md",null,lazyQuotePrefix+piece,n);
             if(preserveLineEnd&&current!=null)current.PreserveLineEnd=true;
@@ -360,7 +365,20 @@ internal static class MarkdownPlainText {
     }
     sealed class CopyReferenceTable : ReferenceTable {
         internal readonly IReadOnlyDictionary<string,string> DocumentLinks;
-        internal CopyReferenceTable(IReadOnlyDictionary<string,string> documentLinks){DocumentLinks=documentLinks;}
+        readonly IReadOnlyDictionary<string,int> documentNotes;
+        internal CopyReferenceTable(IReadOnlyDictionary<string,string> documentLinks){
+            DocumentLinks=documentLinks;
+            var copy=documentLinks as MarkdownLivePreview.CopyReferences;
+            documentNotes=copy==null?null:copy.Notes;
+        }
+        internal void ApplyDocumentNotes(){
+            if(documentNotes==null)return;
+            foreach(string id in new List<string>(Notes.Keys)){
+                int number;
+                if(documentNotes.TryGetValue(id,out number))Notes[id]=number;
+            }
+            foreach(var pair in documentNotes)if(!Notes.ContainsKey(pair.Key))Notes.Add(pair.Key,pair.Value);
+        }
     }
     internal static int SegmentLineCount(SelectionSegment segment){
         int start;
@@ -394,6 +412,8 @@ internal static class MarkdownPlainText {
         if(segments==null||segments.Count==0)return "";
         ReferenceTable references=documentLinks==null?new ReferenceTable():new CopyReferenceTable(documentLinks);
         var sources=ScanSegmentSources(segments,references,true);
+        var copyReferences=references as CopyReferenceTable;
+        if(copyReferences!=null)copyReferences.ApplyDocumentNotes();
         var result=new StringBuilder();
         bool hasEmitted=false;
         int lineOffset=0;
@@ -647,7 +667,7 @@ internal static class MarkdownPlainText {
                 if(c>columnLast)columnLast=c;
             }
         }
-        if(columnLast<0)return new SelectionSegment {Kind=SelectionSegmentKind.InlineMarkdown,Text=""};
+        if(columnLast<0)return new SelectionSegment {Kind=SelectionSegmentKind.InlineMarkdown,Text="",OmittedHiddenCells=hiddenSelected};
         for(int r=rows.Count-1;r>=0;r--){
             if(keep[r])continue;
             rows.RemoveAt(r);rowCells.RemoveAt(r);
@@ -664,7 +684,7 @@ internal static class MarkdownPlainText {
             string sliced=SliceLineWithInlineContext(rowText,a,b,true,out pureInlineCode,
                 readable&&(a>cell.Start||b<cell.End)?document:null);
             sliced=UnescapeSingleCellPipes(sliced);
-            var segment=new SelectionSegment {Kind=SelectionSegmentKind.InlineMarkdown,Text=sliced,PureInlineCode=pureInlineCode,PreserveLineEnd=b<rowText.Length||!HasOpenTrailingCell(rowText)};
+            var segment=new SelectionSegment {Kind=SelectionSegmentKind.InlineMarkdown,Text=sliced,PureInlineCode=pureInlineCode,PreserveLineEnd=b<rowText.Length||!HasOpenTrailingCell(rowText),OmittedHiddenCells=hiddenSelected};
             AddSourceSlice(segment,document,rowText,a,b,sliced,0,true);
             return segment;
         }
@@ -673,7 +693,7 @@ internal static class MarkdownPlainText {
             var align=c<shape.Alignments.Count?shape.Alignments[c]:MarkdownLivePreview.TableAlignment.Default;
             delimiters.Add(align==MarkdownLivePreview.TableAlignment.Center?":---:":align==MarkdownLivePreview.TableAlignment.Right?"---:":align==MarkdownLivePreview.TableAlignment.Left?":---":"---");
         }
-        var result=new SelectionSegment {Kind=SelectionSegmentKind.Markdown};
+        var result=new SelectionSegment {Kind=SelectionSegmentKind.Markdown,OmittedHiddenCells=hiddenSelected};
         var text=new StringBuilder();
         string delimiterRow="| "+String.Join(" | ",delimiters.ToArray())+" |";
         for(int r=0;r<rows.Count;r++){
@@ -1081,6 +1101,59 @@ internal static class MarkdownPlainText {
         }
         return -1;
     }
+    internal sealed class HtmlLiItem{internal InlineHtml.Tag Tag;internal string Body;internal bool Closed;}
+    internal static int TrailingLiClose(string line){
+        if(line==null)return -1;
+        int end=line.Length;while(end>0&&(line[end-1]==' '||line[end-1]=='\t'))end--;
+        int at=end-5;
+        if(at<0||String.Compare(line,at,"</li>",0,5,StringComparison.OrdinalIgnoreCase)!=0)return -1;
+        int budget=line.Length*4;
+        int p=0;
+        while(p<at){
+            char c=line[p];
+            if(c=='\\'){p+=2;continue;}
+            if(c=='`'){
+                int run=1;while(p+run<line.Length&&line[p+run]=='`')run++;
+                int close=CodeClose(line,p+run,run,ref budget);
+                if(close>=at)return -1;
+                p=close>=0?close+run:p+run;continue;
+            }
+            if(c=='$'&&p+1<line.Length&&line[p+1]!='$'){
+                int math=MathRender.InlineEnd(line,p,ref budget);
+                if(math>p+1){if(math>=at)return -1;p=math+1;continue;}
+            }
+            if(c=='<'){int comment=CommentEnd(line,p);if(comment>p){if(comment>at)return -1;p=comment;continue;}}
+            p++;
+        }
+        return p==at?at:-1;
+    }
+    internal static List<HtmlLiItem> HtmlLiItems(string line){
+        int p;InlineHtml.Tag first=InlineHtml.LeadingBlockTag(line,out p);
+        if(first==null||first.Closing||first.Name!="li")return null;
+        var matched=InlineHtml.Parse(line);var items=new List<HtmlLiItem>();
+        while(p<line.Length){
+            InlineHtml.Tag tag;
+            if(matched.TryGetValue(p,out tag)&&!tag.Closing&&tag.Name=="li"&&tag.CloseStart>=tag.End){
+                items.Add(new HtmlLiItem{Tag=tag,Body=line.Substring(tag.End,tag.CloseStart-tag.End),Closed=true});
+                p=tag.CloseEnd;
+            }else{
+                tag=InlineHtml.Read(line,p);
+                if(tag==null||tag.Closing||tag.Name!="li")return null;
+                string rest=line.Substring(tag.End).TrimStart(' ','\t');
+                int close=TrailingLiClose(rest);
+                if(close>=0)rest=rest.Substring(0,close);
+                items.Add(new HtmlLiItem{Tag=tag,Body=WhiteOnly(rest,0)?null:rest,Closed=close>=0});
+                return items;
+            }
+            while(p<line.Length){
+                if(line[p]==' '||line[p]=='\t'){p++;continue;}
+                int comment=CommentEnd(line,p);
+                if(comment>p){p=comment;continue;}
+                break;
+            }
+        }
+        return items;
+    }
     static int TrimEndNewlines(StringBuilder value){
         int length=value.Length;
         while(length>0&&(value[length-1]=='\r'||value[length-1]=='\n'))length--;
@@ -1089,7 +1162,7 @@ internal static class MarkdownPlainText {
     static void Render(string[] lines,ReferenceTable references,StringBuilder result,string imageLabel,int frontMatter=0,int quoteDepth=0,int lineOffset=0){
         List<MarkdownLivePreview.TocEntry> tocEntries=null;
         var blockState=new MarkdownLivePreview.BlockState();
-        int stepped=-1;
+        int stepped=-1,htmlListDepth=0;
         for(int i=0;i<lines.Length;i++){
             string line=lines[i];
             if(stepped+1<i)blockState=MarkdownLivePreview.AdvanceBlocks(lines,stepped+1,i-1,frontMatter,blockState);
@@ -1128,7 +1201,14 @@ internal static class MarkdownPlainText {
                 continue;
             }
             int htmlTagStart;
-            if(InlineHtml.BlockTagLine(line,out htmlTagStart)!=null)continue;
+            InlineHtml.Tag htmlBlockTag=InlineHtml.BlockTagLine(line,out htmlTagStart);
+            if(htmlBlockTag!=null){
+                if(htmlBlockTag.Name=="ul"||htmlBlockTag.Name=="ol"){
+                    if(htmlBlockTag.Closing){if(htmlListDepth>0)htmlListDepth--;}
+                    else htmlListDepth++;
+                }
+                continue;
+            }
             InlineHtml.Tag detTag,sumTag;
             if(InlineHtml.DetailsSummaryLine(line,out detTag,out sumTag)){
                 AppendInline(result,line.Substring(sumTag.End,sumTag.CloseStart-sumTag.End),references,imageLabel);
@@ -1140,6 +1220,20 @@ internal static class MarkdownPlainText {
                 AppendInline(result,line.Substring(htmlOpen.End,htmlOpen.CloseStart-htmlOpen.End),references,imageLabel);
                 result.Append('\n');
                 continue;
+            }
+            var liItems=HtmlLiItems(line);
+            if(liItems!=null){
+                foreach(var item in liItems){if(item.Body!=null)AppendInline(result,item.Body,references,imageLabel);result.Append('\n');}
+                continue;
+            }
+            bool liClosed=false;
+            if(htmlListDepth>0&&block.Before.Fence=='\0'&&block.Before.Math==0&&block.Before.HtmlTable==0&&!MarkdownLivePreview.IsHtmlPre(block.Before)){
+                int liClose=TrailingLiClose(line);
+                if(liClose>=0){
+                    line=line.Substring(0,liClose);
+                    if(WhiteOnly(line,0))continue;
+                    liClosed=true;
+                }
             }
             if(WhiteOnly(line,0)){result.Append('\n');continue;}
             bool bracket=references!=null&&line.IndexOf('[')>=0;
@@ -1183,7 +1277,7 @@ internal static class MarkdownPlainText {
             }
             MarkdownLivePreview.HeadingRange heading;
             MarkdownLivePreview.LineBlockInfo underline;
-            bool hasHeading=MarkdownLivePreview.TryOutputHeading(lines,i,frontMatter,block,out heading,out underline);
+            bool hasHeading=MarkdownLivePreview.TryOutputHeading(liClosed?new[]{line}:lines,liClosed?0:i,frontMatter,block,out heading,out underline);
             MarkdownLivePreview.ListPrefix list;
             bool isItem=MarkdownLivePreview.TryOutputListItem(line,block,out list);
             if(hasHeading&&!isItem){
@@ -1201,7 +1295,8 @@ internal static class MarkdownPlainText {
             string quoteBody;
             if(QuoteLine(line,quoteDepth,out quoteBody)){
                 var itemOwner=MarkdownLivePreview.ItemQuoteOwnerAt(block);
-                string body=MarkdownLivePreview.CollectQuoteRun(lines,frontMatter,quoteDepth,itemOwner,quoteBody,false,ref i,ref blockState);
+                bool quoteClosedLi;
+                string body=liClosed?quoteBody:MarkdownLivePreview.CollectQuoteRun(lines,frontMatter,quoteDepth,itemOwner,quoteBody,false,ref i,ref blockState,htmlListDepth>0,out quoteClosedLi);
                 stepped=i;
                 RenderQuote(body.Split('\n'),references,result,imageLabel,quoteDepth+1);
                 continue;
@@ -1214,7 +1309,8 @@ internal static class MarkdownPlainText {
                 string firstQuote;
                 if(QuoteLine(listBody,quoteDepth,out firstQuote)){
                     var itemOwner=MarkdownLivePreview.ItemQuoteOwnerAt(block);
-                    string itemQuote=MarkdownLivePreview.CollectQuoteRun(lines,frontMatter,quoteDepth,itemOwner,firstQuote,true,ref i,ref blockState);
+                    bool quoteClosedLi;
+                    string itemQuote=liClosed?firstQuote:MarkdownLivePreview.CollectQuoteRun(lines,frontMatter,quoteDepth,itemOwner,firstQuote,true,ref i,ref blockState,htmlListDepth>0,out quoteClosedLi);
                     stepped=i;
                     RenderQuote(itemQuote.Split('\n'),references,result,imageLabel,quoteDepth+1);
                 }else{
@@ -1349,7 +1445,7 @@ internal static class MarkdownPlainText {
                 case MarkdownLivePreview.InlineTokenKind.Autolink:
                     result.Append(RestoreCodeEscapes(body));break;
                 case MarkdownLivePreview.InlineTokenKind.Image:
-                    result.Append(imageLabel).Append(RestoreEscapes(body)).Append(']');break;
+                    result.Append(imageLabel).Append(RestoreEscapes(DecodeEntities(body))).Append(']');break;
                 case MarkdownLivePreview.InlineTokenKind.HtmlComment:break;
                 case MarkdownLivePreview.InlineTokenKind.Html:
                     var tag=token.Tag;
@@ -1382,7 +1478,7 @@ internal static class MarkdownPlainText {
         int p=start+1,limit=Math.Min(value.Length,start+2048);
         while(p<limit&&value[p]!='>'){
             char c=value[p];
-            if(c==' '||c=='\t'||c=='<')return -1;
+            if(c==' '||c=='\t'||c=='<'||c=='\r'||c=='\n')return -1;
             p++;
         }
         if(p>=limit||value[p]!='>')return -1;
@@ -1414,13 +1510,30 @@ internal static class MarkdownPlainText {
         return false;
     }
 
+    internal static int FindEntityEnd(string text,int ampPos,int limitEnd){
+        int p=ampPos+1;
+        if(p>=limitEnd)return -1;
+        if(text[p]=='#'){
+            p++;
+            if(p<limitEnd&&(text[p]=='x'||text[p]=='X'))p++;
+        }
+        int limit=Math.Min(limitEnd,ampPos+64);
+        while(p<limit){
+            char c=text[p];
+            if(c==';')return p;
+            if(!HtmlTableModel.IsAsciiLetterOrDigit(c))return -1;
+            p++;
+        }
+        return -1;
+    }
+
     internal static string DecodeEntities(string value){
         if(value.IndexOf('&')<0)return value;
         StringBuilder result=null;
         int at=0;
         for(int p=0;p<value.Length;p++){
             if(value[p]!='&')continue;
-            int semicolon=value.IndexOf(';',p+1,Math.Min(10,value.Length-p-1));
+            int semicolon=FindEntityEnd(value,p,value.Length);
             if(semicolon<=p+1)continue;
             string decoded=DecodeEntity(value.Substring(p,semicolon+1-p));
             if(decoded==null)continue;
