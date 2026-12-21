@@ -13,7 +13,7 @@
 
 ![MDNote](screenshots/zh-TW.png)
 
-![輸入示範](screenshots/demo.gif)
+![輸入示範](screenshots/demo.webp)
 
 ## 下載
 

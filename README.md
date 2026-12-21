@@ -13,7 +13,7 @@ A fast, Notepad-light Markdown & TXT editor for Windows.
 
 ![MDNote](screenshots/en.png)
 
-![Typing demo](screenshots/demo.gif)
+![Typing demo](screenshots/demo.webp)
 
 ## Download
 

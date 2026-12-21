@@ -13,7 +13,7 @@
 
 ![MDNote](screenshots/zh-CN.png)
 
-![输入演示](screenshots/demo.gif)
+![输入演示](screenshots/demo.webp)
 
 ## 下载
 

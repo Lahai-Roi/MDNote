@@ -13,7 +13,7 @@
 
 ![MDNote](screenshots/ja.png)
 
-![入力の様子](screenshots/demo.gif)
+![入力の様子](screenshots/demo.webp)
 
 ## ダウンロード
 

@@ -13,7 +13,7 @@
 
 ![MDNote](screenshots/ko.png)
 
-![입력하는 모습](screenshots/demo.gif)
+![입력하는 모습](screenshots/demo.webp)
 
 ## 내려받기
 
