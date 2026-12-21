@@ -28,8 +28,9 @@
 
 - **所见即所得编辑 (WYSIWYG)**：隐藏 `#`、`**` 等符号。可在 **实时模式** 或 **源码** 中查看符号。
 - **工具栏与表格编辑**：像文字处理软件一样通过按钮插入格式、列表、代码、链接、图片和表格，并在单元格内直接修改表格。
-- **支持多种格式**：支持 GitHub 风格格式、数学公式、流程图 (Mermaid)、脚注、`[TOC]`、表情符号等。
-- **支持大纲目录与文件树**
+- **支持多种格式**：支持 GitHub 风格格式、数学公式、流程图 (Mermaid)、脚注、`[TOC]`、表情符号与 HTML 导出等。
+- **大纲、文件树与搜索**：支持按标题折叠章节、在大纲中拖动移动章节，以及侧边栏文件浏览与搜索。
+- **文档比较 (Diff)**：可在独立窗口中直接比较两个已打开的标签页或外部文件。
 - **支持多种视图模式**（**深色、专注、打字机、禅模式**）
 
 ![深色模式](screenshots/en-dark.png)
@@ -41,7 +42,7 @@
 | ![实时模式](screenshots/features/en-live.png)<br>**实时模式**：仅在当前编辑行显示 MD 语法符号。 | ![表格编辑](screenshots/features/en-table.png)<br>**表格编辑**：通过顶部工具栏按钮轻松编辑表格。 |
 | ![TXT 模式](screenshots/features/en-txt.png)<br>**TXT 模式**：用于阅读和编辑 TXT 文件，支持 `CRLF` 与 `LF` 转换。 | ![提示框与折叠](screenshots/features/en-github.png)<br>**提示框**：支持 GitHub / Obsidian 风格提示框、`<details>` 折叠等格式。 |
 | ![流程图](screenshots/features/en-mermaid.png)<br>**流程图 (Mermaid)**：支持 Mermaid 语法。 | ![数学公式](screenshots/features/en-math.png)<br>**数学公式**：渲染各类公式（`$…$` 与 `$$…$$`）。 |
-| ![禅模式](screenshots/features/en-immersive.png)<br>**禅模式**：隐藏所有干扰菜单，纯粹专注于阅读。 | ![大纲](screenshots/features/en-outline.png)<br>**大纲与文件**：显示当前标题 (H1~6) 位置，点击即可跳转；通过文件树快速打开文件夹内的 MD、TXT 文件。 |
+| ![禅模式](screenshots/features/en-immersive.png)<br>**禅模式**：隐藏所有干扰菜单，纯粹专注于阅读。 | ![大纲](screenshots/features/en-outline.png)<br>**大纲与文件**：显示当前标题 (H1~6) 位置，支持点击跳转、拖动移动章节，以及文件树浏览与搜索。 |
 | ![专注模式](screenshots/features/en-focus.png)<br>**专注模式**：仅高亮当前输入的段落或行，让你专注于正在编辑的内容。 | ![快捷键](screenshots/features/en-shortcuts.png)<br>**快捷键**：可为各项功能自由设置快捷键。 |
 
 ## 使用方法
@@ -67,8 +68,8 @@
 
 ## 隐私
 
-- 不连接互联网。仅在点击 **检查更新** 或开启 **自动检查更新**（默认关闭）时，才会访问 GitHub 查看最新版本号。
-- 恢复副本和设置仅保存在本机 (AppData)。
+- 不收集任何数据。仅在点击 **检查更新**、开启 **自动检查更新**（默认关闭），或加载文档中的远程图片时才会联网。
+- 恢复副本和设置仅保存在本机（U 盘便携版保存在程序目录中）。
 
 ## 反馈 Bug
 

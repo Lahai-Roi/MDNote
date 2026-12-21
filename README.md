@@ -28,8 +28,9 @@ A fast, Notepad-light Markdown & TXT editor for Windows.
 
 - **WYSIWYG editing**: Hides symbols like `#` and `**`. View symbols in **Live Mode** or **Source**.
 - **Toolbar & table editing**: Insert formatting, lists, code, links, images, and tables via buttons, and edit tables right inside cells.
-- **Rich formatting**: Supports GitHub-style formatting, math, diagrams (Mermaid), footnotes, `[TOC]`, emoji, and more.
-- **Outline & file tree support**
+- **Rich formatting**: Supports GitHub-style formatting, math, diagrams (Mermaid), footnotes, `[TOC]`, emoji, HTML export, and more.
+- **Outline, file tree & search**: Fold sections by heading, drag headings in the outline to reorder chapters, and browse or search files in the sidebar.
+- **Document comparison (Diff)**: Compare two open tabs or external files side by side in a dedicated window.
 - **Multiple view modes** (**Dark, Focus, Typewriter, and Zen modes**)
 
 ![Dark mode](screenshots/en-dark.png)
@@ -41,7 +42,7 @@ A fast, Notepad-light Markdown & TXT editor for Windows.
 | ![Live mode](screenshots/features/en-live.png)<br>**Live Mode**: Reveal MD syntax only on the line currently being edited. | ![Table editing](screenshots/features/en-table.png)<br>**Table Editing**: Easily edit tables using the top toolbar buttons. |
 | ![TXT mode](screenshots/features/en-txt.png)<br>**TXT Mode**: Read and edit plain TXT files. Also supports `CRLF` / `LF` switching. | ![Callouts and details](screenshots/features/en-github.png)<br>**Callouts**: Supports GitHub/Obsidian-style callouts, `<details>` folding, and more. |
 | ![Mermaid](screenshots/features/en-mermaid.png)<br>**Diagrams (Mermaid)**: Supports Mermaid diagram syntax. | ![Math](screenshots/features/en-math.png)<br>**Math**: Renders math expressions (`$…$` and `$$…$$`). |
-| ![Zen mode](screenshots/features/en-immersive.png)<br>**Zen Mode**: Hide distracting menus to focus purely on reading. | ![Outline](screenshots/features/en-outline.png)<br>**Outline & Files**: Shows current heading (H1–6) position; click to jump. Quickly open MD and TXT files in a folder via the file tree. |
+| ![Zen mode](screenshots/features/en-immersive.png)<br>**Zen Mode**: Hide distracting menus to focus purely on reading. | ![Outline](screenshots/features/en-outline.png)<br>**Outline & Files**: Shows current heading (H1–6) position with click-to-jump, drag-to-reorder chapters, file tree browsing, and sidebar search. |
 | ![Focus mode](screenshots/features/en-focus.png)<br>**Focus Mode**: Highlights only the active paragraph or line so you can focus on what you're editing. | ![Shortcuts](screenshots/features/en-shortcuts.png)<br>**Shortcuts**: Freely assign keyboard shortcuts to various actions. |
 
 ## How to Use
@@ -67,8 +68,8 @@ For the installer version, uninstall from Windows Settings → Apps. For the por
 
 ## Privacy
 
-- No internet connection is used. It checks the latest version number on GitHub only when you click **Check for updates** or enable **Check for updates automatically** (off by default).
-- Recovery copies and settings stay solely on your PC (AppData).
+- Collects no data. It connects to the internet only when you click **Check for updates**, enable **Check for updates automatically** (off by default), or load remote images in a document.
+- Recovery copies and settings stay solely on your PC (or inside the app folder for Portable USB).
 
 ## Bug Reports
 
