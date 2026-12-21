@@ -25,7 +25,7 @@ public partial class MainWindow : Window {
     readonly Button newlineToggle=new Button();
     readonly Run statusLead=new Run(),statusCaret=new Run(),statusCount=new Run(),statusEncoding=new Run();
     readonly Span statusStats=new Span();
-    Button quickNew,quickOpen,quickPin;MenuItem underlineMenuItem;
+    Button quickNew,quickOpen,quickPin;
     System.Windows.Shapes.Path quickPinBody;
     readonly WrapPanel formatBar=new WrapPanel();
     readonly Border ribbonHost=new Border();
@@ -90,7 +90,6 @@ public partial class MainWindow : Window {
         BuildLiveViewItem(view);darkToggle=new MenuItem {Header="다크 모드",IsCheckable=true,IsChecked=dark};darkToggle.Click+=delegate{SetDark(darkToggle.IsChecked);};view.Items.Add(darkToggle);BuildFocusMenu(view);BuildReadingImmersionItem(view);view.Items.Add(new Separator());
         gpuToggle=new MenuItem {Header="GPU 가속 사용",IsCheckable=true,IsChecked=gpuAcceleration,ToolTip="끄면 메모리를 덜 씁니다. 화면이 끊기면 켜세요."};gpuToggle.Click+=delegate{SetGpuAcceleration(gpuToggle.IsChecked);};view.Items.Add(gpuToggle);
         SetAlwaysOnTop(Topmost);
-        var format=AddMenu(menu,"서식");underlineMenuItem=new MenuItem {Header="밑줄"};BindShortcutMenu(underlineMenuItem,"format.underline");underlineMenuItem.Click+=delegate{LiveUnderline();};format.Items.Add(underlineMenuItem);
         var help=AddMenu(menu,"도움말(_H)");Item(help,"MD파일 작성방법","",OpenUsage);Item(help,"MDNote 사용법","",OpenAppUsage);help.Items.Add(new Separator());Item(help,"업데이트 확인","",CheckForUpdates);autoUpdateToggle=new MenuItem {Header="업데이트 자동 확인",IsCheckable=true,IsChecked=autoUpdateCheck};autoUpdateToggle.Click+=delegate{SetAutoUpdateCheck(autoUpdateToggle.IsChecked);};help.Items.Add(autoUpdateToggle);help.Items.Add(new Separator());Item(help,"MDNote 정보","",ShowAbout);
         var searchCommands=new StackPanel {Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center,HorizontalAlignment=HorizontalAlignment.Left};top.Children.Add(searchCommands);
         Ui.BalanceDivider(divider,saveArrow,quickFind,top);Ui.BalanceDivider(toggleDivider,quickReplace,editButton,top);Ui.BalanceDivider(menuDivider,quickPin,(FrameworkElement)menu.Items[0],top);Ui.NormalizeBarIcons(commands);BuildRibbon();BuildTabs(view);BuildRecent(file);BuildOpenEncodingMenu(file);BuildOutline(top);
@@ -599,7 +598,6 @@ public partial class MainWindow : Window {
             livePreview.FormatAt(source.CaretIndex,out bold,out italic,out strike,out code,out highlight,out active,out heading);
         }
         underlineButton.Tag=active?"Active":null;
-        if(underlineMenuItem!=null)underlineMenuItem.IsEnabled=enabled;
     }
     void RefreshSizeBox(){
         if(updatingTools||committingSize||sizes.IsDropDownOpen||sizes.IsKeyboardFocusWithin)return;
