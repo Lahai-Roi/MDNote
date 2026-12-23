@@ -148,9 +148,6 @@ internal static class MarkdownCommandsProbe {
         internal string ArmOpen;
         internal string ArmClose;
         internal string Typed;
-        // The armed pair plus this input must not be written at all: the host then inserts the
-        // input plainly instead of wrapping it into a fence-starting run.
-        internal bool TypedNull;
         internal string SteppedPast;
         internal string DisarmedProperty;
     }
@@ -188,22 +185,6 @@ internal static class MarkdownCommandsProbe {
         item.ArmOpen = armOpen;
         item.ArmClose = armClose;
         item.Typed = typed;
-        cases.Add(item);
-    }
-
-    // A caret-only toggle whose first input must stay unwrapped (the pair would start a fence
-    // line); the document is left unchanged and the host inserts the input as plain typing.
-    static void AddArmNoWrap(List<CommandCase> cases, string name, string input, string armOpen, string armClose,
-        string typed, Func<TextDocument, int, int, CommandResult> command) {
-        CommandCase item = new CommandCase();
-        item.Name = name;
-        item.Input = input;
-        item.Expected = input;
-        item.Command = command;
-        item.ArmOpen = armOpen;
-        item.ArmClose = armClose;
-        item.Typed = typed;
-        item.TypedNull = true;
         cases.Add(item);
     }
 
@@ -407,11 +388,6 @@ internal static class MarkdownCommandsProbe {
                 + " (was " + inputStart.ToString(CultureInfo.InvariantCulture) + ")";
             return false;
         }
-        if (test.TypedNull) {
-            CommandResult none = MarkdownCommands.WrapTyped(document, arm.SelectionStart, arm.TypingOpen, arm.TypingClose, test.Typed);
-            detail = none == null ? null : "expected no wrap, got " + none.Edits.Count.ToString(CultureInfo.InvariantCulture) + " edit(s)";
-            return none == null;
-        }
         if (test.Typed == null) {
             detail = document.Text == expected ? null : "arm changed the text";
             return document.Text == expected;
@@ -598,7 +574,7 @@ internal static class MarkdownCommandsProbe {
         Add(cases, "strike at line start reuses the opening run", "«~~abc»", "«~~abc»~~", Inline("~~"));
         Add(cases, "strike at line start leaves a single tilde alone", "«~abc»", null, Inline("~~"));
         Add(cases, "strike at line start leaves a tilde-only run alone", "«~~»", null, Inline("~~"));
-        AddArmNoWrap(cases, "strike arm at line start does not wrap a typed tilde into a fence", "‸~~abc", "~~", "~~", "~", Inline("~~"));
+        AddArm(cases, "strike arm at line start does not wrap a typed tilde into a fence", "‸~~abc", "~~", "~~", "~", "~‸~~abc", Inline("~~"));
 
         // ToggleInline: italic and strike.
         Add(cases, "italic wraps", "«x»", "*«x»*", Inline("*"));
@@ -884,6 +860,32 @@ internal static class MarkdownCommandsProbe {
         Add(cases, "quote removes one nested level", "> > «a»", "> «a»", QuoteCommand());
         Add(cases, "quote inside fence returns null", "```\n«a»\n```", null, QuoteCommand());
         Add(cases, "quote CRLF multi-line", "«a\r\nb»", "> «a\r\n> b»", QuoteCommand());
+        foreach (string newline in new[] { "\n", "\r\n" }) {
+            string name = newline == "\n" ? " LF" : " CRLF";
+            foreach (var row in new[] {
+                new[] { "last row leaves the quote", "> a|> ‸b", "> a||‸b" },
+                new[] { "caret at the row start stays on its row", "> a|‸> b", "> a||‸b" },
+                new[] { "middle row leaves the quote", "> a|> ‸b|> c", "> a||‸b|> c" },
+                new[] { "row below an alert title leaves the alert", "> [!NOTE]|> ‸b", "> [!NOTE]||‸b" },
+                new[] { "second alert row leaves the alert", "> [!NOTE]|> a|> ‸b", "> [!NOTE]|> a||‸b" },
+                new[] { "mixed depth keeps the shallow row out", "«> > a|> b»", "«> a||b»" },
+                new[] { "nested row leaves the inner quote only", "> > a|> > ‸b", "> > a|>|> ‸b" },
+                new[] { "three rows get one blank row", "> x|> «a|> b|> c»", "> x||«a|b|c»" },
+                new[] { "list row needs no blank row", "> a|> - ‸b", "> a|- ‸b" },
+                new[] { "row below a quoted fence needs no blank row", "> ```|> x|> ```|> ‸b", "> ```|> x|> ```|‸b" },
+                new[] { "row inside a nested quoted fence needs no blank row", "> > ```|> > ‸x", "> > ```|> ‸x" } })
+                Add(cases, "quote remove: " + row[0] + name, row[1].Replace("|", newline), row[2].Replace("|", newline), QuoteCommand());
+            Add(cases, "quote remove: fence row stays quoted" + name, "> a" + newline + "> ‸```", null, QuoteCommand());
+            Add(cases, "quote remove: table below quoted text needs no blank row" + name,
+                String.Join(newline, "> Notes", "> «| A | B |", "> | --- | --- |", "> | 1 | 2 |»"),
+                String.Join(newline, "> Notes", "«| A | B |", "| --- | --- |", "| 1 | 2 |»"), QuoteCommand());
+            Add(cases, "quote remove: nested table below quoted text needs no blank row" + name,
+                String.Join(newline, "> > Notes", "> > «| A | B |", "> > | --- | --- |»"),
+                String.Join(newline, "> > Notes", "> «| A | B |", "> | --- | --- |»"), QuoteCommand());
+            Add(cases, "quote remove: table header leaving its quoted delimiter row gets a blank row" + name,
+                String.Join(newline, "> Notes", "> ‸| A | B |", "> | --- | --- |"),
+                String.Join(newline, "> Notes", "", "‸| A | B |", "> | --- | --- |"), QuoteCommand());
+        }
 
         // InsertRule. The caret lands on the new empty line under the rule: typing right after
         // "---" would turn the rule into a paragraph ("---text").
@@ -989,6 +991,14 @@ internal static class MarkdownCommandsProbe {
         Add(cases, "images inside a fence go below the block", "```\n‸\n```", "```\n\n```\n![a](a.png)\n![b](b.png)‸", Images(twoRefs, twoAlts));
         Add(cases, "images on a fence line go below the block", "‸```\ntext\n```\nnext", "```\ntext\n```\n![a](a.png)\n![b](b.png)‸\nnext", Images(twoRefs, twoAlts));
         Add(cases, "images in an unclosed fence return null", "```\nte‸xt", null, Images(twoRefs, twoAlts));
+        Add(cases, "images below a formula ending the document", "$$\nx+1\n$$‸", "$$\nx+1\n$$\n![a](a.png)\n![b](b.png)‸", Images(twoRefs, twoAlts));
+        Add(cases, "images inside a formula go below it", "$$\nx‸+1\n$$\nnext", "$$\nx+1\n$$\n![a](a.png)\n![b](b.png)‸\nnext", Images(twoRefs, twoAlts));
+        Add(cases, "images on a formula opener go below it in CRLF", "a\r\n\r\n‸$$\r\nx\r\n$$\r\nz", "a\r\n\r\n$$\r\nx\r\n$$\r\n![a](a.png)\r\n![b](b.png)‸\r\nz", Images(twoRefs, twoAlts));
+        Add(cases, "images below a one-line formula", "$$x$$‸", "$$x$$\n![a](a.png)\n![b](b.png)‸", Images(twoRefs, twoAlts));
+        Add(cases, "images below a one-line formula use the chosen line break", "$$x$$‸", "$$x$$\r\n![a](a.png)\r\n![b](b.png)‸",
+            delegate(TextDocument document, int start, int length) { return MarkdownCommands.InsertImages(document, start, twoRefs, twoAlts, "\r\n"); });
+        Add(cases, "images below a formula keep a rule below", "$$\nx\n$$‸\n---", "$$\nx\n$$\n![a](a.png)\n![b](b.png)‸\n***", Images(twoRefs, twoAlts));
+        Add(cases, "images after an unclosed formula stay in the text", "$$\nx‸", "$$\nx![a](a.png)\n![b](b.png)‸", Images(twoRefs, twoAlts));
         Add(cases, "images inside inline code return null", "`ab‸cd`", null, Images(twoRefs, twoAlts));
         Add(cases, "images on a rule return null", "‸---", null, Images(twoRefs, twoAlts));
         // The delimiter row must match the header's cell count to be table structure (TableLineKind's
@@ -1478,6 +1488,10 @@ internal static class MarkdownCommandsProbe {
         AddRound25PasteCases(cases);
         AddRound26Cases(cases);
         AddRound27Cases(cases);
+        AddPlannedMarkerCases(cases);
+        AddArmedMarkerCases(cases);
+        AddStructuralLineCases(cases);
+        AddListDependentCases(cases);
         Add(cases, "S19-01 edits the following inline link, not its brackets",
             "[NEW][D‸ocs](https://old.example)\n\n[Docs]: https://ref.example",
             "[NEW][D‸ocs](https://new.example)\n\n[Docs]: https://ref.example",
@@ -1504,6 +1518,327 @@ internal static class MarkdownCommandsProbe {
         Add(cases, "S21-01 partial marker is not flagged",
             "«2026.» 12. 6.", null, CopiedListFlag(true, false, "2026."));
         return cases;
+    }
+
+    static Func<TextDocument, int, int, CommandResult> StyleCommand(string open) {
+        return open == "<ins>" ? Underline() : open[0] == '<' ? Span("#FF0000") : Inline(open);
+    }
+
+    static Func<TextDocument, int, int, CommandResult> ArmedTyping(string marker, string typed) { return ArmedTyping(marker, marker, typed); }
+
+    static Func<TextDocument, int, int, CommandResult> ArmedTyping(string open, string close, string typed) {
+        return delegate(TextDocument document, int start, int length) { return MarkdownCommands.WrapTyped(document, start, open, close, typed); };
+    }
+
+    static Func<TextDocument, int, int, CommandResult> ArmedCell(string marker, string typed) { return ArmedCell(marker, marker, typed); }
+
+    static Func<TextDocument, int, int, CommandResult> ArmedCell(string open, string close, string typed) {
+        return delegate(TextDocument document, int start, int length) {
+            string text, tail;
+            return MainWindow.TryArmedCellTypingText(document, start, open, typed, close, MarkdownTableCommands.CellsAt(document, start), out text, out tail)
+                ? MarkdownCommands.WrapTyped(document, start, open, close + tail, text) : null;
+        };
+    }
+
+    static void AddPlannedMarkerCases(List<CommandCase> cases) {
+        Func<TextDocument, int, int, CommandResult> bold = Inline("**");
+        Add(cases, "bold ending in punctuation before a letter closes", "«가격:»100원", "<strong>«가격:»</strong>100원", bold);
+        Add(cases, "bold ending in punctuation before a letter toggles back", "«가격:»100원", "«가격:»100원", bold, 2);
+        Add(cases, "italic ending in punctuation before a letter closes", "«가격:»100원", "<em>«가격:»</em>100원", Inline("*"));
+        Add(cases, "bold starting with punctuation after a letter opens", "release«(draft)»", "release<strong>«(draft)»</strong>", bold);
+        Add(cases, "bold starting with punctuation after a letter toggles back", "release«(draft)»", "release«(draft)»", bold, 2);
+        Add(cases, "removing part of a bold keeps the rest closed", "**가격:«100원»**", "<strong>가격:</strong>«100원»", bold);
+        Add(cases, "removing part of a bold and applying it again joins the pair", "**가격:«100원»**", "<strong>가격:«100원»</strong>", bold, 2);
+        Add(cases, "removing a bold tail after a backslash keeps the rest closed", @"**C:\«Users»**", @"<strong>C:\\</strong>«Users»", bold);
+        Add(cases, "bold in a cell ending in punctuation before a letter closes",
+            "| h |\n|---|\n| «가격:»100원 |", "| h |\n|---|\n| <strong>«가격:»</strong>100원 |", bold);
+        Add(cases, "bold in a cell after a backslash opens",
+            "| h |\n|---|\n| C:\\«Users» |", "| h |\n|---|\n| C:\\\\**«Users»** |", bold);
+        Add(cases, "bold over lines repairs only the pair that cannot close", "«a:\nb:»1", "**«a:**\n<strong>b:»</strong>1", bold);
+        Add(cases, "bold over an italic word nests", "a «*word* b» c", "a **«*word* b»** c", bold);
+        Add(cases, "bold over an italic word toggles back", "a «*word* b» c", "a «*word* b» c", bold, 2);
+        Add(cases, "bold over exactly an italic word nests", "«*word*»", "**«*word*»**", bold);
+        AddArm(cases, "armed bold typed before a letter closes after punctuation", "‸100원", "**", "**", ":", "<strong>:‸</strong>100원", bold);
+        AddArm(cases, "armed bold typed after a letter opens before punctuation", "release‸", "**", "**", "(", "release<strong>(‸</strong>", bold);
+        AddArm(cases, "armed bold typed after a backslash opens", "C:\\‸", "**", "**", "U", "C:\\\\**U‸**", bold);
+        AddArm(cases, "armed bold with a typed backslash closes", "‸", "**", "**", "\\", "**\\\\‸**", bold);
+        AddArm(cases, "armed code with a typed backslash stays literal", "‸", "`", "`", "\\", "`\\‸`", Inline("`"));
+
+        foreach (var pair in new[] { new[] { "**", "**" }, new[] { "*", "*" }, new[] { "~~", "~~" }, new[] { "==", "==" },
+            new[] { "<ins>", "</ins>" }, new[] { "<span style=\"color:#FF0000\">", "</span>" } }) {
+            string open = pair[0], close = pair[1];
+            Add(cases, "a backslash does not escape the opener " + open, @"C:\«Users»", @"C:\\" + open + "«Users»" + close, StyleCommand(open));
+            Add(cases, "a backslash does not escape the closer " + open, @"«C:\»", open + @"«C:\\»" + close, StyleCommand(open));
+            Add(cases, "an escaped backslash stays as it is " + open, @"C:\\«Users»", @"C:\\" + open + "«Users»" + close, StyleCommand(open));
+            if (open != "<span style=\"color:#FF0000\">")
+                Add(cases, "an existing escape stays whole " + open, @"\«*lit»", open + @"«\*lit»" + close, StyleCommand(open));
+        }
+        Add(cases, "code after a backslash opens", @"C:\«Users»", @"C:\\`«Users»`", Inline("`"));
+        Add(cases, "code ending in a backslash keeps it literal", @"«C:\»", @"`«C:\»`", Inline("`"));
+        Add(cases, "toggling after a backslash does not pile up backslashes", @"C:\«Users»", @"C:\\**«Users»**", bold, 3);
+        Add(cases, "bold grown over punctuation before a letter closes", "**a**«:»1", "<strong>a«:»</strong>1", bold);
+        Add(cases, "bold over a link after a letter opens", "a«[**b** c](u)»d", "a<strong>«[b c](u)»</strong>d", bold);
+        Add(cases, "removing a highlight keeps the bold inside it closed", "==«a**b:**»==c", "«a<strong>b:</strong>»c", Inline("=="));
+        Add(cases, "removing an underline keeps the bold inside it closed", "<ins>«a**b:**»</ins>c", "«a<strong>b:</strong>»c", Underline());
+        Add(cases, "clearing a color keeps the bold inside it closed", "<span style=\"color:#FF0000\">«a**b:**»</span>c", "«a<strong>b:</strong>»c", Span(null));
+        Add(cases, "clearing part of a color never leaves a dead bold marker", "x<span style=\"color:#FF0000\">**«(a)»b**</span>", null, Span(null));
+        Add(cases, "armed bold highlight before code after a letter opens", "a`‸b`", "a<strong>==x‸==</strong>`b`",
+            delegate(TextDocument document, int start, int length) { return MarkdownCommands.WrapTyped(document, start, "**==", "==**", "x", "=="); });
+
+        foreach (var pair in new[] { new[] { "strong", "**", "strong" }, new[] { "b", "**", "strong" }, new[] { "em", "*", "em" }, new[] { "i", "*", "em" } }) {
+            string outerOpen = "<" + pair[0] + ">", outerClose = "</" + pair[0] + ">", innerOpen = "<" + pair[2] + ">", innerClose = "</" + pair[2] + ">";
+            Add(cases, "typed punctuation shows no marker inside " + outerOpen, outerOpen + "release ‸draft" + outerClose,
+                outerOpen + "release " + innerOpen + "(‸" + innerClose + "draft" + outerClose, ArmedTyping(pair[1], "("));
+            Add(cases, "a typed backslash shows no marker inside " + outerOpen, outerOpen + "a‸b" + outerClose,
+                outerOpen + "a" + innerOpen + "\\\\‸" + innerClose + "b" + outerClose, ArmedTyping(pair[1], "\\"));
+            Add(cases, "a pair that parses inside " + outerOpen + " stays as typed", outerOpen + "a ‸ b" + outerClose,
+                outerOpen + "a " + pair[1] + "x‸" + pair[1] + " b" + outerClose, ArmedTyping(pair[1], "x"));
+        }
+        Add(cases, "removing a highlight inside strong leaves no dead bold marker", "<strong>==«a**b:**»==c</strong>",
+            "<strong>«a<strong>b:</strong>»c</strong>", Inline("=="));
+        Add(cases, "armed bold inside an italic pair nests", "*a ‸b*", "*a **x‸**b*", ArmedTyping("**", "x"));
+        Add(cases, "armed bold typed backtick before code is plain", "‸run `cmd`", "`‸run `cmd`", ArmedTyping("**", "`"));
+        Add(cases, "armed bold typed backslash before a word and code closes", "‸run `cmd`", "<strong>\\\\‸</strong>run `cmd`", ArmedTyping("**", "\\"));
+        Add(cases, "armed bold typed backslash before code closes", "‸`cmd`", "**\\\\‸**`cmd`", ArmedTyping("**", "\\"));
+
+        foreach (string newline in new[] { "\n", "\r\n" }) {
+            string name = newline == "\n" ? " LF" : " CRLF", head = "| h | g |" + newline + "|---|---|" + newline, after = " | b |" + newline + "after";
+            Add(cases, "armed bold in cell math types plainly" + name, head + "| $x+‸y$" + after, head + "| $x+z‸y$" + after, ArmedCell("**", "z"));
+            Add(cases, "armed bold in cell math keeps a pipe in the cell" + name, head + "| $x+‸y$" + after, head + "| $x+\\|‸y$" + after, ArmedCell("**", "|"));
+            Add(cases, "armed bold in cell math after a backslash types a pipe as plain typing does" + name,
+                head + "| $x\\‸y$" + after, head + "| $x\\|‸y$" + after, ArmedCell("**", "|"));
+            Add(cases, "armed bold backtick in a cell types plainly" + name, head + "| ‸hello `world" + after, head + "| `‸hello `world" + after, ArmedCell("**", "`"));
+            Add(cases, "armed bold closing a link in a cell types plainly" + name, head + "| [a](b‸" + after, head + "| [a](b)‸" + after, ArmedCell("**", ")"));
+            Add(cases, "armed bold plain text keeps the cell bar after a backslash" + name,
+                head + "| `a‸| b |" + newline + "after", head + "| `a`\\\\‸| b |" + newline + "after", ArmedCell("**", "`\\"));
+            Add(cases, "armed bold refuses what plain typing refuses in cell code" + name, head + "| `a\\‸b`" + after, null, ArmedCell("**", "|"));
+            Add(cases, "armed italic inside em in a cell shows no marker" + name, head + "| <em>a ‸b</em>" + after,
+                head + "| <em>a <em>(‸</em>b</em>" + after, ArmedCell("*", "("));
+        }
+
+        Add(cases, "paste ending in a space at a bold end keeps the space outside", "**a‸**", "**ax**\n**y** ‸",
+            InlinePasteSplit("x\ny ", "\n", false, false));
+        Add(cases, "paste ending in a space at a bold italic end keeps the space outside", "***a‸***", "***ax***\n***y*** ‸",
+            InlinePasteSplit("x\ny ", "\n", false, false));
+        Add(cases, "paste starting with a space at a bold start keeps the space outside", "**‸a**", " **x**\n**y‸a**",
+            InlinePasteSplit(" x\ny", "\n", false, false));
+    }
+
+    static void AddArmedMarkerCases(List<CommandCase> cases) {
+        const string red = "<span style=\"color:#FF0000\">", span = "</span>";
+        foreach (var pair in new[] { new[] { red, span }, new[] { "<span style=\"font-size:20px\">", span }, new[] { "<u>", "</u>" }, new[] { "<ins>", "</ins>" },
+            new[] { "<sup>", "</sup>" }, new[] { "<sub>", "</sub>" }, new[] { "~~", "~~" }, new[] { "==", "==" }, new[] { "**", "**" }, new[] { "`", "`" },
+            new[] { red + "**", "**" + span }, new[] { "***", "***" }, new[] { "**" + red + "~~`", "`~~" + span + "**" } }) {
+            string open = pair[0], close = pair[1];
+            Add(cases, "armed " + open + " in ordinary text stays styled", "가나 ‸ 다", "가나 " + open + "z‸" + close + " 다", ArmedTyping(open, close, "z"));
+            Add(cases, "armed " + open + " in math types plainly", "a $x+‸y$ b", "a $x+z‸y$ b", ArmedTyping(open, close, "z"));
+            Add(cases, "armed " + open + " in a link address types plainly", "[a](http://x‸y)", "[a](http://xz‸y)", ArmedTyping(open, close, "z"));
+            Add(cases, "armed " + open + " in inline code types plainly", "a `x ‸ y` b", "a `x z‸ y` b", ArmedTyping(open, close, "z"));
+            foreach (string newline in new[] { "\n", "\r\n" }) {
+                string name = newline == "\n" ? " LF" : " CRLF", head = "| h | g |" + newline + "|---|---|" + newline, after = " | b |" + newline + "after";
+                Add(cases, "armed " + open + " in a cell stays styled" + name, head + "| a ‸" + after, head + "| a " + open + "z‸" + close + after, ArmedCell(open, close, "z"));
+                Add(cases, "armed " + open + " in cell math types plainly" + name, head + "| a $x+‸y$" + after, head + "| a $x+z‸y$" + after, ArmedCell(open, close, "z"));
+                Add(cases, "armed " + open + " keeps a typed pipe in the cell" + name, head + "| a ‸" + after, head + "| a " + open + "\\|‸" + close + after, ArmedCell(open, close, "|"));
+                Add(cases, "armed " + open + " inside an escaped pipe keeps the cell" + name,
+                    head + "| a \\‸|b" + after, head + "| a " + open + "z‸" + close + "\\|b" + after, ArmedCell(open, close, "z"));
+            }
+        }
+        Add(cases, "armed bold bracket before a letter stays styled", "‸에서", "**[‸**에서", ArmedTyping("**", "["));
+        Add(cases, "armed bold after a letter stays styled", "가나‸", "가나**다‸**", ArmedTyping("**", "다"));
+        Add(cases, "armed code before an unclosed backtick is plain", "‸`rest ", "z‸`rest ", ArmedTyping("`", "z"));
+        Add(cases, "armed color typed dollar that opens math is plain", "‸x$ b", "$‸x$ b", ArmedTyping(red, span, "$"));
+        Add(cases, "armed italic between two stars never becomes bold", "<em>a *‸*b</em>", "<em>a *x‸*b</em>", ArmedTyping("*", "x"));
+        Add(cases, "armed code in math inside a highlight is plain", "==a $x‸y$ b==", "==a $xz‸y$ b==",
+            delegate(TextDocument document, int start, int length) { return MarkdownCommands.WrapTyped(document, start, "`", "`", "z", "`"); });
+        Add(cases, "armed code inside a highlight still splits it", "==a‸b==", "==a==`z‸`==b==",
+            delegate(TextDocument document, int start, int length) { return MarkdownCommands.WrapTyped(document, start, "`", "`", "z", "`"); });
+        AddArmedPlainCases(cases);
+        AddArmedBlockCases(cases);
+    }
+
+    static void AddArmedPlainCases(List<CommandCase> cases) {
+        const string red = "<span style=\"color:#FF0000\">", span = "</span>";
+        foreach (string newline in new[] { "\n", "\r\n" }) {
+            string name = newline == "\n" ? " LF" : " CRLF", above = "aa" + newline + newline, below = newline + newline + "bb";
+            foreach (var row in new[] { new[] { "~~", "~" }, new[] { "~~", "~10" }, new[] { "`", "`" }, new[] { "==", "=" } })
+                Add(cases, "armed " + row[0] + " with " + row[1] + " on an empty line is plain" + name, above + "‸" + below, above + row[1] + "‸" + below, ArmedTyping(row[0], row[1]));
+            Add(cases, "armed strike after a typed tilde is plain" + name, above + "~‸" + below, above + "~a‸" + below, ArmedTyping("~~", "a"));
+            foreach (string container in new[] { "> ", "- ", "> - ", "1. " })
+                Add(cases, "armed strike with ~10 is plain after " + container + name, above + container + "‸" + below, above + container + "~10‸" + below, ArmedTyping("~~", "~10"));
+            foreach (var pair in new[] { new[] { "**", "**" }, new[] { "`", "`" }, new[] { "~~", "~~" }, new[] { red, span } }) {
+                string typed = "p" + newline + "q", head = "| h | g |" + newline + "|---|---|" + newline, after = " | b |" + newline + "after";
+                Add(cases, "armed " + pair[0] + " with a line break is plain" + name, "aa ‸ bb" + newline + "cc", "aa " + typed + "‸ bb" + newline + "cc", ArmedTyping(pair[0], pair[1], typed));
+                Add(cases, "armed " + pair[0] + " with a final line break is plain" + name, "> aa‸" + newline + "cc", "> aap" + newline + "‸" + newline + "cc", ArmedTyping(pair[0], pair[1], "p" + newline));
+                Add(cases, "armed " + pair[0] + " with a line break keeps the cell" + name, head + "| a‸" + after, head + "| a" + pair[0] + "p<br>q‸" + pair[1] + after, ArmedCell(pair[0], pair[1], typed));
+                Add(cases, "armed " + pair[0] + " with an unconverted line break keeps the cell" + name, head + "| a‸" + after, head + "| ap<br>q‸" + after, ArmedTyping(pair[0], pair[1], typed));
+            }
+        }
+        Add(cases, "armed strike before a contents marker is plain", "‸[TOC]", "~‸[TOC]", ArmedTyping("~~", "~"));
+        Add(cases, "armed bold with a line break in a link definition is plain", "[id]: u‸rl", "[id]: up\nq‸rl", ArmedTyping("**", "p\nq"));
+        Add(cases, "armed code in a link address inside a highlight is plain", "==a [b](x‸y) c==", "==a [b](xz‸y) c==",
+            delegate(TextDocument document, int start, int length) { return MarkdownCommands.WrapTyped(document, start, "`", "`", "z", "`"); });
+        foreach (var row in new[] {
+            new[] { "**", "*", "<strong>*‸</strong>" }, new[] { "**", "\\", "**\\\\‸**" }, new[] { "**", "-", "**-‸**" }, new[] { "**", "p\nq", "p\nq‸" },
+            new[] { "*", "*", "<em>*‸</em>" }, new[] { "*", "\\", "*\\\\‸*" }, new[] { "***", "*", "<em><strong>*‸</strong></em>" },
+            new[] { "==", "=", "=‸" }, new[] { "==", "==", "====‸==" }, new[] { "~~", "~", "~‸" }, new[] { "~~", "~10", "~10‸" },
+            new[] { "`", "`", "`‸" }, new[] { "`", "``", "``‸" }, new[] { "`", "\\", "`\\‸`" } })
+            Add(cases, "armed " + row[0] + " with " + row[1] + " in an empty document", "‸", row[2], ArmedTyping(row[0], row[1]));
+    }
+
+    // marker, typed text, marked line, line afterwards
+    static readonly string[][] ArmedBlockRows = {
+        new[] { "~~", "~10", "- [ ] ‸", "- [ ] ~~~10‸~~" }, new[] { "~~", "~까지", "- [ ] ‸", "- [ ] ~~~까지‸~~" },
+        new[] { "~~", "~10", "> - [ ] ‸", "> - [ ] ~~~10‸~~" }, new[] { "~~", "~10", "# ‸", "# ~~~10‸~~" },
+        new[] { "~~", "~10", "[^1]: ‸", "[^1]: ~~~10‸~~" }, new[] { "~~", "~10", "> [!NOTE] ‸", "> [!NOTE] ~~~10‸~~" },
+        new[] { "~~", "~10", "> [!NOTE] ‸T", "> [!NOTE] ~~~10‸~~T" },
+        new[] { "==", "==", "‸", "====‸==" }, new[] { "==", "==", "# h\n‸", "# h\n====‸==" },
+        new[] { "==", "==", "> ‸", "> ====‸==" }, new[] { "==", "==", "- ‸", "- ====‸==" },
+        new[] { "**", "x", "    ~~~ ‸", "    ~~~ **x‸**" }, new[] { "**", "x", "***‸", "*****x‸**" },
+        new[] { "~~", "~10", "   ‸", "   ~10‸" }, new[] { "~~", "~10", "- > ‸", "- > ~10‸" }, new[] { "~~", "~", "~~‸", "~~~‸" },
+        new[] { "==", "==", "text\n‸", "text\n==‸" }, new[] { "**", "x", "- ~~~ ‸", "- ~~~ x‸" }, new[] { "**", "x", "```\n‸\n```", "```\nx‸\n```" },
+        new[] { "*", "*", "‸   ", "*‸   " }, new[] { "**", "*", "‸   ", "*‸   " }, new[] { "*", "*", "‸* ", "*‸* " }, new[] { "**", "*", "‸* ", "*‸* " }
+    };
+
+    static void AddArmedBlockCases(List<CommandCase> cases) {
+        foreach (string newline in new[] { "\n", "\r\n" }) {
+            string name = newline == "\n" ? " LF" : " CRLF", above = "aa" + newline + newline, below = newline + newline + "bb";
+            foreach (string[] row in ArmedBlockRows)
+                Add(cases, "armed " + row[0] + " with " + row[1] + " in [" + Escape(row[2]) + "]" + name,
+                    above + row[2].Replace("\n", newline) + below, above + row[3].Replace("\n", newline) + below, ArmedTyping(row[0], row[1]));
+            string head = "| h | g |" + newline + "|---|---|" + newline, open = "h | g" + newline + "---|---" + newline;
+            Add(cases, "armed strike with ~10 in a first cell behind a pipe stays styled" + name, head + "| ‸ | b |", head + "| ~~~10‸~~ | b |", ArmedCell("~~", "~10"));
+            Add(cases, "armed strike with ~10 in a first cell at the line start is plain" + name, open + "‸x | b", open + "~10‸x | b", ArmedCell("~~", "~10"));
+            string front = "---" + newline + "title: ", closed = newline + "---" + newline + "bb";
+            Add(cases, "armed bold in front matter is plain" + name, front + "‸" + closed, front + "x‸" + closed, ArmedTyping("**", "x"));
+        }
+        string unread = new string('\n', MarkdownLivePreview.KeystrokeBlockScanLimit + 1);
+        foreach (var row in new[] { new[] { "**", "x", "**x‸**" }, new[] { "==", "==", "==‸" }, new[] { "~~", "~10", "~10‸" } })
+            Add(cases, "armed " + row[0] + " with " + row[1] + " below lines not read yet", unread + "‸", unread + row[2], ArmedTyping(row[0], row[1]));
+    }
+
+    static void AddStructuralLineCases(List<CommandCase> cases) {
+        const string lines = "> [!NOTE] {0}Title{1}\n> {0}body{1}\n\n[^1]: {0}note{1}\n[id]: url\n\n[TOC]\n\n- > {0}quote{1}";
+        string plain = String.Format(CultureInfo.InvariantCulture, lines, string.Empty, string.Empty);
+        string plainBody = plain.Insert(plain.Length, "»").Insert(plain.IndexOf("Title", StringComparison.Ordinal), "«");
+        foreach (var pair in new[] { new[] { "**", "**" }, new[] { "*", "*" }, new[] { "~~", "~~" }, new[] { "==", "==" }, new[] { "<ins>", "</ins>" } }) {
+            string styled = String.Format(CultureInfo.InvariantCulture, lines, pair[0], pair[1]);
+            styled = styled.Insert(styled.Length - pair[1].Length, "»").Insert(styled.IndexOf(pair[0], StringComparison.Ordinal) + pair[0].Length, "«");
+            Add(cases, "select-all skips structural markers " + pair[0], "«" + plain + "»", styled, StyleCommand(pair[0]));
+            Add(cases, "select-all twice restores structural lines " + pair[0], "«" + plain + "»", plainBody, StyleCommand(pair[0]), 2);
+        }
+        string colored = String.Format(CultureInfo.InvariantCulture, lines, "<span style=\"color:#FF0000\">", "</span>");
+        Add(cases, "select-all color skips structural markers", "«" + plain + "»", "«" + colored + "»", Span("#FF0000"));
+        Add(cases, "select-all color clear restores structural lines", "«" + colored + "»", "«" + plain + "»", Span(null));
+        Func<TextDocument, int, int, CommandResult> bold = Inline("**");
+        Add(cases, "bold skips an alert head without a title", "«> [!NOTE]\n> body»", "> [!NOTE]\n> **«body»**", bold);
+        Add(cases, "bold on only an untitled alert head returns null", "«> [!NOTE]»", null, bold);
+        Add(cases, "bold keeps an alert marker inside a list item", "«- > [!TIP] Title»", "- > [!TIP] **«Title»**", bold);
+        Add(cases, "bold treats a later alert marker in a quote as text", "> text\n«> [!NOTE]»", "> text\n> **«[!NOTE]»**", bold);
+        Add(cases, "bold on a TOC line returns null", "«[TOC]»", null, bold);
+        Add(cases, "bold caret on a TOC line returns null", "[TOC]‸", null, bold);
+        Add(cases, "underline caret on a TOC line returns null", "[T‸OC]", null, Underline());
+        Add(cases, "color caret on a link definition returns null", "[id]: url‸", null, Span("#FF0000"));
+        Add(cases, "bold caret on a link definition returns null", "[id]: u‸rl", null, bold);
+        Add(cases, "bold caret in a footnote label arms at its body", "[^‸1]: note", "[^1]: ‸note", bold);
+        Add(cases, "heading goes inside a quote in a list item", "- > «note»", "- > # «note»", Heading(1));
+        Add(cases, "heading inside a quote in a list item toggles back", "- > «note»", "- > «note»", Heading(1), 2);
+        Add(cases, "heading level changes inside a quote in a list item", "- > # «note»", "- > ## «note»", Heading(2));
+        Add(cases, "quote wraps a list item that holds a quote", "- > «note»", "> - > «note»", QuoteCommand());
+        Add(cases, "number keeps the quote inside a list item", "- > «note»", "1. > «note»", ListAs(ListKind.Number));
+        Add(cases, "bullet off keeps the quote inside a list item", "- > «note»", "> «note»", ListAs(ListKind.Bullet));
+    }
+
+    static void AddListDependentCases(List<CommandCase> cases) {
+        Func<TextDocument, int, int, CommandResult> number = ListAs(ListKind.Number);
+        Add(cases, "number at a caret keeps the children of the item", "- ‸a\n  - a1\n  - a2\n- b", "1. ‸a\n   - a1\n   - a2\n- b", number);
+        Add(cases, "number keeps a continuation paragraph after a blank line", "- ‸a\n\n  para\n\nnext", "1. ‸a\n\n   para\n\nnext", number);
+        Add(cases, "number keeps a selected continuation paragraph inside the item", "«- a\n\n  para»", "«1. a\n\n   1. para»", number);
+        Add(cases, "number over part of a subtree moves the unselected rest",
+            "«- a\n  - a1»\n    - x\n  - a2\n    - deep\n- b", "«1. a\n   1. a1»\n      - x\n   - a2\n     - deep\n- b", number);
+        Add(cases, "number on a task keeps its children", "- [ ] ‸a\n  - [ ] a1", "1. ‸a\n   - [ ] a1", number);
+        Add(cases, "number over a task and its child keeps the nesting", "«- [ ] a\n  - a1»", "«1. a\n   1. a1»", number);
+        Add(cases, "number in a quote keeps the children of the item", "> - ‸a\n>   - a1\n>\n>   para", "> 1. ‸a\n>    - a1\n>\n>    para", number);
+        Add(cases, "number keeps a quote inside the item", "- ‸a\n  > q\n  >\n  > - b", "1. ‸a\n   > q\n   >\n   > - b", number);
+        Add(cases, "number keeps a fence inside the item",
+            "- ‸a\n  ```\n  code\n    more\n  ```\n  tail", "1. ‸a\n   ```\n   code\n     more\n   ```\n   tail", number);
+        Add(cases, "number CRLF keeps the children of the item", "- ‸a\r\n  - a1\r\n- b", "1. ‸a\r\n   - a1\r\n- b", number);
+        var ten = new StringBuilder("«");
+        for (int i = 0; i < 9; i++) ten.Append("- i\n");
+        Add(cases, "number refuses the whole list when a child fence cannot move", ten + "- i»\n  ```\n  x\n  ```", null, number);
+        Add(cases, "number keeps a deeper sibling level aligned", "«- a\n   - a1»\n   - a2", "«1. a\n   1. a1»\n   - a2", number);
+
+        foreach (string newline in new[] { "\n", "\r\n" }) {
+            string name = newline == "\n" ? " LF" : " CRLF";
+            foreach (string rule in new[] { "  ***", "   ***" })
+                Add(cases, "number leaves the list after the rule \"" + rule + "\" as it is" + name,
+                    String.Join(newline, "- ‸parent", rule, "  - separate", "    detail"),
+                    String.Join(newline, "1. ‸parent", rule, "  - separate", "    detail"), number);
+            foreach (var block in new[] { new[] { "```", "- code", "---", "    deep", "```" }, new[] { "$$", "x", "$$" },
+                new[] { "<pre>", "- code", "---", "</pre>" }, new[] { "<table>", "<tr><td>A</td></tr>", "</table>" } }) {
+                foreach (var place in new[] { new[] { "- ", "1. ", "  ", "   ", "end" }, new[] { "- ", "1. ", "  > ", "   > ", "end" },
+                    new[] { "> - ", "> 1. ", ">   ", ">    ", "> end" }, new[] { "> - ", "> 1. ", ">   > ", ">    > ", "> end" } }) {
+                    string input = place[0] + "‸item" + newline, moved = place[1] + "‸item" + newline;
+                    foreach (string row in block) { input += place[2] + row + newline; moved += place[3] + row + newline; }
+                    Add(cases, "number moves " + block[0] + " after \"" + place[2] + "\" as one block" + name, input + place[4], moved + place[4], number);
+                }
+                foreach (string quote in new[] { "", "> " }) {
+                    var items = new StringBuilder("«");
+                    for (int i = 0; i < 9; i++) items.Append(quote).Append("- i").Append(newline);
+                    items.Append(quote).Append("- i»");
+                    foreach (string row in block) items.Append(newline).Append(quote).Append("  ").Append(row);
+                    Add(cases, "number at ten refuses when " + block[0] + " cannot move after \"" + quote + "\"" + name, items.ToString(), null, number);
+                }
+            }
+            string before = "«", after = "«";
+            for (int i = 1; i < 10; i++) { before += "- i" + newline; after += i.ToString(CultureInfo.InvariantCulture) + ". i" + newline; }
+            Add(cases, "number at ten moves a quoted fence before its quote mark" + name,
+                before + String.Join(newline, "- i»", "  > ```", "  > x", "  > ```", "end"),
+                after + String.Join(newline, "10. i»", "    > ```", "    > x", "    > ```", "end"), number);
+            Add(cases, "number in a quote below an item's quoted fence moves only its own rows" + name,
+                String.Join(newline, "- parent", "  > ~~~", "> - ‸a", ">   child"), String.Join(newline, "- parent", "  > ~~~", "> 1. ‸a", ">    child"), number);
+            Add(cases, "number in a nested quote below an item's quoted fence moves only its own rows" + name,
+                String.Join(newline, "> - parent", ">   > ~~~", "> > - ‸a", "> >   child"), String.Join(newline, "> - parent", ">   > ~~~", "> > 1. ‸a", "> >    child"), number);
+            Add(cases, "number in an item's quote keeps the children after quoted text" + name,
+                String.Join(newline, "- parent", "  > text", "  > - ‸a", "  >   child"), String.Join(newline, "- parent", "  > text", "  > 1. ‸a", "  >    child"), number);
+            Add(cases, "number in a quote moves rows on both sides of an item that holds a quote" + name,
+                String.Join(newline, "> - ‸a", ">   - > q", ">   - kid"), String.Join(newline, "> 1. ‸a", ">    - > q", ">    - kid"), number);
+            Add(cases, "number in a quote moves the child of one item only" + name,
+                String.Join(newline, "> - ‸a", ">   child", "> - b"), String.Join(newline, "> 1. ‸a", ">    child", "> - b"), number);
+            Add(cases, "number over a quote keeps a selected child row inside its item" + name,
+                String.Join(newline, "«> - a", ">   child", "> - b»"), String.Join(newline, "«> 1. a", ">    1. child", "> 2. b»"), number);
+            foreach (var table in new[] {
+                new[] { "a quoted pipe row above an unmarked delimiter row stays in its item", "> - ‸a|>   child|>   x ¦ y|--- ¦ ---", "> 1. ‸a|>    child|>    x ¦ y|--- ¦ ---" },
+                new[] { "a table below the quote stays where it is", "> - ‸a|>   child|x ¦ y|--- ¦ ---", "> 1. ‸a|>    child|x ¦ y|--- ¦ ---" },
+                new[] { "a table below a nested quote stays where it is", "> > - ‸a|> >   child|> x ¦ y|> --- ¦ ---", "> > 1. ‸a|> >    child|> x ¦ y|> --- ¦ ---" },
+                new[] { "a table inside the quoted item moves after a bare quote mark", "> - ‸a|>|>   x ¦ y|>   --- ¦ ---|>   1 ¦ 2", "> 1. ‸a|>|>    x ¦ y|>    --- ¦ ---|>    1 ¦ 2" },
+                new[] { "a line without a quote mark stays where it is", "> - ‸a|>   child|lazy", "> 1. ‸a|>    child|lazy" } })
+                Add(cases, "number in a quote: " + table[0] + name, table[1].Replace("|", newline).Replace('¦', '|'), table[2].Replace("|", newline).Replace('¦', '|'), number);
+        }
+        AddLargeQuoteCase(cases, 1000, 2, "\n");
+        AddLargeQuoteCase(cases, 400, 3, "\r\n");
+    }
+
+    static void AddLargeQuoteCase(List<CommandCase> cases, int count, int depths, string newline) {
+        var input = new StringBuilder("«");
+        var expected = new StringBuilder("«");
+        string quote = string.Empty, digits = string.Empty;
+        for (int i = 1; i <= count; i++) {
+            digits = i.ToString(CultureInfo.InvariantCulture);
+            quote = string.Empty;
+            for (int depth = 1; depth <= depths; depth++) {
+                if (input.Length > 1) { input.Append(newline); expected.Append(newline); }
+                quote += "> ";
+                input.Append(quote).Append("- item ").Append(digits);
+                expected.Append(quote).Append(digits).Append(". item ").Append(digits);
+                if (depth > 1) continue;
+                input.Append(newline).Append(quote).Append("  - detail");
+                expected.Append(newline).Append(quote).Append(' ', digits.Length + 2).Append("1. detail");
+            }
+        }
+        input.Append('»').Append(newline).Append(quote).Append("  tail");
+        expected.Append('»').Append(newline).Append(quote).Append(' ', digits.Length + 2).Append("tail");
+        Add(cases, "number over " + count.ToString(CultureInfo.InvariantCulture) + " items at " + depths.ToString(CultureInfo.InvariantCulture) + " quote depths",
+            input.ToString(), expected.ToString(), ListAs(ListKind.Number));
     }
 
     static void AddRound12Cases(List<CommandCase> cases) {
@@ -1972,7 +2307,7 @@ internal static class MarkdownCommandsProbe {
                 });
         }
         Add(cases, "R24-03 armed cell pipe stays content",
-            "| A | B |\n| --- | --- |\n| he‸llo | world |", "| A | B |\n| --- | --- |\n| he**\\|‸**llo | world |",
+            "| A | B |\n| --- | --- |\n| he‸llo | world |", "| A | B |\n| --- | --- |\n| he<strong>\\|‸</strong>llo | world |",
             delegate(TextDocument d, int start, int length) {
                 string tail;
                 string text = MainWindow.ArmedCellTypingText(d, start, "**", "|", "**", MarkdownTableCommands.CellsAt(d, start), out tail);
@@ -2879,6 +3214,15 @@ internal static class MarkdownCommandsProbe {
         checks.Add(new KeyValuePair<string, Func<string>>("E10 CR line before emptied quote keeps blank line",
             delegate { return SeamEnter("A\r> \nB", 4); }));
         checks.Add(new KeyValuePair<string, Func<string>>("E10 armed code then bold nests code inside", ArmedCodeThenBold));
+        checks.Add(new KeyValuePair<string, Func<string>>("a quoted pipe row above an unmarked delimiter row is read as item text", delegate {
+            foreach (string text in new[] { "> - a\n>   child\n>   x | y\n--- | ---", "> 1. a\n>    child\n>    x | y\n--- | ---" }) {
+                var document = new TextDocument(text);
+                MarkdownLivePreview.LineBlockInfo block = MarkdownLivePreview.BlockAt(document, document.GetLineByNumber(3));
+                if (block.InTable || MarkdownLivePreview.DocumentQuoteDepthAt(block) != 1 || block.After.List == null)
+                    return Escape(text) + " table=" + block.InTable + " quote=" + MarkdownLivePreview.DocumentQuoteDepthAt(block) + " item=" + (block.After.List != null);
+            }
+            return null;
+        }));
         return checks;
     }
 

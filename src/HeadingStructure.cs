@@ -13,16 +13,16 @@ internal struct HeadingEntry {
 internal sealed class HeadingStructure {
     internal readonly ITextSourceVersion Version;
     internal readonly List<HeadingEntry> Entries;
-    HeadingStructure(ITextSource snapshot, CancellationToken cancellation) {
-        Version = snapshot.Version; Entries = Build(snapshot, cancellation);
+    HeadingStructure(ITextSource snapshot, CancellationToken cancellation, Action<MarkdownLivePreview.StreamBlockLine> observe) {
+        Version = snapshot.Version; Entries = Build(snapshot, cancellation, observe);
     }
-    internal static HeadingStructure Capture(TextDocument document, CancellationToken cancellation) {
-        return new HeadingStructure(document.CreateSnapshot(), cancellation);
+    internal static HeadingStructure Capture(TextDocument document, CancellationToken cancellation, Action<MarkdownLivePreview.StreamBlockLine> observe = null) {
+        return new HeadingStructure(document.CreateSnapshot(), cancellation, observe);
     }
     internal static List<HeadingEntry> Build(TextDocument document, CancellationToken cancellation) {
         return Build(document.CreateSnapshot(), cancellation);
     }
-    internal static List<HeadingEntry> Build(ITextSource snapshot, CancellationToken cancellation) {
+    internal static List<HeadingEntry> Build(ITextSource snapshot, CancellationToken cancellation, Action<MarkdownLivePreview.StreamBlockLine> observe = null) {
         var entries = new List<HeadingEntry>();
         var open = new Stack<int>();
         var prevRow = new MarkdownLivePreview.StreamBlockLine();
@@ -45,6 +45,7 @@ internal sealed class HeadingStructure {
                 IsSetext = setext, BodyStartLine = number + (setext ? 2 : 1) });
         }, delegate(MarkdownLivePreview.StreamBlockLine line) {
             prevRow = currentRow; currentRow = line;
+            if (observe != null) observe(line);
         });
         while (open.Count != 0) close(currentRow.LineNumber, snapshot.TextLength);
         return entries;

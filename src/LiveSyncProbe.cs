@@ -26,6 +26,7 @@ internal static class LiveSyncProbe {
         string fileA=Path.Combine(outDir,"livesync-generated-A.md"),fileB=Path.Combine(outDir,"livesync-generated-B.md"),fileC=Path.Combine(outDir,"livesync-generated-C.md"),fileD=Path.Combine(outDir,"livesync-generated-D.md"),fileE=Path.Combine(outDir,"livesync-generated-E.md");
         string fileLarge=Path.Combine(outDir,"livesync-large-310k.md"),fileMiddle=Path.Combine(outDir,"livesync-large-290k.md"),fileLargeTxt=Path.Combine(outDir,"livesync-large-400k.txt");
         string fileConvertTxt=Path.Combine(outDir,"livesync-convert-310k.txt"),fileSaveMd=Path.Combine(outDir,"livesync-saved-310k.md"),fileHuge=Path.Combine(outDir,"livesync-huge-3m.md");
+        string fileReading=Path.Combine(outDir,"livesync-reading.md"),fileTall=Path.Combine(outDir,"livesync-tall.png");
         try{
             Program.IsSelfTest=true;
             if(Application.Current==null)new Application {ShutdownMode=ShutdownMode.OnExplicitShutdown};
@@ -162,6 +163,10 @@ internal static class LiveSyncProbe {
             CheckTransitionAfterTabSwitch(c,check);
             CheckHorizontalClamp(a,check);
             CheckOverflowSubmenu(c,check);
+            File.WriteAllText(fileReading,"seed\n",new UTF8Encoding(false));WriteTallImage(fileTall);
+            var reading=OpenWindow(fileReading);detached.Add(reading);Pump();
+            CheckReadingPlace(reading,check);
+            CheckTallRowPlace(reading,Path.GetFileName(fileTall),check);
         }catch(Exception ex){check("exception",false,ex.ToString().Replace('\r',' ').Replace('\n',' '));}
         finally{
             foreach(var window in new[]{huge,readLive,iTxt,saveTxt,tabsBasic,tabs,k,j,h,g,f,e,d,c,b,a})if(window!=null){
@@ -174,10 +179,118 @@ internal static class LiveSyncProbe {
             }
             WriteStatic("hideMarkers",oldHide);Program.IsSelfTest=oldSelfTest;
             if(application!=null)application.ShutdownMode=oldShutdown;
-            foreach(string file in new[]{fileA,fileB,fileC,fileD,fileE,fileLarge,fileMiddle,fileLargeTxt,fileConvertTxt,fileSaveMd,fileHuge})try{if(File.Exists(file))File.Delete(file);}catch(IOException ex){check("cleanup",false,ex.Message.Replace('\r',' ').Replace('\n',' '));}
+            foreach(string file in new[]{fileA,fileB,fileC,fileD,fileE,fileLarge,fileMiddle,fileLargeTxt,fileConvertTxt,fileSaveMd,fileHuge,fileReading,fileTall})try{if(File.Exists(file))File.Delete(file);}catch(IOException ex){check("cleanup",false,ex.Message.Replace('\r',' ').Replace('\n',' '));}
         }
         File.WriteAllText(all?passFile:failFile,report.ToString(),new UTF8Encoding(false));
         return all?0:1;
+    }
+    static void WriteTallImage(string file){
+        var visual=new System.Windows.Media.DrawingVisual();
+        using(var drawing=visual.RenderOpen())drawing.DrawRectangle(System.Windows.Media.Brushes.SteelBlue,null,new Rect(0,0,200,900));
+        var bitmap=new System.Windows.Media.Imaging.RenderTargetBitmap(200,900,96,96,System.Windows.Media.PixelFormats.Pbgra32);bitmap.Render(visual);
+        var encoder=new System.Windows.Media.Imaging.PngBitmapEncoder();encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(bitmap));
+        using(var stream=File.Create(file))encoder.Save(stream);
+    }
+    static void SetSourceView(MainWindow window,bool on){ReadField<System.Windows.Controls.Primitives.ToggleButton>(window,"preview").IsChecked=on;Pump();}
+    static double RowEdge(SourceEditor source,int line,bool bottom){
+        return source.TextArea.TextView.GetVisualPosition(new ICSharpCode.AvalonEdit.TextViewPosition(line,1),
+            bottom?ICSharpCode.AvalonEdit.Rendering.VisualYPosition.LineBottom:ICSharpCode.AvalonEdit.Rendering.VisualYPosition.LineTop).Y;
+    }
+    static int TopLine(SourceEditor source){
+        var view=source.TextArea.TextView;view.EnsureVisualLines();
+        foreach(var visual in view.VisualLines)if(visual.VisualTop+visual.Height>view.VerticalOffset+.5)return visual.FirstDocumentLine.LineNumber;
+        return 0;
+    }
+    static void PutOnTop(MainWindow window,int line){
+        var source=ReadField<SourceEditor>(window,"source");
+        source.ScrollToLine(line-1);window.UpdateLayout();Pump();
+        for(int round=0;round<2;round++){source.ScrollToVerticalOffset(RowEdge(source,line,false)+2);window.UpdateLayout();Pump();}
+    }
+    static int LineOf(SourceEditor source,string text){
+        foreach(var line in source.Document.Lines)if(source.Document.GetText(line)==text)return line.LineNumber;
+        throw new InvalidOperationException("probe: no line '"+text+"'");
+    }
+    // Returns how far the row itself moved in the document, the shift a kept pixel offset would show.
+    static double CheckTopLine(MainWindow window,Action<string,bool,string> check,string name,int line,int expected,Action change){
+        var source=ReadField<SourceEditor>(window,"source");
+        PutOnTop(window,line);
+        int before=TopLine(source);double rowBefore=RowEdge(source,line,false),offsetBefore=source.VerticalOffset;
+        bool caretAway=!(bool)Invoke(window,"CaretLineOnScreen");
+        change();window.UpdateLayout();Pump();
+        int after=TopLine(source);double moved=RowEdge(source,line,false)-rowBefore;
+        check(name,caretAway&&before==line&&Math.Abs(after-expected)<=1,
+            "top line="+before+" -> "+after+" (put="+line+", expected="+expected+"), caret off screen="+caretAway+", row moved="+moved.ToString("0.0")+", offset="+offsetBefore.ToString("0.0")+" -> "+source.VerticalOffset.ToString("0.0"));
+        return moved;
+    }
+    static void CheckReadingPlace(MainWindow window,Action<string,bool,string> check){
+        var text=new StringBuilder("Start\n\n# Fold A\n\n");
+        for(int i=0;i<60;i++)text.Append("Body A ").Append(i).Append('\n');
+        text.Append("\n# Fold B\n\n");
+        for(int i=0;i<40;i++)text.Append("Body B ").Append(i).Append('\n');
+        text.Append("\n# Open C\n\n");
+        for(int i=0;i<40;i++)text.Append("Plain ").Append(i).Append("\n\nSee [link](https://example.com/").Append(new string('p',240)).Append(") here.\n\n```js\nlet x=1;\n```\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n\n");
+        Invoke(window,"SetLiveMode",false);Pump();
+        Invoke(window,"SetText",text.ToString());window.SetMode(true);Pump();
+        var source=ReadField<SourceEditor>(window,"source");
+        int foldA=LineOf(source,"# Fold A"),foldB=LineOf(source,"# Fold B"),insideB=LineOf(source,"Body B 20"),plain=LineOf(source,"Plain 15");
+        bool folded=true;
+        foreach(int heading in new[]{foldA,foldB}){
+            source.Select(source.Document.GetLineByNumber(heading).Offset,0);Pump();
+            folded&=ReadField<MarkdownLivePreview.Session>(window,"livePreview").ToggleHeadingFoldAtCaret();Pump();
+        }
+        source.Select(0,0);Pump();
+        check("view.fixture-folds-two-headings",folded&&window.ProbeLineHeadingCollapsed(foldA+1)&&window.ProbeLineHeadingCollapsed(insideB),"toggled="+folded);
+
+        double moved=CheckTopLine(window,check,"view.source-keeps-top-line",plain,plain,delegate{SetSourceView(window,true);});
+        check("view.fixture-rows-move-between-views",Math.Abs(moved)>200,"row moved="+moved.ToString("0.0")+"; without this the top-line rows prove nothing");
+        CheckTopLine(window,check,"view.basic-keeps-top-line",plain,plain,delegate{SetSourceView(window,false);});
+        CheckTopLine(window,check,"view.folded-heading-stays-on-top-in-source",foldB,foldB,delegate{SetSourceView(window,true);});
+        CheckTopLine(window,check,"view.line-inside-fold-shows-its-heading",insideB,foldB,delegate{SetSourceView(window,false);});
+        check("view.folds-survive-source-view",window.ProbeLineHeadingCollapsed(foldA+1)&&window.ProbeLineHeadingCollapsed(insideB),
+            "A="+window.ProbeLineHeadingCollapsed(foldA+1)+", B="+window.ProbeLineHeadingCollapsed(insideB));
+        CheckTopLine(window,check,"view.folded-heading-stays-on-top-in-live",foldB,foldB,delegate{Invoke(window,"SetLiveMode",true);});
+        CheckTopLine(window,check,"view.live-to-basic-keeps-top-line",plain,plain,delegate{Invoke(window,"SetLiveMode",false);});
+        CheckTopLine(window,check,"view.basic-to-live-keeps-top-line",plain,plain,delegate{Invoke(window,"SetLiveMode",true);});
+        Invoke(window,"SetLiveMode",false);Pump();
+        SetSourceView(window,true);
+        CheckTopLine(window,check,"view.source-to-read-keeps-top-line",plain,plain,delegate{window.SetMode(false);});
+        CheckTopLine(window,check,"view.read-to-source-keeps-top-line",plain,plain,delegate{Invoke(window,"SetModeRestoring",true,true);});
+        SetSourceView(window,false);
+
+        window.FocusProbeSet(false,true,false);Pump();
+        try{
+            CheckTopLine(window,check,"view.typewriter-source-keeps-top-line",plain,plain,delegate{SetSourceView(window,true);});
+            CheckTopLine(window,check,"view.typewriter-basic-keeps-top-line",plain,plain,delegate{SetSourceView(window,false);});
+            CheckTopLine(window,check,"view.typewriter-read-keeps-top-line",plain,plain,delegate{window.SetMode(false);});
+            CheckTopLine(window,check,"view.typewriter-edit-keeps-top-line",plain,plain,delegate{window.SetMode(true);});
+        }finally{window.FocusProbeSet(false,false,false);Pump();}
+
+        source.Select(source.Document.GetLineByNumber(plain).Offset,0);PutOnTop(window,plain-2);
+        bool shown=(bool)Invoke(window,"CaretLineOnScreen");
+        SetSourceView(window,true);bool shownInSource=(bool)Invoke(window,"CaretLineOnScreen");
+        SetSourceView(window,false);bool shownInBasic=(bool)Invoke(window,"CaretLineOnScreen");
+        Invoke(window,"SetLiveMode",true);Pump();bool shownInLive=(bool)Invoke(window,"CaretLineOnScreen");
+        Invoke(window,"SetLiveMode",false);Pump();bool shownAgain=(bool)Invoke(window,"CaretLineOnScreen");
+        check("view.visible-caret-stays-visible",shown&&shownInSource&&shownInBasic&&shownInLive&&shownAgain,"before="+shown+", source="+shownInSource+", basic="+shownInBasic+", live="+shownInLive+", basic again="+shownAgain);
+    }
+    static void CheckTallRowPlace(MainWindow window,string image,Action<string,bool,string> check){
+        var text=new StringBuilder("Start\n\n");
+        for(int i=0;i<60;i++)text.Append("Before ").Append(i).Append("\n\n");
+        string picture="![tall]("+image+")";text.Append(picture).Append("\n\n");
+        for(int i=0;i<60;i++)text.Append("After ").Append(i).Append("\n\n");
+        Invoke(window,"SetText",text.ToString());window.SetMode(true);Pump();
+        var source=ReadField<SourceEditor>(window,"source");source.Select(0,0);Pump();
+        int line=LineOf(source,picture);PutOnTop(window,line);
+        var watch=System.Diagnostics.Stopwatch.StartNew();
+        while(RowEdge(source,line,true)-RowEdge(source,line,false)<300&&watch.ElapsedMilliseconds<5000){Pump();System.Threading.Thread.Sleep(10);}
+        PutOnTop(window,line);
+        double height=RowEdge(source,line,true)-RowEdge(source,line,false);
+        source.ScrollToVerticalOffset(RowEdge(source,line,false)+height/2);window.UpdateLayout();Pump();
+        SetSourceView(window,true);
+        double top=RowEdge(source,line,false)-source.VerticalOffset,bottom=RowEdge(source,line,true)-source.VerticalOffset;
+        check("view.half-scrolled-image-row-stays-on-screen",height>=300&&bottom>0&&top<source.ViewportHeight,
+            "image row height="+height.ToString("0.0")+", source row="+top.ToString("0.0")+".."+bottom.ToString("0.0")+", viewport="+source.ViewportHeight.ToString("0.0"));
+        SetSourceView(window,false);
     }
     static string PlainLineStartCaret(string markdown,string line){
         string plain=new MarkdownPlainText.ModeSource(markdown).Plain(null);

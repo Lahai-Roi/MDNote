@@ -6,6 +6,7 @@ using System.Reflection;
 using System.Text;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Threading;
 using Rx=System.Text.RegularExpressions;
 namespace MDNote {
@@ -74,6 +75,8 @@ static class SearchRegexProbe {
             Invoke(window,"FlushDocumentChanges");
             Check("surface-"+mode,(bool)RequireField("hideMarkers").GetValue(null)==!live&&(bool)RequireField("editing").GetValue(window),"hideMarkers="+RequireField("hideMarkers").GetValue(null)+" editing="+RequireField("editing").GetValue(window));
             RunCases(window);
+            PreviewCases(window);
+            PreviewWindowCases(window);
             Invoke(window,"CloseSearch");Pump();
         }catch(Exception ex){Fail("exception-"+mode,ex.GetType().Name+": "+ex.Message.Replace("\r","").Replace("\n","\\n")+" @ "+Flat(ex.StackTrace));}
         finally{CloseWindow(window);}
@@ -628,6 +631,53 @@ static class SearchRegexProbe {
         bool staleKey=RaiseReplaceKey(window,System.Windows.Input.Key.A,System.Windows.Input.ModifierKeys.Alt);
         Check("s3-04-keys-refuse-stale-version",staleDisabled&&staleKey&&DocText(window)==original+"row alpha\n","disabled="+staleDisabled+" handled="+staleKey);
 
+        foreach(string seed in new string[]{"alpha one\nalpha two\n",original})foreach(bool all in new bool[]{false,true}){
+            Open(window,seed,false);
+            Query(window,"alpha",false,true);Replacement(window,"Z");WaitForCount(window);
+            Source(window).Select(0,0);
+            Invoke(window,"NoteReplacePress",all?allButton:oneButton);
+            Source(window).Document.Insert(Source(window).Document.TextLength,"한");
+            bool kept=(all?allButton:oneButton).IsEnabled;
+            Release(all?allButton:oneButton,true);Pump(400);WaitForCount(window);Invoke(window,"FlushDocumentChanges");
+            string expected=all?seed.Replace("alpha","Z")+"한":new Rx.Regex("alpha").Replace(seed,"Z",1)+"한";
+            Check("replace-press-survives-composition-commit",kept&&DocText(window)==expected,"all="+all+" length="+seed.Length+" kept="+kept+" doc="+Short(DocText(window)));
+        }
+        foreach(string seed in new string[]{"alpha one\nalpha two\n",original})foreach(string step in new string[]{"hold","cancel","retype"}){
+            Open(window,seed,false);
+            Query(window,"alpha",false,true);Replacement(window,"Z");WaitForCount(window);
+            Source(window).Select(0,0);
+            Invoke(window,"NoteReplacePress",allButton);
+            Source(window).Document.Insert(Source(window).Document.TextLength,"한");
+            bool kept=allButton.IsEnabled;
+            if(step=="hold"){for(int i=0;i<8;i++){Pump(50);kept&=allButton.IsEnabled;}Release(allButton,true);}
+            else if(step=="cancel"){Release(allButton,false);Pump();kept&=!allButton.IsEnabled;}
+            else{Release(allButton,true);Replacement(window,"late");}
+            Pump(400);WaitForCount(window);Invoke(window,"FlushDocumentChanges");
+            string expected=(step=="cancel"||step=="retype"&&seed==original?seed:seed.Replace("alpha","Z"))+"한";
+            Check("replace-press-"+step,kept&&DocText(window)==expected,"length="+seed.Length+" kept="+kept+" doc="+Short(DocText(window)));
+        }
+        foreach(string filler in new string[]{"row\n",original.Replace("alpha","gamma")})foreach(int hold in new int[]{0,500}){
+            Open(window,filler+"alpha",false);
+            Query(window,"alpha",false,true);Replacement(window,"Z");WaitForCount(window);
+            Invoke(window,"NoteReplacePress",allButton);
+            Source(window).Document.Insert(filler.Length+2,"한");
+            bool kept=allButton.IsEnabled;
+            if(hold>0)Pump(hold);
+            Release(allButton,true);Pump(400);WaitForCount(window);
+            Check("replace-press-last-match-gone",kept&&Count(window)==0&&!oneButton.IsEnabled&&!allButton.IsEnabled&&DocText(window)==filler+"al한pha",
+                "length="+filler.Length+" hold="+hold+" kept="+kept+" count="+CountText(window)+" enabled="+oneButton.IsEnabled+"/"+allButton.IsEnabled);
+        }
+        Open(window,original,false);
+        Query(window,"alpha",false,true);Replacement(window,"Z");WaitForCount(window);
+        Invoke(window,"NoteReplacePress",allButton);
+        Source(window).Document.Insert(original.Length,"한");
+        Invoke(window,"RefreshSearchCore","pause");
+        bool searching=Count(window)<0&&allButton.IsEnabled;
+        Release(allButton,true);Pump();
+        bool settledState=Count(window)>=0||!allButton.IsEnabled;
+        Pump(400);WaitForCount(window);Invoke(window,"FlushDocumentChanges");
+        Check("replace-press-released-while-searching",searching&&settledState&&DocText(window)==original.Replace("alpha","Z")+"한","searching="+searching+" state="+settledState+" doc="+Short(DocText(window)));
+
         // The small path retains immediate results but has a much shorter per-engine-call limit.
         Open(window,"small",false);
         var regex=window.SearchRegex(".",Rx.RegexOptions.None);
@@ -680,6 +730,21 @@ static class SearchRegexProbe {
     }
     static void ReplaceAllNow(MainWindow window){Invoke(window,"ReplaceAll");Pump();Invoke(window,"FlushDocumentChanges");}
     static void ReplaceOneNow(MainWindow window){Invoke(window,"ReplaceOne");Pump();Invoke(window,"FlushDocumentChanges");}
+    static void CheckScopeContext(MainWindow window,string name,string seed,int start,int length,string basicExpected,string liveExpected){
+        string expected=mode=="basic"?basicExpected:liveExpected;
+        foreach(bool allMatches in new bool[]{false,true}){
+            Open(window,seed,true);
+            bool locked=LockScope(window,start,length);
+            Query(window,"cc",true,true);
+            var map=Field<MainWindow.SearchMap>(window,"searchCacheMap");
+            bool surface=map!=null&&(mode=="basic"?map.SourceOffsets!=null&&map.LineViewStarts==null:map.SourceOffsets==null&&map.LineViewStarts!=null);
+            int count=Count(window);
+            Replacement(window,"[$`|$_|$']");
+            if(allMatches)ReplaceAllNow(window);else ReplaceOneNow(window);
+            Check("f5-scope-context-"+name+(allMatches?"-all":"-one"),locked&&surface&&count==1&&DocText(window)==expected,
+                "locked="+locked+" surface="+surface+" count="+count+" doc=["+DocText(window)+"] expected=["+expected+"]");
+        }
+    }
     static void ScopeSearch(MainWindow window){
         Open(window,"aaa",true);
         bool locked=LockScope(window,1,2);
@@ -711,6 +776,13 @@ static class SearchRegexProbe {
         Open(window,"k1 k2 k3",true);locked=LockScope(window,3,5);
         Query(window,"k(\\d)",true,true);Replacement(window,"v$1");ReplaceAllNow(window);
         Check("f5-scope-capture-replace-all",locked&&DocText(window)=="k1 v2 v3"&&ScopeRange(window)=="3..8","doc=["+DocText(window)+"] scope="+ScopeRange(window));
+        CheckScopeContext(window,"plain-tail","aa bb cc dd ee",3,8,"aa bb [bb |bb cc dd| dd] dd ee","aa bb [bb |bb cc dd| dd] dd ee");
+        CheckScopeContext(window,"after-hidden","aa **bb cc dd** ee",5,8,"aa **bb [bb |bb cc dd| dd] dd** ee","aa **bb [bb |bb cc dd| dd] dd** ee");
+        CheckScopeContext(window,"across-hidden","aa **bb** cc *dd* ee",3,14,"aa **bb** [bb |bb cc dd| dd] *dd* ee","aa **bb** [**bb** |**bb** cc *dd*| *dd*] *dd* ee");
+        CheckScopeContext(window,"crlf-lines","**xx**\r\nyy **bb** cc\r\ndd zz",11,13,"**xx**\r\nyy **bb** [bb |bb cc\r\ndd|\r\ndd]\r\ndd zz","**xx**\r\nyy **bb** [**bb** |**bb** cc\r\ndd|\r\ndd]\r\ndd zz");
+        CheckScopeContext(window,"lf-lines","**xx**\nyy **bb** cc\ndd zz",10,12,"**xx**\nyy **bb** [bb |bb cc\ndd|\ndd]\ndd zz","**xx**\nyy **bb** [**bb** |**bb** cc\ndd|\ndd]\ndd zz");
+        CheckScopeContext(window,"mixed-lines","aa\r\nbb cc\ndd\r\nee",0,16,"aa\r\nbb [aa\r\nbb |aa\r\nbb cc\ndd\r\nee|\ndd\r\nee]\ndd\r\nee","aa\r\nbb [aa\r\nbb |aa\r\nbb cc\ndd\r\nee|\ndd\r\nee]\ndd\r\nee");
+        CheckScopeContext(window,"crlf-after-hidden","aa **bb**\r\ncc dd\r\nee",0,20,"aa **bb**\r\n[aa bb\r\n|aa bb\r\ncc dd\r\nee| dd\r\nee] dd\r\nee","aa **bb**\r\n[aa **bb**\r\n|aa **bb**\r\ncc dd\r\nee| dd\r\nee] dd\r\nee");
 
         const string marked="x **bold** bold bold";
         Open(window,marked,true);locked=LockScope(window,4,11);
@@ -1066,6 +1138,245 @@ static class SearchRegexProbe {
         Check("match-"+name,actual==expected,"indices=["+actual+"] expected=["+expected+"]");
     }
 
+    // ---------------------------------------------------------------- replace-all preview
+    static string PreviewReplace(MainWindow window,string seed,string query,bool regex,string replacement,int scopeStart,int scopeLength,Action<ReplacePreviewWindow> choose,bool confirm){
+        Open(window,seed,true);
+        if(scopeLength>0)LockScope(window,scopeStart,scopeLength);
+        Query(window,query,regex,true);Replacement(window,replacement);
+        Invoke(window,"SetReplacePreview",true);
+        int shown=0;
+        window.ReplacePreviewDialog=delegate(ReplacePreviewWindow dialog){shown++;if(choose!=null)choose(dialog);return confirm;};
+        try{Invoke(window,"ReplaceAll");Pump(50);Invoke(window,"FlushDocumentChanges");}
+        finally{window.ReplacePreviewDialog=null;Invoke(window,"SetReplacePreview",false);}
+        return shown==1?DocText(window):"shown="+shown;
+    }
+    static Action<ReplacePreviewWindow> Only(params int[] keep){
+        return delegate(ReplacePreviewWindow dialog){dialog.Selected.SetAll(false);foreach(int index in keep)dialog.Selected[index]=true;};
+    }
+    static void CheckPreview(MainWindow window,string name,string seed,string query,bool regex,string replacement,int scopeStart,int scopeLength,int[] keep,string expected){
+        string got=PreviewReplace(window,seed,query,regex,replacement,scopeStart,scopeLength,Only(keep),true);
+        Check("preview-"+name,got==expected,"got=["+got+"] expected=["+expected+"]");
+        Invoke(window,"Undo");Pump();Invoke(window,"FlushDocumentChanges");
+        Check("preview-"+name+"-one-undo",DocText(window)==seed,"got=["+DocText(window)+"]");
+        Open(window,seed,true);
+        if(scopeLength>0)LockScope(window,scopeStart,scopeLength);
+        Query(window,query,regex,true);Replacement(window,replacement);ReplaceAllNow(window);
+        string direct=DocText(window);
+        string all=PreviewReplace(window,seed,query,regex,replacement,scopeStart,scopeLength,null,true);
+        Check("preview-"+name+"-all-equals-direct",all==direct,"preview=["+all+"] direct=["+direct+"]");
+    }
+    static void PreviewCases(MainWindow window){
+        CheckPreview(window,"plain","a a a a","a",false,"bb",0,0,new[]{0,2},"bb a bb a");
+        CheckPreview(window,"lines","x1\r\nx2\r\nx3\r\nx4","x",false,"",0,0,new[]{1,3},"x1\r\n2\r\nx3\r\n4");
+        CheckPreview(window,"values","k1 kk22 k3 kkk4","(k+)(\\d+)",true,"$2$1",0,0,new[]{1,3},"k1 22kk k3 4kkk");
+        CheckPreview(window,"markup","**foo** foo *foo* `foo`","foo",false,"bar",0,0,new[]{0,2},"**bar** foo *bar* `foo`");
+        CheckPreview(window,"table","H | I\n--- | ---\nx a | a\nx a | a","a",false,"p|q",0,0,new[]{1,3},"H | I\n--- | ---\nx a | p\\|q\nx a | p\\|q");
+        CheckPreview(window,"scope","k1 k2 k3 k4","k(\\d)",true,"v$1",3,8,new[]{0,2},"k1 v2 k3 v4");
+        CheckPreview(window,"html-table","<table><tr><td>a a</td><td>a</td></tr></table>\n\na","a",false,"zz",0,0,mode=="live"?new[]{2,5}:new[]{1,3},"<table><tr><td>a zz</td><td>a</td></tr></table>\n\nzz");
+        if(mode=="live")CheckPreview(window,"structure","# a\n\na\n\n- a","a",false,"b\\",0,0,new[]{1},"# a\n\nb\\\n\n- a");
+
+        string cancelled=PreviewReplace(window,"a a","a",false,"b",0,0,null,false);
+        Check("preview-cancel",cancelled=="a a","got=["+cancelled+"]");
+        string none=PreviewReplace(window,"a a","a",false,"b",0,0,Only(),true);
+        Check("preview-none",none=="a a","got=["+none+"]");
+        string changed=PreviewReplace(window,"a a","a",false,"b",0,0,delegate{Source(window).Document.Insert(0,"z");},true);
+        Check("preview-document-changed",changed=="za a","got=["+changed+"]");
+
+        PreviewRequestCases(window);
+        PreviewAfterDefinitionEdit(window);
+        CountAfterLanguageChange(window);
+
+        ReplacePreviewRow first=null,second=null;
+        PreviewReplace(window,"one\nleft key right\nlast key","key",false,"door",0,0,delegate(ReplacePreviewWindow dialog){
+            var rows=(IReplacePreviewSource)RequireFieldOf(dialog,"source").GetValue(dialog);first=rows.Row(0);second=rows.Row(1);
+        },false);
+        Check("preview-row",first!=null&&first.Line==2&&first.Lead=="left "&&first.Before=="key"&&first.After=="door"&&first.Tail==" right"&&second.Line==3&&second.Lead=="last "&&second.Tail=="",
+            first==null?"none":first.Line+"|"+first.Lead+"|"+first.Before+"|"+first.After+"|"+first.Tail+" / "+second.Line+"|"+second.Lead+"|"+second.Tail);
+
+        var other=new MainWindow {ShowInTaskbar=false,ShowActivated=false,WindowStartupLocation=WindowStartupLocation.Manual,Left=-20000,Top=-20000};
+        try{
+            other.Show();Pump();Invoke(other,"EnsureSearchBuilt");
+            Invoke(window,"SetReplacePreview",true);
+            bool shared=Field<bool>(window,"replacePreview")&&Field<CheckBox>(other,"replacePreviewBox").IsChecked==true;
+            var preferences=(ViewPreferences)Invoke(window,"WindowPreferences");
+            string xml=preferences.Serialize();
+            Invoke(window,"SetReplacePreview",false);
+            Check("preview-option-shared",shared&&Field<CheckBox>(other,"replacePreviewBox").IsChecked==false,"shared="+shared);
+            string file=Path.Combine(Path.GetTempPath(),"replace-preview-"+Guid.NewGuid().ToString("N")+".xml");
+            File.WriteAllText(file,xml,new UTF8Encoding(false));
+            bool saved=ViewPreferences.Load(file).ReplacePreview;
+            File.WriteAllText(file,xml.Replace(" replacePreview=\"true\"",""),new UTF8Encoding(false));
+            bool old=ViewPreferences.Load(file).ReplacePreview;
+            File.Delete(file);
+            Check("preview-option-persisted",saved&&!old&&preferences.Copy().ReplacePreview,"saved="+saved+" old="+old);
+        }finally{CloseWindow(other);}
+    }
+    // The background reference scan (250 ms) runs while the preview is open; it must not void the previewed matches.
+    static void PreviewAfterDefinitionEdit(MainWindow window){
+        const string head="foo [a][id]\n\n[id]: https://e.com/a\n[^1]: note\n\n";
+        foreach(int size in new[]{5000,40000})foreach(string typedAfter in new[]{"[^1]: note","[id]: https://e.com/a"}){
+            string name="preview-kept-after-typing-in-"+(typedAfter[1]=='^'?"footnote":"reference")+"-definition-"+size;
+            var text=new StringBuilder(head);
+            while(text.Length<size)text.Append("filler line\n");
+            string seed=text.ToString(),notice="";int shown=0;
+            Open(window,seed,true);Query(window,"foo",false,true);bool ready=WaitForCount(window);Replacement(window,"bar");
+            Invoke(window,"SetReplacePreview",true);RequireField("statusNotice").SetValue(window,null);
+            window.ReplacePreviewDialog=delegate(ReplacePreviewWindow dialog){shown++;Pump(600);return true;};
+            try{
+                int at=seed.IndexOf(typedAfter,StringComparison.Ordinal)+typedAfter.Length;
+                Source(window).Document.Insert(at,"가");
+                var session=Field<MarkdownLivePreview.Session>(window,"livePreview");
+                bool stale=session!=null&&session.CurrentReferenceDestinations()==null;
+                RequireField("replacePress").SetValue(window,true);
+                Invoke(window,"ReplaceAll");
+                var watch=Stopwatch.StartNew();
+                while(shown==0&&watch.ElapsedMilliseconds<15000)Pump(50);
+                Pump(50);Invoke(window,"FlushDocumentChanges");
+                notice=Field<string>(window,"statusNotice")??"";
+                string expected=seed.Insert(at,"가").Replace("foo","bar"),got=DocText(window);
+                Check(name,ready&&stale&&shown==1&&got==expected,
+                    "ready="+ready+" reference index stale="+stale+" shown="+shown+" replaced="+(got==expected)+" notice=["+notice+"] start=["+Short(got)+"]");
+            }finally{window.ReplacePreviewDialog=null;Invoke(window,"SetReplacePreview",false);}
+        }
+    }
+    static void CountAfterLanguageChange(MainWindow window){
+        FieldInfo language=RequireField("language");object previous=language.GetValue(window);
+        try{
+            foreach(int size in new[]{0,40000}){
+                var text=new StringBuilder("a a a\n");
+                while(text.Length<size)text.Append("filler\n");
+                Open(window,text.ToString(),false);Query(window,"a",false,true);bool ready=WaitForCount(window);
+                Find(window);Find(window);
+                string before=CountText(window),seen="";bool kept=true;
+                foreach(string code in new[]{"en","ja","ko"}){
+                    language.SetValue(window,code);Invoke(window,"ApplyLanguage");
+                    string now=CountText(window);kept&=now==before;seen+=" "+code+"="+now;
+                }
+                Check("match-count-kept-after-language-change-"+(size==0?"small":"large"),ready&&before=="2 / 3"&&kept,"ready="+ready+" before="+before+seen);
+            }
+        }finally{language.SetValue(window,previous);Invoke(window,"ApplyLanguage");Pump();}
+    }
+    static void PreviewRequestCases(MainWindow window){
+        int shown=0;
+        window.ReplacePreviewDialog=delegate(ReplacePreviewWindow dialog){shown++;return true;};
+        try{
+            var large=new StringBuilder();
+            for(int i=0;i<4000;i++)large.Append("line foo ").Append(i).Append('\n');
+            string seed=large.ToString();
+            foreach(bool preview in new[]{true,false}){
+                Open(window,seed,true);Query(window,"(foo)",true,true);bool ready=WaitForCount(window);Replacement(window,"$1!");
+                Invoke(window,"SetReplacePreview",preview);shown=0;
+                Invoke(window,"ReplaceAll");
+                bool pending=Field<object>(window,"replaceExpansion")!=null;
+                Invoke(window,"SetReplacePreview",!preview);
+                WaitForExpansion(window);Pump(50);Invoke(window,"FlushDocumentChanges");
+                Check("preview-choice-kept-while-expanding-"+preview,ready&&pending&&shown==(preview?1:0)&&DocText(window)==seed.Replace("foo","foo!"),"ready="+ready+" pending="+pending+" shown="+shown);
+            }
+            Invoke(window,"SetReplacePreview",true);
+            Open(window,"a a",true);Query(window,"a",false,true);Replacement(window,"b");shown=0;
+            window.ReplacePreviewOwnerAway=true;
+            Invoke(window,"ReplaceAll");Pump(50);
+            bool away=shown==0&&DocText(window)=="a a";
+            window.ReplacePreviewOwnerAway=false;
+            Invoke(window,"OnActivated",EventArgs.Empty);Pump(50);Invoke(window,"FlushDocumentChanges");
+            bool returned=shown==1&&DocText(window)=="b b";
+            Invoke(window,"OnActivated",EventArgs.Empty);Pump(50);
+            Check("preview-waits-until-its-window-is-active",away&&returned&&shown==1,"away="+away+" returned="+returned+" shown="+shown+" got=["+DocText(window)+"]");
+            var confirm=window.ReplacePreviewDialog;
+            window.ReplacePreviewDialog=delegate(ReplacePreviewWindow dialog){shown++;return false;};
+            Open(window,"a a",true);Query(window,"a",false,true);Replacement(window,"b");shown=0;
+            Invoke(window,"ReplaceAll");Invoke(window,"ReplaceAll");Pump(50);
+            Check("preview-asked-twice-opens-once",shown==1&&DocText(window)=="a a","shown="+shown+" got=["+DocText(window)+"]");
+            window.ReplacePreviewDialog=confirm;
+            Open(window,"a a",true);Query(window,"a",false,true);Replacement(window,"b");
+            var source=Source(window);bool open=true;shown=0;
+            source.NativeCompositionOverride=delegate{return open;};
+            try{
+                source.SimulateImeComposition();
+                Invoke(window,"ReplaceAll");source.SimulateImeTimeout();Pump(50);
+                bool waited=shown==0&&DocText(window)=="a a";
+                source.Document.Insert(3," a");
+                open=false;source.SimulateImeTimeout();Pump(100);Invoke(window,"FlushDocumentChanges");
+                Check("preview-waits-for-body-composition",waited&&shown==1&&DocText(window)=="b b b","waited="+waited+" shown="+shown+" got=["+DocText(window)+"]");
+            }finally{source.NativeCompositionOverride=null;source.ResetCompositionSimulation();}
+            Invoke(window,"SetReplacePreview",false);
+            foreach(string command in new[]{"ReplaceAll","ReplaceOne"}){
+                Open(window,"a a",true);Query(window,"a",false,true);Replacement(window,"b");
+                source=Source(window);open=true;
+                source.NativeCompositionOverride=delegate{return open;};
+                try{
+                    source.SimulateImeComposition();
+                    Invoke(window,command);source.SimulateImeTimeout();Pump(50);
+                    bool waited=DocText(window)=="a a";
+                    open=false;source.SimulateImeTimeout();Pump(100);Invoke(window,"FlushDocumentChanges");
+                    string wanted=command=="ReplaceAll"?"b b":"b a";
+                    Check("replace-waits-for-body-composition-"+command,waited&&DocText(window)==wanted,"waited="+waited+" got=["+DocText(window)+"]");
+                }finally{source.NativeCompositionOverride=null;source.ResetCompositionSimulation();}
+            }
+            Invoke(window,"SetReplacePreview",true);
+            foreach(string field in new[]{"query","replacement"}){
+                Open(window,"xa xa",true);Query(window,field=="query"?"x":"xa",false,true);Replacement(window,field=="query"?"b":"");
+                shown=0;
+                var box=Field<TextBox>(window,field);box.CaretIndex=box.Text.Length;
+                Invoke(window,"ChangeSearchComposition",box,field=="query"?"a":"b",true);
+                Invoke(window,"ReplaceAll");
+                bool deferred=shown==0;
+                box.Text=field=="query"?"xa":"b";Pump(100);Invoke(window,"FlushDocumentChanges");
+                Check("preview-settles-"+field+"-composition",deferred&&shown==1&&DocText(window)=="b b","deferred="+deferred+" shown="+shown+" got=["+DocText(window)+"]");
+            }
+        }finally{window.ReplacePreviewDialog=null;Invoke(window,"SetReplacePreview",false);}
+    }
+    sealed class PreviewFixture : IReplacePreviewSource {
+        internal int Rows,Reads;
+        public int Count {get{return Rows;}}
+        public bool IsBlocked(int index){return index==4;}
+        public ReplacePreviewRow Row(int index){
+            Reads++;
+            string[] leads={"그날 밤 ","","“","아주 긴 문단의 앞부분이 이렇게 한참 이어지다가 마침내 ","[","끝에서 "};
+            string[] tails={"은 창가에 앉아 있었다.","은 아무 말도 하지 않았다.",", 거기 있어?”","을 부르는 소리가 들렸고 그 뒤로도 문장은 한참 더 길게 이어졌다.","](https://example.org)",""};
+            int k=index%6;
+            return new ReplacePreviewRow {Line=index*7+3,Lead=leads[k],Before=k==3?"민준\r\n":"민준",After=k==5?"":k==3?"서준\r\n":"서준",Tail=tails[k]};
+        }
+    }
+    static void PreviewWindowCases(MainWindow window){
+        var fixture=new PreviewFixture {Rows=200000};
+        var clock=Stopwatch.StartNew();
+        var dialog=new ReplacePreviewWindow(window,fixture,delegate(string key){return (string)Invoke(window,"T",key);},"Malgun Gothic",false);
+        try{
+            dialog.Show();Pump();long opened=clock.ElapsedMilliseconds;
+            Check("preview-window-lazy-rows",fixture.Reads<200&&dialog.SelectedCount==199999,"reads="+fixture.Reads+" selected="+dialog.SelectedCount+" ms="+opened);
+            dialog.ProbeToggle(0);dialog.ProbeToggle(4);
+            bool mixed=!dialog.Selected[0]&&!dialog.Selected[4]&&dialog.SelectedCount==199998&&dialog.ProbeSelectAllBox.IsChecked==null;
+            dialog.ProbeToggleAll();bool full=dialog.SelectedCount==199999&&dialog.Selected[0]&&!dialog.Selected[4]&&dialog.ProbeSelectAllBox.IsChecked==true;
+            dialog.ProbeToggleAll();bool empty=dialog.SelectedCount==0&&!dialog.ProbePrimary.IsEnabled&&dialog.ProbeSelectAllBox.IsChecked==false;
+            Check("preview-window-selection",mixed&&full&&empty,"mixed="+mixed+" full="+full+" empty="+empty);
+            var box=dialog.ProbeSelectAllBox;
+            foreach(Key key in new[]{Key.OemPlus,Key.Add})box.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice,PresentationSource.FromVisual(box),0,key){RoutedEvent=Keyboard.KeyDownEvent});
+            bool plus=box.IsChecked==false&&dialog.SelectedCount==0;
+            dialog.ProbeToggleAll();
+            foreach(Key key in new[]{Key.OemMinus,Key.Subtract})box.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice,PresentationSource.FromVisual(box),0,key){RoutedEvent=Keyboard.KeyDownEvent});
+            Check("preview-window-plus-minus-keys",plus&&box.IsChecked==true&&dialog.SelectedCount==199999,"plus="+plus+" checked="+box.IsChecked+" selected="+dialog.SelectedCount);
+            dialog.ProbeToggleAll();
+            dialog.ProbeToggleAll();dialog.ProbeToggle(1);Pump();
+            string shots=Environment.GetEnvironmentVariable("MDNOTE_V291_SHOTS");
+            if(!String.IsNullOrEmpty(shots)&&mode=="live"){
+                Directory.CreateDirectory(shots);
+                foreach(bool night in new bool[]{false,true}){
+                    window.ProbeSetDark(night);Pump(100);
+                    dialog.Width=960;Pump(50);V290Probe.SaveVisualPng((FrameworkElement)dialog.Content,Path.Combine(shots,"preview-"+(night?"dark":"light")+".png"));
+                    dialog.Width=640;Pump(50);V290Probe.SaveVisualPng((FrameworkElement)dialog.Content,Path.Combine(shots,"preview-narrow-"+(night?"dark":"light")+".png"));
+                }
+                window.ProbeSetDark(false);
+                V290Probe.SaveVisualPng(Field<Border>(window,"searchHost"),Path.Combine(shots,"replace-bar-light.png"));
+            }
+        }finally{dialog.Close();Pump();}
+    }
+    static FieldInfo RequireFieldOf(object owner,string name){
+        FieldInfo field=owner.GetType().GetField(name,Members);
+        if(field==null)throw new MissingFieldException(owner.GetType().Name,name);
+        return field;
+    }
+
     // ---------------------------------------------------------------- the window's own search bar
     static void Open(MainWindow window,string document,bool replace){
         try{Invoke(window,"CloseSearch");}catch(Exception){}
@@ -1087,6 +1398,10 @@ static class SearchRegexProbe {
         box.Text=pattern;box.CaretIndex=box.Text.Length;Pump();
     }
     static void Replacement(MainWindow window,string value){TextBox box=Field<TextBox>(window,"replacement");box.Text=value;box.CaretIndex=box.Text.Length;}
+    static void Release(Button button,bool inside){
+        button.RaiseEvent(new System.Windows.Input.MouseEventArgs(System.Windows.Input.Mouse.PrimaryDevice,0){RoutedEvent=UIElement.LostMouseCaptureEvent});
+        if(inside)button.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+    }
     static void Find(MainWindow window){Invoke(window,"FindNext",false);Pump();}
     static CheckBox RegexBox(MainWindow window){return Field<CheckBox>(window,"matchRegex");}
     static TextBox QueryBox(MainWindow window){return Field<TextBox>(window,"query");}

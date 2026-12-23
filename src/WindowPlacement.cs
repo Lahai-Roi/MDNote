@@ -51,6 +51,7 @@ internal void EnsureVisibleForeground(){
     var observer=ForegroundRequested;if(observer!=null)observer(this);
 #endif
     if(WindowState==WindowState.Minimized){IntPtr restoring=new WindowInteropHelper(this).Handle;int flag=1;if(restoring!=IntPtr.Zero)DwmSetWindowAttribute(restoring,3,ref flag,4);WindowState=lastRestorableState==WindowState.Maximized?WindowState.Maximized:WindowState.Normal;flag=0;if(restoring!=IntPtr.Zero)DwmSetWindowAttribute(restoring,3,ref flag,4);}if(Program.IsSelfTest)return;if(!IsVisible)Show();Activate();IntPtr handle=new WindowInteropHelper(this).Handle;if(handle!=IntPtr.Zero){BringWindowToTop(handle);SetForegroundWindow(handle);}}
+internal void ForegroundAfterDrop(){if(source!=null)source.NoteInactiveImeFocus();EnsureVisibleForeground();}
 void ApplyTitleTheme(){IntPtr handle=new WindowInteropHelper(this).Handle;if(handle==IntPtr.Zero)return;try{int enabled=dark?1:0;if(DwmSetWindowAttribute(handle,20,ref enabled,4)!=0)DwmSetWindowAttribute(handle,19,ref enabled,4);int caption=dark?0x202020:-1;DwmSetWindowAttribute(handle,35,ref caption,4);int ink=dark?0xE8E8E8:-1;DwmSetWindowAttribute(handle,36,ref ink,4);}catch(DllNotFoundException){}catch(EntryPointNotFoundException){}}
 static double ScreenScale(){double pixels=MonitorArea.PrimaryWorkHeight();double scale=pixels>0?SystemParameters.WorkArea.Height/pixels:1;return scale>0&&!Double.IsInfinity(scale)?scale:1;}
 static Rect ScreenWorkArea(MonitorArea.PixelRect screen,double scale){return new Rect(screen.Left*scale,screen.Top*scale,screen.Width*scale,screen.Height*scale);}

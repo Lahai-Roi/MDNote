@@ -4,6 +4,7 @@ using ICSharpCode.AvalonEdit.Document;
 using ICSharpCode.AvalonEdit.Editing;
 using VisualLine=ICSharpCode.AvalonEdit.Rendering.VisualLine;
 using TextLine=System.Windows.Media.TextFormatting.TextLine;
+using TextView=ICSharpCode.AvalonEdit.Rendering.TextView;
 namespace MDNote {public partial class MainWindow {
 static string NormalizeRtfUnicode(string value){var result=new StringBuilder();foreach(char character in value){if(character>127)result.Append("\\u").Append(unchecked((short)character)).Append('?');else result.Append(character);}return result.ToString();}
 List<string> PastedImagesOf(DocumentTab state){
@@ -333,10 +334,10 @@ static void EnsurePastedImageDestination(string folder,PastedImageMoveState move
     var failure=new System.ComponentModel.Win32Exception(error);
     throw new IOException(failure.Message,failure);
 }
-PastedImageMoveState PlanPastedImagesForSave(DiskFile.Target destinationTarget,string sourcePath){
-    if(source==null||source.Document==null)return null;
+PastedImageMoveState PlanPastedImagesForSave(DiskFile.Target destinationTarget,string sourcePath,SaveCapture capture){
+    if(capture.Document==null||capture.Text.IndexOf("![",StringComparison.Ordinal)<0)return null;
     string target=destinationTarget.AssetBase;
-    if(PlainText||String.Equals(Path.GetExtension(destinationTarget.Name),".txt",StringComparison.OrdinalIgnoreCase))return null;
+    if(capture.Plain||String.Equals(Path.GetExtension(destinationTarget.Name),".txt",StringComparison.OrdinalIgnoreCase))return null;
     string folder=PastedImageFolder(target);
     if(String.IsNullOrEmpty(folder))return null;
     FlushDocumentChanges();
@@ -347,8 +348,9 @@ PastedImageMoveState PlanPastedImagesForSave(DiskFile.Target destinationTarget,s
         try{oldDir=Path.GetDirectoryName(Path.GetFullPath(effectiveSource));}catch(Exception){oldDir=null;}
         if(String.IsNullOrEmpty(oldFolder)||String.IsNullOrEmpty(oldDir)||String.Equals(oldFolder.TrimEnd('\\'),folder.TrimEnd('\\'),StringComparison.OrdinalIgnoreCase)){oldFolder=null;oldDir=null;}
     }
-    var move=new PastedImageMoveState {Tab=activeDocument,Editor=source,Document=source.Document,Folder=folder,Body=source.Document.Text};
-    PastedImageLinks(move.Document,move.Body,move.Links,oldDir,oldFolder);
+    bool current=SaveCaptureCurrent(capture);
+    var move=new PastedImageMoveState {Tab=capture.Tab,Editor=capture.Editor,Document=capture.Document,Folder=folder,Body=current?capture.Document.Text:capture.Text};
+    PastedImageLinks(current?capture.Document:new TextDocument(capture.Text),move.Body,move.Links,oldDir,oldFolder);
     return move.Links.Count==0?null:move;
 }
 static string StagePastedImageCopy(string original,PastedImageMoveState move){
@@ -572,7 +574,7 @@ bool ShowClipboardBusy(){
 }
 // Capture OLE clipboard data before deferring insertion for IME composition, since another copy can replace it while we wait.
 const string PasteSpreadsheetFormat="MDNote.SpreadsheetRange";
-sealed class PasteSnapshot {internal string Value,Markdown,Html,Rtf;internal MarkdownClipboard.PayloadKind MarkdownKind;internal bool HasHtml,HasRtf,Spreadsheet;internal bool Rectangle,WholeLine;}
+sealed class PasteSnapshot {internal string Value,Markdown,ChapterSource,Html,Rtf;internal MarkdownClipboard.PayloadKind MarkdownKind;internal bool HasHtml,HasRtf,Spreadsheet;internal bool Rectangle,WholeLine,DroppedBelow;}
 PasteSnapshot CapturePaste(IDataObject data,bool plain){
     var snapshot=new PasteSnapshot();
     string value=null;
@@ -587,6 +589,8 @@ PasteSnapshot CapturePaste(IDataObject data,bool plain){
     if(snapshot.Markdown!=null){
         MarkdownClipboard.PayloadKind kind=MarkdownClipboard.PayloadKind.BlockMarkdown;
         if(ClipboardRetry.Try(delegate{kind=MarkdownClipboard.ReadKind(data);}))snapshot.MarkdownKind=kind;
+        string chapterSource=null;
+        if(ClipboardRetry.Try(delegate{chapterSource=data.GetDataPresent(ChapterPayload.Format,false)?data.GetData(ChapterPayload.Format,false) as string:null;}))snapshot.ChapterSource=chapterSource;
     }
     if(!plain){
         snapshot.Spreadsheet=PasteSpreadsheetRange(data);
@@ -607,6 +611,7 @@ static IDataObject CapturedPasteData(PasteSnapshot snapshot,bool plain){
     var data=new DataObject();
     if(snapshot.Value!=null)data.SetData(DataFormats.UnicodeText,snapshot.Value);
     if(snapshot.Markdown!=null)MarkdownClipboard.Set(data,snapshot.Markdown,snapshot.MarkdownKind);
+    if(snapshot.ChapterSource!=null)data.SetData(ChapterPayload.Format,snapshot.ChapterSource,false);
     if(snapshot.WholeLine){var marker=new MemoryStream(1);marker.WriteByte(1);data.SetData("MSDEVLineSelect",marker,false);}
     if(!plain&&snapshot.Spreadsheet)data.SetData(PasteSpreadsheetFormat,true);
     if(!plain&&snapshot.HasHtml)data.SetData(DataFormats.Html,snapshot.Html);
@@ -684,7 +689,7 @@ void PasteCapturedNow(PasteSnapshot snapshot,bool plain){
     if(!editing||documentOperationBusy)return;
     string value=plain?PlainPasteVisible(snapshot.Markdown,snapshot.MarkdownKind,snapshot.Value):snapshot.Value;
     if(PasteIntoRectangle(snapshot,plain,value))return;
-    if(LivePaste(CapturedPasteData(snapshot,plain),plain,value))return;
+    if(LivePasteCore(CapturedPasteData(snapshot,plain),plain,value,false,snapshot.DroppedBelow))return;
     if(value!=null){
         string text=NormalizeLineEndings(value,documentNewline);int at=source.SelectionStart;
         if(RectangleSelectionHelper.JoinsNewline(source.Document,at,source.SelectionLength,text)){ShowPasteStructureRefusal();return;}
@@ -717,7 +722,7 @@ bool PasteIntoRectangle(PasteSnapshot snapshot,bool plain,string resolvedValue){
         value=NormalizeLineEndings(value,documentNewline);
         if(!snapshot.Rectangle&&value.Length>documentNewline.Length&&value.EndsWith(documentNewline,StringComparison.Ordinal))value=value.Substring(0,value.Length-documentNewline.Length);
         string[] rows=RectangleSelectionHelper.SplitRows(value);
-        if(!box)refused=!TryPasteRowsAtOffset(rows,source.SelectionStart,true,literalRows);
+        if(!box)refused=!TryPasteRowsAtOffset(rows,source.SelectionStart,true,literalRows,snapshot.DroppedBelow);
         else refused=!PasteRowsIntoRectangle(rows,literalRows);
     }
     if(live)source.Focus();
@@ -730,33 +735,24 @@ bool PasteRowsIntoRectangle(string[] rows,bool literalRows=false){
     var area=source.TextArea;var document=area.Document;
     var rectangle=area.Selection as ICSharpCode.AvalonEdit.Editing.RectangleSelection;
     if(rectangle==null)return false;
-    var slices=new List<SelectionSegment>(rectangle.Segments);
+    var places=RectangleSelectionHelper.StateOf(area,rectangle).Rows;
     var edits=new List<SourceEdit>();
-    int caret=slices[0].StartOffset;
-    double leftX=RectangleSelectionHelper.RectangleLeftX(area,rectangle);
+    int caret=places[0].Left.Offset;
     var guard=RectangleInsertGuard();
-    for(int i=0;i<slices.Count;i++){
-        var slice=slices[i];
-        int at=slice.StartOffset;
+    for(int i=0;i<places.Count;i++){
+        int at=places[i].Left.Offset,length=places[i].Length;
         string text=rows.Length==1?rows[0]:i<rows.Length?rows[i]:"";
-        int pad=0;
-        if(slice.Length==0&&text.Length>0){
-            var line=document.GetLineByOffset(at);
-            if(at==line.EndOffset){
-                int column=Double.IsNaN(leftX)||RectangleSelectionHelper.IsExactRow(area,line.LineNumber)?slice.StartVisualColumn:RectangleSelectionHelper.CornerPositionAtX(area.TextView,line,leftX).VisualColumn;
-                pad=RectangleSelectionHelper.VirtualSpacePadding(area,at,column);
-                if(pad>0&&!RectangleSelectionHelper.GuardInsert(guard,line,ref at,ref pad))return false;
-            }
-        }
+        int pad=length==0&&text.Length>0?places[i].Left.Pad:0;
+        if(pad>0&&!RectangleSelectionHelper.GuardInsert(guard,document.GetLineByOffset(at),ref at,ref pad))return false;
         if(literalRows&&text.Length>0){
-            text=PlainPasteRectangleRow(document,document.GetLineByOffset(at),at,text,slice.Length,pad);
+            text=PlainPasteRectangleRow(document,document.GetLineByOffset(at),at,text,length,pad);
             if(text==null)return false;
         }else if(pad>0)text=new string(' ',pad)+text;
-        if(slice.Length==0){
+        if(length==0){
             if(text.Length==0||!area.ReadOnlySectionProvider.CanInsert(at))continue;
             edits.Add(new SourceEdit(at,0,text));
         }else{
-            var deletable=new List<ISegment>(area.ReadOnlySectionProvider.GetDeletableSegments(slice));
+            var deletable=new List<ISegment>(area.ReadOnlySectionProvider.GetDeletableSegments(new SelectionSegment(at,at+length)));
             if(deletable.Count==0)continue;
             for(int k=0;k<deletable.Count;k++)edits.Add(new SourceEdit(deletable[k].Offset,deletable[k].Length,k==deletable.Count-1?text:""));
         }
@@ -765,10 +761,18 @@ bool PasteRowsIntoRectangle(string[] rows,bool literalRows=false){
     return RectangleSelectionHelper.ApplyEdits(source,edits,delegate{source.Select(caret,0);});
 }
 bool TryPasteRowsAtCaret(string[] rows){return TryPasteRowsAtOffset(rows,source.SelectionStart,true);}
+bool BelowDrawnBlock(int at,bool droppedBelow=false){
+    return LivePreviewAttached&&livePreview!=null&&(droppedBelow&&at==source.Document.TextLength||livePreview.BelowDrawnBlock(at));
+}
+static bool InsideInlineMath(TextDocument document,DocumentLine line,int from,int to,bool table){
+    return line.Length<=MarkdownLivePreview.ParseLimit&&MarkdownLivePreview.IsInsideInlineMath(document.GetText(line),from-line.Offset,to-line.Offset,table);
+}
 static string PlainPasteRectangleRow(TextDocument document,DocumentLine line,int at,string value,int length=0,int pad=0){
     string padding=pad>0?new string(' ',pad):"";
     if(line==null)return padding+SoftLiteral(value);
     int end=Math.Min(line.EndOffset,at+Math.Max(0,length));
+    var block=ClassifyPasteTarget(document,line);
+    if(at==line.Offset&&end==at&&block.OpensVerbatim)return null;
     bool code,endCode;
     MarkdownLivePreview.ClassifyCodeEndpoints(document,at,end>at?end-1:at,out code,out endCode);
     if(code||endCode){
@@ -780,11 +784,13 @@ static string PlainPasteRectangleRow(TextDocument document,DocumentLine line,int
         }
         return padding+value;
     }
-    bool table=MarkdownLivePreview.BlockAt(document,line).InTable;
+    bool table=block.InTable,literal=ClassifyPasteTarget(document,at,end-at,out code,out endCode);
+    if(literal?code&&!InsideInlineMath(document,line,at,end,table):end>at&&!block.IsVerbatim&&InsideInlineMath(document,line,end,end,table))return null;
     if(table){
         string cellText;
-        return MarkdownTableCommands.TryCellInsertText(document,at,end-at,PlainPasteWithContext(document,at,end-at,value),MarkdownLivePreview.SplitCells(document.GetText(line.Offset,line.Length)),out cellText)?padding+cellText:null;
+        return MarkdownTableCommands.TryCellInsertText(document,at,end-at,literal?value:PlainPasteWithContext(document,at,end-at,value),MarkdownLivePreview.SplitCells(document.GetText(line.Offset,line.Length)),out cellText)?padding+cellText:null;
     }
+    if(literal)return padding+value;
     string prefix=document.GetText(line.Offset,at-line.Offset),suffix=document.GetText(end,line.EndOffset-end);
     if(pad>0){
         int marker=LiteralBlockMarker(prefix+padding+value+suffix);
@@ -795,15 +801,30 @@ static string PlainPasteRectangleRow(TextDocument document,DocumentLine line,int
     }
     return padding+CheckedPlainPasteLiteral(value,PlainPasteLiteralAt(document,at,value,true),prefix+padding,suffix,table,false,document.GetText(at,end-at));
 }
-bool TryPasteRowsAtOffset(string[] rows,int at,bool fromCaret,bool literalRows=false){
+bool TryPasteRowsAtOffset(string[] rows,int at,bool fromCaret,bool literalRows=false,bool droppedBelow=false){
     if(source.IsReadOnly)return false;
-    DocumentLine first=source.Document.GetLineByOffset(at);
     int caret;
     Func<DocumentLine,int,string,int,string> serialize=null;
     if(literalRows)serialize=delegate(DocumentLine line,int offset,string text,int pad){return PlainPasteRectangleRow(source.Document,line,offset,text,0,pad);};
-    var edits=RectangleSelectionHelper.PlanCaretRows(source.TextArea,first,at-first.Offset,rows,documentNewline,RectangleInsertGuard(),out caret,fromCaret,serialize);
+    var edits=PlanRowsAt(rows,at,fromCaret,BelowDrawnBlock(at,droppedBelow),serialize,out caret);
     if(edits==null)return false;
     return edits.Count==0||RectangleSelectionHelper.ApplyEdits(source,edits,delegate{source.Select(caret,0);});
+}
+List<SourceEdit> PlanRowsAt(string[] rows,int at,bool fromCaret,bool below,Func<DocumentLine,int,string,int,string> serialize,out int caret){
+    var document=source.Document;var line=document.GetLineByOffset(at);
+    if(!below)
+        return RectangleSelectionHelper.PlanCaretRows(source.TextArea,line,at-line.Offset,rows,documentNewline,RectangleInsertGuard(),out caret,fromCaret,serialize);
+    caret=at;
+    if(!source.TextArea.ReadOnlySectionProvider.CanInsert(at))return null;
+    string newline=NewlineConverter.ForLine(document,line,documentNewline);
+    var added=new StringBuilder();
+    for(int i=0;i<rows.Length;i++){
+        string text=serialize==null||rows[i].Length==0?rows[i]:serialize(null,-1,rows[i],0);
+        if(text==null)return null;
+        added.Append(newline).Append(text);
+        if(i==0)caret=at+added.Length;
+    }
+    return new List<SourceEdit>{new SourceEdit(at,0,added.ToString())};
 }
 Func<DocumentLine,int,int> RectangleInsertGuard(){
     var session=source.RectangleEditSession;
@@ -840,6 +861,16 @@ internal static class RectangleSelectionHelper {
         bool backward=area.Caret.Offset<=start;
         area.Selection=Selection.Create(area,backward?end:start,backward?start:end);
     }
+    internal static bool CollapseEmptySpace(TextArea area){
+        var box=area.Selection as RectangleSelection;
+        if(box==null||box.Length>0||HasMultipleRows(box))return false;
+        var state=StateOf(area,box);
+        if(state.ZeroWidth)return false;
+        var left=state.Rows[0].Left;
+        PlaceBox(area,new BoxState(new List<BoxRow>{new BoxRow(left,left)},false));
+        MarkdownLivePreview.Session.SafeBringCaretToView(area);
+        return true;
+    }
     internal static string BuildRectangleText(RectangleSelection rect,TextDocument document){
         var text=new StringBuilder();bool first=true;
         foreach(var slice in rect.Segments){
@@ -871,213 +902,106 @@ internal static class RectangleSelectionHelper {
         }
         return length;
     }
-    internal static int VirtualSpacePadding(TextArea area,int offset,int visualColumn){
-        if(visualColumn<0)return 0;
-        var line=area.Document.GetLineByOffset(offset);
-        if(offset!=line.EndOffset)return 0;
-        var visual=area.TextView.GetOrConstructVisualLine(line);
-        if(visual.LastDocumentLine!=line)return 0;
-        return Math.Max(0,visualColumn-ContentVisualLength(visual));
+    internal struct BoxPlace {
+        internal readonly int Offset,Pad;
+        internal readonly bool AtEnd;
+        internal BoxPlace(int offset,int pad,bool atEnd){Offset=offset;Pad=pad;AtEnd=atEnd;}
+        internal bool Same(BoxPlace other){return Offset==other.Offset&&Pad==other.Pad&&AtEnd==other.AtEnd;}
     }
-    sealed class RowReferences:Dictionary<int,TextViewPosition> {
-        internal readonly List<TextViewPosition> Slots;
+    internal struct BoxRow {
+        internal readonly BoxPlace Start,End;
+        internal BoxRow(BoxPlace start,BoxPlace end){Start=start;End=end;}
+        internal BoxPlace Left{get{return ComparePlaces(End,Start)<0?End:Start;}}
+        internal BoxPlace Right{get{return ComparePlaces(End,Start)<0?Start:End;}}
+        internal int Length{get{return Math.Abs(End.Offset-Start.Offset);}}
+        internal bool Empty{get{return ComparePlaces(Start,End)==0;}}
+        internal bool Same(BoxRow other){return Start.Same(other.Start)&&End.Same(other.End);}
+    }
+    internal sealed class BoxState {
+        internal readonly List<BoxRow> Rows;
         internal readonly bool Reverse;
-        internal RowReferences(List<TextViewPosition> slots,bool reverse){
-            Slots=slots;Reverse=reverse;
-            foreach(var slot in slots)if(!ContainsKey(slot.Line))this[slot.Line]=slot;
+        internal readonly double StartX,EndX,CellWidth,Height;
+        internal BoxState(List<BoxRow> rows,bool reverse,double startX=Double.NaN,double endX=Double.NaN,double cellWidth=Double.NaN,double height=Double.NaN){
+            Rows=rows;Reverse=reverse;StartX=startX;EndX=endX;CellWidth=cellWidth;Height=height;
         }
+        internal BoxPlace StartCorner{get{return Rows[Reverse?Rows.Count-1:0].Start;}}
+        internal BoxPlace EndCorner{get{return Rows[Reverse?0:Rows.Count-1].End;}}
+        internal bool ZeroWidth{get{return Rows.TrueForAll(delegate(BoxRow row){return row.Empty;});}}
     }
-    sealed class BoxAnchor {
-        internal readonly double StartX,EndX;
-        internal readonly RowReferences Rows;
-        internal readonly HashSet<int> ExactLines;
-        internal BoxAnchor(double startX,double endX,RowReferences rows,HashSet<int> exactLines){StartX=startX;EndX=endX;Rows=rows;ExactLines=exactLines;}
-    }
-    static List<TextViewPosition> SlotsOf(Dictionary<int,TextViewPosition> rows){
-        var references=rows as RowReferences;
-        if(references!=null)return new List<TextViewPosition>(references.Slots);
-        var slots=new List<TextViewPosition>();
-        if(rows==null)return slots;
-        var lines=new List<int>(rows.Keys);lines.Sort();
-        foreach(int line in lines)slots.Add(rows[line]);
-        return slots;
-    }
-    static bool ReverseOf(Dictionary<int,TextViewPosition> rows){
-        var references=rows as RowReferences;
-        return references!=null&&references.Reverse;
-    }
-    static bool AlignedSlots(Dictionary<int,TextViewPosition> rows,int count){
-        var references=rows as RowReferences;
-        return references!=null&&references.Slots.Count==count;
-    }
-    internal static bool IsExactRow(TextArea area,int line){
-        var box=area.Selection as RectangleSelection;
-        BoxAnchor anchor;
-        return box!=null&&boxAnchors.TryGetValue(box,out anchor)&&anchor.ExactLines!=null&&anchor.ExactLines.Contains(line);
-    }
-    internal static Dictionary<int,TextViewPosition> CaptureRowReferences(TextArea area,RectangleSelection box){
-        var slots=new List<TextViewPosition>();
-        if(box==null)return new RowReferences(slots,false);
-        BoxAnchor anchor;
-        if(boxAnchors.TryGetValue(box,out anchor)&&anchor.Rows!=null)return new RowReferences(new List<TextViewPosition>(anchor.Rows.Slots),anchor.Rows.Reverse);
-        foreach(var slice in box.Segments){
-            var location=area.Document.GetLocation(slice.StartOffset);
-            bool atEnd=location.Line==box.StartPosition.Line?box.StartPosition.IsAtEndOfLine:
-                location.Line==box.EndPosition.Line&&box.EndPosition.IsAtEndOfLine;
-            slots.Add(new TextViewPosition(location,slice.StartVisualColumn){IsAtEndOfLine=atEnd});
+    static readonly System.Runtime.CompilerServices.ConditionalWeakTable<RectangleSelection,BoxState> boxAnchors=
+        new System.Runtime.CompilerServices.ConditionalWeakTable<RectangleSelection,BoxState>();
+    internal static BoxState StateOf(TextArea area,RectangleSelection box){
+        BoxState state;
+        if(boxAnchors.TryGetValue(box,out state))return state;
+        var document=area.Document;var start=box.StartPosition;var end=box.EndPosition;
+        var slices=new List<SelectionSegment>(box.Segments);var rows=new List<BoxRow>(slices.Count);
+        foreach(var slice in slices){
+            int line=document.GetLineByOffset(slice.StartOffset).LineNumber;
+            rows.Add(RowOf(area.TextView,slice,line==start.Line?start.IsAtEndOfLine:line==end.Line&&end.IsAtEndOfLine));
         }
-        return new RowReferences(slots,box.StartPosition.Line>box.EndPosition.Line);
+        bool reverse=start.Line>end.Line;
+        var first=slices[reverse?slices.Count-1:0];var last=slices[reverse?0:slices.Count-1];
+        bool fromRight=OnlyAt(document,start,first.EndOffset,first.EndVisualColumn,first.StartOffset,first.StartVisualColumn)||
+            OnlyAt(document,end,last.StartOffset,last.StartVisualColumn,last.EndOffset,last.EndVisualColumn);
+        if(fromRight)rows=rows.ConvertAll(delegate(BoxRow row){return new BoxRow(row.End,row.Start);});
+        return new BoxState(rows,reverse);
     }
-    static int SlotRow(VisualLine visual,TextViewPosition slot){
-        int column,padding;
-        return Math.Max(0,visual.TextLines.IndexOf(CornerRow(visual,slot,out column,out padding)));
+    static bool OnlyAt(TextDocument document,TextViewPosition corner,int offset,int column,int otherOffset,int otherColumn){
+        int at=document.GetOffset(corner.Location);
+        return at==offset&&(at!=otherOffset||corner.VisualColumn==column&&column!=otherColumn);
     }
-    static int CompareSlots(TextArea area,TextViewPosition a,TextViewPosition b){
-        if(a.Line!=b.Line)return a.Line.CompareTo(b.Line);
-        if(a.Line<1||a.Line>area.Document.LineCount)return 0;
-        var visual=area.TextView.GetOrConstructVisualLine(area.Document.GetLineByNumber(a.Line));
-        return visual.TextLines.Count<2?0:SlotRow(visual,a).CompareTo(SlotRow(visual,b));
+    static BoxRow RowOf(TextView view,SelectionSegment slice,bool atEnd){
+        var left=PlaceAt(view,slice.StartOffset,slice.StartVisualColumn,atEnd);
+        if(slice.Length==0&&slice.StartVisualColumn==slice.EndVisualColumn)return new BoxRow(left,left);
+        var right=PlaceAt(view,slice.EndOffset,slice.EndVisualColumn,atEnd);
+        if(slice.Length>0)return new BoxRow(left,right);
+        var visual=VisualOf(view,slice.StartOffset);
+        return ContentVisualLength(visual)<visual.VisualLength?new BoxRow(right,right):new BoxRow(left,right);
     }
-    static bool HasWrappedRowReference(TextArea area,Dictionary<int,TextViewPosition> rows){
-        if(rows==null)return false;
-        var document=area.Document;int previous=0;
-        foreach(var slot in SlotsOf(rows)){
-            if(slot.Line<1||slot.Line>document.LineCount)continue;
-            if(slot.Line==previous)return true;
-            previous=slot.Line;
-            var visual=area.TextView.GetOrConstructVisualLine(document.GetLineByNumber(slot.Line));
-            if(visual.TextLines.Count>=2&&SlotRow(visual,slot)!=0)return true;
-        }
-        return false;
+    static BoxPlace PlaceAt(TextView view,int offset,int column,bool atEnd){
+        var line=view.Document.GetLineByOffset(offset);
+        if(offset<line.EndOffset)return new BoxPlace(offset,0,atEnd);
+        var visual=view.GetOrConstructVisualLine(line);
+        return new BoxPlace(visual.FirstDocumentLine.EndOffset,column>visual.VisualLength?column-ContentVisualLength(visual):0,atEnd);
     }
-    internal static Dictionary<int,TextViewPosition> MapRowReferences(TextArea area,List<SourceEdit> edits,List<SelectionSegment> slices,Dictionary<int,TextViewPosition> before){
-        var document=area.Document;
-        bool aligned=AlignedSlots(before,slices.Count);
-        var prior=aligned?((RowReferences)before).Slots:null;
-        var slots=new List<TextViewPosition>();
-        int k=0,delta=0;
-        for(int i=0;i<slices.Count;i++){
-            int offset=slices[i].StartOffset;
-            while(k<edits.Count&&edits[k].Offset<=offset&&edits[k].Offset+edits[k].Length<=offset){delta+=edits[k].Text.Length-edits[k].Length;k++;}
-            int mapped=k<edits.Count&&edits[k].Offset<=offset?edits[k].Offset+delta:offset+delta;
-            mapped=Math.Max(0,Math.Min(document.TextLength,mapped));
-            var line=document.GetLineByOffset(mapped);
-            var visual=area.TextView.GetOrConstructVisualLine(line);
-            int column=visual.GetVisualColumn(mapped-visual.FirstDocumentLine.Offset);
-            TextViewPosition old;
-            bool atEnd=aligned?prior[i].IsAtEndOfLine:before!=null&&before.TryGetValue(line.LineNumber,out old)&&old.IsAtEndOfLine;
-            slots.Add(new TextViewPosition(document.GetLocation(mapped),column){IsAtEndOfLine=atEnd});
-        }
-        return new RowReferences(slots,ReverseOf(before));
+    static BoxPlace PlaceOf(TextView view,TextViewPosition position){
+        return PlaceAt(view,view.Document.GetOffset(position.Location),position.VisualColumn,position.IsAtEndOfLine);
     }
-    internal static void AssignBox(TextArea area,RectangleSelection rebuilt){
-        var current=area.Selection as RectangleSelection;
-        if(current!=null&&current.Equals(rebuilt)){
-            var a=new List<SelectionSegment>(current.Segments);var b=new List<SelectionSegment>(rebuilt.Segments);
-            bool same=a.Count==b.Count;
-            for(int i=0;same&&i<a.Count;i++)
-                same=a[i].StartOffset==b[i].StartOffset&&a[i].EndOffset==b[i].EndOffset&&a[i].StartVisualColumn==b[i].StartVisualColumn&&a[i].EndVisualColumn==b[i].EndVisualColumn;
-            if(!same)area.ClearSelection();
-        }
-        area.Selection=rebuilt;
-    }
-    static readonly System.Runtime.CompilerServices.ConditionalWeakTable<RectangleSelection,BoxAnchor> boxAnchors=
-        new System.Runtime.CompilerServices.ConditionalWeakTable<RectangleSelection,BoxAnchor>();
-    static int PhysicalEndVisualColumn(VisualLine visual){
+    static VisualLine VisualOf(TextView view,int offset){return view.GetOrConstructVisualLine(view.Document.GetLineByOffset(offset));}
+    static int ColumnOf(VisualLine visual,int offset){return visual.GetVisualColumn(offset-visual.FirstDocumentLine.Offset);}
+    static int RowEnd(VisualLine visual){
         int content=ContentVisualLength(visual);
-        int stop=visual.GetNextCaretPosition(content+1,System.Windows.Documents.LogicalDirection.Backward,CaretPositioningMode.Normal,false);
-        return stop>=0&&stop<=content?stop:content;
+        return visual.FirstDocumentLine==visual.LastDocumentLine?content:Math.Min(content,visual.GetVisualColumn(visual.FirstDocumentLine.Length));
     }
-    static bool IsFillerSnapped(ICSharpCode.AvalonEdit.Rendering.TextView view,TextViewPosition position){
-        if(position.Line<1||position.Line>view.Document.LineCount)return false;
-        var visual=view.GetOrConstructVisualLine(view.Document.GetLineByNumber(position.Line));
-        int content=ContentVisualLength(visual);
-        return visual.LastDocumentLine.LineNumber==position.Line&&content<visual.VisualLength&&position.VisualColumn>content;
+    static bool TakesPad(VisualLine visual){return RowEnd(visual)==visual.VisualLength;}
+    static int DrawnColumn(VisualLine visual,BoxPlace place){
+        return place.Pad>0&&TakesPad(visual)?visual.VisualLength+place.Pad:ColumnOf(visual,place.Offset);
     }
-    static TextLine CornerRow(VisualLine visual,TextViewPosition position,out int column,out int padding){
-        int content=ContentVisualLength(visual);
-        var last=visual.LastDocumentLine;
-        padding=position.Line==last.LineNumber&&position.Column>last.Length?Math.Max(0,position.VisualColumn-content):0;
-        column=padding>0?content:Math.Min(content,visual.ValidateVisualColumn(position,true));
-        return visual.GetTextLine(column,position.IsAtEndOfLine);
+    static int RowIndex(VisualLine visual,BoxPlace place){
+        return Math.Max(0,visual.TextLines.IndexOf(visual.GetTextLine(ColumnOf(visual,place.Offset),place.AtEnd)));
     }
-    internal static double CornerX(ICSharpCode.AvalonEdit.Rendering.TextView view, TextViewPosition position){
-        var visual=view.GetOrConstructVisualLine(view.Document.GetLineByNumber(position.Line));
-        int column,padding;var row=CornerRow(visual,position,out column,out padding);
-        return visual.GetTextLineVisualXPosition(row,column)+padding*view.WideSpaceWidth;
+    static TextViewPosition PositionOf(TextView view,BoxPlace place){
+        return new TextViewPosition(view.Document.GetLocation(place.Offset),DrawnColumn(VisualOf(view,place.Offset),place)){IsAtEndOfLine=place.AtEnd};
     }
-    static TextViewPosition PositionOnRow(ICSharpCode.AvalonEdit.Rendering.TextView view,DocumentLine line,VisualLine visual,TextLine row,double x,bool allowVirtualSpace=true){
-        int content=ContentVisualLength(visual);
-        int start=visual.GetTextLineVisualStartColumn(row),end=Math.Min(content,start+row.Length);
-        bool lastRow=end==content&&visual.LastDocumentLine==line;
-        int maxColumn=allowVirtualSpace||!lastRow?end:PhysicalEndVisualColumn(visual);
-        int column=Math.Max(start,Math.Min(maxColumn,visual.GetVisualColumn(row,x,false)));
-        if(allowVirtualSpace&&lastRow&&view.WideSpaceWidth>0){
-            double right=visual.GetTextLineVisualXPosition(row,content);
-            if(x>right)column=content+(int)Math.Round((x-right)/view.WideSpaceWidth,MidpointRounding.AwayFromZero);
+    static double PlaceX(TextView view,BoxPlace place){
+        var visual=VisualOf(view,place.Offset);
+        return visual.GetTextLineVisualXPosition(visual.TextLines[RowIndex(visual,place)],ColumnOf(visual,place.Offset))+place.Pad*view.WideSpaceWidth;
+    }
+    internal static double CornerX(TextView view,TextViewPosition position){return PlaceX(view,PlaceOf(view,position));}
+    static int ComparePlaces(BoxPlace a,BoxPlace b){return a.Offset!=b.Offset?a.Offset.CompareTo(b.Offset):a.Pad.CompareTo(b.Pad);}
+    static void RowSpan(VisualLine visual,TextLine row,out int start,out int end){
+        int first=visual.GetTextLineVisualStartColumn(row),limit=RowEnd(visual);
+        start=Math.Min(first,limit);end=Math.Min(first+row.Length,limit);
+    }
+    static BoxPlace PlaceOnRow(TextView view,VisualLine visual,TextLine row,double x){
+        int start,end,column=-1,pad=0;var line=visual.FirstDocumentLine;
+        RowSpan(visual,row,out start,out end);
+        if(end==RowEnd(visual)&&view.WideSpaceWidth>0){
+            double right=visual.GetTextLineVisualXPosition(row,end);
+            if(x>right){column=end;pad=(int)Math.Round((x-right)/view.WideSpaceWidth,MidpointRounding.AwayFromZero);}
         }
-        int physical=Math.Min(column,content);
-        int at=visual.FirstDocumentLine.Offset+visual.GetRelativeOffset(physical);
-        int documentColumn=1+Math.Max(0,Math.Min(line.Length,at-line.Offset));
-        return new TextViewPosition(line.LineNumber,documentColumn){VisualColumn=column,IsAtEndOfLine=physical==end&&physical>start};
-    }
-    internal static TextViewPosition CornerPositionAtX(ICSharpCode.AvalonEdit.Rendering.TextView view, DocumentLine line, double x){
-        return CornerOnVisual(view,line,x,view.GetOrConstructVisualLine(line));
-    }
-    static TextViewPosition CornerOnVisual(ICSharpCode.AvalonEdit.Rendering.TextView view,DocumentLine line,double x,VisualLine visual){
-        var reference=new TextViewPosition(line.LineNumber,line.Length+1);
-        var area=((IServiceProvider)view).GetService(typeof(TextArea)) as TextArea;
-        if(area!=null){
-            var rectangle=area.Selection as RectangleSelection;
-            if(rectangle!=null&&rectangle.EndPosition.Line==line.LineNumber)reference=rectangle.EndPosition;
-            else if(rectangle!=null&&rectangle.StartPosition.Line==line.LineNumber)reference=rectangle.StartPosition;
-            else if(!view.Document.IsInUpdate&&area.Caret.Line==line.LineNumber)reference=area.Caret.Position;
-        }
-        int column,padding;var row=CornerRow(visual,reference,out column,out padding);
-        return PositionOnRow(view,line,visual,row,x);
-    }
-    internal static bool TryGetBoxAnchors(TextArea area,RectangleSelection rectangle,out double startX,out double endX,out bool explicitAnchor){
-        startX=Double.NaN;endX=Double.NaN;explicitAnchor=false;
-        if(rectangle==null)return false;
-        BoxAnchor anchor;
-        if(boxAnchors.TryGetValue(rectangle,out anchor)){
-            startX=anchor.StartX;endX=anchor.EndX;explicitAnchor=true;return true;
-        }
-        try{
-            var view=area.TextView;
-            bool startSnapped=IsFillerSnapped(view,rectangle.StartPosition);
-            bool endSnapped=IsFillerSnapped(view,rectangle.EndPosition);
-            if(!startSnapped&&endSnapped){
-                startX=endX=CornerX(view,rectangle.StartPosition);return true;
-            }
-            if(startSnapped&&!endSnapped){
-                startX=endX=CornerX(view,rectangle.EndPosition);return true;
-            }
-            startX=CornerX(view,rectangle.StartPosition);
-            endX=CornerX(view,rectangle.EndPosition);
-            return true;
-        }catch(InvalidOperationException){return false;}
-    }
-    internal static int RectangleVirtualPad(TextArea area,SelectionSegment slice,double leftX){
-        var line=area.Document.GetLineByOffset(slice.StartOffset);
-        if(slice.StartOffset!=line.EndOffset)return 0;
-        return VisibleRectanglePad(area,slice,leftX,area.TextView.GetOrConstructVisualLine(line));
-    }
-    internal static int VisibleRectanglePad(TextArea area,SelectionSegment slice,double leftX,VisualLine visual){
-        var line=visual.LastDocumentLine;
-        if(slice.StartOffset!=line.EndOffset)return 0;
-        int content=ContentVisualLength(visual);
-        int column=content>=visual.VisualLength||Double.IsNaN(leftX)||IsExactRow(area,line.LineNumber)?slice.StartVisualColumn:CornerOnVisual(area.TextView,line,leftX,visual).VisualColumn;
-        return Math.Max(0,column-content);
-    }
-    internal static double RectangleLeftX(TextArea area,RectangleSelection rectangle){
-        double startX,endX;bool explicitAnchor;
-        if(!TryGetBoxAnchors(area,rectangle,out startX,out endX,out explicitAnchor))return Double.NaN;
-        return Math.Min(startX,endX);
-    }
-    internal static string PadToSlice(TextArea area,SelectionSegment slice,string text,double leftX=Double.NaN){
-        int pad=RectangleVirtualPad(area,slice,leftX);
-        return pad>0?new string(' ',pad)+text:text;
+        if(column<0)column=Math.Max(start,Math.Min(end,visual.GetVisualColumn(row,x,false)));
+        return new BoxPlace(line.Offset+Math.Min(line.Length,visual.GetRelativeOffset(column)),pad,column==end&&column>start);
     }
     static ICSharpCode.AvalonEdit.Rendering.VisualLine CaretPasteVisualLine(TextArea area,DocumentLine line){
         try{
@@ -1101,19 +1025,13 @@ internal static class RectangleSelectionHelper {
         }
         var firstVisual=CaretPasteVisualLine(area,first);
         if(firstVisual==null)return null;
-        int startColumn=firstVisual.GetVisualColumn(column);
-        bool atEnd=false;
+        var origin=new BoxPlace(start,0,false);
         if(fromCaret&&area.Caret.Offset==start){
             var position=area.Caret.Position;
-            if(position.VisualColumn>=0&&firstVisual.GetRelativeOffset(position.VisualColumn)==column){
-                startColumn=position.VisualColumn;atEnd=position.IsAtEndOfLine;
-            }
+            if(position.VisualColumn>=0&&firstVisual.GetRelativeOffset(position.VisualColumn)==column)origin=PlaceOf(view,position);
         }
-        var origin=new TextViewPosition(document.GetLocation(start),startColumn){IsAtEndOfLine=atEnd};
-        int physical,paddingColumns;var startRow=CornerRow(firstVisual,origin,out physical,out paddingColumns);
-        startColumn=physical+paddingColumns;
-        int wrapRow=firstVisual.TextLines.IndexOf(startRow);
-        double x=CornerX(view,origin);
+        int wrapRow=RowIndex(firstVisual,origin);
+        double x=PlaceX(view,origin);
         for(int i=0;i<rows.Length;i++){
             string text=rows[i];
             if(line==null){
@@ -1133,16 +1051,14 @@ internal static class RectangleSelectionHelper {
                 }else edits.Add(new SourceEdit(end,0,tail.ToString()));
                 break;
             }
-            int at=start,visualColumn=startColumn;
+            var place=origin;
             if(i!=0){
                 var visual=CaretPasteVisualLine(area,line);
                 if(visual==null)return null;
-                var row=visual.TextLines[Math.Min(wrapRow,visual.TextLines.Count-1)];
-                var position=PositionOnRow(view,line,visual,row,x);
-                visualColumn=position.VisualColumn;at=line.Offset+position.Column-1;
-                if(visual.LastDocumentLine!=line&&visual.GetRelativeOffset(visualColumn)>line.Length)return null;
+                place=PlaceOnRow(view,visual,visual.TextLines[Math.Min(wrapRow,visual.TextLines.Count-1)],x);
+                if(visual.LastDocumentLine!=line&&place.Pad>0)return null;
             }
-            int pad=text.Length>0?VirtualSpacePadding(area,at,visualColumn):0;
+            int at=place.Offset,pad=text.Length>0?place.Pad:0;
             if(i!=0&&!GuardInsert(guard,line,ref at,ref pad))return null;
             if(text.Length>0){
                 if(!area.ReadOnlySectionProvider.CanInsert(at))return null;
@@ -1156,31 +1072,35 @@ internal static class RectangleSelectionHelper {
         return edits;
     }
     internal static List<SourceEdit> PlanTabEdits(TextArea area,List<SelectionSegment> slices,bool shift,out bool zeroWidth,bool wholeRows=false){
+        var rows=new List<BoxRow>(slices.Count);
+        foreach(var slice in slices)
+            rows.Add(wholeRows?new BoxRow(new BoxPlace(slice.StartOffset,0,false),new BoxPlace(slice.EndOffset,0,false)):RowOf(area.TextView,slice,false));
+        return PlanTabEdits(area,rows,shift,out zeroWidth,wholeRows,new HashSet<int>());
+    }
+    static List<SourceEdit> PlanTabEdits(TextArea area,List<BoxRow> rows,bool shift,out bool zeroWidth,bool wholeRows,HashSet<int> touched){
         var document=area.Document;var options=area.Options;
         var edits=new List<SourceEdit>();
-        bool empty=!wholeRows;
-        if(empty)foreach(var slice in slices)if(slice.Length!=0||slice.StartVisualColumn!=slice.EndVisualColumn){empty=false;break;}
+        bool empty=!wholeRows&&new BoxState(rows,false).ZeroWidth;
         zeroWidth=empty;
-        double leftX=empty?RectangleLeftX(area,area.Selection as RectangleSelection):Double.NaN;
         DocumentLine lastIndentedLine=null;
-        for(int i=0;i<slices.Count;i++){
-            var slice=slices[i];var line=document.GetLineByOffset(slice.StartOffset);
+        for(int i=0;i<rows.Count;i++){
+            var row=rows[i];var line=document.GetLineByOffset(row.Left.Offset);
             if(!empty){
-                if(i==slices.Count-1&&slice.EndOffset==line.Offset)break;
-                if(line==lastIndentedLine)continue;
+                if(wholeRows&&i==rows.Count-1&&row.Right.Offset==line.Offset)break;
+                if(line==lastIndentedLine){if(touched.Contains(i-1))touched.Add(i);continue;}
                 lastIndentedLine=line;
             }
-            int at=empty?slice.StartOffset:line.Offset;
-            int pad=empty?RectangleVirtualPad(area,slice,leftX):0;
+            int at=empty?row.Left.Offset:line.Offset;
+            int pad=empty?row.Left.Pad:0;
             if(!shift){
                 if(!area.ReadOnlySectionProvider.CanInsert(at))continue;
-                string indent=empty?new string(' ',pad)+options.GetIndentationString(IndentColumn(area,slice,line,pad)+1):options.IndentationString;
-                edits.Add(new SourceEdit(at,0,indent));
+                string indent=empty?new string(' ',pad)+options.GetIndentationString(IndentColumn(area,row.Left)+1):options.IndentationString;
+                edits.Add(new SourceEdit(at,0,indent));touched.Add(i);
             }else{
                 ISegment indent;
                 if(empty){
                     if(pad>0)continue;
-                    int floor=i>0?Math.Max(line.Offset,slices[i-1].StartOffset):line.Offset;
+                    int floor=i>0?Math.Max(line.Offset,rows[i-1].Left.Offset):line.Offset;
                     int start=at;
                     while(start>floor&&at-start<options.IndentationSize&&document.GetCharAt(start-1)==' ')start--;
                     if(start==at&&start>floor&&document.GetCharAt(start-1)=='\t')start--;
@@ -1189,19 +1109,16 @@ internal static class RectangleSelectionHelper {
                 }else indent=TextUtilities.GetSingleIndentationSegment(document,at,options.IndentationSize);
                 if(indent.Length==0)continue;
                 foreach(var writable in area.ReadOnlySectionProvider.GetDeletableSegments(indent)){
-                    if(writable.Length>0)edits.Add(new SourceEdit(writable.Offset,writable.Length,""));
+                    if(writable.Length>0){edits.Add(new SourceEdit(writable.Offset,writable.Length,""));touched.Add(i);}
                     break;
                 }
             }
         }
         return edits;
     }
-    static int IndentColumn(TextArea area,SelectionSegment slice,DocumentLine line,int pad){
-        var visual=area.TextView.GetOrConstructVisualLine(line);
-        int content=ContentVisualLength(visual);
-        if(pad>0)return content+pad;
-        int column=slice.StartVisualColumn;
-        return column>=0&&column<=content?column:visual.GetVisualColumn(slice.StartOffset-visual.FirstDocumentLine.Offset);
+    static int IndentColumn(TextArea area,BoxPlace place){
+        var visual=VisualOf(area.TextView,place.Offset);
+        return place.Pad>0?RowEnd(visual)+place.Pad:ColumnOf(visual,place.Offset);
     }
     internal static int MapTabCorner(List<SourceEdit> edits,int offset){
         int delta=0;
@@ -1212,270 +1129,383 @@ internal static class RectangleSelectionHelper {
         }
         return offset+delta;
     }
-    struct PostEditRow {
-        internal int Offset;
-        internal bool Edited,AtEnd;
-    }
-    internal static RectangleSelection BuildAnchoredRectangle(TextArea area,int startLine,int endLine,double startX,double endX,Dictionary<int,TextViewPosition> rowReferences){
-        bool reverse=startLine>endLine||startLine==endLine&&ReverseOf(rowReferences);
-        return BuildSlotRectangle(area,startLine,endLine,startX,endX,SlotsOf(rowReferences),reverse,null);
-    }
-    static int[] SlotRows(VisualLine visual,List<TextViewPosition> slots,List<int> indices){
-        var rows=new int[indices.Count];
-        for(int j=0;j<rows.Length;j++)rows[j]=SlotRow(visual,slots[indices[j]]);
-        return rows;
-    }
-    static RectangleSelection BuildSlotRectangle(TextArea area,int startLine,int endLine,double startX,double endX,List<TextViewPosition> slots,bool reverse,List<bool> exact){
-        var view=area.TextView;var document=area.Document;
-        int firstLine=Math.Min(startLine,endLine),lastLine=Math.Max(startLine,endLine);
-        double leftX=Math.Min(startX,endX),rightX=Math.Max(startX,endX);
-        bool zeroX=Math.Abs(rightX-leftX)<1e-6;
-        var byLine=new Dictionary<int,List<int>>();
-        for(int i=0;i<slots.Count;i++){
-            int number=slots[i].Line;
-            if(number<firstLine||number>lastLine)continue;
-            List<int> indices;
-            if(!byLine.TryGetValue(number,out indices))byLine[number]=indices=new List<int>();
-            indices.Add(i);
+    internal static bool ApplyTabEdit(SourceEditor editor,RectangleSelection box,bool shift,bool gate){
+        var area=editor.TextArea;var state=StateOf(area,box);bool zeroWidth;var touched=new HashSet<int>();
+        var edits=PlanTabEdits(area,state.Rows,shift,out zeroWidth,false,touched);
+        if(edits.Count==0){
+            if(shift&&zeroWidth)TakePads(area,state,Math.Min(area.Options.IndentationSize,SmallestPad(state.Rows)));
+            return true;
         }
-        int anchorRow=0;
-        List<int> anchorSlots;
-        if(byLine.TryGetValue(startLine,out anchorSlots)){
-            var anchorRows=SlotRows(view.GetOrConstructVisualLine(document.GetLineByNumber(startLine)),slots,anchorSlots);
-            anchorRow=anchorRows[0];
-            foreach(int candidate in anchorRows)anchorRow=reverse?Math.Max(anchorRow,candidate):Math.Min(anchorRow,candidate);
+        int next=0,delta=0;
+        Func<BoxPlace,bool,BoxPlace> shifted=delegate(BoxPlace place,bool filled){
+            for(;next<edits.Count&&edits[next].Offset+edits[next].Length<=place.Offset;next++)delta+=edits[next].Text.Length-edits[next].Length;
+            int at=next<edits.Count?Math.Min(edits[next].Offset,place.Offset):place.Offset;
+            return new BoxPlace(at+delta,filled?0:place.Pad,place.AtEnd);
+        };
+        var after=new List<BoxRow>(state.Rows.Count);int reference=-1;
+        for(int i=0;i<state.Rows.Count;i++){
+            var row=state.Rows[i];bool typed=zeroWidth&&touched.Contains(i),turned=row.Left.Same(row.End);
+            var left=shifted(row.Left,typed);var right=shifted(row.Right,typed);
+            after.Add(turned?new BoxRow(right,left):new BoxRow(left,right));
+            if(touched.Contains(i)&&(reference<0||!state.Reverse))reference=i;
         }
-        var lefts=new List<TextViewPosition>();var rights=new List<TextViewPosition>();
-        var exactLines=exact==null?null:new HashSet<int>();
-        for(int number=firstLine;number<=lastLine;number++){
-            var line=document.GetLineByNumber(number);
-            var visual=view.GetOrConstructVisualLine(line);
-            bool allowVirtual=ContentVisualLength(visual)>=visual.VisualLength;
-            int added=lefts.Count;
-            List<int> indices;
-            if(byLine.TryGetValue(number,out indices)){
-                var rows=SlotRows(visual,slots,indices);
-                var order=new List<int>(indices.Count);
-                for(int j=0;j<indices.Count;j++)order.Add(j);
-                order.Sort(delegate(int a,int b){int c=rows[a].CompareTo(rows[b]);return c!=0?c:a.CompareTo(b);});
-                foreach(int j in order){
-                    int index=indices[j];
-                    TextViewPosition left,right;
-                    if(exact!=null&&exact[index]){left=right=slots[index];exactLines.Add(number);}
-                    else{
-                        var row=visual.TextLines[Math.Min(rows[j],visual.TextLines.Count-1)];
-                        left=PositionOnRow(view,line,visual,row,leftX,allowVirtual);
-                        right=zeroX?left:PositionOnRow(view,line,visual,row,rightX,allowVirtual);
-                    }
-                    if(lefts.Count>added){
-                        var previous=lefts[lefts.Count-1];
-                        if(previous.VisualColumn==left.VisualColumn&&document.GetOffset(previous.Location)==document.GetOffset(left.Location))continue;
-                    }
-                    lefts.Add(left);rights.Add(right);
-                }
-            }
-            if(lefts.Count==added){
-                var row=visual.TextLines[Math.Min(anchorRow,visual.TextLines.Count-1)];
-                var left=PositionOnRow(view,line,visual,row,leftX,allowVirtual);
-                lefts.Add(left);rights.Add(zeroX?left:PositionOnRow(view,line,visual,row,rightX,allowVirtual));
-            }
-        }
-        return FinishRectangle(area,lefts,rights,startX,endX,reverse,exactLines);
+        var view=area.TextView;double start=PlaceX(view,state.Rows[reference].Start),end=PlaceX(view,state.Rows[reference].End);
+        return ApplyEdits(editor,edits,delegate{
+            PlaceBox(area,new BoxState(shift?FollowPads(view,after,touched,start,PlaceX(view,after[reference].Start),end,PlaceX(view,after[reference].End)):after,state.Reverse));
+        },gate);
     }
-    static RectangleSelection FinishRectangle(TextArea area,List<TextViewPosition> leftPositions,List<TextViewPosition> rightPositions,double startX,double endX,bool reverse,HashSet<int> exactLines){
-        var document=area.Document;int count=leftPositions.Count;
-        int startIndex=reverse?count-1:0,endIndex=reverse?0:count-1;
-        var startCorner=startX<=endX?leftPositions[startIndex]:rightPositions[startIndex];
-        var endCorner=startX<=endX?rightPositions[endIndex]:leftPositions[endIndex];
-        var built=new RectangleSelection(area,startCorner,endCorner);
+    static int SmallestPad(List<BoxRow> rows){
+        int pad=Int32.MaxValue;
+        foreach(var row in rows)pad=Math.Min(pad,row.Start.Pad);
+        return pad;
+    }
+    static void TakePads(TextArea area,BoxState state,int cells){
+        if(cells<=0||state.Rows.TrueForAll(delegate(BoxRow row){return row.Start.Pad==0;}))return;
+        PlaceBox(area,new BoxState(state.Rows.ConvertAll(delegate(BoxRow row){
+            var place=new BoxPlace(row.Start.Offset,Math.Max(0,row.Start.Pad-cells),row.Start.AtEnd);
+            return new BoxRow(place,place);
+        }),state.Reverse));
+        MarkdownLivePreview.Session.SafeBringCaretToView(area);
+    }
+    static int Cells(TextView view,double width){return (int)Math.Round(width/view.WideSpaceWidth,MidpointRounding.AwayFromZero);}
+    static BoxPlace FollowPad(TextView view,BoxPlace place,double from,double to){
+        if(place.Pad==0||!(view.WideSpaceWidth>0))return place;
+        double end=PlaceX(view,new BoxPlace(place.Offset,0,place.AtEnd));
+        return new BoxPlace(place.Offset,Math.Max(0,place.Pad+Cells(view,to-end)-Cells(view,from-end)),place.AtEnd);
+    }
+    static List<BoxRow> FollowPads(TextView view,List<BoxRow> rows,HashSet<int> touched,double startFrom,double startTo,double endFrom,double endTo){
+        var followed=new List<BoxRow>(rows.Count);
+        for(int i=0;i<rows.Count;i++)
+            followed.Add(touched.Contains(i)?rows[i]:new BoxRow(FollowPad(view,rows[i].Start,startFrom,startTo),FollowPad(view,rows[i].End,endFrom,endTo)));
+        return followed;
+    }
+    static System.Reflection.FieldInfo BoxField(string name){
+        return typeof(RectangleSelection).GetField(name,System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic);
+    }
+    static readonly System.Reflection.FieldInfo boxEndLine=BoxField("endLine"),boxEnd=BoxField("end"),boxStartX=BoxField("startXPos"),boxEndX=BoxField("endXPos"),
+        boxTopLeft=BoxField("topLeftOffset"),boxBottomRight=BoxField("bottomRightOffset");
+    static RectangleSelection FinishRectangle(TextArea area,BoxState state){
+        var view=area.TextView;var start=PositionOf(view,state.StartCorner);var end=PositionOf(view,state.EndCorner);
+        var built=new RectangleSelection(area,start,start);
         var slices=(IList<SelectionSegment>)built.Segments;
-        if(slices.Count!=count)slices.Clear();
-        for(int i=0;i<count;i++){
-            int startOffset=document.GetOffset(leftPositions[i].Location),startCol=leftPositions[i].VisualColumn;
-            int endOffset=document.GetOffset(rightPositions[i].Location),endCol=rightPositions[i].VisualColumn;
-            if(i==slices.Count)slices.Add(new SelectionSegment(startOffset,startCol,endOffset,endCol));
-            else{
-                var slice=slices[i];
-                if(slice.StartOffset!=startOffset||slice.EndOffset!=endOffset||slice.StartVisualColumn!=startCol||slice.EndVisualColumn!=endCol)
-                    slices[i]=new SelectionSegment(startOffset,startCol,endOffset,endCol);
-            }
+        slices.Clear();
+        foreach(var row in state.Rows){
+            var visual=VisualOf(view,row.Left.Offset);
+            slices.Add(new SelectionSegment(row.Left.Offset,DrawnColumn(visual,row.Left),row.Right.Offset,DrawnColumn(visual,row.Right)));
         }
-        const System.Reflection.BindingFlags flags=System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic;
-        var type=typeof(RectangleSelection);
-        if(slices.Count>0){
-            type.GetField("topLeftOffset",flags).SetValue(built,slices[0].StartOffset);
-            type.GetField("bottomRightOffset",flags).SetValue(built,slices[slices.Count-1].EndOffset);
-        }
-        type.GetField("startXPos",flags).SetValue(built,startX);
-        type.GetField("endXPos",flags).SetValue(built,endX);
-        boxAnchors.Add(built,new BoxAnchor(startX,endX,new RowReferences(new List<TextViewPosition>(leftPositions),reverse),exactLines));
+        boxEndLine.SetValue(built,end.Line);
+        boxEnd.SetValue(built,end);
+        boxTopLeft.SetValue(built,slices[0].StartOffset);
+        boxBottomRight.SetValue(built,slices[slices.Count-1].EndOffset);
+        if(!Double.IsNaN(state.StartX))boxStartX.SetValue(built,state.StartX);
+        boxEndX.SetValue(built,Double.IsNaN(state.StartX)?boxEndX.GetValue(new RectangleSelection(area,end,end)):state.EndX);
+        boxAnchors.Add(built,state);
         return built;
     }
-    static TextViewPosition ExactPosition(TextArea area,int offset,bool atEnd){
-        var location=area.Document.GetLocation(offset);
-        var visual=area.TextView.GetOrConstructVisualLine(area.Document.GetLineByNumber(location.Line));
-        return new TextViewPosition(location,visual.GetVisualColumn(offset-visual.FirstDocumentLine.Offset)){IsAtEndOfLine=atEnd};
+    static bool Shows(TextArea area,RectangleSelection placed,BoxState state){
+        var current=area.Selection as RectangleSelection;BoxState shown;
+        if(current==null||!placed.Equals(current)||!boxAnchors.TryGetValue(current,out shown)||shown.Rows.Count!=state.Rows.Count)return false;
+        var drawn=(IList<SelectionSegment>)current.Segments;var wanted=(IList<SelectionSegment>)placed.Segments;
+        for(int i=0;i<state.Rows.Count;i++)
+            if(!shown.Rows[i].Same(state.Rows[i])||drawn[i].StartVisualColumn!=wanted[i].StartVisualColumn||drawn[i].EndVisualColumn!=wanted[i].EndVisualColumn)return false;
+        return true;
     }
-    static RectangleSelection BuildZeroWidthRectangle(TextArea area,List<PostEditRow> rows,bool reverse,double fallbackX){
-        var view=area.TextView;var document=area.Document;
-        var slots=new List<TextViewPosition>();var exact=new List<bool>();
-        double targetX=Double.PositiveInfinity;
-        int firstLine=0,lastLine=0;
-        for(int i=0;i<rows.Count;i++){
-            var post=rows[i];
-            var position=post.Edited?ExactPosition(area,post.Offset,post.AtEnd):new TextViewPosition(document.GetLocation(post.Offset)){IsAtEndOfLine=post.AtEnd};
-            slots.Add(position);exact.Add(post.Edited);
-            if(i==0)firstLine=position.Line;
-            lastLine=position.Line;
-            if(post.Edited)targetX=Math.Min(targetX,CornerX(view,position));
+    static void PlaceBox(TextArea area,BoxState state){
+        var placed=FinishRectangle(area,state);
+        if(!Shows(area,placed,state)){
+            if(placed.Equals(area.Selection))area.ClearSelection();
+            area.Selection=placed;
         }
-        if(Double.IsInfinity(targetX))targetX=Double.IsNaN(fallbackX)?0:fallbackX;
-        return BuildSlotRectangle(area,reverse?lastLine:firstLine,reverse?firstLine:lastLine,targetX,targetX,slots,reverse,exact);
+        area.Caret.Position=PositionOf(area.TextView,state.EndCorner);
+        if(!Double.IsNaN(state.EndX))area.Caret.DesiredXPos=state.EndX;
     }
-    internal static RectangleSelection BuildZeroWidthAfterTab(TextArea area,List<SourceEdit> edits,List<SelectionSegment> slices,Dictionary<int,TextViewPosition> before,int startLine,int endLine,double fallbackX){
-        var document=area.Document;
-        bool aligned=AlignedSlots(before,slices.Count);
-        var prior=aligned?((RowReferences)before).Slots:null;
-        var rows=new List<PostEditRow>();
-        int e=0,previous=-1;
-        for(int i=0;i<slices.Count;i++){
-            int offset=slices[i].StartOffset;bool edited=false;
-            for(;e<edits.Count&&edits[e].Offset+edits[e].Length<=offset;e++)if(edits[e].Offset+edits[e].Length>previous)edited=true;
-            int mapped=Math.Max(0,Math.Min(document.TextLength,MapTabCorner(edits,offset)));
-            TextViewPosition old;
-            bool atEnd=aligned?prior[i].IsAtEndOfLine:before!=null&&before.TryGetValue(document.GetLineByOffset(mapped).LineNumber,out old)&&old.IsAtEndOfLine;
-            rows.Add(new PostEditRow{Offset=mapped,Edited=edited,AtEnd=atEnd});
-            previous=offset;
+    static BoxRow MeasureRow(TextView view,VisualLine visual,int index,double startX,double endX){
+        var row=visual.TextLines[Math.Min(index,visual.TextLines.Count-1)];
+        var start=PlaceOnRow(view,visual,row,startX);
+        return new BoxRow(start,startX==endX?start:PlaceOnRow(view,visual,row,endX));
+    }
+    static BoxPlace OnRowOf(TextView view,BoxPlace row,double x){
+        var visual=VisualOf(view,row.Offset);
+        return PlaceOnRow(view,visual,visual.TextLines[RowIndex(visual,row)],x);
+    }
+    static BoxPlace StartOn(TextView view,BoxState anchor,BoxPlace place){
+        var visual=VisualOf(view,place.Offset);var line=visual.FirstDocumentLine;int index=RowIndex(visual,place);
+        foreach(var row in anchor.Rows)
+            if(row.Start.Offset>=line.Offset&&row.Start.Offset<=line.EndOffset&&RowIndex(visual,row.Start)==index)return row.Start;
+        return PlaceOnRow(view,visual,visual.TextLines[index],anchor.StartX);
+    }
+    static BoxState Extended(TextView view,BoxState anchor,BoxPlace end,double endX,bool collapsed,List<VisualLine> drawn=null){
+        var start=anchor.StartCorner;bool reverse=CompareRows(view,end,start)<0;
+        var top=reverse?end:start;var bottom=reverse?start:end;
+        var topVisual=VisualOf(view,top.Offset);var bottomVisual=VisualOf(view,bottom.Offset);
+        var firstLine=topVisual.FirstDocumentLine;var lastLine=bottomVisual.FirstDocumentLine;
+        int topRow=RowIndex(topVisual,top),bottomRow=RowIndex(bottomVisual,bottom),startRow=reverse?bottomRow:topRow;
+        var rows=new List<BoxRow>();int next=0;
+        for(var line=firstLine;line!=null&&line.LineNumber<=lastLine.LineNumber;){
+            var visual=view.GetOrConstructVisualLine(line);
+            if(drawn!=null)drawn.Add(visual);
+            bool first=line==firstLine,last=line==lastLine;
+            int from=first?topRow:0,to=last?bottomRow:visual.TextLines.Count-1;
+            var starts=new SortedDictionary<int,BoxPlace>();
+            for(;next<anchor.Rows.Count&&anchor.Rows[next].Start.Offset<=visual.LastDocumentLine.EndOffset;next++){
+                var place=anchor.Rows[next].Start;
+                int index=place.Offset<line.Offset||place.Offset>line.EndOffset?-1:RowIndex(visual,place);
+                if(index>=from&&index<=to)starts[index]=place;
+            }
+            if(first!=last)from=to=first?from:to;
+            else if(!first){from=Math.Min(startRow,visual.TextLines.Count-1);to=starts.Count==0?from:from-1;}
+            for(int i=from;i<=to;i++)if(!starts.ContainsKey(i))starts[i]=PlaceOnRow(view,visual,visual.TextLines[i],anchor.StartX);
+            foreach(var row in starts){
+                bool corner=(reverse?first:last)&&row.Key==(reverse?topRow:bottomRow);
+                rows.Add(new BoxRow(row.Value,collapsed?row.Value:corner?end:PlaceOnRow(view,visual,visual.TextLines[row.Key],endX)));
+            }
+            line=visual.LastDocumentLine.NextLine;
         }
-        return BuildZeroWidthRectangle(area,rows,startLine>endLine||startLine==endLine&&ReverseOf(before),fallbackX);
+        return new BoxState(rows,reverse,anchor.StartX,collapsed?anchor.StartX:endX,view.WideSpaceWidth);
     }
-    static List<TextViewPosition> WalkSlots(TextArea area,RectangleSelection box,Dictionary<int,TextViewPosition> rowReferences,TextViewPosition caret,out bool reverse){
-        var prior=SlotsOf(rowReferences);
-        bool priorReverse=ReverseOf(rowReferences);
-        int startLine=box.StartPosition.Line,index=-1;
-        for(int i=0;i<prior.Count;i++)if(prior[i].Line==startLine&&(index<0||priorReverse))index=i;
-        var start=index<0?box.StartPosition:prior[index];
-        int direction=CompareSlots(area,caret,start);
-        reverse=direction<0;
-        var slots=new List<TextViewPosition>();
-        if(direction==0){slots.Add(start);return slots;}
-        slots.Add(direction>0?start:caret);
-        foreach(var slot in prior)
-            if(CompareSlots(area,slot,start)*direction>0&&CompareSlots(area,slot,caret)*direction<0)slots.Add(slot);
-        slots.Add(direction>0?caret:start);
-        return slots;
+    static void ExtendBox(TextArea area,BoxState anchor,BoxPlace end,double endX,bool collapsed){
+        var view=area.TextView;var drawn=new List<VisualLine>();
+        PlaceBox(area,Extended(view,anchor,end,endX,collapsed,drawn));
+        if(MarksChanged(view,drawn))PlaceBox(area,Extended(view,anchor,end,endX,collapsed));
     }
-    internal static void NormalizeBoxAfterCommand(TextArea area,double preservedStartX,double preservedEndX,bool vertical,bool hadExplicitAnchor,Dictionary<int,TextViewPosition> rowReferences){
-        var box=area.Selection as RectangleSelection;
-        if(box==null||Double.IsNaN(preservedStartX))return;
+    static bool Plain(VisualLine visual){
+        foreach(var element in visual.Elements)
+            if(element.GetType().Assembly==typeof(SourceEditor).Assembly&&!(element is MarkdownLivePreview.StrutElement||element is MarkdownLivePreview.FillElement))return false;
+        return true;
+    }
+    static bool MarksChanged(TextView view,List<VisualLine> drawn){
+        var editor=view.GetService(typeof(TextEditor)) as SourceEditor;
+        var session=editor==null?null:editor.RectangleEditSession;
+        if(session==null)return false;
+        foreach(var old in drawn){
+            var line=old.FirstDocumentLine;var next=old.LastDocumentLine.NextLine;
+            if(next!=null&&Folded(view,next)||line!=old.LastDocumentLine&&!Folded(view,line.NextLine))return true;
+            var strut=old.Elements[0] as MarkdownLivePreview.StrutElement;
+            bool raw=session.Raw(line),corner=old==drawn[0]||old==drawn[drawn.Count-1];
+            if(strut!=null&&strut.Raw==raw&&(raw||!corner))continue;
+            if(!Plain(old)||!raw&&!Plain(view.GetOrConstructVisualLine(line)))return true;
+        }
+        return false;
+    }
+    static bool Folded(TextView view,DocumentLine line){
+        double middle=view.GetVisualTopByDocumentLine(line.LineNumber)+view.DefaultLineHeight/2;
+        return view.GetDocumentLineByVisualTop(middle)!=line&&view.GetOrConstructVisualLine(line).FirstDocumentLine!=line;
+    }
+    static int CompareRows(TextView view,BoxPlace a,BoxPlace b){
+        var line=view.Document.GetLineByOffset(a.Offset);
+        if(line!=view.Document.GetLineByOffset(b.Offset))return a.Offset.CompareTo(b.Offset);
+        var visual=view.GetOrConstructVisualLine(line);
+        return visual.TextLines.Count<2?0:RowIndex(visual,a).CompareTo(RowIndex(visual,b));
+    }
+    static BoxState WithNavigation(TextArea area,BoxState state){
         var view=area.TextView;
-        bool walkReverse;
-        var slots=WalkSlots(area,box,rowReferences,area.Caret.Position,out walkReverse);
-        bool reverse=box.StartPosition.Line!=box.EndPosition.Line?box.StartPosition.Line>box.EndPosition.Line:walkReverse;
-        bool snapped=IsFillerSnapped(view,box.StartPosition)||IsFillerSnapped(view,box.EndPosition);
-        if(!snapped&&!(vertical&&hadExplicitAnchor)&&!HasWrappedRowReference(area,new RowReferences(slots,reverse)))return;
-        double endX=vertical?preservedEndX:(IsFillerSnapped(view,box.EndPosition)?preservedStartX:CornerX(view,box.EndPosition));
-        if(Double.IsNaN(endX))endX=preservedStartX;
-        var rebuilt=BuildSlotRectangle(area,box.StartPosition.Line,box.EndPosition.Line,preservedStartX,endX,slots,reverse,null);
-        AssignBox(area,rebuilt);
-        area.Caret.Position=rebuilt.EndPosition;
-        area.Caret.DesiredXPos=endX;
+        if(!Double.IsNaN(state.StartX)&&state.CellWidth==view.WideSpaceWidth)return state;
+        double endX=PlaceX(view,state.EndCorner);
+        double startX=state.ZeroWidth?endX:PlaceX(view,state.StartCorner);
+        return new BoxState(state.Rows,state.Reverse,startX,endX,view.WideSpaceWidth);
     }
-    internal static bool TryHitPointerPosition(TextArea area,double x,double y,out TextViewPosition position){
-        position=new TextViewPosition();
+    static BoxState PointState(TextView view,BoxPlace place,double x){
+        return new BoxState(new List<BoxRow>{new BoxRow(place,place)},false,x,x,view.WideSpaceWidth);
+    }
+    static BoxState PointState(TextView view,TextViewPosition position){
+        var place=PlaceOf(view,position);
+        return PointState(view,place,PlaceX(view,place));
+    }
+    internal static BoxState BeforeCommand(TextArea area){
+        if(area.Document==null)return null;
+        var view=area.TextView;var selection=area.Selection;var box=selection as RectangleSelection;
+        try{
+            if(box!=null)return WithNavigation(area,StateOf(area,box));
+            var caret=PointState(view,area.Caret.Position);
+            if(selection.IsEmpty)return caret;
+            var anchor=PointState(view,selection.StartPosition);
+            return Extended(view,anchor,caret.EndCorner,caret.EndX,anchor.StartX==caret.EndX);
+        }catch(InvalidOperationException){return null;}
+    }
+    internal static bool StepBox(TextArea area,bool up){
+        var before=BeforeCommand(area);
+        if(before==null)return false;
+        var view=area.TextView;var rows=new List<BoxRow>(before.Rows);bool reverse=before.Reverse;double height=before.Height;
+        if(rows.Count>1&&up!=reverse){
+            rows.RemoveAt(reverse?0:rows.Count-1);
+            var shrunk=new BoxState(rows,reverse);
+            area.Caret.Position=PositionOf(view,shrunk.EndCorner);
+        }else{
+            var edge=rows[up?0:rows.Count-1].Left;
+            var visual=VisualOf(view,edge.Offset);
+            int index=RowIndex(visual,edge)+(up?-1:1);
+            bool crossed=index<0||index>=visual.TextLines.Count;
+            var line=!crossed?visual.FirstDocumentLine:up?visual.FirstDocumentLine.PreviousLine:visual.LastDocumentLine.NextLine;
+            if(line!=null){
+                if(crossed){visual=view.GetOrConstructVisualLine(line);line=visual.FirstDocumentLine;index=up?visual.TextLines.Count-1:0;}
+                area.Caret.Position=PositionOf(view,PlaceOnRow(view,visual,visual.TextLines[index],before.EndX));
+                visual=view.GetOrConstructVisualLine(line);
+                if(crossed&&up)index=visual.TextLines.Count-1;
+                if(view.DocumentHeight!=height){
+                    height=view.DocumentHeight;
+                    rows.RemoveAll(delegate(BoxRow row){return Folded(view,view.Document.GetLineByOffset(row.Left.Offset));});
+                }
+                rows.Insert(up?0:rows.Count,MeasureRow(view,visual,index,before.StartX,before.EndX));
+                reverse=up;
+            }
+        }
+        PlaceBox(area,new BoxState(rows,reverse,before.StartX,before.EndX,view.WideSpaceWidth,height));
+        MarkdownLivePreview.Session.SafeBringCaretToView(area);
+        return true;
+    }
+    static readonly Type caretMovement=typeof(TextArea).Assembly.GetType("ICSharpCode.AvalonEdit.Editing.CaretMovementType");
+    static readonly System.Reflection.MethodInfo nativeCaretStep=typeof(TextArea).Assembly.GetType("ICSharpCode.AvalonEdit.Editing.CaretNavigationCommandHandler")
+        .GetMethod("GetNewCaretPosition",System.Reflection.BindingFlags.Static|System.Reflection.BindingFlags.NonPublic);
+    static BoxPlace NextPlace(TextArea area,BoxPlace place,System.Windows.Input.ICommand command){
+        var view=area.TextView;var visual=VisualOf(view,place.Offset);var line=visual.FirstDocumentLine;
+        int start,end,column=ColumnOf(visual,place.Offset);
+        RowSpan(visual,visual.TextLines[RowIndex(visual,place)],out start,out end);
+        bool home=command==RectangleSelection.BoxSelectToLineStart,lineEnd=command==RectangleSelection.BoxSelectToLineEnd;
+        bool word=command==RectangleSelection.BoxSelectLeftByWord||command==RectangleSelection.BoxSelectRightByWord,step=!home&&!lineEnd;
+        bool left=(command==RectangleSelection.BoxSelectLeftByCharacter||command==RectangleSelection.BoxSelectLeftByWord)!=(area.FlowDirection==FlowDirection.RightToLeft);
+        bool ended=place.Offset>=line.EndOffset;
+        if(step&&(word?left&&place.Pad>0:place.Pad>0||ended&&!left))return new BoxPlace(place.Offset,word?0:place.Pad+(left?-1:1),place.AtEnd);
+        if(home&&place.Pad==0&&start>0&&column==start)return place;
+        object movement=Enum.Parse(caretMovement,home?"LineStart":lineEnd?"LineEnd":(word?"Word":"Char")+(left?"Left":"Right"));
+        bool past=place.Pad>0||ended&&word&&!left;
+        var to=new TextViewPosition(view.Document.GetLocation(place.Offset),past?visual.VisualLength+place.Pad:column){IsAtEndOfLine=place.AtEnd};
+        TextViewPosition from;int offset;
+        do{
+            from=to;
+            to=(TextViewPosition)nativeCaretStep.Invoke(null,new object[]{view,from,movement,true,Double.NaN});
+            offset=to.Line<1?0:view.Document.GetOffset(to.Location);
+        }while(step&&offset==place.Offset&&to.VisualColumn>=0&&to.VisualColumn!=from.VisualColumn);
+        var landed=VisualOf(view,offset);
+        offset=Math.Min(offset,landed.FirstDocumentLine.EndOffset);
+        if(step&&(offset==place.Offset||!word&&landed.FirstDocumentLine!=line))return place;
+        if(home&&(offset>place.Offset||place.Pad>0)&&offset==line.EndOffset)offset=line.Offset;
+        bool kept=step&&place.AtEnd&&landed.FirstDocumentLine==line&&
+            (left?column!=end:RowIndex(landed,new BoxPlace(offset,0,true))==RowIndex(landed,new BoxPlace(offset,0,false)));
+        return new BoxPlace(offset,0,lineEnd||kept);
+    }
+    internal static bool StepAcross(TextArea area,System.Windows.Input.ICommand command){
+        var before=BeforeCommand(area);
+        if(before==null)return false;
+        var view=area.TextView;
+        area.Caret.Position=PositionOf(view,before.EndCorner);
+        var end=NextPlace(area,before.EndCorner,command);
+        area.Caret.Position=PositionOf(view,end);
+        ExtendBox(area,before,end,PlaceX(view,end),ComparePlaces(StartOn(view,before,end),end)==0);
+        MarkdownLivePreview.Session.SafeBringCaretToView(area);
+        return true;
+    }
+    static bool TryHit(TextArea area,double x,double y,out BoxPlace place){
+        place=new BoxPlace();
         if(Double.IsNaN(x)||Double.IsNaN(y))return false;
         var view=area.TextView;
         var visual=view.GetVisualLineFromVisualTop(y);
+        if(visual==null&&view.VisualLines.Count>0){
+            var last=view.VisualLines[view.VisualLines.Count-1];
+            if(last.LastDocumentLine.NextLine==null&&y>=last.VisualTop)visual=last;
+        }
         if(visual==null)return false;
-        var row=visual.GetTextLineByVisualYPosition(y);
-        var line=visual.FirstDocumentLine;
-        position=PositionOnRow(view,line,visual,row,x);
-        int physical=Math.Min(position.VisualColumn,ContentVisualLength(visual));
-        var owner=area.Document.GetLineByOffset(line.Offset+visual.GetRelativeOffset(physical));
-        if(owner!=line)position=PositionOnRow(view,owner,visual,row,x);
+        place=PlaceOnRow(view,visual,visual.GetTextLineByVisualYPosition(y),x);
+        return true;
+    }
+    internal static BoxState DragAnchor(TextArea area){
+        if(area.Selection.IsEmpty||area.Selection is RectangleSelection)return BeforeCommand(area);
+        try{return PointState(area.TextView,area.Selection.StartPosition);}
+        catch(InvalidOperationException){return null;}
+    }
+    internal static BoxState DragAnchor(TextArea area,double x,double y){
+        BoxPlace place;
+        return TryHit(area,x,y,out place)?PointState(area.TextView,place,x):null;
+    }
+    internal static void DragBox(TextArea area,BoxState anchor,double x,double y){
+        var box=area.Selection as RectangleSelection;
+        if(box==null||Double.IsNaN(x))return;
+        var view=area.TextView;anchor=Settled(view,anchor);var start=anchor.StartCorner;BoxPlace end;
+        if(!TryHit(area,x,y,out end))end=OnRowOf(view,PlaceOf(view,box.EndPosition),x);
+        bool straight=ComparePlaces(OnRowOf(view,start,anchor.StartX),OnRowOf(view,start,x))==0&&
+            ComparePlaces(OnRowOf(view,end,anchor.StartX),OnRowOf(view,end,x))==0;
+        ExtendBox(area,anchor,end,x,straight);
+    }
+    internal static BoxState AnchorAfter(TextDocument document,BoxState anchor,DocumentChangeEventArgs change){
+        var line=document.GetLineByOffset(change.Offset);var corner=anchor.StartCorner;
+        bool follows=Double.IsNaN(anchor.StartX)||corner.Pad==0&&corner.Offset==change.Offset;
+        return new BoxState(anchor.Rows.ConvertAll(delegate(BoxRow row){
+            var place=row.Start;bool remeasure=place.Offset>=line.Offset&&place.Offset<=line.EndOffset&&!(follows&&place.Same(corner));
+            place=new BoxPlace(change.GetNewOffset(place.Offset,AnchorMovementType.AfterInsertion),remeasure?-1:place.Pad,place.AtEnd);
+            return new BoxRow(place,place);
+        }),anchor.Reverse,follows?Double.NaN:anchor.StartX);
+    }
+    static BoxState Settled(TextView view,BoxState anchor){
+        double x=Double.IsNaN(anchor.StartX)?PlaceX(view,anchor.StartCorner):anchor.StartX;
+        if(x==anchor.StartX&&anchor.Rows.TrueForAll(delegate(BoxRow row){return row.Start.Pad>=0;}))return anchor;
+        return new BoxState(anchor.Rows.ConvertAll(delegate(BoxRow row){
+            var place=row.Start.Pad<0?OnRowOf(view,row.Start,x):row.Start;
+            return new BoxRow(place,place);
+        }),anchor.Reverse,x);
+    }
+#if PROBES
+    internal static string PadToSlice(TextArea area,SelectionSegment slice,string text){
+        return new string(' ',RowOf(area.TextView,slice,false).Left.Pad)+text;
+    }
+    internal static RectangleSelection BuildAnchoredRectangle(TextArea area,int startLine,int endLine,double startX,double endX,Dictionary<int,TextViewPosition> rowReferences){
+        var view=area.TextView;var places=new SortedDictionary<int,BoxPlace>();
+        if(rowReferences!=null)foreach(var row in rowReferences.Values)places[row.Line]=PlaceOf(view,row);
+        foreach(int line in new[]{startLine,endLine})if(!places.ContainsKey(line))places[line]=new BoxPlace(area.Document.GetLineByNumber(line).Offset,0,false);
+        var rows=new List<BoxRow>();
+        foreach(var pair in places)if(pair.Key>=Math.Min(startLine,endLine)&&pair.Key<=Math.Max(startLine,endLine)){
+            var start=OnRowOf(view,pair.Value,startX);rows.Add(new BoxRow(start,start));
+        }
+        var anchor=new BoxState(rows,startLine>endLine,startX,startX,view.WideSpaceWidth);
+        return FinishRectangle(area,Extended(view,anchor,OnRowOf(view,places[endLine],endX),endX,startX==endX));
+    }
+    sealed class AnchorRows:Dictionary<int,TextViewPosition>{
+        internal readonly BoxState State;
+        internal AnchorRows(BoxState state){State=state;}
+    }
+    internal static bool TryHitPointerPosition(TextArea area,double x,double y,out TextViewPosition position){
+        BoxPlace place;position=new TextViewPosition();
+        if(!TryHit(area,x,y,out place))return false;
+        position=PositionOf(area.TextView,place);
         return true;
     }
     internal static bool TryGetStartAnchor(TextArea area,RectangleSelection box,out double startX,out Dictionary<int,TextViewPosition> rows){
-        startX=Double.NaN;rows=null;
-        if(box==null)return false;
-        double endX;bool explicitAnchor;
-        if(!TryGetBoxAnchors(area,box,out startX,out endX,out explicitAnchor)){
-            try{startX=CornerX(area.TextView,box.StartPosition);}catch(InvalidOperationException){return false;}
-        }
-        rows=CaptureRowReferences(area,box);
-        return !Double.IsNaN(startX);
+        var state=WithNavigation(area,StateOf(area,box));
+        startX=state.StartX;rows=new AnchorRows(state);
+        return true;
     }
-    static TextViewPosition RowStart(TextArea area,VisualLine visual,int index){
-        int column=visual.GetTextLineVisualStartColumn(visual.TextLines[index]);
-        return new TextViewPosition(area.Document.GetLocation(visual.FirstDocumentLine.Offset+visual.GetRelativeOffset(column)),column);
+    internal static void NormalizeBoxAfterMouse(TextArea area,double mouseStartX,double mouseEndX,double mouseEndY,Dictionary<int,TextViewPosition> rowReferences,int anchorStartLine){
+        var carried=rowReferences as AnchorRows;var view=area.TextView;
+        DragBox(area,carried!=null?carried.State:PointState(view,OnRowOf(view,PlaceOf(view,rowReferences[anchorStartLine]),mouseStartX),mouseStartX),mouseEndX,mouseEndY);
     }
-    static bool AddRowsBetween(TextArea area,TextViewPosition from,TextViewPosition to,List<TextViewPosition> slots){
-        var visual=area.TextView.GetOrConstructVisualLine(area.Document.GetLineByNumber(from.Line));
-        int a=SlotRow(visual,from),b=SlotRow(visual,to);
-        for(int r=Math.Min(a,b);r<=Math.Max(a,b);r++)slots.Add(r==a?from:r==b?to:RowStart(area,visual,r));
-        return b<a;
-    }
-    internal static void NormalizeBoxAfterMouse(TextArea area,double mouseStartX,double mouseEndX,double mouseEndY,Dictionary<int,TextViewPosition> rowReferences,int anchorStartLine=0){
-        var box=area.Selection as RectangleSelection;
-        if(box==null||Double.IsNaN(mouseStartX)||Double.IsNaN(mouseEndX))return;
-        var view=area.TextView;
-        var prior=SlotsOf(rowReferences);
-        bool reverse=ReverseOf(rowReferences);
-        int startLine=anchorStartLine>0&&anchorStartLine<=area.Document.LineCount?anchorStartLine:box.StartPosition.Line;
-        int endLine=box.EndPosition.Line,index=-1;
-        for(int i=0;i<prior.Count;i++)if(prior[i].Line==startLine&&(index<0||reverse))index=i;
-        var slots=prior;
-        TextViewPosition hit;
-        if(TryHitPointerPosition(area,mouseEndX,mouseEndY,out hit)){
-            endLine=hit.Line;
-            slots=new List<TextViewPosition>();
-            if(hit.Line==startLine&&index>=0)reverse=AddRowsBetween(area,prior[index],hit,slots);
-            else{
-                reverse=startLine>hit.Line;
-                int low=Math.Min(startLine,hit.Line),high=Math.Max(startLine,hit.Line);
-                if(reverse)slots.Add(hit);else if(index>=0)slots.Add(prior[index]);
-                foreach(var slot in prior)if(slot.Line>low&&slot.Line<high)slots.Add(slot);
-                if(!reverse)slots.Add(hit);else if(index>=0)slots.Add(prior[index]);
-            }
-        }else if(startLine!=endLine)reverse=startLine>endLine;
-        if(startLine==box.StartPosition.Line&&!IsFillerSnapped(view,box.StartPosition)&&!IsFillerSnapped(view,box.EndPosition)&&!HasWrappedRowReference(area,new RowReferences(slots,reverse)))return;
-        var rebuilt=BuildSlotRectangle(area,startLine,endLine,mouseStartX,mouseEndX,slots,reverse,null);
-        AssignBox(area,rebuilt);
-        area.Caret.Position=rebuilt.EndPosition;
-        area.Caret.DesiredXPos=mouseEndX;
-    }
+#endif
     internal static bool ApplyTextEdit(SourceEditor editor,RectangleSelection box,string text,bool backward,bool word,bool selectionOnly=false,bool dryRun=false){
         var area=editor.TextArea;var document=area.Document;
+        var state=StateOf(area,box);
         var edits=new List<SourceEdit>();
         bool newline=text=="\r"||text=="\n"||text=="\r\n";
         string[] rows=newline?null:SplitRows(text);
         int index=0,delta=0;
-        var postRows=new List<PostEditRow>();
-        bool zeroWidth=box.Length==0;
-        double leftX=RectangleLeftX(area,box);
-        var references=CaptureRowReferences(area,box);
-        var sliceList=new List<SelectionSegment>(box.Segments);
-        bool aligned=AlignedSlots(references,sliceList.Count);
-        var slots=aligned?((RowReferences)references).Slots:null;
-        foreach(var slice in sliceList){
-            int at=slice.StartOffset,end=slice.EndOffset;
-            var row=document.GetLineByOffset(at);
-            string value=newline?(index==0?NewlineConverter.ForLine(document,row,NewlineConverter.DefaultNewline):string.Empty):
+        var after=new List<BoxRow>();
+        bool zeroWidth=state.ZeroWidth,follow=zeroWidth&&backward&&text.Length==0&&!selectionOnly;
+        var touched=new HashSet<int>();int reference=-1,landing=0;
+        foreach(var place in state.Rows){
+            int at=place.Left.Offset,end=place.Right.Offset;
+            int pad=at==end?place.Left.Pad:0;
+            var line=document.GetLineByOffset(at);
+            string value=newline?(index==0?NewlineConverter.ForLine(document,line,NewlineConverter.DefaultNewline):string.Empty):
                 rows.Length==1?rows[0]:index<rows.Length?rows[index]:string.Empty;
             if(at==end&&zeroWidth&&text.Length==0&&!selectionOnly){
-                if(RectangleVirtualPad(area,slice,leftX)==0){
-                    var visual=area.TextView.GetOrConstructVisualLine(row);
-                    int column=slice.StartVisualColumn>=0?slice.StartVisualColumn:visual.GetVisualColumn(at-visual.FirstDocumentLine.Offset);
-                    int next=visual.GetNextCaretPosition(column,backward?LogicalDirection.Backward:LogicalDirection.Forward,
+                if(pad==0){
+                    var visual=area.TextView.GetOrConstructVisualLine(line);
+                    int next=visual.GetNextCaretPosition(ColumnOf(visual,at),backward?LogicalDirection.Backward:LogicalDirection.Forward,
                         word?CaretPositioningMode.WordStart:CaretPositioningMode.Normal,false);
                     if(next>=0){
                         int step=visual.FirstDocumentLine.Offset+visual.GetRelativeOffset(next);
-                        if(step>=row.Offset&&step<=row.EndOffset){
+                        if(step>=line.Offset&&step<=line.EndOffset){
                             at=Math.Min(at,step);end=Math.Max(end,step);
                         }
                     }
                 }
-            }else if(at==end&&value.Length>0)value=PadToSlice(area,slice,value,leftX);
+            }else if(pad>0&&value.Length>0)value=new string(' ',pad)+value;
             if(at!=end){
                 bool writable=false;
                 foreach(var part in area.ReadOnlySectionProvider.GetDeletableSegments(new SelectionSegment(at,end)))
@@ -1483,25 +1513,33 @@ internal static class RectangleSelectionHelper {
                 if(!writable)return false;
             }else if(value.Length>0&&!area.ReadOnlySectionProvider.CanInsert(at))return false;
             bool edited=at!=end||value.Length>0;
-            if(edited)edits.Add(new SourceEdit(at,end-at,value));
-            TextViewPosition reference;
-            bool atEnd=aligned?slots[index].IsAtEndOfLine:references.TryGetValue(row.LineNumber,out reference)?reference.IsAtEndOfLine:
-                row.LineNumber==box.StartPosition.Line?box.StartPosition.IsAtEndOfLine:
-                row.LineNumber==box.EndPosition.Line&&box.EndPosition.IsAtEndOfLine;
-            postRows.Add(new PostEditRow{Offset=at+delta+value.Length,Edited=edited,AtEnd=atEnd});
+            if(edited){
+                edits.Add(new SourceEdit(at,end-at,value));touched.Add(index);
+                if(reference<0||!state.Reverse){reference=index;landing=at;}
+            }
+            var landed=new BoxPlace(at+delta+value.Length,edited?0:pad,place.Left.AtEnd);
+            after.Add(new BoxRow(landed,landed));
             index++;
             delta+=value.Length-(end-at);
         }
-        if(edits.Count==0)return true;
+        if(edits.Count==0){
+            if(dryRun)return true;
+            if(follow)TakePads(area,state,word?SmallestPad(state.Rows):1);
+            else if(!zeroWidth){PlaceBox(area,new BoxState(after,state.Reverse));MarkdownLivePreview.Session.SafeBringCaretToView(area);}
+            return true;
+        }
         if(dryRun)return EditsOrdered(edits)&&!JoinsNewline(document,edits)&&!(editor.RectangleEditSession!=null&&editor.RectangleEditSession.StructureGate(edits));
-        bool reverse=box.StartPosition.Line>box.EndPosition.Line||box.StartPosition.Line==box.EndPosition.Line&&ReverseOf(references);
         Action resume=text.Length>0?editor.ContinueRectangleIme(box):null;
+        var view=area.TextView;bool rowLeft=false;double from=0,to=0;
+        if(follow){
+            var origin=state.Rows[reference].Start;var target=new BoxPlace(landing,0,false);var visual=VisualOf(view,origin.Offset);
+            from=PlaceX(view,origin);to=PlaceX(view,target);rowLeft=RowIndex(visual,origin)!=RowIndex(visual,target);
+        }
         bool applied=ApplyEdits(editor,edits,delegate{
-            int first=postRows[0].Offset;
-            if(newline||rows.Length>1||first==postRows[postRows.Count-1].Offset){editor.Select(first,0);return;}
-            var nextBox=BuildZeroWidthRectangle(area,postRows,reverse,leftX);
-            AssignBox(area,nextBox);
-            area.Caret.Position=nextBox.EndPosition;
+            int first=after[0].Left.Offset;
+            if(newline||rows.Length>1||first==after[after.Count-1].Left.Offset){editor.Select(first,0);return;}
+            if(rowLeft)to=PlaceX(view,after[reference].Start);
+            PlaceBox(area,new BoxState(follow?FollowPads(view,after,touched,from,to,from,to):after,state.Reverse));
         },gate:editor.RectangleEditSession!=null);
         if(applied&&resume!=null)resume();
         return applied;

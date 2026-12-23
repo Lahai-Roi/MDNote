@@ -64,6 +64,11 @@ internal static class SavedStateProbe {
             Step("r9-save-consent");CaseR9SaveDestinationConsent(outRoot);
             Step("r9-save-folder-history");CaseR8SaveSnapshot(outRoot,true);
             Step("r9-save-image-stale");CaseR9SaveStaleImagePlan(outRoot);
+            Step("save-while-typing");CaseSaveWhileTyping(outRoot);
+            Step("save-while-typing-rewrites");CaseSaveWhileTypingRewrites(outRoot);
+            Step("save-while-typing-leave");CaseLeaveAsksAgainAfterLaterEdit(outRoot);
+            Step("recreated-file");CaseRecreatedFile(outRoot);
+            Step("reopen-recreated-file");CaseReopenRecreatedFile(outRoot);
             Step("r9-save-commit-cancel");CaseR9SaveCommitCancel(outRoot);
             Step("r15-close-scope");CaseR15CloseScope(outRoot,true);CaseR15CloseScope(outRoot,false);
             Step("r29-session-disabled");CaseR29SessionDisabled(outRoot);
@@ -2836,8 +2841,8 @@ internal static class SavedStateProbe {
                 return true;
             };
             bool wrote=window.Save(false);
-            Assert("r8.stale-save-is-reported-not-cancelled",!wrote&&overwritePrompts==1&&!window.LastSaveCancelled&&window.LastSaveReported&&window.statusNotice==window.LastSaveFailure&&window.statusNotice!=null,"saved="+wrote+" prompts="+overwritePrompts+" cancelled="+window.LastSaveCancelled);
-            Assert("r8.stale-save-keeps-both-versions",File.ReadAllText(file,utf8)=="external\n"&&window.source.Document.Text=="LATE LOCAL original\n"&&window.HasUnsavedChanges,"disk and editor must remain independent");
+            Assert("r8.stale-save-is-not-interrupted",overwritePrompts==1,"prompts="+overwritePrompts);
+            AssertCaptureSaved("r8.stale-save",window,wrote,file,"LOCAL original\n","LATE LOCAL original\n");
         }finally{MainWindow.ExternalChangeDialog=null;SafeClose(window);}
     }
 
@@ -3060,10 +3065,10 @@ internal static class SavedStateProbe {
             bool staged=false,saved;
             System.Threading.SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(window.Dispatcher));
             using(var reservation=window.ReserveSaveTarget(DiskFile.Resolve(target))){
-                saved=window.WaitForSaveTask(window.SaveReservedDocumentAsync(reservation,new UTF8Encoding(false),true,null,null,null,null,delegate{
+                saved=window.WaitForSaveTask(window.SaveReservedDocumentAsync(reservation,new UTF8Encoding(false),true,null,null,null,null,window.CaptureForSave(),delegate{
                     staged=window.Dispatcher.CheckAccess()&&SaveTargetReservation.Matches(target,reservation.Target)&&File.Exists(Path.Combine(assetFolder,"staged.png"));
                     window.source.Document.Insert(0,"new edit\n");
-                    return false;
+                    return true;
                 }));
             }
             Assert("r9.images.stale-plan",staged&&!saved&&!File.Exists(target)&&!Directory.Exists(assetFolder)&&File.Exists(image)&&window.source.Document.Text=="new edit\n"+body,
@@ -3072,6 +3077,322 @@ internal static class SavedStateProbe {
             System.Threading.SynchronizationContext.SetSynchronizationContext(prior);
             MainWindow.ImageTempFolderOverride=null;
             SafeClose(window);
+        }
+    }
+
+    static void AssertCaptureSaved(string label,MainWindow window,bool saved,string target,string captured,string live){
+        string disk=File.ReadAllText(target,new UTF8Encoding(false));
+        Assert(label+".writes-captured-text",saved&&!window.LastSaveCancelled&&window.LastSaveFailure==null&&disk==captured,
+            "saved="+saved+" cancelled="+window.LastSaveCancelled+" failure="+window.LastSaveFailure+" lengths="+disk.Length+"/"+captured.Length);
+        Assert(label+".later-edit-stays-dirty",window.source.Document.Text==live&&window.HasConfirmedUnsavedChanges()&&window.Title.StartsWith("* "),
+            "text="+(window.source.Document.Text==live)+" dirty="+window.HasUnsavedChanges+" title="+window.Title);
+        window.Undo();LongLineBench.Idle();
+        Assert(label+".undo-returns-clean",window.source.Document.Text==captured&&!window.HasUnsavedChanges&&!window.Title.StartsWith("* "),
+            "text="+(window.source.Document.Text==captured)+" dirty="+window.HasUnsavedChanges+" title="+window.Title);
+    }
+
+    static void CaseSaveWhileTyping(string outRoot){
+        string dir=Path.Combine(outRoot,"case-save-typing-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(dir);
+        string file=Path.Combine(dir,"source.md"),target=Path.Combine(dir,"target.md"),page=Path.Combine(dir,"page.html");
+        string largeFile=Path.Combine(dir,"large.md"),largeTarget=Path.Combine(dir,"large-target.md");
+        string mixedFile=Path.Combine(dir,"mixed.md"),mixedTarget=Path.Combine(dir,"mixed-target.md");
+        var utf8=new UTF8Encoding(false);
+        byte[] raw=utf8.GetBytes("one\r\ntwo\nthree\r\n");
+        File.WriteAllText(file,"body\n",utf8);File.WriteAllText(target,"old target\n",utf8);
+        File.WriteAllText(largeFile,BuildLargeText(SavedBaseline.LargeThresholdChars+1024,"\n"),utf8);
+        File.WriteAllBytes(mixedFile,raw);
+        MainWindow window=null;
+        try{
+            window=OpenLargeWindow(file);window.SetMode(true);
+            window.source.Select(0,0);window.source.TextArea.PerformTextInput("A");LongLineBench.Idle();
+            string captured=window.source.Document.Text;
+            MainWindow.SaveTargetPicker=delegate{return target;};
+            MainWindow.SaveDestinationConsent=delegate{window.source.TextArea.PerformTextInput("B");return true;};
+            bool saved=window.Save(true);
+            MainWindow.SaveDestinationConsent=null;
+            AssertCaptureSaved("save-typing.consent",window,saved,target,captured,"AB"+captured.Substring(1));
+
+            MainWindow.SaveTargetPicker=delegate{window.source.Document.Insert(0,"LATER ");return page;};
+            bool exported=window.Save(true);
+            string html=File.Exists(page)?File.ReadAllText(page,utf8):"";
+            Assert("save-typing.html-export-reads-current-text",!exported&&window.LastSaveCancelled&&!window.LastSaveReported&&html.Contains("LATER Abody")
+                &&window.path==target&&window.HasUnsavedChanges&&File.ReadAllText(target,utf8)==captured,"result="+exported+" html="+html.Length+" dirty="+window.HasUnsavedChanges);
+            SafeClose(window);window=null;
+
+            window=OpenLargeWindow(largeFile);window.SetMode(true);
+            window.source.Document.Insert(0,"X");LongLineBench.Idle();
+            captured=window.source.Document.Text;
+            MainWindow.SaveTargetPicker=delegate{window.source.Document.Replace(0,1,"Y");return largeTarget;};
+            saved=window.Save(true);
+            Assert("save-typing.large.baseline-is-captured-text",window.savedBaseline!=null&&window.savedBaseline.Snapshot.GetText(0,1)=="X","baseline="+(window.savedBaseline!=null));
+            AssertCaptureSaved("save-typing.large",window,saved,largeTarget,captured,"Y"+captured.Substring(1));
+            SafeClose(window);window=null;
+
+            window=OpenLargeWindow(mixedFile);window.SetMode(true);
+            captured=window.source.Document.Text;
+            bool kept=window.documentOriginalBytes!=null&&!window.HasUnsavedChanges;
+            MainWindow.SaveTargetPicker=delegate{window.source.Document.Insert(0,"Z");return mixedTarget;};
+            saved=window.Save(true);
+            Assert("save-typing.mixed-newlines-keep-bytes",kept&&saved&&BytesEqual(raw,File.ReadAllBytes(mixedTarget))&&window.source.Document.Text=="Z"+captured&&window.HasConfirmedUnsavedChanges(),
+                "kept="+kept+" saved="+saved+" dirty="+window.HasUnsavedChanges);
+            window.Undo();LongLineBench.Idle();
+            bool clean=!window.HasUnsavedChanges&&window.source.Document.Text==captured;
+            saved=window.Save(false);
+            Assert("save-typing.mixed-newlines-clean-again",clean&&saved&&BytesEqual(raw,File.ReadAllBytes(mixedTarget)),"clean="+clean+" saved="+saved);
+        }finally{MainWindow.SaveTargetPicker=null;MainWindow.SaveDestinationConsent=null;SafeClose(window);}
+    }
+
+    static void CaseSaveWhileTypingRewrites(string outRoot){
+        string dir=Path.Combine(outRoot,"case-save-rewrites-"+Guid.NewGuid().ToString("N")),temp=Path.Combine(dir,"temp");
+        Directory.CreateDirectory(temp);
+        string image=Path.Combine(temp,"staged.png"),staged=MarkdownCommands.ImageReference("",image),body="![staged]("+staged+")\n";
+        WriteTestPng(image);
+        var utf8=new UTF8Encoding(false);
+        var prior=System.Threading.SynchronizationContext.Current;
+        MainWindow window=null;
+        try{
+            MainWindow.ImageTempFolderOverride=temp;
+            foreach(bool remove in new[]{false,true}){
+                string name=remove?"remove":"insert",label="save-typing.picture-"+name;
+                string file=Path.Combine(dir,name+".md"),target=Path.Combine(dir,name+"-target.md"),assets=Path.Combine(dir,name+"-target");
+                string live=remove?"no picture\n":"new edit\n"+body;
+                File.WriteAllText(file,body,utf8);
+                window=OpenLargeWindow(file);window.SetMode(true);
+                MainWindow.SaveTargetPicker=delegate{
+                    if(remove)window.source.Document.Replace(0,window.source.Document.TextLength,live);
+                    else window.source.Document.Insert(0,"new edit\n");
+                    return target;
+                };
+                bool saved=window.Save(true);
+                Assert(label+"-interrupts",!saved&&window.LastSaveReported&&!window.LastSaveCancelled&&!File.Exists(target)&&!Directory.Exists(assets)&&File.Exists(image)
+                    &&window.path==file&&window.source.Document.Text==live&&window.HasUnsavedChanges,
+                    "saved="+saved+" reported="+window.LastSaveReported+" target="+File.Exists(target)+" text="+(window.source.Document.Text==live));
+                MainWindow.SaveTargetPicker=delegate{return target;};
+                saved=window.Save(true);
+                string disk=File.Exists(target)?File.ReadAllText(target,utf8):"";
+                Assert(label+"-next-save-completes",saved&&disk==window.source.Document.Text&&disk.IndexOf(staged,StringComparison.Ordinal)<0
+                    &&File.Exists(Path.Combine(assets,"staged.png"))!=remove&&!window.HasUnsavedChanges,"saved="+saved+" disk="+disk);
+                SafeClose(window);window=null;
+            }
+
+            string oldFolder=Path.Combine(dir,"from"),newFolder=Path.Combine(dir,"to");
+            string origin=Path.Combine(oldFolder,"doc.md"),moved=Path.Combine(newFolder,"doc.md"),picture=Path.Combine(oldFolder,"doc","p.png");
+            Directory.CreateDirectory(Path.Combine(oldFolder,"doc"));Directory.CreateDirectory(newFolder);
+            WriteTestPng(picture);
+            string linked="![p]("+MarkdownCommands.ImageReference(origin,picture)+")\n";
+            File.WriteAllText(origin,linked,utf8);
+            window=OpenLargeWindow(origin);window.SetMode(true);
+            bool copied;
+            System.Threading.SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(window.Dispatcher));
+            using(var reservation=window.ReserveSaveTarget(DiskFile.Resolve(moved))){
+                copied=window.WaitForSaveTask(window.SaveReservedDocumentAsync(reservation,utf8,true,null,null,null,null,window.CaptureForSave(),delegate{
+                    window.source.Document.Insert(0,"new edit\n");
+                    return true;
+                }));
+            }
+            System.Threading.SynchronizationContext.SetSynchronizationContext(prior);
+            Assert("save-typing.picture-copy-without-rewrite",copied&&File.Exists(moved)&&File.ReadAllText(moved,utf8)==linked&&File.Exists(Path.Combine(newFolder,"doc","p.png"))
+                &&window.path==moved&&window.source.Document.Text=="new edit\n"+linked&&window.HasConfirmedUnsavedChanges(),
+                "saved="+copied+" path="+window.path+" dirty="+window.HasUnsavedChanges);
+            SafeClose(window);window=null;
+
+            foreach(bool composing in new[]{false,true}){
+                string label="save-typing.picture-copy-"+(composing?"composing":"typed"),folder=Path.Combine(dir,composing?"to-composing":"to-typed");
+                string copy=Path.Combine(folder,"doc.md"),live=composing?linked:"new edit\n"+linked;
+                Directory.CreateDirectory(folder);
+                window=OpenLargeWindow(origin);window.SetMode(true);
+                MainWindow.SaveTargetPicker=delegate{
+                    if(composing)window.source.SimulateImeComposition();else window.source.Document.Insert(0,"new edit\n");
+                    return copy;
+                };
+                bool saved=window.Save(true);
+                Assert(label+"-completes",saved&&window.path==copy&&File.Exists(copy)&&File.ReadAllText(copy,utf8)==linked&&File.Exists(Path.Combine(folder,"doc","p.png"))
+                    &&window.source.Document.Text==live&&window.source.ImeBusy==composing&&!window.source.IsReadOnly,
+                    "saved="+saved+" path="+window.path+" busy="+window.source.ImeBusy+" text="+(window.source.Document.Text==live));
+                window.source.ResetCompositionSimulation();
+                SafeClose(window);window=null;
+            }
+
+            foreach(bool large in new[]{false,true}){
+                string label="save-typing.format-change-"+(large?"large":"small");
+                string file=Path.Combine(dir,large?"format-large.md":"format-small.md"),target=Path.ChangeExtension(file,".txt");
+                string original=large?BuildLargeText(270000,"\n"):"# Heading\n";
+                File.WriteAllText(file,original,utf8);
+                window=OpenLargeWindow(file);window.SetMode(true);
+                MainWindow.SaveTargetPicker=delegate{window.source.Document.Insert(0,"new edit\n");return target;};
+                bool saved=window.Save(true);
+                Assert(label+"-interrupts",!saved&&window.LastSaveReported&&!window.LastSaveCancelled&&!File.Exists(target)&&!window.PlainText&&window.path==file
+                    &&window.source.Document.Text=="new edit\n"+original&&window.HasUnsavedChanges&&!window.documentOperationBusy&&!window.source.IsReadOnly,
+                    "saved="+saved+" plain="+window.PlainText+" target="+File.Exists(target)+" busy="+window.documentOperationBusy);
+                SafeClose(window);window=null;
+            }
+
+            foreach(string kind in new[]{"picture","format-small","format-large","plain"}){
+                string label="save-composing."+kind,file=Path.Combine(dir,"composing-"+kind+".md"),target=Path.Combine(dir,"composing-"+kind+"-target"+(kind.StartsWith("format",StringComparison.Ordinal)?".txt":".md"));
+                string original=kind=="picture"?body:kind=="format-large"?BuildLargeText(270000,"\n"):"# Heading\n";
+                File.WriteAllText(file,original,utf8);
+                window=OpenLargeWindow(file);window.SetMode(true);
+                MainWindow.SaveTargetPicker=delegate{window.source.SimulateImeComposition();return target;};
+                bool saved=window.Save(true);
+                bool untouched=window.source.ImeBusy&&!window.source.IsReadOnly&&!window.documentOperationBusy&&!window.PlainText&&window.source.Document.Text==original;
+                if(kind=="plain")Assert(label+"-completes",saved&&untouched&&window.path==target&&File.ReadAllText(target,utf8)==original,"saved="+saved+" untouched="+untouched+" path="+window.path);
+                else Assert(label+"-interrupts",!saved&&untouched&&window.LastSaveReported&&!window.LastSaveCancelled&&!File.Exists(target)&&window.path==file,
+                    "saved="+saved+" untouched="+untouched+" reported="+window.LastSaveReported+" target="+File.Exists(target)+" path="+window.path);
+                window.source.ResetCompositionSimulation();
+                SafeClose(window);window=null;
+            }
+        }finally{
+            System.Threading.SynchronizationContext.SetSynchronizationContext(prior);
+            MainWindow.SaveTargetPicker=null;MainWindow.ImageTempFolderOverride=null;
+            SafeClose(window);
+        }
+    }
+
+    static bool LeaveDocument(MainWindow window,string route){
+        if(route=="tab")return window.CloseTab(window.activeDocument);
+        if(route=="window")return window.ConfirmTabs();
+        return window.WaitForSaveTask(window.ConfirmAndExitEditingAsync());
+    }
+
+    static void CaseLeaveAsksAgainAfterLaterEdit(string outRoot){
+        string dir=Path.Combine(outRoot,"case-save-leave-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(dir);
+        var utf8=new UTF8Encoding(false);
+        var prior=System.Threading.SynchronizationContext.Current;
+        foreach(string route in new[]{"tab","window","exit-editing"}){
+            string file=Path.Combine(dir,route+".md"),label="save-typing.leave-"+route;
+            File.WriteAllText(file,"body\n",utf8);
+            MainWindow window=null;
+            try{
+                window=OpenLargeWindow(file);window.SetMode(true);
+                System.Threading.SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(window.Dispatcher));
+                window.source.Document.Insert(0,"one ");
+                var tab=window.activeDocument;
+                bool typed=false;
+                MainWindow.AtomicWriteObserver=delegate(string phase){
+                    if(phase!="durable-temp"||typed)return;
+                    typed=true;
+                    window.Dispatcher.Invoke(new Action(delegate{window.source.Document.Insert(0,"two ");}));
+                };
+                window.queuedSaveChoices.Enqueue(SaveChoice.Save);window.queuedSaveChoices.Enqueue(SaveChoice.Cancel);
+                bool left=LeaveDocument(window,route);
+                MainWindow.AtomicWriteObserver=null;
+                Assert(label+"-asks-again",typed&&!left&&window.queuedSaveChoices.Count==0&&Object.ReferenceEquals(tab,window.activeDocument)&&window.editing
+                    &&File.ReadAllText(file,utf8)=="one body\n"&&window.source.Document.Text=="two one body\n"&&window.HasUnsavedChanges,
+                    "typed="+typed+" left="+left+" choices left="+window.queuedSaveChoices.Count+" dirty="+window.HasUnsavedChanges);
+                window.queuedSaveChoices.Clear();window.queuedSaveChoices.Enqueue(SaveChoice.Save);
+                left=LeaveDocument(window,route);
+                Assert(label+"-after-second-save",left&&window.queuedSaveChoices.Count==0&&File.ReadAllText(file,utf8)=="two one body\n",
+                    "left="+left+" choices left="+window.queuedSaveChoices.Count);
+            }finally{
+                MainWindow.AtomicWriteObserver=null;
+                System.Threading.SynchronizationContext.SetSynchronizationContext(prior);
+                SafeClose(window);
+            }
+        }
+    }
+
+    static bool MarkedUnsaved(MainWindow window,DocumentTab tab){
+        return window.HasUnsavedChanges&&window.Title.StartsWith("* ")&&tab.Caption!=null&&tab.Caption.StartsWith("\u2022 ");
+    }
+    static bool DraftHolds(DocumentTab tab,string text){
+        var record=ReadR10Recovery(tab.RecoveryId);
+        return record!=null&&!record.Clean&&record.Text==text;
+    }
+
+    static void CaseRecreatedFile(string outRoot){
+        const string kept="kept text\n",other="other text\n";
+        string dir=Path.Combine(outRoot,"case-recreated-"+Guid.NewGuid().ToString("N")),previousRoot=RecoveryStore.TestRoot;
+        Directory.CreateDirectory(dir);
+        var utf8=new UTF8Encoding(false);
+        int tick=0;
+        Action<string,string> writeOutside=delegate(string name,string value){File.WriteAllText(name,value,utf8);tick++;File.SetLastWriteTimeUtc(name,DateTime.UtcNow.AddSeconds(5*tick));};
+        try{
+            RecoveryStore.TestRoot=Path.Combine(Path.GetTempPath(),"mdr"+Guid.NewGuid().ToString("N").Substring(0,8));
+            foreach(bool saving in new[]{false,true})foreach(bool compare in new[]{false,true}){
+                string label="recreated."+(saving?"save":"notice")+(compare?"-compare":"-decline"),file=Path.Combine(dir,label+".md");
+                File.WriteAllText(file,kept,utf8);
+                MainWindow window=null;
+                try{
+                    window=OpenLargeWindow(file);window.recoveryTimer.Stop();window.SetMode(true);
+                    var tab=window.activeDocument;
+                    var kinds=new List<string>();
+                    bool accept=false,requested=false;
+                    MainWindow.ExternalChangeDialog=delegate(string kind,string full){kinds.Add(kind);return accept;};
+                    MainWindow.ExternalCompareDialog=delegate(string kind,string full){if(!compare||accept)return false;kinds.Add(kind);return true;};
+                    Func<Action,string> asked=delegate(Action step){
+                        kinds.Clear();step();
+                        requested=Object.ReferenceEquals(window.diskCompareTab,tab);window.diskCompareTab=null;
+                        return String.Join(",",kinds.ToArray());
+                    };
+                    Action check=delegate{window.RunExternalCheck();};
+                    File.Delete(file);
+                    string removed=asked(check);
+                    bool drafted=window.CaptureRecoveryDraft(tab,true)&&DraftHolds(tab,kept);
+                    writeOutside(file,other);
+                    bool refused=true;
+                    string question=saving?asked(delegate{refused=!window.Save(false)&&window.LastSaveCancelled;}):asked(check);
+                    bool compared=requested;
+                    LongLineBench.Idle();window.CaptureRecoveryDraft(tab,false);
+                    Assert(label+".stays-unsaved",removed=="removed"&&drafted&&refused&&question==(saving?"overwrite":"changed-dirty")&&compared==compare
+                        &&MarkedUnsaved(window,tab)&&DraftHolds(tab,kept)&&window.source.Document.Text==kept&&File.ReadAllText(file,utf8)==other,
+                        "removed="+removed+" question="+question+" drafted="+drafted+" refused="+refused+" compared="+compared+" dirty="+window.HasUnsavedChanges+" title="+window.Title+" caption="+tab.Caption+" draft="+DraftHolds(tab,kept));
+                    string repeated=asked(check);
+                    window.queuedSaveChoices.Enqueue(SaveChoice.Cancel);
+                    bool closed=window.CloseTab(tab);
+                    Assert(label+".close-asks",repeated==""&&!closed&&window.queuedSaveChoices.Count==0&&window.documents.Contains(tab),
+                        "repeated="+repeated+" closed="+closed+" choices left="+window.queuedSaveChoices.Count);
+                    window.queuedSaveChoices.Clear();
+                    writeOutside(file,"third text\n");
+                    string again=asked(check);
+                    File.Delete(file);
+                    string removedAgain=asked(check);
+                    Assert(label+".later-changes-ask-again",again=="changed-dirty"&&removedAgain=="removed"&&MarkedUnsaved(window,tab),
+                        "again="+again+" removed="+removedAgain+" dirty="+window.HasUnsavedChanges);
+                    writeOutside(file,kept);
+                    string same=asked(check);
+                    window.CaptureRecoveryDraft(tab,false);
+                    Assert(label+".same-content-clears",same==""&&!window.HasUnsavedChanges&&!window.Title.StartsWith("* ")&&ReadR10Recovery(tab.RecoveryId)==null,
+                        "asked="+same+" dirty="+window.HasUnsavedChanges+" title="+window.Title);
+                    File.Delete(file);asked(check);
+                    writeOutside(file,other);
+                    accept=true;
+                    bool saved=false;
+                    question=asked(delegate{saved=window.Save(false);});
+                    Assert(label+".accepted-overwrite-is-clean",saved&&question=="overwrite"&&File.ReadAllText(file,utf8)==kept&&!window.HasUnsavedChanges&&!window.Title.StartsWith("* "),
+                        "saved="+saved+" question="+question+" dirty="+window.HasUnsavedChanges+" title="+window.Title);
+                }finally{MainWindow.ExternalChangeDialog=null;MainWindow.ExternalCompareDialog=null;SafeClose(window);}
+            }
+        }finally{RecoveryStore.ReleaseTestOwner();RecoveryStore.TestRoot=previousRoot;}
+    }
+
+    static void CaseReopenRecreatedFile(string outRoot){
+        const string kept="kept body\n",other="other text\n";
+        string dir=Path.Combine(outRoot,"case-reopen-recreated-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(dir);
+        var utf8=new UTF8Encoding(false);
+        foreach(string answer in new[]{"save","save-refused","discard","cancel"}){
+            string file=Path.Combine(dir,answer+".txt");
+            File.WriteAllText(file,"body\n",utf8);
+            bool overwrites=answer=="save",reloads=overwrites||answer=="discard";
+            MainWindow window=null;
+            try{
+                window=OpenLargeWindow(file);window.SetMode(true);
+                window.source.Document.Insert(0,"kept ");
+                bool ready=window.Save(false)&&!window.HasUnsavedChanges&&window.History.CanUndo;
+                int prompts=0;
+                MainWindow.ExternalChangeDialog=delegate(string kind,string full){if(kind!="overwrite")return false;prompts++;return overwrites;};
+                File.Delete(file);window.RunExternalCheck();
+                File.WriteAllText(file,other,utf8);
+                window.queuedSaveChoices.Enqueue(answer=="discard"?SaveChoice.Discard:answer=="cancel"?SaveChoice.Cancel:SaveChoice.Save);
+                window.EnqueueFileOperation(new MainWindow.FileOperation {Name=file,Reopen=true,CodePage=65001});
+                var wait=System.Diagnostics.Stopwatch.StartNew();
+                while(window.fileOpenRunning&&wait.ElapsedMilliseconds<10000){LongLineBench.Idle();System.Threading.Thread.Sleep(10);}
+                LongLineBench.Idle();
+                Assert("reopen-recreated."+answer,ready&&!window.fileOpenRunning&&window.LastFileOpenError==null&&window.queuedSaveChoices.Count==0
+                    &&prompts==(answer.StartsWith("save",StringComparison.Ordinal)?1:0)&&window.source.Document.Text==(answer=="discard"?other:kept)
+                    &&File.ReadAllText(file,utf8)==(overwrites?kept:other)&&window.HasUnsavedChanges!=reloads&&(window.explicitCodePage==65001)==reloads&&(reloads||window.History.CanUndo),
+                    "ready="+ready+" running="+window.fileOpenRunning+" error="+window.LastFileOpenError+" choices left="+window.queuedSaveChoices.Count+" prompts="+prompts
+                    +" text="+window.source.Document.Text+" dirty="+window.HasUnsavedChanges+" codePage="+window.explicitCodePage+" undo="+window.History.CanUndo);
+            }finally{MainWindow.ExternalChangeDialog=null;SafeClose(window);}
         }
     }
 
@@ -3514,7 +3835,7 @@ internal static class SavedStateProbe {
             if(!window.RestoreSessionGroup(new List<RecoveryRecord>{first}))throw new InvalidOperationException("Unable to restore draft");
             var tab=window.activeDocument;
             bool held=File.Exists(first.File)&&tab.RestoredSessionFile==first.File;
-            window.WriteConvertedToPathAsync(file,new UTF8Encoding(false),false,null,null,null,null,DiskFile.Resolve(file),false,
+            window.WriteConvertedToPathAsync(window.CaptureForSave(),file,new UTF8Encoding(false),false,null,null,null,null,DiskFile.Resolve(file),false,
                 delegate{window.source.Document.Insert(0,"next ");}).GetAwaiter().GetResult();
             Assert("session.commitRetiresDraftWithConcurrentEdit",held&&File.ReadAllText(file)=="restored"&&window.HasUnsavedChanges
                 &&window.source.Document.Text=="next restored"&&!File.Exists(first.File)&&tab.RestoredSessionFile==null,

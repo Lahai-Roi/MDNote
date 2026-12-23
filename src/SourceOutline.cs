@@ -91,7 +91,7 @@ public partial class MainWindow {
     TreeViewItem outlinePressedItem;
     Point outlineDragStartPoint;
     int outlineDragSourceIndex,outlineDropIndex=-1;
-    bool outlinePressCanDrag,outlineDragging,outlineDropAfter;
+    bool outlinePressCanDrag,outlinePressCanCopy,outlineDragging,outlineDropAfter;
     HeadingStructure dragHeadings;
     OutlineDropLine outlineDropLine;
     AdornerLayer outlineDropLayer;
@@ -334,6 +334,7 @@ public partial class MainWindow {
             else if(args.Key==Key.Up&&list.SelectedIndex<=0){args.Handled=true;FocusSidebarSearchBox();}
             else if(args.Key==Key.Enter){var selected=list.SelectedItem as OutlineFilterRow;if(selected!=null){args.Handled=true;JumpOutlineFilterRow(selected);}}
         };
+        list.ContextMenuOpening+=OutlineFilterMenuOpening;
         outlineFilterEmpty=new TextBlock {Text=T("일치하는 항목이 없습니다"),TextWrapping=TextWrapping.Wrap,TextAlignment=TextAlignment.Center,Margin=new Thickness(12,16,12,0),VerticalAlignment=VerticalAlignment.Top,Visibility=Visibility.Collapsed,IsHitTestVisible=false};
         outlineFilterEmpty.SetResourceReference(TextBlock.ForegroundProperty,"Muted");
         outlineFilterTree=list;outlineFilterHost=new Grid {Visibility=Visibility.Collapsed};outlineFilterHost.SetResourceReference(Panel.BackgroundProperty,"Ribbon");
@@ -533,14 +534,20 @@ public partial class MainWindow {
         outline.PreviewMouseMove+=OutlineChapterMotion;
         outline.PreviewMouseLeftButtonUp+=OutlineChapterRelease;
         outline.LostMouseCapture+=delegate{if(outlineDragging&&!outline.IsMouseCaptured)CancelOutlineDrag();};
-        outline.MouseLeave+=delegate{if(!outlineDragging)CancelOutlineDrag();};
+        /* A quick pull can leave the outline before its first MouseMove. */
+        outline.MouseLeave+=delegate(object sender,MouseEventArgs args){if(!outlineDragging)OutlineChapterMotion(sender,args);if(!outlineDragging)CancelOutlineDrag();};
         outline.PreviewKeyDown+=delegate(object sender,KeyEventArgs e){if(e.Key==Key.Escape&&outlinePressedItem!=null){CancelOutlineDrag();e.Handled=true;}};
+        outline.ContextMenuOpening+=OutlineMenuOpening;
         outline.IsVisibleChanged+=delegate{
             if(outline.Visibility!=Visibility.Visible)ClearClosedOutline();
             else HookOutlineCaret();
         };
         SyncOutlineDocumentHook();
         Closed+=delegate{UnhookOutlineSourceDocumentChanged(null);UnhookOutlineDocument();CancelSourceOutline();ClearOutlineItems();};
+    }
+    protected override void OnPreviewKeyDown(KeyEventArgs e){
+        if(outlineDragging&&SearchKey(e.Key,e.ImeProcessedKey)==Key.Escape){CancelOutlineDrag();e.Handled=true;return;}
+        base.OnPreviewKeyDown(e);
     }
     bool OutlineMoveEditable(){
         return editing&&!PlainText&&!documentOperationBusy&&!IsDocumentDialogOpen&&!outlineFilesTab&&String.IsNullOrEmpty(outlineSearchQuery)&&
@@ -575,33 +582,41 @@ public partial class MainWindow {
         CancelOutlineDrag();
         Point position=e.GetPosition(outline);
         var hit=e.OriginalSource as DependencyObject;
-        if(!OutlineMoveReady()&&OutlineMoveEditable()&&IsSmallOutlineDocument(source.Document)){
+        if((OutlineMoveEditable()||!editing&&OutlineCopyAllowed())&&!OutlineStructureCurrent()&&IsSmallOutlineDocument(source.Document)){
             RefreshOutline();
             outline.UpdateLayout();
             hit=outline.InputHitTest(position) as DependencyObject;
         }
         var row=OutlineRowUnder(hit);
         if(row==null||OutlineOnExpander(hit,row))return;
+        PressOutlineRow(row,position);
+    }
+    void PressOutlineRow(TreeViewItem row,Point position){
         outlinePressedItem=row;outlineDragStartPoint=position;
         outlinePressCanDrag=OutlineMoveReady()&&OutlineRowCurrentOffset(row)>=0;
+        outlinePressCanCopy=OutlineCopyReady()&&OutlineRowCurrentOffset(row)>=0;
     }
     void OutlineChapterMotion(object sender,MouseEventArgs e){
         if(outlinePressedItem==null)return;
         if(e.LeftButton!=MouseButtonState.Pressed){CancelOutlineDrag();return;}
-        Point p=e.GetPosition(outline);
+        if(MoveOutlinePress(e.GetPosition(outline)))e.Handled=true;
+    }
+    bool MoveOutlinePress(Point p){
         if(!outlineDragging){
-            if(!outlinePressCanDrag||Math.Abs(p.X-outlineDragStartPoint.X)<SystemParameters.MinimumHorizontalDragDistance&&
-                Math.Abs(p.Y-outlineDragStartPoint.Y)<SystemParameters.MinimumVerticalDragDistance)return;
-            if(!OutlineMoveReady()){CancelOutlineDrag();RefreshOutline();return;}
-            int offset=OutlineRowCurrentOffset(outlinePressedItem);
-            if(offset<0){CancelOutlineDrag();return;}
-            dragHeadings=HeadingStructure.Capture(source.Document,CancellationToken.None);
-            OutlineReorder.PrepareBoundaries(source.Document,dragHeadings.Entries);
-            outlineDragSourceIndex=OutlineReorder.FindHeadingIndexByOffset(dragHeadings.Entries,offset);
-            if(outlineDragSourceIndex<0||!outline.CaptureMouse()){CancelOutlineDrag();return;}
+            if(!outlinePressCanDrag&&!outlinePressCanCopy||Math.Abs(p.X-outlineDragStartPoint.X)<SystemParameters.MinimumHorizontalDragDistance&&
+                Math.Abs(p.Y-outlineDragStartPoint.Y)<SystemParameters.MinimumVerticalDragDistance)return false;
+            if(!(outlinePressCanDrag?OutlineMoveReady():OutlineCopyReady())){CancelOutlineDrag();RefreshOutline();return false;}
+            dragHeadings=OutlineReorder.Capture(source.Document);
+            outlineDragSourceIndex=OutlineReorder.FindHeadingIndexByOffset(dragHeadings.Entries,OutlineRowCurrentOffset(outlinePressedItem));
+            if(!OutlineReorder.CanCopy(source.Document,dragHeadings.Entries,outlineDragSourceIndex)){
+                outlinePressCanDrag=outlinePressCanCopy=false;dragHeadings=null;
+                return false;
+            }
+            if(!outline.CaptureMouse()){CancelOutlineDrag();return false;}
             outlineDragging=true;outlineDragScroller=ScrollViewerIn(outline);
         }
-        UpdateOutlineDrop(p);e.Handled=true;
+        TrackOutlineDrag(p);
+        return true;
     }
     int OutlineScrollDirection(Point p){
         if(outlineDragScroller==null||p.X<0||p.X>=outline.ActualWidth||p.Y<0||p.Y>=outline.ActualHeight)return 0;
@@ -612,7 +627,7 @@ public partial class MainWindow {
     void OutlineScrollTick(object sender,EventArgs e){
         Point p=Mouse.GetPosition(outline);int direction=OutlineScrollDirection(p);
         if(direction<0)outlineDragScroller.LineUp();else if(direction>0)outlineDragScroller.LineDown();
-        UpdateOutlineDrop(p);
+        TrackOutlineDrag(p);
     }
     void UpdateOutlineDrop(Point p){
         outlineDropIndex=-1;
@@ -623,69 +638,87 @@ public partial class MainWindow {
             }
             outlineDragScrollTimer.Start();
         }else if(outlineDragScrollTimer!=null)outlineDragScrollTimer.Stop();
-        var hit=outline.InputHitTest(p) as DependencyObject;
-        var row=OutlineRowUnder(hit);
-        if(row==null)row=OutlineRowUnder(outline.InputHitTest(new Point(p.X,p.Y-2)) as DependencyObject)??OutlineRowUnder(outline.InputHitTest(new Point(p.X,p.Y+2)) as DependencyObject);
-        var header=row==null||row.Template==null?null:row.Template.FindName("Row",row) as FrameworkElement;
-        if(header!=null&&OutlineMoveReady()&&ReferenceEquals(dragHeadings.Version,source.Document.Version)){
-            Point origin=header.TranslatePoint(new Point(),outline);
-            double slotTop=origin.Y-header.Margin.Top,slotBottom=origin.Y+header.ActualHeight+header.Margin.Bottom;
-            if(p.Y>=slotTop&&p.Y<=slotBottom){
-                bool bottom=p.Y>=(slotTop+slotBottom)/2;
-                bool firstChild=bottom&&row.IsExpanded&&row.HasItems;
-                int offset=OutlineRowCurrentOffset(firstChild?row.Items[0]:row);
-                int index=OutlineReorder.FindHeadingIndexByOffset(dragHeadings.Entries,offset);
-                outlineDropAfter=bottom&&!firstChild;
-                if(OutlineReorder.CanMove(source.Document,dragHeadings.Entries,outlineDragSourceIndex,index,outlineDropAfter,null)){
-                    outlineDropIndex=index;
-                    if(outlineDropLine==null){
-                        outlineDropLayer=AdornerLayer.GetAdornerLayer(outline);
-                        if(outlineDropLayer!=null){outlineDropLine=new OutlineDropLine(outline);outlineDropLayer.Add(outlineDropLine);}
-                    }
-                    if(outlineDropLine!=null){
-                        Point clipOrigin=outlineDragScroller!=null?outlineDragScroller.TranslatePoint(new Point(),outline):new Point();
-                        double viewWidth=outlineDragScroller!=null&&outlineDragScroller.ViewportWidth>0?outlineDragScroller.ViewportWidth:outline.ActualWidth;
-                        double viewHeight=outlineDragScroller!=null&&outlineDragScroller.ViewportHeight>0?outlineDragScroller.ViewportHeight:outline.ActualHeight;
-                        double left=clipOrigin.X+Math.Min(8,Math.Max(0,viewWidth/2));
-                        double width=Math.Max(0,clipOrigin.X+viewWidth-left-Math.Min(8,Math.Max(0,viewWidth/2)));
-                        double y=Math.Round(bottom?slotBottom:slotTop)-1;
-                        if(y<clipOrigin.Y)y=clipOrigin.Y;
-                        else if(y>clipOrigin.Y+viewHeight-2)y=Math.Max(clipOrigin.Y,clipOrigin.Y+viewHeight-2);
-                        outlineDropLine.Edge=new Rect(left,y,width,2);
-                        outlineDropLine.Visibility=Visibility.Visible;outlineDropLine.InvalidateVisual();
-                    }
-                }
+        TreeViewItem row;bool bottom,firstChild;double edge;
+        if(OutlineMoveReady()&&ReferenceEquals(dragHeadings.Version,source.Document.Version)&&OutlineSlotAt(p,out row,out bottom,out firstChild,out edge)){
+            int offset=OutlineRowCurrentOffset(firstChild?row.Items[0]:row);
+            int index=OutlineReorder.FindHeadingIndexByOffset(dragHeadings.Entries,offset);
+            outlineDropAfter=bottom&&!firstChild;
+            if(OutlineReorder.CanMove(source.Document,dragHeadings.Entries,outlineDragSourceIndex,index,outlineDropAfter,null)){
+                outlineDropIndex=index;
+                ShowOutlineDropLine(edge,outlineDragScroller);
             }
         }
         if(outlineDropIndex<0&&outlineDropLine!=null)outlineDropLine.Visibility=Visibility.Hidden;
         outline.Cursor=outlineDropIndex<0?Cursors.No:Cursors.SizeNS;
     }
+    bool OutlineSlotAt(Point p,out TreeViewItem row,out bool bottom,out bool firstChild,out double edge){
+        bottom=firstChild=false;edge=0;
+        row=OutlineRowUnder(outline.InputHitTest(p) as DependencyObject);
+        if(row==null)row=OutlineRowUnder(outline.InputHitTest(new Point(p.X,p.Y-2)) as DependencyObject)??OutlineRowUnder(outline.InputHitTest(new Point(p.X,p.Y+2)) as DependencyObject);
+        var header=row==null||row.Template==null?null:row.Template.FindName("Row",row) as FrameworkElement;
+        if(header==null)return false;
+        Point origin=header.TranslatePoint(new Point(),outline);
+        double slotTop=origin.Y-header.Margin.Top,slotBottom=origin.Y+header.ActualHeight+header.Margin.Bottom;
+        if(!(p.Y>=slotTop&&p.Y<=slotBottom))return false;
+        bottom=p.Y>=(slotTop+slotBottom)/2;
+        firstChild=bottom&&row.IsExpanded&&row.HasItems;
+        edge=bottom?slotBottom:slotTop;
+        return true;
+    }
+    void ShowOutlineDropLine(double edge,ScrollViewer scroller){
+        if(outlineDropLine==null){
+            outlineDropLayer=AdornerLayer.GetAdornerLayer(outline);
+            if(outlineDropLayer!=null){outlineDropLine=new OutlineDropLine(outline);outlineDropLayer.Add(outlineDropLine);}
+        }
+        if(outlineDropLine==null)return;
+        Point clipOrigin=scroller!=null?scroller.TranslatePoint(new Point(),outline):new Point();
+        double viewWidth=scroller!=null&&scroller.ViewportWidth>0?scroller.ViewportWidth:outline.ActualWidth;
+        double viewHeight=scroller!=null&&scroller.ViewportHeight>0?scroller.ViewportHeight:outline.ActualHeight;
+        double left=clipOrigin.X+Math.Min(8,Math.Max(0,viewWidth/2));
+        double width=Math.Max(0,clipOrigin.X+viewWidth-left-Math.Min(8,Math.Max(0,viewWidth/2)));
+        double y=Math.Round(edge)-1;
+        if(y<clipOrigin.Y)y=clipOrigin.Y;
+        else if(y>clipOrigin.Y+viewHeight-2)y=Math.Max(clipOrigin.Y,clipOrigin.Y+viewHeight-2);
+        outlineDropLine.Edge=new Rect(left,y,width,2);
+        outlineDropLine.Visibility=Visibility.Visible;outlineDropLine.InvalidateVisual();
+    }
+    void RemoveOutlineDropLine(){
+        if(outlineDropLine!=null){outlineDropLayer.Remove(outlineDropLine);outlineDropLine=null;outlineDropLayer=null;}
+    }
     internal void CancelOutlineDrag(){
         bool wasDragging=outlineDragging;
-        outlineDragging=false;outlinePressedItem=null;outlinePressCanDrag=false;dragHeadings=null;outlineDropIndex=-1;
+        outlineDragging=false;outlinePressedItem=null;outlinePressCanDrag=false;outlinePressCanCopy=false;dragHeadings=null;outlineDropIndex=-1;
         if(outlineDragScrollTimer!=null)outlineDragScrollTimer.Stop();
         outlineDragScroller=null;
-        if(outlineDropLine!=null){outlineDropLayer.Remove(outlineDropLine);outlineDropLine=null;outlineDropLayer=null;}
+        RemoveOutlineDropLine();ClearChapterDrop();
         if(wasDragging){outline.ClearValue(FrameworkElement.CursorProperty);if(outline.IsMouseCaptured)outline.ReleaseMouseCapture();}
     }
     void OutlineChapterRelease(object sender,MouseButtonEventArgs e){
+        if(ReleaseOutlinePress(e.GetPosition(outline)))e.Handled=true;
+    }
+    bool ReleaseOutlinePress(Point p){
         var pressed=outlinePressedItem;
-        if(pressed==null)return;
+        if(pressed==null)return false;
         if(!outlineDragging){
             CancelOutlineDrag();
-            if(OutlineRowUnder(outline.InputHitTest(e.GetPosition(outline)) as DependencyObject)==pressed){
-                outlineRestoring=true;
-                try{pressed.IsSelected=true;}finally{outlineRestoring=false;}
-                JumpOutlineItem(pressed);
-            }
-        }else{
-            UpdateOutlineDrop(e.GetPosition(outline));
-            var model=dragHeadings;int from=outlineDragSourceIndex,to=outlineDropIndex;bool after=outlineDropAfter;
-            CancelOutlineDrag();
-            if(!OutlineMoveReady()||!ReferenceEquals(model.Version,source.Document.Version))RefreshOutline();
-            else if(to>=0)MoveOutlineChapter(model,from,to,after);
-        }
-        e.Handled=true;
+            if(OutlineRowUnder(outline.InputHitTest(p) as DependencyObject)==pressed)OpenOutlineRow(pressed);
+        }else ReleaseOutlineDrag(p,pressed);
+        return true;
+    }
+    void ReleaseOutlineDrag(Point p,TreeViewItem pressed){
+        TrackOutlineDrag(p);
+        var model=dragHeadings;int from=outlineDragSourceIndex,to=outlineDropIndex;bool after=outlineDropAfter,movable=outlinePressCanDrag;
+        var drop=chapterDrop;
+        CancelOutlineDrag();
+        if(drop!=null)CommitChapterDrop(model,from,drop);
+        else if(!movable){if(OutlineRowUnder(outline.InputHitTest(p) as DependencyObject)==pressed)OpenOutlineRow(pressed);}
+        else if(!OutlineMoveReady()||!ReferenceEquals(model.Version,source.Document.Version))RefreshOutline();
+        else if(to>=0)MoveOutlineChapter(model,from,to,after);
+    }
+    void OpenOutlineRow(TreeViewItem row){
+        outlineRestoring=true;
+        try{row.IsSelected=true;}finally{outlineRestoring=false;}
+        JumpOutlineItem(row);
     }
     bool MoveOutlineChapter(HeadingStructure model,int from,int to,bool after){
         bool moved=false;
@@ -698,8 +731,7 @@ public partial class MainWindow {
             if(!OutlineMoveEditable())return;
             if(!ReferenceEquals(model.Version,doc.Version)){
                 int movedSrc=model.Version.MoveOffsetTo(doc.Version,srcOffset),movedTgt=model.Version.MoveOffsetTo(doc.Version,tgtOffset);
-                model=HeadingStructure.Capture(doc,CancellationToken.None);
-                OutlineReorder.PrepareBoundaries(doc,model.Entries);
+                model=OutlineReorder.Capture(doc);
                 from=OutlineReorder.FindHeadingIndexByOffset(model.Entries,movedSrc);
                 to=OutlineReorder.FindHeadingIndexByOffset(model.Entries,movedTgt);
                 if(from<0||to<0){RefreshOutline();return;}
@@ -708,64 +740,62 @@ public partial class MainWindow {
             if(plan==null){RefreshOutline();return;}
             int first=doc.GetLineByOffset(plan.SourceStartOffset).LineNumber;
             bool tail=plan.SourceEndOffset==doc.TextLength&&doc.GetLineByNumber(doc.LineCount).Length!=0;
-            var descriptor=new DocumentHistory.ChapterMoveDescriptor(first,doc.GetLineByOffset(plan.SourceEndOffset).LineNumber+(tail?1:0)-first,plan.MapLine(first));
+            var descriptor=DocumentHistory.ChapterMoveDescriptor.Move(first,doc.GetLineByOffset(plan.SourceEndOffset).LineNumber+(tail?1:0)-first,plan.MapLine(first));
             int origin=CaptureNavOriginOffset();bool previous=navigatingHistory;
             navigatingHistory=true;
             try{
                 int selectionStart=owner.SelectionStart,selectionLength=owner.SelectionLength;
-                bool applied=ApplyChapterMoveRemap(doc,delegate{return ApplyCommandResultCore(plan.Command,selectionStart,selectionLength,chapterMove:descriptor);},plan.MapOffset,plan.MapLine);
-                if(!applied)return;
-                JumpLiveAnchor(owner,plan.NewHeadingOffset);moved=true;
+                moved=ApplyLineRemap(doc,descriptor,delegate{return ApplyCommandResultCore(plan.Command,selectionStart,selectionLength,chapterMove:descriptor);},plan.MapOffset,plan.NewHeadingOffset);
+                if(!moved)return;
             }finally{navigatingHistory=previous;SyncNavigationCaret();}
             RecordNavigationJump(plan.MapOffset(origin),plan.NewHeadingOffset);RefreshOutline();
         });
         return moved;
     }
-    bool ApplyChapterMoveRemap(TextDocument doc,Func<bool> apply,Func<int,int> mapOffset,Func<int,int> mapLine){
+    bool ApplyLineRemap(TextDocument doc,DocumentHistory.ChapterMoveDescriptor move,Func<bool> apply,Func<int,int> mapOffset=null,int landing=-1){
+        if(mapOffset==null)mapOffset=ChapterMoveOffsetMap(doc,move);
         var folds=HeadingFold.CaptureRemap(doc);
         var detailsFolds=DetailsFold.CaptureRemap(doc);
-        var remapOutline=CaptureOutlineMoveState(doc);
-        if(activeDocument!=null)activeDocument.NavHistory.CaptureBeforeMove(doc);
+        var session=LivePreviewAttached?livePreview:null;
+        var visibleDetails=session==null?null:session.CaptureDetailsRemap();
+        var keepView=session==null?null:session.CaptureFoldedView(move.First);
+        var remapOutline=mapOffset==null?null:CaptureOutlineMoveState(doc);
+        if(mapOffset!=null&&activeDocument!=null)activeDocument.NavHistory.CaptureBeforeMove(doc);
         if(!apply())return false;
-        remapOutline(mapOffset);
-        folds(mapLine);
-        detailsFolds(mapLine);
-        if(livePreview!=null&&LivePreviewAttached){
-            livePreview.RefreshDetailsFoldsAfterRemap();
-            livePreview.RefreshHeadingPreferences();
-        }
-        if(activeDocument!=null)activeDocument.NavHistory.RemapAfterMove(doc,mapOffset);
+        if(remapOutline!=null)remapOutline(mapOffset);
+        detailsFolds(move.MapLine);
+        if(session!=null&&!session.IsDisposed)visibleDetails(move.MapLine);
+        folds(move.MapLine);
+        if(mapOffset!=null&&activeDocument!=null)activeDocument.NavHistory.RemapAfterMove(doc,mapOffset);
+        if(landing>=0){
+            JumpLiveAnchor(source,landing);
+            if(keepView!=null)QueueCaretRowVisible();
+        }else if(keepView!=null)keepView();
         return true;
     }
-    static Func<int,int> ChapterMoveLineMap(DocumentHistory.ChapterMoveDescriptor move){
-        int first=move.SourceFirstLine,count=move.LineCount,landing=move.TargetFirstLine;
-        return delegate(int n){
-            if(n>=first&&n<first+count)return landing+n-first;
-            int rest=n-(n>=first+count?count:0);
-            return rest+(rest>=landing?count:0);
-        };
-    }
-    static Func<int,int> ChapterMoveOffsetMap(TextDocument doc,DocumentHistory.ChapterMoveDescriptor move,Func<int,int> mapLine){
-        int lineCount=doc.LineCount,preLength=doc.TextLength;
-        int lo=Math.Max(1,Math.Min(move.SourceFirstLine,move.TargetFirstLine)),hi=Math.Min(lineCount,Math.Max(move.SourceFirstLine,move.TargetFirstLine)+move.LineCount);
-        var starts=new int[Math.Max(0,hi-lo+1)];
+    static Func<int,int> ChapterMoveOffsetMap(TextDocument doc,DocumentHistory.ChapterMoveDescriptor move){
+        if(!move.WholeBlocks)return null;
+        int lo=move.First,hi=Math.Min(doc.LineCount,move.LastTouched);
+        var starts=new int[Math.Max(0,hi-lo+1)];var ends=new int[starts.Length];
         var line=starts.Length==0?null:doc.GetLineByNumber(lo);
-        for(int i=0;i<starts.Length;i++){starts[i]=line.Offset;line=line.NextLine;}
+        for(int i=0;i<starts.Length;i++){starts[i]=line.Offset;ends[i]=line.EndOffset;line=line.NextLine;}
         int regionEnd=line==null?Int32.MaxValue:line.Offset;
         return delegate(int p){
-            if(starts.Length==0||p<starts[0])return p;
-            if(p>=regionEnd)return Math.Max(0,Math.Min(doc.TextLength,p+doc.TextLength-preLength));
+            if(starts.Length==0||p<starts[0])return Math.Min(p,doc.TextLength);
+            if(p>=regionEnd)return -1;
             int i=Array.BinarySearch(starts,p);if(i<0)i=~i-1;
-            int n=mapLine(lo+i);
-            if(n<1||n>doc.LineCount)return Math.Min(p,doc.TextLength);
+            int n=move.MapLine(lo+i);
+            if(n<1||n>doc.LineCount)return -1;
             var target=doc.GetLineByNumber(n);
-            return target.Offset+Math.Min(p-starts[i],target.Length);
+            return p==starts[i]?target.Offset:Math.Max(target.Offset,target.EndOffset-Math.Max(0,ends[i]-p));
         };
     }
 #if PROBES
-    internal bool ProbeMoveOutlineChapter(int sourceHeadingIndex,int targetHeadingIndex,bool insertAfter){
+    internal bool ProbeMoveOutlineChapter(int sourceHeadingIndex,int targetHeadingIndex,bool insertAfter,Action meanwhile=null){
         if(!OutlineMoveReady())return false;
-        return MoveOutlineChapter(HeadingStructure.Capture(source.Document,CancellationToken.None),sourceHeadingIndex,targetHeadingIndex,insertAfter);
+        var model=HeadingStructure.Capture(source.Document,CancellationToken.None);
+        if(meanwhile!=null)meanwhile();
+        return MoveOutlineChapter(model,sourceHeadingIndex,targetHeadingIndex,insertAfter);
     }
 #endif
     bool RefreshLargeSourceOutline(){
@@ -1008,7 +1038,7 @@ public partial class MainWindow {
         CaptureOutlineMoveOffsets(saved,document,offsets);
         return delegate(Func<int,int> mapOffset){
             var anchors=new Dictionary<OutlineStateAnchor,OutlineStateAnchor>();
-            foreach(var entry in offsets)anchors.Add(entry.Key,CreateOutlineStateAnchor(document,mapOffset(entry.Value)));
+            foreach(var entry in offsets){int at=mapOffset(entry.Value);if(at>=0)anchors.Add(entry.Key,CreateOutlineStateAnchor(document,at));}
             if(displayedOutlineDocument==document&&outlineHeadingItems!=null){
                 foreach(var row in outlineHeadingItems){
                     var node=row as SourceOutlineNode;

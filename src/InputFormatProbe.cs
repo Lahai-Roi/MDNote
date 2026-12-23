@@ -1545,7 +1545,7 @@ internal static class InputFormatProbeRunner {
                         Reset(window,formula);var body=editor.Document.GetLineByNumber(4);
                         editor.Select(back?body.EndOffset:body.Offset,0);Pump();word.Execute(null,editor.TextArea);Pump();
                         string emptied=editor.Document.Text;
-                        bool bodyKept=emptied==formula.Replace("x^2",string.Empty)&&MarkdownLivePreview.BlockAt(editor.Document,editor.Document.GetLineByNumber(4)).InMath;
+                        bool bodyKept=emptied==formula.Replace("x^2",back?"x^":"^2")&&MarkdownLivePreview.BlockAt(editor.Document,editor.Document.GetLineByNumber(4)).InMath;
                         Reset(window,formula);var closer=editor.Document.GetLineByNumber(5);
                         editor.Select(back?closer.EndOffset:closer.Offset,0);Pump();word.Execute(null,editor.TextArea);Pump();
                         check("structure gate matrix math body editable and closer protected "+word.Name,

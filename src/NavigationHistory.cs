@@ -60,7 +60,7 @@ internal sealed class NavigationHistory {
         Remap(back,mapOffset);Remap(forward,mapOffset);
     }
     void Remap(List<NavEntry> entries,Func<int,int> map){
-        for(int i=0;i<entries.Count;i++)entries[i]=Entry(map(entries[i].FallbackOffset));
+        for(int i=0;i<entries.Count;i++){int at=map(entries[i].FallbackOffset);if(at>=0)entries[i]=Entry(at);}
     }
 }
 public partial class MainWindow {

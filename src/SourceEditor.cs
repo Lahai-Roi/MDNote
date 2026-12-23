@@ -37,7 +37,7 @@ internal double MeasureMilliseconds;internal int MeasureCalls;protected override
 internal event EventHandler SelectionChanged;internal event EventHandler<DocumentChangeEventArgs> ContentDelta;TextDocument trackedDocument;
 bool documentUpdating,selectionChangedDuringUpdate;
 void TrackDocument(){
-    selectionChangedDuringUpdate=false;imeRectangleRefused=false;
+    EndAltBoxDrag();selectionChangedDuringUpdate=false;imeRectangleRefused=false;
     ClearCapturedImeResult();ClearDeferredImeSelection();ClearCommitPending();
     var dropped=imeParked;imeParked=null;
     if(dropped!=null&&imeTimer!=null)imeTimer.Stop();
@@ -48,7 +48,12 @@ void TrackDocument(){
     if(dropped!=null)foreach(var entry in dropped)if(entry.OnDropped!=null)entry.OnDropped();
 }
 void DocumentDelta(object sender,DocumentChangeEventArgs args){if(ContentDelta!=null)ContentDelta(this,args);}
-void DocumentChanging(object sender,DocumentChangeEventArgs args){DocumentHistory.BeforeDocumentChange((TextDocument)sender,args.Offset,args.RemovalLength,args.InsertionLength);}
+void DocumentChanging(object sender,DocumentChangeEventArgs args){
+    if(altBoxDragging&&(imeCommitInserting||IsImeCommitInput&&InputArea.HandlingInput))altBoxAnchor=RectangleSelectionHelper.AnchorAfter((TextDocument)sender,altBoxAnchor,args);
+    else EndAltBoxDrag();
+    if(RectangleSelectionHelper.HasMultipleRows(TextArea.Selection as RectangleSelection))TextArea.ClearSelection();
+    DocumentHistory.BeforeDocumentChange((TextDocument)sender,args.Offset,args.RemovalLength,args.InsertionLength);
+}
 void DocumentUpdateStarted(object sender,EventArgs e){documentUpdating=true;DocumentHistory.BeginEditGroup((TextDocument)sender,SelectionStart,HistorySelectionLength(),InputArea.Typing||typedKeyArmed,typingBroken,typedBackspaceArmed,HasSelectedText());}
 void DocumentUpdateFinished(object sender,EventArgs e){
     bool committed=false;
@@ -71,10 +76,8 @@ internal void EndTypingRun(){InputArea.Typing=false;typedKeyArmed=false;typedBac
 internal void BreakTypingRun(){EndTypingRun();typingBroken=true;}
 void ArmTypedInput(){typedKeyArmed=true;Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input,new Action(delegate{typedKeyArmed=false;}));}
 void ArmTypedBackspace(){ArmTypedInput();typedBackspaceArmed=true;Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input,new Action(delegate{typedBackspaceArmed=false;}));}
-bool boxAnchorPending,boxVerticalPending,boxExplicitAnchorPending,normalizingBox,altBoxDragging;
-int altBoxStartLine;
-double boxStartX=Double.NaN,boxEndX=Double.NaN,altBoxStartX=Double.NaN;
-System.Collections.Generic.Dictionary<int,ICSharpCode.AvalonEdit.TextViewPosition> boxRowsPending,altBoxRows;
+bool normalizingBox,altBoxDragging;
+RectangleSelectionHelper.BoxState altBoxAnchor;
 static bool IsVerticalBoxCommand(System.Windows.Input.ICommand command){
     return command==ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectUpByLine||
         command==ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectDownByLine;
@@ -87,80 +90,47 @@ static bool IsHorizontalBoxCommand(System.Windows.Input.ICommand command){
         command==ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectToLineStart||
         command==ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectToLineEnd;
 }
-void CaptureBoxAnchor(bool vertical){
-    boxAnchorPending=false;boxVerticalPending=vertical;boxExplicitAnchorPending=false;
-    boxStartX=Double.NaN;boxEndX=Double.NaN;boxRowsPending=null;
-    if(Document==null)return;
-    var box=TextArea.Selection as ICSharpCode.AvalonEdit.Editing.RectangleSelection;
-    if(box!=null){
-        boxRowsPending=RectangleSelectionHelper.CaptureRowReferences(TextArea,box);
-        if(RectangleSelectionHelper.TryGetBoxAnchors(TextArea,box,out boxStartX,out boxEndX,out boxExplicitAnchorPending))boxAnchorPending=true;
-        return;
-    }
-    try{boxStartX=boxEndX=RectangleSelectionHelper.CornerX(TextArea.TextView,TextArea.Caret.Position);boxAnchorPending=true;}
-    catch(InvalidOperationException){}
-}
-void BoxCommandExecuted(object sender,System.Windows.Input.ExecutedRoutedEventArgs e){
-    if(!boxAnchorPending||normalizingBox)return;
-    bool vertical=boxVerticalPending,explicitAnchor=boxExplicitAnchorPending;
-    double startX=boxStartX,endX=boxEndX;var rows=boxRowsPending;
-    boxAnchorPending=false;boxRowsPending=null;
-    if(!IsVerticalBoxCommand(e.Command)&&!IsHorizontalBoxCommand(e.Command))return;
-    normalizingBox=true;
-    try{RectangleSelectionHelper.NormalizeBoxAfterCommand(TextArea,startX,endX,vertical,explicitAnchor,rows);}
-    finally{normalizingBox=false;}
-}
-void EndAltBoxDrag(){altBoxDragging=false;altBoxStartX=Double.NaN;altBoxStartLine=0;altBoxRows=null;}
+void EndAltBoxDrag(){altBoxDragging=false;altBoxAnchor=null;}
 void AltBoxMouseDown(object sender,System.Windows.Input.MouseButtonEventArgs e){
     EndAltBoxDrag();
     var modifiers=System.Windows.Input.Keyboard.Modifiers;
     if((modifiers&System.Windows.Input.ModifierKeys.Alt)==0||Document==null)return;
-    var point=e.GetPosition(TextArea.TextView);
-    var scroll=TextArea.TextView.ScrollOffset;
-    double startX=Math.Max(0,point.X+scroll.X),startY=Math.Max(0,point.Y+scroll.Y);
-    altBoxDragging=true;
-    if((modifiers&System.Windows.Input.ModifierKeys.Shift)!=0){
-        var rect=TextArea.Selection as RectangleSelection;
-        if(rect!=null){
-            if(!RectangleSelectionHelper.TryGetStartAnchor(TextArea,rect,out altBoxStartX,out altBoxRows)){EndAltBoxDrag();return;}
-            altBoxStartLine=rect.StartPosition.Line;
-        }else{
-            var anchorPos=TextArea.Selection.IsEmpty?TextArea.Caret.Position:TextArea.Selection.StartPosition;
-            altBoxStartLine=anchorPos.Line;
-            altBoxRows=new Dictionary<int,TextViewPosition>{{anchorPos.Line,anchorPos}};
-            try{altBoxStartX=RectangleSelectionHelper.CornerX(TextArea.TextView,anchorPos);}
-            catch(InvalidOperationException){EndAltBoxDrag();}
-        }
-    }else{
-        altBoxStartX=startX;
-        TextViewPosition startPos;
-        if(RectangleSelectionHelper.TryHitPointerPosition(TextArea,startX,startY,out startPos)){
-            altBoxStartLine=startPos.Line;
-            altBoxRows=new Dictionary<int,TextViewPosition>{{startPos.Line,startPos}};
-        }
+    if(imeComposing)CompleteComposition();
+    if((modifiers&System.Windows.Input.ModifierKeys.Shift)!=0)altBoxAnchor=RectangleSelectionHelper.DragAnchor(TextArea);
+    else{
+        var point=AltBoxPoint(e);
+        altBoxAnchor=RectangleSelectionHelper.DragAnchor(TextArea,point.X,point.Y);
     }
+    altBoxDragging=altBoxAnchor!=null;
+}
+Point AltBoxPoint(System.Windows.Input.MouseEventArgs e){
+    var point=e.GetPosition(TextArea.TextView);var scroll=TextArea.TextView.ScrollOffset;
+    return new Point(Math.Max(0,point.X+scroll.X),Math.Max(0,point.Y+scroll.Y));
+}
+void ExtendAltBox(System.Windows.Input.MouseEventArgs e){
+    var point=AltBoxPoint(e);
+    normalizingBox=true;
+    try{RectangleSelectionHelper.DragBox(TextArea,altBoxAnchor,point.X,point.Y);}
+    finally{normalizingBox=false;}
 }
 void AltBoxMouseUpdate(object sender,System.Windows.Input.MouseEventArgs e){
     if(!altBoxDragging||normalizingBox)return;
     if(e.LeftButton!=System.Windows.Input.MouseButtonState.Pressed){EndAltBoxDrag();return;}
-    var point=e.GetPosition(TextArea.TextView);
-    double endX=Math.Max(0,point.X+TextArea.TextView.ScrollOffset.X),endY=Math.Max(0,point.Y+TextArea.TextView.ScrollOffset.Y);
-    normalizingBox=true;
-    try{RectangleSelectionHelper.NormalizeBoxAfterMouse(TextArea,altBoxStartX,endX,endY,altBoxRows,altBoxStartLine);}
-    finally{normalizingBox=false;}
+    ExtendAltBox(e);
 }
 void AltBoxMouseUp(object sender,System.Windows.Input.MouseButtonEventArgs e){
     if(e.ChangedButton!=System.Windows.Input.MouseButton.Left)return;
-    if(!altBoxDragging||normalizingBox){EndAltBoxDrag();return;}
-    var point=e.GetPosition(TextArea.TextView);
-    double endX=Math.Max(0,point.X+TextArea.TextView.ScrollOffset.X),endY=Math.Max(0,point.Y+TextArea.TextView.ScrollOffset.Y);
-    normalizingBox=true;
-    try{RectangleSelectionHelper.NormalizeBoxAfterMouse(TextArea,altBoxStartX,endX,endY,altBoxRows,altBoxStartLine);}
-    finally{normalizingBox=false;EndAltBoxDrag();}
+    try{if(altBoxDragging&&!normalizingBox)ExtendAltBox(e);}
+    finally{EndAltBoxDrag();}
 }
 void TypingCommandExecuting(object sender,System.Windows.Input.ExecutedRoutedEventArgs e){
-    if(IsVerticalBoxCommand(e.Command)){CaptureBoxAnchor(true);BreakTypingRun();return;}
-    if(IsHorizontalBoxCommand(e.Command)){CaptureBoxAnchor(false);BreakTypingRun();return;}
+    bool vertical=IsVerticalBoxCommand(e.Command);
+    if(vertical||IsHorizontalBoxCommand(e.Command)){
+        BreakTypingRun();
+        if(!e.Handled&&(TextArea.Selection is RectangleSelection||TextArea.Options.EnableRectangularSelection))
+            e.Handled=vertical?RectangleSelectionHelper.StepBox(TextArea,e.Command==ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectUpByLine):RectangleSelectionHelper.StepAcross(TextArea,e.Command);
+        return;
+    }
     if(e.Command==EditingCommands.TabForward||e.Command==EditingCommands.TabBackward){BreakTypingRun();return;}
     if(e.Handled||TryHandleRawRectangleDelete(e))return;
     if(e.Command==EditingCommands.Backspace){ArmTypedBackspace();return;}
@@ -168,14 +138,16 @@ void TypingCommandExecuting(object sender,System.Windows.Input.ExecutedRoutedEve
         e.Command==System.Windows.Input.ApplicationCommands.Delete||e.Command==System.Windows.Input.ApplicationCommands.Cut||e.Command==System.Windows.Input.ApplicationCommands.Paste)BreakTypingRun();
 }
 bool TryHandleRawRectangleDelete(System.Windows.Input.ExecutedRoutedEventArgs e){
-    if(e.Handled||RectangleEditSession!=null||IsReadOnly||Document==null)return false;
+    if(e.Handled||Document==null)return false;
     var command=e.Command;
     bool back=command==System.Windows.Documents.EditingCommands.Backspace;
     bool del=command==System.Windows.Documents.EditingCommands.Delete;
-    bool appDel=command==System.Windows.Input.ApplicationCommands.Delete;
+    bool appDel=command==System.Windows.Input.ApplicationCommands.Delete,cut=command==System.Windows.Input.ApplicationCommands.Cut;
     bool wordBack=command==System.Windows.Documents.EditingCommands.DeletePreviousWord;
     bool wordDel=command==System.Windows.Documents.EditingCommands.DeleteNextWord;
-    if(!back&&!del&&!appDel&&!wordBack&&!wordDel)return false;
+    if(!back&&!del&&!appDel&&!wordBack&&!wordDel&&!cut)return false;
+    if(RectangleSelectionHelper.CollapseEmptySpace(TextArea)){BreakTypingRun();e.Handled=true;return true;}
+    if(cut||RectangleEditSession!=null||IsReadOnly)return false;
     var rectangle=TextArea.Selection as ICSharpCode.AvalonEdit.Editing.RectangleSelection;
     if(!RectangleSelectionHelper.HasMultipleRows(rectangle))return false;
     if(RefusesRectangleEdit()){e.Handled=true;return true;}
@@ -199,7 +171,7 @@ void ShowRectangleRefusal(){
 }
 void TypingFocusLost(object sender,System.Windows.Input.KeyboardFocusChangedEventArgs e){
     if(IsKeyboardFocusWithin)return;
-    boxAnchorPending=false;EndAltBoxDrag();
+    EndAltBoxDrag();
     StopPressWatch();DisarmButtonCaret();
     BreakTypingRun();
 }
@@ -228,7 +200,6 @@ void NotifySelectionChanged(){
 internal void NotifyToolsChanged(){if(SelectionChanged!=null)SelectionChanged(this,EventArgs.Empty);}
 internal SourceEditor():base(new SafeAutomationTextArea()){TextArea.CommandBindings.Insert(0,new System.Windows.Input.CommandBinding(System.Windows.Input.ApplicationCommands.SelectAll,SelectAllExecuted));TextArea.KeepImeCompositionWindow=KeepCjkCompositionWindow;DocumentChanged+=delegate{TrackDocument();};TrackDocument();Options.EnableHyperlinks=false;Options.EnableEmailHyperlinks=false;Options.AllowScrollBelowDocument=false;Options.ConvertTabsToSpaces=false;TextArea.SelectionChanged+=delegate{NotifySelectionChanged();};TextArea.Caret.PositionChanged+=delegate{NotifySelectionChanged();ScheduleCompositionFont();CaretPositionChangedForCommit(null,EventArgs.Empty);};TextArea.TextView.VisualLinesChanged+=delegate{ScheduleCompositionFont();};TextArea.TextEntering+=ImeResultEntering;TextArea.TextEntering+=TypingEntering;TextArea.TextEntered+=TypingEntered;TextArea.TextEntering+=CompositionCommitEntering;TextArea.TextEntering+=RectangleTextEntering;TextArea.AddHandler(System.Windows.Input.TextCompositionManager.TextInputEvent,new System.Windows.Input.TextCompositionEventHandler(TypingInputEnded),true);
 TextArea.AddHandler(System.Windows.Input.CommandManager.PreviewExecutedEvent,new System.Windows.Input.ExecutedRoutedEventHandler(TypingCommandExecuting),true);
-TextArea.AddHandler(System.Windows.Input.CommandManager.ExecutedEvent,new System.Windows.Input.ExecutedRoutedEventHandler(BoxCommandExecuted),true);
 TextArea.PreviewMouseLeftButtonDown+=AltBoxMouseDown;TextArea.AddHandler(System.Windows.Input.Mouse.MouseMoveEvent,new System.Windows.Input.MouseEventHandler(AltBoxMouseUpdate),true);TextArea.AddHandler(System.Windows.Input.Mouse.MouseUpEvent,new System.Windows.Input.MouseButtonEventHandler(AltBoxMouseUp),true);
 TextArea.PreviewLostKeyboardFocus+=ImePreviewLostKeyboardFocus;TextArea.LostKeyboardFocus+=TypingFocusLost;TextArea.LostKeyboardFocus+=delegate{Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background,new Action(delegate{RefreshCompositionState("lost focus");}));};System.Windows.DataObject.AddCopyingHandler(TextArea,DragCopying);TextArea.GotKeyboardFocus+=delegate{HookIme();if(imeSource!=null)QueueCompositionFont(imeSource.Handle);ScheduleCompositionFont();};TextArea.PreviewMouseDown+=ImeMouseDown;Loaded+=delegate{HookIme();if(imeParked!=null)ArmImeTimeout();};Unloaded+=delegate{StopPressWatch();DisarmButtonCaret();if(imeTimer!=null)imeTimer.Stop();TextArea.Caret.Hide();UnhookIme();};PresentationSource.AddSourceChangedHandler(this,ImeSourceChanged);if(ImeTrace.Enabled)TraceCompositionEvents();}
 void TraceCompositionEvents(){
@@ -1914,7 +1885,7 @@ sealed class RectangleImeLayer:FrameworkElement,IDisposable{
     readonly MarkdownLivePreview.Session session;
     readonly bool hidden,allowed;
     readonly int first,last;
-    double leftX;
+    List<RectangleSelectionHelper.BoxRow> rows;
     ImeInlineGenerator previous;
     ImeCellSpanProvider previousSpan;
     Rect[] characters;
@@ -1943,7 +1914,7 @@ sealed class RectangleImeLayer:FrameworkElement,IDisposable{
     internal void Update(string text,byte[] attrs,int cursor){
         if(!allowed||!Current)return;
         if(!Active){
-            leftX=session!=null&&session.Options.WordWrap?RectangleSelectionHelper.RectangleLeftX(owner.TextArea,box):Double.NaN;
+            rows=RectangleSelectionHelper.StateOf(owner.TextArea,box).Rows;
             previous=owner.imeInline;previousSpan=owner.ImeCellSpan;
             // Keep the registered generator dormant; native IME queries still need the current preedit.
             owner.imeInline=new ImeInlineGenerator(owner);
@@ -2003,7 +1974,6 @@ sealed class RectangleImeLayer:FrameworkElement,IDisposable{
     int SliceAt(DocumentLine line){
         int number=line.LineNumber;
         if(number<first||number>last)return -1;
-        if(slices.Count==last-first+1)return number-first;
         int low=0,high=slices.Count;
         while(low<high){
             int mid=low+(high-low)/2;
@@ -2012,7 +1982,6 @@ sealed class RectangleImeLayer:FrameworkElement,IDisposable{
         return low<slices.Count&&slices[low].StartOffset<=line.EndOffset?low:-1;
     }
     Brush Paper(){
-        if(session!=null)return session.Colors.Background;
         for(DependencyObject node=owner;node!=null;node=TextInputParent(node)){
             Brush background=node is Control?((Control)node).Background:node is Panel?((Panel)node).Background:node is Border?((Border)node).Background:null;
             var solid=background as SolidColorBrush;
@@ -2054,7 +2023,7 @@ sealed class RectangleImeLayer:FrameworkElement,IDisposable{
                         y+=existing.Height;
                     }
                 }else{
-                    var row=new RectangleRow(owner,visual,slices,index,tail,leftX,defaults);
+                    var row=new RectangleRow(owner,visual,slices,index,tail,rows,defaults);
                     int caretLine=owner.TextArea.Caret.Line;
                     bool active=visual.FirstDocumentLine.LineNumber==caretLine||visual.LastDocumentLine.LineNumber==caretLine;
                     if(active)characters=new Rect[current.Text.Length+1];
@@ -2171,7 +2140,7 @@ sealed class RectangleRow:Tf.TextSource{
     internal int Column,Begin,End;
     internal bool Multiple;
     internal int Length{get{return text.Length;}}
-    internal RectangleRow(SourceEditor owner,VisualLine visual,IList<SelectionSegment> slices,int index,int tail,double leftX,Tf.TextRunProperties defaults){
+    internal RectangleRow(SourceEditor owner,VisualLine visual,IList<SelectionSegment> slices,int index,int tail,List<RectangleSelectionHelper.BoxRow> rows,Tf.TextRunProperties defaults){
         this.owner=owner;this.visual=visual;this.slices=slices;this.firstSlice=index;this.defaults=defaults;
         var slice=slices[index];
         int content=RectangleSelectionHelper.ContentVisualLength(visual);
@@ -2185,7 +2154,7 @@ sealed class RectangleRow:Tf.TextSource{
                 int at=Math.Max(column,skip);
                 while(!inserted&&from<=end){
                     Copy(span.Value,at,from);
-                    Insert(slice,from,leftX);
+                    Insert(slice,from,rows[index].Left.Pad);
                     at=skip=to;inserted=true;
                     if(index+1<slices.Count&&slices[index+1].StartOffset<=visual.FirstDocumentLine.EndOffset)index++;
                     else if(tail>index)index=tail;
@@ -2201,7 +2170,7 @@ sealed class RectangleRow:Tf.TextSource{
             }
             if(column>=content)break;
         }
-        if(!inserted)Insert(slice,from,leftX);
+        if(!inserted)Insert(slice,from,rows[index].Left.Pad);
         text=buffer.ToString();
     }
     int Position(int offset,int suggested,int content){
@@ -2210,7 +2179,7 @@ sealed class RectangleRow:Tf.TextSource{
         if(suggested>=0&&suggested<=content&&visual.GetRelativeOffset(suggested)==relative)return suggested;
         return Math.Min(content,visual.GetVisualColumn(relative));
     }
-    void Insert(SelectionSegment slice,int column,double leftX){
+    void Insert(SelectionSegment slice,int column,int pad){
         var gen=owner.imeInline;
         int styleOffset=owner.ImeStyleAt(slice.StartOffset);
         bool marker;
@@ -2218,8 +2187,7 @@ sealed class RectangleRow:Tf.TextSource{
         Tf.TextRunProperties basis=element==null?defaults:element.TextRunProperties;
         if(basis==null||basis.Typeface==null||basis.FontRenderingEmSize<4)basis=defaults;
         basis=ImeInlineStyle.UnselectedForegroundProps(owner,visual,slices,element,basis,defaults,firstSlice);
-        int pad=slice.Length==0?RectangleSelectionHelper.VisibleRectanglePad(owner.TextArea,slice,leftX,visual):0;
-        if(pad>0)Append(new string(' ',pad),basis);
+        if(slice.Length==0&&pad>0)Append(new string(' ',pad),basis);
         var props=ImeInlineStyle.WithPending(owner,ImeInlineStyle.WithSpanBackground(owner,styleOffset,slice.StartOffset,basis));
         var ime=new ImeInlineSource(gen.Text,gen.Attrs,props);
         if(Begin!=End)Multiple=true;

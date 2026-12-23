@@ -764,6 +764,7 @@ internal static class LineMoveHostProbe {
             string plain = Write(dir, "linemove-host.txt", "one\ntwo\nthree");
             MoveCases(markdown);
             VerbatimUndoCase(markdown);
+            FoldedViewCases(markdown);
             PlainCases(plain);
             FirstDelimiterCases(Write(dir, "linemove-first-delimiter.txt", "one"));
             MarkdownFirstDelimiterCases(markdown);
@@ -920,6 +921,35 @@ internal static class LineMoveHostProbe {
             Call(window, "Undo");
             Pump();
             note("one undo restores duplicate and dependent indentation", editor.Document.Text == numbered, "text=[" + editor.Document.Text + "]");
+        } finally {
+            Discard(window);
+            window.Close();
+        }
+    }
+
+    static void FoldedViewCases(string markdown) {
+        MainWindow window = OpenDoc(markdown, true);
+        try {
+            SourceEditor editor = SourceOf(window);
+            foreach (bool folds in new[] { true, false }) foreach (bool duplicate in new[] { false, true }) {
+                string name = (duplicate ? "duplicate" : "move") + (folds ? " below folds" : " without folds");
+                string text = V290Probe.FoldedView("a\nb\nc", folds), changed = V290Probe.FoldedView(duplicate ? "a\na\nb\nc" : "b\na\nc", folds);
+                ResetCase(window, text, false);
+                bool ready = V290Probe.PlaceFoldedView(window, folds);
+                editor.Select(editor.Document.GetLineByNumber(window.ProbeLineOf("a")).Offset, 0);
+                Pump(50);
+                string top = window.ProbeTopLine(), headings = window.ProbeFoldedHeadings;
+                int depth = window.ProbeUndoDepth;
+                SendKey(window, System.Windows.Input.Key.Down, duplicate ? System.Windows.Input.ModifierKeys.Alt | System.Windows.Input.ModifierKeys.Shift : System.Windows.Input.ModifierKeys.Alt);
+                Pump(80);
+                note(name + " keeps the view and adds one undo step", ready && editor.Document.Text == changed && window.ProbeTopLine() == top && window.ProbeUndoDepth == depth + 1,
+                    "ready=" + ready + " " + top + " became " + window.ProbeTopLine() + " depth=" + window.ProbeUndoDepth);
+                note(name + " keeps the folds", window.ProbeFoldedHeadings == headings && (!folds || window.ProbeLineFolded(window.ProbeLineOf("hidden 1"))), window.ProbeFoldedHeadings);
+                Call(window, "Undo");
+                Pump(80);
+                note(name + " undo keeps the view", editor.Document.Text == text && window.ProbeTopLine() == top, top + " became " + window.ProbeTopLine());
+                note(name + " undo keeps the folds", window.ProbeFoldedHeadings == headings && (!folds || window.ProbeLineFolded(window.ProbeLineOf("hidden 1"))), window.ProbeFoldedHeadings);
+            }
         } finally {
             Discard(window);
             window.Close();

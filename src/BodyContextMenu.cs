@@ -14,8 +14,8 @@ public partial class MainWindow {
 #endif
     ContextMenu bodyMenu;
     MenuItem bodyCodeCopy,bodyCut,bodyCopy,bodyCopyPlain,bodyPaste,bodyPastePlain,bodySelectAll,bodyLink;
-    MenuItem bodyTableColumnLeft,bodyTableColumnRight,bodyTableRowUp,bodyTableRowDown;
-    Separator bodySepCode,bodySepAll,bodySepPaste,bodySepLink,bodySepTable;
+    MenuItem bodyTableColumnLeft,bodyTableColumnRight,bodyTableRowUp,bodyTableRowDown,bodySortUp,bodySortDown,bodyUnique,bodyCompare;
+    Separator bodySepCode,bodySepAll,bodySepPaste,bodySepCompare,bodySepLink,bodySepLines,bodySepTable;
     int bodyMenuPressAt=-1;TextAnchor bodyMenuPressAnchor;TextDocument bodyMenuPressDocument;bool bodyMenuPressDrawn;int bodyMenuOpens;
     Action bodyPressCleanup;SourceEditor bodyPressOwner;
     SourceEditor bodyMenuSource;TextDocument bodyCodeDocument,bodyTableDocument;TextAnchor bodyCodeStart,bodyCodeEnd,bodyTableAnchor;
@@ -213,8 +213,14 @@ public partial class MainWindow {
         bodySepPaste=BodySeparator();
         bodyPaste=BodyItem("붙여넣기","edit.paste",delegate{PasteClipboard(false);});
         bodyPastePlain=BodyItem("서식 없이 붙여넣기","edit.pastePlain",delegate{PasteClipboard(true);});
+        bodySepCompare=BodySeparator();
+        bodyCompare=BodyItem("클립보드와 문서비교","",CompareWithClipboardFromMenu);
         bodySepLink=BodySeparator();
         bodyLink=BodyItem("링크","format.link",delegate{RunAfterCompositionOrNow(InsertLink);});
+        bodySepLines=BodySeparator();
+        bodySortUp=BodyItem("줄 오름차순 정렬","edit.sortLinesAscending",delegate{SortSelectedLines(false);});
+        bodySortDown=BodyItem("줄 내림차순 정렬","edit.sortLinesDescending",delegate{SortSelectedLines(true);});
+        bodyUnique=BodyItem("중복된 줄 지우기","edit.removeDuplicateLines",RemoveDuplicateLines);
         bodySepTable=BodySeparator();
         bodyTableColumnLeft=BodyItem("열 왼쪽으로 이동","table.moveColumnLeft",delegate{RunBodyTableMove(0);});
         bodyTableColumnRight=BodyItem("열 오른쪽으로 이동","table.moveColumnRight",delegate{RunBodyTableMove(1);});
@@ -260,8 +266,11 @@ public partial class MainWindow {
         bodyPaste.Visibility=BodyShown(edit);bodyPaste.IsEnabled=edit&&!busy&&place;
         bodyPastePlain.Visibility=BodyShown(edit);bodyPastePlain.IsEnabled=edit&&!busy&&place;
         bodySelectAll.IsEnabled=editor!=null&&editor.Document!=null;
+        bodyCompare.IsEnabled=editor!=null&&editor.Document!=null&&!busy;
         bool link=!PlainText&&edit&&selected;
         bodySepLink.Visibility=BodyShown(link);bodyLink.Visibility=BodyShown(link);bodyLink.IsEnabled=link&&!busy&&!LinkRejectsSelection();
+        bool lines=place&&CanEditSelectedLines();
+        bodySepLines.Visibility=BodyShown(lines);bodySortUp.Visibility=BodyShown(lines);bodySortDown.Visibility=BodyShown(lines);bodyUnique.Visibility=BodyShown(lines);
         bool canColLeft=false,canColRight=false,canRowUp=false,canRowDown=false;
         bool tableMenu=!PlainText&&edit&&place&&editor!=null&&editor.Document!=null&&LiveTableAt(offset)&&MarkdownTableCommands.CanMoveTableAxis(editor.Document,offset,out canColLeft,out canColRight,out canRowUp,out canRowDown);
         bodyTableDocument=tableMenu?editor.Document:null;bodyTableAnchor=null;

@@ -14,7 +14,7 @@ namespace MDNote {
 internal enum HtmlTableAlign { None = 0, Left = 1, Center = 2, Right = 3 }
 
 internal sealed class HtmlTableRun {
-    internal string Text, ImageSrc, ImageAlt;
+    internal string Text, ImageSrc, ImageAlt, Href;
     internal double ImageWidth, ImageHeight;
     internal bool Break, Bold, Italic, Code, Strike, Underline;
 }
@@ -553,26 +553,26 @@ internal sealed class HtmlTableModel {
     }
 
     struct InlineFrame {
-        internal string Tag;
+        internal string Tag, Href;
         internal bool Bold, Italic, Code, Strike, Underline, Skip;
     }
 
-    internal static HtmlTableModel Parse(string source, bool keepImages = false) {
+    internal static HtmlTableModel Parse(string source, bool keepTargets = false, List<InlineHtml.Tag> targets = null) {
         HtmlTableVisibleMap unused;
-        return ParseCore(source, false, 0, out unused, keepImages);
+        return ParseCore(source, false, 0, out unused, keepTargets, targets);
     }
 
     internal static bool ParseVisible(string source, int baseOffset, out HtmlTableVisibleMap visibleMap) {
         return ParseCore(source, true, baseOffset, out visibleMap, false) != null;
     }
 
-    static HtmlTableModel ParseCore(string source, bool recordMap, int baseOffset, out HtmlTableVisibleMap visibleMap, bool keepImages) {
+    static HtmlTableModel ParseCore(string source, bool recordMap, int baseOffset, out HtmlTableVisibleMap visibleMap, bool keepTargets, List<InlineHtml.Tag> targets = null) {
         visibleMap = null;
         if (string.IsNullOrEmpty(source) || source.Length > SourceLimit) return null;
         int lineCount = 1;
         for (int i = source.IndexOf('\n'); i >= 0; i = source.IndexOf('\n', i + 1))
             if (++lineCount > BlockLines) return null;
-        var parser = new Parser(source, recordMap, baseOffset, keepImages && !recordMap);
+        var parser = new Parser(source, recordMap, baseOffset, keepTargets && !recordMap, targets);
         return parser.Run(out visibleMap);
     }
 
@@ -604,12 +604,14 @@ internal sealed class HtmlTableModel {
         bool cellLineStart, cellPendingBreak;
         int cellBreakStart, cellBreakEnd;
         readonly List<InlineFrame> inlineStack = new List<InlineFrame>();
-        readonly bool keepImages;
+        readonly bool keepTargets;
+        readonly List<InlineHtml.Tag> targets;
 
-        internal Parser(string source, bool recordMap, int baseOffset, bool keepImages) {
+        internal Parser(string source, bool recordMap, int baseOffset, bool keepTargets, List<InlineHtml.Tag> targets) {
             src = source;
             len = source.Length;
-            this.keepImages = keepImages;
+            this.keepTargets = keepTargets;
+            this.targets = targets;
             this.recordMap = recordMap;
             this.baseOffset = baseOffset;
             if (recordMap) {
@@ -908,6 +910,7 @@ internal sealed class HtmlTableModel {
                 for (int i = inlineStack.Count - 1; i >= 0; i--) {
                     if (inlineStack[i].Tag == tag) {
                         inlineStack.RemoveRange(i, inlineStack.Count - i);
+                        if (tag == "picture") Report(tag, true, tagStart, tagEnd);
                         break;
                     }
                 }
@@ -926,8 +929,8 @@ internal sealed class HtmlTableModel {
             if (tag == "img") {
                 if (!skip) {
                     TagAttributes attrs = ReadAttributes(tag, tagStart, tagEnd);
-                    string imgSrc = keepImages && attrs.Src != null ? attrs.Src.Trim() : "";
-                    if (keepImages && imgSrc.Length > 0) {
+                    string imgSrc = keepTargets && attrs.Src != null ? attrs.Src.Trim() : "";
+                    if (keepTargets && imgSrc.Length > 0) {
                         if (pendingBreak) {
                             EmitLineBreak(runs, spans, breakStart, breakEnd, ref lineStart);
                             pendingBreak = false;
@@ -935,8 +938,9 @@ internal sealed class HtmlTableModel {
                         InlineFrame style = inlineStack.Count > 0 ? inlineStack[inlineStack.Count - 1] : new InlineFrame();
                         runs.Add(new HtmlTableRun {
                             Text = "", ImageSrc = imgSrc, ImageAlt = attrs.Alt ?? "", ImageWidth = attrs.Width, ImageHeight = attrs.Height,
-                            Bold = style.Bold, Italic = style.Italic, Code = style.Code, Strike = style.Strike, Underline = style.Underline
+                            Bold = style.Bold, Italic = style.Italic, Code = style.Code, Strike = style.Strike, Underline = style.Underline, Href = style.Href
                         });
+                        Report(tag, false, tagStart, tagEnd);
                         lineStart = false;
                     } else if (!string.IsNullOrEmpty(attrs.Alt)) {
                         string clean = CollapseAsciiWhitespace(attrs.Alt);
@@ -946,13 +950,16 @@ internal sealed class HtmlTableModel {
                 }
                 return;
             }
+            if (!skip && tag == "source") Report(tag, false, tagStart, tagEnd);
             if (!skip && IsCellBlockTag(tag) && runs.Count > 0 && !lineStart && !pendingBreak) {
                 pendingBreak = true;
                 breakStart = baseOffset + tagStart;
                 breakEnd = baseOffset + tagEnd;
             }
-            if (selfClosing || tag == "hr" || tag == "wbr" || tag == "meta" || tag == "link" || tag == "input" || tag == "col" || tag == "colgroup") return;
+            bool link = keepTargets && tag == "a";
+            if (selfClosing && !link || tag == "hr" || tag == "wbr" || tag == "meta" || tag == "link" || tag == "input" || tag == "col" || tag == "colgroup") return;
             InlineFrame parent = inlineStack.Count > 0 ? inlineStack[inlineStack.Count - 1] : new InlineFrame();
+            string href = link ? InlineHtml.Attribute(src, new InlineHtml.Tag { Name = tag, Start = tagStart, End = tagEnd }, "href").Trim() : "";
             var next = new InlineFrame {
                 Tag = tag,
                 Bold = parent.Bold || tag == "b" || tag == "strong",
@@ -960,9 +967,15 @@ internal sealed class HtmlTableModel {
                 Code = parent.Code || tag == "code" || tag == "kbd" || tag == "samp",
                 Strike = parent.Strike || tag == "s" || tag == "del" || tag == "strike",
                 Underline = parent.Underline || tag == "u" || tag == "ins",
+                Href = href.Length > 0 ? href : parent.Href,
                 Skip = parent.Skip
             };
             inlineStack.Add(next);
+            if (href.Length > 0 || tag == "picture") Report(tag, false, tagStart, tagEnd);
+        }
+
+        void Report(string tag, bool closing, int tagStart, int tagEnd) {
+            if (targets != null) targets.Add(new InlineHtml.Tag { Name = tag, Closing = closing, Start = tagStart, End = tagEnd });
         }
 
         static string CollapseAsciiWhitespace(string s) {
@@ -1033,13 +1046,13 @@ internal sealed class HtmlTableModel {
             }
             if (runs.Count > 0) {
                 HtmlTableRun last = runs[runs.Count - 1];
-                if (!last.Break && last.ImageSrc == null && last.Bold == style.Bold && last.Italic == style.Italic && last.Code == style.Code && last.Strike == style.Strike && last.Underline == style.Underline) {
+                if (!last.Break && last.ImageSrc == null && last.Href == style.Href && last.Bold == style.Bold && last.Italic == style.Italic && last.Code == style.Code && last.Strike == style.Strike && last.Underline == style.Underline) {
                     last.Text += appended;
                     return;
                 }
             }
             runs.Add(new HtmlTableRun {
-                Text = appended, Bold = style.Bold, Italic = style.Italic, Code = style.Code, Strike = style.Strike, Underline = style.Underline
+                Text = appended, Bold = style.Bold, Italic = style.Italic, Code = style.Code, Strike = style.Strike, Underline = style.Underline, Href = style.Href
             });
         }
 
@@ -1091,7 +1104,7 @@ internal sealed class HtmlTableModel {
                 int valEnd = p;
                 if (quote != '\0' && p < stop) p++;
                 if (tag == "img") {
-                    if (!keepImages) {
+                    if (!keepTargets) {
                         if (!SliceEquals(src, keyStart, keyEnd, "alt")) continue;
                         attrs.Alt = DecodeAllEntities(src.Substring(valStart, valEnd - valStart));
                         break;

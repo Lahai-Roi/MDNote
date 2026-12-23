@@ -398,6 +398,7 @@ public partial class MainWindow {
                 "before="+outlineBefore+", broken="+outlineUpdatedAfterBreak+", restored="+outlineUpdatedAfterRestore);
             VerifyR15OutlineAndShortcut(check);
             VerifyR16OutlineFreshness(live,check);
+            VerifyLateAnchors(live,check);
             live.saved=live.text;live.savedTextMode=live.PlainText;live.Close();live=null;
             Verify271ForegroundOwnership(outDir,check);
         }catch(Exception ex){all=false;exit=2;report.Append("EXCEPTION ").Append(ex).Append('\n');}
@@ -683,6 +684,32 @@ public partial class MainWindow {
                 "initial="+baseline+", applied="+applied+", undone="+undone+", redone="+redone+", tree hidden="+hidden);
         }
         window.SetOutlinePanel(false);
+    }
+    static void VerifyLateAnchors(MainWindow window,Action<string,bool,string> check){
+        var text=new StringBuilder();
+        for(int i=0;i<4500;i++)text.Append("line ").Append(i).Append('\n');
+        text.Append("\n## Late Target\n");
+        for(int i=0;i<500;i++)text.Append("tail ").Append(i).Append('\n');
+        string late=text.ToString();int expected=late.IndexOf("## Late Target",StringComparison.Ordinal);
+        window.ShowOutlineTab(false);
+        foreach(string route in new[]{"sync","outline","async"}){
+            window.SetOutlinePanel(route=="outline");
+            window.SetText(late+route);window.SetMode(true);window.UpdateLayout();
+            if(route=="outline")LinkProbeWaitFor(window,delegate{return Object.ReferenceEquals(window.displayedOutlineVersion,window.source.Document.Version);},4000);
+            window.source.Select(0,0);
+            var document=window.source.Document;var session=window.livePreview;
+            bool unread=session!=null&&!session.Info(document.GetLineByOffset(expected)).StateKnown;
+            int listed=route=="outline"?window.TryOutlineAnchor("late-target"):-1;
+            if(route=="async")window.StartLiveAnchorSearch(document,"late-target");else window.OpenLiveAnchor("#late-target");
+            LinkProbeWaitFor(window,delegate{return window.source.CaretOffset==expected;},4000);
+            check("a heading past the first 2,000 lines is reached by the "+route+" route",(unread||route=="outline")&&window.source.CaretOffset==expected&&(route!="outline"||listed==expected),
+                "unread="+unread+", caret="+window.source.CaretOffset+"/"+expected+", listed="+listed);
+        }
+        window.SetOutlinePanel(false);
+        window.SetText("```\n# Code\n```\n\n# Real\n");LinkProbePump(window);
+        var shown=window.source.Document;var known=window.livePreview;
+        var code=shown.GetLineByNumber(2);var real=shown.GetLineByNumber(5);
+        check("a known code line that looks like a heading is no anchor",known!=null&&known.Info(code).StateKnown&&!LiveAnchorAt(shown,known,code,"code")&&LiveAnchorAt(shown,known,real,"real"),null);
     }
     static void VerifyR16RawOutlineEdit(MainWindow window,Action<string,bool,string> check,string name,string fixture,int line,int column,string oldText,string newText,int beforeCount,int afterCount,string restoredTitle,bool raw){
         window.SetText(fixture);LinkProbePump(window);LinkProbeWaitForOutline(window);

@@ -412,9 +412,22 @@ internal static partial class MarkdownLivePreview {
             ClearDetailsSections();
             detailsRedraw = null; detailsTopSeen = null; detailsTopSeenOffset = Double.NaN; detailsSeen = false;
         }
-        internal void RefreshDetailsFoldsAfterRemap() {
-            ResetDetailsLayout();
-            View.Redraw();
+        internal Action<Func<int, int>> CaptureDetailsRemap() {
+            var hosts = new List<int>();
+            if (detailsSections != null) foreach (var pair in detailsSections)
+                if (pair.Value.Section.IsCollapsed && !pair.Key.IsDeleted) hosts.Add(pair.Key.LineNumber);
+            return delegate(Func<int, int> mapLine) {
+                ClearHeadingSections();
+                ResetDetailsLayout();
+                foreach (int host in hosts) {
+                    int number = mapLine(host);
+                    if (number < 1 || number > Document.LineCount) continue;
+                    DocumentLine summary = Document.GetLineByNumber(number);
+                    lines.Remove(summary);
+                    if (blocks.TryEnsure(Math.Min(Document.LineCount, number + HtmlLineLimit), int.MaxValue)) PrepareDetails(summary, Info(summary));
+                }
+                View.Redraw();
+            };
         }
         bool DetailsVisibleCandidate(out DocumentLine candidate) {
             candidate = null;

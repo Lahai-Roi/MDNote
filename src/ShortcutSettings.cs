@@ -58,7 +58,8 @@ namespace MDNote {public partial class MainWindow {
         if(command.Scope!=ShortcutScope.Window&&(focused is TreeView||focused is TreeViewItem||
             outlineHost!=null&&outlineHost.IsKeyboardFocusWithin))return false;
         if(ImmersionPopupOpen()||MenuOwnsFocus()||IsDocumentDialogOpen)return false;
-        bool lineCommand=id=="edit.moveLineUp"||id=="edit.moveLineDown"||id=="edit.duplicateLineUp"||id=="edit.duplicateLineDown";
+        bool lineCommand=id=="edit.moveLineUp"||id=="edit.moveLineDown"||id=="edit.duplicateLineUp"||id=="edit.duplicateLineDown"||
+            id=="edit.sortLinesAscending"||id=="edit.sortLinesDescending"||id=="edit.removeDuplicateLines";
         if(lineCommand&&!EditorOwnsKeyboard()&&focused!=null)return false;
         bool tableLevel=id=="table.indent"||id=="table.outdent";
         bool composing=CompositionOwnsStore();
@@ -127,6 +128,9 @@ namespace MDNote {public partial class MainWindow {
             case "edit.moveLineDown":RunLineMove(false,false);break;
             case "edit.duplicateLineUp":RunLineMove(true,true);break;
             case "edit.duplicateLineDown":RunLineMove(true,false);break;
+            case "edit.sortLinesAscending":SortSelectedLines(false);break;
+            case "edit.sortLinesDescending":SortSelectedLines(true);break;
+            case "edit.removeDuplicateLines":RemoveDuplicateLines();break;
             case "edit.dateTime":InsertDateTime();break;
             case "edit.toggleTxtMode":ToggleTextMode();break;
             case "view.wordWrap":SetWrap(!wordWrap);SavePreferences();break;

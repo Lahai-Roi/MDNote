@@ -98,6 +98,10 @@ internal static class HtmlPasteProbeRunner {
             ButtonCases();
             CustomTagNames();
             UnchangedCases();
+            WrappedListItems();
+            WordLabelsOutsideLists();
+            WideTableSpans();
+            DeepNesting();
         } catch (Exception ex) {
             exit = 1;
             all = false;
@@ -634,6 +638,168 @@ internal static class HtmlPasteProbeRunner {
         Check("button: dropped inside table cell", table.Contains("| v |") && table.IndexOf("x", StringComparison.Ordinal) < 0, table);
         string bare = Convert("<div>Before <button>Copy</button> after</div>");
         Check("button: direct child of a block", bare == "Before after", bare);
+    }
+
+    static void WrappedListItems() {
+        Exact("wrapped li: div between ul and li keeps items after a paragraph", "<p>Before</p><ul><div><li>one</li><li>two</li></div></ul>", "Before\n\n- one\n- two");
+        Exact("wrapped li: ol numbering runs across the wrapper", "<ol start=\"3\"><div><li>one</li></div><li>two</li></ol>", "3. one\n4. two");
+        Exact("wrapped li: reversed count includes wrapped items", "<ol reversed><div><li>a</li><li>b</li></div></ol>", "2. a\n1) b");
+        Exact("wrapped li: span wrapper", "<ul><span><li>one</li></span></ul>", "- one");
+        Exact("wrapped li: nested wrappers keep order and level", "<ul><div><section><li>a<ul><div><li>b</li></div></ul></li></section></div><li>c</li></ul>", "- a\n  - b\n- c");
+        Exact("wrapped li: wrapped nested list stays under the previous item", "<ul><li>a</li><div><ul><li>b</li></ul></div><li>c</li></ul>", "- a\n  - b\n- c");
+        Exact("wrapped li: direct nested list follows a wrapped item", "<ul><li>a</li><div><li>b</li></div><ul><li>c</li></ul></ul>", "- a\n- b\n  - c");
+        Exact("wrapped li: link around the item is kept", "<ul><a href=\"https://e.com/\"><li>x</li></a></ul>", "- [x](https://e.com/)");
+        Exact("loose list text: before and between items", "<ul>intro<li>a</li>note<li>b</li></ul>", "intro\n\n- a\n  \n  note\n- b");
+        Exact("loose list text: does not consume an ordered number", "<ol><li>a</li><div>note</div><li>b</li></ol>", "1. a\n   \n   note\n2. b");
+        Exact("loose list text: list without items", "<ul>only</ul>", "only");
+        Exact("loose list text: blank source between items adds nothing", "<ul>\n<li>a</li>\n<br>\n<p> </p><p></p>\n<li>b</li>\n</ul>", "- a\n- b");
+    }
+
+    static void SoftExact(string name, string html, string expected) {
+        string actual = MainWindow.HtmlPasteProbeMarkdown(html, true) ?? "<null>";
+        Check(name, actual == expected, actual);
+    }
+
+    static void WordLabelsOutsideLists() {
+        const string label = "<span style='mso-list:Ignore'>";
+        const string head = "<table><tr><th>No</th><th>Name</th></tr><tr><td>";
+        const string expectedHead = "| No | Name |\n| --- | --- |\n";
+        SoftExact("word label: numbered heading keeps its number", "<h1 style='mso-list:l0 level2 lfo1'>" + label + "1.1<span>&nbsp;&nbsp; </span></span>Scope</h1>", "# 1.1 Scope");
+        string labelled = Convert("<h2 style='mso-list:l0 level1 lfo1'>" + label + "1.</span>Title</h2>");
+        string typed = Convert("<h2>1. Title</h2>");
+        Check("word label: heading number is escaped like typed text", labelled == typed, labelled + " / " + typed);
+        SoftExact("word label: number-only cell keeps its number", head + MsoItem(1, "1.", "") + "</td><td>Kim</td></tr></table>", expectedHead + "| 1. | Kim |");
+        SoftExact("word label: cell paragraphs keep labels once", head + MsoItem(1, "1.", "a") + MsoItem(1, "2.", "b") + "</td><td>Kim</td></tr></table>", expectedHead + "| 1. a<br>2. b | Kim |");
+        SoftExact("word label: cell bullet stays literal text", head + MsoItem(1, "&#183;", "a") + "</td><td>Kim</td></tr></table>", expectedHead + "| \u00B7 a | Kim |");
+        SoftExact("word label: real list in a cell has one marker", head + "<ul><li>" + label + "&#183;</span>a</li></ul></td><td>Kim</td></tr></table>", expectedHead + "| \u2022 a | Kim |");
+        SoftExact("word label: unwrapped single cell does not become a list", "<table><tr><td>" + label + "-</span>item</td></tr></table>", "\\- item");
+        SoftExact("word label: heading inside a list item has one marker", "<ol><li><h2>" + label + "1.</span>Title</h2></li></ol>", "1. ## Title");
+        SoftExact("word label: ordinary Word list is unchanged", MsoItem(1, "1.", "a") + MsoItem(2, "&#183;", "b") + MsoItem(1, "2.", "c"), "1. a\n   - b\n2. c");
+        Exact("word label: Word list in a single cell is unchanged", "<table><tr><td>" + MsoItem(1, "1.", "a") + "</td></tr></table>", "1. a");
+    }
+
+    static System.Windows.Documents.TableRow RichRow(params string[] cells) {
+        var row = new System.Windows.Documents.TableRow();
+        foreach (string cell in cells) {
+            string[] parts = cell.Split(':');
+            row.Cells.Add(new System.Windows.Documents.TableCell(new System.Windows.Documents.Paragraph(new System.Windows.Documents.Run(parts[0]))) { ColumnSpan = Int32.Parse(parts[1]), RowSpan = Int32.Parse(parts[2]) });
+        }
+        return row;
+    }
+    static void RichSpan(string name, string expected, params string[][] rows) {
+        var group = new System.Windows.Documents.TableRowGroup();
+        foreach (string[] cells in rows) group.Rows.Add(RichRow(cells));
+        var table = new System.Windows.Documents.Table();
+        table.RowGroups.Add(group);
+        string written = MarkdownWriter.Write(new System.Windows.Documents.FlowDocument(table));
+        Check("table span: rich-text " + name, written.Trim() == expected, written);
+    }
+    static void WideTableSpans() {
+        var html = new StringBuilder("<table><tr><td rowspan=\"70\">M</td><td>v1</td></tr>");
+        var expected = new StringBuilder("| M | v1 |\n| --- | --- |");
+        for (int i = 2; i <= 70; i++) {
+            html.Append("<tr><td>v").Append(i).Append("</td></tr>");
+            expected.Append("\n|  | v").Append(i).Append(" |");
+        }
+        html.Append("<tr><td>x</td><td>y</td></tr></table>");
+        expected.Append("\n| x | y |");
+        Exact("table span: 70-row merge keeps the next column", html.ToString(), expected.ToString());
+        var group = new System.Windows.Documents.TableRowGroup();
+        for (int i = 1; i <= 71; i++) {
+            var row = new System.Windows.Documents.TableRow();
+            if (i == 1 || i == 71) row.Cells.Add(new System.Windows.Documents.TableCell(new System.Windows.Documents.Paragraph(new System.Windows.Documents.Run(i == 1 ? "M" : "x"))) { RowSpan = i == 1 ? 70 : 1 });
+            row.Cells.Add(new System.Windows.Documents.TableCell(new System.Windows.Documents.Paragraph(new System.Windows.Documents.Run(i == 71 ? "y" : "v" + i))));
+            group.Rows.Add(row);
+        }
+        var merged = new System.Windows.Documents.Table();
+        merged.RowGroups.Add(group);
+        string written = MarkdownWriter.Write(new System.Windows.Documents.FlowDocument(merged));
+        Check("table span: rich-text 70-row merge keeps the next column", written.Trim() == expected.ToString(), written);
+
+        html.Length = 0;
+        html.Append("<table><tr><td colspan=\"100\">M</td><td>next</td></tr><tr>");
+        for (int i = 0; i < 100; i++) html.Append("<td>c</td>");
+        html.Append("<td>under</td></tr></table>");
+        string wide = Convert(html.ToString());
+        string[] lines = wide.Split('\n');
+        Check("table span: 100-column merge keeps the next column", lines.Length == 3
+            && Array.IndexOf(lines[0].Split('|'), " next ") == 101 && Array.IndexOf(lines[2].Split('|'), " under ") == 101, wide);
+
+        Exact("table span: small spans are unchanged", "<table><tr><th colspan=\"2\">T</th></tr><tr><td rowspan=\"2\">a</td><td>b</td></tr><tr><td>c</td></tr></table>", "| T |  |\n| --- | --- |\n| a | b |\n|  | c |");
+        const string banner = "| Banner |  |  |  |\n| --- | --- | --- | --- |\n|  |  | A | B |";
+        Exact("table span: full-width colspan with rowspan keeps the table", "<table><tr><th colspan=\"999\" rowspan=\"2\">Banner</th></tr><tr><td>A</td><td>B</td></tr></table>", banner);
+        Exact("table span: full-width colspan leaves room for the next cell", "<table><tr><td colspan=\"999\">Title</td><td>Right</td></tr><tr><td>A</td><td>B</td></tr></table>", "| Title | Right |\n| --- | --- |\n| A | B |");
+        Exact("table span: full-width colspan over an empty row", "<table><tr><th colspan=\"999\" rowspan=\"2\">Banner</th></tr><tr></tr><tr><td>A</td><td>B</td></tr></table>", "| Banner |  |\n| --- | --- |\n|  |  |\n| A | B |");
+        const string merged2 = "| Title |  | Amount |  | Total |\n| --- | --- | --- | --- | --- |\n| a | b | c | d | e |";
+        Exact("table span: full-width colspan leaves room for merged cells", "<table><tr><td colspan=\"999\">Title</td><td colspan=\"2\">Amount</td><td>Total</td></tr><tr><td>a</td><td>b</td><td>c</td><td>d</td><td>e</td></tr></table>", merged2);
+        RichSpan("full-width colspan leaves room for merged cells", merged2, new[] { "Title:999:1", "Amount:2:1", "Total:1:1" }, new[] { "a:1:1", "b:1:1", "c:1:1", "d:1:1", "e:1:1" });
+        RichSpan("full-width colspan keeps the table", banner, new[] { "Banner:999:2" }, new[] { "A:1:1", "B:1:1" });
+        RichSpan("full-width colspan ends at the real grid width", "| T |  |  |\n| --- | --- | --- |\n| A | B | C |", new[] { "T:999:1" }, new[] { "A:1:1", "B:1:1", "C:1:1" });
+        var head = new System.Windows.Documents.TableRowGroup(); head.Rows.Add(RichRow("H:1:70", "I:1:1"));
+        var tail = new System.Windows.Documents.TableRowGroup(); tail.Rows.Add(RichRow("a:1:1", "b:1:1"));
+        var grouped = new System.Windows.Documents.Table(); grouped.RowGroups.Add(head); grouped.RowGroups.Add(tail);
+        string split = MarkdownWriter.Write(new System.Windows.Documents.FlowDocument(grouped));
+        Check("table span: rich-text rowspan stops at its row group", split.Trim() == "| H | I |\n| --- | --- |\n| a | b |", split);
+        Exact("table span: oversized colspan ends at the real grid width", "<table><tr><td colspan=\"2147483647\">T</td></tr><tr><td>a</td><td>b</td></tr></table>", "| T |  |\n| --- | --- |\n| a | b |");
+
+        html.Length = 0;
+        html.Append("<table><tr><td rowspan=\"1000000\">M</td><td>v</td></tr>");
+        for (int i = 1; i < 2000; i++) html.Append("<tr><td>v</td></tr>");
+        html.Append("</table>");
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        string hostile = Convert(html.ToString());
+        watch.Stop();
+        Check("table span: hostile rowspan stays within existing rows", hostile.Split('\n').Length == 2001 && hostile.EndsWith("\n|  | v |", StringComparison.Ordinal), hostile.Length.ToString(CultureInfo.InvariantCulture));
+        Check("table span: hostile rowspan stays fast", watch.ElapsedMilliseconds < 2000, watch.ElapsedMilliseconds.ToString(CultureInfo.InvariantCulture) + " ms");
+    }
+
+    static string Nest(int count, string inner) {
+        var html = new StringBuilder();
+        for (int i = 0; i < count; i++) html.Append("<div>");
+        html.Append(inner);
+        for (int i = 0; i < count; i++) html.Append("</div>");
+        return html.ToString();
+    }
+
+    static string Quote(int level) {
+        var prefix = new StringBuilder();
+        for (int i = 0; i < level; i++) prefix.Append("> ");
+        return prefix.ToString();
+    }
+
+    static void DeepNesting() {
+        Exact("deep nesting: blocks keep their paragraphs", Nest(33, "<p>one</p><p>two</p><ul><li>four</li><li>five</li></ul>"), "one\n\ntwo\n\nfour\n\nfive");
+        Exact("deep nesting: list items past the limit stay apart", Nest(32, "<ul><li>a</li><li>b</li></ul>"), "a\n\nb");
+        Exact("deep nesting: list within the limit keeps its markers", Nest(31, "<ul><li>a</li><li>b</li></ul>"), "- a\n- b");
+
+        const int replies = 17;
+        var html = new StringBuilder();
+        var expected = new StringBuilder();
+        for (int i = 1; i <= replies; i++) {
+            html.Append("<div>R").Append(i).Append("<blockquote>");
+            if (i > 1) expected.Append('\n').Append(Quote(i - 2)).Append('\n');
+            expected.Append(Quote(i - 1)).Append('R').Append(i);
+        }
+        html.Append("<p>end</p>");
+        for (int i = 0; i < replies; i++) html.Append("</blockquote></div>");
+        expected.Append('\n').Append(Quote(replies - 1)).Append('\n').Append(Quote(replies - 1)).Append("end");
+        Exact("deep nesting: every mail reply keeps its own line", html.ToString(), expected.ToString());
+
+        Exact("deep nesting: bold and links survive", Nest(33, "<p>a <b>b</b></p><p><a href=\"https://example.com/\">c</a></p>"), "a **b**\n\n[c](https://example.com/)");
+        Exact("deep nesting: blank lines survive", Nest(33, "<div>a</div><div><br></div><div><br></div><div>b</div>"), "a\n\n\nb");
+        Exact("deep nesting: code keeps its fence", Nest(33, "<p>x</p><pre>a\nb</pre>"), "x\n\n```\na\nb\n```");
+        Exact("deep nesting: table cells stay apart", Nest(33, "<table><tr><td>a</td><td>b</td></tr></table>"), "a\n\nb");
+        Exact("deep nesting: 6,000 levels keep paragraphs", Nest(6000, "<p>one</p><p>two</p>"), "one\n\ntwo");
+
+        const string code = "<div style=\"white-space:pre\"><div>let a = *b*;</div><div>let c = [d];</div></div>";
+        Exact("deep nesting: white-space:pre div becomes one fenced block", Nest(33, code), "```\nlet a = *b*;\nlet c = [d];\n```");
+        Exact("deep nesting: single-line white-space:pre div stays plain text", Nest(33, "<div style=\"white-space:pre\"><div><span style=\"color:#9cdcfe;\">foo</span></div></div>"), "foo");
+        const string blank = "<div style=\"white-space:pre\"><br></div>";
+        Exact("deep nesting: blank white-space:pre divs keep blank lines", Nest(33, "<div>a</div>" + blank + blank + "<div>b</div>"), "a\n\n\nb");
+        const string cellStart = "<table><tr><th>H</th><th>I</th></tr><tr><td>", cellEnd = "</td><td>z</td></tr></table>";
+        string shallowCell = Convert(cellStart + code + cellEnd), deepCell = Convert(cellStart + Nest(33, code) + cellEnd);
+        Check("deep nesting: white-space:pre div in a table cell matches the shallow cell",
+            deepCell == shallowCell && deepCell.Contains("`let a = *b*;`") && deepCell.Contains("`let c = [d];`"), deepCell);
     }
 
     static void UnchangedCases() {

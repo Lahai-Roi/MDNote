@@ -88,7 +88,8 @@ public partial class MainWindow {
         matchCase.Focusable=false;
         matchCase.Style=(Style)Resources["SquareToggle"];matchCase.Content=Ui.GridIcon("case");matchCase.ToolTip=T("대소문자 구분");matchCase.Margin=new Thickness(1,0,0,0);matchCase.VerticalAlignment=VerticalAlignment.Center;System.Windows.Automation.AutomationProperties.SetName(matchCase,T("대소문자 구분"));controls.Children.Add(matchCase);
         matchRegex.Focusable=false;matchRegex.Style=(Style)Resources["SquareToggle"];matchRegex.Content=Ui.GridIcon("regex");matchRegex.ToolTip=T("정규식");matchRegex.Margin=new Thickness(1,0,0,0);System.Windows.Automation.AutomationProperties.SetName(matchRegex,T("정규식"));controls.Children.Add(matchRegex);
-        search.Children.Add(replaceRow);var replaceWrap=new WrapPanel {Orientation=Orientation.Horizontal};replaceRow.Children.Add(replaceWrap);replaceWrap.Children.Add(SearchField(replacement,"바꿀 내용",null));replaceOneButton=SearchButton(replaceWrap,"바꾸기",ReplaceOne);replaceAllButton=SearchButton(replaceWrap,"모두 바꾸기",ReplaceAll);
+        search.Children.Add(replaceRow);var replaceWrap=new WrapPanel {Orientation=Orientation.Horizontal};replaceRow.Children.Add(replaceWrap);replaceWrap.Children.Add(SearchField(replacement,"바꿀 내용",null));replaceOneButton=SearchButton(replaceWrap,"바꾸기",ReplaceOne);replaceAllButton=SearchButton(replaceWrap,"모두 바꾸기",ReplaceAll);AddReplacePreviewOption(replaceWrap);
+        replaceOneButton.LostMouseCapture+=ReplacePressReleased;replaceAllButton.LostMouseCapture+=ReplacePressReleased;
         replaceOneButton.ToolTip=T("현재 항목 바꾸기 (Enter, Alt+R)");replaceAllButton.ToolTip=T("모든 일치 항목 바꾸기 (Alt+A)");
         query.TextChanged+=delegate{QueryCompositionEnded();RefreshSearchNow();};System.Windows.Input.TextCompositionManager.AddPreviewTextInputStartHandler(query,QueryCompositionStarted);System.Windows.Input.TextCompositionManager.AddPreviewTextInputUpdateHandler(query,QueryCompositionUpdated);query.PreviewTextInput+=delegate{QueryCompositionEnded();};query.LostKeyboardFocus+=delegate{QueryCompositionEnded();};matchCase.Checked+=delegate{RefreshSearchNow();};matchCase.Unchecked+=delegate{RefreshSearchNow();};matchRegex.Checked+=delegate{RegexOptionChanged();};matchRegex.Unchecked+=delegate{RegexOptionChanged();};query.KeyDown+=delegate(object sender,System.Windows.Input.KeyEventArgs e){ReplaceFieldKey(sender,e);if(e.Handled)return;if(e.Key==System.Windows.Input.Key.Enter){System.Windows.Input.ModifierKeys modifiers=CommandModifiers();FindNext((modifiers&System.Windows.Input.ModifierKeys.Shift)!=0);e.Handled=true;}};
         replacement.TextChanged+=delegate{ReplaceCompositionEnded();if(replaceExpansion!=null){CancelReplaceExpansion();RefreshReplaceButtonState();}};System.Windows.Input.TextCompositionManager.AddPreviewTextInputStartHandler(replacement,ReplaceCompositionStarted);System.Windows.Input.TextCompositionManager.AddPreviewTextInputUpdateHandler(replacement,ReplaceCompositionUpdated);replacement.PreviewTextInput+=delegate{ReplaceCompositionEnded();};replacement.LostKeyboardFocus+=delegate{ReplaceCompositionEnded();};
@@ -388,6 +389,7 @@ public partial class MainWindow {
         internal int LiteralBase;
         internal bool SplitStartPair,SplitEndPair;
         internal SearchHighlight.MatchRanges HighlightRanges;
+        internal SearchMap ForSubset(List<int> lengths){var copy=(SearchMap)MemberwiseClone();copy.Lengths=lengths;copy.HighlightRanges=null;return copy;}
         static bool IsReorderedCaptionSeparator(int tok,HtmlTableVisibleMap hm){
             int local=tok-hm.VisibleBase;
             return local==hm.CaptionTokenCount&&hm.UnitIds!=null&&local<hm.UnitIds.Length&&hm.UnitIds[local]==-1;
@@ -746,8 +748,10 @@ public partial class MainWindow {
         bool scoped=SearchScopeBounds(out scopeStart,out scopeEnd);
         SearchMap map;
         if(LiveVisibleSearch){
-            map=FromVisibleProjection(scoped&&scopeEnd-scopeStart<ParallelSearchThreshold
-                ?livePreview.VisibleProjectionRange(scopeStart,scopeEnd):livePreview.VisibleProjectionNow());
+            var projection=scoped&&scopeEnd-scopeStart<ParallelSearchThreshold
+                ?livePreview.VisibleProjectionRange(scopeStart,scopeEnd):livePreview.VisibleProjectionNow();
+            if(projection==null)return null;
+            map=FromVisibleProjection(projection);
         }else map=new SearchMap();
         if(scoped){map.ScopeStart=scopeStart;map.ScopeEnd=scopeEnd;map.ScopeTextLength=source.Document.TextLength;}
         if(map.SourceOffsets!=null)return map;
@@ -952,18 +956,33 @@ public partial class MainWindow {
             output=null;
         }
     }
-    static void AppendRawGroup(StringBuilder target,MapRegexMatch match,int groupNum,SearchMap map,ITextSource raw,SearchSourceWriter writer){
+    static void AppendProjected(StringBuilder target,SearchMap map,ITextSource raw,int start,int end,string newline){
+        string text=map.Text;
+        int copied=start;
+        for(int at;copied<end&&(at=text.IndexOf('\n',copied,end-copied))>=0;copied=at+1){
+            target.Append(text,copied,at-copied);
+            int stop=map.SourceEnds!=null?map.SourceEnds[at]:map.SourceOffsets[at]+1;
+            char last=stop>0&&stop<=raw.TextLength?raw.GetCharAt(stop-1):'\0';
+            if(last=='\n')target.Append(stop>1&&raw.GetCharAt(stop-2)=='\r'?"\r\n":"\n");
+            else if(last=='\r')target.Append('\r');
+            else target.Append(newline);
+        }
+        if(copied<end)target.Append(text,copied,end-copied);
+    }
+    static void AppendMatchGroup(StringBuilder target,MapRegexMatch match,int groupNum,SearchMap map,ITextSource raw,SearchSourceWriter writer,string newline){
         if(groupNum<0)return;
         Rx.Group g=match.Match.Groups[groupNum];
         if(!g.Success||g.Length==0)return;
         int index=match.RunStart+g.Index;
+        if(map.SourceOffsets!=null){AppendProjected(target,map,raw,index,index+g.Length,newline);return;}
         int dStart=map.DocumentOffset(index);
         int dEnd=map.DocumentOffset(index+g.Length);
         if(dEnd-dStart==g.Length&&map.Text.IndexOf('\n',index,g.Length)<0)target.Append(map.Text,index,g.Length);
         else writer.Append(target,raw,dStart,dEnd-dStart);
     }
-    static string ExpandMatchReplacement(MapRegexMatch match,Rx.Regex regex,SearchMap map,string replaceWith,ITextSource raw,SearchSourceWriter writer){
-        if(map.LineViewStarts==null)return match.Match.Result(replaceWith);
+    static string ExpandMatchReplacement(MapRegexMatch match,Rx.Regex regex,SearchMap map,string replaceWith,ITextSource raw,SearchSourceWriter writer,string newline){
+        bool projected=map.SourceOffsets!=null;
+        if(!projected&&map.LineViewStarts==null)return match.Match.Result(replaceWith);
         int contextStart=map.ScopeStart<0?0:Math.Max(map.ScopeStart,map.DocumentOffset(match.RunStart));
         int contextEnd=map.ScopeStart<0?raw.TextLength:Math.Min(map.ScopeEnd,map.DocumentOffset(match.RunEnd));
         var sb=new StringBuilder(replaceWith.Length+16);
@@ -975,11 +994,15 @@ public partial class MainWindow {
             if(dollar+1>=len){sb.Append('$');break;}
             char next=replaceWith[dollar+1];
             if(next=='$'){sb.Append('$');i=dollar+2;continue;}
-            if(next=='&'){AppendRawGroup(sb,match,0,map,raw,writer);i=dollar+2;continue;}
+            if(next=='&'){AppendMatchGroup(sb,match,0,map,raw,writer,newline);i=dollar+2;continue;}
             if(next=='+'){
                 int[] groupNumbers=regex.GetGroupNumbers();
                 int lastGroup=groupNumbers[groupNumbers.Length-1];
-                if(lastGroup>=0)AppendRawGroup(sb,match,lastGroup,map,raw,writer);
+                if(lastGroup>=0)AppendMatchGroup(sb,match,lastGroup,map,raw,writer,newline);
+                i=dollar+2;continue;
+            }
+            if(projected&&(next=='`'||next=='\''||next=='_')){
+                AppendProjected(sb,map,raw,next=='\''?match.Index+match.Length:match.RunStart,next=='`'?match.Index:match.RunEnd,newline);
                 i=dollar+2;continue;
             }
             if(next=='`'){
@@ -1003,10 +1026,10 @@ public partial class MainWindow {
                         int num;
                         if(!Int32.TryParse(gName,System.Globalization.NumberStyles.None,System.Globalization.CultureInfo.InvariantCulture,out num))
                             return match.Match.Result(replaceWith);
-                        if(regex.GroupNameFromNumber(num).Length>0){AppendRawGroup(sb,match,num,map,raw,writer);i=close+1;continue;}
+                        if(regex.GroupNameFromNumber(num).Length>0){AppendMatchGroup(sb,match,num,map,raw,writer,newline);i=close+1;continue;}
                     }else{
                         int gNum=regex.GroupNumberFromName(gName);
-                        if(gNum>=0){AppendRawGroup(sb,match,gNum,map,raw,writer);i=close+1;continue;}
+                        if(gNum>=0){AppendMatchGroup(sb,match,gNum,map,raw,writer,newline);i=close+1;continue;}
                     }
                 }
                 sb.Append('$');i=dollar+1;continue;
@@ -1017,7 +1040,7 @@ public partial class MainWindow {
                 int num;
                 if(!Int32.TryParse(replaceWith.Substring(dollar+1,dEnd-dollar-1),System.Globalization.NumberStyles.None,System.Globalization.CultureInfo.InvariantCulture,out num))
                     return match.Match.Result(replaceWith);
-                if(regex.GroupNameFromNumber(num).Length>0)AppendRawGroup(sb,match,num,map,raw,writer);
+                if(regex.GroupNameFromNumber(num).Length>0)AppendMatchGroup(sb,match,num,map,raw,writer,newline);
                 else sb.Append(replaceWith,dollar,dEnd-dollar);
                 i=dEnd;continue;
             }
@@ -1029,7 +1052,7 @@ public partial class MainWindow {
         internal string[] Values;
         internal bool TooLarge,TimedOut,InvalidSurrogate;
     }
-    static RegexReplacementValues ResolveRegexValues(SearchMap map,List<int> matches,Rx.Regex regex,ICSharpCode.AvalonEdit.Document.ITextSource raw,string replaceWith,int singleTargetIndex,System.Threading.CancellationToken token,int budget){
+    static RegexReplacementValues ResolveRegexValues(SearchMap map,List<int> matches,Rx.Regex regex,ICSharpCode.AvalonEdit.Document.ITextSource raw,string replaceWith,int singleTargetIndex,System.Threading.CancellationToken token,int budget,string newline){
         var result=new RegexReplacementValues();
         if(regex==null||singleTargetIndex>=matches.Count)return result;
         try{
@@ -1040,7 +1063,7 @@ public partial class MainWindow {
             foreach(MapRegexMatch found in EnumerateMapRegex(map,regex,token,budget,clock)){
                 if(index>=matches.Count||found.Index!=matches[index]||found.Length!=map.Lengths[index])return result;
                 if(singleTargetIndex<0||index==singleTargetIndex){
-                    string expanded=ExpandMatchReplacement(found,regex,map,replaceWith,raw,writer);
+                    string expanded=ExpandMatchReplacement(found,regex,map,replaceWith,raw,writer,newline);
                     int at,len;bool prot;
                     MapMatchSourceRange(map,found.Index,found.Length,raw.TextLength,out at,out len,out prot,index);
                     bool noOp=singleTargetIndex>=0&&found.Length==0&&expanded.Length==0;
@@ -1065,7 +1088,7 @@ public partial class MainWindow {
     async void WithReplacementValues(SearchMap map,List<int> matches,string replaceWith,int singleTargetIndex,Action<string[]> apply){
         if(map.Lengths==null||replaceWith.IndexOf('$')<0){apply(null);return;}
         var regex=SearchRegex(QueryText(),SearchRegexOptionsNow());
-        var raw=source.Document.CreateSnapshot();
+        var raw=source.Document.CreateSnapshot();string newline=documentNewline;
         RegexReplacementValues result;
         if(UsesParallelSearch){
             var request=new System.Threading.CancellationTokenSource();replaceExpansion=request;
@@ -1075,8 +1098,8 @@ public partial class MainWindow {
             var rowVisibility=replaceRow.Visibility;
             RefreshReplaceButtonState();
             try{
-                result=await System.Threading.Tasks.Task.Run(delegate{return ResolveRegexValues(map,matches,regex,raw,replaceWith,singleTargetIndex,token,5000);},token);
-                if(replaceExpansion!=request||!ReplaceAllowed()||searchBusy||ReplacementText()!=replaceWith||
+                result=await System.Threading.Tasks.Task.Run(delegate{return ResolveRegexValues(map,matches,regex,raw,replaceWith,singleTargetIndex,token,5000,newline);},token);
+                if(replaceExpansion!=request||!ReplaceAllowed()||EditorOwnsComposition()||searchBusy||ReplacementText()!=replaceWith||
                     replaceRow.Visibility!=rowVisibility||!Object.ReferenceEquals(session,LivePreviewAttached?livePreview:null))return;
                 SearchMap current;List<int> currentMatches;
                 if(!TryGetCurrentSearch(out current,out currentMatches)||!Object.ReferenceEquals(current,map))return;
@@ -1084,7 +1107,7 @@ public partial class MainWindow {
             }catch(OperationCanceledException){return;}
             finally{if(replaceExpansion==request){replaceExpansion=null;RefreshReplaceButtonState();}request.Dispose();}
         }else{
-            result=ResolveRegexValues(map,matches,regex,raw,replaceWith,singleTargetIndex,System.Threading.CancellationToken.None,200);
+            result=ResolveRegexValues(map,matches,regex,raw,replaceWith,singleTargetIndex,System.Threading.CancellationToken.None,200,newline);
         }
         if(result.TooLarge)ShowStatusNotice(T("결과가 너무 커서 바꾸지 않았습니다."));
         else if(result.TimedOut)ShowStatusNotice(T("시간 초과"));
@@ -1171,13 +1194,20 @@ public partial class MainWindow {
     }
     SearchMap SearchMapCached(bool retryTimeout=false){
         if(SearchCacheDescribesQuery()&&(!retryTimeout||!searchCacheMap.TimedOut))return searchCacheMap;
-        var map=Map();searchCacheMap=map;searchCacheMatches=Matches(map);searchCacheQuery=QueryText();searchCacheComparison=Comparison;
+        var map=Map();
+        if(map==null){WaitForSearchProjection();return null;}
+        searchCacheMap=map;searchCacheMatches=Matches(map);searchCacheQuery=QueryText();searchCacheComparison=Comparison;
         SearchHighlight.PrepareMatches(map,searchCacheMatches,searchCacheQuery.Length,source.Document.TextLength);
         searchCacheSource=source.Document;searchCacheVersion=source.Document.Version;
         searchCacheKey=CurrentSearchProjectionKey();
         searchTextStale=false;searchTextPending=false;
         if(searchRefreshTimer!=null&&searchRefreshTimer.IsEnabled)searchRefreshTimer.Stop();
         return map;
+    }
+    void WaitForSearchProjection(){
+        SearchCacheReset();searchTextPending=true;
+        matchCount.Text=T("검색 중…");matchCount.ToolTip=null;UpdateSearchHighlight(null,-1);
+        ScheduleSearchRefresh();
     }
     List<int> SearchMatchesCached(SearchMap map){return Object.ReferenceEquals(map,searchCacheMap)&&searchCacheMatches!=null?searchCacheMatches:Matches(map);}
     int SearchCurrentCached(SearchMap map,List<int> matches){return Current(map,matches);}
@@ -1247,7 +1277,7 @@ public partial class MainWindow {
         if(mode!="now"&&mode!="pause"&&searchTextPending){if(!loading)ScheduleSearchRefresh();return false;}
         if(UsesParallelSearch)searchTextPending=false;
         if(RefreshParallelSearch())return true;
-        searchBusy=true;try{var map=SearchMapCached();var matches=SearchMatchesCached(map);int current=SearchCurrentCached(map,matches);ApplySearchDisplay(map,matches,current);}finally{searchBusy=false;}
+        searchBusy=true;try{var map=SearchMapCached();if(map==null)return false;var matches=SearchMatchesCached(map);int current=SearchCurrentCached(map,matches);ApplySearchDisplay(map,matches,current);}finally{searchBusy=false;}
         return true;
     }
     void ApplySearchDisplay(SearchMap map,List<int> matches,int current){
@@ -1295,7 +1325,8 @@ public partial class MainWindow {
             }
             return false;
         }
-        map=SearchMapCached(navigation!=0);matches=SearchMatchesCached(map);
+        map=SearchMapCached(navigation!=0);if(map==null)return false;
+        matches=SearchMatchesCached(map);
         if(!map.TimedOut)return true;
         ApplySearchDisplay(map,matches,-1);
         return false;
@@ -1312,7 +1343,29 @@ public partial class MainWindow {
     void RefreshReplaceButtonState(){
         if(replaceOneButton==null||replaceAllButton==null)return;
         SearchMap map;List<int> matches;
-        replaceOneButton.IsEnabled=replaceAllButton.IsEnabled=TryGetReplaceResult(false,out map,out matches);
+        replaceOneButton.IsEnabled=replaceAllButton.IsEnabled=TryGetReplaceResult(false,out map,out matches)||
+            replacePress&&QueryText().Length>0&&ReplaceAllowed()&&replaceExpansion==null;
+    }
+    /* The press commits the open composition, and that edit would disable the button before its click. */
+    bool replacePress;
+    void NoteReplacePress(DependencyObject pressed){
+        var element=pressed as System.Windows.Media.Visual;
+        replacePress=element!=null&&replaceOneButton!=null&&(replaceOneButton.IsAncestorOf(element)||replaceAllButton.IsAncestorOf(element));
+    }
+    bool TakeReplacePress(){bool pressed=replacePress;replacePress=false;return pressed;}
+    /* WPF drops the capture just before it raises Click. */
+    void ReplacePressReleased(object sender,System.Windows.Input.MouseEventArgs e){
+        Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input,new Action(delegate{replacePress=false;RefreshReplaceButtonState();}));
+    }
+    void ReplaceWhenFound(bool atSelection,Action replace){
+        SearchMap map;List<int> matches;
+        if(!UsesParallelSearch||searchBusy||!ReplaceAllowed()||replaceExpansion!=null||QueryText().Length==0||TryGetCurrentSearch(out map,out matches))return;
+        searchTextPending=false;UpdateRegexTip();RefreshParallelSearch();
+        if(parallelSearchMap!=null)return;
+        string replaceWith=ReplacementText();int start=source.SelectionStart,length=source.SelectionLength;
+        pendingReplace=GuardActiveSurface(delegate{
+            if(ReplacementText()==replaceWith&&(!atSelection||source.SelectionStart==start&&source.SelectionLength==length))replace();
+        });
     }
     void ShowSearchHighlight(SearchMap map,int matchIndex,int index){
         if(index<0||map==null||(map.SourceOffsets==null&&map.Lengths==null)){UpdateSearchHighlight(map,index);return;}
@@ -1399,22 +1452,9 @@ public partial class MainWindow {
         return MarkdownTableCommands.CellParityChangesCode(cell.Row,end-cell.Offset)?null:escaped+"\\";
     }
     static string EscapeCellMatchBody(SearchCell cell,int start,string value,ref int backslashes){
-        value=value.Replace("\r\n","\n").Replace('\r','\n');
-        var escaped=new StringBuilder(value.Length+4);
-        for(int i=0;i<value.Length;i++){
-            char c=value[i];
-            if(c=='|'){
-                if((backslashes&1)==0)escaped.Append('\\');
-                else if((i!=0||start==cell.Right||cell.Row[start-cell.Offset]!='|')&&
-                    MarkdownTableCommands.CellParityChangesCode(cell.Row,start-cell.Offset))return null;
-                escaped.Append(c);
-                backslashes=0;
-            }else{
-                if(c=='\n')escaped.Append(MarkdownTableCommands.CellBreak);else escaped.Append(c);
-                if(c=='\\')backslashes++;else backslashes=0;
-            }
-        }
-        return escaped.ToString();
+        bool altersCode;
+        string escaped=MarkdownTableCommands.SerializeCellContent(value,ref backslashes,start!=cell.Right&&cell.Row[start-cell.Offset]=='|',out altersCode);
+        return altersCode&&MarkdownTableCommands.CellParityChangesCode(cell.Row,start-cell.Offset)?null:escaped;
     }
     static bool AllBackslashes(TextDocument document,int from,int to){
         for(int p=from;p<to;p++)if(document.GetCharAt(p)!='\\')return false;
@@ -1595,10 +1635,15 @@ public partial class MainWindow {
         map=null;matches=null;
         if(searchBusy||!ReplaceAllowed())return false;
         FlushDocumentChanges();
-        return TryGetReplaceResult(true,out map,out matches);
+        if(TryGetReplaceResult(true,out map,out matches))return true;
+        if(matches!=null&&matches.Count==0)ApplySearchDisplay(map,matches,-1);
+        return false;
     }
-    void ReplaceOne(){
-        SyncQueryCompositionFromIme();SearchMap map;List<int> matches;if(!PrepareReplace(out map,out matches))return;
+    void ReplaceOne(){StartReplaceOne(TakeReplacePress());}
+    void StartReplaceOne(bool wait){RunAfterEditorComposition("replace",delegate{ReplaceOneNow(wait);});}
+    void ReplaceOneNow(bool wait){
+        SyncQueryCompositionFromIme();SearchMap map;List<int> matches;
+        if(!PrepareReplace(out map,out matches)){if(wait)ReplaceWhenFound(true,delegate{StartReplaceOne(false);});return;}
         int queryLength=QueryText().Length;SyncReplaceCompositionFromIme();string replaceWith=ReplacementText();
         int current=Current(map,matches);
         if(current<0){
@@ -1755,10 +1800,23 @@ public partial class MainWindow {
         if(ReplaceProjectionTooLarge(source.Document.TextLength,removed,inserted)){ShowStatusNotice(T("결과가 너무 커서 바꾸지 않았습니다."));return false;}
         return true;
     }
-    void ReplaceAll(){
-        SyncQueryCompositionFromIme();SearchMap map;List<int> matches;if(!PrepareReplace(out map,out matches))return;
+    void ReplaceAll(){StartReplaceAll(replacePreview,TakeReplacePress());}
+    void StartReplaceAll(bool preview,bool wait){
+        if(!preview){RunAfterEditorComposition("replace all",delegate{ReplaceAllNow(false,wait);});return;}
+        SyncQueryCompositionFromIme();SyncReplaceCompositionFromIme();
+        TextBox field=searchComposing.Length>0?query:replaceComposing.Length>0?replacement:null;
+        if(field==null){RunAfterEditorComposition("replace preview",delegate{ReplaceAllNow(true,wait);});return;}
+        SourceEditor.CompleteWindowComposition(field);
+        Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input,GuardActiveSurface(delegate{ReplaceAllNow(true,wait);}));
+    }
+    void ReplaceAllNow(bool preview,bool wait){
+        SyncQueryCompositionFromIme();SearchMap map;List<int> matches;
+        if(!PrepareReplace(out map,out matches)){if(wait)ReplaceWhenFound(false,delegate{StartReplaceAll(preview,false);});return;}
         int queryLength=QueryText().Length;SyncReplaceCompositionFromIme();string replaceWith=ReplacementText();
-        WithReplacementValues(map,matches,replaceWith,-1,delegate(string[] values){ApplyReplaceAll(map,matches,queryLength,replaceWith,values);});
+        WithReplacementValues(map,matches,replaceWith,-1,delegate(string[] values){
+            if(preview)PreviewReplaceAll(map,matches,queryLength,replaceWith,values);
+            else ApplyReplaceAll(map,matches,queryLength,replaceWith,values);
+        });
     }
     TextAnchor VisibleMatchAnchor(int offset,AnchorMovementType movement){
         TextAnchor anchor=source.Document.CreateAnchor(offset);

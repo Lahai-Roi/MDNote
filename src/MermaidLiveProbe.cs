@@ -581,7 +581,7 @@ static class MermaidLiveProbe {
             Check("k: a fence typed above unfolds the off-screen block with the edit, without a scan",
                 env.Session.MermaidFoldCount == 0 && MermaidRender.DiagScans == scans && env.Session.MermaidBlockCount == 1,
                 "folds=" + env.Session.MermaidFoldCount + " scans +" + (MermaidRender.DiagScans - scans) + " records=" + env.Session.MermaidBlockCount);
-            PumpFor(env, 600);
+            WaitFor(env, delegate { return env.Session.MermaidBlockCount == 0; }, 3000);
             Check("k: after the pause the block inside the new code block has no record", env.Session.MermaidBlockCount == 0 && env.Session.MermaidFoldCount == 0,
                 "records=" + env.Session.MermaidBlockCount + " folds=" + env.Session.MermaidFoldCount);
             env.Editor.ScrollToVerticalOffset(env.Editor.ExtentHeight);

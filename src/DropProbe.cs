@@ -713,6 +713,192 @@ internal static class DropProbe {
             if(!undone)ResetEditor(window,BaseText);
         }catch(Exception ex){Check(label+" exception",false,ex.GetType().Name+": "+ex.Message);try{ResetEditor(window,BaseText);}catch(Exception){}}
     }
+    const string DragOutText="aa **굵게** bb\n\n둘째 줄";
+    static void StartDrag(SourceEditor editor){
+        object mouse=editor.TextArea.DefaultInputHandler.MouseSelection;
+        MethodInfo start=mouse.GetType().GetMethod("StartDrag",Members);
+        FieldInfo mode=mouse.GetType().GetField("mode",Members);
+        try{start.Invoke(mouse,null);}finally{mode.SetValue(mouse,Enum.ToObject(mode.FieldType,0));}
+        Pump();
+    }
+    static void DragOutCase(MainWindow window,string label,string picked,string expected,Func<IDataObject,DragDropEffects,DragDropEffects> target){
+        try{
+            ResetEditor(window,DragOutText);
+            SourceEditor editor=Source(window);
+            editor.Select(DragOutText.IndexOf(picked,StringComparison.Ordinal),picked.Length);Pump();
+            int loops=0;DragDropEffects offered=DragDropEffects.None;string text=null;
+            MainWindow.DragLoopHook=delegate(IDataObject data,DragDropEffects allowed){
+                loops++;offered=allowed;text=data.GetData(DataFormats.UnicodeText) as string;
+                return target(data,allowed);
+            };
+            StartDrag(editor);
+            bool dispatchOk=DrainDispatch(label);
+            string after=Text(window);
+            Check(label,dispatchOk&&loops==1&&offered==DragDropEffects.All&&text==picked.Replace("\n","\r\n")&&after==expected,"loops="+loops+", offered="+offered+", dragged='"+Excerpt(text)+"', after='"+Excerpt(after)+"'");
+            if(after!=DragOutText&&expected.EndsWith("줄",StringComparison.Ordinal)){
+                Call(window,"Undo");Pump();
+                Check(label+" one undo",Text(window)==DragOutText,"text='"+Excerpt(Text(window))+"'");
+            }
+        }catch(Exception ex){Check(label+" exception",false,ex.GetType().Name+": "+ex.Message);}
+        finally{MainWindow.DragLoopHook=null;}
+    }
+    static void RunDragOut(){
+        MainWindow window=null;
+        bool hide=MainWindow.HtmlProbeGetHideMarkers();
+        try{
+            window=OpenDocument(DocPath);
+            MainWindow owner=window;
+            foreach(bool basic in new[]{false,true}){
+                window.HtmlProbeSetLiveMode(!basic);Pump();
+                string mode=basic?"basic":"live";
+                Check(mode+" drag-out surface",Prop<bool>(window,"LivePreviewAttached")&&MainWindow.HtmlProbeGetHideMarkers()==basic,"hide="+MainWindow.HtmlProbeGetHideMarkers());
+                DragOutCase(window,mode+" drag to another window that reports a move keeps the text","굵게",DragOutText,delegate{return DragDropEffects.Move;});
+                DragOutCase(window,mode+" drag to another window that reports a copy keeps the text","둘째",DragOutText,delegate{return DragDropEffects.Copy;});
+                DragOutCase(window,mode+" drag over a line break keeps the text"," bb\n\n둘째",DragOutText,delegate{return DragDropEffects.Move;});
+                DragOutCase(window,mode+" cancelled drag keeps the text","둘째",DragOutText,delegate{return DragDropEffects.None;});
+                DragOutCase(window,mode+" failing drop target keeps the text","둘째",DragOutText,delegate{throw new System.Runtime.InteropServices.COMException();});
+                DragOutCase(window,mode+" document replaced during the drag keeps the new text","둘째","other text here",delegate{owner.SetText("other text here");Pump();return DragDropEffects.Move;});
+                foreach(bool copy in new[]{false,true}){
+                    bool ctrl=copy;
+                    DragOutCase(window,mode+" drag inside the window "+(copy?"with Ctrl copies":"moves"),"둘째",ctrl?"둘째aa **굵게** bb\n\n둘째 줄":"둘째aa **굵게** bb\n\n 줄",
+                        delegate(IDataObject data,DragDropEffects allowed){
+                            Point point=DropPoint(Source(owner),1,1,0,false);
+                            return RaiseDrop(owner,(DataObject)data,point,allowed,ctrl?DragDropKeyStates.ControlKey|DragDropKeyStates.LeftMouseButton:DragDropKeyStates.LeftMouseButton,false).Effects;
+                        });
+                }
+            }
+            SetRaw(window,true);
+            ResetEditor(window,DragOutText);
+            SourceEditor editor=Source(window);
+            editor.Select(0,2);Pump();
+            int loops=0;
+            MainWindow.DragLoopHook=delegate{loops++;return DragDropEffects.None;};
+            var raw=new DataObjectCopyingEventArgs(editor.TextArea.Selection.CreateDataObject(editor.TextArea),true);
+            editor.TextArea.RaiseEvent(raw);
+            Check("raw view leaves the drag to the editor",!Prop<bool>(window,"LivePreviewAttached")&&!raw.CommandCancelled&&loops==0,"cancelled="+raw.CommandCancelled+", loops="+loops);
+        }catch(Exception ex){Check("drag-out run",false,ex.GetType().Name+": "+ex.Message);}
+        finally{MainWindow.DragLoopHook=null;MainWindow.HtmlProbeSetHideMarkers(hide);SafeClose(window);}
+    }
+    static DataObject BoxDrop(string text){
+        var data=TextDrop(text);
+        data.SetData(ICSharpCode.AvalonEdit.Editing.RectangleSelection.RectangularSelectionDataType,new MemoryStream(new byte[]{1}),false);
+        return data;
+    }
+    static DataObject HtmlDrop(string text,string html){
+        var data=TextDrop(text);
+        data.SetData(DataFormats.Html,"<html><body><!--StartFragment-->"+html+"<!--EndFragment--></body></html>");
+        return data;
+    }
+    static DataObject OwnDrag(SourceEditor editor,int start,int length){
+        editor.Select(start,length);Pump();
+        editor.NoteDragSource();
+        return MoveData(editor,editor.Document.GetText(start,length));
+    }
+    static DataObject OwnBox(SourceEditor editor){
+        var area=editor.TextArea;
+        area.Selection=new ICSharpCode.AvalonEdit.Editing.RectangleSelection(area,new TextViewPosition(1,2),new TextViewPosition(2,3));
+        area.Caret.Position=area.Selection.EndPosition;Pump();
+        editor.NoteDragSource();
+        var data=MoveData(editor,"b\nb");
+        data.SetData(ICSharpCode.AvalonEdit.Editing.RectangleSelection.RectangularSelectionDataType,new MemoryStream(new byte[]{1}),false);
+        return data;
+    }
+    static void OutsideDropCase(MainWindow window,string label,string text,bool? drawn,bool above,DragDropKeyStates keys,Func<SourceEditor,DataObject> dragged,Func<string,bool> expected){
+        try{
+            ResetEditor(window,text);
+            SourceEditor editor=Source(window);
+            var view=editor.TextArea.TextView;
+            editor.Select(0,0);Pump();
+            var session=Field<MarkdownLivePreview.Session>(window,"livePreview");
+            for(int i=0;drawn==true&&i<1000&&!session.BelowDrawnBlock(editor.Document.TextLength);i++){Pump();System.Threading.Thread.Sleep(10);}
+            bool ready=!drawn.HasValue||session.BelowDrawnBlock(editor.Document.TextLength)==drawn.Value;
+            DataObject data=dragged(editor);
+            view.EnsureVisualLines();
+            var last=view.GetOrConstructVisualLine(editor.Document.GetLineByNumber(editor.Document.LineCount));
+            Point point=new Point(40,above?-4:last.VisualTop+last.Height+6-view.ScrollOffset.Y);
+            bool outside=point.Y<view.ActualHeight&&!view.GetPositionFloor(point+view.ScrollOffset).HasValue;
+            DropOutcome outcome=RaiseDrop(window,data,point,DragDropEffects.Move|DragDropEffects.Copy,keys,true);
+            Pump();
+            bool dispatchOk=DrainDispatch(label);
+            string after=Text(window);
+            Check(label,ready&&outside&&dispatchOk&&outcome.Error==null&&outcome.PreviewHandled&&expected(after),"ready="+ready+", outside="+outside+", previewHandled="+outcome.PreviewHandled+", effects="+outcome.Effects+(outcome.Error==null?"":", error="+outcome.Error.GetType().Name)+", after='"+Excerpt(after)+"'");
+            if(after!=text){
+                Call(window,"Undo");Pump();
+                Check(label+" one undo",Text(window)==text,"text='"+Excerpt(Text(window))+"'");
+            }
+            editor.ClearDragSource();
+        }catch(Exception ex){Check(label+" exception",false,ex.GetType().Name+": "+ex.Message);}
+    }
+    static void BelowPasteCase(MainWindow window,string label,string text,string newline){
+        try{
+            ResetEditor(window,text);
+            SourceEditor editor=Source(window);
+            editor.Select(0,0);Pump();
+            var session=Field<MarkdownLivePreview.Session>(window,"livePreview");
+            for(int i=0;i<1000&&!session.BelowDrawnBlock(editor.Document.TextLength);i++){Pump();System.Threading.Thread.Sleep(10);}
+            editor.Select(editor.Document.TextLength,0);Pump();
+            bool ready=session.BelowDrawnBlock(editor.Document.TextLength);
+            Call(window,"PasteData",BoxDrop("x\r\ny"),false);Pump();
+            bool dispatchOk=DrainDispatch(label);
+            string after=Text(window);int caret=editor.CaretIndex;
+            Check(label,ready&&dispatchOk&&after==text+newline+"x"+newline+"y"&&caret==text.Length+newline.Length+1&&editor.SelectionLength==0,"ready="+ready+", caret="+caret+", after='"+Excerpt(after)+"'");
+            if(after!=text){
+                Call(window,"Undo");Pump();
+                Check(label+" one undo",Text(window)==text,"text='"+Excerpt(Text(window))+"'");
+            }
+        }catch(Exception ex){Check(label+" exception",false,ex.GetType().Name+": "+ex.Message);}
+    }
+    static void FormulaSourceCase(MainWindow window,string label,int back,string expected){
+        try{
+            ResetEditor(window,"aa\n\n$$x$$");
+            SourceEditor editor=Source(window);
+            editor.Select(editor.Document.TextLength-back,0);Pump();
+            editor.TextArea.PerformTextInput("y");Pump();
+            Check(label,DrainDispatch(label)&&Text(window)==expected,"text='"+Excerpt(Text(window))+"'");
+        }catch(Exception ex){Check(label+" exception",false,ex.GetType().Name+": "+ex.Message);}
+    }
+    static void RunOutsideText(){
+        const string plain="aa\n\nbb",formula="aa\n\n$$\nx+y\n$$",mermaid="aa\n\n```mermaid\ngraph TD\nA-->B\n```",fence="aa\n\n```text\ncode\n```";
+        const DragDropKeyStates left=DragDropKeyStates.LeftMouseButton,ctrl=DragDropKeyStates.LeftMouseButton|DragDropKeyStates.ControlKey;
+        MainWindow window=null;
+        bool hide=MainWindow.HtmlProbeGetHideMarkers();
+        try{
+            window=OpenDocument(DocPath);
+            foreach(bool basic in new[]{false,true}){
+                window.HtmlProbeSetLiveMode(!basic);Pump();
+                string mode=basic?"basic":"live";
+                OutsideDropCase(window,mode+" text dropped below the last line",plain,false,false,left,delegate{return TextDrop("word");},delegate(string after){return after==plain+"word";});
+                OutsideDropCase(window,mode+" text dropped above the first line",plain,false,true,left,delegate{return TextDrop("word");},delegate(string after){return after=="word"+plain;});
+                OutsideDropCase(window,mode+" formatted text dropped below the last line is converted","aa\n\n",false,false,left,delegate{return HtmlDrop("bold x","<p><b>bold</b> x</p>");},delegate(string after){return after=="aa\n\n**bold** x";});
+                OutsideDropCase(window,mode+" Ctrl+drag below the last line copies",plain,false,false,ctrl,delegate(SourceEditor editor){return OwnDrag(editor,0,2);},delegate(string after){return after==plain+"aa";});
+                OutsideDropCase(window,mode+" box dropped below the last line",plain,false,false,left,delegate{return BoxDrop("x\ny");},delegate(string after){return after.StartsWith(plain+"x\n",StringComparison.Ordinal)&&after.Substring(plain.Length+2).Trim(' ')=="y";});
+                OutsideDropCase(window,mode+" text dropped below a drawn formula",formula,true,false,left,delegate{return TextDrop("word");},delegate(string after){return after==formula+"\nword";});
+                OutsideDropCase(window,mode+" formatted text dropped below a drawn formula",formula,true,false,left,delegate{return HtmlDrop("bold x","<p><b>bold</b> x</p>");},delegate(string after){return after==formula+"\n**bold** x";});
+                OutsideDropCase(window,mode+" Ctrl+drag below a drawn formula copies",formula,true,false,ctrl,delegate(SourceEditor editor){return OwnDrag(editor,0,2);},delegate(string after){return after==formula+"\naa";});
+                foreach(string newline in new[]{"\n","\r\n"}){
+                    string br=newline,ending=br=="\n"?" LF":" CRLF";
+                    string math=formula.Replace("\n",br),diagram=mermaid.Replace("\n",br),single="aa\n\n$$x$$".Replace("\n",br),boxed="abc\nabc\n\n$$\nx+y\n$$".Replace("\n",br);
+                    Func<SourceEditor,DataObject> box=delegate{return BoxDrop("x\ny");},ownBox=delegate{var data=BoxDrop("x\ny");MarkdownClipboard.Set(data,"x\ny");return data;};
+                    OutsideDropCase(window,mode+" box dropped below a drawn formula"+ending,math,true,false,left,box,delegate(string after){return after==math+br+"x"+br+"y";});
+                    OutsideDropCase(window,mode+" box dropped below a drawn diagram"+ending,diagram,true,false,left,box,delegate(string after){return after==diagram+br+"x"+br+"y";});
+                    OutsideDropCase(window,mode+" box dropped below a one-line formula"+ending,single,null,false,left,box,delegate(string after){return after==single+br+"x"+br+"y";});
+                    OutsideDropCase(window,mode+" box from another MDNote window dropped below a one-line formula"+ending,single,null,false,left,ownBox,delegate(string after){return after==single+br+"x"+br+"y";});
+                    OutsideDropCase(window,mode+" text dropped below a one-line formula"+ending,single,null,false,left,delegate{return TextDrop("word");},delegate(string after){return after==single+br+"word";});
+                    OutsideDropCase(window,mode+" Ctrl+drag below a one-line formula copies"+ending,single,null,false,ctrl,delegate(SourceEditor editor){return OwnDrag(editor,0,2);},delegate(string after){return after==single+br+"aa";});
+                    OutsideDropCase(window,mode+" drag below a one-line formula moves"+ending,single,null,false,left,delegate(SourceEditor editor){return OwnDrag(editor,0,2);},delegate(string after){return after==single.Substring(2)+br+"aa";});
+                    if(!basic)OutsideDropCase(window,mode+" box moved below a drawn formula"+ending,boxed,true,false,left,OwnBox,delegate(string after){return after==boxed.Replace("b","")+br+"b"+br+"b";});
+                    BelowPasteCase(window,mode+" box pasted below a drawn formula"+ending,math,br);
+                    BelowPasteCase(window,mode+" box pasted below a drawn diagram"+ending,diagram,br);
+                }
+                FormulaSourceCase(window,mode+" typing at the end of a one-line formula stays on its line",0,"aa\n\n$$x$$y");
+                if(!basic)FormulaSourceCase(window,mode+" typing inside a one-line formula edits it",2,"aa\n\n$$xy$$");
+                OutsideDropCase(window,mode+" text dropped below a drawn diagram",mermaid,true,false,left,delegate{return TextDrop("word");},delegate(string after){return after==mermaid+"\nword";});
+                OutsideDropCase(window,mode+" formatted text dropped below a drawn diagram",mermaid,true,false,left,delegate{return HtmlDrop("bold x","<p><b>bold</b> x</p>");},delegate(string after){return after==mermaid+"\n**bold** x";});
+                OutsideDropCase(window,mode+" text dropped below a closed code block leaves the closing line",fence,false,false,left,delegate{return TextDrop("word");},delegate(string after){return after==fence+"\nword"||after.EndsWith("\n```",StringComparison.Ordinal);});
+            }
+        }catch(Exception ex){Check("outside drop run",false,ex.GetType().Name+": "+ex.Message);}
+        finally{MainWindow.HtmlProbeSetHideMarkers(hide);SafeClose(window);}
+    }
     static void PathRuleChecks(){
         string decoded="";
         try{decoded=Uri.UnescapeDataString(SameRef);}catch(Exception){}
@@ -1534,6 +1720,8 @@ internal static class DropProbe {
             PrepareFixture();
             RunMode(false);
             RunMode(true);
+            RunDragOut();
+            RunOutsideText();
             RunReadMode();
             RunTxtMode();
             RunWindowImage();

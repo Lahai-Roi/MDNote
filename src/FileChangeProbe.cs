@@ -28,6 +28,7 @@ static class FileChangeProbe {
             if(Application.Current==null)new Application {ShutdownMode=ShutdownMode.OnExplicitShutdown};
             RunCase("a-reload",delegate{CaseReload(root);});
             RunCase("b-keep",delegate{CaseKeep(root);});
+            RunCase("b3-composition",delegate{CaseWaitsForComposition(root);});
             RunCase("b2-r36-decline-still-asks-overwrite",delegate{CaseDeclinedReloadStillAsksOverwrite(root);});
             RunCase("c-dirty-keep",delegate{CaseDirtyKeep(root);});
             RunCase("d-dirty-reload",delegate{CaseDirtyReload(root);});
@@ -172,6 +173,26 @@ static class FileChangeProbe {
             Check("b still clean",!Dirty(window),"dirty="+Dirty(window));
         }finally{CloseWindow(window);}
     }
+    static void CaseWaitsForComposition(string root){
+        string file=Path.Combine(root,"b3.md");File.WriteAllText(file,Original,new UTF8Encoding(false));
+        MainWindow window=OpenFile(file);
+        SourceEditor editor=Editor(window);bool open=true;
+        editor.NativeCompositionOverride=delegate{return open;};
+        try{
+            editor.SimulateImeComposition();
+            int commits=editor.CompositionRequests;string during=null;
+            ExternalWrite(file,Changed);
+            bool ignored;
+            string kinds=Ask(delegate{
+                window.RunExternalCheck();window.RunExternalCheck();Pump();
+                during=String.Join(",",asked.ToArray())+" commits="+(editor.CompositionRequests-commits)+" parked="+editor.HasParkedCommand;
+                open=false;editor.SimulateImeTimeout();Pump();
+                return true;
+            },false,out ignored);
+            Check("b3 the question waits without ending the composition",during==" commits=0 parked=False",during);
+            Check("b3 asks once after the composition",kinds=="changed",kinds);
+        }finally{editor.NativeCompositionOverride=null;editor.ResetCompositionSimulation();CloseWindow(window);}
+    }
     static void CaseDeclinedReloadStillAsksOverwrite(string root){
         string file=Path.Combine(root,"b2.md");File.WriteAllText(file,Original,new UTF8Encoding(false));
         MainWindow window=OpenFile(file);
@@ -242,8 +263,8 @@ static class FileChangeProbe {
             Check("e second check silent",RunCheck(window,true)=="","second check");
             ExternalWrite(file,Changed);
             kinds=RunCheck(window,false);
-            Check("e file back is a change (clean question)",kinds=="changed",kinds);
-            Check("e clean again and text kept",!Dirty(window)&&Text(window)==Original,"dirty="+Dirty(window));
+            Check("e file back is a change (unsaved question)",kinds=="changed-dirty",kinds);
+            Check("e declining keeps the text unsaved",Dirty(window)&&Text(window)==Original,"dirty="+Dirty(window));
             // removed again, then save: the file is recreated, no conflict, no further notice
             File.Delete(file);
             kinds=RunCheck(window,true);

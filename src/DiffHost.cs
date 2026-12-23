@@ -38,18 +38,89 @@ public partial class MainWindow {
     internal void NotifyDiffSourcesChanged() {
         if (diffHostBridge != null) diffHostBridge.RaiseSourcesChanged();
     }
+    void DropReloadedSelection() {
+        if (diffHostBridge != null && source != null) diffHostBridge.DocumentReloaded(source.Document);
+    }
+
+#if PROBES
+    internal static Func<IDataObject> DiffClipboardSource;
+#endif
+    DocumentTab diskCompareTab;
+    bool diskCompareQueued;
+    void RequestDiskCompare(DocumentTab tab) {
+        diskCompareTab = tab;
+        ScheduleDiskCompare();
+    }
+    void ScheduleDiskCompare() {
+        if (diskCompareTab == null || diskCompareQueued) return;
+        diskCompareQueued = true;
+        Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, new Action(delegate {
+            diskCompareQueued = false;
+            DocumentTab tab = diskCompareTab;
+            if (tab == null) return;
+            if (fileOpenClosed || placementClosed || closeApproved || sessionEnding) { diskCompareTab = null; return; }
+            if (!CanRunTabAction()) return;
+            diskCompareTab = null;
+            RunAfterEditorComposition("compare disk", delegate {
+                if (documents.Contains(tab)) ShowDiffOptions(MakeSavedDiffOption(tab), MakeTabDiffOption(tab));
+            });
+        }));
+    }
+
+    internal void CompareWithClipboardFromMenu() {
+        if (fileOpenClosed || DocumentActionBlocked || source == null || source.Document == null) return;
+        var copy = new ClipboardCopy(this);
+        string problem = copy.ErrorKey(PlainText);
+        if (problem != null) { ShowStatusNotice(T(problem)); return; }
+        RunAfterEditorComposition("compare clipboard", delegate {
+            if (fileOpenClosed || DocumentActionBlocked || source == null || source.Document == null) return;
+            if (diffHostBridge == null) diffHostBridge = new DiffHostBridge(this);
+            int first, last;
+            DiffSourceOption mine = SelectedDiffLines(out first, out last)
+                ? diffHostBridge.TrackSelection(activeDocument, source.Document, first, last)
+                : MakeTabDiffOption(activeDocument);
+            diffHostBridge.UseClipboard(copy);
+            ShowDiffOptions(diffHostBridge.ClipboardOption(), mine);
+        });
+    }
+
+    bool SelectedDiffLines(out int first, out int last) {
+        first = last = 0;
+        var rectangle = source.TextArea.Selection as ICSharpCode.AvalonEdit.Editing.RectangleSelection;
+        if (rectangle != null && MultiRowRectangle()) {
+            first = Math.Min(rectangle.StartPosition.Line, rectangle.EndPosition.Line);
+            last = Math.Max(rectangle.StartPosition.Line, rectangle.EndPosition.Line);
+            return true;
+        }
+        int start = source.SelectionStart, length = source.SelectionLength;
+        if (length <= 0) return false;
+        first = source.Document.GetLineByOffset(start).LineNumber;
+        last = source.Document.GetLineByOffset(start + length - 1).LineNumber;
+        return true;
+    }
+
+    void ShowDiffOptions(DiffSourceOption left, DiffSourceOption right) {
+        if (fileOpenClosed || DocumentActionBlocked || source == null) return;
+        if (!BringDiffForward()) { OpenDiffWindow(left, right); return; }
+        diffWindow.ReloadWithSelection(left, right);
+    }
+
+    bool BringDiffForward() {
+        if (diffWindow == null || !diffWindow.IsLoaded) return false;
+        if (diffWindow.WindowState == WindowState.Minimized) diffWindow.WindowState = WindowState.Normal;
+        if (Topmost) diffWindow.SetAlwaysOnTop(true);
+        diffWindow.Activate();
+        return true;
+    }
 
     internal void ShowDocumentDiff(DocumentTab initialLeft = null, DocumentTab initialRight = null) {
         if (fileOpenClosed || DocumentActionBlocked || source == null) return;
-        if (diffWindow != null && diffWindow.IsLoaded) {
-            if (diffWindow.WindowState == WindowState.Minimized) diffWindow.WindowState = WindowState.Normal;
-            diffWindow.Activate();
+        if (BringDiffForward()) {
             if (initialLeft != null || initialRight != null) {
                 diffWindow.ReloadWithSelection(MakeTabDiffOption(initialLeft), MakeTabDiffOption(initialRight));
             }
             return;
         }
-        if (diffHostBridge == null) diffHostBridge = new DiffHostBridge(this);
         DocumentTab leftTab = initialLeft ?? activeDocument;
         DocumentTab rightTab = initialRight;
         DiffSourceOption leftOpt = null;
@@ -73,6 +144,26 @@ public partial class MainWindow {
             leftOpt = MakeTabDiffOption(leftTab);
             rightOpt = MakeTabDiffOption(rightTab);
         }
+        OpenDiffWindow(leftOpt, rightOpt);
+    }
+
+    bool compareMineLeft;
+    void SetCompareMineLeft(bool value) {
+        if (compareMineLeft == value) return;
+        ShowCompareMineLeft(value);
+        SyncOtherWindowPreferences(delegate(MainWindow other) {
+            other.ShowCompareMineLeft(value);
+            if (other.savedPreferences != null) { other.savedPreferences.CompareMineLeft = value; other.lastPreferences = null; }
+        });
+        SavePreferences();
+    }
+    void ShowCompareMineLeft(bool value) {
+        compareMineLeft = value;
+        if (diffWindow != null) diffWindow.RefreshMineSide();
+    }
+
+    void OpenDiffWindow(DiffSourceOption leftOpt, DiffSourceOption rightOpt) {
+        if (diffHostBridge == null) diffHostBridge = new DiffHostBridge(this);
         var window = new DiffWindow(this, diffHostBridge, leftOpt, rightOpt);
         diffWindow = window;
         EventHandler closeDiff = delegate {
@@ -84,8 +175,9 @@ public partial class MainWindow {
         window.SourceInitialized += delegate { window.RefreshTheme(dark); };
         diffWindow.Closed += delegate {
             Closed -= closeDiff;
-            if (Object.ReferenceEquals(diffWindow, window)) diffWindow = null;
+            if (Object.ReferenceEquals(diffWindow, window)) { diffWindow = null; diffHostBridge.Release(); }
         };
+        if (Topmost) diffWindow.SetAlwaysOnTop(true);
         if (Program.IsSelfTest) {
             diffWindow.ShowActivated = false;
             diffWindow.ShowInTaskbar = false;
@@ -93,11 +185,19 @@ public partial class MainWindow {
         diffWindow.Show();
     }
 
-    string TabDisplayTitle(DocumentTab tab, int index) {
+    string TabDisplayName(DocumentTab tab) {
         string file = TabFilePath(tab);
-        string name = String.IsNullOrEmpty(file) ? T("새 문서") : Path.GetFileName(file);
+        return String.IsNullOrEmpty(file) ? T("새 문서") : Path.GetFileName(file);
+    }
+
+    string TabDisplayTitle(DocumentTab tab, int index) {
         bool dirty = Object.ReferenceEquals(tab, activeDocument) ? HasUnsavedChanges : tab.Dirty;
-        return (dirty ? "* " : "") + name + " (#" + (index + 1).ToString() + ")";
+        return (dirty ? "* " : "") + TabDisplayName(tab) + " (#" + (index + 1).ToString() + ")";
+    }
+
+    TextDocument TabDocument(DocumentTab tab) {
+        SourceEditor editor = Object.ReferenceEquals(tab, activeDocument) ? source : tab.Source;
+        return editor == null ? null : editor.Document;
     }
 
     DiffSourceOption MakeTabDiffOption(DocumentTab tab) {
@@ -137,9 +237,133 @@ public partial class MainWindow {
         };
     }
 
+    sealed class ClipboardCopy {
+        readonly MainWindow owner;
+        readonly PasteSnapshot snapshot;
+        readonly ITextSource[] converted = new ITextSource[2];
+        internal ClipboardCopy(MainWindow owner) {
+            this.owner = owner;
+            IDataObject data;
+#if PROBES
+            if (DiffClipboardSource != null) data = DiffClipboardSource();
+            else
+#endif
+            if (!ClipboardRetry.TryGetDataObject(out data)) data = null;
+            if (data != null) snapshot = owner.CapturePaste(data, false);
+        }
+        internal bool HasText { get { return snapshot != null && !String.IsNullOrEmpty(snapshot.Value); } }
+        internal string ErrorKey(bool raw) {
+            if (snapshot == null) return "클립보드를 열 수 없습니다. 잠시 후 다시 시도하세요.";
+            return Text(raw).TextLength == 0 ? "클립보드에 글자가 없습니다." : null;
+        }
+        internal ITextSource Text(bool raw) {
+            int slot = raw ? 1 : 0;
+            if (converted[slot] == null) converted[slot] = new StringTextSource((raw ? snapshot.Value : Markdown()) ?? "");
+            return converted[slot];
+        }
+        string Markdown() {
+            IDataObject data = CapturedPasteData(snapshot, false);
+            string own = MarkdownClipboard.Get(data);
+            if (own != null) return own;
+            string rich = owner.ResolveRichPaste(data, snapshot.Value);
+            return rich == null || AddsNoFormatting(rich, MarkdownClipboard.NormalizeExternal(snapshot.Value)) ? snapshot.Value : rich;
+        }
+        static bool AddsNoFormatting(string markdown, string text) {
+            if (String.IsNullOrEmpty(text)) return false;
+            string rich = MarkdownClipboard.CanonicalNewlines(markdown).Trim('\n'), plain = MarkdownClipboard.CanonicalNewlines(text).Trim('\n');
+            int first = rich.IndexOf('\n'), last = rich.LastIndexOf('\n');
+            if (first >= 3 && last > first) {
+                string fence = rich.Substring(0, first);
+                if (fence.Trim('`').Length == 0 && String.Equals(rich.Substring(last + 1), fence, StringComparison.Ordinal))
+                    return String.Equals(rich.Substring(first + 1, last - first - 1).Trim('\n'), plain, StringComparison.Ordinal);
+            }
+            return String.Equals(MarkdownPlainText.DecodeLiteral(rich), plain, StringComparison.Ordinal);
+        }
+    }
+
     sealed class DiffHostBridge : IDiffHost {
         readonly MainWindow owner;
+        ClipboardCopy clipboard;
+        DocumentTab selectionTab;
+        DiffFrame selectionFrame;
+        string selectionId, selectionLabel;
+        int selectionCount;
+        ITextSourceVersion verbatimVersion;
+        bool selectionVerbatim;
         internal DiffHostBridge(MainWindow owner) { this.owner = owner; }
+        internal void Release() { clipboard = null; DropSelection(); }
+        void DropSelection() {
+            selectionFrame = null; selectionTab = null; selectionId = null; selectionLabel = null;
+            verbatimVersion = null; selectionVerbatim = false;
+        }
+        internal void DocumentReloaded(TextDocument document) {
+            if (selectionFrame != null && Object.ReferenceEquals(selectionFrame.Document, document)) selectionFrame = null;
+        }
+        public void ReadClipboard() { clipboard = new ClipboardCopy(owner); }
+        internal void UseClipboard(ClipboardCopy copy) { clipboard = copy; }
+        internal DiffSourceOption ClipboardOption() {
+            return new DiffSourceOption { Id = DiffSourceOption.ClipboardId, Label = owner.T("클립보드") };
+        }
+        internal DiffSourceOption TrackSelection(DocumentTab tab, TextDocument document, int firstLine, int lastLine) {
+            DropSelection();
+            selectionTab = tab;
+            selectionId = DiffSourceOption.SelectionPrefix + (++selectionCount).ToString();
+            selectionFrame = new DiffFrame(document, firstLine, lastLine);
+            return SelectionOption();
+        }
+        DiffSourceOption SelectionOption() {
+            if (selectionFrame != null && (!owner.documents.Contains(selectionTab) || !Object.ReferenceEquals(owner.TabDocument(selectionTab), selectionFrame.Document)))
+                selectionFrame = null;
+            bool usable = selectionFrame != null && selectionFrame.IsAvailable;
+            if (usable) {
+                int first = selectionFrame.FirstLine, last = selectionFrame.LastLine;
+                selectionLabel = String.Format(owner.T("선택한 부분 — {0} ({1}줄)"), owner.TabDisplayName(selectionTab),
+                    first == last ? first.ToString() : first.ToString() + "–" + last.ToString());
+            }
+            return new DiffSourceOption {
+                Id = selectionId, Label = selectionLabel, IsTab = true,
+                IsEditable = usable && owner.IsTabDiffEditable(selectionTab), TabToken = selectionTab
+            };
+        }
+        DiffFrame SelectionFrame(DiffSourceOption option) {
+            return selectionFrame != null && String.Equals(option.Id, selectionId, StringComparison.Ordinal) &&
+                owner.documents.Contains(selectionTab) && Object.ReferenceEquals(owner.TabDocument(selectionTab), selectionFrame.Document) ? selectionFrame : null;
+        }
+        bool IsPlainText(DiffSourceOption option) {
+            if (option == null) return false;
+            DocumentTab tab = option.IsTab ? option.TabToken as DocumentTab : null;
+            if (tab != null) return Object.ReferenceEquals(tab, owner.activeDocument) ? owner.PlainText : tab.PlainText;
+            return String.Equals(Path.GetExtension(option.FullPath), ".txt", StringComparison.OrdinalIgnoreCase);
+        }
+        DiffSnapshotData FailedSnapshot(string key, DiffSourceOption option) {
+            return new DiffSnapshotData { ErrorKey = key, ErrorMessage = owner.T(key), DisplayTitle = option.Label };
+        }
+        DiffSnapshotData CaptureClipboard(DiffSourceOption option, DiffSourceOption counterpart) {
+            bool raw = IsPlainText(counterpart) || clipboard != null && clipboard.HasText && IsVerbatimSelection(counterpart);
+            string problem = clipboard == null ? "클립보드에 글자가 없습니다." : clipboard.ErrorKey(raw);
+            if (problem != null) return FailedSnapshot(problem, option);
+            return new DiffSnapshotData { Text = clipboard.Text(raw), DisplayTitle = option.Label };
+        }
+        bool IsVerbatimSelection(DiffSourceOption option) {
+            DiffFrame frame = option != null && option.IsSelection ? SelectionFrame(option) : null;
+            if (frame == null) return false;
+            if (!frame.IsAvailable || Object.ReferenceEquals(frame.TextVersion, verbatimVersion)) return selectionVerbatim;
+            verbatimVersion = frame.TextVersion;
+            selectionVerbatim = true;
+            int last = frame.LastLine;
+            for (DocumentLine line = frame.Document.GetLineByNumber(frame.FirstLine); selectionVerbatim && line != null && line.LineNumber <= last; line = line.NextLine)
+                selectionVerbatim = ClassifyPasteTarget(frame.Document, line).InsideVerbatim;
+            return selectionVerbatim;
+        }
+        DiffSnapshotData CaptureSelection(DiffSourceOption option) {
+            if (!owner.documents.Contains(option.TabToken as DocumentTab)) return FailedSnapshot("선택한 탭이 닫혔습니다.", option);
+            DiffFrame frame = SelectionFrame(option);
+            if (frame == null) return FailedSnapshot("선택한 부분이 없어졌습니다.", option);
+            bool available = frame.IsAvailable;
+            return new DiffSnapshotData {
+                Text = frame.Text, Version = frame.TextVersion, FirstLine = frame.FirstLine, SurroundingsChanged = !available, DisplayTitle = option.Label
+            };
+        }
         public event EventHandler SourcesChanged;
         internal void RaiseSourcesChanged() {
             EventHandler handler = SourcesChanged;
@@ -148,9 +372,12 @@ public partial class MainWindow {
         public string Translate(string key) { return owner.T(key); }
         public string EditorFontFamily { get { return owner.family; } }
         public double EditorFontSize { get { return owner.fontSize; } }
+        public bool MineOnLeft { get { return owner.compareMineLeft; } set { owner.SetCompareMineLeft(value); } }
 
         public List<DiffSourceOption> GetSourceOptions() {
             var list = new List<DiffSourceOption>();
+            list.Add(ClipboardOption());
+            if (selectionId != null) list.Add(SelectionOption());
             for (int i = 0; i < owner.documents.Count; i++) {
                 DocumentTab tab = owner.documents[i];
                 DiffSourceOption tabOpt = owner.MakeTabDiffOption(tab);
@@ -161,8 +388,10 @@ public partial class MainWindow {
             return list;
         }
 
-        public DiffSnapshotData CaptureSnapshot(DiffSourceOption option) {
+        public DiffSnapshotData CaptureSnapshot(DiffSourceOption option, DiffSourceOption counterpart = null) {
             if (option == null) return new DiffSnapshotData { Text = new StringTextSource(""), DisplayTitle = "" };
+            if (option.IsClipboard) return CaptureClipboard(option, counterpart);
+            if (option.IsSelection) return CaptureSelection(option);
             DocumentTab savedTab = option.TabToken as DocumentTab;
             int? explicitCp = savedTab == null ? null : (Object.ReferenceEquals(savedTab, owner.activeDocument) ? owner.explicitCodePage : savedTab.ExplicitCodePage);
             System.Text.Encoding knownEnc = savedTab == null ? null : (Object.ReferenceEquals(savedTab, owner.activeDocument) ? owner.documentEncoding : savedTab.Encoding);
@@ -241,10 +470,17 @@ public partial class MainWindow {
             };
         }
 
-        public bool CanApplyHunkTo(DiffSourceOption target) {
-            if (target == null || !target.IsTab || owner.fileOpenClosed || owner.DocumentActionBlocked) return false;
+        static bool IsPartAndWhole(DiffSourceOption a, DiffSourceOption b) {
+            return a != null && b != null && (a.IsSelection || b.IsSelection) && a.IsTab && b.IsTab && Object.ReferenceEquals(a.TabToken, b.TabToken);
+        }
+        public bool CanApplyHunkTo(DiffSourceOption target, DiffSourceOption sourceOption) {
+            if (target == null || !target.IsTab || owner.fileOpenClosed || owner.DocumentActionBlocked || IsPartAndWhole(target, sourceOption)) return false;
             DocumentTab tab = target.TabToken as DocumentTab;
             if (tab == null || !owner.documents.Contains(tab)) return false;
+            if (target.IsSelection) {
+                DiffFrame frame = SelectionFrame(target);
+                if (frame == null || !frame.IsAvailable) return false;
+            }
             return owner.IsTabDiffEditable(tab);
         }
 
@@ -270,13 +506,13 @@ public partial class MainWindow {
                 finishOnce(false, "수정 가능한 열린 탭에만 변경을 반영할 수 있습니다."); return;
             }
             DocumentTab targetTab = target.TabToken as DocumentTab;
-            if (!CanApplyHunkTo(target) || !owner.CanRunTabAction()) {
+            if (!CanApplyHunkTo(target, sourceOption) || !owner.CanRunTabAction()) {
                 finishOnce(false, "지금은 문서를 수정할 수 없습니다."); return;
             }
             Action apply = delegate {
                 if (!isCurrent()) return;
                 IsApplyParked = false;
-                ApplyHunkAfterActiveComposition(targetTab, expectedTargetVersion, sourceOption, expectedSourceVersion,
+                ApplyHunkAfterActiveComposition(target, targetTab, expectedTargetVersion, sourceOption, expectedSourceVersion,
                     targetStartLine, targetLineCount, sourceLines, sourceStartLine, sourceLineCount, isCurrent, finishOnce, onDropped);
             };
             if (!Object.ReferenceEquals(targetTab, owner.activeDocument) && owner.EditorOwnsComposition()) {
@@ -287,7 +523,7 @@ public partial class MainWindow {
             apply();
         }
 
-        void ApplyHunkAfterActiveComposition(DocumentTab targetTab, ITextSourceVersion expectedTargetVersion,
+        void ApplyHunkAfterActiveComposition(DiffSourceOption target, DocumentTab targetTab, ITextSourceVersion expectedTargetVersion,
             DiffSourceOption sourceOption, ITextSourceVersion expectedSourceVersion,
             int targetStartLine, int targetLineCount, string[] sourceLines, int sourceStartLine, int sourceLineCount,
             Func<bool> isCurrent, Action<bool,string> finishOnce, Action onDropped) {
@@ -313,6 +549,11 @@ public partial class MainWindow {
                 if (!Object.ReferenceEquals(expectedDoc.Version, expectedTargetVersion)) {
                     return "문서가 변경되어 비교 결과를 새로 고칩니다.";
                 }
+                if (target.IsSelection) {
+                    DiffFrame frame = SelectionFrame(target);
+                    if (frame == null) return "선택한 부분이 없어졌습니다.";
+                    if (!frame.IsAvailable) return DiffWindow.SurroundingsKey;
+                }
                 if (sourceTab != null) {
                     if (!owner.documents.Contains(sourceTab)) {
                         return "원본 탭이 닫혀 반영을 취소했습니다.";
@@ -335,32 +576,121 @@ public partial class MainWindow {
                 if (message != null) { finishOnce(false, message); return; }
                 bool applied = false;
                 try {
+                DiffFrame frame = target.IsSelection ? SelectionFrame(target) : null;
                 int replaceOffset, replaceLength;
                 string replaceText;
-                if (!DocumentDiff.TryBuildHunkEdit(expectedDoc, targetStartLine, targetLineCount,
-                    sourceLines, sourceStartLine, sourceLineCount, owner.documentNewline,
-                    out replaceOffset, out replaceLength, out replaceText)) {
+                if (!DocumentDiff.TryBuildHunkEdit(expectedDoc, frame == null ? 1 : frame.FirstLine, frame == null ? expectedDoc.LineCount : frame.LastLine,
+                    targetStartLine, targetLineCount, sourceLines, sourceStartLine, sourceLineCount, owner.documentNewline,
+                    out replaceOffset, out replaceLength, out replaceText) || frame != null && !frame.Contains(replaceOffset, replaceLength)) {
                     message = "변경 범위를 계산할 수 없습니다.";
-                } else if (owner.LiveFormat) {
-                    var cmd = new CommandResult {
-                        SelectionStart = replaceOffset,
-                        SelectionLength = 0
-                    };
-                    cmd.Edits.Add(new SourceEdit { Offset = replaceOffset, Length = replaceLength, Text = replaceText });
-                    applied = owner.ExecuteLiveCommandCore(expectedDoc, replaceOffset, replaceLength, delegate { return cmd; }, true, focusSource: false);
                 } else {
-                    owner.source.RunBulkUpdate(delegate {
-                        using (expectedDoc.RunUpdate()) {
-                            expectedDoc.Replace(replaceOffset, replaceLength, replaceText);
+                    Func<bool> edit = delegate {
+                        if (owner.LiveFormat) {
+                            var cmd = new CommandResult {
+                                SelectionStart = replaceOffset,
+                                SelectionLength = 0
+                            };
+                            cmd.Edits.Add(new SourceEdit { Offset = replaceOffset, Length = replaceLength, Text = replaceText });
+                            return owner.ExecuteLiveCommandCore(expectedDoc, replaceOffset, replaceLength, delegate { return cmd; }, true, focusSource: false);
                         }
-                        owner.source.Select(Math.Min(replaceOffset, expectedDoc.TextLength), 0);
-                    });
-                    applied = true;
+                        owner.source.RunBulkUpdate(delegate {
+                            using (expectedDoc.RunUpdate()) {
+                                expectedDoc.Replace(replaceOffset, replaceLength, replaceText);
+                            }
+                            owner.source.Select(Math.Min(replaceOffset, expectedDoc.TextLength), 0);
+                        });
+                        return true;
+                    };
+                    applied = edit();
                 }
                 } catch (Exception ex) { message = ex.Message; }
                 finishOnce(applied, applied ? null : message ?? "보호된 영역이라 변경을 반영할 수 없습니다.");
             }, onDropped: onDropped);
         }
+    }
+}
+
+internal sealed class DiffFrame {
+#if PROBES
+    internal static long ComparedChars;
+#endif
+    internal readonly TextDocument Document;
+    internal readonly int FirstLine;
+    readonly ITextSource head, tail;
+    ITextSourceVersion seen;
+    ITextSource failed;
+    int failedAt, end;
+    bool matched = true, available;
+
+    internal DiffFrame(TextDocument document, int firstLine, int lastLine) {
+        Document = document;
+        FirstLine = firstLine;
+        int last = document.GetLineByNumber(lastLine).EndOffset;
+        head = document.CreateSnapshot(0, document.GetLineByNumber(firstLine).Offset);
+        tail = document.CreateSnapshot(last, document.TextLength - last);
+        seen = document.Version;
+        Keep();
+    }
+
+    internal ITextSource Text { get; private set; }
+    internal ITextSourceVersion TextVersion { get; private set; }
+    internal int LastLine { get { return Document.GetLineByOffset(end).LineNumber; } }
+    internal bool IsAvailable {
+        get {
+            ITextSourceVersion now = Document.Version;
+            if (Object.ReferenceEquals(now, seen)) return available;
+            matched = matched && ChangedInside(now) || Matches();
+            seen = now;
+            Keep();
+            return available;
+        }
+    }
+    internal bool Contains(int offset, int length) {
+        return IsAvailable && offset >= head.TextLength && offset + length <= end;
+    }
+
+    void Keep() {
+        available = false;
+        if (!matched) return;
+        end = Document.TextLength - tail.TextLength;
+        available = Document.GetLineByOffset(head.TextLength).Offset == head.TextLength && Document.GetLineByOffset(end).EndOffset == end;
+        if (!available) return;
+        Text = Document.CreateSnapshot(head.TextLength, end - head.TextLength);
+        TextVersion = seen;
+    }
+    bool ChangedInside(ITextSourceVersion now) {
+        int limit = end;
+        foreach (TextChangeEventArgs change in seen.GetChangesTo(now)) {
+            if (change.Offset < head.TextLength || change.Offset + change.RemovalLength > limit) return false;
+            limit += change.InsertionLength - change.RemovalLength;
+        }
+        return true;
+    }
+    bool Matches() {
+        int length = Document.TextLength, below = length - tail.TextLength;
+        if (below < head.TextLength) return false;
+        bool tailFirst = Object.ReferenceEquals(failed, tail);
+        if (failed != null && Document.GetCharAt((tailFirst ? below : 0) + failedAt) != failed.GetCharAt(failedAt)) return false;
+        failed = null;
+        return tailFirst ? Same(tail, below) && Same(head, 0) : Same(head, 0) && Same(tail, below);
+    }
+    bool Same(ITextSource frozen, int offset) {
+        char[] wanted = new char[DocumentDiff.BufferSize], found = new char[DocumentDiff.BufferSize];
+        int at = 0, count;
+        using (TextReader reader = frozen.CreateReader())
+        using (TextReader check = Document.CreateReader(offset, frozen.TextLength)) {
+            while ((count = reader.Read(wanted, 0, wanted.Length)) != 0) {
+                check.ReadBlock(found, 0, count);
+                int same = 0;
+                while (same < count && wanted[same] == found[same]) same++;
+#if PROBES
+                ComparedChars += Math.Min(same + 1, count);
+#endif
+                if (same < count) { failed = frozen; failedAt = at + same; return false; }
+                at += count;
+            }
+        }
+        return true;
     }
 }
 }

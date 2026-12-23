@@ -70,6 +70,14 @@ internal static partial class MarkdownLivePreview {
             get { return InFrontMatter || InFence || InHtmlPre || IsHtmlPre(Before) || IsHtmlPre(After) || InMath || InHtmlTable; }
         }
 
+        internal bool OpensVerbatim {
+            get {
+                return IsVerbatim && !InFrontMatter && Before.Fence == '\0' && Before.Math == 0 && Before.HtmlTable == 0 && !IsHtmlPre(Before);
+            }
+        }
+
+        internal bool InsideVerbatim { get { return IsVerbatim && !OpensVerbatim; } }
+
         internal bool BlocksStructuralEditing { get { return !StateKnown || IsVerbatim; } }
     }
 
@@ -82,7 +90,7 @@ internal static partial class MarkdownLivePreview {
     }
 
     internal static ListState ItemQuoteOwnerAt(LineBlockInfo block) {
-        return !block.StateKnown || block.IsVerbatim || block.After.ItemQuote == 0 ? null : block.After.List;
+        return !block.StateKnown || block.IsVerbatim || block.After.Quote > 0 || block.After.ItemQuote == 0 ? null : block.After.List;
     }
 
     internal static bool ContinuesQuoteRun(ListState itemOwner, LineBlockInfo block, bool allowExplicitDocumentQuote = false) {
@@ -416,15 +424,18 @@ internal static partial class MarkdownLivePreview {
         readonly TextDocument document;
         readonly DocumentLine first, last;
         readonly string[] rows;
-        readonly int number, shift;
+        readonly int firstNumber, shift;
+        int number;
         readonly bool keepsLast;
 
         internal PlannedBlockSource(TextDocument document, DocumentLine first, DocumentLine last, string[] rows, int number, bool keepsLast) {
             this.document = document; this.first = first; this.last = last; this.rows = rows;
             this.number = number; this.keepsLast = keepsLast;
-            shift = rows.Length - (last.LineNumber - first.LineNumber + 1);
+            firstNumber = first.LineNumber;
+            shift = rows.Length - (last.LineNumber - firstNumber + 1);
         }
-        int Index(int ahead) { return number + ahead - first.LineNumber; }
+        internal void Advance() { number++; }
+        int Index(int ahead) { return number + ahead - firstNumber; }
         string Planned(int ahead) {
             int index = Index(ahead);
             return index >= 0 && index < rows.Length ? rows[index] : null;
@@ -748,9 +759,13 @@ internal static partial class MarkdownLivePreview {
     }
     static PlacementRow PlacementShape<TSource>(TSource source, int front, BlockState before)
         where TSource : struct, IBlockLineSource {
-        var row = new PlacementRow { Block = GateBlock(source, front, before) };
+        return PlacementShape(source, GateBlock(source, front, before), null);
+    }
+    static PlacementRow PlacementShape<TSource>(TSource source, LineBlockInfo block, string text)
+        where TSource : struct, IBlockLineSource {
+        var row = new PlacementRow { Block = block };
         if (row.Block.IsVerbatim || row.Block.InTable || source.LineLength(0) > ParseLimit) return row;
-        string text = source.ShortText(0);
+        if (text == null) text = source.ShortText(0);
         var quote = QuoteMarkers(text);
         ListPrefix list;
         row.Quote = quote.Depth;
@@ -759,7 +774,7 @@ internal static partial class MarkdownLivePreview {
         HeadingRange heading;
         if (TryAtxHeadingAt(text, SkipHeadingSpace(text, listed ? list.Body : quote.BodyStart), out heading)) row.Heading = heading.Level;
         if (row.Block.After.Setext) row.Setext = ReadSetextUnderlineLevel(source.ShortText(1));
-        if (before.Setext && row.Setext == 0) row.Setext = ReadSetextUnderlineLevel(text);
+        if (block.Before.Setext && row.Setext == 0) row.Setext = ReadSetextUnderlineLevel(text);
         int tagStart;
         InlineHtml.Tag tag = InlineHtml.BlockTagLine(text, out tagStart), sumTag;
         if (tag != null || MarkdownPlainText.SingleLineHtmlBlock(text, out tag) || InlineHtml.DetailsSummaryLine(text, out tag, out sumTag)) row.Html = tag.Name;
@@ -783,7 +798,8 @@ internal static partial class MarkdownLivePreview {
         DocumentLine first = document.GetLineByOffset(start), last = document.GetLineByOffset(end);
         int front = cache.FrontMatter.EndLine;
         var original = GateBlock(new DocumentLineSource(document, first), front, cache.Before(first.LineNumber), cache.After(first.LineNumber));
-        if (original.BlocksStructuralEditing || (original.InTable && !((linewise && start == first.Offset && original.After.TableHeader) ||
+        bool aboveOpener = linewise && length == 0 && start == first.Offset && original.OpensVerbatim;
+        if (original.BlocksStructuralEditing && !aboveOpener || (original.InTable && !((linewise && start == first.Offset && original.After.TableHeader) ||
             (atBlockEdge && length == 0 && start == first.EndOffset)))) return null;
         string prefix = document.GetText(first.Offset, start - first.Offset), suffix = document.GetText(end, last.EndOffset - end);
         string[] lines = MarkdownInlineSpans.PasteLines(payload);
@@ -898,6 +914,232 @@ internal static partial class MarkdownLivePreview {
             state = shape[i].Block.After;
         }
         return PlacementKeepsShape(document, cache, first, last, rows, shape, rows.Length - 1, 0, 0, suffix, false, false);
+    }
+
+    internal enum LineOrderRefusal { None, Structure, Mixed, Dependent, Spanning, Position }
+
+    internal static LineOrderRefusal CheckLineOrder(TextDocument document, int first, int last, string[] rows, int[] origin, string[] original) {
+        int front;
+        BlockCache attached = AttachedBlocks(document, out front);
+        if (attached != null) return CheckLineOrder(document, attached, first, last, rows, origin, MaxQuoteMarkers, original);
+        using (var cache = new BlockCache(document)) return CheckLineOrder(document, cache, first, last, rows, origin, MaxQuoteMarkers, original);
+    }
+    static LineOrderRefusal CheckLineOrder(TextDocument document, BlockCache cache, int first, int last, string[] rows, int[] origin, int quoteLevels, string[] original = null) {
+        PlacementRow[] shape;
+        PlacementRow model;
+        LineOrderRefusal refusal = ReadLineOrder(document, cache, first, last, original, out shape, out model);
+        if (refusal != LineOrderRefusal.None) return refusal;
+        DocumentLine firstLine = document.GetLineByNumber(first), lastLine = document.GetLineByNumber(last);
+        if (model.Quote > 0) {
+            if (quoteLevels > 0) {
+                refusal = CheckQuotedLineOrder(document, cache, firstLine, lastLine, rows, origin, quoteLevels - 1);
+                if (refusal != LineOrderRefusal.None) return refusal;
+            }
+        } else if (model.List == 0) {
+            if (original == null) {
+                original = new string[last - first + 1];
+                DocumentLine line = firstLine;
+                for (int i = 0; i < original.Length; i++, line = line.NextLine) original[i] = ShortText(document, line);
+            }
+            List<string> above = ParagraphBeyond(document, cache, firstLine, true), below = ParagraphBeyond(document, cache, lastLine, false);
+            if (InlineSpansLines(original, above, below)) return LineOrderRefusal.Spanning;
+            if (InlineSpansLines(rows, above, below)) return LineOrderRefusal.Position;
+        }
+        return KeepsLineOrder(document, cache, firstLine, lastLine, rows, origin, shape) ? LineOrderRefusal.None : LineOrderRefusal.Position;
+    }
+    static LineOrderRefusal ReadLineOrder(TextDocument document, BlockCache cache, int first, int last, string[] original, out PlacementRow[] shape, out PlacementRow model) {
+        int front = cache.FrontMatter.EndLine, quoteGap = 0;
+        int count = last - first + 1;
+        shape = new PlacementRow[1];
+        model = new PlacementRow();
+        bool found = false, mixed = false, dependent = false;
+        ListState item = null;
+        HtmlCommentAbove comments = null;
+        DocumentLine line = document.GetLineByNumber(first), lastLine = line;
+        if (OwnedByFootnote(line, ShortText(document, line), document)) return LineOrderRefusal.Structure;
+        for (int i = 0; i < count; i++, lastLine = line, line = line.NextLine) {
+            string text = original != null && line.Length <= ParseLimit ? original[i] : ShortText(document, line);
+            var source = new DocumentLineSource(document, line);
+            var before = cache.Before(first + i);
+            var block = i == count - 1 && !cache.IsKnown(last) ? GateBlock(source, front, before)
+                : BuildLineBlockInfo(source, ref text, front, before, cache.After(first + i));
+            var row = PlacementShape(source, block, text);
+            if (i > 0 && shape.Length == 1 && !SameLineOrderRow(shape[0], row)) {
+                Array.Resize(ref shape, count);
+                for (int k = 1; k < i; k++) shape[k] = shape[0];
+            }
+            if (i == 0 || shape.Length > 1) shape[i] = row;
+            int tagStart;
+            if (line.Length > ParseLimit || block.IsVerbatim || block.InTable || block.IsThematicBreak || block.IsToc || row.Heading != 0 || row.Html != null ||
+                InlineHtml.LeadingBlockTag(text, out tagStart) != null || block.Before.HtmlDepth > 0 || block.After.HtmlDepth > 0 || block.After.HtmlPendingLi.Kind != 0 ||
+                ReferenceTable.CanDefine(block) && PossibleDefinitionText(text, true)) return LineOrderRefusal.Structure;
+            if (row.Setext != 0) {
+                if (i < count - 1 || ReadSetextUnderlineLevel(text) != 0) return LineOrderRefusal.Structure;
+                dependent = true;
+            }
+            int close = text.IndexOf("-->", StringComparison.Ordinal), open = text.IndexOf("<!--", StringComparison.Ordinal);
+            if (open >= 0 && close < open && BlankLine(text.Substring(0, open))) return LineOrderRefusal.Structure;
+            if (close >= 0 && open < 0) {
+                if (comments == null) comments = new HtmlCommentAbove(document, first - HtmlTableModel.BlockLines);
+                if (comments.StartsInComment(line)) return LineOrderRefusal.Structure;
+            }
+            if (BlankLine(text, QuoteMarkers(text).BodyStart)) {
+                if (row.Quote == 0) continue;
+                if (quoteGap != 0 && quoteGap != row.Quote) mixed = true;
+                quoteGap = row.Quote;
+                continue;
+            }
+            if (row.List != 0) {
+                item = block.After.List;
+                if (item == null) return LineOrderRefusal.Structure;
+                if (block.After.ItemQuote != 0) mixed = true;
+            } else if (block.After.List != null || block.After.ItemQuote != 0 || block.After.Quote != row.Quote) mixed = true;
+            if (!found) { model = row; found = true; }
+            else if (model.List != row.List || model.Quote != row.Quote || !SameLineOrderList(model.Block.After.List, block.After.List)) mixed = true;
+        }
+        if (mixed || quoteGap != 0 && found && quoteGap != model.Quote) return LineOrderRefusal.Mixed;
+        return dependent || FollowsLineOrder(document, cache, lastLine, model.Quote > 0, item) ? LineOrderRefusal.Dependent : LineOrderRefusal.None;
+    }
+    static bool FollowsLineOrder(TextDocument document, BlockCache cache, DocumentLine last, bool quoted, ListState item) {
+        for (DocumentLine line = last.NextLine; line != null; line = line.NextLine) {
+            var row = PlacementShape(new DocumentLineSource(document, line), cache.FrontMatter.EndLine, cache.Before(line.LineNumber));
+            if (quoted && line == last.NextLine && !row.Block.IsVerbatim && row.Quote == 0 && row.Block.After.Quote > 0) return true;
+            string text = ShortText(document, line);
+            if (!row.Block.IsVerbatim && BlankLine(text, quoted ? QuoteMarkers(text).BodyStart : 0)) continue;
+            ListState owner = row.Block.After.List;
+            if (row.List != 0 && owner != null) owner = owner.Parent;
+            for (; item != null && owner != null; owner = owner.Parent) if (owner.Same(item)) return true;
+            return false;
+        }
+        return false;
+    }
+    static bool KeepsLineOrder(TextDocument document, BlockCache cache, DocumentLine first, DocumentLine last, string[] rows, int[] origin, PlacementRow[] shape) {
+        int front = cache.FrontMatter.EndLine, number = first.LineNumber;
+        int nextFront = number > 200 ? front : PlannedFrontMatterEnd(new PlannedBlockSource(document, first, last, rows, 1, false));
+        if (front != nextFront || OwnedByFootnote(first, rows[0], document)) return false;
+        BlockState state = cache.Before(number);
+        var source = new PlannedBlockSource(document, first, last, rows, number, false);
+        for (int i = 0; i < rows.Length; i++, number++, source.Advance()) {
+            var placed = PlacementShape(source, front, state);
+            if (rows[i].Length > ParseLimit || !SameLineOrderRow(shape[shape.Length == 1 ? 0 : origin[i]], placed)) return false;
+            state = placed.Block.After;
+        }
+        for (DocumentLine line = last.NextLine; line != null; line = line.NextLine, number++) {
+            var expected = PlacementShape(new DocumentLineSource(document, line), front, cache.Before(line.LineNumber));
+            var placed = PlacementShape(new PlannedBlockSource(document, first, last, rows, number, false), front, state);
+            if (!SameLineOrderRow(expected, placed)) return false;
+            if (expected.Block.IsVerbatim || !BlankLine(ShortText(document, line))) break;
+            state = placed.Block.After;
+        }
+        return !PlacementStructureGate(document, cache, new[] { new SourceEdit(first.Offset, last.EndOffset - first.Offset, String.Join("\r\n", rows)) });
+    }
+    internal static bool KeepsListOwnership(TextDocument document, List<SourceEdit> removal, List<SourceEdit> renumbered) {
+        int front;
+        BlockCache attached = AttachedBlocks(document, out front);
+        if (attached != null) return KeepsListOwnership(document, attached, removal, renumbered);
+        using (var cache = new BlockCache(document)) return KeepsListOwnership(document, cache, removal, renumbered);
+    }
+    static bool KeepsListOwnership(TextDocument document, BlockCache cache, List<SourceEdit> removal, List<SourceEdit> renumbered) {
+        SourceEdit[] kept = MarkdownCommands.AscendingEdits(removal), numbered = MarkdownCommands.AscendingEdits(renumbered);
+        SourceEdit keptEnd = kept[kept.Length - 1], numberedEnd = numbered[numbered.Length - 1];
+        DocumentLine first = document.GetLineByOffset(Math.Min(kept[0].Offset, numbered[0].Offset));
+        DocumentLine last = document.GetLineByOffset(Math.Max(keptEnd.Offset + keptEnd.Length, numberedEnd.Offset + numberedEnd.Length));
+        string text = document.GetText(first.Offset, last.EndOffset - first.Offset);
+        string[] expectedRows = MarkdownInlineSpans.PasteLines(MarkdownCommands.ApplyOrderedEdits(text, first.Offset, kept, 0, kept.Length));
+        string[] rows = MarkdownInlineSpans.PasteLines(MarkdownCommands.ApplyOrderedEdits(text, first.Offset, numbered, 0, numbered.Length));
+        if (rows.Length != expectedRows.Length) return false;
+        int front = cache.FrontMatter.EndLine, firstNumber = first.LineNumber;
+        BlockState before = cache.Before(firstNumber), after = before;
+        for (int number = firstNumber; ; number++) {
+            var source = new PlannedBlockSource(document, first, last, rows, number, false);
+            if (number - firstNumber >= rows.Length && (SameGuardState(before, after) || !source.HasLine(0))) return true;
+            var expected = PlacementShape(new PlannedBlockSource(document, first, last, expectedRows, number, false), front, before);
+            var placed = PlacementShape(source, front, after);
+            if (!SameLineOrderRow(expected, placed, true)) return false;
+            before = expected.Block.After;
+            after = placed.Block.After;
+        }
+    }
+    static bool SameLineOrderRow(PlacementRow expected, PlacementRow actual, bool renumbered = false) {
+        BlockState a = expected.Block.After, b = actual.Block.After;
+        return SamePlacementShape(expected, actual) && a.Setext == b.Setext && a.Quote == b.Quote && a.QuoteParagraph == b.QuoteParagraph &&
+            a.ItemQuote == b.ItemQuote && a.Alert == b.Alert && a.AlertLevel == b.AlertLevel && a.ItemAlert == b.ItemAlert && a.ItemAlertLevel == b.ItemAlertLevel &&
+            a.HtmlDepth == b.HtmlDepth && a.Fence == b.Fence && a.Math == b.Math && a.HtmlTable == b.HtmlTable && SameLineOrderList(a.List, b.List, renumbered);
+    }
+    static bool SameLineOrderList(ListState a, ListState b, bool renumbered = false) {
+        for (; a != b; a = a.Parent, b = b.Parent) {
+            if (a == null || b == null || (renumbered ? a.Number != b.Number : a.Indent != b.Indent) || a.Depth != b.Depth || a.QuoteDepth != b.QuoteDepth ||
+                !SameListKind(a.Ordered, a.Task, a.Delimiter, b.Ordered, b.Task, b.Delimiter)) return false;
+        }
+        return true;
+    }
+    static bool OwnedByFootnote(DocumentLine line, string text, TextDocument document) {
+        if (ReferenceTable.FootnoteContinuationStart(text) < 0) return false;
+        for (line = line.PreviousLine; line != null; line = line.PreviousLine) {
+            string above = ShortText(document, line);
+            if (ReferenceTable.FootnoteContinuationStart(above) >= 0) continue;
+            string id, body; bool note;
+            return MarkdownPlainText.TryDefinition(above, out id, out body, out note) && note;
+        }
+        return false;
+    }
+    static string StripQuoteLevel(string text) {
+        QuotePrefix quote = QuoteMarkers(text);
+        return quote.Depth > 0 ? text.Substring(quote.FirstBodyStart) : text.TrimStart(' ', '\t');
+    }
+    static LineOrderRefusal CheckQuotedLineOrder(TextDocument document, BlockCache cache, DocumentLine first, DocumentLine last, string[] rows, int[] origin, int quoteLevels) {
+        DocumentLine top = first, bottom = last;
+        while (top.PreviousLine != null && cache.After(top.LineNumber - 1).Quote > 0) top = top.PreviousLine;
+        while (bottom.NextLine != null && cache.After(bottom.LineNumber + 1).Quote > 0) bottom = bottom.NextLine;
+        var text = new StringBuilder("\n");
+        for (DocumentLine line = top; ; line = line.NextLine) {
+            text.Append(StripQuoteLevel(document.GetText(line.Offset, line.Length)));
+            if (line == bottom) break;
+            text.Append('\n');
+        }
+        var inner = new string[rows.Length];
+        for (int i = 0; i < rows.Length; i++) inner[i] = StripQuoteLevel(rows[i]);
+        int shift = top.LineNumber - 2;
+        var quoted = new TextDocument(text.ToString());
+        using (var quotedCache = new BlockCache(quoted))
+            return CheckLineOrder(quoted, quotedCache, first.LineNumber - shift, last.LineNumber - shift, inner, origin, quoteLevels);
+    }
+    static List<string> ParagraphBeyond(TextDocument document, BlockCache cache, DocumentLine from, bool up) {
+        var result = new List<string>();
+        for (DocumentLine line = up ? from.PreviousLine : from.NextLine; line != null; line = up ? line.PreviousLine : line.NextLine) {
+            string text = ShortText(document, line);
+            if (line.Length > ParseLimit || BlankLine(text)) break;
+            var row = PlacementShape(new DocumentLineSource(document, line), cache.FrontMatter.EndLine, cache.Before(line.LineNumber));
+            if (row.Standalone || row.Block.After.List != null || row.Block.After.Quote > 0) break;
+            result.Add(text);
+        }
+        if (up) result.Reverse();
+        return result;
+    }
+    static bool InlineSpansLines(string[] rows, List<string> above, List<string> below) {
+        var run = new List<string>(above);
+        int first = run.Count;
+        foreach (string row in rows) {
+            if (!BlankLine(row)) { run.Add(row); continue; }
+            if (InlineSpansLines(run, first, run.Count)) return true;
+            run.Clear();
+            first = 0;
+        }
+        int end = run.Count;
+        run.AddRange(below);
+        return InlineSpansLines(run, first, end);
+    }
+    static bool InlineSpansLines(List<string> run, int first, int stop) {
+        if (first == stop || run.Count < 2 || !run.Exists(delegate(string line) { return line.IndexOfAny(new[] { '*', '_', '~', '=', '`', '<', '$', '[' }) >= 0; })) return false;
+        int index = 0, end = run[0].Length;
+        foreach (InlineToken token in InlineTokens(String.Join(" ", run), limit: int.MaxValue, conservativeReferences: true)) {
+            while (token.Start > end) end += 1 + run[++index].Length;
+            if (index >= stop) return false;
+            int last = index;
+            for (int reach = end; token.End > reach; reach += 1 + run[last].Length) last++;
+            if (last > index && last >= first) return true;
+        }
+        return false;
     }
 
     static LineBlockInfo GateBlock<TSource>(TSource source, int front, BlockState before, BlockState? after = null)
@@ -1906,6 +2148,21 @@ internal static partial class MarkdownLivePreview {
         return AttachedSession(document) != null;
     }
 
+    internal static CommandResult PlanPlainCommit(TextDocument document, int at, string text) {
+        int lineBreak = text.IndexOfAny(new[] { '\r', '\n' });
+        Session session = lineBreak < 0 ? null : AttachedSession(document);
+        if (session != null) {
+            string newline = NewlineConverter.ForLine(document, document.GetLineByOffset(at),
+                NewlineConverter.DelimiterAt(text[lineBreak], lineBreak + 1 < text.Length ? text[lineBreak + 1] : '\0'));
+            CommandResult placement = Session.PlanBlockPlacement(document, session, at, 0, text, newline, false, false, false);
+            if (placement != null) return placement.Edits.Count == 0 ? null : placement;
+            if (session.StructureGate(at, 0, text)) return null;
+        }
+        var plain = new CommandResult { SelectionStart=at + text.Length };
+        plain.Add(at, 0, text);
+        return plain;
+    }
+
     internal static bool IsBasicView(TextDocument document) {
         Session session = AttachedSession(document);
         return session != null && session.Options != null && session.Options.HideMarkers;
@@ -2799,6 +3056,13 @@ internal static partial class MarkdownLivePreview {
         return token.Kind == InlineTokenKind.Math && token.Start < to && token.End > from;
     }
 
+    internal static bool IsInsideInlineMath(string text, int from, int to, bool table) {
+        if (text == null || text.IndexOf('$') < 0) return false;
+        foreach (InlineToken token in InlineTokens(text, 0, table))
+            if (token.Kind == InlineTokenKind.Math && token.Start < from && token.End > to) return true;
+        return false;
+    }
+
     internal static List<InlineToken> InlineTokens(string line, int start = 0, bool table = false, ReferenceTable references = null, int limit = ParseLimit, bool conservativeReferences = false) {
         return CollectInlineTokens(line, start, table, references, limit, conservativeReferences, null);
     }
@@ -2984,7 +3248,7 @@ internal static partial class MarkdownLivePreview {
         return index.Notes.Count == 0 ? destinations : new CopyReferences(destinations, index.Notes);
     }
 
-    static Dictionary<string,string> DocumentReferenceDestinations(TextDocument document, bool allowStale) {
+    internal static Dictionary<string,string> DocumentReferenceDestinations(TextDocument document, bool allowStale) {
         Session session = AttachedSession(document);
         Dictionary<string,string> live = null;
         if (session != null) {
@@ -3658,6 +3922,22 @@ internal static partial class MarkdownLivePreview {
 
     internal static LineBlockInfo BlockAt(TextDocument document, DocumentLine line, bool includePair, int maxScanLines) {
         return BlockAtCore(document, line, -1, includePair, false, maxScanLines);
+    }
+
+    internal static bool PlannedLineReadsAsBlock(TextDocument document, DocumentLine line, string text, int maxScanLines) {
+        LineBlockInfo current = BlockAt(document, line, false, maxScanLines);
+        if (ReadSetextUnderlineLevel(text) > 0 && (!current.StateKnown || current.Before.Setext)) return true;
+        LineBlockInfo block = GateBlock(new PlannedBlockSource(document, line, line, new[] { text }, line.LineNumber, false),
+            EffectiveFrontMatterEnd(document), current.Before);
+        // Other Markdown readers open a block inside a quote or list item even where this app shows inline text.
+        while (!block.IsVerbatim && !block.IsThematicBreak) {
+            QuotePrefix quote = QuoteMarkers(text);
+            ListPrefix list = new ListPrefix();
+            if (quote.Depth == 0 && (!ReadList(text, out list) || list.Task)) return false;
+            text = text.Substring(quote.Depth > 0 ? quote.BodyStart : list.Body);
+            StepBlock(new[] { text }, 0, 0, new BlockState(), out block);
+        }
+        return true;
     }
 
     internal static FenceStatus TryFencePair(TextDocument document, DocumentLine line, int maxScanLines, out DocumentLine opener, out char fenceChar, out int fenceLength, out DocumentLine closer) {

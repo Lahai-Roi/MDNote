@@ -249,6 +249,7 @@ internal static class MarkdownPlainText {
             }
         }
 
+        bool insideHtmlTable=InsideHtmlTable(document,beforeStates,afterStates,startLine,lastContentLine,start,end);
         SelectionSegment current=null;
         StringBuilder currentBuffer=null;
         object currentGroup=null;
@@ -310,6 +311,13 @@ internal static class MarkdownPlainText {
             }
 
             var blockKind=lineBlock.Kind;
+            bool insideMath=count==1&&!trailingNewline&&!after.Table&&line.Length<=MarkdownLivePreview.ParseLimit&&(lineBlock.OneLineMath!=null
+                ?!AllWhitespaceRange(lineText,0,Math.Max(0,colStart-1))&&!AllWhitespaceRange(lineText,Math.Min(lineText.Length,colEnd+1),lineText.Length)
+                :blockKind==MarkdownLivePreview.LineBlockKind.None&&MarkdownLivePreview.IsInsideInlineMath(lineText,colStart,colEnd,false));
+            if(insideHtmlTable||insideMath){
+                AppendSegmentLine(segments,ref current,ref currentBuffer,ref currentGroup,SelectionSegmentKind.LiteralBlock,"literal",null,lineText.Substring(colStart,colEnd-colStart),n);
+                continue;
+            }
 
             string lazyQuotePrefix="";
             if(n==firstNum&&extendPrefix){
@@ -359,6 +367,17 @@ internal static class MarkdownPlainText {
         return segments;
     }
 
+    static bool InsideHtmlTable(TextDocument document,MarkdownLivePreview.BlockState[] before,MarkdownLivePreview.BlockState[] after,
+        DocumentLine first,DocumentLine last,int start,int end){
+        int tail=before.Length-1;
+        DocumentLine opener=HtmlTableOpener(before[0],after[0],first);
+        if(opener==null||!Object.ReferenceEquals(opener,HtmlTableOpener(before[tail],after[tail],last)))return false;
+        if(Object.ReferenceEquals(opener,first)&&AllWhitespaceRange(document.GetText(first),0,start-first.Offset))return false;
+        return after[tail].HtmlTable>0||end<last.Offset+document.GetText(last).TrimEnd().Length;
+    }
+    static DocumentLine HtmlTableOpener(MarkdownLivePreview.BlockState before,MarkdownLivePreview.BlockState after,DocumentLine line){
+        return before.HtmlTable>0?before.HtmlTableStart:after.HtmlTable>0||after.HtmlTableOne?line:null;
+    }
     internal static string ConvertSelection(TextDocument document,int start,int length,bool extendPrefix,string imageLabel=null){
         var segments=ClassifySelection(document,start,length,extendPrefix,true);
         return ConvertSegments(segments,imageLabel,MarkdownLivePreview.CopyReferenceDestinations(document,segments));
@@ -684,6 +703,8 @@ internal static class MarkdownPlainText {
             string sliced=SliceLineWithInlineContext(rowText,a,b,true,out pureInlineCode,
                 readable&&(a>cell.Start||b<cell.End)?document:null);
             sliced=UnescapeSingleCellPipes(sliced);
+            if(line.Length<=MarkdownLivePreview.ParseLimit&&MarkdownLivePreview.IsInsideInlineMath(rowText,a,b,true))
+                return new SelectionSegment {Kind=SelectionSegmentKind.LiteralBlock,Text=sliced,OmittedHiddenCells=hiddenSelected};
             var segment=new SelectionSegment {Kind=SelectionSegmentKind.InlineMarkdown,Text=sliced,PureInlineCode=pureInlineCode,PreserveLineEnd=b<rowText.Length||!HasOpenTrailingCell(rowText),OmittedHiddenCells=hiddenSelected};
             AddSourceSlice(segment,document,rowText,a,b,sliced,0,true);
             return segment;
@@ -1061,6 +1082,7 @@ internal static class MarkdownPlainText {
         }
     }
     internal static string RestoreEscapes(string value){return RestoreEscapeMarks(value,false);}
+    internal static string DecodeLiteral(string markdown){return RestoreEscapes(DecodeEntities(ProtectEscapes(markdown)));}
     internal static string NormalizeInlineText(string value){return RestoreEscapes(EmojiText(DecodeEntities(value)));}
     internal static string RestoreCodeEscapes(string value){return RestoreEscapeMarks(value,true);}
     static string RestoreEscapeMarks(string value,bool code){

@@ -318,7 +318,7 @@ public partial class MainWindow {
     }
     void FolderDocumentSaved(){
         if(folderTree==null||!outlinePanelOpen||!outlineFilesTab||pendingFolderPick!=0||!Object.Equals(path,folderFollowPath))return;
-        SelectOrRefreshFolderFile();
+        SelectOrRefreshFolderFile(true);
     }
     void SetFolderRoot(string folder,bool keepExpanded){RebuildFolderRoot(folder,keepExpanded,null);}
     void RebuildFolderRoot(string folder,bool keepExpanded,string expandTo,int? followGeneration=null,bool manual=false,bool autoRefresh=false){RebuildFolderRootCore(folder,keepExpanded,expandTo,followGeneration,manual,autoRefresh,false);}
@@ -417,9 +417,14 @@ public partial class MainWindow {
         var text=new TextBlock {Text="…",FontSize=12,VerticalAlignment=VerticalAlignment.Center};text.SetResourceReference(TextBlock.ForegroundProperty,"Muted");
         return new TreeViewItem {Header=text,Style=OutlineRowStyle(),Padding=new Thickness(0),Focusable=false,IsHitTestVisible=false};
     }
+    static readonly object FolderMoreTag=new object();
+    static bool FolderListCut(ItemCollection rows){
+        var last=rows.Count==0?null:rows[rows.Count-1] as TreeViewItem;
+        return last!=null&&Object.ReferenceEquals(last.Tag,FolderMoreTag);
+    }
     TreeViewItem FolderMoreItem(){
         var text=new TextBlock {Text=T("더 있음"),FontSize=12,VerticalAlignment=VerticalAlignment.Center};text.SetResourceReference(TextBlock.ForegroundProperty,"Muted");
-        return new TreeViewItem {Header=text,Style=OutlineRowStyle(),Padding=new Thickness(0),Focusable=false,IsHitTestVisible=false};
+        return new TreeViewItem {Header=text,Tag=FolderMoreTag,Style=OutlineRowStyle(),Padding=new Thickness(0),Focusable=false,IsHitTestVisible=false};
     }
     void LoadFolderChildren(TreeViewItem item,FolderTreeEntry entry){
         if(item==null||entry==null||!entry.IsFolder||entry.Loading||entry.Loaded)return;
@@ -551,15 +556,18 @@ public partial class MainWindow {
         if(String.IsNullOrEmpty(target))return;
         ClipboardRetry.TrySetText(target);
     }
-    void SelectOrRefreshFolderFile(){
+    void SelectOrRefreshFolderFile(bool resave=false){
         if(folderTree==null)return;
         string current=path;
         ClearStaleFolderSelection(current);
         if(String.IsNullOrEmpty(current)||String.IsNullOrEmpty(folderRootPath)||FindVisibleFolderItem(folderTree.Items,current)!=null){SelectCurrentFolderFile();return;}
         string directory;
-        try{directory=System.IO.Path.GetDirectoryName(current);}catch(ArgumentException){return;}catch(PathTooLongException){return;}
+        try{directory=System.IO.Path.GetDirectoryName(current);if(!FolderTree.IsShownFile(System.IO.Path.GetFileName(current)))return;}catch(ArgumentException){return;}catch(PathTooLongException){return;}
         if(String.IsNullOrEmpty(directory))return;
-        if(SameFolderPath(directory,folderRootPath)||FindExpandedFolderItem(folderTree.Items,directory)!=null)RebuildFolderRoot(folderRootPath,true,current,autoRefresh:true);
+        ItemCollection rows=null;
+        if(SameFolderPath(directory,folderRootPath))rows=folderTree.Items;
+        else{var folder=FindExpandedFolderItem(folderTree.Items,directory);if(folder!=null)rows=folder.Items;}
+        if(rows!=null&&!(resave&&FolderListCut(rows)))RebuildFolderRoot(folderRootPath,true,current,autoRefresh:true);
     }
     void ClearStaleFolderSelection(string current){
         var selected=folderTree.SelectedItem as TreeViewItem;if(selected==null)return;

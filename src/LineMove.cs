@@ -74,12 +74,9 @@ internal static class LineMoveCommands {
     internal sealed class LinePlan {
         internal CommandResult Command;
         internal int First, Last, UpperLast, LowerFirst, InsertBefore;
-        internal int MapLine(int line) {
-            if (InsertBefore != 0) return line < InsertBefore ? line : line + (Last - First + 1);
-            if (line < First || line > Last) return line;
-            if (line <= UpperLast) return line + (Last - UpperLast);
-            if (line >= LowerFirst) return line - (LowerFirst - First);
-            return line + (Last - LowerFirst) - (UpperLast - First);
+        internal DocumentHistory.ChapterMoveDescriptor Remap() {
+            return InsertBefore != 0 ? DocumentHistory.ChapterMoveDescriptor.Insert(InsertBefore, Last - First + 1) :
+                DocumentHistory.ChapterMoveDescriptor.Swap(First, UpperLast - First + 1, LowerFirst - UpperLast - 1, Last - LowerFirst + 1);
         }
     }
 
@@ -971,13 +968,8 @@ public partial class MainWindow {
         if (plan.Command == null) return true;
         if (markdown && LivePreviewAttached && livePreview != null && livePreview.ExpandLineMoveHeadings(plan.First, plan.Last)) return true;
         if (!markdown) { ApplyCommandResult(plan.Command, start, length); return true; }
-        var headings = HeadingFold.CaptureRemap(document);
-        var details = DetailsFold.CaptureRemap(document);
-        if (ApplyCommandResult(plan.Command, start, length)) {
-            headings(plan.MapLine);
-            details(plan.MapLine);
-            if (LivePreviewAttached && livePreview != null) livePreview.RefreshDetailsFoldsAfterRemap();
-        }
+        var moved = plan.Remap();
+        ApplyLineRemap(document, moved, delegate { return ApplyCommandResultCore(plan.Command, start, length, chapterMove: moved); });
         return true;
     }
 }

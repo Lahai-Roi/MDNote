@@ -69,21 +69,31 @@ internal static class MarkdownWriter {
     internal static bool PasteTableFits(long rows,int columns){
         return columns<=MaxPasteTableColumns&&rows*columns<=MaxPasteTableCells;
     }
+    internal static int PasteColumns(int span){return span<=MaxPasteTableColumns?Math.Max(1,span):1;}
+    internal static int PasteColumnSpan(int span,int column,int widthAfter,int gridColumns){
+        return span<=MaxPasteTableColumns&&column+span<=MaxPasteTableColumns?Math.Max(1,span):Math.Max(1,Math.Min(MaxPasteTableColumns,gridColumns)-column-widthAfter);
+    }
+    static int RowColumns(TableRow row){int width=0;foreach(TableCell cell in row.Cells)width+=PasteColumns(cell.ColumnSpan);return width;}
     static string TableBlock(Table table){
-        long rowCount=0;
-        foreach(TableRowGroup group in table.RowGroups)rowCount+=group.Rows.Count;
+        long rowCount=0;int gridColumns=0;
+        foreach(TableRowGroup group in table.RowGroups){
+            rowCount+=group.Rows.Count;
+            foreach(TableRow row in group.Rows)gridColumns=Math.Max(gridColumns,RowColumns(row));
+        }
         if(!PasteTableFits(rowCount,1))return null;
         var grids=new List<Dictionary<int,string>>();var carry=new Dictionary<int,int>();var headerCells=new List<TableCell>();int columns=0;
-        foreach(TableRowGroup g in table.RowGroups)foreach(TableRow row in g.Rows){
-            var placed=new Dictionary<int,string>();int column=0;
+        foreach(TableRowGroup g in table.RowGroups)for(int rowIndex=0;rowIndex<g.Rows.Count;rowIndex++){
+            TableRow row=g.Rows[rowIndex];
+            var placed=new Dictionary<int,string>();int column=0,widthAfter=RowColumns(row);
             foreach(TableCell cell in row.Cells){
+                widthAfter-=PasteColumns(cell.ColumnSpan);
                 int held;while(carry.TryGetValue(column,out held)&&held>0){placed[column]="";if(held>1)carry[column]=held-1;else carry.Remove(column);column++;}
-                int colspan=cell.ColumnSpan>1?Math.Min(64,cell.ColumnSpan):1;
-                if(!PasteTableFits(rowCount,column+colspan))return null;
+                int colspan=PasteColumnSpan(cell.ColumnSpan,column,widthAfter,gridColumns);
                 for(int k=1;k<colspan;k++)if(carry.TryGetValue(column+k,out held)&&held>0){colspan=k;break;}
+                if(!PasteTableFits(rowCount,column+colspan))return null;
                 var content=new List<string>();AppendTableCellBlocks(cell.Blocks,content);
                 string text=MarkdownTableCommands.SerializeTableCell(String.Join("\n",content),false);
-                int rowspan=cell.RowSpan>1?Math.Min(64,cell.RowSpan):1;
+                int rowspan=HtmlTableModel.ClampRowSpan(Math.Max(1,cell.RowSpan),rowIndex,g.Rows.Count,g.Rows.Count);
                 for(int k=0;k<colspan;k++){placed[column+k]=k==0?text:"";if(rowspan>1)carry[column+k]=rowspan-1;}
                 if(grids.Count==0)for(int k=0;k<colspan;k++)headerCells.Add(cell);
                 column+=colspan;

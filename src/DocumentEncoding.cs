@@ -82,8 +82,9 @@ internal static class NewlineConverter {
     internal struct SelectionState {
         TextViewPosition start,end,caret;bool empty,rectangle;
         internal static SelectionState Capture(SourceEditor editor){
-            var area=editor.TextArea;var selection=area.Selection;
-            return new SelectionState {start=selection.StartPosition,end=selection.EndPosition,caret=area.Caret.Position,empty=selection.IsEmpty,rectangle=selection is RectangleSelection};
+            var area=editor.TextArea;var selection=area.Selection;var box=selection as RectangleSelection;
+            bool rows=RectangleSelectionHelper.HasMultipleRows(box);
+            return new SelectionState {start=selection.StartPosition,end=selection.EndPosition,caret=area.Caret.Position,empty=rows||selection.IsEmpty,rectangle=box!=null&&!rows};
         }
         static int Offset(TextDocument document,TextViewPosition position){
             var line=document.GetLineByNumber(Math.Max(1,Math.Min(position.Line,document.LineCount)));
@@ -360,7 +361,7 @@ System.Threading.Tasks.Task<bool> SaveToPathAsync(string target,Encoding encodin
     try{return SaveToPathAsyncCore(target,encoding,changeFormat,null,null,null,null);}
     finally{if(set)System.Threading.SynchronizationContext.SetSynchronizationContext(previous);}
 }
-async System.Threading.Tasks.Task<bool> SaveToPathAsyncCore(string target,Encoding encoding,bool changeFormat,string approvedPath,string approvedVersion=null,string expectedPath=null,string expectedVersion=null,Action<bool> afterWrite=null,SaveTargetReservation reservation=null,bool imageRewrite=false){
+async System.Threading.Tasks.Task<bool> SaveToPathAsyncCore(string target,Encoding encoding,bool changeFormat,string approvedPath,string approvedVersion=null,string expectedPath=null,string expectedVersion=null,Action<bool> afterWrite=null,SaveTargetReservation reservation=null,bool imageRewrite=false,SaveCapture capture=null){
     FlushDocumentChanges();
     if(saveInProgress)return false;
     bool ownReservation=reservation==null;
@@ -373,7 +374,7 @@ async System.Threading.Tasks.Task<bool> SaveToPathAsyncCore(string target,Encodi
             bool targetPlain=String.Equals(Path.GetExtension(target),".txt",StringComparison.OrdinalIgnoreCase);
             return await RunModeConversionForSaveAsync(targetPlain,target,reservation.Target,encoding,approvedPath,approvedVersion,expectedPath,expectedVersion,afterWrite);
         }
-        bool directSaved=await SaveToPathPreparedAsync(target,encoding,changeFormat,approvedPath,approvedVersion,expectedPath,expectedVersion,reservation.Target,true,imageRewrite);
+        bool directSaved=await SaveToPathPreparedAsync(target,encoding,changeFormat,approvedPath,approvedVersion,expectedPath,expectedVersion,reservation.Target,true,imageRewrite,capture);
         if(afterWrite!=null)afterWrite(directSaved);
         return directSaved;
     }finally{
@@ -382,9 +383,9 @@ async System.Threading.Tasks.Task<bool> SaveToPathAsyncCore(string target,Encodi
     }
 }
 bool SaveToPathNow(string target,Encoding encoding,bool changeFormat,string approvedPath=null,string approvedVersion=null,string expectedPath=null,string expectedVersion=null,DiskFile.Target resolvedTarget=null){
-    return SaveToPathPreparedAsync(target,encoding,changeFormat,approvedPath,approvedVersion,expectedPath,expectedVersion,resolvedTarget,false,false).GetAwaiter().GetResult();
+    return SaveToPathPreparedAsync(target,encoding,changeFormat,approvedPath,approvedVersion,expectedPath,expectedVersion,resolvedTarget,false,false,null).GetAwaiter().GetResult();
 }
-async System.Threading.Tasks.Task<bool> SaveToPathPreparedAsync(string target,Encoding encoding,bool changeFormat,string approvedPath,string approvedVersion,string expectedPath,string expectedVersion,DiskFile.Target resolvedTarget,bool background,bool imageRewrite){
+async System.Threading.Tasks.Task<bool> SaveToPathPreparedAsync(string target,Encoding encoding,bool changeFormat,string approvedPath,string approvedVersion,string expectedPath,string expectedVersion,DiskFile.Target resolvedTarget,bool background,bool imageRewrite,SaveCapture capture){
     bool switched=false;
     string extension=Path.GetExtension(target).ToLowerInvariant();
     if(changeFormat&&(extension==".txt"||extension==".md"||extension==".markdown")){
@@ -400,17 +401,44 @@ async System.Threading.Tasks.Task<bool> SaveToPathPreparedAsync(string target,En
             if(!switched){RollbackSaveConversionView(beforeEditing,beforePreview);return false;}
             try{
                 if(background)SetSaveRewriteLock(true);
-                await WriteConvertedToPathAsync(target,encoding,true,approvedPath,approvedVersion,expectedPath,expectedVersion,resolvedTarget,background);
+                await WriteConvertedToPathAsync(CaptureForSave(),target,encoding,true,approvedPath,approvedVersion,expectedPath,expectedVersion,resolvedTarget,background);
             }catch{RollbackSaveConversionView(beforeEditing,beforePreview);throw;}
             return true;
         }
     }
     if(background&&imageRewrite)SetSaveRewriteLock(true);
-    await WriteConvertedToPathAsync(target,encoding,false,approvedPath,approvedVersion,expectedPath,expectedVersion,resolvedTarget,background);
+    await WriteConvertedToPathAsync(capture??CaptureForSave(),target,encoding,false,approvedPath,approvedVersion,expectedPath,expectedVersion,resolvedTarget,background);
     return true;
 }
-bool CanPreserveSaveBytes(Encoding encoding,bool switched){
-    return !switched&&!HasUnsavedChanges&&documentFingerprint!=null&&documentFingerprint!="missing"
+sealed class SaveCapture {
+    internal DocumentTab Tab;
+    internal SourceEditor Editor;
+    internal TextDocument Document;
+    internal ITextSourceVersion Version;
+    internal string Text,Newline;
+    internal bool Plain;
+    internal SavedBaseline Baseline;
+    internal byte[] OriginalBytes;
+}
+SaveCapture CaptureForSave(){
+    var document=source==null?null:source.Document;
+    var capture=new SaveCapture {Tab=activeDocument,Editor=source,Document=document,Version=document==null?null:document.Version,Text=text,Newline=documentNewline,Plain=PlainText};
+    if(capture.Text.Length>=SavedBaseline.LargeThresholdChars){
+        if(document!=null&&!sourceMirrorOutdated&&document.TextLength==capture.Text.Length)capture.Baseline=SavedBaseline.Capture(document);
+        else capture.Baseline=new SavedBaseline(new StringTextSource(capture.Text),null);
+    }
+    if(!HasUnsavedEdits)capture.OriginalBytes=documentOriginalBytes;
+    if(source!=null)source.BreakTypingRun();
+    History.SealTypingRun();
+    return capture;
+}
+bool SaveCaptureCurrent(SaveCapture capture){
+    return !CompositionOwnsStore()&&Object.ReferenceEquals(capture.Tab,activeDocument)&&Object.ReferenceEquals(capture.Editor,source)
+        &&Object.ReferenceEquals(capture.Document,source==null?null:source.Document)
+        &&(capture.Document==null||Object.ReferenceEquals(capture.Version,capture.Document.Version));
+}
+bool CanPreserveSaveBytes(SaveCapture capture,Encoding encoding,bool switched){
+    return !switched&&capture.OriginalBytes!=null&&!diskFileMissing&&documentFingerprint!=null&&documentFingerprint!="missing"
         &&encoding.CodePage==documentEncoding.CodePage&&encoding.GetPreamble().Length==documentEncoding.GetPreamble().Length;
 }
 bool saveRewriteLocked,saveUnlockMeasurementPending;
@@ -420,21 +448,16 @@ void SetSaveRewriteLock(bool value){
     if(!value)SchedulePendingTabActivation();
     if(!value&&saveUnlockMeasurementPending){saveUnlockMeasurementPending=false;MeasureFileOpen("editing-unlocked");}
 }
-async System.Threading.Tasks.Task WriteConvertedToPathAsync(string target,Encoding encoding,bool switched,string approvedPath,string approvedVersion,string expectedPath,string expectedVersion,DiskFile.Target resolvedTarget,bool background=true,Action beforeCommit=null){
-    bool plain=PlainText;string newline=documentNewline;
-    var tab=activeDocument;
-    var editor=source;
-    var document=editor==null?null:editor.Document;
-    var version=document==null?null:document.Version;
-    string original=text;
-    SavedBaseline snapshot=null;
-    if(original.Length>=SavedBaseline.LargeThresholdChars){
-        if(document!=null&&!sourceMirrorOutdated&&document.TextLength==original.Length)snapshot=SavedBaseline.Capture(document);
-        else snapshot=new SavedBaseline(new StringTextSource(original),null);
-    }
+async System.Threading.Tasks.Task WriteConvertedToPathAsync(SaveCapture capture,string target,Encoding encoding,bool switched,string approvedPath,string approvedVersion,string expectedPath,string expectedVersion,DiskFile.Target resolvedTarget,bool background=true,Action beforeCommit=null){
+    bool plain=capture.Plain;string newline=capture.Newline;
+    var tab=capture.Tab;
+    var editor=capture.Editor;
+    var document=capture.Document;
+    var version=capture.Version;
+    string original=capture.Text;
     string previousAssetBase=DocumentAssetBasePath(resolvedTarget);
     string baseline=SaveConflictBaseline(resolvedTarget,approvedPath,approvedVersion,expectedPath,expectedVersion);
-    byte[] content=CanPreserveSaveBytes(encoding,switched)?documentOriginalBytes:null;
+    byte[] content=CanPreserveSaveBytes(capture,encoding,switched)?capture.OriginalBytes:null;
     bool keepCachedBytes=content!=null;
     if(content==null){
         string output=NormalizeLineEndings(original,newline);
@@ -451,7 +474,6 @@ async System.Threading.Tasks.Task WriteConvertedToPathAsync(string target,Encodi
         if(stamp.Fingerprint==null)stamp.Fingerprint=FileVersion.Of(content);
         return stamp;
     };
-    if(background){if(source!=null)source.BreakTypingRun();History.SealTypingRun();}
     var committedStamp=background?await System.Threading.Tasks.Task.Run(commit):commit();
     DiscardRestoredSession(tab);
     if(!Object.ReferenceEquals(tab,activeDocument)||!Object.ReferenceEquals(editor,source)||(editor!=null&&!Object.ReferenceEquals(document,editor.Document)))return;
@@ -466,7 +488,7 @@ async System.Threading.Tasks.Task WriteConvertedToPathAsync(string target,Encodi
     recoveredDocument=false;documentEncoding=encoding;
     bool assetBaseChanged=FolderChangedTo(NormalizedFolder(previousAssetBase),DocumentAssetBasePath());
     if(switched)FinishSaveConversion(tab);
-    StoreCommittedBaseline(original,snapshot,newline,plain,saveCompletedCurrentState,assetBaseChanged);
+    StoreCommittedBaseline(original,capture.Baseline,newline,plain,saveCompletedCurrentState,assetBaseChanged);
     if(saveCompletedCurrentState){if(source!=null)source.BreakTypingRun();History.SealTypingRun();ForgetRecovery(activeDocument);}
     if(assetBaseChanged)UpdateUndoRedoTools();
     RememberRecent(target);CaptureTab();SaveFilePositionAfterPublish(pathChanged);if(pathChanged||!resolvedTarget.Exists)RefreshFolderSearchAfterNewFile(target);FolderDocumentSaved();UpdateTitle();

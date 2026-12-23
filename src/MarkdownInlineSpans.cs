@@ -561,6 +561,8 @@ internal static class MarkdownInlineSpans {
                 lastOpening = string.Empty;
             }
         }
+        int openRun = flanking && firstHasText ? EmphasisRunEdge(firstSpans, from, true) : from;
+        int closeRun = flanking && lastHasText ? EmphasisRunEdge(lastSpans, to, false) : to;
         for (int i = 0; i < lines.Length; i++) {
             string line = lines[i];
             bool first = i == 0, last = i + 1 == lines.Length;
@@ -569,14 +571,16 @@ internal static class MarkdownInlineSpans {
                 built.Append(line); continue;
             }
             int start = 0, end = line.Length;
-            if (flanking && !first)
+            if (first ? openRun < from : flanking)
                 while (start < end && MarkdownLivePreview.IsInlineFlankingWhitespace(line[start])) start++;
-            if (flanking && !last)
+            if (last ? closeRun > to : flanking)
                 while (end > start && MarkdownLivePreview.IsInlineFlankingWhitespace(line[end - 1])) end--;
             built.Append(line, 0, start);
             if (!first) built.Append(last ? lastOpening : opening);
+            else if (start > 0) { built.Append(source, openRun, from - openRun); editStart = openRun; }
             built.Append(line, start, end - start);
             if (!last) built.Append(first ? firstClosing : closing);
+            else if (end < line.Length) { built.Append(source, to, closeRun - to); editEnd = closeRun; }
             built.Append(line, end, line.Length - end);
         }
         if (!code) return built.ToString();
@@ -590,6 +594,17 @@ internal static class MarkdownInlineSpans {
         editStart = codeStart; editEnd = codeEnd;
         before = codeBefore; after = codeAfter;
         return encoded;
+    }
+
+    static int EmphasisRunEdge(List<Span> spans, int at, bool opening) {
+        for (int next = at; ; at = next) {
+            foreach (Span span in spans) {
+                if (span.Kind != SpanKind.Emphasis || span.CloseLen <= 0) continue;
+                if (opening && span.OpenStart + span.OpenLen == at) next = span.OpenStart;
+                else if (!opening && span.CloseStart == at) next = span.CloseStart + span.CloseLen;
+            }
+            if (next == at) return at;
+        }
     }
 
     static List<Span> WidenPaddedCode(List<Span> list, string source, int from, int to) {
@@ -1048,10 +1063,10 @@ internal static class MarkdownInlineSpans {
             for (int i = 0; i < spans.Count; i++) {
                 Span s = spans[i];
                 if ((s.Kind != SpanKind.Emphasis && s.Kind != SpanKind.Code) || merged[i] || s.CloseLen <= 0 || s.OpenLen <= 0 || s.OpenText == null || s.CloseText == null || s.OpenText.Length == 0 || s.CloseText.Length == 0) continue;
-                if (leftIndex < 0 && s.CloseStart + s.CloseLen == start && s.OpenStart + s.OpenLen <= start &&
-                    AnyContent(mask, text, s.OpenStart + s.OpenLen, s.CloseStart)) { leftSpan = s; leftIndex = i; }
-                if (rightIndex < 0 && s.OpenStart == end && end <= s.CloseStart &&
-                    AnyContent(mask, text, s.OpenStart + s.OpenLen, s.CloseStart)) { rightSpan = s; rightIndex = i; }
+                bool content = s.Kind == SpanKind.Code ? s.CloseStart > s.OpenStart + s.OpenLen : AnyContent(mask, text, s.OpenStart + s.OpenLen, s.CloseStart);
+                if (!content) continue;
+                if (leftIndex < 0 && s.CloseStart + s.CloseLen == start && s.OpenStart + s.OpenLen <= start) { leftSpan = s; leftIndex = i; }
+                if (rightIndex < 0 && s.OpenStart == end && end <= s.CloseStart) { rightSpan = s; rightIndex = i; }
             }
             if (leftIndex < 0 || rightIndex < 0) return;
             if (leftSpan.Kind != rightSpan.Kind || !SameEnclosingSpans(spans, merged, leftSpan, rightSpan)) return;
@@ -1453,6 +1468,11 @@ internal static class MarkdownInlineSpans {
         return (count & 1) != 0;
     }
 
+    internal static bool EscapesNext(string text, int at, bool table) {
+        if (text == null || at <= 0 || at > text.Length || text[at - 1] != '\\') return false;
+        return IsEscapedAt(text, OpaqueMask(MarkdownLivePreview.RawInlineTokens(text, table), text.Length), at);
+    }
+
     static bool SameDelimiterRun(string text, int aStart, int aLen, int bStart, int bLen) {
         if (aLen <= 0 || bLen <= 0 || aStart < 0 || bStart < 0 || aStart >= text.Length || bStart >= text.Length) return false;
         char ch = text[aStart];
@@ -1591,6 +1611,14 @@ internal static class MarkdownInlineSpans {
         if (fixes.Count == 0) return null;
         int unused = -1;
         return ApplyDelimiterRepairs(edited, fixes, ref unused, trackOffsets: trackOffsets);
+    }
+
+    internal static string RepairPlannedDelimiters(List<Span> planned, string edited, bool table, List<SourceEdit> fixes) {
+        var repairs = DelimiterRepairs(planned, edited, table, -1, -1);
+        if (repairs.Count == 0) return null;
+        fixes.AddRange(repairs.Values);
+        int unused = -1;
+        return ApplyDelimiterRepairs(edited, repairs, ref unused);
     }
 
     static string ApplyDelimiterRepairs(string text, Dictionary<int, SourceEdit> edits, ref int caret, int[] positions = null, List<SourceEdit> record = null, int[] trackOffsets = null) {
@@ -1732,7 +1760,7 @@ internal static class InlineHtml {
     static bool RawBody(string name) { return Code(name) || name == "pre"; }
     internal static Tag Read(string text, int start) { return ReadCore(text, start, false); }
     internal static Tag ReadBlock(string text, int start) { return ReadCore(text, start, true); }
-    static Tag ReadCore(string text, int start, bool blocks, bool external = false) {
+    static Tag ReadCore(string text, int start, bool blocks, bool external = false, bool sources = false) {
         if (start < 0 || start + 2 >= text.Length || text[start] != '<') return null;
         int p = start + 1; bool closing = text[p] == '/';
         if (closing) p++;
@@ -1741,7 +1769,8 @@ internal static class InlineHtml {
         while (p < limit && (char.IsLetterOrDigit(text[p]) || text[p] == '-' || external && text[p] == ':')) p++;
         if (p == first || p >= limit) return null;
         string name = text.Substring(first, p - first).ToLowerInvariant();
-        if (!external && (blocks ? !BlockName(name) : !Allowed(name))) return null;
+        bool source = sources && name == "source";
+        if (!external && !source && (blocks ? !BlockName(name) : !Allowed(name))) return null;
         if (text[p] != '>' && text[p] != '/' && text[p] != ' ' && text[p] != '\t' && !(external && char.IsWhiteSpace(text[p]))) return null;
         char quote = '\0';
         for (; p < limit; p++) {
@@ -1751,7 +1780,7 @@ internal static class InlineHtml {
             if (c == '\'' || c == '"') { quote = c; continue; }
             if (c == '<') return null;
             if (c != '>') continue;
-            bool empty = name == "br" || name == "wbr" || name == "img" || name == "hr";
+            bool empty = name == "br" || name == "wbr" || name == "img" || name == "hr" || source;
             if (closing && text.Substring(first + name.Length, p - first - name.Length).Trim().Length != 0) return null;
             if (!external && !empty && p > start && text[p - 1] == '/') return null;
             return new Tag { Start=start, End=p + 1, CloseStart=p + 1, CloseEnd=p + 1, Name=name, Closing=closing, Void=empty };
@@ -1851,7 +1880,7 @@ internal static class InlineHtml {
         summary = pair;
         return true;
     }
-    internal static Dictionary<int, Tag> Parse(string text, int[] nextPipe = null) {
+    internal static Dictionary<int, Tag> Parse(string text, int[] nextPipe = null, bool sources = false) {
         var result = new Dictionary<int, Tag>();
         if (string.IsNullOrEmpty(text) || text.IndexOf('<') < 0) return result;
         var stack = new List<Tag>(); int budget = text.Length * 4;
@@ -1883,7 +1912,7 @@ internal static class InlineHtml {
                 int comment = MarkdownPlainText.CommentEnd(text, p);
                 if (comment > p && comment <= cellEnd) { p = comment; continue; }
             }
-            Tag tag = Read(text, p);
+            Tag tag = ReadCore(text, p, false, false, sources);
             if (tag == null || tag.End > cellEnd) { p++; continue; }
             if (raw && (!tag.Closing || tag.Name != stack[stack.Count - 1].Name)) { p++; continue; }
             p = tag.End;

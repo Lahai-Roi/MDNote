@@ -80,6 +80,9 @@ namespace MDNote {
             Add(list,group,"edit.moveLineDown","줄 아래로 이동","Alt+Down",scope:editing);
             Add(list,group,"edit.duplicateLineUp","줄 위로 복제","Shift+Alt+Up",scope:editing);
             Add(list,group,"edit.duplicateLineDown","줄 아래로 복제","Shift+Alt+Down",scope:editing);
+            Add(list,group,"edit.sortLinesAscending","줄 오름차순 정렬",scope:editing);
+            Add(list,group,"edit.sortLinesDescending","줄 내림차순 정렬",scope:editing);
+            Add(list,group,"edit.removeDuplicateLines","중복된 줄 지우기",scope:editing);
             Add(list,group,"edit.dateTime","날짜·시간 넣기",legacy:"dateTime",scope:editing);
             Add(list,group,"edit.toggleTxtMode","TXT 모드");
 

@@ -21,12 +21,30 @@ internal sealed class DocumentHistory {
 #endif
     internal enum DeletionKind {None,Backspace,Untyped}
     internal sealed class ChapterMoveDescriptor {
-        internal readonly int SourceFirstLine, LineCount, TargetFirstLine;
-        internal ChapterMoveDescriptor(int sourceFirstLine, int lineCount, int targetFirstLine) {
-            SourceFirstLine = sourceFirstLine; LineCount = lineCount; TargetFirstLine = targetFirstLine;
+        internal readonly int First;
+        internal readonly bool WholeBlocks;
+        readonly int upper, gap, lower, added;
+        ChapterMoveDescriptor(int first, int upper, int gap, int lower, int added, bool wholeBlocks) {
+            First = first; this.upper = upper; this.gap = gap; this.lower = lower; this.added = added; WholeBlocks = wholeBlocks;
         }
-        internal ChapterMoveDescriptor Reversed() {
-            return new ChapterMoveDescriptor(TargetFirstLine, LineCount, SourceFirstLine);
+        internal static ChapterMoveDescriptor Move(int source, int count, int landing) {
+            return landing < source ? Swap(landing, source - landing, 0, count) : Swap(source, count, 0, landing - source);
+        }
+        internal static ChapterMoveDescriptor Swap(int first, int upper, int gap, int lower) {
+            return new ChapterMoveDescriptor(first, upper, gap, lower, 0, true);
+        }
+        internal static ChapterMoveDescriptor Insert(int slot, int count) {
+            return new ChapterMoveDescriptor(slot, 0, 0, 0, count, count > 0);
+        }
+        internal int End { get { return First + upper + gap + lower + Math.Max(0, -added); } }
+        internal int LastTouched { get { return End + Math.Abs(added) - 1; } }
+        internal ChapterMoveDescriptor Reversed() { return new ChapterMoveDescriptor(First, lower, gap, upper, -added, WholeBlocks); }
+        internal int MapLine(int line) {
+            if (line < First) return line;
+            if (line >= End) return line + added;
+            if (added < 0) return 0;
+            if (line < First + upper) return line + gap + lower;
+            return line < First + upper + gap ? line + lower - upper : line - upper - gap;
         }
     }
     internal class Edit {internal bool? BeforeMode,AfterMode;internal int At;internal string Removed,Inserted;internal List<Edit> Parts;internal ChapterMoveDescriptor ChapterMove;internal int BeforeCaret=-1,AfterCaret=-1;internal int BeforeSelStart=-1,BeforeSelLength,AfterSelStart=-1,AfterSelLength,TypedEnd=-1;internal bool Source,Typed,Atomic,ReadingCheckboxTick;internal DeletionKind Deletion;internal bool NewlineToggle {get{return this is NewlineEdit;}}internal virtual long Bytes {get{if(Parts==null)return ((long)Removed.Length+Inserted.Length)*2L;long result=0;foreach(var part in Parts)result+=part.Bytes;return result;}}}
@@ -452,9 +470,9 @@ public partial class MainWindow {
         double top=newlineStep?source.VerticalOffset:0,left=newlineStep?source.HorizontalOffset:0;
         var chapterMove=newlineStep?null:History.PendingChapterMove(redo);
         if(chapterMove!=null&&source!=null&&source.Document!=null){
-            var doc=source.Document;bool moved=false;Func<int,int> mapLine=ChapterMoveLineMap(chapterMove);
+            var doc=source.Document;bool moved=false;
             RunWithoutNavigationHistory(delegate{
-                moved=ApplyChapterMoveRemap(doc,delegate{loading=true;try{return History.ApplySource(redo,source,ref documentNewline);}finally{loading=false;}},ChapterMoveOffsetMap(doc,chapterMove,mapLine),mapLine);
+                moved=ApplyLineRemap(doc,chapterMove,delegate{loading=true;try{return History.ApplySource(redo,source,ref documentNewline);}finally{loading=false;}});
             });
             applied=moved;
         }else{loading=true;try{applied=History.ApplySource(redo,source,ref documentNewline);}finally{loading=false;}}

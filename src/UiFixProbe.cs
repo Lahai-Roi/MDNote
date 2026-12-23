@@ -207,6 +207,8 @@ internal static class UiFixProbe {
             VerifyOutlineAndStatusSurfaces(ref all,report);
             VerifyCurrentOutline(ref all,report);
             Progress("p2-surfaces-done");
+            VerifyFolderPanelAfterSave(dir,ref all,report);
+            Progress("folder-panel-done");
         }catch(Exception error){
             all=false;
             report.Append("FAIL exception: ").Append(error.ToString().Replace('\r',' ').Replace('\n',' ')).Append('\n');
@@ -3203,6 +3205,84 @@ internal static class UiFixProbe {
             text.Append(']');
         }
         return text.ToString();
+    }
+    static bool FolderRowsLoaded(TreeView tree,int count){
+        var first=tree.Items.Count==0?null:tree.Items[0] as TreeViewItem;
+        return tree.Items.Count>=count&&first!=null&&first.Tag is FolderTreeEntry;
+    }
+    static TreeViewItem FolderRow(TreeView tree,string name){
+        foreach(object item in tree.Items){
+            var row=item as TreeViewItem;var entry=row==null?null:row.Tag as FolderTreeEntry;
+            if(entry!=null&&entry.Name==name)return row;
+        }
+        return null;
+    }
+    static bool FolderDocumentIs(MainWindow window,string file){return String.Equals(FieldOf(window,"path") as string,file,StringComparison.OrdinalIgnoreCase);}
+    static bool SaveFolderDocument(MainWindow window){
+        window.SetMode(true);Pump();
+        var source=(SourceEditor)FieldOf(window,"source");
+        source.Document.Insert(source.Document.TextLength,"x");Call(window,"FlushDocumentChanges");
+        return (bool)Call(window,"Save",false);
+    }
+    static void VerifyFolderPanelAfterSave(string dir,ref bool all,StringBuilder report){
+        string folder=Path.Combine(dir,"folder-panel"),cut=Path.Combine(dir,"folder-panel-cut");
+        MainWindow window=null;
+        try{
+            Directory.CreateDirectory(folder);Directory.CreateDirectory(cut);
+            var utf8=new UTF8Encoding(false);
+            for(int i=0;i<80;i++)File.WriteAllText(Path.Combine(folder,"a"+i.ToString("00")+".md"),"note\n",utf8);
+            string log=Path.Combine(folder,"x.log"),note=Path.Combine(folder,"a00.md");File.WriteAllText(log,"log\n",utf8);
+            window=NewWindow();
+            /* The field, not SetOpenInTabs: the check needs two tabs, not the user's saved option. */
+            FieldSet(window,"openInTabs",true);FieldSet(window,"folderManual",true);
+            Call(window,"SetOutlinePanel",true);Call(window,"ShowOutlineTab",true);Call(window,"SetFolderRoot",folder,false);
+            var tree=(TreeView)FieldOf(window,"folderTree");
+            WaitUntil(delegate{return FolderRowsLoaded(tree,80);},1500,"folder panel rows",ref all,report);
+            window.LoadFile(note);WaitUntil(delegate{return FolderDocumentIs(window,note);},500,"folder panel note",ref all,report);
+            window.LoadFile(log);WaitUntil(delegate{return FolderDocumentIs(window,log);},500,"folder panel log",ref all,report);
+            KeptPump(300);
+            WaitUntil(delegate{return FolderRowsLoaded(tree,80);},1500,"folder panel rows after open",ref all,report);
+            var scroll=ScrollChild(tree);scroll.ScrollToVerticalOffset(200);window.UpdateLayout();Pump();
+            int generation=(int)FieldOf(window,"folderGeneration");object first=tree.Items[0];double offset=scroll.VerticalOffset;
+            bool saved=SaveFolderDocument(window);KeptPump(300);
+            Check(ref all,report,"folder.unlisted-save-keeps-panel",
+                saved&&offset>0&&(int)FieldOf(window,"folderGeneration")==generation&&tree.Items.Count>0&&Object.ReferenceEquals(tree.Items[0],first)&&Math.Abs(scroll.VerticalOffset-offset)<1,
+                "saved="+saved+" reloads="+((int)FieldOf(window,"folderGeneration")-generation)+" scroll="+offset.ToString("0.0")+"->"+scroll.VerticalOffset.ToString("0.0"));
+
+            generation=(int)FieldOf(window,"folderGeneration");
+            Call(window,"CycleTab",1);bool toNote=WaitUntil(delegate{return FolderDocumentIs(window,note);},500,"folder panel switch to note",ref all,report);KeptPump(100);
+            Call(window,"CycleTab",1);bool toLog=WaitUntil(delegate{return FolderDocumentIs(window,log);},500,"folder panel switch to log",ref all,report);KeptPump(300);
+            Check(ref all,report,"folder.unlisted-tab-switch-keeps-panel",toNote&&toLog&&(int)FieldOf(window,"folderGeneration")==generation,
+                "reloads="+((int)FieldOf(window,"folderGeneration")-generation));
+
+            Call(window,"CycleTab",1);WaitUntil(delegate{return FolderDocumentIs(window,note);},500,"folder panel back to note",ref all,report);KeptPump(100);
+            generation=(int)FieldOf(window,"folderGeneration");
+            /* Removing the row stands for a list read before the file existed. */
+            var row=FolderRow(tree,"a00.md");if(row!=null)tree.Items.Remove(row);
+            Call(window,"FolderDocumentSaved");
+            bool listed=PollUntil(delegate{return FolderRow(tree,"a00.md")!=null;},500,3000);
+            Check(ref all,report,"folder.missing-listed-type-still-reloads",row!=null&&listed&&(int)FieldOf(window,"folderGeneration")>generation,
+                "row found="+(row!=null)+" listed again="+listed);
+
+            int most=FolderTree.MaxEntries;
+            for(int i=0;i<most;i++)File.WriteAllText(Path.Combine(cut,"a"+i.ToString("0000")+".md"),"",utf8);
+            string beyond=Path.Combine(cut,"zz.md");File.WriteAllText(beyond,"beyond\n",utf8);
+            Call(window,"SetFolderRoot",cut,false);
+            WaitUntil(delegate{return FolderRowsLoaded(tree,most+1);},3000,"folder panel cut list",ref all,report);
+            window.LoadFile(beyond);WaitUntil(delegate{return FolderDocumentIs(window,beyond);},500,"folder panel beyond",ref all,report);
+            KeptPump(500);
+            WaitUntil(delegate{return FolderRowsLoaded(tree,most+1);},3000,"folder panel cut list after open",ref all,report);
+            bool hidden=FolderRow(tree,"zz.md")==null;
+            generation=(int)FieldOf(window,"folderGeneration");
+            saved=SaveFolderDocument(window);KeptPump(300);
+            Check(ref all,report,"folder.cut-list-save-keeps-panel",hidden&&saved&&(int)FieldOf(window,"folderGeneration")==generation,
+                "file beyond the list="+hidden+" saved="+saved+" reloads="+((int)FieldOf(window,"folderGeneration")-generation));
+        }catch(Exception error){
+            all=false;report.Append("FAIL folder panel exception: ").Append(OneLine(error.ToString())).Append('\n');
+        }finally{
+            if(window!=null){Discard(window);window.Close();}
+            foreach(string made in new[]{folder,cut})try{if(Directory.Exists(made))Directory.Delete(made,true);}catch(Exception){}
+        }
     }
     static void Check(ref bool all,StringBuilder report,string name,bool ok,string detail){
         all&=ok;

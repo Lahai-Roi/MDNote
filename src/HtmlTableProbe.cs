@@ -934,6 +934,48 @@ static class HtmlTableProbe {
         Check("export: > <table> stays quoted text",
             CountTableWraps(body) == 1 && body.IndexOf("<blockquote>", StringComparison.Ordinal) >= 0,
             null);
+        TableLinkExportChecks();
+    }
+
+    static void TableLinkExportChecks() {
+        string cells =
+            "<table><caption><a href=\"cap.md\">Cap</a></caption>" +
+            "<tr><th><a href=\"https://example.com/h\">H</a></th>" +
+            "<td><a href=\"https://example.com\">plain</a></td>" +
+            "<td>pre <a href=\"https://example.com/f\">aa <b>bold</b> <code>x</code><br>next<img src=\"https://example.com/p.png\" alt=\"pic\"></a> post</td>" +
+            "<td><a href=\"https://example.com/?a=1&amp;b=&quot;2&quot;&amp;c='3'\">ent</a></td>" +
+            "<td><a href=\"javascript&#58;alert(1)\">blocked</a></td>" +
+            "<td><a href=\"other.md?x=1#h\">rel</a><br>tail</td></tr>" +
+            "<tr><td><a href=\"https://example.com/u\">open <b>deep</td><td>after</td>" +
+            "<td><a href=\"https://example.com/1\">one <a href=\"https://example.com/2\">two</a> three</a></td>" +
+            "<td><a href=https://example.com/s/>slash</a></td><td><a name=\"n\">bare</a></td></tr></table>";
+        string html = HtmlExporter.Convert(cells + "\n", "C:\\docs\\src\\a.md", "C:\\docs\\out\\a.html", "ko");
+        string[,] expected = {
+            { "plain", "<td><a href=\"https://example.com\">plain</a></td>" },
+            { "formatted", "<td>pre <a href=\"https://example.com/f\">aa <strong>bold</strong> <code>x</code><br>next<img src=\"https://example.com/p.png\" alt=\"pic\"></a> post</td>" },
+            { "entities and quotes", "<td><a href=\"https://example.com/?a=1&amp;b=&quot;2&quot;&amp;c=&#39;3&#39;\">ent</a></td>" },
+            { "blocked scheme", "<td>blocked</td>" },
+            { "relative address and following break", "<td><a href=\"../src/other.md?x=1#h\">rel</a><br>tail</td>" },
+            { "header cell", "<th style=\"text-align:center\"><a href=\"https://example.com/h\">H</a></th>" },
+            { "caption", "<caption><a href=\"../src/cap.md\">Cap</a></caption>" },
+            { "unclosed ends with its cell", "<td><a href=\"https://example.com/u\">open <strong>deep</strong></a></td><td>after</td>" },
+            { "nested becomes siblings", "<td><a href=\"https://example.com/1\">one </a><a href=\"https://example.com/2\">two</a><a href=\"https://example.com/1\"> three</a></td>" },
+            { "unquoted trailing slash", "<td><a href=\"https://example.com/s/\">slash</a></td>" },
+            { "without address", "<td>bare</td>" }
+        };
+        for (int i = 0; i < expected.GetLength(0); i++)
+            Check("export table link: " + expected[i, 0], html.IndexOf(expected[i, 1], StringComparison.Ordinal) >= 0, null);
+
+        HtmlTableModel shown = HtmlTableModel.Parse(cells), exported = HtmlTableModel.Parse(cells, true);
+        bool addressFree = shown != null, sameText = shown != null && exported != null;
+        for (int r = 0; shown != null && r < shown.Rows.Length; r++)
+            for (int c = 0; c < shown.Rows[r].Cells.Length; c++) {
+                foreach (HtmlTableRun run in shown.Rows[r].Cells[c].Runs) addressFree &= run.Href == null;
+                if (r != 0 || c != 2) sameText &= exported != null && PlainRuns(shown.Rows[r].Cells[c].Runs) == PlainRuns(exported.Rows[r].Cells[c].Runs);
+            }
+        HtmlTableModel merged = HtmlTableModel.Parse("<table><tr><td>a <a href=\"x\">b</a> c</td></tr></table>");
+        Check("export table link: default parse carries no address and splits no run",
+            addressFree && sameText && merged != null && merged.Rows[0].Cells[0].Runs.Length == 1 && merged.Rows[0].Cells[0].Runs[0].Text == "a b c", null);
     }
 
     static void CommentAndQuoteCloseChecks() {

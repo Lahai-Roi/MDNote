@@ -411,6 +411,9 @@ internal static class MarkdownInlineSpansTests {
         StepTextCase(failures, ref cases, "b2 enter at nested code visual end leaves every pair", "**`` a`b ``**", 8, 13);
         PasteCase(failures, ref cases, "b2 paste newline at padded code visual start", "`` a`b ``", 3, 3, new string[] { "", "x" }, "\n`` xa`b ``");
         PasteCase(failures, ref cases, "b2 paste newline at padded code visual end", "`` a`b ``", 6, 6, new string[] { "x", "" }, "`` a`bx ``\n");
+        PasteCase(failures, ref cases, "paste ending in a space keeps the space outside a kept closer", "**a**", 3, 3, new string[] { "x", "y " }, "**ax**\n**y** ");
+        PasteCase(failures, ref cases, "paste starting with a space keeps the space outside a kept opener", "**a**", 2, 2, new string[] { " x", "y" }, " **x**\n**ya**");
+        PasteCase(failures, ref cases, "paste ending in a space before more bold text keeps the space", "**a b**", 3, 3, new string[] { "x", "y " }, "**ax**\n**y  b**");
         string paste = null;
         try {
             string source = "`` a`b ``";

@@ -51,21 +51,26 @@ internal static class TabTransfer {
     const uint RootWindow=2;
     const double StripSlop=16;
 
-    static DropSpot FindTargetWindowAt(MainWindow origin,Point screenPixels){
+    internal static Window AppWindowAt(MainWindow origin,Point screenPixels){bool foreign;return AppWindowAt(origin,screenPixels,null,out foreign);}
+    internal static Window AppWindowAt(MainWindow origin,Point screenPixels,DragFeedback own,out bool foreign){
+        foreign=false;
         var app=Application.Current;
-        if(app==null)return new DropSpot();
+        if(app==null)return null;
         var pixel=new MonitorArea.ScreenPoint {X=(int)Math.Round(screenPixels.X),Y=(int)Math.Round(screenPixels.Y)};
-        IntPtr hit=WindowFromPoint(pixel);if(hit==IntPtr.Zero)return new DropSpot();
+        IntPtr hit=WindowFromPoint(pixel);if(hit==IntPtr.Zero)return null;
         IntPtr root=GetAncestor(hit,RootWindow);if(root==IntPtr.Zero)root=hit;
-        foreach(Window candidate in app.Windows){
-            var window=candidate as MainWindow;
-            if(window==null||window==origin||window.Dispatcher!=origin.Dispatcher||new WindowInteropHelper(window).Handle!=root||!window.CanReceiveTabDrop)continue;
-            var strip=window.TransferStrip;var point=strip.PointFromScreen(screenPixels);
-            if(point.X<0||point.X>strip.ActualWidth||point.Y < -StripSlop||point.Y>strip.ActualHeight+StripSlop)break;
-            window.StopTransferStripGlides();
-            return InsertionAt(window,point.X);
-        }
-        return new DropSpot();
+        foreach(Window candidate in app.Windows)
+            if(candidate.Dispatcher==origin.Dispatcher&&new WindowInteropHelper(candidate).Handle==root)return candidate;
+        foreign=own==null||!own.Owns(root);
+        return null;
+    }
+    static DropSpot FindTargetWindowAt(MainWindow origin,Point screenPixels){
+        var window=AppWindowAt(origin,screenPixels) as MainWindow;
+        if(window==null||window==origin||!window.CanReceiveTabDrop)return new DropSpot();
+        var strip=window.TransferStrip;var point=strip.PointFromScreen(screenPixels);
+        if(point.X<0||point.X>strip.ActualWidth||point.Y < -StripSlop||point.Y>strip.ActualHeight+StripSlop)return new DropSpot();
+        window.StopTransferStripGlides();
+        return InsertionAt(window,point.X);
     }
     internal static DropSpot InsertionAt(MainWindow window,double x){
         var strip=window.TransferStrip;int index=strip.Items.Count;double edge=x,lastRight=x;
@@ -106,7 +111,7 @@ internal static class TabTransfer {
             if(drop.Window!=null){
                 var target=drop.Window;
                 if(!target.CanReceiveTabDrop||!Move(origin,item,target,drop.Index))return false;
-                target.EnsureVisibleForeground();return true;
+                target.ForegroundAfterDrop();return true;
             }
             if(!tear)return false;
             var created=MoveToNewWindow(origin,item,screen,origin.OpensInTabs);
@@ -119,7 +124,11 @@ internal static class TabTransfer {
             if(source==null||source.Handle==IntPtr.Zero)return;
             SetWindowLongW(source.Handle,-20,GetWindowLongW(source.Handle,-20)|0x20);
         }
-        void Prepare(TabControl anchor){
+        internal bool Owns(IntPtr window){
+            var source=visual==null?null:PresentationSource.FromVisual(visual) as HwndSource;
+            return source!=null&&source.Handle==window;
+        }
+        void Prepare(FrameworkElement anchor){
             if(popup==null){
                 label=new TextBlock {MaxWidth=200,TextTrimming=TextTrimming.CharacterEllipsis};
                 visual=new Border {IsHitTestVisible=false,Focusable=false};
@@ -136,13 +145,19 @@ internal static class TabTransfer {
             popup.HorizontalOffset=drop.MarkerX-1;popup.VerticalOffset=2;popup.IsOpen=true;
         }
         void ShowGhost(MainWindow origin,TabItem item,Point local){
-            Prepare(origin.TransferStrip);
             var header=item.Header as StackPanel;var text=header==null||header.Children.Count==0?null:header.Children[0] as TextBlock;
-            label.Text=text==null?"":text.Text;label.Foreground=(Brush)origin.Resources["Ink"];
+            ShowLabel(origin,origin.TransferStrip,text==null?"":text.Text,local);
+        }
+        internal void ShowLabel(MainWindow origin,FrameworkElement anchor,string text,Point local){
+            Prepare(anchor);
+            label.Text=text;label.Foreground=(Brush)origin.Resources["Ink"];
             visual.Width=Double.NaN;visual.Height=Double.NaN;visual.Padding=new Thickness(10,5,10,5);
             visual.Opacity=0.8;visual.CornerRadius=new CornerRadius(4);visual.Child=label;visual.Background=(Brush)origin.Resources["Ribbon"];
             popup.HorizontalOffset=local.X+14;popup.VerticalOffset=local.Y+12;popup.IsOpen=true;
         }
+#if PROBES
+        internal bool ProbeShown{get{return popup!=null&&popup.IsOpen;}}
+#endif
         internal void Hide(){if(popup!=null){popup.IsOpen=false;popup.PlacementTarget=null;}}
     }
 }

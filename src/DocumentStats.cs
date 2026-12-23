@@ -7,11 +7,10 @@ internal static class TextCount {
     internal static int Characters(ITextSource source,int start,int end){return Characters(source,start,end,'\0','\0');}
     static int Characters(ITextSource source,int start,int end,char previous,char next){
         int count=0;
-        while(start<end){
-            string piece=source.GetText(start,Math.Min(4096,end-start));
-            foreach(char c in piece){if(!IsContinuation(previous,c))count++;previous=c;}
-            start+=piece.Length;
-        }
+        if(end-start>4096)using(var reader=source.CreateReader(start,end-start)){
+            var piece=new char[4096];
+            for(int read;(read=reader.Read(piece,0,piece.Length))>0;)for(int i=0;i<read;i++){if(!IsContinuation(previous,piece[i]))count++;previous=piece[i];}
+        }else if(start<end)foreach(char c in source.GetText(start,end-start)){if(!IsContinuation(previous,c))count++;previous=c;}
         return count-(IsContinuation(previous,next)?1:0);
     }
     internal static int ChangeDelta(TextDocument doc,DocumentChangeEventArgs change){

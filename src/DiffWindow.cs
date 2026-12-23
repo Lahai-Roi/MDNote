@@ -17,6 +17,9 @@ using ICSharpCode.AvalonEdit.Document;
 
 namespace MDNote {
     internal sealed class DiffSourceOption {
+        internal const string ClipboardId="clip:",SelectionPrefix="sel:";
+        internal bool IsClipboard {get{return string.Equals(Id,ClipboardId,StringComparison.Ordinal);}}
+        internal bool IsSelection {get{return Id!=null&&Id.StartsWith(SelectionPrefix,StringComparison.Ordinal);}}
         internal string Id;
         internal string Label;
         internal string FullPath;
@@ -34,6 +37,8 @@ namespace MDNote {
         internal bool NeedsDiskRead;
         internal DateTime LastWriteTimeUtc;
         internal long FileLength;
+        internal int FirstLine=1;
+        internal bool SurroundingsChanged;
         internal string DisplayTitle;
         internal string ErrorMessage;
         internal string ErrorKey;
@@ -42,12 +47,14 @@ namespace MDNote {
         string Translate(string key);
         string EditorFontFamily {get;}
         double EditorFontSize {get;}
+        bool MineOnLeft {get;set;}
         List<DiffSourceOption> GetSourceOptions();
-        DiffSnapshotData CaptureSnapshot(DiffSourceOption option);
+        DiffSnapshotData CaptureSnapshot(DiffSourceOption option,DiffSourceOption counterpart=null);
+        void ReadClipboard();
         DiffSnapshotData ResolveDiskSnapshot(DiffSnapshotData descriptor,CancellationToken token);
         DiffSourceOption PickExternalFile(Window dialogOwner);
         DiffSourceOption CreateFileOption(string fullPath);
-        bool CanApplyHunkTo(DiffSourceOption target);
+        bool CanApplyHunkTo(DiffSourceOption target,DiffSourceOption source);
         void CancelPendingApply();
         bool IsApplyParked {get;}
         void BeginApplyHunk(DiffSourceOption target,ITextSourceVersion expectedTargetVersion,
@@ -62,6 +69,7 @@ namespace MDNote {
         const int DefaultContextLines=3, ReserveCount=999;
         const byte MarkAdd=0, MarkDel=1, MarkMod=2;
         const string DefaultCodeFont="Consolas, Malgun Gothic";
+        internal const string SurroundingsKey="선택한 부분 바깥이 바뀌어 화살표를 껐습니다. 되돌리거나 다시 비교하세요.";
         const string UpGlyph="M 3.5,10.25 L 8,5.75 L 12.5,10.25";
         const string DownGlyph="M 3.5,5.75 L 8,10.25 L 12.5,5.75";
         const string SwapGlyph="M 2.5,5.5 H 13.5 M 10.5,2.5 L 13.5,5.5 L 10.5,8.5 M 13.5,10.5 H 2.5 M 5.5,7.5 L 2.5,10.5 L 5.5,13.5";
@@ -87,6 +95,7 @@ namespace MDNote {
         Border approxBadge, truncatedBadge, detailPanel, detailLeftLine, detailRightLine, statRule, addStat, delStat, leftZone, rightZone, emptyDivider;
         Grid navGrid, statusGrid, bodyGrid, emptySplit, dropLayer, leftDropMark, rightDropMark;
         StackPanel navRight;
+        CheckBox mineLeftBox;
         ColumnDefinition paneSpacer, emptySpacer, dropSpacer, emptyGutter, dropGutter, leftRoleCol, rightRoleCol, detailNoCol;
         ScrollViewer detailScroll, listScroll;
         System.Windows.Controls.Primitives.ScrollBar hScrollBar;
@@ -102,7 +111,7 @@ namespace MDNote {
             internal DiffResult Result;
         }
         PublishedComparison published;
-        bool publishedCopyLocked,applyPending,refreshAfterDiff;
+        bool publishedCopyLocked,applyPending,refreshAfterDiff,surroundingsChanged;
         int applyGeneration;
         DiffResult result;
         DiffOptions resultOptions;
@@ -119,7 +128,7 @@ namespace MDNote {
         internal DiffWindow(MainWindow owner,IDiffHost host,DiffSourceOption initialLeft,DiffSourceOption initialRight){
             if(owner==null)throw new ArgumentNullException("owner");
             if(host==null)throw new ArgumentNullException("host");
-            this.host=host;leftOption=initialLeft;rightOption=initialRight;
+            this.host=host;leftOption=initialLeft;rightOption=initialRight;PlaceMine();
             Rect ownerBounds;
             Rect workArea=owner.DiffWorkArea(out ownerBounds);
             Title=T("문서 비교");ShowInTaskbar=!Program.IsSelfTest;WindowStartupLocation=WindowStartupLocation.Manual;
@@ -178,24 +187,41 @@ namespace MDNote {
             if(left!=null&&right!=null){leftOption=left;rightOption=right;}
             else if(left!=null){
                 leftOption=left;
-                if(rightOption==null||SameSource(left,rightOption)){
-                    if(oldLeft!=null&&!SameSource(left,oldLeft))rightOption=oldLeft;
-                    else rightOption=PickPartner(all,left);
-                }
+                if(!IsOtherDocument(rightOption,left))rightOption=IsOtherDocument(oldLeft,left)?oldLeft:PickPartner(all,left);
             }else if(right!=null){
                 rightOption=right;
-                if(leftOption==null||SameSource(right,leftOption)){
-                    if(oldRight!=null&&!SameSource(right,oldRight))leftOption=oldRight;
-                    else leftOption=PickPartner(all,right);
-                }
+                if(!IsOtherDocument(leftOption,right))leftOption=IsOtherDocument(oldRight,right)?oldRight:PickPartner(all,right);
             }
-            bool changed=!SameSource(oldLeft,leftOption)||!SameSource(oldRight,rightOption);
+            PlaceMine();
+            bool changed=!SameSource(oldLeft,leftOption)||!SameSource(oldRight,rightOption)||left!=null&&left.IsClipboard||right!=null&&right.IsClipboard;
             RefreshSourceLists();
             if(changed)SourcesPicked();else StartDiff(true,false);
         }
+        static bool IsMineBeside(DiffSourceOption mine,DiffSourceOption other){
+            return mine!=null&&other!=null&&mine.IsTab&&
+                (other.IsClipboard||string.Equals(SourceKind(other.Id),"saved",StringComparison.Ordinal)&&ReferenceEquals(mine.TabToken,other.TabToken));
+        }
+        bool PlaceMine(){
+            bool onLeft=IsMineBeside(leftOption,rightOption);
+            if(!onLeft&&!IsMineBeside(rightOption,leftOption)||onLeft==host.MineOnLeft)return false;
+            var swap=leftOption;leftOption=rightOption;rightOption=swap;
+            return true;
+        }
+        internal void RefreshMineSide(){
+            if(closed)return;
+            UpdateMineBox();
+            if(PlaceMine()){RefreshSourceLists();SourcesPicked();}
+        }
+        void UpdateMineBox(){
+            mineLeftBox.IsChecked=host.MineOnLeft;
+            mineLeftBox.Visibility=IsMineBeside(leftOption,rightOption)||IsMineBeside(rightOption,leftOption)?Visibility.Visible:Visibility.Collapsed;
+        }
+        static bool IsOtherDocument(DiffSourceOption option,DiffSourceOption chosen){
+            return option!=null&&!option.IsClipboard&&!option.IsSelection&&!SameSource(option,chosen);
+        }
         static DiffSourceOption PickPartner(List<DiffSourceOption> all,DiffSourceOption chosen){
             if(all==null||chosen==null)return null;
-            foreach(var option in all)if(option.IsTab&&!SameSource(option,chosen))return option;
+            foreach(var option in all)if(option.IsTab&&!option.IsSelection&&!SameSource(option,chosen))return option;
             if(chosen.TabToken!=null)foreach(var option in all)if(!option.IsTab&&ReferenceEquals(option.TabToken,chosen.TabToken)&&!SameSource(option,chosen))return option;
             return null;
         }
@@ -220,6 +246,7 @@ namespace MDNote {
                 truncatedBadgeText.Text=T("일부만 비교");
                 truncatedBadge.ToolTip=T("문서가 너무 커서 앞부분만 비교했습니다.");
                 busyText.Text=T("비교 중…");statusHint.Text=T("F7 다음 · Shift+F7 이전");
+                mineLeftBox.Content=T("작성본 왼쪽 표시");mineLeftBox.ToolTip=T("클립보드나 저장본과 비교할 때 적용됩니다.");
                 leftDropText.Text=T("원본에 열기");rightDropText.Text=T("비교에 열기");
                 diffOnlyButton.Content=T("차이만 보기");diffOnlyButton.ToolTip=T("같은 구간은 접고 바뀐 부분과 앞뒤 3줄만 봅니다.");
                 ignoreSpaceButton.Content=T("공백 무시");ignoreSpaceButton.ToolTip=T("줄 앞뒤 공백과 연속 띄어쓰기·탭 차이는 무시합니다.");
@@ -369,15 +396,22 @@ namespace MDNote {
         }
         Border BuildStatusStrip(){
             statusGrid=new Grid {VerticalAlignment=VerticalAlignment.Center};
-            AddColumn(statusGrid,0);AddAutoColumn(statusGrid);
-            statusText=Caption(CaptionSize,"Muted",new Thickness(0));statusText.TextTrimming=TextTrimming.CharacterEllipsis;Place(statusGrid,statusText,0);
-            statusHint=Caption(CaptionSize,"Muted",new Thickness(NavGap,0,0,0));statusHint.Text=T("F7 다음 · Shift+F7 이전");statusHint.Visibility=Visibility.Collapsed;Place(statusGrid,statusHint,1);
+            AddAutoColumn(statusGrid);AddColumn(statusGrid,0);AddAutoColumn(statusGrid);
+            mineLeftBox=new CheckBox {Content=T("작성본 왼쪽 표시"),ToolTip=T("클립보드나 저장본과 비교할 때 적용됩니다."),FontSize=CaptionSize,
+                VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,NavGap,0)};
+            UpdateMineBox();
+            mineLeftBox.Checked+=delegate{host.MineOnLeft=true;};
+            mineLeftBox.Unchecked+=delegate{host.MineOnLeft=false;};
+            mineLeftBox.SizeChanged+=delegate{UpdateStatusHint();};
+            Place(statusGrid,mineLeftBox,0);
+            statusText=Caption(CaptionSize,"Muted",new Thickness(0));statusText.TextTrimming=TextTrimming.CharacterEllipsis;Place(statusGrid,statusText,1);
+            statusHint=Caption(CaptionSize,"Muted",new Thickness(NavGap,0,0,0));statusHint.Text=T("F7 다음 · Shift+F7 이전");statusHint.Visibility=Visibility.Collapsed;Place(statusGrid,statusHint,2);
             statusGrid.SizeChanged+=delegate{UpdateStatusHint();};
             return Bar(statusGrid,StatusHeight,new Thickness(12,2,12,2),"Ribbon",new Thickness(0,1,0,0));
         }
         void UpdateStatusHint(){
             if(closed||statusGrid==null)return;
-            double width=statusGrid.ActualWidth;
+            double width=statusGrid.ActualWidth-mineLeftBox.DesiredSize.Width;
             bool show=hunks!=null&&hunks.Count>0&&width>0&&
                 TextWidth(statusText.Text,CaptionSize,FontWeights.Normal)+NavGap+TextWidth(statusHint.Text,CaptionSize,FontWeights.Normal)<=width;
             statusHint.Visibility=show?Visibility.Visible:Visibility.Collapsed;
@@ -846,6 +880,7 @@ namespace MDNote {
             if(a==null||b==null)return a==b;
             if(a==b)return true;
             if(!string.Equals(SourceKind(a.Id),SourceKind(b.Id),StringComparison.Ordinal))return false;
+            if(a.IsClipboard||a.IsSelection)return string.Equals(a.Id,b.Id,StringComparison.Ordinal);
             if(a.TabToken!=null||b.TabToken!=null)return ReferenceEquals(a.TabToken,b.TabToken);
             if(!string.IsNullOrEmpty(a.FullPath)||!string.IsNullOrEmpty(b.FullPath))return string.Equals(a.FullPath,b.FullPath,StringComparison.OrdinalIgnoreCase);
             return string.Equals(a.Id,b.Id,StringComparison.Ordinal);
@@ -866,6 +901,7 @@ namespace MDNote {
             var item=combo.SelectedItem as ComboBoxItem;
             var option=item==null?null:item.Tag as DiffSourceOption;
             if(SameSource(option,left?leftOption:rightOption))return;
+            if(option!=null&&option.IsClipboard)host.ReadClipboard();
             if(left)leftOption=option;else rightOption=option;
             combo.ToolTip=option!=null&&!string.IsNullOrEmpty(option.FullPath)?option.FullPath:null;
             SourcesPicked();
@@ -888,6 +924,7 @@ namespace MDNote {
             StartDiff(false,false);
         }
         void RefreshAll(){
+            if(leftOption!=null&&leftOption.IsClipboard||rightOption!=null&&rightOption.IsClipboard)host.ReadClipboard();
             RefreshSourceLists();
             StartDiff(true,false,true);
         }
@@ -1053,21 +1090,23 @@ namespace MDNote {
         void StartDiff(bool keepView,bool onlyIfChanged,bool force=false){
             if(closed)return;
             if(sourcesTimer.IsEnabled){sourcesTimer.Stop();RefreshSourceLists();}
+            UpdateMineBox();
             if(!onlyIfChanged)InvalidateApply();
             if(onlyIfChanged&&diffCts!=null){refreshAfterDiff=true;return;}
             refreshAfterDiff=false;
             if(leftOption==null&&rightOption==null){
-                CancelDiff();diffGeneration++;SetBusy(false);
+                CancelDiff();diffGeneration++;SetBusy(false);NoteSurroundings(false);
                 ShowEmptyKey("비교할 두 문서를 고르세요",false);return;
             }
             if(leftOption==null||rightOption==null){
                 StartSinglePreview(leftOption!=null,leftOption??rightOption,keepView,onlyIfChanged,force);
                 return;
             }
-            var leftData=host.CaptureSnapshot(leftOption);
-            var rightData=host.CaptureSnapshot(rightOption);
+            var leftData=host.CaptureSnapshot(leftOption,rightOption);
+            var rightData=host.CaptureSnapshot(rightOption,leftOption);
             string errKey=leftData==null||rightData==null?"문서를 읽지 못했습니다":leftData.ErrorKey??rightData.ErrorKey;
             string error=leftData==null||rightData==null?T("문서를 읽지 못했습니다"):leftData.ErrorMessage??rightData.ErrorMessage;
+            NoteSurroundings(error==null&&(leftData.SurroundingsChanged||rightData.SurroundingsChanged));
             if(error!=null){
                 CancelDiff();diffGeneration++;SetBusy(false);
                 if(errKey!=null)ShowEmptyKey(errKey,true);else ShowEmpty(error,true);
@@ -1093,6 +1132,10 @@ namespace MDNote {
             Task.Run(delegate{
                 next.LeftSnapshot=ResolveSnapshot(leftData,diskCache,token);
                 next.RightSnapshot=ResolveSnapshot(rightData,diskCache,token);
+                if(next.LeftOption.IsClipboard!=next.RightOption.IsClipboard){
+                    if(next.LeftOption.IsClipboard)next.LeftSnapshot=AlignLastNewline(next.LeftSnapshot,next.RightSnapshot.Text);
+                    else next.RightSnapshot=AlignLastNewline(next.RightSnapshot,next.LeftSnapshot.Text);
+                }
                 if(samePair&&SameContent(next.LeftSnapshot,prior.LeftSnapshot)&&SameContent(next.RightSnapshot,prior.RightSnapshot)){
                     next.Result=prior.Result;
                 }else{
@@ -1105,6 +1148,7 @@ namespace MDNote {
         }
         void StartSinglePreview(bool isLeft,DiffSourceOption option,bool keepView,bool onlyIfChanged,bool force){
             var data=host.CaptureSnapshot(option);
+            NoteSurroundings(data!=null&&data.SurroundingsChanged);
             if(data==null||data.ErrorMessage!=null){
                 CancelDiff();diffGeneration++;SetBusy(false);
                 if(data!=null&&data.ErrorKey!=null)ShowEmptyKey(data.ErrorKey,true);
@@ -1174,6 +1218,22 @@ namespace MDNote {
             }
             return host.ResolveDiskSnapshot(data,token);
         }
+        internal static DiffSnapshotData AlignLastNewline(DiffSnapshotData clip,ITextSource other){
+            int have=TrailingNewlines(clip.Text),want=TrailingNewlines(other);
+            if(have==want)return clip;
+            string text=clip.Text.Text;
+            text=have>want?text.Substring(0,text.Length-(text.EndsWith("\r\n",StringComparison.Ordinal)?2:1)):text+(text.EndsWith("\r",StringComparison.Ordinal)?"\r":"\n");
+            return new DiffSnapshotData {Text=new StringTextSource(text),DisplayTitle=clip.DisplayTitle};
+        }
+        static int TrailingNewlines(ITextSource text){
+            int count=0;
+            for(int i=text.TextLength;i>0;count++){
+                char c=text.GetCharAt(i-1);
+                if(c!='\n'&&c!='\r'&&c!='\u2028'&&c!='\u2029')break;
+                i-=c=='\n'&&i>1&&text.GetCharAt(i-2)=='\r'?2:1;
+            }
+            return count;
+        }
         void FinishDiff(Task task,Exception failure,PublishedComparison next,DiffOptions options,HashSet<int> folds,bool keepView){
             if(closed||next.Generation!=diffGeneration)return;
             diffCts=null;SetBusy(false);
@@ -1197,7 +1257,7 @@ namespace MDNote {
             double offset=keepView&&view!=null?view.VerticalOffset:0;
             int keepHunk=keepView?currentHunk:-1,keepRow=keepView?list.SelectedIndex:-1;
             result=computed;resultOptions=options;previewRows=null;previewTruncated=false;
-            canApplyLeft=CanApply(leftOption);canApplyRight=CanApply(rightOption);
+            canApplyLeft=CanApply(leftOption,rightOption);canApplyRight=CanApply(rightOption,leftOption);
             hunks=AsList(computed.Hunks);
             UpdateGutterWidth();UpdateNumberWidths();
             RebindRows(offset,keepRow);
@@ -1205,9 +1265,9 @@ namespace MDNote {
             if(!keepView)RestoreHunk(hunks.Count>0?0:-1);
             else if(keepRow<0||keepRow>=displayRows.Count)RestoreHunk(keepHunk);
         }
-        bool CanApply(DiffSourceOption target){return !publishedCopyLocked&&!applyPending&&result!=null&&!result.IsApproximate&&target!=null&&target.IsEditable&&host.CanApplyHunkTo(target);}
+        bool CanApply(DiffSourceOption target,DiffSourceOption source){return !publishedCopyLocked&&!applyPending&&!surroundingsChanged&&result!=null&&!result.IsApproximate&&target!=null&&target.IsEditable&&host.CanApplyHunkTo(target,source);}
         void RefreshArrows(){
-            bool left=CanApply(leftOption),right=CanApply(rightOption);
+            bool left=CanApply(leftOption,rightOption),right=CanApply(rightOption,leftOption);
             if(left==canApplyLeft&&right==canApplyRight)return;
             canApplyLeft=left;canApplyRight=right;
             UpdateGutterWidth();
@@ -1269,7 +1329,7 @@ namespace MDNote {
         }
         void ShowEmptyCore(string message,bool error){
             result=null;resultOptions=default(DiffOptions);displayRows=null;previewRows=null;previewTruncated=false;hunks=null;currentHunk=-1;
-            published=null;canApplyLeft=false;canApplyRight=false;
+            published=null;canApplyLeft=false;canApplyRight=false;NoteSurroundings(false);
             UpdateGutterWidth();UpdateNumberWidths();
             list.ItemsSource=null;BuildHunkMap();
             emptyText.Text=error?(message??""):"";
@@ -1291,6 +1351,11 @@ namespace MDNote {
         void SetNoticeKey(string key,bool error){
             noticeKey=key;noticeIsError=error;
             SetNoticeCore(key==null?"":T(key),error);
+        }
+        void NoteSurroundings(bool changed){
+            surroundingsChanged=changed;
+            if(changed)SetNoticeKey(SurroundingsKey,true);
+            else if(noticeKey==SurroundingsKey)SetNoticeKey(null,false);
         }
         void SetNotice(string message,bool error){
             noticeKey=null;noticeIsError=error;
@@ -1429,7 +1494,7 @@ namespace MDNote {
                 currentHunk=position;StartDiff(true,false);
             };
             try{host.BeginApplyHunk(target,targetData.Version,source,sourceData.Version,
-                toRight?hunk.RightStartLine:hunk.LeftStartLine,toRight?hunk.RightLineCount:hunk.LeftLineCount,
+                (toRight?hunk.RightStartLine:hunk.LeftStartLine)+targetData.FirstLine-1,toRight?hunk.RightLineCount:hunk.LeftLineCount,
                 sourceLines,1,sourceCount,completed);}
             catch(Exception ex){applyPending=false;SetNotice(ex.Message,true);currentHunk=position;StartDiff(true,false);}
         }

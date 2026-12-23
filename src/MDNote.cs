@@ -56,21 +56,6 @@ public static partial class Markdown {
     }
     internal static bool IsInlineCodeFont(FontFamily font){return font!=null&&(String.Equals(font.Source,"Consolas, Malgun Gothic",StringComparison.OrdinalIgnoreCase)||font.Source.EndsWith(", Consolas, Malgun Gothic",StringComparison.OrdinalIgnoreCase));}
     internal static FontFamily InlineCodeFont(string family){return new FontFamily(family+", Consolas, Malgun Gothic");}
-    static void EmojiInlines(InlineCollection inlines){EmojiInlines(inlines,false);}
-    static void EmojiInlines(InlineCollection inlines,bool code){
-        foreach(Inline inline in inlines){
-            var run=inline as Run;
-            if(run!=null){
-                if(!code&&(run.FontFamily==null||!IsInlineCodeFont(run.FontFamily))){
-                    string replaced=MarkdownPlainText.EmojiText(run.Text);
-                    if(!Object.ReferenceEquals(replaced,run.Text))run.Text=replaced;
-                }
-                continue;
-            }
-            var span=inline as Span;
-            if(span!=null)EmojiInlines(span.Inlines,code||IsInlineCodeFont(span.FontFamily));
-        }
-    }
     internal static double HeadingScale(int level){return level==1?2:level==2?1.6:level==3?1.3:level==4?1.15:level==5?1.1:1.06;}
     internal static int HeadingLevel(Paragraph paragraph,double normal){if(paragraph.FontWeight.ToOpenTypeWeight()<600||paragraph.FontSize<=normal*1.05)return 0;double ratio=paragraph.FontSize/normal,best=Double.MaxValue;int found=0;for(int level=1;level<=6;level++){double distance=Math.Abs(ratio-HeadingScale(level));if(distance<best){best=distance;found=level;}}return found;}
     static int ImageDecodeWidth(Uri uri){if(!uri.IsFile)return 0;try{using(var image=System.Drawing.Image.FromFile(uri.LocalPath))return Math.Min(1400,image.Width);}catch{return 0;}}
@@ -837,7 +822,7 @@ public static partial class Markdown {
             HtmlTableRun r=runs[i];
             if(r.Break){dest.Add(new LineBreak());continue;}
             if(string.IsNullOrEmpty(r.Text))continue;
-            var run=new Run(r.Text);
+            var run=new Run(r.Code?r.Text:MarkdownPlainText.EmojiText(r.Text));
             if(r.Bold)run.FontWeight=FontWeights.Bold;
             if(r.Italic)run.FontStyle=FontStyles.Italic;
             if(r.Code){run.FontFamily=codeFont;run.Background=codeBg;}
@@ -854,7 +839,6 @@ public static partial class Markdown {
         if(model.Caption!=null&&model.Caption.Length>0){
             var caption=new Paragraph{Margin=new Thickness(0,6,0,2),LineHeight=Double.NaN,TextAlignment=TextAlignment.Center};
             AddHtmlTableInlines(caption.Inlines,model.Caption,dark);
-            EmojiInlines(caption.Inlines);
             Add(doc,caption,lines,start,start,"htmltable-caption");
         }
         var table=new Table{CellSpacing=0,Margin=new Thickness(0,6,0,12)};
@@ -868,7 +852,6 @@ public static partial class Markdown {
                 HtmlTableCell srcCell=srcRow.Cells[c];
                 var p=new Paragraph{Margin=new Thickness(0),LineHeight=Double.NaN};
                 AddHtmlTableInlines(p.Inlines,srcCell.Runs,dark);
-                EmojiInlines(p.Inlines);
                 TextAlignment align=srcCell.Align==HtmlTableAlign.Center?TextAlignment.Center:srcCell.Align==HtmlTableAlign.Right?TextAlignment.Right:srcCell.Align==HtmlTableAlign.Left?TextAlignment.Left:(srcCell.IsTh?TextAlignment.Center:TextAlignment.Left);
                 p.TextAlignment=align;
                 var cell=new TableCell(p){BorderBrush=dark?Brush(112,124,142):Brush(173,184,198),BorderThickness=new Thickness(.5),Padding=new Thickness(10,6,10,6),TextAlignment=align};
@@ -1091,7 +1074,7 @@ public static partial class Markdown {
             Uri uri=ImageUri(RestoreCodeEscapes(address),file);if(uri==null)throw new IOException("Unsupported image URI");
             BitmapSource bitmap;BitmapImage remote=null;
             if(uri.IsFile)bitmap=MarkdownLivePreview.DecodeImageFileWithExif(uri.LocalPath,ImageDecodeWidth(uri));
-            else{remote=new BitmapImage();remote.BeginInit();remote.CacheOption=BitmapCacheOption.Default;remote.UriSource=uri;remote.DecodePixelWidth=ImageDecodeWidth(uri);remote.EndInit();bitmap=remote;}
+            else{UpdateChecker.AllowTls12();remote=new BitmapImage();remote.BeginInit();remote.CacheOption=BitmapCacheOption.Default;remote.UriSource=uri;remote.DecodePixelWidth=ImageDecodeWidth(uri);remote.EndInit();bitmap=remote;}
             var image=new Image {Source=bitmap,Stretch=Stretch.Uniform,StretchDirection=System.Windows.Controls.StretchDirection.DownOnly,MaxWidth=700,MaxHeight=700,ToolTip=RestoreEscapes(alt)};
             var container=new InlineUIContainer(image){Tag="image:"+RestoreCodeEscapes(raw)};
             bool pendingPrint=remote!=null&&printParseImages!=null&&(uri.Scheme==Uri.UriSchemeHttp||uri.Scheme==Uri.UriSchemeHttps);
@@ -1351,6 +1334,11 @@ public static class Program {
         if(args.Length==2&&args[0]=="--edit-extras-probe"){IsSelfTest=true;return EditExtrasProbe.Run(args[1]);}
         if(args.Length==2&&args[0]=="--document-stats-probe"){IsSelfTest=true;return MainWindow.VerifyDocumentStats(args[1]);}
         if(args.Length==2&&args[0]=="--line-move-probe"){IsSelfTest=true;return MainWindow.VerifyLineMove(args[1]);}
+        if(args.Length==2&&args[0]=="--chapter-copy-probe"){IsSelfTest=true;return ChapterCopyProbe.Run(args[1],false);}
+        if(args.Length==2&&args[0]=="--chapter-clipboard-probe"){IsSelfTest=true;return ChapterCopyProbe.Run(args[1],true);}
+        if(args.Length==2&&args[0]=="--compare-probe"){IsSelfTest=true;return CompareProbe.Run(args[1]);}
+        if(args.Length==2&&args[0]=="--line-sort-probe"){IsSelfTest=true;return LineSortProbe.Run(args[1]);}
+        if(args.Length==2&&args[0]=="--input-rule-probe"){IsSelfTest=true;return InputRuleProbe.Run(args[1]);}
         if(args.Length==2&&args[0]=="--v290-probe"){IsSelfTest=true;return MainWindow.VerifyV290(args[1]);}
         if(args.Length==2&&args[0]=="--mermaid-undo-probe"){IsSelfTest=true;return MainWindow.VerifyMermaidUndo(args[1]);}
         if(args.Length==2&&args[0]=="--md2txt-probe"){IsSelfTest=true;return MainWindow.VerifyMarkdownPlainText(args[1]);}
@@ -1365,6 +1353,7 @@ public static class Program {
         if(args.Length>=2&&args[0]=="--file-bench-interact"){IsSelfTest=true;return MainWindow.RunInteractionBench(args.Length>2?args[1]:"--generated-4m",args[args.Length-1]);}
         if(args.Length==2&&args[0]=="--mainwindow-bench"){IsSelfTest=true;return MainWindow.RunMainWindowBench(args[1]);}
         if(args.Length==2&&args[0]=="--undo-bench"){IsSelfTest=true;return MainWindow.RunUndoBench(args[1]);}
+        if(args.Length==2&&args[0]=="--feature-bench"){IsSelfTest=true;return FeatureBench.Run(args[1]);}
         if(args.Length==2&&args[0]=="--gate-bench"){IsSelfTest=true;return MainWindow.RunGateBench(args[1]);}
         if(args.Length==2&&args[0]=="--ui-probe"){IsSelfTest=true;var app=new Application();var window=new MainWindow();window.LoadFile(args[1]);app.Run(window);return 0;}
         if(args.Length==2&&args[0]=="--docfuzz-probe"){IsSelfTest=true;return MainWindow.VerifyFuzz(args[1]);}

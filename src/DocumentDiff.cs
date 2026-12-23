@@ -74,7 +74,7 @@ namespace MDNote
     {
         private const int MaxLines = 250000, MaxChars = 32 * 1024 * 1024;
         private const int MaxSpanChars = 4000, LineDistance = 2048, TokenDistance = 128;
-        private const int BufferSize = 8192;
+        internal const int BufferSize = 8192;
         private static readonly DiffSpan[] EmptySpans = new DiffSpan[0];
 
         internal static string[] SplitLines(string text)
@@ -1253,19 +1253,28 @@ namespace MDNote
             string[] sourceLines, int sourceStartLine, int sourceLineCount, string targetNewline,
             out int replaceOffset, out int replaceLength, out string replaceText)
         {
+            return TryBuildHunkEdit(targetDoc, 1, targetDoc == null ? 0 : targetDoc.LineCount, targetStartLine, targetLineCount,
+                sourceLines, sourceStartLine, sourceLineCount, targetNewline, out replaceOffset, out replaceLength, out replaceText);
+        }
+
+        internal static bool TryBuildHunkEdit(TextDocument targetDoc, int firstLine, int lastLine, int targetStartLine, int targetLineCount,
+            string[] sourceLines, int sourceStartLine, int sourceLineCount, string targetNewline,
+            out int replaceOffset, out int replaceLength, out string replaceText)
+        {
             replaceOffset = replaceLength = 0; replaceText = "";
             if (targetDoc == null || sourceLines == null ||
                 (targetNewline != "\r\n" && targetNewline != "\n" && targetNewline != "\r") ||
-                !ValidRange(targetStartLine, targetLineCount, targetDoc.LineCount) ||
+                firstLine < 1 || lastLine < firstLine || lastLine > targetDoc.LineCount ||
+                targetStartLine < firstLine || !ValidRange(targetStartLine, targetLineCount, lastLine) ||
                 !ValidRange(sourceStartLine, sourceLineCount, sourceLines.Length) ||
                 (targetLineCount == 0 && sourceLineCount == 0)) return false;
             string joined = string.Join(targetNewline, sourceLines, sourceStartLine - 1, sourceLineCount);
             if (targetLineCount == 0) {
-                if (targetStartLine <= targetDoc.LineCount) {
+                if (targetStartLine <= lastLine) {
                     replaceOffset = targetDoc.GetLineByNumber(targetStartLine).Offset;
                     replaceText = joined + targetNewline;
                 } else {
-                    replaceOffset = targetDoc.TextLength;
+                    replaceOffset = targetDoc.GetLineByNumber(lastLine).EndOffset;
                     replaceText = targetNewline + joined;
                 }
             } else {
@@ -1273,8 +1282,9 @@ namespace MDNote
                 DocumentLine last = targetDoc.GetLineByNumber(targetStartLine - 1 + targetLineCount);
                 replaceOffset = first.Offset;
                 if (sourceLineCount == 0) {
-                    if (last.DelimiterLength == 0 && first.PreviousLine != null) replaceOffset = first.PreviousLine.EndOffset;
-                    replaceLength = last.EndOffset + last.DelimiterLength - replaceOffset;
+                    bool atEnd = last.LineNumber == lastLine;
+                    if (atEnd && targetStartLine > firstLine) replaceOffset = first.PreviousLine.EndOffset;
+                    replaceLength = last.EndOffset + (atEnd ? 0 : last.DelimiterLength) - replaceOffset;
                 } else {
                     replaceLength = last.EndOffset - replaceOffset;
                     replaceText = joined;

@@ -922,6 +922,14 @@ internal static partial class MarkdownLivePreview {
         next.HtmlStart = before.HtmlStart;
         return next;
     }
+    internal static bool IsBlockFrame(InlineHtml.Tag tag, string text, BlockState before) {
+        string name = tag.Name;
+        long number;
+        if (name == "li") return HtmlListOf(before, out number) != 0;
+        return name.Length == 2 && name[0] == 'h' && name[1] >= '1' && name[1] <= '6' || name == "pre" || name == "dt" || name == "dd" ||
+            name == "summary" || name == "figcaption" || name == "blockquote" ||
+            (name == "p" || name == "div" || name == "center") && HtmlAlignTag(tag, text) != 0;
+    }
     static int HtmlAlignTag(InlineHtml.Tag tag, string text) {
         if (tag.Name == "center") return 1;
         string align = InlineHtml.Attribute(text, tag, "align");
@@ -1391,6 +1399,11 @@ internal static partial class MarkdownLivePreview {
         if (text == null || index < 0 || index >= text.Length || text.IndexOf('`') < 0) return false;
         return ParseInlineCore(null, text, 0, false, null, null, 0, false, false, index);
     }
+    static bool IsInInlineMath(string text, int from, int to) {
+        if (text == null || text.IndexOf('$') < 0) return false;
+        foreach (InlineToken token in InlineTokens(text)) if (InlineMathOverlaps(token, from, to)) return true;
+        return false;
+    }
     internal static bool IsOnlySpaceBeforePipeAfterOddBackslash(string text, int cellEnd, int relative, int innerEnd) {
         if (text == null || relative != innerEnd || relative - 1 != cellEnd || innerEnd < 0 || innerEnd >= text.Length) return false;
         if (text[innerEnd] != '|') return false;
@@ -1564,7 +1577,7 @@ internal static partial class MarkdownLivePreview {
         internal bool FrontMatter, FrontMatterFence;
         internal int FrontGen;
         internal bool HtmlTagLine, HtmlInPre;
-        internal int SummaryStart = -1;
+        internal int SummaryStart = -1, FrameOpen, FrameBody, FrameClose = -1, FrameEnd;
         internal DetailsFold.Block Details;
         internal int HtmlAlign, HtmlQuote, HtmlDetailDepth, HtmlBarMask, HtmlBarCount, HtmlListKind;
         internal long HtmlListNumber;
@@ -1596,6 +1609,11 @@ internal static partial class MarkdownLivePreview {
         internal readonly List<Replacement> Replacements = new List<Replacement>();
         internal void Hide(int start, int length) {
             if (length > 0) Replacements.Add(new Replacement { Start=start, Length=length, Kind=ReplacementKind.Hidden });
+        }
+        internal void HideFrameClose(int start, int length) {
+            FrameClose = start;
+            FrameEnd = start + length;
+            Hide(start, length);
         }
         internal void HidePad(int start, int length, double padEm) {
             if (length > 0) Replacements.Add(new Replacement { Start=start, Length=length, Kind=ReplacementKind.Hidden, PadEm=padEm });
@@ -1959,6 +1977,7 @@ internal static partial class MarkdownLivePreview {
                 return stream.Length > 64L * 1024 * 1024 ? null : DecodeImage(stream, 1400, PixelBudget);
         }
         static BitmapSource DownloadImage(Uri uri, DownloadGate gate) {
+            UpdateChecker.AllowTls12();
             var request = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(uri);
             request.Timeout = 30000;
             request.ReadWriteTimeout = 30000;
@@ -4516,7 +4535,7 @@ internal static partial class MarkdownLivePreview {
             internal List<HtmlTableVisibleMap> Maps;
             internal DocumentLine TableStart;
             internal int TableColumns;
-            internal bool HasProtected, OutOfOrder;
+            internal bool HasProtected, OutOfOrder, Incomplete;
             internal int LongLineCopied;
             internal int EndOffset = -1;
             internal static void AppendText(string value, int from, int size, int offset, StringBuilder text, Offsets starts, Offsets ends, Protection prot) {
@@ -4574,23 +4593,36 @@ internal static partial class MarkdownLivePreview {
                 return order;
             }
         }
-        internal VisibleProjection VisibleProjectionNow() {
-            VisibleProjectionKey key = ProjectionKey();
-            if (visibleProjection != null && visibleKey.SameAs(key)) return visibleProjection;
+        bool ProjectionReferencesPending { get { return referenceLookupSeen && CurrentReferenceDestinations() == null; } }
+        VisibleProjectionBuilder BuildProjection(DocumentLine line, int endOffset) {
             var builder = new VisibleProjectionBuilder();
-            DocumentLine line = Document.GetLineByNumber(1);
-            while (line != null) AppendProjectionSlice(builder, ref line);
-            return StoreVisibleProjection(key, FinishVisibleProjection(builder, System.Threading.CancellationToken.None));
+            if (!AppendProjectionLines(builder, line, endOffset)) return null;
+            if (!ProjectionReferencesPending) return builder;
+            Dictionary<string,FootnoteEntry> map = CurrentFootnotes();
+            if (map == null) return null;
+            int generation = referenceIdsGeneration;
+            PublishReferenceDestinations(ReferenceDestinations(map), Document.Version);
+            if (generation == referenceIdsGeneration) return builder;
+            builder = new VisibleProjectionBuilder();
+            return AppendProjectionLines(builder, line, endOffset) ? builder : null;
+        }
+        internal VisibleProjection VisibleProjectionNow() {
+            if (visibleProjection != null && visibleKey.SameAs(ProjectionKey())) return visibleProjection;
+            VisibleProjectionBuilder builder = BuildProjection(Document.GetLineByNumber(1), int.MaxValue);
+            if (builder == null) return null;
+            return StoreVisibleProjection(ProjectionKey(), FinishVisibleProjection(builder, System.Threading.CancellationToken.None));
         }
         internal VisibleProjection VisibleProjectionRange(int start, int end) {
             var builder = new VisibleProjectionBuilder();
             int first = start;
             if (start < end) {
                 DocumentLine line = Document.GetLineByOffset(start);
+                if (!ResolveThrough(line.LineNumber, CommandBlockScanLimit)) return null;
                 BlockState before = blocks.Before(line.LineNumber);
                 if (before.HtmlTable > 0 && before.HtmlTableStart != null) line = before.HtmlTableStart;
                 first = line.Offset;
-                while (line != null) AppendProjectionSlice(builder, ref line, end);
+                builder = BuildProjection(line, end);
+                if (builder == null) return null;
             }
             var projection = FinishVisibleProjection(builder, System.Threading.CancellationToken.None);
             projection.SourceStartOffset = first;
@@ -4612,13 +4644,30 @@ internal static partial class MarkdownLivePreview {
                 token.ThrowIfCancellationRequested();
                 if (disposed || !key.SameAs(ProjectionKey())) throw new OperationCanceledException();
                 AppendProjectionSlice(builder, ref line);
+                if (ProjectionReferencesPending) {
+                    ITextSource snapshot = Document.CreateSnapshot();
+                    var map = await System.Threading.Tasks.Task.Run(delegate { return ScanFootnotes(snapshot); }, token);
+                    token.ThrowIfCancellationRequested();
+                    if (disposed || !key.SameAs(ProjectionKey())) throw new OperationCanceledException();
+                    footnotes = map; footnotesVersion = Document.Version;
+                    PublishReferenceDestinations(ReferenceDestinations(map), Document.Version);
+                    if (!key.SameAs(ProjectionKey())) throw new OperationCanceledException();
+                }
             }
             var projection = await System.Threading.Tasks.Task.Run(delegate { return FinishVisibleProjection(builder, token); }, token);
             token.ThrowIfCancellationRequested();
             if (disposed || !key.SameAs(ProjectionKey())) throw new OperationCanceledException();
             return StoreVisibleProjection(key, projection);
         }
+        bool AppendProjectionLines(VisibleProjectionBuilder builder, DocumentLine line, int endOffset) {
+            while (line != null) {
+                AppendProjectionSlice(builder, ref line, endOffset);
+                if (builder.Incomplete) return false;
+            }
+            return true;
+        }
         void AppendProjectionSlice(VisibleProjectionBuilder builder, ref DocumentLine line, int endOffset = int.MaxValue) {
+            builder.Incomplete = false;
             var text = builder.Text;
             var starts = builder.Starts;
             var ends = builder.Ends;
@@ -4631,7 +4680,8 @@ internal static partial class MarkdownLivePreview {
                     AdvanceProjectionLine(builder, ref line, line.EndOffset);
                     continue;
                 }
-                LineInfo info = ScanInfo(line);
+                LineInfo info = ReadLineInfo(line, false, CommandBlockScanLimit);
+                if (!info.StateKnown) { builder.Incomplete = true; return; }
                 DocumentLine blockOpener = HtmlTableBlockOpener(line, info);
                 HtmlTableVisibleMap htmlMap;
                 int visibleLineEnd = line.EndOffset;
@@ -4711,6 +4761,7 @@ internal static partial class MarkdownLivePreview {
         }
         internal string VisibleText(out int[] sourceOffsets) {
             VisibleProjection projection = VisibleProjectionNow();
+            if (projection == null) { sourceOffsets = new int[0]; return string.Empty; }
             sourceOffsets = projection.SourceStarts;
             return projection.Text;
         }
@@ -4855,7 +4906,17 @@ internal static partial class MarkdownLivePreview {
                 if (session != null ? session.ClassifyRow(line, session.ScanInfo(line)) != StructuralRow.Text
                     : RectangleInsertOffsetInSource(area.Document, line, line.Offset) < 0) return true;
             }
+            if (session != null && session.UserFoldCount > 0)
+                foreach (var slice in rectangle.Segments)
+                    if (session.UserFoldHost(area.Document.GetLineByOffset(slice.StartOffset)) != null) return true;
             return false;
+        }
+        internal int UserFoldCount { get { return headingSections.Count + (detailsSections == null ? 0 : detailsSections.Count); } }
+        internal DocumentLine UserFoldHost(DocumentLine line) {
+            HeadingSection heading = HeadingCovering(line);
+            if (heading != null) return heading.Host;
+            DetailsSection details = DetailsCovering(line);
+            return details == null ? null : details.Block.Summary;
         }
         internal static int RectangleInsertOffsetInSource(TextDocument document, DocumentLine line, int at) {
             return MarkdownStructuralInput.TableAtCaret(document, line.Offset) ? -1 : at;
@@ -6358,7 +6419,7 @@ internal static partial class MarkdownLivePreview {
             if (e.ClickCount >= 2 && TryMultiClick(e.ClickCount)) {
                 if (e.ClickCount == 2) {
                     BeginPress();
-                    BeginWordPressDrag(Editor.SelectionStart, Editor.SelectionStart + Editor.SelectionLength);
+                    BeginWordPressDrag(Editor.SelectionStart, Editor.SelectionStart + Editor.SelectionLength, clickPoint);
                 }
                 e.Handled = true; return;
             }
@@ -6379,7 +6440,7 @@ internal static partial class MarkdownLivePreview {
         int tableDragAnchor=-1;
         bool tableDragPointerGuard;
         DispatcherTimer dragScrollTimer;Point dragScrollPoint;
-        bool wordDrag;int wordDragAnchorStart,wordDragAnchorEnd;bool wordDragPointerGuard;
+        bool wordDrag;int wordDragAnchorStart,wordDragAnchorEnd;bool wordDragPointerGuard,wordDragHeld;Point wordDragPress;
         DispatcherTimer wordScrollTimer;Point wordScrollPoint;
         static RowLayout DrawnRow(VisualLine line) {
             foreach (VisualLineElement element in line.Elements) {
@@ -6594,16 +6655,27 @@ internal static partial class MarkdownLivePreview {
             double step=Math.Min(Math.Max(line*.5,Math.Abs(outside)*.5),line*4);
             Editor.ScrollToVerticalOffset(View.VerticalOffset+(outside<0 ? -step : step));
         }
-        internal bool BeginWordPressDrag(int start,int end) {
+        internal bool BeginWordPressDrag(int start,int end,Point press) {
             if (!Editor.TextArea.CaptureMouse()) return false;
             wordDrag=true;wordDragAnchorStart=start;wordDragAnchorEnd=end;wordDragPointerGuard=true;
+            HoldWordPress(press);
             return true;
+        }
+        void HoldWordPress(Point press) { wordDragHeld=!Options.HideMarkers;wordDragPress=press; }
+        bool WordPressHeld(Point point) {
+            if (wordDragHeld && (Math.Abs(point.X-wordDragPress.X)>SystemParameters.MinimumHorizontalDragDistance ||
+                Math.Abs(point.Y-wordDragPress.Y)>SystemParameters.MinimumVerticalDragDistance)) wordDragHeld=false;
+            return wordDragHeld;
         }
 #if PROBES
         internal void BeginWordDragForProbe(int start,int end) {
-            wordDrag=true;wordDragAnchorStart=start;wordDragAnchorEnd=end;wordDragPointerGuard=false;
+            wordDrag=true;wordDragAnchorStart=start;wordDragAnchorEnd=end;wordDragPointerGuard=wordDragHeld=false;
             Editor.TextArea.Caret.Offset=end;
             Editor.TextArea.Selection=ICSharpCode.AvalonEdit.Editing.Selection.Create(Editor.TextArea,start,end);
+        }
+        internal void BeginWordDragForProbe(int start,int end,Point press) {
+            BeginWordDragForProbe(start,end);
+            HoldWordPress(press);
         }
 #endif
         void WordCaretDrag(object sender,MouseEventArgs e) {
@@ -6614,6 +6686,7 @@ internal static partial class MarkdownLivePreview {
         internal void WordDragStep(Point point) {
             if (disposed || !wordDrag) return;
             if (Editor.Document != Document) { EndWordDrag(); return; }
+            if (WordPressHeld(point)) return;
             if (point.Y<0 || point.Y>View.ActualHeight) {
                 wordScrollPoint=point;
                 StartWordScroll();
@@ -6628,13 +6701,17 @@ internal static partial class MarkdownLivePreview {
             StopWordScroll();
             if (Editor.TextArea.IsMouseCaptured) Editor.TextArea.ReleaseMouseCapture();
         }
-        void ExtendWordDrag(Point point) {
-            int start,end;
+        bool DragWordAt(Point point,out int start,out int end) {
             if (!WordAtPoint(point,out start,out end)) {
-                if (!IsBelowDocumentEnd(point)) return;
+                if (!IsBelowDocumentEnd(point)) return false;
                 start=end=Document.TextLength;
             }
             if (start>end) { int swap=start;start=end;end=swap; }
+            return true;
+        }
+        void ExtendWordDrag(Point point) {
+            int start,end;
+            if (!DragWordAt(point,out start,out end)) return;
             int from=Math.Min(start,wordDragAnchorStart);
             int to=Math.Max(end,wordDragAnchorEnd);
             if (from<0) from=0;
@@ -7041,8 +7118,13 @@ internal static partial class MarkdownLivePreview {
                     else if (wordRight) step=row.NextWordStop(probe);
                     else if (left) step=row.PrevStop(relative);
                     else step=row.NextStop(probe);
-                    if (step>=range.Start && step<=range.End) target=step;
-                    else if (right||wordRight) {
+                    if (step>=range.Start && step<=range.End) {
+                        target=IsPlainArrow(command) ? CrossFormula(info,wordLeft ? FormulaEndBefore(info,row,probe) : probe,step) : step;
+                        if (target!=step && target>probe && !row.HasStop(target)) {
+                            int stop=row.NextStop(target);
+                            if (stop>=0 && stop<=range.End) target=stop;
+                        }
+                    } else if (right||wordRight) {
                         if (cell+1<cellCount) target=CellEdge(info.Cells[cell+1],true);
                         else target=CellEdge(range,false);
                     } else {
@@ -7133,10 +7215,54 @@ internal static partial class MarkdownLivePreview {
                 SafeBringCaretToView(Editor.TextArea);
             } finally { tableVerticalMove=moving; }
         }
+        static bool IsPlainArrow(ICommand command) {
+            return command==EditingCommands.MoveLeftByCharacter || command==EditingCommands.MoveRightByCharacter ||
+                command==EditingCommands.MoveLeftByWord || command==EditingCommands.MoveRightByWord;
+        }
+        int CrossFormula(LineInfo info,int from,int target) {
+            if (!Options.HideMarkers || IsReadOnlySurface || target==from) return target;
+            bool back=target<from;
+            int inside=-1;
+            foreach (Replacement item in info.Replacements) {
+                if (item.Kind!=ReplacementKind.Math || item.Level!=0) continue;
+                int end=item.Start+item.Length, far=back ? item.Start : end;
+                if (from==(back ? end : item.Start)) return far;
+                if (target>item.Start && target<end) inside=far;
+            }
+            return inside<0 ? target : inside;
+        }
+        static int FormulaEndBefore(LineInfo info,TableRowElement row,int from) {
+            int near=row.PrevStop(from);
+            foreach (Replacement item in info.Replacements) {
+                if (item.Kind!=ReplacementKind.Math || item.Level!=0) continue;
+                int end=item.Start+item.Length;
+                if (end<=from && near>=item.Start && near<end) return end;
+            }
+            return from;
+        }
+        bool StepAcrossFormula(ICommand command) {
+            if (!Options.HideMarkers || !IsPlainArrow(command) || Editor.TextArea.Selection is ICSharpCode.AvalonEdit.Editing.RectangleSelection) return false;
+            var caret=Editor.TextArea.Caret;
+            if (caret.Line<1 || caret.Line>Document.LineCount) return false;
+            DocumentLine line=Document.GetLineByNumber(caret.Line);
+            LineInfo info=Info(line);
+            if (!info.MathInline || Raw(line)) return false;
+            bool back=command==EditingCommands.MoveLeftByCharacter || command==EditingCommands.MoveLeftByWord;
+            bool word=command==EditingCommands.MoveLeftByWord || command==EditingCommands.MoveRightByWord;
+            int step;
+            try { step=word ? WordStepOffset(back,line) : WallStepOffset(back,line); }
+            catch (ArgumentOutOfRangeException) { return false; }
+            catch (InvalidOperationException) { return false; }
+            if (step<0) return false;
+            int target=line.Offset+CrossFormula(info,caret.Offset-line.Offset,step-line.Offset);
+            if (target==step) return false;
+            ExtendOrMoveTable(caret,target,command);
+            return true;
+        }
         void HiddenRunLeft(object sender,ExecutedRoutedEventArgs e) {
             if (disposed || e.Handled || e.Parameter!=null) return;
             if (Options.Busy || Editor.Document!=Document) return;
-            if (CollapseSelectionOnPlainArrow(e.Command)) { e.Handled=true;return; }
+            if (CollapseSelectionOnPlainArrow(e.Command) || StepAcrossFormula(e.Command)) { e.Handled=true;return; }
             bool charLeft=e.Command==EditingCommands.MoveLeftByCharacter || e.Command==EditingCommands.SelectLeftByCharacter;
             bool wordLeft=e.Command==EditingCommands.MoveLeftByWord || e.Command==EditingCommands.SelectLeftByWord;
             if (!charLeft && !wordLeft) return;
@@ -7186,6 +7312,7 @@ internal static partial class MarkdownLivePreview {
                 dead=true;
                 column=stop;
             }
+            if (!extend && target>=0) target=line.Offset+CrossFormula(info,relative,target-line.Offset);
             if (!dead || target<0 || target>=caret.Offset) return;
             ICSharpCode.AvalonEdit.TextViewPosition before=caret.Position;
             bool emptySelection=area.Selection.IsEmpty;
@@ -7517,10 +7644,11 @@ internal static partial class MarkdownLivePreview {
             return SnapEscapedPipeOffset(line,Info(line),offset);
         }
         static int SnapEscapedPipeOffset(DocumentLine line,LineInfo info,int offset) {
-            if (info.Code) return offset;
+            if (info.Code || IsMathRow(info)) return offset;
             int relative=offset-line.Offset;
             int snapped=ClampEscapedPipe(info.Text,relative);
-            if (snapped==relative || ((!info.Table || info.Delimiter) && IsInCodeSpan(info.Text,relative))) return offset;
+            if (snapped==relative || ((!info.Table || info.Delimiter) &&
+                (IsInCodeSpan(info.Text,relative) || IsInInlineMath(info.Text,relative-1,relative+1)))) return offset;
             return line.Offset+snapped;
         }
         void MoveCaretAndSelection(int offset,int anchor,int activeEnd,TablePositionOrigin origin) {
@@ -7879,8 +8007,8 @@ internal static partial class MarkdownLivePreview {
             return caret;
         }
         string NormalizeInputNewline(string value) {
-            if (value=="\n"||value=="\r"||value=="\r\n") return DocumentNewline();
-            return value;
+            value=value.Replace("\r\n","\n").Replace('\r','\n');
+            return value=="\n" ? DocumentNewline() : value;
         }
         string DocumentNewline() {
             return SourceEditor.FirstDocumentDelimiter(Document) ?? SelectedNewline();
@@ -8112,7 +8240,7 @@ internal static partial class MarkdownLivePreview {
                     return GuardOutcome.Refused;
                 }
             }
-            GuardOutcome applied = ApplyDeleteResult(normalizedResult, true);
+            GuardOutcome applied = ApplyDeleteResult(normalizedResult);
             if (applied == GuardOutcome.Applied && insert != null) FinalizeTypedReplacement(insert, Editor.CaretOffset);
             return applied;
         }
@@ -8187,10 +8315,10 @@ internal static partial class MarkdownLivePreview {
             }
             return normalized;
         }
-        GuardOutcome ApplyDeleteResult(CommandResult result, bool validated = false) {
+        GuardOutcome ApplyDeleteResult(CommandResult result) {
             bool changed;
             CommandResult final = NormalizeDeleteResult(result, out changed);
-            if (final == null || ((!validated || changed) && StructureGate(final))) return GuardOutcome.Refused;
+            if (final == null || (changed && StructureGate(final))) return GuardOutcome.Refused;
             Editor.EndTypingRun();
             Document.BeginUpdate();
             try {
@@ -8288,7 +8416,9 @@ internal static partial class MarkdownLivePreview {
         }
         GuardOutcome GuardSelectionEdit(int start, int length, string text, EditOrigin origin, bool dryRun, bool deferredIme) {
             if (origin == EditOrigin.Typing && string.IsNullOrEmpty(text)) return GuardOutcome.PassThrough;
-            int end = start + length;
+            int from = start, to = start + length;
+            int end = to;
+            AlignEditRange(ref start, ref end);
             bool deleting = origin == EditOrigin.Backspace || origin == EditOrigin.Delete ||
                 origin == EditOrigin.WordBackspace || origin == EditOrigin.WordDelete ||
                 origin == EditOrigin.Cut || origin == EditOrigin.ImeStartComposition;
@@ -8299,7 +8429,7 @@ internal static partial class MarkdownLivePreview {
                 SetEditSelection(start, start, originalCaret);
                 if (deleting) return GuardOutcome.Applied;
                 GuardOutcome collapsed = GuardCaretEdit(Editor.CaretOffset, text, origin);
-                if (collapsed == GuardOutcome.Refused) RestoreRefusedSelection(start, end, originalCaret);
+                if (collapsed == GuardOutcome.Refused) RestoreRefusedSelection(from, to, originalCaret);
                 return collapsed;
             }
             if (plan.Refusal != SelectionRefusal.None && ((!deleting && !deferredIme) || plan.Refusal != SelectionRefusal.Fence)) {
@@ -8308,12 +8438,12 @@ internal static partial class MarkdownLivePreview {
             }
             if (dryRun) return GuardSelectionEditInRange(start, plan.End - start, text, origin, plan,
                 new ICSharpCode.AvalonEdit.Editing.SelectionSegment(start, plan.End), false);
-            if (plan.End != end) SetEditSelection(start, plan.End, originalCaret);
+            if (start != from || plan.End != to) SetEditSelection(start, plan.End, originalCaret);
             GuardOutcome outcome = GuardSelectionEditInRange(start, plan.End - start, text, origin, plan, null, deferredIme);
-            if (outcome == GuardOutcome.Refused) RestoreRefusedSelection(start, end, originalCaret);
+            if (outcome == GuardOutcome.Refused) RestoreRefusedSelection(from, to, originalCaret);
             return outcome;
         }
-        void RestoreRefusedSelection(int start, int end, int caret) {
+        internal void RestoreRefusedSelection(int start, int end, int caret) {
             if (disposed || Editor.Document != Document || end > Document.TextLength) return;
             int currentStart, currentLength;
             ReadCurrentEditRange(out currentStart, out currentLength);
@@ -8339,15 +8469,10 @@ internal static partial class MarkdownLivePreview {
                     }
                     string insert = isDelete ? string.Empty : text;
                     if (isPaste && insert == null) {
-                        if (HostPaste != null && !hostPasting) {
-                            hostPasting = true;
-                            try { HostPaste(); }
-                            finally { hostPasting = false; }
-                            return GuardOutcome.Applied;
-                        }
+                        if (PasteThroughHost()) return GuardOutcome.Applied;
                         if (!ClipboardRetry.TryGetText(out insert) || insert == null) return GuardOutcome.Refused;
                     }
-                    if (!string.IsNullOrEmpty(insert)) insert = NormalizeInputNewline(insert.Replace("\r\n", "\n").Replace('\r', '\n'));
+                    if (!string.IsNullOrEmpty(insert)) insert = NormalizeInputNewline(insert);
                     CommandResult replacement = boundary.Build(insert ?? string.Empty);
                     if (replacement == null) {
                         if (isTyping) Editor.EndTypingRun();
@@ -8405,18 +8530,13 @@ internal static partial class MarkdownLivePreview {
                     GuardOutcome clearCells = ClearTableSelectionCells(isCut, preview);
                     if (clearCells != GuardOutcome.PassThrough) return clearCells;
                 } else if (isPaste) {
-                    if (text == null && HostPaste != null && !hostPasting) {
-                        hostPasting = true;
-                        try { HostPaste(); }
-                        finally { hostPasting = false; }
-                        return GuardOutcome.Applied;
-                    }
+                    if (text == null && PasteThroughHost()) return GuardOutcome.Applied;
                     int mStart, mEnd; string mSelected;
                     if (MultiCellSelection(out mStart, out mEnd, out mSelected, false)) {
                         string insert = text;
                         if (insert == null && !ClipboardRetry.TryGetText(out insert)) insert = null;
                         if (insert != null) {
-                            insert = NormalizeInputNewline(insert.Replace("\r\n", "\n").Replace('\r', '\n'));
+                            insert = NormalizeInputNewline(insert);
                             int result = ReplaceMultiCell(insert, false, true);
                             if (result == -1 && !string.IsNullOrEmpty(insert)) result = InsertCellTextAtSelection(insert, mStart, mEnd, true);
                             return result == CellEditRefused ? GuardOutcome.Refused : GuardOutcome.Applied;
@@ -8427,7 +8547,7 @@ internal static partial class MarkdownLivePreview {
                         string blockInsert = text;
                         if (blockInsert == null && !ClipboardRetry.TryGetText(out blockInsert)) blockInsert = null;
                         if (blockInsert != null) {
-                            blockInsert = NormalizeInputNewline(blockInsert.Replace("\r\n", "\n").Replace('\r', '\n'));
+                            blockInsert = NormalizeInputNewline(blockInsert);
                             int result = ReplaceMultiCellBlock(blockInsert, blockStart, blockEnd, true);
                             if (result == -1 && !string.IsNullOrEmpty(blockInsert)) result = InsertTypedAtBlockEdge(blockInsert, blockStart, true);
                             return result == CellEditRefused ? GuardOutcome.Refused : GuardOutcome.Applied;
@@ -8451,11 +8571,11 @@ internal static partial class MarkdownLivePreview {
                 var placement = PlanBlockPlacement(Document, this, start, length, text, LineNewline(Document.GetLineByOffset(start)), false, false, false);
                 if (placement != null) {
                     if (placement.Edits.Count == 0) { NotifyStructureRefusal(); return GuardOutcome.Refused; }
-                    return ApplyDeleteResult(placement, true);
+                    return ApplyDeleteResult(placement);
                 }
             }
             if (isTyping && wholeTables && !isNewline) {
-                string insert = text.IndexOfAny(new[] { '\r', '\n' }) >= 0 ? NormalizeInputNewline(text.Replace("\r\n", "\n").Replace('\r', '\n')) : text;
+                string insert = NormalizeInputNewline(text);
                 CommandResult replaced = PlanWholeTableRemoval(start, start + length, insert);
                 if (replaced != null) {
                     GuardOutcome applied = ApplyBoundaryTableSelection(replaced, false, preview != null);
@@ -8518,12 +8638,7 @@ internal static partial class MarkdownLivePreview {
                     return GuardedSelectionPassThrough(passText);
                 }
                 if (isPaste) {
-                    if (text == null && HostPaste != null && !hostPasting) {
-                        hostPasting = true;
-                        try { HostPaste(); }
-                        finally { hostPasting = false; }
-                        return GuardOutcome.Applied;
-                    }
+                    if (text == null && PasteThroughHost()) return GuardOutcome.Applied;
                     if (Options.HideMarkers) {
                         if (text != null && (text.IndexOf('\n') >= 0 || text.IndexOf('\r') >= 0)) {
                             bool refused;
@@ -8573,6 +8688,7 @@ internal static partial class MarkdownLivePreview {
         GuardOutcome GuardCaretEdit(int offset, string text, EditOrigin origin) {
             if (origin == EditOrigin.Typing) {
                 if (string.IsNullOrEmpty(text)) return GuardOutcome.PassThrough;
+                if (BelowDrawnBlock(offset)) return GuardOutcome.PassThrough;
                 bool isNewline = IsSingleInputNewline(text);
                 DocumentLine line = Document.GetLineByOffset(offset);
                 LineInfo info = Info(line);
@@ -8611,12 +8727,7 @@ internal static partial class MarkdownLivePreview {
                 return GuardOutcome.PassThrough;
             }
             if (origin == EditOrigin.Paste) {
-                if (text == null && HostPaste != null && !hostPasting) {
-                    hostPasting = true;
-                    try { HostPaste(); }
-                    finally { hostPasting = false; }
-                    return GuardOutcome.Applied;
-                }
+                if (text == null && PasteThroughHost()) return GuardOutcome.Applied;
                 DocumentLine pasteLine = Document.GetLineByOffset(offset);
                 LineInfo pasteInfo = Info(pasteLine);
                 if (pasteInfo.Table && pasteInfo.Delimiter) return GuardOutcome.Refused;
@@ -8635,6 +8746,13 @@ internal static partial class MarkdownLivePreview {
             bool basic = Options.HideMarkers;
             DocumentLine row = Document.GetLineByOffset(offset);
             LineInfo rowInfo = Info(row);
+            if (basic && rowInfo.FrameClose > rowInfo.FrameBody && !ShowsSourceRow(row, rowInfo)) {
+                int close = row.Offset + rowInfo.FrameClose, end = row.Offset + rowInfo.FrameEnd;
+                if (backKey ? offset > close && offset <= end : offset >= close && offset < end) {
+                    offset = backKey ? close : end;
+                    MoveTypingCaret(offset);
+                }
+            }
             DocumentLine neighbor = backKey ? row.PreviousLine : row.NextLine;
             if (offset == (backKey ? row.Offset : row.EndOffset) && ExpandFoldAtJoin(row, neighbor, backKey, word))
                 return GuardOutcome.Applied;
@@ -8643,7 +8761,7 @@ internal static partial class MarkdownLivePreview {
                 CommandResult structural = PlanCaretStructureDelete(offset, row, rowInfo, back, basic);
                 if (structural != null) {
                     if (structural.Edits.Count > 0) {
-                        return ApplyDeleteResult(structural);
+                        return ApplyCaretDelete(structural);
                     } else Editor.Select(structural.SelectionStart, structural.SelectionLength);
                     return GuardOutcome.Applied;
                 }
@@ -8659,41 +8777,47 @@ internal static partial class MarkdownLivePreview {
                 if (neighbor == null) return relative == point ? GuardOutcome.PassThrough : GuardOutcome.Applied;
                 return GuardLineJoinDelete(row, rowInfo, neighbor, backKey, word);
             }
-            GuardOutcome pipeDelete = TablePipeDelete(backKey, word);
-            if (pipeDelete != GuardOutcome.PassThrough) return pipeDelete;
+            GuardOutcome outcome = TablePipeDelete(backKey, word);
+            if (outcome != GuardOutcome.PassThrough) return outcome;
             if (basic) {
-                GuardOutcome fenceDel = TryHiddenFenceDelete(row, rowInfo, null, backKey, offset);
-                if (fenceDel != GuardOutcome.PassThrough) return fenceDel;
+                outcome = TryHiddenFenceDelete(row, rowInfo, null, backKey, offset);
+                if (outcome != GuardOutcome.PassThrough) return outcome;
             }
-            if (word && WordDeleteKeepsPair(wordBack)) return GuardOutcome.Applied;
-            if (!Options.HideMarkers) {
+            if (word) {
+                outcome = WordDeleteKeepsPair(row, rowInfo, offset, wordBack);
+                if (outcome != GuardOutcome.PassThrough) return outcome;
+            }
+            if (!basic) {
                 if (word) {
                     bool clipped;
                     try { WordStepOffset(backKey, row, true, out clipped); }
                     catch (Exception) { return GuardOutcome.Refused; }
                     if (clipped && ExpandFoldAtJoin(row, neighbor, backKey, true)) return GuardOutcome.Applied;
                 }
-                if (word && LiveWordEmptyPairDelete(wordBack)) return GuardOutcome.Applied;
-                if (Editor.SelectionLength == 0 && LiveTableCellDelete(back, wordBack, wordForward)) return GuardOutcome.Applied;
-                if (PassThroughDeleteChangesStructure(row, offset, backKey, word)) return GuardOutcome.Refused;
-                return GuardOutcome.PassThrough;
+                outcome = LiveCaretDelete(row, rowInfo, offset, backKey, word);
+                if (outcome != GuardOutcome.PassThrough) return outcome;
+                return PassThroughDeleteChangesStructure(row, offset, backKey, word) ? GuardOutcome.Refused : GuardOutcome.PassThrough;
             }
-            if (!backKey && HiddenEscapeForwardDelete(wordForward)) return GuardOutcome.Applied;
+            if (!backKey) {
+                outcome = HiddenEscapeForwardDelete(row, rowInfo, offset, wordForward);
+                if (outcome != GuardOutcome.PassThrough) return outcome;
+            }
             if (word) {
                 bool clipped;
                 int step;
-                try { step = WordStepOffset(backKey, row, true, out clipped); }
+                try { step = TableFormulaStep(row, rowInfo, offset, WordStepOffset(backKey, row, true, out clipped)); }
                 catch (Exception) { return GuardOutcome.Refused; }
-                bool refused;
-                if (WordMarkerDelete(row, rowInfo, offset, step, out refused)) return refused ? GuardOutcome.Refused : GuardOutcome.Applied;
+                outcome = WordMarkerDelete(row, rowInfo, offset, step);
+                if (outcome != GuardOutcome.PassThrough) return outcome;
                 if (!clipped) return GuardedPassThrough(Math.Min(step, offset), Math.Abs(step - offset), string.Empty);
                 if (step == offset) return GuardOutcome.Refused;
                 int start = Math.Min(step, offset);
-                return RemoveRangeKeepingCaret(start, Math.Abs(step - offset), start);
+                return ApplyCaretDelete(start, Math.Abs(step - offset), string.Empty, start);
             }
-            if (HiddenTextDelete(back, row, rowInfo, relative, point, spans, adjacent, hasMarkers) || HiddenUnitDelete(back)) return GuardOutcome.Applied;
-            if (PassThroughDeleteChangesStructure(row, offset, backKey, false)) return GuardOutcome.Refused;
-            return GuardOutcome.PassThrough;
+            outcome = HiddenTextDelete(back, row, rowInfo, relative, point, spans, adjacent, hasMarkers);
+            if (outcome == GuardOutcome.PassThrough) outcome = HiddenUnitDelete(row, rowInfo, offset, back);
+            if (outcome != GuardOutcome.PassThrough) return outcome;
+            return PassThroughDeleteChangesStructure(row, offset, backKey, false) ? GuardOutcome.Refused : GuardOutcome.PassThrough;
         }
         GuardOutcome GuardTablePipeTyping(int start, int length, string text) {
             if (string.IsNullOrEmpty(text)) return GuardOutcome.PassThrough;
@@ -9000,13 +9124,14 @@ internal static partial class MarkdownLivePreview {
             if (RectangleSelectionHelper.HasMultipleRows(rectangle)) return RefusesRectangleEdit() ? GuardOutcome.Refused : GuardOutcome.PassThrough;
             RectangleSelectionHelper.LinearizeSingleRow(Editor.TextArea);
             if (length > 0) {
-                int end = start + length;
+                int from = start, to = start + length, end = to;
+                AlignEditRange(ref start, ref end);
                 ProtectedRange plan = PlanProtectedRange(start, end, false, true);
                 if (plan.Refusal != SelectionRefusal.None) return GuardOutcome.Refused;
                 int safeEnd = plan.End;
                 if (!plan.WholeTables) boundary = MarkdownTableCommands.PlanBoundarySelection(Document, start, safeEnd - start, EditableTableCellCount);
                 if (boundary != null) return boundary.Refused ? GuardOutcome.Refused : GuardOutcome.PassThrough;
-                if (safeEnd != end) SetEditSelection(start, safeEnd, Editor.CaretOffset);
+                if (start != from || safeEnd != to) SetEditSelection(start, safeEnd, Editor.CaretOffset);
             }
             PrepareHiddenPasteSelection();
             return GuardOutcome.PassThrough;
@@ -9055,10 +9180,13 @@ internal static partial class MarkdownLivePreview {
             }
             return outcome == GuardOutcome.PassThrough ? GuardOutcome.Applied : outcome;
         }
-        GuardOutcome GuardEmptyCellDelete(DocumentLine line, LineInfo info, int from, int to, bool cut = false, bool dryRun = false) {
+        GuardOutcome ApplyCellDelete(CommandResult plan, bool atCaret, bool cut, bool dryRun) {
+            return atCaret ? ApplyCaretDelete(plan.Edits, plan.SelectionStart) : ApplyBoundaryTableSelection(plan, cut, dryRun);
+        }
+        GuardOutcome GuardEmptyCellDelete(DocumentLine line, LineInfo info, int from, int to, bool atCaret, bool cut, bool dryRun) {
             if (!info.Table || info.Delimiter) return GuardOutcome.PassThrough;
             CommandResult edit = MarkdownTableCommands.EmptyCellDelete(line.Offset, info.Text, info.Cells, from, to);
-            return edit == null ? GuardOutcome.PassThrough : ApplyBoundaryTableSelection(edit, cut, dryRun);
+            return edit == null ? GuardOutcome.PassThrough : ApplyCellDelete(edit, atCaret, cut, dryRun);
         }
         GuardOutcome TableCellSelectionPipeGuard(bool cut, ISegment preview) {
             if (disposed || Editor.Document != Document || Editor.TextArea.Selection.IsEmpty) return GuardOutcome.PassThrough;
@@ -9120,7 +9248,7 @@ internal static partial class MarkdownLivePreview {
             string text = info.Text;
             int caret = 0;
             string insert = MarkdownTableCommands.EnsureCellReplacementPipeParity(text, relStart, relEnd, string.Empty, ref caret);
-            if (insert.Length == 0) return GuardEmptyCellDelete(line, info, relStart, relEnd, cut, dryRun);
+            if (insert.Length == 0) return GuardEmptyCellDelete(line, info, relStart, relEnd, caretBack.HasValue, cut, dryRun);
             int pipe = relEnd;
             while (text[pipe] == '\\') pipe++;
             int runStart = pipe;
@@ -9130,7 +9258,7 @@ internal static partial class MarkdownLivePreview {
             bool trimCopy = false;
             if (pipe - runStart == 1 && relEnd == pipe) {
                 relEnd--;
-                if (relEnd == relStart) return ApplyBoundaryTableSelection(new CommandResult { SelectionStart = line.Offset + relStart }, false, dryRun);
+                if (relEnd == relStart) return ApplyCellDelete(new CommandResult { SelectionStart = line.Offset + relStart }, caretBack.HasValue, false, dryRun);
                 trimCopy = cut;
                 insert = string.Empty;
             } else if (!inCode && caretBack.HasValue && relEnd == relStart + 1 && text[relStart] == '\\' && pipe - runStart >= 2) {
@@ -9143,32 +9271,27 @@ internal static partial class MarkdownLivePreview {
                 insert = string.Empty;
             } else if (inCode) return GuardOutcome.Refused;
             if (insert.Length == 0) {
-                GuardOutcome empty = GuardEmptyCellDelete(line, info, relStart, relEnd, cut, dryRun);
+                GuardOutcome empty = GuardEmptyCellDelete(line, info, relStart, relEnd, caretBack.HasValue, cut, dryRun);
                 if (empty != GuardOutcome.PassThrough) return empty;
             }
             var plan = new CommandResult { SelectionStart = line.Offset + relStart + insert.Length };
             plan.Add(line.Offset + relStart, relEnd - relStart, insert);
             int originalCaret = Editor.CaretOffset;
             if (trimCopy) SetEditSelection(line.Offset + relStart, line.Offset + relEnd, originalCaret);
-            GuardOutcome outcome = ApplyBoundaryTableSelection(plan, cut, dryRun);
+            GuardOutcome outcome = ApplyCellDelete(plan, caretBack.HasValue, cut, dryRun);
             if (dryRun) return outcome;
             if (trimCopy && outcome == GuardOutcome.Refused) SetEditSelection(line.Offset + relStart, line.Offset + relEnd + 1, originalCaret);
             if (outcome == GuardOutcome.Applied) SafeBringCaretToView(Editor.TextArea);
             return outcome;
         }
-        bool HiddenEscapeForwardDelete(bool word) {
-            if (!Options.HideMarkers || Options.ReadOnly || Editor.IsReadOnly || Editor.Document != Document || !Editor.TextArea.Selection.IsEmpty) return false;
-            int offset = Editor.CaretOffset;
-            if (offset < 0 || offset > Document.TextLength) return false;
-            DocumentLine line = Document.GetLineByOffset(offset);
-            LineInfo info = Info(line);
-            if (info == null || info.Code || info.Delimiter || info.SetextUnderline > 0 || info.HtmlTagLine) return false;
-            if (info.Text == null || info.Text.Length != line.Length) return false;
+        GuardOutcome HiddenEscapeForwardDelete(DocumentLine line, LineInfo info, int offset, bool word) {
+            if (info.Code || info.Delimiter || info.SetextUnderline > 0 || info.HtmlTagLine ||
+                info.Text == null || info.Text.Length != line.Length) return GuardOutcome.PassThrough;
             int relative = offset - line.Offset;
             int step;
             try { step = word ? WordStepOffset(false, line) : WallStepOffset(false, line); }
-            catch (Exception) { return false; }
-            if (step <= offset || step > line.EndOffset) return false;
+            catch (Exception) { return GuardOutcome.PassThrough; }
+            if (step <= offset || step > line.EndOffset) return GuardOutcome.PassThrough;
             int stopRel = step - line.Offset;
             int cut = -1;
             foreach (Replacement marker in info.Replacements) {
@@ -9177,58 +9300,56 @@ internal static partial class MarkdownLivePreview {
                 if (info.Text[marker.Start] != '\\') continue;
                 if (cut < 0 || marker.Start < cut) cut = marker.Start;
             }
-            if (cut <= relative || cut >= stopRel) return false;
+            if (cut <= relative || cut >= stopRel) return GuardOutcome.PassThrough;
             foreach (Replacement marker in info.Replacements) {
-                if (marker.Length > 0 && marker.Start < cut && marker.Start + marker.Length > relative) return false;
+                if (marker.Length > 0 && marker.Start < cut && marker.Start + marker.Length > relative) return GuardOutcome.PassThrough;
             }
             string kept = string.Empty;
             if (info.Table) {
                 int keptCaret = 0;
                 kept = MarkdownTableCommands.EnsureCellReplacementPipeParity(info.Text, relative, cut, kept, ref keptCaret);
-                if (kept.Length != 0 && MarkdownTableCommands.CellParityChangesCode(info.Text, cut)) return true;
+                if (kept.Length != 0 && MarkdownTableCommands.CellParityChangesCode(info.Text, cut)) return GuardOutcome.Refused;
             }
-            if (StructureGate(offset, (line.Offset + cut) - offset, kept)) return true;
-            using (Document.RunUpdate()) {
-                Document.Replace(offset, (line.Offset + cut) - offset, kept);
-                Editor.TextArea.Caret.Offset = offset;
-            }
-            SafeBringCaretToView(Editor.TextArea);
-            return true;
+            return ApplyCaretDelete(offset, (line.Offset + cut) - offset, kept, offset);
         }
-        static bool LiveTableProtectedSpan(MarkdownInlineSpans.Span span) {
+        static bool LivePairSpan(MarkdownInlineSpans.Span span) {
             return (span.Kind==MarkdownInlineSpans.SpanKind.Emphasis || span.Kind==MarkdownInlineSpans.SpanKind.Code) &&
                 span.OpenLen>0 && span.CloseLen>0;
         }
-        bool LiveTableCellDelete(bool back,bool wordBack,bool wordForward) {
-            if (disposed || Options.HideMarkers || Editor.Document != Document || !Editor.TextArea.Selection.IsEmpty) return false;
-            int offset=Editor.CaretOffset;
-            if (offset<0 || offset>Document.TextLength) return false;
-            DocumentLine line=Document.GetLineByOffset(offset);
-            LineInfo info=Info(line);
-            if (info==null || info.Code || info.Delimiter || info.SetextUnderline>0 || !info.Table || info.Cells==null || info.Cells.Count==0) return false;
-            if (info.Text==null || info.Text.Length!=line.Length) return false;
-            bool word=wordBack || wordForward;
+        static bool TouchesLivePair(List<MarkdownInlineSpans.Span> spans,int start,int end) {
+            return spans.Exists(delegate(MarkdownInlineSpans.Span span) {
+                return LivePairSpan(span) && ((start<span.OpenStart+span.OpenLen && end>span.OpenStart) ||
+                    (start<span.CloseStart+span.CloseLen && end>span.CloseStart));
+            });
+        }
+        GuardOutcome LiveCaretDelete(DocumentLine line,LineInfo info,int offset,bool back,bool word) {
+            if (info.Code || info.Delimiter || info.Text==null || info.Text.Length!=line.Length || (info.Styles.Count==0 && !info.Table))
+                return GuardOutcome.PassThrough;
             int step;
-            try { step=word ? WordStepOffset(wordBack,line) : WallStepOffset(back,line); }
-            catch (Exception) { return false; }
-            if (step<0 || step==offset) return false;
-            int start=Math.Min(offset,step)-line.Offset, end=Math.Max(offset,step)-line.Offset;
-            if (start<0 || end<=start || end>info.Text.Length) return false;
-            List<MarkdownInlineSpans.Span> spans=LineSpans(info);
+            try { step=word ? WordStepOffset(back,line) : WallStepOffset(back,line); }
+            catch (Exception) { return GuardOutcome.PassThrough; }
+            int start=Math.Min(offset,step)-line.Offset, end=Math.Max(offset,step)-line.Offset, from, to;
+            if (step<0 || start<0 || end<=start || end>line.Length) return GuardOutcome.PassThrough;
+            bool cell=info.Table && info.SetextUnderline==0 && info.Cells!=null && info.Cells.Count>0;
             if (!word) {
-                foreach (MarkdownInlineSpans.Span span in spans) {
-                    if (!LiveTableProtectedSpan(span)) continue;
-                    if ((start<span.OpenStart+span.OpenLen && end>span.OpenStart) ||
-                        (start<span.CloseStart+span.CloseLen && end>span.CloseStart))
-                        return true;
-                }
-                return false;
+                if (cell && TouchesLivePair(LineSpans(info),start,end)) return GuardOutcome.Refused;
+                return HasVisibleInRange(info,start,end) && EmptiedSpansRange(info,start,end,out from,out to,true) &&
+                    ApplyCaretDelete(line,info,from,to)==GuardOutcome.Applied ? GuardOutcome.Applied : GuardOutcome.PassThrough;
             }
+            foreach (MarkdownInlineSpans.Span span in LineSpans(info)) {
+                int inner=span.OpenStart+span.OpenLen, outer=span.CloseStart+span.CloseLen;
+                if (!LivePairSpan(span) || (start!=inner && start!=span.OpenStart) || (end!=span.CloseStart && end!=outer)) continue;
+                EmptiedSpansRange(info,span.OpenStart,outer,out from,out to);
+                return ApplyCaretDelete(line,info,from,to);
+            }
+            return cell ? LiveTableWordDelete(line,info,start,end,!back) : GuardOutcome.PassThrough;
+        }
+        GuardOutcome LiveTableWordDelete(DocumentLine line,LineInfo info,int start,int end,bool forward) {
             int cellStart=CellMarkerEdge(info,start,true);
             int cellEnd=CellMarkerEdge(info,end,false);
-            if (!InCellEdges(info,cellStart,cellEnd)) return false;
+            if (!InCellEdges(info,cellStart,cellEnd)) return GuardOutcome.PassThrough;
             int owning=OwningCellAt(info.Cells,cellStart);
-            if (owning>=0 && wordForward) {
+            if (owning>=0 && forward) {
                 Cell cellSpan=info.Cells[owning];
                 int innerStart,innerEnd;
                 CellBounds(info.Cells,owning,out innerStart,out innerEnd);
@@ -9238,39 +9359,19 @@ internal static partial class MarkdownLivePreview {
                     if (beforePipe==' ' || beforePipe=='\t') cellEnd=Math.Max(cellSpan.End,innerEnd-1);
                 }
             }
-            if (cellEnd<=cellStart) return true;
-            if (spans.Count==0) return false;
-            bool touches=false;
-            foreach (MarkdownInlineSpans.Span span in spans) {
-                if (!LiveTableProtectedSpan(span)) continue;
-                if ((cellStart<span.OpenStart+span.OpenLen && cellEnd>span.OpenStart) ||
-                    (cellStart<span.CloseStart+span.CloseLen && cellEnd>span.CloseStart)) { touches=true; break; }
-            }
-            if (!touches) return false;
+            if (cellEnd<=cellStart) return GuardOutcome.Applied;
+            List<MarkdownInlineSpans.Span> spans=LineSpans(info);
+            if (!TouchesLivePair(spans,cellStart,cellEnd)) return GuardOutcome.PassThrough;
             int caretRelative;
-            string result=MarkdownInlineSpans.Rebalance(spans,info.Text,cellStart,cellEnd,string.Empty,out caretRelative,table:true);
-            if (result==null || result==info.Text) return true;
+            string text=info.Text, result=MarkdownInlineSpans.Rebalance(spans,text,cellStart,cellEnd,string.Empty,out caretRelative,table:true);
+            if (result==null || result==text) return GuardOutcome.Applied;
             result=NormalizeEditedCell(info,owning,result,ref caretRelative);
-            string text=info.Text;
-            int head=0, headMax=Math.Min(text.Length,result.Length);
-            while (head<headMax && result[head]==text[head]) head++;
-            int tail=0, tailMax=Math.Min(text.Length,result.Length)-head;
-            while (tail<tailMax && result[result.Length-1-tail]==text[text.Length-1-tail]) tail++;
-            int replaceOffset = line.Offset + head;
-            int replaceLength = text.Length - tail - head;
-            string replaceText = result.Substring(head, result.Length - head - tail);
-            if (StructureGate(replaceOffset, replaceLength, replaceText)) return true;
-            using (Document.RunUpdate()) {
-                Document.Replace(replaceOffset, replaceLength, replaceText);
-                Editor.TextArea.Caret.Offset=Math.Max(0,Math.Min(line.Offset+caretRelative,Document.TextLength));
-            }
-            SafeBringCaretToView(Editor.TextArea);
-            return true;
+            return ApplyCaretDelete(line,MarkdownInlineSpans.PlanMinimalRepair(text,text,text.Length,result,caretRelative));
         }
         CommandResult PlanCaretStructureDelete(int offset, DocumentLine line, LineInfo info, bool back, bool basic) {
             if (info.Table && !info.Delimiter) {
-                CommandResult cell = back ? MarkdownTableCommands.BackspaceInCell(Document, offset, info.Cells)
-                    : MarkdownTableCommands.DeleteInCell(Document, offset, info.Cells);
+                CommandResult cell = back ? MarkdownTableCommands.BackspaceInCell(Document, offset, info.Cells, basic)
+                    : MarkdownTableCommands.DeleteInCell(Document, offset, info.Cells, basic);
                 if (cell != null) return cell;
             }
             if (!back) return null;
@@ -9526,7 +9627,7 @@ internal static partial class MarkdownLivePreview {
                 at = edit.Offset + edit.Length;
             }
             if (at < last.EndOffset) text.Append(document.GetText(at, last.EndOffset - at));
-            string[] rows = singleLine ? new[] { text.ToString() } : System.Text.RegularExpressions.Regex.Split(text.ToString(), "\\r\\n|\\r|\\n");
+            string[] rows = singleLine ? new[] { text.ToString() } : ModeLines.Split(text.ToString(), text.Length);
             bool keepsLast = finish.End == last.Offset && rows[rows.Length - 1].Length == last.Length;
             int nextLine = keepsLast ? last.LineNumber : last.LineNumber + 1;
             int closureLimit = lastClusterLine == 0 ? KeystrokeBlockScanLimit : Math.Min(CommandBlockScanLimit, lastClusterLine - nextLine + 1);
@@ -9605,12 +9706,14 @@ internal static partial class MarkdownLivePreview {
                     return GuardOutcome.Applied;
                 }
             }
+            if (basic && (info.FrameClose >= 0 || other.FrameClose >= 0) && info.Text.Trim().Length > 0 && other.Text.Trim().Length > 0)
+                return GuardOutcome.Refused;
             CommandResult ordered = !info.Table && !info.Delimiter
                 ? MarkdownStructuralInput.JoinOrdered(Document, edge, back, basic)
                 : null;
             if (ordered != null) {
                 if (ordered.Edits.Count == 0) return GuardOutcome.Refused;
-                return ApplyDeleteResult(ordered);
+                return ApplyCaretDelete(ordered);
             }
             int delStart = upper.EndOffset;
             int delLength = upper.DelimiterLength;
@@ -9621,7 +9724,7 @@ internal static partial class MarkdownLivePreview {
                     (at != delStart || length != delLength || replacement.Length != 0)) {
                     var plan = new CommandResult { SelectionStart = caret };
                     plan.Add(at, length, replacement);
-                    return ApplyDeleteResult(plan);
+                    return ApplyCaretDelete(plan);
                 }
             }
             if (!basic && word) {
@@ -9634,7 +9737,7 @@ internal static partial class MarkdownLivePreview {
                 }
                 return GuardedPassThrough(delStart, delLength, string.Empty);
             }
-            return RemoveRangeKeepingCaret(delStart, delLength, delStart);
+            return ApplyCaretDelete(delStart, delLength, string.Empty, delStart);
         }
         GuardOutcome GuardWholeLineCut(int offset) {
             if (Editor.Options == null || !Editor.Options.CutCopyWholeLine || Document.TextLength <= 0) return GuardOutcome.PassThrough;
@@ -9652,7 +9755,7 @@ internal static partial class MarkdownLivePreview {
                 if (length == 0) return GuardOutcome.Refused;
             }
             if (StructureGate(line.Offset, length, string.Empty) || !TryCopyForCut()) return GuardOutcome.Refused;
-            return RemoveRangeKeepingCaret(line.Offset, length, line.Offset, true);
+            return ApplyCaretDelete(line.Offset, length, string.Empty, line.Offset, true);
         }
         GuardOutcome TryHiddenFenceDelete(DocumentLine line, LineInfo info, DocumentLine neighbor, bool back, int offset) {
             LineInfo other = neighbor == null ? null : Info(neighbor);
@@ -9667,17 +9770,17 @@ internal static partial class MarkdownLivePreview {
             if (back && other.Before.Fence != '\0') {
                 int start = line.DelimiterLength > 0 ? line.Offset : neighbor.EndOffset;
                 int length = line.DelimiterLength > 0 ? line.TotalLength : line.EndOffset - neighbor.EndOffset;
-                return RemoveRangeKeepingCaret(start, length, start);
+                return ApplyCaretDelete(start, length, string.Empty, start);
             }
             if (!back && other.Before.Fence == '\0' && line.Length == 0) {
-                return RemoveRangeKeepingCaret(line.Offset, line.TotalLength, line.Offset);
+                return ApplyCaretDelete(line.Offset, line.TotalLength, string.Empty, line.Offset);
             }
             return ApplyHiddenFenceDelete(neighbor, offset);
         }
         GuardOutcome ApplyHiddenFenceDelete(DocumentLine fence, int originalCaret) {
             CommandResult plan = MarkdownCommands.DeleteFenceBlockAtLine(Document, fence, originalCaret);
             if (plan == null || plan.Edits.Count == 0) return GuardOutcome.PassThrough;
-            return ApplyDeleteResult(plan);
+            return ApplyCaretDelete(plan);
         }
         void FenceSelectionQueryRange(int start, int end, out int queryStart, out int queryEnd) {
             queryStart = start;
@@ -9713,20 +9816,40 @@ internal static partial class MarkdownLivePreview {
             }
             return false;
         }
-        GuardOutcome RemoveRangeKeepingCaret(int start, int length, int caret, bool validated = false) {
-            if (length <= 0 || start < 0 || start + length > Document.TextLength ||
-                (!validated && StructureGate(start, length, string.Empty))) return GuardOutcome.Refused;
+        GuardOutcome ApplyCaretDelete(DocumentLine line,LineInfo info,int from,int to,List<MarkdownInlineSpans.Span> repairs=null) {
+            CommandResult plan=!info.Table || info.Delimiter ? null : MarkdownTableCommands.EmptyCellDelete(0,info.Text,info.Cells,from,to);
+            if (plan==null && repairs!=null) plan=MarkdownInlineSpans.PlanDelimiterEdit(repairs,info.Text,from,to,string.Empty,info.Table);
+            return plan!=null ? ApplyCaretDelete(line,plan) : ApplyCaretDelete(line.Offset+from,to-from,string.Empty,line.Offset+from);
+        }
+        GuardOutcome ApplyCaretDelete(CommandResult plan) {
+            bool changed;
+            plan=NormalizeDeleteResult(plan,out changed);
+            if (plan==null) return GuardOutcome.Refused;
             Editor.EndTypingRun();
-            Document.BeginUpdate();
-            try {
-                Document.Remove(start, length);
-            } finally {
-                Document.EndUpdate();
+            return ApplyCaretDelete(plan.Edits,plan.SelectionStart);
+        }
+        GuardOutcome ApplyCaretDelete(DocumentLine line,CommandResult plan) {
+            SourceEdit edit=plan.Edits[0];
+            return ApplyCaretDelete(line.Offset+edit.Offset,edit.Length,edit.Text,line.Offset+plan.SelectionStart);
+        }
+        GuardOutcome ApplyCaretDelete(int start,int length,string text,int caret,bool validated=false) {
+            return ApplyCaretDelete(new[] { new SourceEdit(start,length,text) },caret,validated);
+        }
+        GuardOutcome ApplyCaretDelete(IList<SourceEdit> edits,int caret,bool validated=false) {
+            if (!validated && StructureGate(edits)) {
+                Editor.TextArea.ClearSelection();
+                return GuardOutcome.Refused;
             }
-            int clamped = Math.Max(0, Math.Min(caret, Document.TextLength));
-            Editor.TextArea.Caret.Offset = clamped;
-            if (Editor.TextArea.Selection != null && !Editor.TextArea.Selection.IsEmpty)
-                Editor.TextArea.Selection = ICSharpCode.AvalonEdit.Editing.Selection.Create(Editor.TextArea, clamped, clamped);
+            bool guarded=tableCaretGuarded;
+            tableCaretGuarded=true;
+            try {
+                using (Document.RunUpdate()) {
+                    foreach (SourceEdit edit in edits)
+                        if (edit.Length>0 || edit.Text.Length>0) Document.Replace(edit.Offset,edit.Length,edit.Text);
+                    Editor.Select(Math.Max(0,Math.Min(caret,Document.TextLength)),0);
+                }
+            } finally { tableCaretGuarded=guarded; }
+            NormalizeTableCaret();
             RevalidateCaretColumn(Editor.TextArea);
             SafeBringCaretToView(Editor.TextArea);
             return GuardOutcome.Applied;
@@ -9742,7 +9865,7 @@ internal static partial class MarkdownLivePreview {
             if (offset<0 || offset>Document.TextLength) return GuardOutcome.PassThrough;
             DocumentLine line=Document.GetLineByOffset(offset);
             LineInfo info=Info(line);
-            if (info.Code) return GuardOutcome.PassThrough;
+            if (info.Code || IsMathRow(info)) return GuardOutcome.PassThrough;
             string text=info.Text;
             if (text==null || text.Length!=line.Length) return GuardOutcome.PassThrough;
             int relative=offset-line.Offset;
@@ -9768,17 +9891,7 @@ internal static partial class MarkdownLivePreview {
                 int from,to;
                 EmptiedSpansRange(info,unit,unit+2,out from,out to);
                 if (info.Table && !InCellEdges(info,from,to)) return GuardOutcome.Refused;
-                GuardOutcome empty=GuardEmptyCellDelete(line,info,from,to);
-                if (empty!=GuardOutcome.PassThrough) return empty;
-                GuardOutcome repair=DeleteWithDelimiterRepairs(LineSpans(info),info,line,line.Offset+from,line.Offset+to,relative);
-                if (repair!=GuardOutcome.PassThrough) return repair;
-                if (StructureGate(line.Offset+from,to-from,string.Empty)) return GuardOutcome.Refused;
-                Document.BeginUpdate();
-                try {
-                    Document.Remove(line.Offset+from,to-from);
-                    Editor.TextArea.Caret.Offset=line.Offset+from;
-                } finally { Document.EndUpdate(); }
-                return GuardOutcome.Applied;
+                return ApplyCaretDelete(line,info,from,to,LineSpans(info));
             }
             if (!info.Table || info.Delimiter) return GuardOutcome.PassThrough;
             int next=TextUtilities.GetNextCaretPosition(Document,offset,back ? LogicalDirection.Backward : LogicalDirection.Forward,CaretPositioningMode.Normal);
@@ -9794,7 +9907,7 @@ internal static partial class MarkdownLivePreview {
                 int stepOffset=line.Offset+(word ? relative : probe);
                 int stepEnd;
                 if (word) {
-                    try { stepEnd=WordStepOffset(back,line); }
+                    try { stepEnd=TableFormulaStep(line,info,offset,WordStepOffset(back,line)); }
                     catch (Exception) { return GuardOutcome.PassThrough; }
                     if (stepEnd<line.Offset || stepEnd>line.EndOffset || stepEnd==stepOffset) return GuardOutcome.PassThrough;
                 } else {
@@ -9848,10 +9961,8 @@ internal static partial class MarkdownLivePreview {
             if (finish<=start) return false;
             if (back && !word && offset-line.Offset<=span.Start && offset-line.Offset>innerStart+1 &&
                 WhitespaceOnly(line.Offset+innerStart,offset)) {
-                if (StructureGate(offset-1,1,string.Empty)) return true;
                 Editor.TextArea.Selection=ICSharpCode.AvalonEdit.Editing.Selection.Create(Editor.TextArea,offset-1,offset);
-                Editor.TextArea.Selection.ReplaceSelectionWithText("");
-                SafeBringCaretToView(Editor.TextArea);
+                ApplyCaretDelete(offset-1,1,string.Empty,offset-1);
                 return true;
             }
             bool closed=innerEnd<info.Text.Length && info.Text[innerEnd]=='|';
@@ -9865,10 +9976,8 @@ internal static partial class MarkdownLivePreview {
             if (back && !word && offset-1>=line.Offset+span.End && offset<=line.Offset+innerEnd && WhitespaceOnly(line.Offset+span.End,offset)) {
                 if (IsOnlySpaceBeforePipeAfterOddBackslash(info.Text,span.End,offset-line.Offset,innerEnd)) return true;
                 if (Options.HideMarkers && closed && offset==line.Offset+innerEnd && offset-1==line.Offset+span.End) return true;
-                if (StructureGate(offset-1,1,string.Empty)) return true;
                 Editor.TextArea.Selection=ICSharpCode.AvalonEdit.Editing.Selection.Create(Editor.TextArea,offset-1,offset);
-                Editor.TextArea.Selection.ReplaceSelectionWithText("");
-                SafeBringCaretToView(Editor.TextArea);
+                ApplyCaretDelete(offset-1,1,string.Empty,offset-1);
                 return true;
             }
             return true;
@@ -9969,7 +10078,7 @@ internal static partial class MarkdownLivePreview {
                 if (relative+1<text.Length && text[relative]=='\\' && text[relative+1]=='|') unit=relative;
             }
             if (unit<0) return -1;
-            if (!inTable && IsInCodeSpan(text,unit+1)) return -1;
+            if (!inTable && (IsInCodeSpan(text,unit+1) || IsInInlineMath(text,unit,unit+2))) return -1;
             int count=0;
             for (int p=unit;p>=0 && text[p]=='\\';p--) count++;
             return (count&1)==1 ? unit : -1;
@@ -9992,74 +10101,47 @@ internal static partial class MarkdownLivePreview {
             }
             return point;
         }
-        bool HiddenTextDelete(bool back, DocumentLine line, LineInfo info, int relative, int point, List<MarkdownInlineSpans.Span> spans, bool adjacent, bool hasMarkers) {
-            if (info.Code || info.Delimiter || info.SetextUnderline>0 || EmptyPairAt(info,relative)) return false;
+        GuardOutcome HiddenTextDelete(bool back, DocumentLine line, LineInfo info, int relative, int point, List<MarkdownInlineSpans.Span> spans, bool adjacent, bool hasMarkers) {
+            if (info.Code || info.Delimiter || info.SetextUnderline>0 || EmptyPairAt(info,relative)) return GuardOutcome.PassThrough;
             if (spans==null) spans=LineSpans(info);
+            GuardOutcome outcome;
             bool cellText=false;
             if (!adjacent) {
-                if (PlainDelimiterDelete(back,line,info,spans,relative)) return true;
-                if (!info.Table || !hasMarkers || !InCellRange(info,relative,relative)) return false;
+                outcome=PlainDelimiterDelete(back,line,info,spans,relative);
+                if (outcome!=GuardOutcome.PassThrough) return outcome;
+                if (!info.Table || !hasMarkers || !InCellRange(info,relative,relative)) return GuardOutcome.PassThrough;
                 cellText=true;
             }
-            if (point==(back ? 0 : line.Length)) return true;
+            if (point==(back ? 0 : line.Length)) return GuardOutcome.Applied;
             int at=line.Offset+point;
             int next=TextUtilities.GetNextCaretPosition(Document,at,back ? LogicalDirection.Backward : LogicalDirection.Forward,CaretPositioningMode.Normal);
-            if (next<line.Offset || next>line.EndOffset) return true;
+            if (next<line.Offset || next>line.EndOffset) return GuardOutcome.Applied;
             int start=Math.Min(at,next),end=Math.Max(at,next);
             foreach (Replacement marker in info.Replacements) {
                 if (marker.Length<=0) continue;
                 if (start>=line.Offset+marker.Start+marker.Length || end<=line.Offset+marker.Start) continue;
-                return info.Table && !cellText;
+                return info.Table && !cellText && marker.Kind!=ReplacementKind.Math ? GuardOutcome.Applied : GuardOutcome.PassThrough;
             }
-            if (HiddenWhitespaceDelete(start,end,back,line,info)) return true;
+            outcome=HiddenWhitespaceDelete(start,end,back,line,info);
+            if (outcome!=GuardOutcome.PassThrough) return outcome;
+            WidenEmptyPairRange(ref start,ref end);
             Editor.TextArea.Selection=ICSharpCode.AvalonEdit.Editing.Selection.Create(Editor.TextArea,start,end);
-            WidenEmptyPair();
-            ISegment delSegment=Editor.TextArea.Selection.SurroundingSegment;
-            if (delSegment!=null && delSegment.Length>0) {
-                GuardOutcome emptyCell=GuardEmptyCellDelete(line,info,delSegment.Offset-line.Offset,delSegment.EndOffset-line.Offset);
-                if (emptyCell==GuardOutcome.Refused) Editor.Select(line.Offset+relative,0);
-                if (emptyCell!=GuardOutcome.PassThrough) return true;
-                if (DeleteWithDelimiterRepairs(spans,info,line,delSegment.Offset,delSegment.EndOffset,relative)!=GuardOutcome.PassThrough) return true;
-                if (StructureGate(delSegment.Offset,delSegment.Length,string.Empty)) {
-                    Editor.Select(line.Offset+relative,0);
-                    return true;
-                }
-            }
-            Editor.TextArea.Selection.ReplaceSelectionWithText("");
-            SafeBringCaretToView(Editor.TextArea);
-            return true;
+            return ApplyCaretDelete(line,info,start-line.Offset,end-line.Offset,spans);
         }
-        bool PlainDelimiterDelete(bool back,DocumentLine line,LineInfo info,List<MarkdownInlineSpans.Span> spans,int relative) {
-            if (!Options.HideMarkers || spans==null || spans.Count==0 || info.Text==null || info.Text.Length!=line.Length) return false;
-            if (!Editor.TextArea.Selection.IsEmpty) return false;
-            if (back ? relative<=0 : relative>=line.Length) return false;
+        GuardOutcome PlainDelimiterDelete(bool back,DocumentLine line,LineInfo info,List<MarkdownInlineSpans.Span> spans,int relative) {
+            if (spans.Count==0 || info.Text==null || info.Text.Length!=line.Length) return GuardOutcome.PassThrough;
+            if (back ? relative<=0 : relative>=line.Length) return GuardOutcome.PassThrough;
             int at=line.Offset+relative;
             int next=TextUtilities.GetNextCaretPosition(Document,at,back ? LogicalDirection.Backward : LogicalDirection.Forward,CaretPositioningMode.Normal);
-            if (next<0) return false;
-            int start=Math.Min(at,next),end=Math.Max(at,next);
-            if (start<line.Offset || end>line.EndOffset || end<=start) return false;
+            if (next<0) return GuardOutcome.PassThrough;
+            int start=Math.Min(at,next)-line.Offset,end=Math.Max(at,next)-line.Offset;
+            if (start<0 || end>line.Length || end<=start) return GuardOutcome.PassThrough;
             foreach (Replacement marker in info.Replacements) {
                 if (marker.Length<=0) continue;
-                if (start<line.Offset+marker.Start+marker.Length && end>line.Offset+marker.Start) return false;
+                if (start<marker.Start+marker.Length && end>marker.Start) return GuardOutcome.PassThrough;
             }
-            return DeleteWithDelimiterRepairs(spans,info,line,start,end,relative)!=GuardOutcome.PassThrough;
-        }
-        GuardOutcome DeleteWithDelimiterRepairs(List<MarkdownInlineSpans.Span> spans,LineInfo info,DocumentLine line,int start,int end,int relative) {
-            if (info.Text==null || info.Text.Length!=line.Length || start<line.Offset || end>line.EndOffset) return GuardOutcome.PassThrough;
-            int origin=line.Offset;
-            var plan=MarkdownInlineSpans.PlanDelimiterEdit(spans,info.Text,start-origin,end-origin,string.Empty,info.Table);
-            if (plan==null) return GuardOutcome.PassThrough;
-            SourceEdit edit=plan.Edits[0];
-            if (StructureGate(origin+edit.Offset,edit.Length,edit.Text)) {
-                Editor.Select(line.Offset+relative,0);
-                return GuardOutcome.Refused;
-            }
-            using (Document.RunUpdate()) {
-                Document.Replace(origin+edit.Offset,edit.Length,edit.Text);
-                Editor.Select(origin+plan.SelectionStart,0);
-            }
-            SafeBringCaretToView(Editor.TextArea);
-            return GuardOutcome.Applied;
+            CommandResult plan=MarkdownInlineSpans.PlanDelimiterEdit(spans,info.Text,start,end,string.Empty,info.Table);
+            return plan==null ? GuardOutcome.PassThrough : ApplyCaretDelete(line,plan);
         }
         static List<MarkdownInlineSpans.Span> LineSpans(LineInfo info) {
             return MarkdownInlineSpans.Build(info,info==null ? null : info.Text);
@@ -10110,25 +10192,21 @@ internal static partial class MarkdownLivePreview {
                 if (RunPairSpan(span) && (closer ? span.CloseStart+span.CloseLen==at : span.OpenStart==at)) return true;
             return false;
         }
-        bool WordDeleteKeepsPair(bool back) {
-            if (!Editor.TextArea.Selection.IsEmpty) return false;
-            int offset=Editor.CaretOffset;
-            if (offset<0||offset>Document.TextLength) return false;
-            DocumentLine line=Document.GetLineByOffset(offset);
-            LineInfo info=Info(line);
-            if (info==null || info.Code || info.Delimiter || info.Text==null || info.Text.Length!=line.Length) return false;
+        GuardOutcome WordDeleteKeepsPair(DocumentLine line,LineInfo info,int offset,bool back) {
+            if (info.Code || info.Delimiter || info.Text==null || info.Text.Length!=line.Length) return GuardOutcome.PassThrough;
             string text=info.Text;
             int step;
-            try { step=WordStepOffset(back,line); }
-            catch (Exception) { return false; }
-            if (step<0 || step==offset) return false;
+            try { step=TableFormulaStep(line,info,offset,WordStepOffset(back,line)); }
+            catch (Exception) { return GuardOutcome.PassThrough; }
+            if (step<0 || step==offset) return GuardOutcome.PassThrough;
             int start=Math.Min(offset,step)-line.Offset, end=Math.Max(offset,step)-line.Offset;
-            if (start<0 || end>line.Length) return false;
-            if (back && WordDeleteBeforeClosers(line,info,start,end)) return true;
+            if (start<0 || end>line.Length) return GuardOutcome.PassThrough;
             List<MarkdownInlineSpans.Span> pairSpans=LineSpans(info);
             if (back) {
+                GuardOutcome outcome=WordDeleteBeforeClosers(line,info,start,end);
                 int far=CloseRunEnd(pairSpans,end);
-                if (far!=end && WordDeleteBeforeClosers(line,info,start,far)) return true;
+                if (outcome==GuardOutcome.PassThrough && far!=end) outcome=WordDeleteBeforeClosers(line,info,start,far);
+                if (outcome!=GuardOutcome.PassThrough) return outcome;
             }
             foreach (MarkdownInlineSpans.Span span in pairSpans) {
                 if (span.Kind!=MarkdownInlineSpans.SpanKind.Emphasis) continue;
@@ -10143,9 +10221,7 @@ internal static partial class MarkdownLivePreview {
                     while (start-ws-1>=inner && (text[start-ws-1]==' ' || text[start-ws-1]=='\t')) ws++;
                     if (ws==0 || start-ws<=inner) continue;
                     string closer=text.Substring(close,outer-close), blanks=text.Substring(start-ws,ws);
-                    if (StructureGate(line.Offset+start-ws,outer-(start-ws),closer+blanks)) return true;
-                    Document.Replace(line.Offset+start-ws,outer-(start-ws),closer+blanks);
-                    Editor.TextArea.Caret.Offset=line.Offset+start-ws+closer.Length;
+                    return ApplyCaretDelete(line.Offset+start-ws,outer-(start-ws),closer+blanks,line.Offset+start-ws+closer.Length);
                 } else {
                     int lead=OpenRunStart(pairSpans,span.OpenStart);
                     int from=start==span.OpenStart || start==lead ? inner : start;
@@ -10154,17 +10230,13 @@ internal static partial class MarkdownLivePreview {
                     while (end+ws<close && (text[end+ws]==' ' || text[end+ws]=='\t')) ws++;
                     if (ws==0 || end+ws>=close) continue;
                     string opener=text.Substring(lead,inner-lead), blanks=text.Substring(end,ws);
-                    if (StructureGate(line.Offset+lead,end+ws-lead,blanks+opener)) return true;
-                    Document.Replace(line.Offset+lead,end+ws-lead,blanks+opener);
-                    Editor.TextArea.Caret.Offset=line.Offset+lead+blanks.Length;
+                    return ApplyCaretDelete(line.Offset+lead,end+ws-lead,blanks+opener,line.Offset+lead+blanks.Length);
                 }
-                SafeBringCaretToView(Editor.TextArea);
-                return true;
             }
-            return false;
+            return GuardOutcome.PassThrough;
         }
-        bool WordDeleteBeforeClosers(DocumentLine line,LineInfo info,int start,int end) {
-            if (end<=start) return false;
+        GuardOutcome WordDeleteBeforeClosers(DocumentLine line,LineInfo info,int start,int end) {
+            if (end<=start) return GuardOutcome.PassThrough;
             string text=info.Text;
             List<MarkdownInlineSpans.Span> spans=LineSpans(info);
             MarkdownInlineSpans.Span innermost=default(MarkdownInlineSpans.Span);
@@ -10178,82 +10250,38 @@ internal static partial class MarkdownLivePreview {
                     break;
                 }
             }
-            if (count==0) return false;
+            if (count==0) return GuardOutcome.PassThrough;
             int ws=start;
             if (start<chainStart) {
-                if (count<2) return false;
+                if (count<2) return GuardOutcome.PassThrough;
                 bool letter=false;
                 for (int p=start;p<chainStart;p++) {
                     foreach (MarkdownInlineSpans.Span span in spans) {
                         if (span.Kind==MarkdownInlineSpans.SpanKind.Atomic || span.CloseLen<=0) continue;
-                        if ((p>=span.OpenStart && p<span.OpenStart+span.OpenLen) || (p>=span.CloseStart && p<span.CloseStart+span.CloseLen)) return false;
+                        if ((p>=span.OpenStart && p<span.OpenStart+span.OpenLen) || (p>=span.CloseStart && p<span.CloseStart+span.CloseLen)) return GuardOutcome.PassThrough;
                     }
                     if (char.IsLetterOrDigit(text[p])) letter=true;
                 }
-                if (!letter) return false;
+                if (!letter) return GuardOutcome.PassThrough;
             } else {
                 while (ws>0 && (text[ws-1]==' ' || text[ws-1]=='\t')) ws--;
                 int wordEnd=ws;
                 while (ws>0 && char.IsLetterOrDigit(text[ws-1])) ws--;
-                if (ws>=wordEnd) return false;
+                if (ws>=wordEnd) return GuardOutcome.PassThrough;
             }
             int inner=innermost.OpenStart+innermost.OpenLen;
-            if (ws<=inner) return false;
+            if (ws<=inner) return GuardOutcome.PassThrough;
             bool content=false;
             for (int p=inner;p<ws && !content;p++) if (char.IsLetterOrDigit(text[p])) content=true;
-            if (!content) return false;
+            if (!content) return GuardOutcome.PassThrough;
             int caretRelative;
             string result=MarkdownInlineSpans.Rebalance(spans,text,ws,end,string.Empty,out caretRelative,table:info.Table);
-            if (result==null || result==text) return false;
-            int head=0, headMax=Math.Min(text.Length,result.Length);
-            while (head<headMax && result[head]==text[head]) head++;
-            int tailMax=headMax-head, tail=0;
-            while (tail<tailMax && result[result.Length-1-tail]==text[text.Length-1-tail]) tail++;
-            int replaceOffset = line.Offset + head;
-            int replaceLength = text.Length - tail - head;
-            string replaceText = result.Substring(head, result.Length - head - tail);
-            if (StructureGate(replaceOffset, replaceLength, replaceText)) return true;
-            using (Document.RunUpdate()) {
-                Document.Replace(replaceOffset, replaceLength, replaceText);
-                Editor.TextArea.Caret.Offset=Math.Max(0,Math.Min(line.Offset+caretRelative,Document.TextLength));
-            }
-            SafeBringCaretToView(Editor.TextArea);
-            return true;
+            if (result==null || result==text) return GuardOutcome.PassThrough;
+            return ApplyCaretDelete(line,MarkdownInlineSpans.PlanMinimalRepair(text,text,text.Length,result,caretRelative));
         }
-        bool LiveWordEmptyPairDelete(bool back) {
-            if (!Editor.TextArea.Selection.IsEmpty) return false;
-            int offset=Editor.CaretOffset;
-            if (offset<0||offset>Document.TextLength) return false;
-            DocumentLine line=Document.GetLineByOffset(offset);
-            LineInfo info=Info(line);
-            if (info==null || info.Code || info.Delimiter || info.Text==null || info.Text.Length!=line.Length) return false;
-            int step;
-            try { step=WordStepOffset(back,line); }
-            catch (Exception) { return false; }
-            if (step<0 || step==offset) return false;
-            int start=Math.Min(offset,step)-line.Offset, end=Math.Max(offset,step)-line.Offset;
-            if (start<0 || end>line.Length) return false;
-            foreach (MarkdownInlineSpans.Span span in LineSpans(info)) {
-                if (span.Kind!=MarkdownInlineSpans.SpanKind.Emphasis && span.Kind!=MarkdownInlineSpans.SpanKind.Code) continue;
-                if (span.OpenStart<0 || span.CloseStart<0 || span.OpenLen<=0 || span.CloseLen<=0) continue;
-                int inner=span.OpenStart+span.OpenLen, outer=span.CloseStart+span.CloseLen;
-                if ((start!=inner && start!=span.OpenStart) || (end!=span.CloseStart && end!=outer)) continue;
-                int from=span.OpenStart, to=outer;
-                int wideFrom,wideTo;
-                if (EmptiedSpansRange(info,from,to,out wideFrom,out wideTo)) { from=wideFrom; to=wideTo; }
-                if (GuardEmptyCellDelete(line,info,from,to)!=GuardOutcome.PassThrough) return true;
-                if (StructureGate(line.Offset+from,to-from,string.Empty)) return true;
-                Document.Remove(line.Offset+from,to-from);
-                Editor.TextArea.Caret.Offset=line.Offset+from;
-                SafeBringCaretToView(Editor.TextArea);
-                return true;
-            }
-            return false;
-        }
-        bool WordMarkerDelete(DocumentLine line, LineInfo info, int offset, int step, out bool refused) {
-            refused = false;
-            if (info.Code || info.Delimiter || info.SetextUnderline>0 || info.HtmlTagLine) return false;
-            if (step<line.Offset || step>line.EndOffset || step==offset) return false;
+        GuardOutcome WordMarkerDelete(DocumentLine line, LineInfo info, int offset, int step) {
+            if (info.Code && info.FrameClose<0 || info.Delimiter || info.SetextUnderline>0 || info.HtmlTagLine) return GuardOutcome.PassThrough;
+            if (step<line.Offset || step>line.EndOffset || step==offset) return GuardOutcome.PassThrough;
             int start=Math.Min(offset,step), end=Math.Max(offset,step);
             start=Math.Min(start,WidenStart(start));
             if (info.Table && !info.Code && start>line.Offset && Document.GetCharAt(start-1)=='\\') {
@@ -10268,60 +10296,23 @@ internal static partial class MarkdownLivePreview {
             end=Math.Max(end,WidenEnd(end));
             if (start<0) start=0;
             if (end>Document.TextLength) end=Document.TextLength;
-            if (end<=start) return false;
+            KeepBlockFrame(ref start,ref end);
+            if (end<=start) return info.FrameClose>=0 ? HiddenUnitDelete(line,info,offset,step<offset) : GuardOutcome.PassThrough;
+            if (info.Code) return ApplyCaretDelete(line,info,start-line.Offset,end-line.Offset);
+            WidenEmptyPairRange(ref start,ref end);
             Editor.TextArea.Selection=ICSharpCode.AvalonEdit.Editing.Selection.Create(Editor.TextArea,start,end);
-            WidenEmptyPair();
-            if (SelectionHasDrawnText()) {
-                ISegment rebalSeg=Editor.TextArea.Selection.SurroundingSegment;
-                int editStart, editLength, caret;
-                string editText;
-                if (rebalSeg!=null && rebalSeg.Length>0 &&
-                    PlanSelectionReplace(rebalSeg.Offset,rebalSeg.EndOffset,string.Empty,false,out editStart,out editLength,out editText,out caret)) {
-                    if (StructureGate(editStart,editLength,editText)) {
-                        Editor.Select(offset,0);
-                        refused = true;
-                        return true;
-                    }
-                    bool rebalRefused = false;
-                    if (RebalanceSelection(string.Empty,false,false,false,out rebalRefused)) return true;
-                    if (rebalRefused) {
-                        Editor.Select(offset,0);
-                        refused = true;
-                        return true;
-                    }
-                }
+            int editStart, editLength, caret;
+            string editText;
+            if (HasDrawnText(info,start-line.Offset,end-line.Offset) &&
+                PlanSelectionReplace(start,end,string.Empty,false,out editStart,out editLength,out editText,out caret))
+                return ApplyCaretDelete(editStart,editLength,editText,caret);
+            if (WidenMarkerPairs(start,end,info.Table,out start,out end)) {
+                WidenEmptyPairRange(ref start,ref end);
+                Editor.TextArea.Selection=ICSharpCode.AvalonEdit.Editing.Selection.Create(Editor.TextArea,start,end);
             }
-            ISegment kept=Editor.TextArea.Selection.SurroundingSegment;
-            int from,to;
-            if (kept!=null && kept.Length>0 && WidenMarkerPairs(kept.Offset,kept.EndOffset,info.Table,out from,out to)) {
-                Editor.TextArea.Selection=ICSharpCode.AvalonEdit.Editing.Selection.Create(Editor.TextArea,Math.Max(0,from),Math.Min(Document.TextLength,to));
-                WidenEmptyPair();
-            }
-            ISegment finalSeg=Editor.TextArea.Selection.SurroundingSegment;
-            if (finalSeg!=null && finalSeg.Length>0) {
-                GuardOutcome emptyCell=GuardEmptyCellDelete(line,info,finalSeg.Offset-line.Offset,finalSeg.EndOffset-line.Offset);
-                if (emptyCell==GuardOutcome.Refused) {
-                    Editor.Select(offset,0);
-                    refused = true;
-                }
-                if (emptyCell!=GuardOutcome.PassThrough) return true;
-            }
-            if (finalSeg!=null && finalSeg.Length>0 && StructureGate(finalSeg.Offset,finalSeg.Length,string.Empty)) {
-                Editor.Select(offset,0);
-                refused = true;
-                return true;
-            }
-            Editor.TextArea.Selection.ReplaceSelectionWithText("");
-            SafeBringCaretToView(Editor.TextArea);
-            return true;
+            return ApplyCaretDelete(line,info,start-line.Offset,end-line.Offset);
         }
-        bool SelectionHasDrawnText() {
-            ISegment segment=Editor.TextArea.Selection.SurroundingSegment;
-            if (segment==null || segment.Length<=0) return false;
-            DocumentLine line=Document.GetLineByOffset(segment.Offset);
-            if (segment.EndOffset>line.EndOffset) return true;
-            LineInfo info=Info(line);
-            int from=segment.Offset-line.Offset, to=segment.EndOffset-line.Offset;
+        static bool HasDrawnText(LineInfo info,int from,int to) {
             for (int p=from;p<to;p++) {
                 bool hidden=false;
                 foreach (Replacement run in info.Replacements) {
@@ -10332,54 +10323,42 @@ internal static partial class MarkdownLivePreview {
             }
             return false;
         }
-        bool HiddenWhitespaceDelete(int start,int end,bool back,DocumentLine line,LineInfo info) {
+        GuardOutcome HiddenWhitespaceDelete(int start,int end,bool back,DocumentLine line,LineInfo info) {
             string text=info.Text;
             int relStart=start-line.Offset,relEnd=end-line.Offset;
-            if (relStart<0||relEnd>text.Length||relStart>=relEnd) return false;
+            if (relStart<0||relEnd>text.Length||relStart>=relEnd) return GuardOutcome.PassThrough;
             if (back) {
                 int runStart,runEnd;
-                if (!HiddenCloseRun(info,relEnd,out runStart,out runEnd)||runStart!=relEnd) return false;
+                if (!HiddenCloseRun(info,relEnd,out runStart,out runEnd)||runStart!=relEnd) return GuardOutcome.PassThrough;
                 Replacement closer=MarkerStarting(info,relEnd);
-                if (!IsEmphasisFlankingMarker(info,closer)) return false;
+                if (!IsEmphasisFlankingMarker(info,closer)) return GuardOutcome.PassThrough;
                 int opener=PartnerMarker(info,closer,false);
-                if (opener<0) return false;
+                if (opener<0) return GuardOutcome.PassThrough;
                 int chunkEnd=ClosePairEnd(info,relEnd,runEnd);
-                if (chunkEnd<=relEnd) return false;
+                if (chunkEnd<=relEnd) return GuardOutcome.PassThrough;
                 int contentStart=info.Replacements[opener].Start+info.Replacements[opener].Length;
                 int spacesStart=relStart;
                 while (spacesStart>contentStart&&IsInlineFlankingWhitespace(text[spacesStart-1])) spacesStart--;
-                if (spacesStart==relStart||spacesStart<=contentStart) return false;
-                string run=text.Substring(relEnd,chunkEnd-relEnd),spaces=text.Substring(spacesStart,relStart-spacesStart);
+                if (spacesStart==relStart||spacesStart<=contentStart) return GuardOutcome.PassThrough;
+                string shifted=text.Substring(relEnd,chunkEnd-relEnd)+text.Substring(spacesStart,relStart-spacesStart);
                 int at=line.Offset+spacesStart;
-                if (StructureGate(at,chunkEnd-spacesStart,run+spaces)) return true;
-                Document.BeginUpdate();
-                try { Document.Replace(at,chunkEnd-spacesStart,run+spaces); }
-                finally { Document.EndUpdate(); }
-                Editor.TextArea.Caret.Offset=Math.Min(Document.TextLength,at+run.Length+spaces.Length);
-                SafeBringCaretToView(Editor.TextArea);
-                return true;
+                return ApplyCaretDelete(at,chunkEnd-spacesStart,shifted,at+shifted.Length);
             }
             int openStart,openEnd;
-            if (!HiddenOpenRun(info,relStart,out openStart,out openEnd)||openEnd!=relStart) return false;
+            if (!HiddenOpenRun(info,relStart,out openStart,out openEnd)||openEnd!=relStart) return GuardOutcome.PassThrough;
             Replacement openMarker=MarkerEnding(info,relStart);
-            if (!IsEmphasisFlankingMarker(info,openMarker)) return false;
+            if (!IsEmphasisFlankingMarker(info,openMarker)) return GuardOutcome.PassThrough;
             int closeIndex=PartnerMarker(info,openMarker,true);
-            if (closeIndex<0) return false;
+            if (closeIndex<0) return GuardOutcome.PassThrough;
             int chunkStart=OpenPairStart(info,openStart,relStart);
-            if (chunkStart>=relStart) return false;
+            if (chunkStart>=relStart) return GuardOutcome.PassThrough;
             int contentEnd=info.Replacements[closeIndex].Start;
             int spacesEnd=relEnd;
             while (spacesEnd<contentEnd&&IsInlineFlankingWhitespace(text[spacesEnd])) spacesEnd++;
-            if (spacesEnd==relEnd||spacesEnd>=contentEnd) return false;
-            string markers=text.Substring(chunkStart,relStart-chunkStart),leading=text.Substring(relEnd,spacesEnd-relEnd);
+            if (spacesEnd==relEnd||spacesEnd>=contentEnd) return GuardOutcome.PassThrough;
+            string moved=text.Substring(relEnd,spacesEnd-relEnd)+text.Substring(chunkStart,relStart-chunkStart);
             int begin=line.Offset+chunkStart;
-            if (StructureGate(begin,spacesEnd-chunkStart,leading+markers)) return true;
-            Document.BeginUpdate();
-            try { Document.Replace(begin,spacesEnd-chunkStart,leading+markers); }
-            finally { Document.EndUpdate(); }
-            Editor.TextArea.Caret.Offset=Math.Min(Document.TextLength,begin+leading.Length+markers.Length);
-            SafeBringCaretToView(Editor.TextArea);
-            return true;
+            return ApplyCaretDelete(begin,spacesEnd-chunkStart,moved,begin+moved.Length);
         }
         void WidenEmptyPair() {
             ISegment segment = Editor.TextArea.Selection.SurroundingSegment;
@@ -10408,16 +10387,16 @@ internal static partial class MarkdownLivePreview {
                 start = from; end = to;
             }
         }
-        static bool[] AtomicMask(int length, List<MarkdownInlineSpans.Span> spans) {
+        static bool[] AtomicMask(int length, List<MarkdownInlineSpans.Span> spans, bool pairsOnly = false) {
             bool[] atomic = new bool[length];
             foreach (MarkdownInlineSpans.Span span in spans) {
-                if (span.Kind != MarkdownInlineSpans.SpanKind.Atomic || span.OpenLen <= 0) continue;
-                int a = Math.Max(0, span.OpenStart), b = Math.Min(length, span.OpenStart + span.OpenLen);
-                for (int p = a; p < b; p++) atomic[p] = true;
+                if (pairsOnly ? LivePairSpan(span) : span.Kind != MarkdownInlineSpans.SpanKind.Atomic) continue;
+                for (int p = Math.Max(0, span.OpenStart); p < Math.Min(length, span.OpenStart + span.OpenLen); p++) atomic[p] = true;
+                for (int p = Math.Max(0, span.CloseStart); p < Math.Min(length, span.CloseStart + span.CloseLen); p++) atomic[p] = true;
             }
             return atomic;
         }
-        static bool EmptiedSpansRange(LineInfo info, int start, int end, out int from, out int to) {
+        static bool EmptiedSpansRange(LineInfo info, int start, int end, out int from, out int to, bool pairsOnly = false) {
             from = start; to = end;
             string text = info.Text;
             if (text == null || start < 0 || end <= start || end > text.Length) return false;
@@ -10429,7 +10408,7 @@ internal static partial class MarkdownLivePreview {
                 int last = Math.Min(text.Length, run.Start + run.Length);
                 for (int p = Math.Max(0, run.Start); p < last; p++) hidden[p] = true;
             }
-            bool[] atomic = AtomicMask(text.Length, spans);
+            bool[] atomic = AtomicMask(text.Length, spans, pairsOnly);
             int[] visible = new int[text.Length + 1];
             for (int p = 0; p < text.Length; p++)
                 visible[p + 1] = visible[p] + (atomic[p] || (!hidden[p] && !IsInlineFlankingWhitespace(text[p])) ? 1 : 0);
@@ -10438,7 +10417,7 @@ internal static partial class MarkdownLivePreview {
             do {
                 step = false;
                 foreach (MarkdownInlineSpans.Span span in spans) {
-                    if (span.Kind == MarkdownInlineSpans.SpanKind.Atomic || span.CloseLen <= 0) continue;
+                    if (pairsOnly ? !LivePairSpan(span) : span.Kind == MarkdownInlineSpans.SpanKind.Atomic || span.CloseLen <= 0) continue;
                     int contentStart = span.OpenStart + span.OpenLen;
                     if (curStart < contentStart || curEnd > span.CloseStart || span.CloseStart > text.Length) continue;
                     int left = visible[curStart] - visible[contentStart];
@@ -10479,7 +10458,7 @@ internal static partial class MarkdownLivePreview {
                 if (candidate.Start + candidate.Length == innerStart) open = candidate;
                 if (candidate.Start == innerEnd) close = candidate;
             }
-            if (!open.HasValue || !close.HasValue) return false;
+            if (!open.HasValue || !close.HasValue || close.Value.Start == info.FrameClose) return false;
             bool pair = (open.Value.Length <= 4 || info.Text[open.Value.Start] == '`') && open.Value.Length == close.Value.Length;
             if (!pair) {
                 pair = TagPair(info.Text, open.Value, close.Value);
@@ -10493,7 +10472,7 @@ internal static partial class MarkdownLivePreview {
         bool OnlyVisibleTextRange(LineInfo info, DocumentLine line, int start, int end, out int from, out int to) {
             from = start; to = end;
             if (end > line.EndOffset) return false;
-            if (Options.HideMarkers && info.HtmlTagLine && Raw(line)) return false;
+            if (ShowsSourceRow(line, info)) return false;
             int innerStart = start - line.Offset, innerEnd = end - line.Offset;
             if (innerEnd <= innerStart) return false;
             bool[] atomic = AtomicMask(info.Text.Length, LineSpans(info));
@@ -10505,7 +10484,7 @@ internal static partial class MarkdownLivePreview {
             }
             int wideStart = innerStart, wideEnd = innerEnd;
             foreach (Replacement replacement in info.Replacements) {
-                if (replacement.Length <= 0 || replacement.Kind != ReplacementKind.Hidden || replacement.Prefix) continue;
+                if (replacement.Length <= 0 || replacement.Kind != ReplacementKind.Hidden || replacement.Prefix || replacement.Start == info.FrameClose) continue;
                 if (replacement.Start < wideStart) wideStart = replacement.Start;
                 if (replacement.Start + replacement.Length > wideEnd) wideEnd = replacement.Start + replacement.Length;
             }
@@ -10545,6 +10524,11 @@ internal static partial class MarkdownLivePreview {
             if (Editor.TextArea.Selection is ICSharpCode.AvalonEdit.Editing.RectangleSelection) return;
             int offset = Editor.TextArea.Caret.Offset;
             if (offset < 0 || offset > Document.TextLength) return;
+            int framed = InsideBlockFrame(offset);
+            if (framed != offset) {
+                offset = framed;
+                MoveTypingCaret(offset);
+            }
             bool continuingWord = IsContinuingCloseWordAt(offset);
             closeWordCaret = -1;
             bool blank = SpaceOnly(e.Text);
@@ -11215,7 +11199,7 @@ internal static partial class MarkdownLivePreview {
         internal bool ImeCommitPreservesTableGap(int at, string text) {
             string newline;
             return !disposed && !Options.Busy && !IsReadOnlySurface && Editor.Document == Document &&
-                TableGapMode(at, text, out newline) != 0;
+                (TableGapMode(at, text, out newline) != 0 || !IsSingleInputNewline(text) && BelowDrawnBlock(at));
         }
         void NotifyStructureRefusal() {
             var notice = Options.Notice;
@@ -11227,12 +11211,14 @@ internal static partial class MarkdownLivePreview {
             placed = at;
             if (disposed || Options.Busy || IsReadOnlySurface || Editor.Document != Document) return false;
             if (!ResolveEditThrough(Math.Max(0, Math.Min(at, Document.TextLength)))) return false;
-            at = ClampCommitOffset(at);
+            string lead;
+            bool below = BelowDrawnBlock(at, text, out lead);
+            if (!below) at = ClampCommitOffset(at);
             DocumentLine line = Document.GetLineByOffset(at);
             LineInfo info = Info(line);
             if (info.Delimiter) return false;
             int target;
-            if (Options.HideMarkers && TryHiddenFenceInsertionTarget(line, info, out target)) {
+            if (!below && Options.HideMarkers && TryHiddenFenceInsertionTarget(line, info, out target)) {
                 if (target == at) return false;
                 at = target;
                 line = Document.GetLineByOffset(at);
@@ -11244,10 +11230,19 @@ internal static partial class MarkdownLivePreview {
                 if (armed == GuardOutcome.Applied) return true;
                 if (armed == GuardOutcome.Refused) { NotifyStructureRefusal(); return false; }
             }
+            if (below) {
+                Document.Insert(at, lead + text);
+                placed = at + lead.Length + text.Length;
+                return true;
+            }
             if (TryRestoreRuleTypingOnInsert(at, text, out placed)) return true;
+            if (text.IndexOfAny(new[] { '\r', '\n' }) < 0) at = InsideBlockFrame(at);
             bool tableInsert = info.Table && info.Cells != null && info.Cells.Count > 0;
+            string shape = tableInsert ? text.Replace("\r\n", "\n").Replace('\r', '\n').Replace("\n", MarkdownTableCommands.CellBreak) : text;
+            CommitInsideRun run = closeSpacePending ? null : PlanCommitInsideRun(at, line, info, shape);
             if (tableInsert) {
                 if (TypingCellAt(info,at-line.Offset)<0) return false;
+                if (run != null) at = run.At;
                 string serialized;
                 if (!MarkdownTableCommands.TryCellInsertText(Document, at, 0, text, out serialized)) { NotifyStructureRefusal(); return false; }
                 text = serialized;
@@ -11260,6 +11255,7 @@ internal static partial class MarkdownLivePreview {
                 var placement = PlanBlockPlacement(Document, this, at, 0, text, gapNewline ?? LineNewline(line), gapMode != 0, false, false);
                 if (placement != null) {
                     if (placement.Edits.Count == 0) { NotifyStructureRefusal(); return false; }
+                    if (!BlankText(text)) KeepRuleBelow(placement, at);
                     bool changed;
                     CommandResult final = NormalizeDeleteResult(placement, out changed);
                     if (final == null || (changed && StructureGate(final))) { NotifyStructureRefusal(); return false; }
@@ -11271,10 +11267,11 @@ internal static partial class MarkdownLivePreview {
             }
             if ((tableInsert || gapMode != 0 || multiline) && StructureGate(at, 0, text)) { NotifyStructureRefusal(); return false; }
             bool exitedEndedRun = false;
-            GuardOutcome commit = closeSpacePending ? CommitCloseSpace(at, string.Empty, text, string.Empty, out placed)
-                : InsertCommitInsideRun(ref at, text, out placed, out exitedEndedRun);
+            GuardOutcome commit = run == null ? CommitCloseSpace(at, string.Empty, text, string.Empty, out placed)
+                : ApplyCommitInsideRun(run, line, info, text, out placed, out exitedEndedRun);
             if (commit == GuardOutcome.Applied) return true;
             if (commit == GuardOutcome.Refused) { NotifyStructureRefusal(); return false; }
+            if (run != null) at = run.At;
             if (!multiline && info.Styles.Count > 0) {
                 GuardOutcome repair = InsertWithDelimiterRepair(at, text, out placed, exitedEndedRun || EndedCloseStateValid(at));
                 if (repair == GuardOutcome.Applied) {
@@ -11450,35 +11447,48 @@ internal static partial class MarkdownLivePreview {
             }
             return GuardOutcome.Applied;
         }
-        GuardOutcome InsertCommitInsideRun(ref int at, string text, out int placed, out bool exitedEndedRun) {
-            placed = at;
-            exitedEndedRun = false;
-            if (disposed || !CloseSpaceAllowed() || Options.Busy || Editor.IsReadOnly || Editor.Document != Document) return GuardOutcome.PassThrough;
-            if (String.IsNullOrEmpty(text) || BlankText(text) || text.IndexOf('\r') >= 0 || text.IndexOf('\n') >= 0) return GuardOutcome.PassThrough;
-            if (at < 0 || at > Document.TextLength) return GuardOutcome.PassThrough;
+        sealed class CommitInsideRun {
+            internal int At, Start, SplitPoint;
+            internal bool Partial, Exits, WasEnded;
+            internal string Reopen, Reclose;
+            internal List<MarkdownInlineSpans.Span> Layout;
+        }
+        CommitInsideRun PlanCommitInsideRun(int at, DocumentLine line, LineInfo info, string text) {
+            var plan = new CommitInsideRun { At = at };
+            if (!CloseSpaceAllowed()) return plan;
+            if (String.IsNullOrEmpty(text) || BlankText(text) || text.IndexOf('\r') >= 0 || text.IndexOf('\n') >= 0) return plan;
             bool endedRun = EndedCloseStateValid(at);
-            DocumentLine line = Document.GetLineByOffset(at);
-            LineInfo info = Info(line);
             int relative = at - line.Offset;
             int start, end, activeCount, splitPoint;
             string reopen, reclose;
             List<MarkdownInlineSpans.Span> layout;
-            if (!ClosingRunEditPlan(info, at, relative, out start, out end, out activeCount, out splitPoint, out reopen, out reclose, out layout)) return GuardOutcome.PassThrough;
+            if (!ClosingRunEditPlan(info, at, relative, out start, out end, out activeCount, out splitPoint, out reopen, out reclose, out layout)) return plan;
             if (activeCount == 0) {
-                if (relative < end) {
-                    exitedEndedRun = endedRun;
-                    ClearStyleEnded();
-                    placed = at = line.Offset + end;
-                    if (directClosePending) directCloseOffset = at;
-                }
-                return GuardOutcome.PassThrough;
+                if (relative < end) { plan.Exits = true; plan.WasEnded = endedRun; plan.At = line.Offset + end; }
+                return plan;
             }
-            if (!Options.HideMarkers && (relative <= start || InsideCloserMarker(info, relative))) return GuardOutcome.PassThrough;
-            if (PromotesBeforeRedirect(info, relative, text, activeCount, splitPoint, reopen, reclose)) return GuardOutcome.PassThrough;
-            if (activeCount > 0) return ApplyPartialCloseInsert(info, line, start, splitPoint, reopen, text, reclose, layout, out placed);
+            if (!Options.HideMarkers && (relative <= start || InsideCloserMarker(info, relative))) return plan;
+            if (PromotesBeforeRedirect(info, relative, text, activeCount, splitPoint, reopen, reclose)) return plan;
+            if (activeCount > 0) {
+                plan.Partial = true;
+                plan.At = line.Offset + splitPoint;
+                plan.Start = start; plan.SplitPoint = splitPoint;
+                plan.Reopen = reopen; plan.Reclose = reclose; plan.Layout = layout;
+                return plan;
+            }
             int target = TypingInsideTarget(info, start, end, relative, !Options.HideMarkers);
-            if (target < relative) at = line.Offset + target;
-            return GuardOutcome.PassThrough;
+            if (target < relative) plan.At = line.Offset + target;
+            return plan;
+        }
+        GuardOutcome ApplyCommitInsideRun(CommitInsideRun plan, DocumentLine line, LineInfo info, string text, out int placed, out bool exitedEndedRun) {
+            placed = plan.At;
+            exitedEndedRun = plan.Exits && plan.WasEnded;
+            if (plan.Exits) {
+                ClearStyleEnded();
+                if (directClosePending) directCloseOffset = plan.At;
+            }
+            return plan.Partial ? ApplyPartialCloseInsert(info, line, plan.Start, plan.SplitPoint, plan.Reopen, text, plan.Reclose, plan.Layout, out placed)
+                : GuardOutcome.PassThrough;
         }
         static bool PromotesBeforeRedirect(LineInfo info, int relative, string text, int activeCount, int splitPoint, string reopen, string reclose) {
             List<MarkdownInlineSpans.Span> promoted;
@@ -11498,15 +11508,20 @@ internal static partial class MarkdownLivePreview {
             if (gapUpdate) CloseTableGap();
             if (Options.Busy || Options.ReadOnly || Editor.IsReadOnly || Editor.Document!=Document) return;
             if (!Editor.TextArea.Selection.IsEmpty) return;
-            int offset=Editor.TextArea.Caret.Offset;
-            string gapBreak;
-            if (TableGapMode(offset,e.Text,out gapBreak)==0) return;
-            var plan=PlanBlockPlacement(Document,this,offset,0,e.Text,gapBreak,true,true,false);
-            if (plan==null) return;
-            if (plan.Edits.Count==0) { NotifyStructureRefusal(); e.Handled=true; return; }
-            string inserted=plan.Edits[0].Text;
-            int before=plan.SelectionStart-offset-e.Text.Length;
-            string lead=inserted.Substring(0,before),trail=inserted.Substring(before+e.Text.Length);
+            int offset=Editor.TextArea.Caret.Offset,before,landed;
+            string gapBreak=null,lead,trail=string.Empty;
+            bool below=BelowDrawnBlock(offset,e.Text,out lead);
+            if (below ? lead.Length==0 : TableGapMode(offset,e.Text,out gapBreak)==0) return;
+            if (Options.ApplyArmedTypingStyle!=null && Options.ApplyArmedTypingStyle(offset,e.Text,out landed)!=GuardOutcome.PassThrough) { e.Handled=true; return; }
+            if (below) before=lead.Length;
+            else {
+                var plan=PlanBlockPlacement(Document,this,offset,0,e.Text,gapBreak,true,true,false);
+                if (plan==null) return;
+                if (plan.Edits.Count==0) { NotifyStructureRefusal(); e.Handled=true; return; }
+                string inserted=plan.Edits[0].Text;
+                before=plan.SelectionStart-offset-e.Text.Length;
+                lead=inserted.Substring(0,before);trail=inserted.Substring(before+e.Text.Length);
+            }
             gapUpdate=true;gapNewline=trail;gapTrail=trail.Length>0;gapDocument=Document;
             Document.BeginUpdate();
             // AvalonEdit does not raise TextEntered if a later TextEntering handler consumes the event or insertion throws.
@@ -11546,6 +11561,24 @@ internal static partial class MarkdownLivePreview {
         }
         static bool IsSingleInputNewline(string text) {
             return text == "\r" || text == "\n" || text == "\r\n";
+        }
+        internal bool BelowDrawnBlock(int offset) {
+            if (disposed || Document==null || offset!=Document.TextLength || IsReadOnlySurface) return false;
+            DocumentLine last=Document.GetLineByNumber(Document.LineCount);
+            if (last.Length==0) return false;
+            if (MermaidCaretTarget(last,true,offset,-1)==offset) return true;
+            LineInfo info=Info(last);
+            if (info.MathOne) return Editor.TextArea.Caret.Line!=last.LineNumber && !Raw(last);
+            return info.MathRemaining==1 && !MathBroken(info);
+        }
+        internal bool BelowDrawnBlock(int offset,string text,out string lead) {
+            lead=string.Empty;
+            if (!BelowDrawnBlock(offset)) return false;
+            lead=BelowBlockLead(offset,text);
+            return true;
+        }
+        internal string BelowBlockLead(int offset,string text) {
+            return !String.IsNullOrEmpty(text) && text[0]!='\r' && text[0]!='\n' ? LineNewline(Document.GetLineByOffset(offset)) : string.Empty;
         }
         int TableGapMode(int offset,string text,out string newline) {
             newline=null;
@@ -11756,11 +11789,28 @@ internal static partial class MarkdownLivePreview {
         bool NeutralizeSetextRuleBelowIfNeeded(int at,string newline) {
             DocumentLine line=Document.GetLineByOffset(at);
             if (SetextBlankLine(Document,line) || !SetextRuleBelow(line)) return false;
+            SourceEdit keep=RuleBelowEdit(line,newline);
+            Document.Replace(keep.Offset,keep.Length,keep.Text);
+            return true;
+        }
+        SourceEdit RuleBelowEdit(DocumentLine line,string newline) {
             DocumentLine next=line.NextLine;
             string stars=NeutralizeDashRule(Document.GetText(next.Offset,next.Length));
-            if (stars!=null) Document.Replace(next.Offset,next.Length,stars);
-            else Document.Insert(line.EndOffset,newline);
-            return true;
+            return stars!=null ? new SourceEdit(next.Offset,next.Length,stars) : new SourceEdit(line.EndOffset,0,newline);
+        }
+        internal void KeepRuleBelow(CommandResult typed,int at) {
+            DocumentLine line=Document.GetLineByOffset(at);
+            if (!SetextBlankLine(Document,line) || !SetextRuleBelow(line)) return;
+            SourceEdit keep=RuleBelowEdit(line,LineNewline(line));
+            for (int i=0;i<typed.Edits.Count;i++) {
+                SourceEdit edit=typed.Edits[i];
+                if (edit.Offset<line.Offset || edit.Offset+edit.Length!=line.EndOffset) continue;
+                if (edit.Text.EndsWith("\n",StringComparison.Ordinal) || edit.Text.EndsWith("\r",StringComparison.Ordinal)) return;
+                if (keep.Offset!=line.EndOffset) break;
+                typed.Edits[i]=new SourceEdit(edit.Offset,edit.Length,edit.Text+keep.Text);
+                return;
+            }
+            typed.Add(keep.Offset,keep.Length,keep.Text);typed.SortEdits();
         }
         void CloseSetextRule() {
             if (!setextGapUpdate) return;
@@ -11820,6 +11870,13 @@ internal static partial class MarkdownLivePreview {
         internal Func<bool> HostCutCopy;
         internal Func<bool> HasArmedTypingStyle;
         bool hostPasting;
+        bool PasteThroughHost() {
+            if (HostPaste == null || hostPasting) return false;
+            hostPasting = true;
+            try { HostPaste(); }
+            finally { hostPasting = false; }
+            return true;
+        }
         internal void PrepareHiddenPaste() {
             if (disposed || !Options.HideMarkers || Options.Busy) return;
             if (Editor.TextArea.Selection is ICSharpCode.AvalonEdit.Editing.RectangleSelection) return;
@@ -11842,17 +11899,22 @@ internal static partial class MarkdownLivePreview {
         }
         internal int SnapInsertOffset(int offset) {
             if (disposed || !Options.HideMarkers) return offset;
-            if (offset < 0 || offset > Document.TextLength) return offset;
+            if (offset < 0 || offset > Document.TextLength || BelowDrawnBlock(offset)) return offset;
             DocumentLine line = Document.GetLineByOffset(offset);
             LineInfo info = Info(line);
             int target;
             if (TryHiddenFenceInsertionTarget(line, info, out target)) return target;
             if (FenceRow(info) != StructuralRow.Text) return offset;
-            if (info.HtmlTagLine && Raw(line)) return offset;
+            if (ShowsSourceRow(line, info)) return offset;
+            offset = InsideBlockFrame(offset);
             int inside = HiddenCloseInside(info, offset - line.Offset);
             if (inside >= 0) return line.Offset + inside;
             int snap = HiddenSnap(info, offset - line.Offset);
             return snap < 0 ? offset : line.Offset + snap;
+        }
+        static bool IsMathRow(LineInfo info) { return info.MathCount > 0 || info.MathRemaining > 0 || info.MathOne; }
+        bool ShowsSourceRow(DocumentLine line, LineInfo info) {
+            return (info.HtmlTagLine || info.Rule || info.SetextUnderline > 0 || info.Toc || IsMathRow(info)) && Raw(line);
         }
         void ApplyHideMarkersInteraction(bool markersTurnedOn) {
             Editor.Options.EnableRectangularSelection = !Options.HideMarkers;
@@ -12148,7 +12210,8 @@ internal static partial class MarkdownLivePreview {
             if (disposed || !Options.HideMarkers || Options.Busy) return false;
             if (Document==null || start<0 || length<=0 || start+length>Document.TextLength) return false;
             if (Editor.TextArea.Selection is ICSharpCode.AvalonEdit.Editing.RectangleSelection) return false;
-            bool grew=false;
+            AlignEditRange(ref from,ref to);
+            bool grew=from!=start || to!=start+length;
             int a,b;
             if (WidenMarkerPairs(from,to,out a,out b)) { from=a; to=b; grew=true; }
             DocumentLine firstLine=Document.GetLineByOffset(from);
@@ -12164,12 +12227,60 @@ internal static partial class MarkdownLivePreview {
             }
             return grew;
         }
+        internal void AlignEditRange(ref int start,ref int end) {
+            start=TableFormulaEdge(start,true);
+            end=TableFormulaEdge(end,false);
+            KeepBlockFrame(ref start,ref end);
+        }
+        void KeepBlockFrame(ref int start,ref int end) {
+            if (!Options.HideMarkers || end<=start) return;
+            DocumentLine line=Document.GetLineByOffset(start);
+            if (end>line.EndOffset) return;
+            LineInfo info=Info(line);
+            if (info.FrameClose<0 || ShowsSourceRow(line,info)) return;
+            int body=line.Offset+info.FrameBody, close=line.Offset+info.FrameClose;
+            bool opens=start<body && end>line.Offset+info.FrameOpen, closes=end>close && start<line.Offset+info.FrameEnd;
+            if (opens==closes) return;
+            start=Math.Max(body,Math.Min(start,close));
+            end=Math.Max(body,Math.Min(end,close));
+        }
+        internal int InsideBlockFrame(int offset) {
+            if (!Options.HideMarkers || offset<0 || offset>Document.TextLength) return offset;
+            DocumentLine line=Document.GetLineByOffset(offset);
+            LineInfo info=Info(line);
+            int body=line.Offset+info.FrameBody, close=line.Offset+info.FrameClose;
+            if (info.FrameClose<0 || offset>=body && offset<=close || offset>line.Offset+info.FrameEnd || ShowsSourceRow(line,info)) return offset;
+            return offset<body ? body : close;
+        }
+        internal int LeaveBlockFrame(int offset,bool lead=true) {
+            if (!Options.HideMarkers || offset<0 || offset>Document.TextLength) return offset;
+            DocumentLine line=Document.GetLineByOffset(offset);
+            LineInfo info=Info(line);
+            int relative=offset-line.Offset, start, end;
+            if (info.FrameClose<0 || relative>info.FrameClose || ShowsSourceRow(line,info)) return offset;
+            if (relative<info.FrameBody && !lead) return offset;
+            if (lead && info.FrameBody<info.FrameClose && (relative<=info.FrameBody || HiddenOpenRun(info,relative,out start,out end) && start<=info.FrameBody)) return line.Offset;
+            if (relative<info.FrameClose && !(HiddenCloseRun(info,relative,out start,out end) && end==info.FrameClose)) return offset;
+            return line.Offset+info.FrameEnd;
+        }
+        int TableFormulaEdge(int offset,bool toStart) {
+            if (!Options.HideMarkers) return offset;
+            DocumentLine line=Document.GetLineByOffset(offset);
+            LineInfo info=Info(line);
+            if (!info.Table || info.Delimiter || info.Cells==null) return offset;
+            Replacement? formula=MarkerAt(info,offset-line.Offset);
+            if (!formula.HasValue || formula.Value.Kind!=ReplacementKind.Math || formula.Value.Level!=0 || !InsideTableCell(info,formula.Value)) return offset;
+            return line.Offset+formula.Value.Start+(toStart ? 0 : formula.Value.Length);
+        }
+        int TableFormulaStep(DocumentLine line,LineInfo info,int offset,int step) {
+            return info.Table && !info.Delimiter && step>=0 ? line.Offset+CrossFormula(info,offset-line.Offset,step-line.Offset) : step;
+        }
         int WidenStart(int offset) {
             DocumentLine line = Document.GetLineByOffset(offset);
             LineInfo info = Info(line);
             int relative = offset - line.Offset;
-            if (Options.HideMarkers && info.HtmlTagLine && Raw(line)) return offset;
-            if (info.Table || info.Delimiter) return offset;
+            if (ShowsSourceRow(line, info)) return offset;
+            if (info.Table || info.Delimiter) return TableFormulaEdge(offset, true);
             if (info.LeadEnd > 0 && relative > 0 && relative < info.LeadEnd) return line.Offset;
             Replacement? marker = MarkerAt(info, relative);
             return marker.HasValue ? line.Offset + marker.Value.Start : offset;
@@ -12178,8 +12289,8 @@ internal static partial class MarkdownLivePreview {
             DocumentLine line = Document.GetLineByOffset(offset);
             LineInfo info = Info(line);
             int relative = offset - line.Offset;
-            if (Options.HideMarkers && info.HtmlTagLine && Raw(line)) return offset;
-            if (info.Table || info.Delimiter) return offset;
+            if (ShowsSourceRow(line, info)) return offset;
+            if (info.Table || info.Delimiter) return TableFormulaEdge(offset, false);
             if (info.LeadEnd > 0 && relative > 0 && relative < info.LeadEnd) return line.Offset + info.LeadEnd;
             Replacement? marker = MarkerAt(info, relative);
             return marker.HasValue ? line.Offset + marker.Value.Start + marker.Value.Length : offset;
@@ -12214,7 +12325,7 @@ internal static partial class MarkdownLivePreview {
             if (info.Table && !allowTable) return false;
             bool grew=false;
             foreach (Replacement marker in info.Replacements) {
-                if (marker.Kind!=ReplacementKind.Hidden || marker.Length<=0 || marker.Prefix) continue;
+                if (marker.Kind!=ReplacementKind.Hidden || marker.Length<=0 || marker.Prefix || marker.Start==info.FrameClose) continue;
                 int markerStart=line.Offset+marker.Start, markerEnd=markerStart+marker.Length;
                 if (from>=markerEnd || to<=markerStart) continue;
                 int pair=PartnerMarkerAny(info,marker);
@@ -12255,13 +12366,9 @@ internal static partial class MarkdownLivePreview {
             string name = TagNameAt(info.Text, at + 1);
             return name != null && String.Equals(name, "details", StringComparison.OrdinalIgnoreCase);
         }
-        bool HiddenUnitDelete(bool back) {
-            int offset = Editor.CaretOffset;
-            if (offset < 0 || offset > Document.TextLength) return false;
-            DocumentLine line = Document.GetLineByOffset(offset);
-            LineInfo info = Info(line);
-            if (info.Code || info.Delimiter || info.SetextUnderline > 0 || info.Toc || info.HtmlTagLine) return false;
-            if (info.Table && (info.Cells == null || info.Cells.Count == 0)) return false;
+        GuardOutcome HiddenUnitDelete(DocumentLine line, LineInfo info, int offset, bool back) {
+            if (info.Code && info.FrameClose < 0 || info.Delimiter || info.SetextUnderline > 0 || info.Toc || info.HtmlTagLine || ShowsSourceRow(line, info)) return GuardOutcome.PassThrough;
+            if (info.Table && (info.Cells == null || info.Cells.Count == 0)) return GuardOutcome.PassThrough;
             int relative = offset - line.Offset;
             if (back) relative = LeadRelative(info, relative);
             int at = -1;
@@ -12273,25 +12380,30 @@ internal static partial class MarkdownLivePreview {
                     if (!back) break;
                 }
             }
-            if (at < 0) return false;
+            if (at < 0) return GuardOutcome.PassThrough;
             Replacement marker = info.Replacements[at];
-            if (info.Table) {
-                if (marker.Kind != ReplacementKind.Hidden || marker.Prefix || marker.Length <= 0) return false;
-                if (!InCellEdges(info, marker.Start, marker.Start + marker.Length)) return false;
-                if (!PairedMarker(LineSpans(info), marker)) return false;
+            if (marker.Kind == ReplacementKind.Math && marker.Level == 0) {
+                if (info.Table && !InsideTableCell(info, marker)) return GuardOutcome.PassThrough;
+                return DeleteFormula(line.Offset + marker.Start, line.Offset + marker.Start + marker.Length, offset, back);
             }
+            if (info.Table && (marker.Kind != ReplacementKind.Hidden || marker.Prefix ||
+                !InCellEdges(info, marker.Start, marker.Start + marker.Length) || !PairedMarker(LineSpans(info), marker))) return GuardOutcome.PassThrough;
             var ranges = new List<Cell>();
-            if (marker.Start < info.LeadEnd && DetailsOnLine(info)) {
+            bool frame = info.FrameClose >= 0 && marker.Start >= info.FrameOpen && marker.Start < info.FrameBody;
+            if ((frame || marker.Start < info.LeadEnd) && DetailsOnLine(info)) {
                 int tagPair = IsTagMarker(info, marker) ? TagPairPartner(info, marker) : -1;
-                if (tagPair < 0) return true;
+                if (tagPair < 0) return GuardOutcome.Applied;
                 ranges.Add(new Cell { Start=marker.Start, End=marker.Start + marker.Length });
                 ranges.Add(new Cell { Start=info.Replacements[tagPair].Start, End=info.Replacements[tagPair].Start + info.Replacements[tagPair].Length });
+            } else if (frame) {
+                ranges.Add(new Cell { Start=info.LeadEnd > 0 ? 0 : info.FrameOpen, End=info.FrameBody });
+                ranges.Add(new Cell { Start=info.FrameClose, End=info.FrameEnd });
             } else if (marker.Start < info.LeadEnd) ranges.Add(new Cell { Start=0, End=info.LeadEnd });
             else {
                 LinkPart link = LinkAround(info, marker);
                 bool linkUnit = link != null && ((link.Url != null && link.Url.StartsWith("#^", StringComparison.Ordinal)) ||
                     (link.Start >= 0 && link.Start < info.Text.Length && info.Text[link.Start] == '<'));
-                if (link != null && !linkUnit && (marker.Start == link.Start || marker.Start + marker.Length == link.Start + link.Length)) return false;
+                if (link != null && !linkUnit && (marker.Start == link.Start || marker.Start + marker.Length == link.Start + link.Length)) return GuardOutcome.PassThrough;
                 if (linkUnit) AddLinkRanges(info, link, ranges);
                 else {
                     ranges.Add(new Cell { Start=marker.Start, End=marker.Start + marker.Length });
@@ -12299,12 +12411,19 @@ internal static partial class MarkdownLivePreview {
                         ? TagPairPartner(info, marker)
                         : PartnerMarkerAny(info, marker);
                     if (pair >= 0) ranges.Add(new Cell { Start=info.Replacements[pair].Start, End=info.Replacements[pair].Start + info.Replacements[pair].Length });
-                    else if (info.Table) return false;
+                    else if (info.Table) return GuardOutcome.PassThrough;
                 }
             }
-            if (ranges.Count == 0) return false;
-            ApplyUnitDelete(line, ranges);
-            return true;
+            return ranges.Count == 0 ? GuardOutcome.PassThrough : ApplyUnitDelete(line, info, ranges);
+        }
+        GuardOutcome DeleteFormula(int start, int end, int caret, bool back) {
+            SetEditSelection(start, end, caret);
+            GuardOutcome outcome = GuardSelectionEdit(start, end - start, string.Empty, back ? EditOrigin.Backspace : EditOrigin.Delete, false, false);
+            if (outcome == GuardOutcome.Refused) SetEditSelection(caret, caret, caret);
+            if (outcome != GuardOutcome.PassThrough) return outcome;
+            int length;
+            ReadCurrentEditRange(out start, out length);
+            return ApplyCaretDelete(start, length, string.Empty, start);
         }
         static LinkPart LinkAround(LineInfo info, Replacement marker) {
             if (info.Links == null) return null;
@@ -12386,7 +12505,7 @@ internal static partial class MarkdownLivePreview {
             int step = back ? 1 : -1;
             for (int i = back ? 0 : info.Replacements.Count - 1; i >= 0 && i < info.Replacements.Count; i += step) {
                 Replacement candidate = info.Replacements[i];
-                if (candidate.Kind != ReplacementKind.Hidden || candidate.Length <= 0) continue;
+                if (candidate.Kind != ReplacementKind.Hidden && !candidate.Prefix || candidate.Length <= 0) continue;
                 if (back ? candidate.Start <= marker.Start : candidate.Start >= marker.Start) continue;
                 if (candidate.Start + 1 >= text.Length || text[candidate.Start] != '<') continue;
                 bool candidateClosing = text[candidate.Start + 1] == '/';
@@ -12619,7 +12738,7 @@ internal static partial class MarkdownLivePreview {
             return false;
         }
         static bool HiddenCloser(LineInfo info, Replacement marker) {
-            return marker.Kind == ReplacementKind.Hidden && marker.Length > 0 && !marker.Prefix && PartnerMarker(info, marker, false) >= 0;
+            return marker.Kind == ReplacementKind.Hidden && marker.Length > 0 && !marker.Prefix && marker.Start != info.FrameClose && PartnerMarker(info, marker, false) >= 0;
         }
         static bool HiddenOpener(LineInfo info, Replacement marker) {
             return marker.Kind == ReplacementKind.Hidden && marker.Length > 0 && !marker.Prefix && PartnerMarker(info, marker, true) >= 0;
@@ -12637,7 +12756,7 @@ internal static partial class MarkdownLivePreview {
             }
             return found;
         }
-        void ApplyUnitDelete(DocumentLine line, List<Cell> ranges) {
+        GuardOutcome ApplyUnitDelete(DocumentLine line, LineInfo info, List<Cell> ranges) {
             ranges.Sort(delegate(Cell a, Cell b) { return a.Start.CompareTo(b.Start); });
             var merged = new List<Cell>();
             foreach (Cell range in ranges) {
@@ -12649,19 +12768,11 @@ internal static partial class MarkdownLivePreview {
                 }
                 merged.Add(range);
             }
-            if (merged.Count == 0) return;
-            if (merged.Count == 1 && GuardEmptyCellDelete(line, Info(line), merged[0].Start, merged[0].End) != GuardOutcome.PassThrough) return;
-            int lineOffset = line.Offset;
+            if (merged.Count == 0) return GuardOutcome.Applied;
+            if (merged.Count == 1) return ApplyCaretDelete(line, info, merged[0].Start, merged[0].End);
             var plan = new List<SourceEdit>(merged.Count);
-            foreach (Cell range in merged) plan.Add(new SourceEdit(lineOffset + range.Start, range.End - range.Start, string.Empty));
-            if (RectangleSelectionHelper.JoinsNewline(Document, plan) || StructureGate(plan)) return;
-            int caret = lineOffset + merged[0].Start;
-            Document.BeginUpdate();
-            try {
-                for (int i = merged.Count - 1; i >= 0; i--) Document.Remove(lineOffset + merged[i].Start, merged[i].End - merged[i].Start);
-            } finally { Document.EndUpdate(); }
-            int limit = Document.GetLineByOffset(Math.Min(caret, Document.TextLength)).EndOffset;
-            Editor.TextArea.Caret.Offset = Math.Max(0, Math.Min(caret, limit));
+            for (int i = merged.Count - 1; i >= 0; i--) plan.Add(new SourceEdit(line.Offset + merged[i].Start, merged[i].End - merged[i].Start, string.Empty));
+            return ApplyCaretDelete(plan, line.Offset + merged[0].Start);
         }
         void TextAreaKeyInput(object sender, EventArgs e) {
             if (disposed) return;
@@ -13263,6 +13374,9 @@ internal static partial class MarkdownLivePreview {
                 QueueCaretGuard();
             }));
         }
+#if PROBES
+        internal bool AwaitsBlockWarmupProbe(int number) { return blockWarmWork != null && !blocks.IsKnown(number); }
+#endif
         bool ResolveThrough(int number, int maxSteps = KeystrokeBlockScanLimit) {
             if (blocks.IsCurrentFor(Document) && (blocks.IsKnown(number) ||
                 (maxSteps > KeystrokeBlockScanLimit || blockWarmWork == null || number - blocks.ResolvedThrough <= BlockWarmSlice) &&
@@ -13281,7 +13395,7 @@ internal static partial class MarkdownLivePreview {
         LineInfo ScanInfo(DocumentLine line) {
             return ReadLineInfo(line, false);
         }
-        LineInfo ReadLineInfo(DocumentLine line, bool retain) {
+        LineInfo ReadLineInfo(DocumentLine line, bool retain, int maxSteps = KeystrokeBlockScanLimit) {
             LineInfo info;
             if (line != null && lines.TryGetValue(line, out info)) {
                 if (info.FrontGen != FrontGeneration) lines.Remove(line);
@@ -13290,7 +13404,7 @@ internal static partial class MarkdownLivePreview {
             // AvalonEdit reuses the first DocumentLine during Rebuild and can detach other lines without marking them IsDeleted.
             line = CurrentDocumentLine(line);
             if (line == null) return new LineInfo { Text = string.Empty, StateKnown = false };
-            if (!ResolveThrough(line.LineNumber)) {
+            if (!ResolveThrough(line.LineNumber, maxSteps)) {
                 lines.Remove(line);
                 return new LineInfo { Text = ShortText(Document, line), StateKnown = false };
             }
@@ -13301,7 +13415,7 @@ internal static partial class MarkdownLivePreview {
             #if PROBES
             long parseStart = System.Diagnostics.Stopwatch.GetTimestamp();
 #endif
-            LineBlockInfo block = BlockAt(Document, line);
+            LineBlockInfo block = BlockAt(Document, line, false, maxSteps);
             if (!block.StateKnown) {
                 QueueBlockWarmup(line.LineNumber);
                 return new LineInfo { Text = ShortText(Document, line), StateKnown = false };
@@ -13342,6 +13456,7 @@ internal static partial class MarkdownLivePreview {
             if (closeSpacePending && offset == closeSpaceCaret &&
                 closeSpaceStart >= 0 && closeSpaceStart <= Document.TextLength && PendingCloseSpaceIntact())
                 return closeSpaceStart;
+            offset = Math.Min(offset, InsideBlockFrame(offset));
             DocumentLine line = Document.GetLineByOffset(offset);
             LineInfo info = Info(line);
             if (info != null && info.Text != null && !info.Table) {
@@ -15041,6 +15156,7 @@ internal static partial class MarkdownLivePreview {
         }
         internal int TypingStyleRelative(DocumentLine line, LineInfo info, int offset) {
             if (line == null) return 0;
+            offset = Math.Min(offset, InsideBlockFrame(offset));
             int relative = offset - line.Offset;
             if (info == null || info.Text == null) return relative;
             int start, end;
@@ -15537,17 +15653,19 @@ internal static partial class MarkdownLivePreview {
         }
         int contentStart = open.End, contentLength = (hasClose ? open.CloseStart : text.Length) - open.End;
         string name = open.Name;
+        info.FrameOpen = (detailsOpen ?? open).Start;
+        info.FrameBody = contentStart;
         if (name.Length == 2 && name[0] == 'h' && name[1] >= '1' && name[1] <= '6') {
             info.Heading = name[1] - '0';
             info.HideHeadingPrefix(open.Start, open.End - open.Start);
-            info.Hide(open.CloseStart, open.CloseEnd - open.CloseStart);
+            info.HideFrameClose(open.CloseStart, open.CloseEnd - open.CloseStart);
             ParseInline(info, contentStart, session);
             return true;
         }
         if (name == "pre") {
             info.Code = true;
             info.HidePrefix(open.Start, open.End - open.Start);
-            info.Hide(open.CloseStart, open.CloseEnd - open.CloseStart);
+            info.HideFrameClose(open.CloseStart, open.CloseEnd - open.CloseStart);
             return true;
         }
         if (name == "li") {
@@ -15558,21 +15676,21 @@ internal static partial class MarkdownLivePreview {
             string label = HtmlItemLabel(info.HtmlListKind, itemNumber);
             info.Replacements.Add(new Replacement { Start=open.Start, Length=open.End - open.Start,
                 Kind=info.HtmlListKind == 2 ? ReplacementKind.Number : ReplacementKind.Bullet, Label=label, Prefix=true });
-            if (hasClose) info.Hide(open.CloseStart, open.CloseEnd - open.CloseStart);
+            if (hasClose) info.HideFrameClose(open.CloseStart, open.CloseEnd - open.CloseStart);
             ParseInline(info, contentStart, session);
             return true;
         }
         if (name == "dt") {
             info.AddStyle(contentStart, contentLength, Style.Bold, null);
             info.HidePrefix(open.Start, open.End - open.Start);
-            info.Hide(open.CloseStart, open.CloseEnd - open.CloseStart);
+            info.HideFrameClose(open.CloseStart, open.CloseEnd - open.CloseStart);
             ParseInline(info, contentStart, session);
             return true;
         }
         if (name == "dd") {
             info.Replacements.Add(new Replacement { Start=open.Start, Length=open.End - open.Start,
                 Kind=ReplacementKind.Spacer, Width=1.5, Scaled=true, Prefix=true });
-            info.Hide(open.CloseStart, open.CloseEnd - open.CloseStart);
+            info.HideFrameClose(open.CloseStart, open.CloseEnd - open.CloseStart);
             ParseInline(info, contentStart, session);
             return true;
         }
@@ -15587,7 +15705,7 @@ internal static partial class MarkdownLivePreview {
             info.HidePrefix(open.Start, open.End - open.Start);
             info.AddStyle(prefixStart, open.End - prefixStart, Style.Muted | Style.Small, null);
             info.AddStyle(contentStart, contentLength, Style.Bold, null);
-            info.Hide(open.CloseStart, open.CloseEnd - open.CloseStart);
+            info.HideFrameClose(open.CloseStart, open.CloseEnd - open.CloseStart);
             ParseInline(info, contentStart, session);
             return true;
         }
@@ -15595,14 +15713,14 @@ internal static partial class MarkdownLivePreview {
             info.HtmlAlign = 1;
             info.AddStyle(contentStart, contentLength, Style.Muted | Style.Small, null);
             info.HidePrefix(open.Start, open.End - open.Start);
-            info.Hide(open.CloseStart, open.CloseEnd - open.CloseStart);
+            info.HideFrameClose(open.CloseStart, open.CloseEnd - open.CloseStart);
             ParseInline(info, contentStart, session);
             return true;
         }
         if (name == "blockquote") {
             info.PushHtmlBar(false);
             info.HidePrefix(open.Start, open.End - open.Start);
-            info.Hide(open.CloseStart, open.CloseEnd - open.CloseStart);
+            info.HideFrameClose(open.CloseStart, open.CloseEnd - open.CloseStart);
             ParseInline(info, contentStart, session);
             return true;
         }
@@ -15611,7 +15729,7 @@ internal static partial class MarkdownLivePreview {
             if (align == 0) return false;
             info.HtmlAlign = align;
             info.HidePrefix(open.Start, open.End - open.Start);
-            info.Hide(open.CloseStart, open.CloseEnd - open.CloseStart);
+            info.HideFrameClose(open.CloseStart, open.CloseEnd - open.CloseStart);
             ParseInline(info, contentStart, session);
             return true;
         }

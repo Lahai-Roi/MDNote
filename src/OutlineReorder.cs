@@ -20,11 +20,17 @@ internal static class OutlineReorder {
         readonly List<FailedOpener> failedOpeners=new List<FailedOpener>();
         readonly HashSet<int> literalTags=new HashSet<int>();
         readonly Dictionary<int,List<DetailsFold.Block>> enclosing=new Dictionary<int,List<DetailsFold.Block>>();
-        internal Boundaries(TextDocument document){
-            var snapshot=document.CreateSnapshot();Version=snapshot.Version;
+        internal readonly MarkdownLivePreview.ChapterSlotScan Slots;
+        internal Boundaries(TextDocument document):this(document,delegate(Action<MarkdownLivePreview.StreamBlockLine> visit){
+            MarkdownLivePreview.WalkBlocks(document.CreateSnapshot(),CancellationToken.None,visit);
+        }){}
+        internal Boundaries(TextDocument document,Action<Action<MarkdownLivePreview.StreamBlockLine>> walk){
+            Version=document.Version;
             var stack=new List<int>();
             bool verbatim=false,openAfter=false;
-            MarkdownLivePreview.WalkBlocks(snapshot,CancellationToken.None,delegate(MarkdownLivePreview.StreamBlockLine row){
+            var slots=new MarkdownLivePreview.ChapterSlotScan(document.LineCount);Slots=slots;
+            walk(delegate(MarkdownLivePreview.StreamBlockLine row){
+                slots.Visit(row);
                 var b=row.Block;
                 bool openBefore=b.InFrontMatter||MarkdownLivePreview.IsVerbatimOpen(b.Before);
                 if(openBefore!=verbatim){verbatimChanges.Add(row.LineNumber);verbatim=openBefore;}
@@ -72,9 +78,19 @@ internal static class OutlineReorder {
         }
     }
     static readonly ConditionalWeakTable<List<HeadingEntry>,Boundaries> boundaries=new ConditionalWeakTable<List<HeadingEntry>,Boundaries>();
+    internal static HeadingStructure Capture(TextDocument document){
+        HeadingStructure headings=null;
+        var bounds=new Boundaries(document,delegate(Action<MarkdownLivePreview.StreamBlockLine> visit){
+            headings=HeadingStructure.Capture(document,CancellationToken.None,visit);
+        });
+        boundaries.Add(headings.Entries,bounds);
+        return headings;
+    }
+#if PROBES
     internal static void PrepareBoundaries(TextDocument document,List<HeadingEntry> headings){
         boundaries.GetValue(headings,key=>new Boundaries(document));
     }
+#endif
     internal static int FindHeadingIndexByOffset(List<HeadingEntry> headings,int offset){
         int lo=0,hi=headings.Count-1;
         while(lo<=hi){int mid=lo+(hi-lo)/2,at=headings[mid].Offset;
@@ -82,27 +98,69 @@ internal static class OutlineReorder {
         }
         return -1;
     }
+    static bool SourceComplete(TextDocument document,Boundaries bounds,HeadingEntry src,Func<DocumentLine,bool> isLiteralLine){
+        int owner=bounds.Before(src.LineNumber);
+        if(owner!=bounds.Before(src.SectionEndLine+1)||bounds.InsideVerbatim(src.LineNumber)||bounds.InsideVerbatim(src.SectionEndLine+1))return false;
+        if(owner==0)return true;
+        var start=bounds.Enclosing(document,src.LineNumber,isLiteralLine);
+        var end=bounds.Enclosing(document,src.SectionEndLine,isLiteralLine);
+        for(int i=0;i<start.Count;i++)
+            if(i>=end.Count||start[i].Opener!=end[i].Opener||start[i].Closer.LineNumber<=src.SectionEndLine)return false;
+        return true;
+    }
+    static bool TargetOutsideVerbatim(Boundaries bounds,int sourceFirst,int sourceLast,int targetLine){
+        return !bounds.InsideVerbatim(targetLine)&&!bounds.AffectsFailedOpener(sourceFirst,sourceLast,targetLine);
+    }
+    static Boundaries CurrentBoundaries(TextDocument document,List<HeadingEntry> headings){
+        var bounds=boundaries.GetValue(headings,key=>new Boundaries(document));
+        return Object.ReferenceEquals(bounds.Version,document.Version)?bounds:null;
+    }
+    internal static bool CanCopy(TextDocument document,List<HeadingEntry> headings,int sourceIndex){
+        if(document==null||headings==null||sourceIndex<0||sourceIndex>=headings.Count)return false;
+        var bounds=CurrentBoundaries(document,headings);
+        return bounds!=null&&SourceComplete(document,bounds,headings[sourceIndex],null);
+    }
+    internal static bool SlotOpen(TextDocument document,List<HeadingEntry> headings,int line){
+        if(document==null||headings==null||line<1||line>document.LineCount+1)return false;
+        var bounds=CurrentBoundaries(document,headings);
+        return bounds!=null&&SlotOpen(bounds,line);
+    }
+    static bool SlotOpen(Boundaries bounds,int line){
+        return !bounds.Slots.Blocked(line)&&bounds.Before(line)==0&&TargetOutsideVerbatim(bounds,Int32.MaxValue,0,line);
+    }
+    internal static int NearestSlot(TextDocument document,List<HeadingEntry> headings,int line,bool down,Func<int,bool> hidden){
+        var bounds=CurrentBoundaries(document,headings);
+        if(bounds==null)return 0;
+        int last=document.LineCount+1;
+        for(int step=0;step<=last;step++){
+            int near=down?line+step:line-step,far=down?line-step:line+step;
+            if(near>=1&&near<=last&&SlotOpen(bounds,near)&&!hidden(near))return near;
+            if(far>=1&&far<=last&&SlotOpen(bounds,far)&&!hidden(far))return far;
+        }
+        return 0;
+    }
+    internal static bool InsideObject(TextDocument document,List<HeadingEntry> headings,int line){
+        var bounds=CurrentBoundaries(document,headings);
+        return bounds==null||bounds.Slots.Solid(line);
+    }
     internal static bool CanMove(TextDocument document,List<HeadingEntry> headings,int sourceIndex,int targetIndex,bool insertAfter,Func<DocumentLine,bool> isLiteralLine){
         if(document==null||headings==null||sourceIndex<0||sourceIndex>=headings.Count||targetIndex<0||targetIndex>=headings.Count)return false;
         var src=headings[sourceIndex];var tgt=headings[targetIndex];
         if(tgt.LineNumber>=src.LineNumber&&tgt.LineNumber<=src.SectionEndLine)return false;
         int at=insertAfter?tgt.SectionEndOffset:tgt.Offset;
         if(at>=src.Offset&&at<=src.SectionEndOffset)return false;
-        var bounds=boundaries.GetValue(headings,key=>new Boundaries(document));
-        if(!Object.ReferenceEquals(bounds.Version,document.Version))return false;
+        var bounds=CurrentBoundaries(document,headings);
+        if(bounds==null)return false;
         int targetLine=insertAfter?tgt.SectionEndLine+1:tgt.LineNumber;
         int owner=bounds.Before(src.LineNumber);
-        if(owner!=bounds.Before(src.SectionEndLine+1)||owner!=bounds.Before(targetLine))return false;
-        if(bounds.InsideVerbatim(src.LineNumber)||bounds.InsideVerbatim(src.SectionEndLine+1)||bounds.InsideVerbatim(targetLine)||
-            bounds.AffectsFailedOpener(src.LineNumber,src.SectionEndLine,targetLine))return false;
+        if(owner!=bounds.Before(targetLine)||!SourceComplete(document,bounds,src,isLiteralLine)||
+            !TargetOutsideVerbatim(bounds,src.LineNumber,src.SectionEndLine,targetLine))return false;
         if(!MarkdownLivePreview.ChapterSeamsKeepStructure(document,src.LineNumber,src.SectionEndLine,targetLine))return false;
         if(owner==0)return true;
         var start=bounds.Enclosing(document,src.LineNumber,isLiteralLine);
-        var end=bounds.Enclosing(document,src.SectionEndLine,isLiteralLine);
         var target=bounds.Enclosing(document,targetLine,isLiteralLine);
         if(start.Count!=target.Count)return false;
-        for(int i=0;i<start.Count;i++)
-            if(i>=end.Count||start[i].Opener!=end[i].Opener||start[i].Closer.LineNumber<=src.SectionEndLine||start[i].Opener!=target[i].Opener)return false;
+        for(int i=0;i<start.Count;i++)if(start[i].Opener!=target[i].Opener)return false;
         return true;
     }
     internal static ChapterMovePlan PlanMove(TextDocument document,List<HeadingEntry> headings,int sourceIndex,int targetIndex,bool insertAfter,string documentNewline,Func<DocumentLine,bool> isLiteralLine){

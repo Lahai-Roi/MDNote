@@ -248,6 +248,41 @@ static class HtmlExportProbe {
             "html=["+w290QuoteCodeHtml+"] txt=["+w290QuoteCodeTxt+"]");
         string w290DetList=Norm(HtmlExporter.Convert("<details><summary>Items</summary>\n<ul>\n<li>One\n<li>Two\n</details>","",""));
         Check("w290-details-summary-closes-list",w290DetList.Contains("</ul>\n</details>")&&!w290DetList.EndsWith("</li>\n",StringComparison.Ordinal),w290DetList);
+        foreach(string newline in new[]{"\n","\r\n"}){
+            string name=newline=="\n"?"-lf":"-crlf";
+            Has("s48-p-align-multiline"+name,HtmlExporter.Convert("<p align=\"center\">\n내용\n</p>".Replace("\n",newline),"",""),
+                "<article>\n<div align=\"center\">\n<p>내용</p>\n</div>\n</article>");
+            Has("s48-p-align-blocks"+name,HtmlExporter.Convert("<p align=\"right\">\n\na\n\n- b\n\n</p>\n\nafter".Replace("\n",newline),"",""),
+                "<article>\n<div align=\"right\">\n<p>a</p>\n<ul>\n<li>b</li>\n</ul>\n</div>\n<p>after</p>\n</article>");
+            Has("s48-p-closed-by-parent"+name,HtmlExporter.Convert("<div>\n<p align=\"center\">\na\n</div>\n\nafter".Replace("\n",newline),"",""),
+                "<article>\n<div>\n<div align=\"center\">\n<p>a</p>\n</div>\n</div>\n<p>after</p>\n</article>");
+        }
+        const string s48Open="<p align=\"center\">\n",s48Div="<article>\n<div align=\"center\">\n",s48Plain="<article>\n<p align=\"center\">\n",s48Body="<p>Body</p>\n</article>";
+        foreach(var row in new[]{
+            new[]{"nested","<p align=\"right\">\na\n</p>\nb\n</p>\n\nBody","<div align=\"right\">\n<p>a</p>\n</div>\n<p>b</p>\n</div>\n"+s48Body},
+            new[]{"html-list","<ul>\n<li>a</li>\n</ul>\n</p>\n\nBody","<ul>\n<li>a</li>\n</ul>\n</div>\n"+s48Body},
+            new[]{"picture","a <picture><b>b</b></picture>\n</p>\n\nBody",""},
+            new[]{"fence","```\n</p>\n```\n\n</p>\n\nBody","<pre><code>&lt;/p&gt;</code></pre>\n</div>\n"+s48Body},
+            new[]{"math","$$\n</p>\n$$\n\n</p>\n\nBody","<pre><code class=\"language-math\">&lt;/p&gt;</code></pre>\n</div>\n"+s48Body},
+            new[]{"pre","<pre>\n</p>\n</pre>\n\n</p>\n\nBody","<pre>\n&lt;/p&gt;\n</pre>\n</div>\n"+s48Body}})
+            Has("s48-p-closed-"+row[0],HtmlExporter.Convert(s48Open+row[1],"",""),s48Div+row[2],"</div>\n"+s48Body);
+        Has("s48-p-closed-html-table",HtmlExporter.Convert(s48Open+"<table>\n<tr><td>a\n</p>\n</td></tr>\n</table>\n\n</p>\n\nBody","",""),s48Div,"</table></div>\n</div>\n"+s48Body);
+        foreach(var row in new[]{
+            new[]{"trailing","Title</p>\n\nBody","<p>Title&lt;/p&gt;</p>\n"+s48Body},
+            new[]{"trailing-second-row","a\nTitle</p>\n\nBody","<p>a<br>\nTitle&lt;/p&gt;</p>\n"+s48Body},
+            new[]{"trailing-item","- Title</p>\n\nBody","<ul>\n<li>Title&lt;/p&gt;</li>\n</ul>\n"+s48Body},
+            new[]{"trailing-quote","> Title</p>\n\nBody","<blockquote>\n<p>Title&lt;/p&gt;</p>\n</blockquote>\n"+s48Body},
+            new[]{"trailing-text-after","Title</p> Body","<p>Title&lt;/p&gt; Body</p>\n</article>"},
+            new[]{"trailing-then-closed","Title</p>\n\nBody\n\n<p align=\"right\">\nx\n</p>","<p>Title&lt;/p&gt;</p>\n<p>Body</p>\n<div align=\"right\">\n<p>x</p>\n</div>\n</article>"},
+            new[]{"container-left-open","<div>\na\n</p>\n\nBody","<div>\n<p>a</p>\n</p>\n"+s48Body},
+            new[]{"unclosed","a\n\nBody","<p>a</p>\n"+s48Body},
+            new[]{"past-line-limit",String.Concat(System.Linq.Enumerable.Repeat("\n",MarkdownLivePreview.HtmlLineLimit))+"</p>\n\nBody","</p>\n"+s48Body}})
+            Has("s48-p-plain-"+row[0],HtmlExporter.Convert(s48Open+row[1],"",""),s48Plain+row[2]);
+        string s48InDiv=HtmlExporter.Convert("<div>\n"+s48Open+"Title</p>\n\nBody\n</div>","","");
+        Has("s48-p-plain-trailing-in-div",s48InDiv,"<article>\n<div>\n<p align=\"center\">\n<p>Title&lt;/p&gt;</p>\n<p>Body</p>\n</div>\n</article>");
+        Check("s48-p-trailing-body-not-aligned",!s48InDiv.Contains("<div align"),s48InDiv);
+        Has("s48-p-trailing-close-unmatched",HtmlExporter.Convert("Title</p>\n\nBody","",""),"<article>\n<p>Title&lt;/p&gt;</p>\n"+s48Body);
+        Has("s48-p-one-line",HtmlExporter.Convert("<p align=\"center\">a</p>","",""),"<article>\n<p align=\"center\">a</p>\n</article>");
         var w290Unicode=new ICSharpCode.AvalonEdit.Document.TextDocument("a\u2028![p](x.png)");
         var w290UnicodeImages=MarkdownLivePreview.ImageSpans(w290Unicode);
         Check("w290-unicode-line-separator-image",w290UnicodeImages.Count==1,"count="+w290UnicodeImages.Count);
@@ -807,6 +842,7 @@ static class HtmlExportProbe {
 
         SaveAsLinkChecks(root,exportDir,md);
         SaveAsConflictChecks(root,exportDir,md);
+        SaveAsStagedPictureChecks(root);
     }
     [System.Runtime.InteropServices.DllImport("kernel32.dll",CharSet=System.Runtime.InteropServices.CharSet.Unicode,ExactSpelling=true,SetLastError=true)]
     [return:System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.U1)]
@@ -1050,6 +1086,118 @@ static class HtmlExportProbe {
         }finally{
             HtmlExporter.WriteObserver=null;
             MainWindow.SaveTargetPicker=null;
+            MainWindow.ConflictAnswer=null;
+            MainWindow.ConflictPrompts=0;
+            CloseDocument(window);
+        }
+    }
+    static string FolderFiles(string folder){
+        if(!Directory.Exists(folder))return "(none)";
+        var names=new List<string>();
+        foreach(string file in Directory.GetFiles(folder))names.Add(Path.GetFileName(file));
+        names.Sort(StringComparer.Ordinal);
+        return String.Join(";",names.ToArray());
+    }
+    static void SaveTo(MainWindow window,string target,NativeSaveDialog.HtmlExportMode mode){
+        MainWindow.SaveTargetPicker=delegate(string name){return target;};
+        MainWindow.SaveTargetHtmlMode=mode;
+        try{Call(window,"Save",true);}
+        finally{MainWindow.SaveTargetPicker=null;MainWindow.SaveTargetHtmlMode=NativeSaveDialog.HtmlExportMode.None;}
+        Pump();
+    }
+    static void SaveAsStagedPictureChecks(string root){
+        const NativeSaveDialog.HtmlExportMode Linked=NativeSaveDialog.HtmlExportMode.Linked,Embedded=NativeSaveDialog.HtmlExportMode.Embedded;
+        string baseDir=Path.Combine(root,"staged-"+DateTime.Now.Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        string staging=Path.Combine(baseDir,"staging"),outDir=Path.Combine(baseDir,"out");
+        Directory.CreateDirectory(staging);Directory.CreateDirectory(outDir);
+        string picture=Path.Combine(staging,"pic.png"),tablePicture=Path.Combine(staging,"table pic.png");
+        File.WriteAllBytes(picture,new byte[]{0x89,0x50,0x4E,0x47,0x0D,0x0A,0x1A,0x0A,1,2,3,4});
+        File.WriteAllBytes(tablePicture,new byte[]{0x89,0x50,0x4E,0x47,0x0D,0x0A,0x1A,0x0A,5,6,7,8});
+        const string both="pic.png;table pic.png";
+        string reference=MarkdownCommands.ImageReference("",picture);
+        string body="[TOC]\n\n# ![h]("+reference+") T\n\n![p]("+reference+")\n\n<table><tr><td><img src=\""+tablePicture+"\" alt=\"t\"></td></tr></table>\n\n![gone]("
+            +MarkdownCommands.ImageReference("",Path.Combine(staging,"missing.png"))+")\n";
+        string oldStaging=MainWindow.ImageTempFolderOverride;
+        int oldFileCap=HtmlExporter.ProbeMaxImageBytes;
+        MainWindow window=null;
+        try{
+            MainWindow.ImageTempFolderOverride=staging;
+            MainWindow.ConflictAnswer=MessageBoxResult.No;
+            window=NewWindow();window.SetMode(true);window.SetText(body);Pump();
+            string before=DocumentState(window),typed=((SourceEditor)Peek(window,"source")).Document.Text;
+
+            string page=Path.Combine(outDir,"page.html"),pageFolder=Path.Combine(outDir,"page");
+            SaveTo(window,page,Linked);
+            string written=File.Exists(page)?Read(page):"";
+            Has("staged-export-links-copies",written,"<img src=\"page/pic.png\" alt=\"h\">","<img src=\"page/pic.png\" alt=\"p\">","<td><img src=\"page/table%20pic.png\" alt=\"t\"></td>");
+            Has("staged-export-missing-file-link-unchanged",written,"src=\"../staging/missing.png\"");
+            Lacks("staged-export-no-staging-link",written,"staging/pic.png","staging/table");
+            Check("staged-export-copies-once",FolderFiles(pageFolder)==both&&File.Exists(picture)&&File.Exists(tablePicture),FolderFiles(pageFolder));
+            Check("staged-export-document-unchanged",DocumentState(window)==before&&((SourceEditor)Peek(window,"source")).Document.Text==typed,"before="+before+" after="+DocumentState(window));
+            SaveTo(window,page,Linked);
+            Check("staged-export-again-reuses-copies",FolderFiles(pageFolder)==both&&Read(page)==written,FolderFiles(pageFolder));
+
+            string pure=Path.Combine(outDir,"pure.html");
+            Has("staged-convert-keeps-staging-link",HtmlExporter.Convert(body,"",pure),"src=\"../staging/pic.png\"");
+            Check("staged-convert-writes-nothing",!Directory.Exists(Path.Combine(outDir,"pure")),"a picture folder was made by Convert");
+
+            string clashFolder=Path.Combine(outDir,"clash"),clash=Path.Combine(outDir,"clash.html");
+            Directory.CreateDirectory(clashFolder);File.WriteAllText(Path.Combine(clashFolder,"pic.png"),"other picture");
+            SaveTo(window,clash,Linked);
+            Has("staged-export-name-clash-link",File.Exists(clash)?Read(clash):"","src=\"clash/pic-2.png\"");
+            Check("staged-export-name-clash-keeps-existing",FolderFiles(clashFolder)=="pic-2.png;pic.png;table pic.png"&&File.ReadAllText(Path.Combine(clashFolder,"pic.png"))=="other picture",FolderFiles(clashFolder));
+
+            foreach(bool existing in new[]{false,true}){
+                string name=existing?"race-existing":"race-new";
+                string race=Path.Combine(outDir,name+".html"),raceFolder=Path.Combine(outDir,name),during=null;
+                if(existing){Directory.CreateDirectory(raceFolder);File.WriteAllText(Path.Combine(raceFolder,"keep.txt"),"mine");}
+                HtmlExporter.WriteObserver=delegate(string phase){
+                    if(phase!="durable-temp")return;
+                    during=FolderFiles(raceFolder);File.WriteAllText(race,"EXTERNAL");
+                };
+                MainWindow.ConflictPrompts=0;
+                SaveTo(window,race,Linked);
+                HtmlExporter.WriteObserver=null;
+                Check("staged-export-conflict-removes-copies-"+name,MainWindow.ConflictPrompts==1&&Read(race)=="EXTERNAL"&&during==(existing?"keep.txt;":"")+both
+                    &&FolderFiles(raceFolder)==(existing?"keep.txt":"(none)")&&File.Exists(picture)&&File.Exists(tablePicture),"prompts="+MainWindow.ConflictPrompts+" during="+during+" after="+FolderFiles(raceFolder));
+            }
+
+            string published=Path.Combine(outDir,"published.html");
+            File.WriteAllText(published,"OLD");
+            DiskFile.ReplaceOverride=delegate(string temp,string destination,string displaced){File.Replace(temp,destination,displaced);File.WriteAllText(destination,"EXTERNAL");};
+            MainWindow.ConflictPrompts=0;
+            try{SaveTo(window,published,Linked);}finally{DiskFile.ReplaceOverride=null;}
+            Check("staged-export-published-conflict-keeps-copies",MainWindow.ConflictPrompts==1&&FolderFiles(Path.Combine(outDir,"published"))==both,"prompts="+MainWindow.ConflictPrompts+" files="+FolderFiles(Path.Combine(outDir,"published")));
+
+            string failed=Path.Combine(outDir,"failed.html");
+            HtmlExporter.WriteObserver=delegate(string phase){if(phase=="writing-temp")throw new IOException("simulated disk error");};
+            SaveTo(window,failed,Linked);
+            HtmlExporter.WriteObserver=null;
+            Check("staged-export-write-failure-removes-copies",(bool)Peek(window,"LastSaveReported")&&!File.Exists(failed)&&!Directory.Exists(Path.Combine(outDir,"failed")),FolderFiles(Path.Combine(outDir,"failed")));
+
+            string blocked=Path.Combine(outDir,"blocked.html");
+            File.WriteAllText(Path.Combine(outDir,"blocked"),"a file in the way");
+            SaveTo(window,blocked,Linked);
+            Check("staged-export-copy-failure-fails-export",(bool)Peek(window,"LastSaveReported")&&!File.Exists(blocked)&&File.ReadAllText(Path.Combine(outDir,"blocked"))=="a file in the way","failure="+Peek(window,"LastSaveFailure"));
+
+            string embedded=Path.Combine(outDir,"embedded.html");
+            SaveTo(window,embedded,Embedded);
+            Check("staged-export-embedded-needs-no-folder",File.Exists(embedded)&&Read(embedded).IndexOf("data:image/png;base64,",StringComparison.Ordinal)>=0&&!Directory.Exists(Path.Combine(outDir,"embedded")),FolderFiles(Path.Combine(outDir,"embedded")));
+            string overLimit=Path.Combine(outDir,"over.html");
+            HtmlExporter.ProbeMaxImageBytes=4;
+            SaveTo(window,overLimit,Embedded);
+            HtmlExporter.ProbeMaxImageBytes=oldFileCap;
+            written=File.Exists(overLimit)?Read(overLimit):"";
+            Has("staged-export-embedded-over-limit-links-copy",written,"src=\"over/pic.png\"","src=\"over/table%20pic.png\"");
+            Check("staged-export-embedded-over-limit-copies",FolderFiles(Path.Combine(outDir,"over"))==both&&written.IndexOf("data:image/",StringComparison.Ordinal)<0,FolderFiles(Path.Combine(outDir,"over")));
+
+            string document=Path.Combine(outDir,"page.md");
+            SaveTo(window,document,NativeSaveDialog.HtmlExportMode.None);
+            Check("staged-export-then-document-save-shares-copies",File.Exists(document)&&Read(document).IndexOf("![p](page/pic.png)",StringComparison.Ordinal)>=0&&FolderFiles(pageFolder)==both,"files="+FolderFiles(pageFolder));
+        }finally{
+            HtmlExporter.WriteObserver=null;
+            HtmlExporter.ProbeMaxImageBytes=oldFileCap;
+            MainWindow.ImageTempFolderOverride=oldStaging;
             MainWindow.ConflictAnswer=null;
             MainWindow.ConflictPrompts=0;
             CloseDocument(window);

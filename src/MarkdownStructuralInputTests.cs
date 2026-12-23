@@ -1745,6 +1745,36 @@ internal static class MarkdownStructuralInputProbe {
             "1. head‸\n" + overLimit, "1. head\n2. ‸\n" + overLimit, EnterKey());
         Add(cases, "R4-23 join declines partial renumbering on an over-limit suffix",
             "1. head\n‸2. joined\n" + TabNumberedRows(201, "", 3, false), null, JoinOrderedKey(true));
+
+        Add(cases, "whole-line paste takes its number from an item in a list that starts over 200 lines above",
+            TabNumberedRows(239, "", 1, false) + "\n‸" + TabNumberedRows(11, "", 240, false),
+            TabNumberedRows(239, "", 1, false) + "\n240. e\n‸" + TabNumberedRows(11, "", 241, false), WholeItemPaste("5. e\n", "240. "));
+        Add(cases, "whole-line paste renumbers a list that ends over 200 lines below",
+            TabNumberedRows(9, "", 1, false) + "\n‸" + TabNumberedRows(241, "", 10, false),
+            TabNumberedRows(9, "", 1, false) + "\n10. e\n‸" + TabNumberedRows(241, "", 11, false), WholeItemPaste("5. e\n", "10. "));
+        var children = new StringBuilder();
+        for (int i = 0; i < 230; i++) children.Append("   - child\n");
+        Add(cases, "whole-line paste finds the previous item above over 200 child lines",
+            "1. a\n" + children + "‸2. b\n3. c", "1. a\n" + children + "2. e\n‸3. b\n4. c", WholeItemPaste("5. e\n", "2. "));
+        Add(cases, "whole-line paste at the start of a long list keeps its own number",
+            "‸" + TabNumberedRows(250, "", 1, false), "5. e\n‸" + TabNumberedRows(250, "", 6, false), WholeItemPaste("5. e\n", "1. "));
+        Add(cases, "paste inside an item renumbers a list that ends over 200 lines below",
+            "1. ‸\n" + TabNumberedRows(250, "", 2, false), "1. x\n2. y‸\n" + TabNumberedRows(250, "", 3, false),
+            delegate(TextDocument document, int start, int length) {
+                var result = new CommandResult { SelectionStart = start + "x\n2. y".Length };
+                result.Add(start, length, "x\n2. y");
+                MarkdownStructuralInput.RenumberAfterPaste(document, result, "1. ");
+                return result;
+            });
+    }
+
+    static Func<TextDocument, int, int, CommandResult> WholeItemPaste(string payload, string prefix) {
+        return delegate(TextDocument document, int start, int length) {
+            var result = new CommandResult { SelectionStart = start + payload.Length };
+            result.Add(start, length, payload);
+            MarkdownStructuralInput.RenumberAfterPaste(document, result, prefix, -1, -1, true);
+            return result;
+        };
     }
 
     static List<InputCase> BuildCases() {

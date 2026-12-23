@@ -80,6 +80,9 @@ internal static class EditExtrasProbe {
                 VerifyRectangleExactRows(ref all,report,mdWindow);
                 VerifyR3Rectangle(ref all,report,mdWindow,txtWindow);
                 VerifyW4RectangleSlices(ref all,report,mdWindow,txtWindow);
+                VerifyFoldedRectangle(ref all,report,mdWindow);
+                VerifyBoxEveryCharacter(ref all,report,mdWindow,txtWindow);
+                VerifyBoxState(ref all,report,mdWindow,txtWindow);
                 VerifyR12CCases(ref all,report,mdWindow);
                 VerifyOpusR6Cases(ref all,report,mdWindow);
             }finally{
@@ -1524,6 +1527,829 @@ internal static class EditExtrasProbe {
             writes==0&&cutEditor.Document.Text==seam&&CanUndo(txt)==undoBefore,
             "writes="+writes+" text=["+cutEditor.Document.Text.Replace("\r","\\r").Replace("\n","\\n")+"]");
     }
+    static string SliceLines(ICSharpCode.AvalonEdit.Editing.TextArea area){
+        var box=area.Selection as ICSharpCode.AvalonEdit.Editing.RectangleSelection;
+        if(box==null)return "none";
+        var text=new StringBuilder();
+        foreach(var slice in box.Segments){
+            int from=area.Document.GetLineByOffset(slice.StartOffset).LineNumber,to=area.Document.GetLineByOffset(slice.EndOffset).LineNumber;
+            if(text.Length>0)text.Append(' ');
+            text.Append(from);
+            if(to!=from)text.Append('-').Append(to);
+        }
+        return text.ToString();
+    }
+    static string TypedInSlices(string source,List<int> offsets,string typed){
+        for(int i=offsets.Count-1;i>=0;i--)source=source.Insert(offsets[i],typed);
+        return source;
+    }
+    static List<int> SliceOffsets(ICSharpCode.AvalonEdit.Editing.TextArea area){
+        var offsets=new List<int>();
+        var box=area.Selection as ICSharpCode.AvalonEdit.Editing.RectangleSelection;
+        if(box!=null)foreach(var slice in box.Segments)offsets.Add(slice.StartOffset);
+        return offsets;
+    }
+    static int UndoSteps(MainWindow win,string original){
+        int steps=0;
+        while(steps<10&&SourceOf(win).Document.Text!=original&&CanUndo(win)){Call(win,"RestoreEditorHistory",false);Pump();steps++;}
+        return SourceOf(win).Document.Text==original?steps:-1;
+    }
+    static void WalkBox(ICSharpCode.AvalonEdit.Editing.TextArea area,int from,int column,int to){
+        area.ClearSelection();
+        area.Caret.Position=new ICSharpCode.AvalonEdit.TextViewPosition(from,column);Pump();
+        var command=from<to?ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectDownByLine:ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectUpByLine;
+        for(int i=0;i<12&&area.Caret.Line!=to;i++){command.Execute(null,area);Pump();}
+    }
+    static bool FoldHeading(MainWindow win,int line){
+        var editor=SourceOf(win);
+        editor.Select(editor.Document.GetLineByNumber(line).EndOffset,0);Pump();
+        bool folded=editor.RectangleEditSession!=null&&editor.RectangleEditSession.ToggleHeadingFoldAtCaret();Pump();
+        return folded&&editor.RectangleEditSession.IsUserCollapsedLine(editor.Document.GetLineByNumber(line+1));
+    }
+    static void VerifyFoldedRectangle(ref bool all,StringBuilder report,MainWindow win){
+        const string doc="aaaaaaaaaaaaaaaa\n# Headings long enough\nbody one is here\nbody two is here\n# Following heading\nbbbbbbbbbbbbbbbb";
+        int plainUndo=0;
+        foreach(bool folded in new[]{false,true})foreach(bool up in new[]{false,true}){
+            string label="C5 box over a "+(folded?"folded":"open")+" heading up="+up;
+            ResetWindow(win,doc,true,true,false);
+            var editor=SourceOf(win);var area=editor.TextArea;
+            if(folded&&!FoldHeading(win,2)){Check(ref all,report,label+" setup folds the heading",false,"text=["+area.Document.Text.Replace('\n','|')+"]");continue;}
+            string rows=folded?"1 2 5 6":"1 2 3 4 5 6";
+            WalkBox(area,up?6:1,7,up?1:6);
+            var drawn=area.Selection as ICSharpCode.AvalonEdit.Editing.RectangleSelection;
+            Check(ref all,report,label+" keyboard rows",SliceLines(area)==rows&&drawn!=null&&drawn.Length==0,SliceLines(area)+" "+RowInfo(area));
+            var at=SliceOffsets(area);
+            area.PerformTextInput("x");
+            string afterFirst=area.Document.Text;
+            area.PerformTextInput("y");Pump();
+            Check(ref all,report,label+" two typed characters stay on the drawn rows",at.Count==(folded?4:6)&&afterFirst==TypedInSlices(doc,at,"x")&&area.Document.Text==TypedInSlices(doc,at,"xy")&&SliceLines(area)==rows,
+                "first=["+afterFirst.Replace('\n','|')+"] text=["+area.Document.Text.Replace('\n','|')+"] "+SliceLines(area));
+            Check(ref all,report,label+" keeps the fold",editor.RectangleEditSession.UserFoldCount==(folded?1:0),"folds="+editor.RectangleEditSession.UserFoldCount);
+            area.PerformTextInput("z");Pump();
+            bool third=area.Document.Text==TypedInSlices(doc,at,"xyz");
+            System.Windows.Documents.EditingCommands.Backspace.Execute(null,area);Pump();
+            Check(ref all,report,label+" Backspace removes the last typed character",third&&area.Document.Text==TypedInSlices(doc,at,"xy")&&SliceLines(area)==rows,
+                "third="+third+" text=["+area.Document.Text.Replace('\n','|')+"] "+SliceLines(area));
+            var back=up?ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectDownByLine:ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectUpByLine;
+            var forth=up?ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectUpByLine:ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectDownByLine;
+            back.Execute(null,area);Pump();
+            string shorter=SliceLines(area);
+            forth.Execute(null,area);Pump();
+            Check(ref all,report,label+" shrinks and grows over the fold",shorter==(up?rows.Substring(2):rows.Substring(0,rows.Length-2))&&SliceLines(area)==rows,shorter+" / "+SliceLines(area));
+            int steps=UndoSteps(win,doc);
+            if(!folded&&!up)plainUndo=steps;
+            Check(ref all,report,label+" undo returns the original text in as many steps as an open box",steps>0&&steps==plainUndo,"steps="+steps+" open="+plainUndo);
+        }
+
+        ResetWindow(win,doc,true,true,false);
+        var cutEditor=SourceOf(win);var cutArea=cutEditor.TextArea;
+        bool ready=FoldHeading(win,2);
+        WalkBox(cutArea,1,7,6);
+        ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectRightByCharacter.Execute(null,cutArea);Pump();
+        var wide=cutArea.Selection as ICSharpCode.AvalonEdit.Editing.RectangleSelection;
+        string wideRows=SliceLines(cutArea);int wideLength=wide==null?-1:wide.Length;
+        string copied=null;
+        var writer=MainWindow.CutClipboardWriterHook;
+        MainWindow.CutClipboardWriterHook=delegate(DataObject data){copied=data.GetData(DataFormats.UnicodeText) as string;return true;};
+        try{ApplicationCommands.Cut.Execute(null,cutArea);Pump();}
+        finally{MainWindow.CutClipboardWriterHook=writer;}
+        Check(ref all,report,"C5 widening a box over a folded heading opens it and cuts one piece per row",
+            ready&&cutEditor.RectangleEditSession.UserFoldCount==0&&wideRows=="1 2 3 4 5 6"&&wideLength>0&&copied!=null&&copied.Split('\n').Length==6&&
+            cutArea.Document.LineCount==6&&cutArea.Document.TextLength==doc.Length-wideLength,
+            "rows="+wideRows+" length="+wideLength+" copied=["+(copied??"null").Replace("\r\n","|")+"] text=["+cutArea.Document.Text.Replace('\n','|')+"]");
+
+        foreach(bool widened in new[]{false,true}){
+            ResetWindow(win,doc,true,true,false);
+            var lateEditor=SourceOf(win);var lateArea=lateEditor.TextArea;
+            WalkBox(lateArea,6,7,1);
+            if(widened){ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectRightByCharacter.Execute(null,lateArea);Pump();}
+            bool hadWidth=!lateArea.Selection.IsEmpty;
+            lateEditor.RectangleEditSession.FoldAllHeadings();Pump();
+            bool hidden=lateEditor.RectangleEditSession.IsUserCollapsedLine(lateArea.Document.GetLineByNumber(3));
+            bool box=lateArea.Selection is ICSharpCode.AvalonEdit.Editing.RectangleSelection;
+            int caret=lateArea.Caret.Offset;
+            bool shownCaret=!lateEditor.RectangleEditSession.IsUserCollapsedLine(lateArea.Document.GetLineByNumber(lateArea.Caret.Line));
+            string state="hidden="+hidden+" width="+hadWidth+" box="+box+" caret="+lateArea.Caret.Position+" "+RowInfo(lateArea);
+            lateArea.PerformTextInput("x");Pump();
+            if(widened)Check(ref all,report,"C5 folding under a box with width drops the box and types at the visible heading caret",
+                hidden&&hadWidth&&!box&&shownCaret&&caret==lateArea.Document.GetLineByNumber(2).EndOffset-1&&lateArea.Document.Text==doc.Insert(caret,"x"),
+                state+" text=["+lateArea.Document.Text.Replace('\n','|')+"]");
+            else Check(ref all,report,"C5 folding under an existing box refuses to type into the hidden rows",
+                hidden&&!hadWidth&&box&&lateArea.Document.Text==doc,state+" text=["+lateArea.Document.Text.Replace('\n','|')+"]");
+        }
+
+        const string shortHeading="aaaaaaaaaaaaaaaa\n# Hi\nbody one is here\n# Following heading\nbbbbbbbbbbbbbbbb";
+        foreach(bool up in new[]{false,true}){
+            ResetWindow(win,shortHeading,true,true,false);
+            var tailEditor=SourceOf(win);var tailArea=tailEditor.TextArea;
+            bool tailFolded=FoldHeading(win,2);
+            WalkBox(tailArea,up?5:1,13,up?1:5);
+            string tailRows=SliceLines(tailArea);var tailAt=SliceOffsets(tailArea);
+            int tailFolds=tailEditor.RectangleEditSession.UserFoldCount;
+            tailArea.PerformTextInput("x");tailArea.PerformTextInput("y");Pump();
+            string tailText=System.Text.RegularExpressions.Regex.Replace(tailArea.Document.Text,"\n# Hi +xy\n","\n# Hi>xy\n");
+            Check(ref all,report,"C5 box right of a short folded heading keeps the fold and its hidden text up="+up,
+                tailFolded&&tailRows=="1 2 4 5"&&tailFolds==1&&tailEditor.RectangleEditSession.UserFoldCount==1&&
+                tailAt[1]==shortHeading.IndexOf("\nbody",StringComparison.Ordinal)&&tailText==TypedInSlices(shortHeading,tailAt,"xy").Replace("\n# Hixy\n","\n# Hi>xy\n"),
+                "folded="+tailFolded+" rows="+tailRows+" folds="+tailFolds+" text=["+tailArea.Document.Text.Replace('\n','|')+"]");
+
+            ResetWindow(win,doc,true,true,false);
+            var edgeEditor=SourceOf(win);var edgeArea=edgeEditor.TextArea;
+            bool edgeFolded=FoldHeading(win,2);
+            WalkBox(edgeArea,up?6:1,1,up?1:6);
+            string edgeRows=SliceLines(edgeArea);int edgeFolds=edgeEditor.RectangleEditSession.UserFoldCount;
+            string edgeError=TypeEach("typing",edgeArea,new BoxText(doc,SliceOffsets(edgeArea)),"x","y","z");
+            Check(ref all,report,"C5 box at the first column stays off the hidden rows after its typing ends the heading up="+up,
+                edgeFolded&&edgeRows=="1 2 5 6"&&edgeFolds==1&&edgeError==null,"folded="+edgeFolded+" rows="+edgeRows+" folds="+edgeFolds+" "+edgeError);
+        }
+
+        const string details="aaaaaaaaaaaaaaaa\n<details>\n<summary>Title long enough</summary>\nbody one is here\n</details>\n\nbbbbbbbbbbbbbbbb";
+        SourceOf(win).Select(0,0);
+        ResetWindow(win,details,true,true,false);
+        var foldEditor=SourceOf(win);var foldArea=foldEditor.TextArea;var session=foldEditor.RectangleEditSession;
+        var shown=new StringBuilder();
+        for(int line=1;line<=7;line++)if(!session.IsUserCollapsedLine(foldArea.Document.GetLineByNumber(line)))shown.Append(shown.Length>0?" ":"").Append(line);
+        double x=RectangleSelectionHelper.CornerX(foldArea.TextView,new ICSharpCode.AvalonEdit.TextViewPosition(1,7));
+        var overDetails=RectangleSelectionHelper.BuildAnchoredRectangle(foldArea,1,7,x,x,null);
+        foldArea.Selection=overDetails;foldArea.Caret.Position=overDetails.EndPosition;Pump();
+        string detailRows=SliceLines(foldArea);
+        foldArea.PerformTextInput("x");foldArea.PerformTextInput("y");Pump();
+        Check(ref all,report,"C5 box over a closed details block skips its hidden rows and refuses to edit its tags",
+            session.UserFoldCount==1&&shown.ToString()!="1 2 3 4 5 6 7"&&detailRows==shown.ToString()&&foldArea.Document.Text==details,
+            "folds="+session.UserFoldCount+" shown="+shown+" rows="+detailRows+" text=["+foldArea.Document.Text.Replace('\n','|')+"]");
+
+        const string setext="aaaaaaaaaaaaaaaa\nTitle long enough\n=================\nbbbbbbbbbbbbbbbb";
+        ResetWindow(win,setext,true,true,false);
+        var setextArea=SourceOf(win).TextArea;
+        double sx=RectangleSelectionHelper.CornerX(setextArea.TextView,new ICSharpCode.AvalonEdit.TextViewPosition(1,7));
+        var overSetext=RectangleSelectionHelper.BuildAnchoredRectangle(setextArea,1,4,sx,sx,null);
+        setextArea.Selection=overSetext;setextArea.Caret.Position=overSetext.EndPosition;Pump();
+        string setextRows=SliceLines(setextArea);var setextAt=SliceOffsets(setextArea);
+        setextArea.PerformTextInput("x");setextArea.PerformTextInput("y");Pump();
+        Check(ref all,report,"C5 box over a setext heading leaves its hidden underline out",setextRows=="1 2 4"&&setextArea.Document.Text==TypedInSlices(setext,setextAt,"xy"),
+            "rows="+setextRows+" text=["+setextArea.Document.Text.Replace('\n','|')+"]");
+    }
+    sealed class BoxText {
+        readonly List<string> kept=new List<string>(),typed=new List<string>();
+        internal BoxText(string text,List<int> offsets){
+            int from=0;
+            foreach(int at in offsets){kept.Add(text.Substring(from,at-from));typed.Add("");from=at;}
+            kept.Add(text.Substring(from));
+        }
+        internal void Type(string value){for(int i=0;i<typed.Count;i++)typed[i]+=value;}
+        internal void TypeRow(int row,string value){typed[row]+=value;}
+        internal void Back(){
+            for(int i=0;i<typed.Count;i++){
+                if(typed[i].Length>0)typed[i]=typed[i].Substring(0,typed[i].Length-1);
+                else if(kept[i].Length>0&&kept[i][kept[i].Length-1]!='\n')kept[i]=kept[i].Substring(0,kept[i].Length-1);
+            }
+        }
+        internal void Delete(){
+            for(int i=0;i<typed.Count;i++)if(kept[i+1].Length>0&&kept[i+1][0]!='\n')kept[i+1]=kept[i+1].Substring(1);
+        }
+        internal string Show(){
+            var text=new StringBuilder();
+            for(int i=0;i<typed.Count;i++)text.Append(kept[i]).Append(typed[i]).Append('^');
+            return text.Append(kept[kept.Count-1]).Replace('\n','|').ToString();
+        }
+        internal string Text(){
+            var text=new StringBuilder();
+            for(int i=0;i<typed.Count;i++)text.Append(kept[i]).Append(typed[i]);
+            return text.Append(kept[kept.Count-1]).ToString();
+        }
+    }
+    static string ShowBox(ICSharpCode.AvalonEdit.Editing.TextArea area){
+        var text=new StringBuilder(area.Document.Text);
+        var box=area.Selection as ICSharpCode.AvalonEdit.Editing.RectangleSelection;
+        if(box==null)return "no box: "+text.Replace('\n','|');
+        var slices=new List<ICSharpCode.AvalonEdit.Editing.SelectionSegment>(box.Segments);
+        for(int i=slices.Count-1;i>=0;i--){
+            if(slices[i].Length>0)text.Insert(slices[i].EndOffset,"$");
+            text.Insert(slices[i].StartOffset,"^");
+        }
+        return text.Replace('\n','|').ToString();
+    }
+    static string Compare(string step,ICSharpCode.AvalonEdit.Editing.TextArea area,BoxText model){
+        Pump();
+        string want=model.Show(),got=ShowBox(area);
+        return want==got?null:step+": want ["+want+"] got ["+got+"]";
+    }
+    static double WalkSteps(ICSharpCode.AvalonEdit.Editing.TextArea area,int line,int column,int steps){
+        area.ClearSelection();
+        area.Caret.Position=new ICSharpCode.AvalonEdit.TextViewPosition(line,column);Pump();
+        double x=RectangleSelectionHelper.CornerX(area.TextView,area.Caret.Position);
+        var command=steps>0?ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectDownByLine:ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectUpByLine;
+        for(int i=0;i<Math.Abs(steps);i++){command.Execute(null,area);Pump();}
+        return x;
+    }
+    static List<string> RowPads(ICSharpCode.AvalonEdit.Editing.TextArea area,List<int> offsets,double x){
+        var pads=new List<string>();
+        foreach(int at in offsets){
+            var line=area.Document.GetLineByOffset(at);
+            double end=RectangleSelectionHelper.CornerX(area.TextView,new ICSharpCode.AvalonEdit.TextViewPosition(line.LineNumber,line.Length+1));
+            int pad=at<line.EndOffset?0:(int)Math.Round((x-end)/area.TextView.WideSpaceWidth,MidpointRounding.AwayFromZero);
+            pads.Add(new string(' ',Math.Max(0,pad)));
+        }
+        return pads;
+    }
+    static string TypeEach(string step,ICSharpCode.AvalonEdit.Editing.TextArea area,BoxText model,params string[] values){
+        string typed="";
+        foreach(string value in values){
+            area.PerformTextInput(value);model.Type(value);typed+=value;
+            string error=Compare(step+" after ["+typed+"]",area,model);
+            if(error!=null)return error;
+        }
+        return null;
+    }
+    static string EraseEach(string step,ICSharpCode.AvalonEdit.Editing.TextArea area,BoxText model,bool back,int count){
+        for(int i=1;i<=count;i++){
+            (back?System.Windows.Documents.EditingCommands.Backspace:System.Windows.Documents.EditingCommands.Delete).Execute(null,area);
+            if(back)model.Back();else model.Delete();
+            string error=Compare(step+" "+i,area,model);
+            if(error!=null)return error;
+        }
+        return null;
+    }
+    static string PasteOnce(MainWindow win,string text,int line,int column,int steps,bool same){
+        var area=SourceOf(win).TextArea;
+        double x=WalkSteps(area,line,column,steps);
+        var at=SliceOffsets(area);var pads=RowPads(area,at,x);
+        var model=new BoxText(text,at);
+        var lines=new string[same?1:at.Count];
+        for(int i=0;i<lines.Length;i++)lines[i]="p"+i;
+        bool pasted=(bool)typeof(MainWindow).GetMethod("PasteRowsIntoRectangle",Members).Invoke(win,new object[]{lines,false});Pump();
+        for(int i=0;i<at.Count;i++)model.TypeRow(i,pads[i]+lines[same?0:i]);
+        int caret=at[0]+pads[0].Length+lines[0].Length;
+        if(!pasted||area.Document.Text!=model.Text()||area.Caret.Offset!=caret||!area.Selection.IsEmpty)
+            return "paste same="+same+" pasted="+pasted+" caret="+area.Caret.Offset+"/"+caret+": want ["+model.Text().Replace('\n','|')+"] got ["+area.Document.Text.Replace('\n','|')+"]";
+        area.PerformTextInput("W");Pump();
+        string want=model.Text().Insert(caret,"W");
+        return area.Document.Text==want?null:"key after paste same="+same+": want ["+want.Replace('\n','|')+"] got ["+area.Document.Text.Replace('\n','|')+"]";
+    }
+    static string CommitEach(SourceEditor editor,BoxText model,params string[] syllables){
+        foreach(string syllable in syllables){
+            int landed;var selection=editor.TextArea.Selection;
+            bool taken=editor.TryInsertCommittedText(editor.CaretOffset,syllable,out landed,selection.SurroundingSegment,selection,editor.Document.Version);
+            model.Type(syllable);
+            string error=Compare("commit ["+syllable+"] taken="+taken,editor.TextArea,model);
+            if(error!=null)return error;
+        }
+        return null;
+    }
+    static void VerifyBoxEveryCharacter(ref bool all,StringBuilder report,MainWindow md,MainWindow txt){
+        string wide=Repeat("W",16)+"\n"+Repeat("i",60)+"\n가나다라마바사아자차카타파하가나\n# Headings long enough here\nbody one is here and longer\n"+Repeat("a",28);
+        string shortRows=Repeat("W",12)+"\nab\n\n가나\nbody one is here and longer\n"+Repeat("a",28);
+        string wrapped=Repeat("Wide iii 가나 text ",24)+"end\n"+Repeat("Wide iii 가나 text ",24)+"end";
+        foreach(string mode in new[]{"live","raw","txt"}){
+            var win=mode=="txt"?txt:md;bool raw=mode=="raw";
+            foreach(bool up in new[]{false,true}){
+                string label="Box typing "+mode+" up="+up;
+                VerifyBoxTyping(ref all,report,win,raw,label+" wide and narrow letters",wide,false,up?6:1,up?13:7,up?-5:5,true);
+                VerifyBoxTyping(ref all,report,win,raw,label+" short lines",shortRows,false,up?6:1,up?13:7,up?-5:5,false);
+                VerifyBoxTyping(ref all,report,win,raw,label+" wrapped lines",wrapped,true,up?2:1,11,up?-2:2,false);
+            }
+            VerifyBoxCorners(ref all,report,win,raw,"Box corners "+mode,wide);
+        }
+    }
+    static void VerifyBoxTyping(ref bool all,StringBuilder report,MainWindow win,bool raw,string label,string text,bool wrap,int line,int column,int steps,bool deep){
+        ResetWindow(win,text,true,true,raw);
+        var editor=SourceOf(win);var area=editor.TextArea;bool oldWrap=editor.WordWrap;
+        if(wrap){editor.WordWrap=true;Pump();area.TextView.UpdateLayout();}
+        try{
+            double x=WalkSteps(area,line,column,steps);
+            var at=SliceOffsets(area);var pads=RowPads(area,at,x);
+            var model=new BoxText(text,at);
+            string error=at.Count==Math.Abs(steps)+1?Compare("walk",area,model):"walk: slices="+at.Count;
+            Check(ref all,report,label+": the walked box holds insertion points",error==null,error??RowInfo(area));
+            if(error!=null)return;
+
+            error=EraseEach("Delete before typing",area,model,false,2);
+            var later=RowPads(area,SliceOffsets(area),x);
+            if(error==null)for(int i=0;i<at.Count;i++)if(pads[i].Length>0)model.TypeRow(i,later[i]);
+            if(error==null)error=TypeEach("typing",area,model,"W","i","i","W","가","힣","x");
+            if(error==null)error=EraseEach("Backspace",area,model,true,3);
+            if(error==null)error=TypeEach("typing after Backspace",area,model,"나","W");
+            if(error==null)error=EraseEach("Delete",area,model,false,2);
+            if(error==null)error=TypeEach("typing after Delete",area,model,"i");
+            Check(ref all,report,label+": every character, Backspace and Delete touches one place per row",error==null,error??"");
+            if(error!=null)return;
+
+            error=CommitEach(editor,model,"한","글","을","둘","셋");
+            if(error==null)error=TypeEach("typing after commits",area,model,"i","W");
+            Check(ref all,report,label+": every input-method commit lands in one place per row",error==null,error??"");
+            if(error!=null)return;
+
+            if(deep){
+                error=EraseEach("deep Backspace",area,model,true,16);
+                if(error==null)error=TypeEach("typing after deep Backspace",area,model,"W","i");
+                Check(ref all,report,label+": Backspace past the typed text keeps every row in place",error==null,error??"");
+            }
+
+            error=null;
+            foreach(bool same in new[]{true,false}){
+                editor.Select(0,0);
+                ResetWindow(win,text,true,true,raw);
+                editor=SourceOf(win);area=editor.TextArea;
+                if(wrap){editor.WordWrap=true;Pump();area.TextView.UpdateLayout();}
+                if(error==null)error=PasteOnce(win,text,line,column,steps,same);
+            }
+            Check(ref all,report,label+": a paste leaves one caret after the first row",error==null,error??"");
+        }finally{if(wrap){editor.WordWrap=oldWrap;Pump();}}
+    }
+    static void VerifyBoxCorners(ref bool all,StringBuilder report,MainWindow win,bool raw,string label,string text){
+        ResetWindow(win,text,true,true,raw);
+        var area=SourceOf(win).TextArea;
+        WalkSteps(area,1,7,5);
+        ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectRightByCharacter.Execute(null,area);Pump();
+        bool widened=!area.Selection.IsEmpty;
+        ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectLeftByCharacter.Execute(null,area);Pump();
+        var model=new BoxText(text,SliceOffsets(area));
+        string error=Compare("right and left",area,model)??TypeEach("typing",area,model,"W","i","가");
+        Check(ref all,report,label+": widening and returning leaves insertion points",widened&&error==null,"widened="+widened+" "+error);
+
+        ResetWindow(win,text,true,true,raw);area=SourceOf(win).TextArea;
+        WalkSteps(area,1,7,3);
+        model=new BoxText(text,SliceOffsets(area));
+        error=TypeEach("typing",area,model,"W","i");
+        string before=ShowBox(area);
+        ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectDownByLine.Execute(null,area);Pump();
+        bool grown=area.Selection.IsEmpty&&SliceOffsets(area).Count==5;
+        ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectUpByLine.Execute(null,area);Pump();
+        if(error==null&&ShowBox(area)!=before)error="shrunk: want ["+before+"] got ["+ShowBox(area)+"]";
+        if(error==null)error=TypeEach("typing after growing and shrinking",area,model,"가","x");
+        Check(ref all,report,label+": growing and shrinking keeps the typed insertion points",grown&&error==null,"grown="+grown+" "+error);
+
+        ResetWindow(win,text,true,true,raw);area=SourceOf(win).TextArea;
+        area.Caret.Position=new ICSharpCode.AvalonEdit.TextViewPosition(1,7);Pump();
+        area.Caret.DesiredXPos=area.TextView.WideSpaceWidth*40;
+        ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectDownByLine.Execute(null,area);Pump();
+        model=new BoxText(text,SliceOffsets(area));
+        error=Compare("remembered column",area,model)??TypeEach("typing",area,model,"W","i");
+        Check(ref all,report,label+": a remembered caret column does not widen the box",error==null&&SliceLines(area)=="1 2",SliceLines(area)+" "+error);
+
+        foreach(bool drag in new[]{false,true}){
+            ResetWindow(win,text,true,true,raw);area=SourceOf(win).TextArea;var view=area.TextView;
+            var corner=new ICSharpCode.AvalonEdit.TextViewPosition(1,7);
+            double x=RectangleSelectionHelper.CornerX(view,corner),endX=drag?x+view.WideSpaceWidth*12:x;
+            var last=view.GetOrConstructVisualLine(area.Document.GetLineByNumber(6));
+            var end=last.GetTextViewPosition(last.GetVisualColumn(last.TextLines[0],endX,true));
+            area.Caret.Position=end;
+            area.Selection=new ICSharpCode.AvalonEdit.Editing.RectangleSelection(area,corner,end);Pump();
+            last=view.GetOrConstructVisualLine(area.Document.GetLineByNumber(6));
+            double y=last.GetTextLineVisualYPosition(last.TextLines[0],ICSharpCode.AvalonEdit.Rendering.VisualYPosition.LineMiddle);
+            RectangleSelectionHelper.NormalizeBoxAfterMouse(area,x,endX,y,new Dictionary<int,ICSharpCode.AvalonEdit.TextViewPosition>{{1,corner}},1);Pump();
+            if(drag){
+                Check(ref all,report,label+": a sideways drag selects text",!area.Selection.IsEmpty&&SliceLines(area)=="1 2 3 4 5 6",RowInfo(area));
+                continue;
+            }
+            model=new BoxText(text,SliceOffsets(area));
+            error=Compare("drag",area,model)??TypeEach("typing",area,model,"W","i","가");
+            Check(ref all,report,label+": a straight-down drag leaves insertion points",error==null&&SliceLines(area)=="1 2 3 4 5 6",SliceLines(area)+" "+error);
+        }
+    }
+    static ICSharpCode.AvalonEdit.Editing.TextArea StartBox(MainWindow win,string text,int line,int column,int steps){
+        SourceOf(win).Select(0,0);
+        ResetWindow(win,text,true,true,false);
+        var area=SourceOf(win).TextArea;
+        WalkSteps(area,line,column,steps);
+        return area;
+    }
+    static string Shown(string text){return text.Replace("\r","\\r").Replace('\n','|');}
+    static string KeyOnce(ICSharpCode.AvalonEdit.Editing.TextArea area,string key){
+        string before=area.Document.Text;int caret=area.Caret.Offset;
+        area.PerformTextInput(key);Pump();
+        string want=before.Insert(caret,key);
+        return area.Document.Text==want?null:"caret="+caret+" want ["+Shown(want)+"] got ["+Shown(area.Document.Text)+"]";
+    }
+    static void VerifyBoxState(ref bool all,StringBuilder report,MainWindow md,MainWindow txt){
+        VerifyBoxMarkers(ref all,report,md);
+        VerifyBoxDropped(ref all,report,md,txt);
+        VerifyBoxHiddenTails(ref all,report,md);
+        VerifyBoxLayout(ref all,report,md,txt);
+        VerifyBoxMoves(ref all,report,md,txt);
+        VerifyBoxStaleDrag(ref all,report,md);
+        VerifyBoxDrawCount(ref all,report,md);
+        ReportBoxTimes(report,md);
+    }
+    static void VerifyBoxMarkers(ref bool all,StringBuilder report,MainWindow md){
+        const string bold="**one**\n**two**";
+        foreach(int zooms in new[]{0,2}){
+            var area=StartBox(md,bold,1,8,1);
+            var at=SliceOffsets(area);
+            for(int i=0;i<zooms;i++)Call(md,"Zoom",-2.0);
+            Pump();
+            area=SourceOf(md).TextArea;
+            area.PerformTextInput(",");Pump();
+            string got=area.Document.Text;
+            for(int i=0;i<zooms;i++)Call(md,"Zoom",2.0);
+            Pump();
+            Check(ref all,report,"Box state: a character at the end of bold rows adds no spaces, zoomed out "+zooms+" times",
+                at.Count==2&&at[0]==7&&got==TypedInSlices(bold,at,","),"text=["+Shown(got)+"]");
+        }
+        const string mixed="**bold** t\nplain\n# Head";
+        var mixedArea=StartBox(md,mixed,1,4,2);
+        string mixedRows=SliceLines(mixedArea);var mixedAt=SliceOffsets(mixedArea);
+        mixedArea.PerformTextInput("a");Pump();mixedArea.PerformTextInput("b");Pump();
+        Check(ref all,report,"Box state: typing over bold, plain and heading rows stays in place",
+            mixedRows=="1 2 3"&&mixedArea.Document.Text==TypedInSlices(mixed,mixedAt,"ab"),"rows="+mixedRows+" text=["+Shown(mixedArea.Document.Text)+"]");
+
+        const string three="**one** aaaaaa\nplain text here\n**two** aaaaaa";
+        var stepArea=StartBox(md,three,1,9,2);
+        ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectUpByLine.Execute(null,stepArea);Pump();
+        string stepRows=SliceLines(stepArea);var stepAt=SliceOffsets(stepArea);
+        stepArea.PerformTextInput("x");Pump();
+        Check(ref all,report,"Box state: down, down, up leaves two rows to type in",
+            stepRows=="1 2"&&stepAt.Count==2&&stepAt[0]==8&&stepArea.Document.Text==TypedInSlices(three,stepAt,"x"),"rows="+stepRows+" text=["+Shown(stepArea.Document.Text)+"]");
+    }
+    static void VerifyBoxDropped(ref bool all,StringBuilder report,MainWindow md,MainWindow txt){
+        const string ragged="- [ ] task\naaaaaaaaaaaa\nbb\naaaaaaaaaaaa";
+        foreach(MainWindow win in new[]{md,txt})foreach(string stage in new[]{"checkbox click","newline toggle","newline toggle and undo","newline toggle, undo and redo","undo","undo and redo"}){
+            if(win==txt&&stage=="checkbox click")continue;
+            var area=StartBox(win,ragged,2,9,2);
+            int rows=SliceOffsets(area).Count;
+            area.PerformTextInput("x");Pump();
+            string typed=area.Document.Text,want=typed;
+            if(stage=="checkbox click"){
+                SourceOf(win).RectangleEditSession.ToggleTask(area.Document.GetLineByNumber(1),2);
+                want=typed.Replace("[ ]","[x]");
+            }else{
+                bool newline=stage.StartsWith("newline",StringComparison.Ordinal),undone=stage.IndexOf("undo",StringComparison.Ordinal)>=0,redone=stage.EndsWith("redo",StringComparison.Ordinal);
+                if(newline)win.ToggleDocumentNewline();
+                Pump();
+                if(undone){Call(win,"RestoreEditorHistory",false);Pump();}
+                if(redone){Call(win,"RestoreEditorHistory",true);Pump();}
+                if(newline)want=undone&&!redone?typed:typed.Replace("\n","\r\n");
+                else if(!redone)want=ragged;
+            }
+            Pump();
+            string changed=area.Document.Text,error=KeyOnce(area,"k");
+            Check(ref all,report,"Box state: after "+stage+" the next key types once, txt="+(win==txt),rows==3&&changed==want&&error==null,
+                "rows="+rows+" text=["+Shown(changed)+"] "+error);
+        }
+
+        const string same="abcdef\nabcdef\nabcdef";
+        foreach(MainWindow win in new[]{md,txt}){
+            var area=StartBox(win,same,1,4,2);
+            var data=new DataObject();data.SetData(DataFormats.UnicodeText,"1\r\n22\r\n333");
+            Call(win,"PasteData",data,false);Pump();
+            string pasted=area.Document.Text;
+            area.PerformTextInput("k");Pump();
+            Check(ref all,report,"Box state: after a paste into a box the next key types once, txt="+(win==txt),
+                pasted=="abc1def\nabc22def\nabc333def"&&area.Document.Text=="abc1kdef\nabc22def\nabc333def","pasted=["+Shown(pasted)+"] text=["+Shown(area.Document.Text)+"]");
+        }
+    }
+    static void VerifyBoxHiddenTails(ref bool all,StringBuilder report,MainWindow md){
+        const string folded="aaaaaaaaaaaa\n# A\nhidden line";
+        SourceOf(md).Select(0,0);
+        ResetWindow(md,folded,true,true,false);
+        var foldEditor=SourceOf(md);var foldArea=foldEditor.TextArea;
+        bool hidden=FoldHeading(md,2);
+        WalkSteps(foldArea,1,11,1);
+        string foldRows=SliceLines(foldArea);
+        System.Windows.Documents.EditingCommands.Backspace.Execute(null,foldArea);Pump();
+        string erased=foldArea.Document.Text;
+        foldArea.PerformTextInput("x");Pump();
+        Check(ref all,report,"Box state: Backspace right of a folded heading keeps its letter, then a character is padded to the box",
+            hidden&&foldRows=="1 2"&&erased=="aaaaaaaaaaa\n# A\nhidden line"&&foldEditor.RectangleEditSession.UserFoldCount==1&&
+            System.Text.RegularExpressions.Regex.IsMatch(foldArea.Document.Text,"^a{9}xaa\n# A +x\nhidden line$"),
+            "hidden="+hidden+" rows="+foldRows+" erased=["+Shown(erased)+"] text=["+Shown(foldArea.Document.Text)+"] folds="+foldEditor.RectangleEditSession.UserFoldCount);
+
+        const string setext="Title\n===\nbody long enough";
+        foreach(bool up in new[]{false,true}){
+            var area=StartBox(md,setext,up?3:1,4,up?-1:1);
+            string rows=SliceLines(area);var at=SliceOffsets(area);
+            area.PerformTextInput("x");Pump();area.PerformTextInput("y");Pump();
+            string typed=area.Document.Text;
+            System.Windows.Documents.EditingCommands.Backspace.Execute(null,area);Pump();
+            Check(ref all,report,"Box state: a box over a setext heading and its body leaves the underline alone up="+up,
+                rows=="1 3"&&typed==TypedInSlices(setext,at,"xy")&&area.Document.Text==TypedInSlices(setext,at,"x"),"rows="+rows+" typed=["+Shown(typed)+"] text=["+Shown(area.Document.Text)+"]");
+        }
+    }
+    static void VerifyBoxLayout(ref bool all,StringBuilder report,MainWindow md,MainWindow txt){
+        const string uneven="abcdef\nab\nabcdef";
+        var padArea=StartBox(txt,uneven,1,6,2);
+        padArea.PerformTextInput("X");Pump();
+        string padded=padArea.Document.Text;
+        int pad=padded.Length-uneven.Length-3;string blank=new string(' ',Math.Max(1,pad));
+        System.Windows.Documents.EditingCommands.Backspace.Execute(null,padArea);Pump();
+        string once=padArea.Document.Text;
+        System.Windows.Documents.EditingCommands.Backspace.Execute(null,padArea);Pump();
+        Check(ref all,report,"Box state: TXT character over a short row, then Backspace twice",
+            pad>0&&padded=="abcdeXf\nab"+blank+"X\nabcdeXf"&&once=="abcdef\nab"+blank+"\nabcdef"&&padArea.Document.Text=="abcdf\nab"+blank.Substring(1)+"\nabcdf",
+            "padded=["+Shown(padded)+"] once=["+Shown(once)+"] twice=["+Shown(padArea.Document.Text)+"]");
+
+        string paragraph=Repeat("word ",60)+"end\nbbbbbbbbbbbbbbbbbbbb";
+        SourceOf(md).Select(0,0);
+        ResetWindow(md,paragraph,true,true,false);
+        var wrapEditor=SourceOf(md);var wrapArea=wrapEditor.TextArea;bool oldWrap=wrapEditor.WordWrap;double width=md.Width;
+        try{
+            wrapEditor.WordWrap=true;Pump();md.UpdateLayout();
+            WalkSteps(wrapArea,2,3,-1);
+            string wrapRows=SliceLines(wrapArea);var wrapAt=SliceOffsets(wrapArea);
+            wrapArea.PerformTextInput("a");Pump();
+            int wide=wrapArea.TextView.GetOrConstructVisualLine(wrapArea.Document.GetLineByNumber(1)).TextLines.Count;
+            md.Width=width*0.6;md.UpdateLayout();Pump();
+            int narrow=wrapArea.TextView.GetOrConstructVisualLine(wrapArea.Document.GetLineByNumber(1)).TextLines.Count;
+            wrapArea.PerformTextInput("b");Pump();
+            Check(ref all,report,"Box state: narrowing the window between two characters keeps both together",
+                wrapRows=="1 2"&&narrow>wide&&wide>1&&wrapArea.Document.Text==TypedInSlices(paragraph,wrapAt,"ab"),
+                "rows="+wrapRows+" wrapped="+wide+"->"+narrow+" text=["+Shown(wrapArea.Document.Text)+"]");
+        }finally{md.Width=width;wrapEditor.WordWrap=oldWrap;md.UpdateLayout();Pump();}
+
+        const string ragged="aaaaaaaaaaaa\nbb\naaaaaaaaaaaa";
+        foreach(MainWindow win in new[]{md,txt}){
+            SourceOf(win).Select(0,0);
+            ResetWindow(win,ragged,true,true,false);
+            var editor=SourceOf(win);
+            double x=WalkSteps(editor.TextArea,1,9,2);
+            var at=SliceOffsets(editor.TextArea);var pads=RowPads(editor.TextArea,at,x);
+            var model=new BoxText(ragged,at);
+            for(int i=0;i<at.Count;i++)model.TypeRow(i,pads[i]);
+            string error=CommitEach(editor,model,"한","글");
+            Check(ref all,report,"Box state: two input-method commits land once on each of three rows, txt="+(win==txt),at.Count==3&&error==null,"rows="+at.Count+" "+error);
+        }
+    }
+    static void BoxKeys(MainWindow win,string keys){
+        var area=SourceOf(win).TextArea;
+        foreach(char key in keys){
+            RoutedCommand command=null;
+            switch(key){
+                case 'D':command=ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectDownByLine;break;
+                case 'U':command=ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectUpByLine;break;
+                case 'L':command=ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectLeftByCharacter;break;
+                case 'R':command=ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectRightByCharacter;break;
+                case 'W':command=ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectLeftByWord;break;
+                case 'E':command=ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectRightByWord;break;
+                case 'H':command=ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectToLineStart;break;
+                case 'N':command=ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectToLineEnd;break;
+                case 'B':command=System.Windows.Documents.EditingCommands.Backspace;break;
+                case 'C':command=System.Windows.Documents.EditingCommands.DeletePreviousWord;break;
+                case 'K':command=ApplicationCommands.Cut;break;
+            }
+            if(command!=null)command.Execute(null,area);
+            else if(key=='T'||key=='S')Call(win,"TabRectangle",key=='S');
+            else if(key=='F'){
+                if(!(bool)Call(win,"RunSourceStructuralKey",Key.Delete,ModifierKeys.None))System.Windows.Documents.EditingCommands.Delete.Execute(null,area);
+            }
+            else area.PerformTextInput(key.ToString());
+            Pump();
+        }
+    }
+    static void BoxCase(ref bool all,StringBuilder report,MainWindow win,bool raw,string name,string text,int line,int column,string keys,string want){
+        string got="",error="";
+        try{
+            SourceOf(win).Select(0,0);
+            ResetWindow(win,text,true,true,raw);
+            var area=SourceOf(win).TextArea;
+            area.Caret.Position=new ICSharpCode.AvalonEdit.TextViewPosition(line,column);Pump();
+            BoxKeys(win,keys);
+            got=area.Document.Text;
+        }catch(Exception ex){error=(ex.InnerException??ex).GetType().Name+" ";}
+        Check(ref all,report,"Box moves "+name+" ["+keys+"]",error.Length==0&&got==want,error+"want ["+Shown(want)+"] got ["+Shown(got)+"]");
+    }
+    static void VerifyBoxMoves(ref bool all,StringBuilder report,MainWindow md,MainWindow txt){
+        foreach(MainWindow win in new[]{txt,md}){
+            string family=(string)FieldOf(win,"family");double size=(double)FieldOf(win,"fontSize");bool wrapped=(bool)FieldOf(win,"wordWrap");
+            var options=SourceOf(win).TextArea.Options;int indent=options.IndentationSize;
+            try{
+                Call(win,"SetBaseFont","Consolas",16.0);options.IndentationSize=4;
+                foreach(bool wrap in new[]{false,true}){
+                    Call(win,"SetWrap",wrap);Pump();
+                    VerifyBoxColumns(ref all,report,win,(win==txt?"txt":"live")+(wrap?" wrapped":"")+": ",win==md);
+                    if(wrap){VerifyBoxDragRows(ref all,report,win,(win==txt?"txt":"live")+" wrapped: ");VerifyBoxWrapSteps(ref all,report,win,(win==txt?"txt":"live")+" wrapped: ");}
+                    VerifyBoxEdgeDrag(ref all,report,win,(win==txt?"txt":"live")+(wrap?" wrapped":"")+": ");
+                }
+            }finally{
+                options.IndentationSize=indent;
+                Call(win,"SetBaseFont",family,size);Call(win,"SetWrap",wrapped);Pump();
+            }
+        }
+    }
+    static void VerifyBoxColumns(ref bool all,StringBuilder report,MainWindow win,string view,bool live){
+        const string uneven="abcdef\nab\nabcdef";
+        BoxCase(ref all,report,win,false,view+"Backspace keeps the short row in the column",uneven,1,6,"DDBX","abcdXf\nab  X\nabcdXf");
+        BoxCase(ref all,report,win,false,view+"Backspace in a box drawn upward",uneven,3,6,"UUBX","abcdXf\nab  X\nabcdXf");
+        BoxCase(ref all,report,win,false,view+"Ctrl+Backspace keeps the short row in the column","abc defgh\nab\nabc defgh",1,10,"DDCX","abc X\nab  X\nabc X");
+        BoxCase(ref all,report,win,false,view+"the space of the short row runs out",uneven,1,4,"DDB","abdef\nab\nabdef");
+        BoxCase(ref all,report,win,false,view+"after the space ran out the letter goes",uneven,1,4,"DDBB","adef\na\nadef");
+        BoxCase(ref all,report,win,false,view+"two steps right from a short caret row","abcdefgh\nab",1,3,"DRRX","abXefgh\nabX");
+        BoxCase(ref all,report,win,false,view+"one step left past a short caret row","abcdefgh\nab",1,6,"DLX","abcdXfgh\nab  X");
+        BoxCase(ref all,report,win,false,view+"left and right return to the same places","abcdefgh\nab",1,6,"DLRX","abcdeXfgh\nab   X");
+        BoxCase(ref all,report,win,false,view+"right and left return to the same places","abcdefgh\nab",1,6,"DRLX","abcdeXfgh\nab   X");
+        BoxCase(ref all,report,win,false,view+"Backspace over empty space only","ab\nab",1,3,"DRRRB","ab\nab");
+        BoxCase(ref all,report,win,false,view+"Backspace over empty space only leaves the left edge","ab\nab",1,3,"DRRRBX","abX\nabX");
+        const string words="alpha beta gamma\nalpha beta gamma";
+        BoxCase(ref all,report,win,false,view+"word right",words,1,1,"DEX","Xbeta gamma\nXbeta gamma");
+        BoxCase(ref all,report,win,false,view+"word left",words,1,12,"DWX","alpha Xgamma\nalpha Xgamma");
+        BoxCase(ref all,report,win,false,view+"line start",words,1,12,"DHX","Xgamma\nXgamma");
+        BoxCase(ref all,report,win,false,view+"line end",words,1,12,"DNX","alpha beta X\nalpha beta X");
+        BoxCase(ref all,report,win,false,view+"word left inside empty space","abcdefgh\nab",1,6,"DWX","abXfgh\nabX");
+        BoxCase(ref all,report,win,false,view+"Home on a line of spaces goes left","    \nabcd",1,3,"HX","X  \nabcd");
+        BoxCase(ref all,report,win,false,view+"Home from empty space on a line of spaces","abcdef\n    ",1,7,"DHX","X\nX");
+        BoxCase(ref all,report,win,false,view+"word right onto a line of spaces lands at its end","ab\n    \nabcd",1,3,"EX","abX\n  X\nabcd");
+        BoxCase(ref all,report,win,false,view+"Backspace moves the short row by one letter, not by hidden markers","**ab** cd\nxy",1,10,"DBX","**ab** cX\nxy      X");
+        BoxCase(ref all,report,win,false,view+"Delete over empty space in one row keeps the next line","ab\ncd",1,3,"DURRRFX","abX\ncd");
+        var writer=MainWindow.CutClipboardWriterHook;
+        MainWindow.CutClipboardWriterHook=delegate(DataObject data){return true;};
+        try{BoxCase(ref all,report,win,false,view+"Cut over empty space in one row keeps the line","ab\ncd",1,3,"DURRRKX","abX\ncd");}
+        finally{MainWindow.CutClipboardWriterHook=writer;}
+        if(live)BoxCase(ref all,report,win,false,view+"bold rows stay without added spaces","**one**\n**two**",1,8,"DLR,","**one**,\n**two**,");
+        if(live)BoxCase(ref all,report,win,false,view+"bold rows widen in the drawn columns","**one** aaa\n**two** aaa\n**six** aaa",1,9,"DDRRX","**one** Xa\n**two** Xa\n**six** Xa");
+        if(live)foreach(string keys in new[]{"DDX","DDUDX","UDDX"})
+            BoxCase(ref all,report,win,false,view+"headings count as one row without their underlines","T1\n---\nT2\n---\nT3\n---\nend",keys[0]=='U'?2:1,1,keys,"XT1\n---\nXT2\n---\nXT3\n---\nend");
+        string tab=SourceOf(win).TextArea.Options.IndentationString,raw=live?"raw "+view:view;
+        BoxCase(ref all,report,win,live,raw+"Shift+Tab to the first column","    abcd\n\n    abcd",1,5,"DDSX","Xabcd\nX\nXabcd");
+        BoxCase(ref all,report,win,live,raw+"Shift+Tab with a row of two spaces","        abcd\n  \n        abcd",1,9,"DDSX","    Xabcd\n    X\n    Xabcd");
+        BoxCase(ref all,report,win,live,raw+"Tab with an empty last row","abcd\nabcd\n",1,2,"DDRRTX",tab+"aXd\n"+tab+"aXd\n"+tab+" X");
+
+        string error="",got="",want="";
+        try{
+            var area=StartBox(win,"가나다라\nab\n가나다라",1,5,2);var textView=area.TextView;
+            BoxKeys(win,"B");
+            double x=RectangleSelectionHelper.CornerX(textView,new ICSharpCode.AvalonEdit.TextViewPosition(1,4)),end=RectangleSelectionHelper.CornerX(textView,new ICSharpCode.AvalonEdit.TextViewPosition(2,3));
+            want="가나다X\nab"+new string(' ',Math.Max(0,(int)Math.Round((x-end)/textView.WideSpaceWidth,MidpointRounding.AwayFromZero)))+"X\n가나다X";
+            BoxKeys(win,"X");got=area.Document.Text;
+        }catch(Exception ex){error=ex.GetType().Name+" ";}
+        Check(ref all,report,"Box moves "+view+"Backspace over wide letters keeps one column",error.Length==0&&got==want,error+"want ["+Shown(want)+"] got ["+Shown(got)+"]");
+
+        var committed=StartBox(win,uneven,1,6,2);
+        BoxKeys(win,"B");
+        var editor=SourceOf(win);int landed;var selection=editor.TextArea.Selection;
+        editor.TryInsertCommittedText(editor.CaretOffset,"가",out landed,selection.SurroundingSegment,selection,editor.Document.Version);Pump();
+        Check(ref all,report,"Box moves "+view+"a committed syllable after Backspace lands in the same column",committed.Document.Text=="abcd가f\nab  가\nabcd가f","text=["+Shown(committed.Document.Text)+"]");
+
+        var padded=StartBox(win,"ab\nab\nab",1,3,0);var paddedView=padded.TextView;
+        var corner=new ICSharpCode.AvalonEdit.TextViewPosition(1,3);
+        double right=RectangleSelectionHelper.CornerX(paddedView,corner)+paddedView.WideSpaceWidth*3;
+        padded.Caret.Position=new ICSharpCode.AvalonEdit.TextViewPosition(3,1);
+        padded.Selection=new ICSharpCode.AvalonEdit.Editing.RectangleSelection(padded,corner,padded.Caret.Position);Pump();
+        DragTo(padded,right,right,3,new Dictionary<int,ICSharpCode.AvalonEdit.TextViewPosition>{{1,corner}},1);
+        BoxKeys(win,"BX");
+        Check(ref all,report,"Box moves "+view+"Backspace with every row in empty space moves one column",padded.Document.Text=="ab  X\nab  X\nab  X","text=["+Shown(padded.Document.Text)+"]");
+    }
+    static void DragTo(ICSharpCode.AvalonEdit.Editing.TextArea area,double startX,double x,int line,Dictionary<int,ICSharpCode.AvalonEdit.TextViewPosition> rows,int startLine){
+        var visual=area.TextView.GetOrConstructVisualLine(area.Document.GetLineByNumber(line));
+        double y=visual.GetTextLineVisualYPosition(visual.TextLines[0],ICSharpCode.AvalonEdit.Rendering.VisualYPosition.LineMiddle);
+        RectangleSelectionHelper.NormalizeBoxAfterMouse(area,startX,x,y,rows,startLine);Pump();
+    }
+    static void VerifyBoxDragRows(ref bool all,StringBuilder report,MainWindow win,string view){
+        string paragraph=Repeat("word ",60)+"end";
+        foreach(string way in new[]{"down","up","sideways"}){
+            bool up=way=="up",sideways=way=="sideways";
+            string text=up?"first line\n"+paragraph+"\nlast line":paragraph+"\nsecond line\nthird line";
+            string want=text,info="",error="";bool drawn=false;
+            var area=StartBox(win,text,1,1,0);
+            try{
+                int count=area.TextView.GetOrConstructVisualLine(area.Document.GetLineByNumber(up?2:1)).TextLines.Count;
+                WalkSteps(area,up?3:1,4,up?-count:count);
+                int walked=SliceOffsets(area).Count;
+                double x;Dictionary<int,ICSharpCode.AvalonEdit.TextViewPosition> rows;
+                RectangleSelectionHelper.TryGetStartAnchor(area,(ICSharpCode.AvalonEdit.Editing.RectangleSelection)area.Selection,out x,out rows);
+                DragTo(area,x,sideways?x+area.TextView.WideSpaceWidth*3:x,up?1:sideways?2:3,rows,up?3:1);
+                var slices=new List<ICSharpCode.AvalonEdit.Editing.SelectionSegment>(((ICSharpCode.AvalonEdit.Editing.RectangleSelection)area.Selection).Segments);
+                for(int i=slices.Count-1;i>=0;i--)want=want.Remove(slices[i].StartOffset,slices[i].Length).Insert(slices[i].StartOffset,"a");
+                drawn=count>=3&&walked==count+1&&slices.Count==(sideways?count+1:count+2)&&slices[0].Length==(sideways?3:0);
+                info="displayed="+count+" walked="+walked+" dragged="+slices.Count+" rows="+SliceRows(area);
+                BoxKeys(win,"a");
+            }catch(Exception ex){error=ex.GetType().Name+" ";}
+            Check(ref all,report,"Box moves "+view+"Shift+Alt+drag "+way+" keeps every displayed row",error.Length==0&&drawn&&area.Document.Text==want,error+info+" text=["+Shown(area.Document.Text)+"]");
+        }
+    }
+    static void VerifyBoxWrapSteps(ref bool all,StringBuilder report,MainWindow win,string view){
+        string paragraph=Repeat("word ",60)+"end";
+        foreach(string keys in new[]{"HHX","NRLX"}){
+            string got="",want="",error="";
+            try{
+                var area=StartBox(win,paragraph,1,1,0);
+                var visual=area.TextView.GetOrConstructVisualLine(area.Document.GetLineByNumber(1));
+                int cut=visual.GetRelativeOffset(visual.TextLines[0].Length),at=keys[0]=='H'?cut+8:cut-6;
+                want=paragraph.Remove(Math.Min(at,cut),Math.Abs(at-cut)).Insert(Math.Min(at,cut),"X");
+                area.Caret.Position=new ICSharpCode.AvalonEdit.TextViewPosition(1,at+1);Pump();
+                BoxKeys(win,keys);
+                got=area.Document.Text;
+            }catch(Exception ex){error=(ex.InnerException??ex).GetType().Name+" ";}
+            Check(ref all,report,"Box moves "+view+(keys[0]=='H'?"Home stays at the start of its displayed row":"right and left at a wrap end return to the same row"),
+                error.Length==0&&got==want,error+"want ["+want+"] got ["+Shown(got)+"]");
+        }
+        if(!view.StartsWith("txt",StringComparison.Ordinal))return;
+        string indented=new string(' ',8)+paragraph,joined="",expected="",failure="";
+        try{
+            var area=StartBox(win,indented+"\nab",1,1,0);
+            var visual=area.TextView.GetOrConstructVisualLine(area.Document.GetLineByNumber(1));
+            int cut=visual.GetRelativeOffset(visual.GetTextLineVisualStartColumn(visual.TextLines[visual.TextLines.Count-1]));
+            expected=indented.Remove(cut-1,1).Insert(cut-1,"X")+"\nab"+new string(' ',10)+"X";
+            area.Caret.Position=new ICSharpCode.AvalonEdit.TextViewPosition(1,cut+1);Pump();
+            BoxKeys(win,"DBX");
+            joined=area.Document.Text;
+        }catch(Exception ex){failure=(ex.InnerException??ex).GetType().Name+" ";}
+        Check(ref all,report,"Box moves "+view+"Backspace at the start of an indented wrapped row keeps the column",failure.Length==0&&joined==expected,failure+"want ["+Shown(expected)+"] got ["+Shown(joined)+"]");
+    }
+    static void VerifyBoxEdgeDrag(ref bool all,StringBuilder report,MainWindow win,string view){
+        const int lines=200;
+        string got="",want="",error="";int line=0;
+        try{
+            var area=StartBox(win,"abcdef"+Repeat("\nab",lines),1,6,0);var textView=area.TextView;
+            var corner=new ICSharpCode.AvalonEdit.TextViewPosition(1,6);
+            double x=RectangleSelectionHelper.CornerX(textView,corner),endX=x+textView.WideSpaceWidth*2;
+            textView.EnsureVisualLines();
+            var edge=textView.VisualLines[textView.VisualLines.Count-1];line=edge.FirstDocumentLine.LineNumber;
+            var end=edge.GetTextViewPosition(edge.GetVisualColumn(edge.TextLines[0],endX,true));end.IsAtEndOfLine=true;
+            area.Caret.Position=end;
+            area.Selection=new ICSharpCode.AvalonEdit.Editing.RectangleSelection(area,corner,end);Pump();
+            textView.EnsureVisualLines();
+            edge=textView.VisualLines[textView.VisualLines.Count-1];
+            RectangleSelectionHelper.NormalizeBoxAfterMouse(area,x,endX,edge.VisualTop+edge.Height+50,new Dictionary<int,ICSharpCode.AvalonEdit.TextViewPosition>{{1,corner}},1);Pump();
+            BoxKeys(win,"X");
+            got=area.Document.Text;
+            want="abcdeX"+Repeat("\nab   X",line-1)+Repeat("\nab",lines+1-line);
+        }catch(Exception ex){error=(ex.InnerException??ex).GetType().Name+" ";}
+        Check(ref all,report,"Box moves "+view+"a drag past the bottom edge keeps the pointer's column",error.Length==0&&line>1&&line<lines&&got==want,
+            error+"edge="+line+" got ["+Shown(got.Length>400?got.Substring(0,400):got)+"]");
+    }
+    static void VerifyBoxDrawCount(ref bool all,StringBuilder report,MainWindow win){
+        const int count=600;
+        long drawn=-1;string error="";
+        try{
+            SourceOf(win).Select(0,0);
+            ResetWindow(win,Repeat("abcdefgh\n",count),true,true,false);
+            var area=SourceOf(win).TextArea;var textView=area.TextView;
+            double x=RectangleSelectionHelper.CornerX(textView,new ICSharpCode.AvalonEdit.TextViewPosition(1,5)),startX;
+            var box=RectangleSelectionHelper.BuildAnchoredRectangle(area,1,count,x,x,null);
+            area.Selection=box;area.Caret.Position=box.EndPosition;area.Caret.BringCaretToView();Pump();
+            Dictionary<int,ICSharpCode.AvalonEdit.TextViewPosition> rows;
+            RectangleSelectionHelper.TryGetStartAnchor(area,(ICSharpCode.AvalonEdit.Editing.RectangleSelection)area.Selection,out startX,out rows);
+            var visual=textView.GetOrConstructVisualLine(area.Document.GetLineByNumber(count));
+            double y=visual.GetTextLineVisualYPosition(visual.TextLines[0],ICSharpCode.AvalonEdit.Rendering.VisualYPosition.LineMiddle);
+            long before=MarkdownLivePreview.DiagLineBuilds;
+            RectangleSelectionHelper.NormalizeBoxAfterMouse(area,startX,startX+textView.WideSpaceWidth*2,y,rows,1);
+            drawn=MarkdownLivePreview.DiagLineBuilds-before;
+            if(area.Selection.Length!=count*2)error="length="+area.Selection.Length+" ";
+        }catch(Exception ex){error=(ex.InnerException??ex).GetType().Name+" ";}
+        Check(ref all,report,"Box moves live: a wider drag over 600 plain rows lays the rows out once, not twice",error.Length==0&&drawn>0&&drawn<count*3/2,error+"laid out="+drawn);
+    }
+    static void SetEditorField(SourceEditor editor,string name,object value){
+        var field=typeof(SourceEditor).GetField(name,Members);
+        if(field!=null)field.SetValue(editor,value);
+    }
+    static void VerifyBoxStaleDrag(ref bool all,StringBuilder report,MainWindow win){
+        foreach(string stage in new[]{"undo","document switch"}){
+            string error="";bool untouched=false,shorter=false;
+            try{
+                SourceOf(win).Select(0,0);
+                ResetWindow(win,"abc\nabc",true,true,false);
+                var editor=SourceOf(win);var area=editor.TextArea;
+                area.Caret.Position=new ICSharpCode.AvalonEdit.TextViewPosition(2,4);Pump();
+                area.PerformTextInput(Repeat("W",40));Pump();
+                WalkSteps(area,2,30,-1);
+                double x;Dictionary<int,ICSharpCode.AvalonEdit.TextViewPosition> rows;
+                RectangleSelectionHelper.TryGetStartAnchor(area,(ICSharpCode.AvalonEdit.Editing.RectangleSelection)area.Selection,out x,out rows);
+                var carried=rows.GetType().GetField("State",Members);
+                SetEditorField(editor,"altBoxStartX",x);SetEditorField(editor,"altBoxRows",rows);SetEditorField(editor,"altBoxStartLine",2);
+                if(carried!=null)SetEditorField(editor,"altBoxAnchor",carried.GetValue(rows));
+                SetEditorField(editor,"altBoxDragging",true);
+                if(stage=="undo")Call(win,"RestoreEditorHistory",false);else win.SetText("abc\nabc");
+                Pump();
+                shorter=area.Document.Text=="abc\nabc";
+                var placed=new ICSharpCode.AvalonEdit.Editing.RectangleSelection(area,area.Caret.Position,area.Caret.Position);
+                area.Selection=placed;
+                area.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice,Environment.TickCount,MouseButton.Left){RoutedEvent=Mouse.MouseUpEvent});
+                untouched=Object.ReferenceEquals(area.Selection,placed);
+            }catch(Exception ex){error=(ex.InnerException??ex).GetType().Name+" ";}
+            Check(ref all,report,"Box moves live: "+stage+" while a box is dragged leaves no box from the old rows",error.Length==0&&shorter&&untouched,error+"shorter="+shorter+" untouched="+untouched);
+            SetEditorField(SourceOf(win),"altBoxDragging",false);
+        }
+    }
+    static void ReportBoxTimes(StringBuilder report,MainWindow win){
+        var times=new StringBuilder();
+        try{
+            SourceOf(win).Select(0,0);
+            ResetWindow(win,Repeat("abcdefgh\n",3010),true,true,false);
+            var area=SourceOf(win).TextArea;
+            double x=RectangleSelectionHelper.CornerX(area.TextView,new ICSharpCode.AvalonEdit.TextViewPosition(1,5));
+            var box=RectangleSelectionHelper.BuildAnchoredRectangle(area,1,3000,x,x,null);
+            area.Selection=box;area.Caret.Position=box.EndPosition;area.Caret.BringCaretToView();Pump();
+            foreach(string part in new[]{"vertical step","typed letter","mouse extension"}){
+                times.Append(times.Length>0?"; ":"").Append(part);
+                for(int run=0;run<3;run++){
+                    double startX=x,y=0;Dictionary<int,ICSharpCode.AvalonEdit.TextViewPosition> rows=null;
+                    if(part=="mouse extension"){
+                        RectangleSelectionHelper.TryGetStartAnchor(area,(ICSharpCode.AvalonEdit.Editing.RectangleSelection)area.Selection,out startX,out rows);
+                        var visual=area.TextView.GetOrConstructVisualLine(area.Document.GetLineByNumber(area.Caret.Line));
+                        y=visual.GetTextLineVisualYPosition(visual.TextLines[0],ICSharpCode.AvalonEdit.Rendering.VisualYPosition.LineMiddle);
+                    }
+                    var watch=System.Diagnostics.Stopwatch.StartNew();
+                    if(part=="vertical step")ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectDownByLine.Execute(null,area);
+                    else if(part=="typed letter")area.PerformTextInput("W");
+                    else RectangleSelectionHelper.NormalizeBoxAfterMouse(area,startX,startX,y,rows,1);
+                    times.Append(' ').Append(watch.Elapsed.TotalMilliseconds.ToString("0.0",CultureInfo.InvariantCulture));
+                    Pump();
+                }
+            }
+        }catch(Exception ex){times.Append(" ").Append(ex.GetType().Name);}
+        report.Append("INFO Box times in ms, three runs each, 3,000 live rows: ").Append(times).Append('\n');
+        SourceOf(win).Select(0,0);
+        ResetWindow(win,MarkdownText,true,true,false);
+    }
     static string SliceRows(ICSharpCode.AvalonEdit.Editing.TextArea area){
         var box=area.Selection as ICSharpCode.AvalonEdit.Editing.RectangleSelection;
         if(box==null)return "none";
@@ -1563,7 +2389,7 @@ internal static class EditExtrasProbe {
         var text=new StringBuilder("box="+box.StartPosition+"->"+box.EndPosition+" slices=");
         foreach(var slice in box.Segments){
             var visual=area.TextView.GetOrConstructVisualLine(area.Document.GetLineByOffset(slice.StartOffset));
-            text.Append(slice.StartOffset+"@"+slice.StartVisualColumn+"/row"+visual.TextLines.IndexOf(visual.GetTextLine(slice.StartVisualColumn,false))+" ");
+            text.Append(slice.StartOffset+(slice.Length>0?"+"+slice.Length:"")+"@"+slice.StartVisualColumn+"/row"+visual.TextLines.IndexOf(visual.GetTextLine(slice.StartVisualColumn,false))+" ");
         }
         return text.ToString();
     }

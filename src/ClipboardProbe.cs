@@ -19,7 +19,7 @@ static class ClipboardProbe {
         bool old=ProbeDefaults.Live;
         try{
             liveSource=Create();liveTarget=Create();
-            RunCases();RunWholeDocument();RunBlankLine();RunWord();RunRichEmphasis();RunPrecedence();RunParagraphGaps();RunReadableCopy();RunLiveTableCells();RunMergedTable();RunWordList();RunPasteEscapes();RunRawCopy();RunRectangle();RunCut();RunDragMoveParity();
+            RunCases();RunWholeDocument();RunBlankLine();RunWord();RunRichEmphasis();RunPrecedence();RunParagraphGaps();RunReadableCopy();RunLiveTableCells();RunMergedTable();RunWordList();RunPasteEscapes();RunRawCopy();RunRawBulkData();RunRectangle();RunCut();RunDragMoveParity();
             RunEagerClipboardContract();
             RunNativeTextCopy();
         }catch(Exception ex){all=false;report.Append("EXCEPTION: ").Append(ex.ToString()).Append('\n');}
@@ -70,8 +70,8 @@ static class ClipboardProbe {
         bool richCopied=ClipboardRetry.TrySetDataObject(rich);
         IDataObject richRead;
         bool richOk=richCopied&&ClipboardRetry.TryGetDataObject(out richRead)
-            &&(richRead.GetData(DataFormats.UnicodeText,false) as string)=="**rich**"
-            &&MarkdownClipboard.Get(richRead)=="**rich**";
+            &&(ReadFormat(richRead,DataFormats.UnicodeText) as string)=="**rich**"
+            &&ReadMarkdown(richRead)=="**rich**";
         Check("R4-01.rich-after-first-close",richOk,"copied="+richCopied);
 
         bool reseeded=ClipboardRetry.TrySetText(sentinel);
@@ -501,6 +501,46 @@ static class ClipboardProbe {
             DataObject data=LiveCopy(liveSource,line.Offset,line.Length);
             Check("raw-copy.line-"+(i+1),MarkdownClipboard.Get(data)==expected[i],"payload="+Show(MarkdownClipboard.Get(data))+" expected="+Show(expected[i]));
         }
+    }
+    static void RunRawBulkData(){
+        const string line="# title **bold**";
+        SetLive(liveSource,line);
+        var area=liveSource.source.TextArea;
+        liveSource.source.Select(0,line.Length);
+        DataObject drag=area.Selection.CreateDataObject(area);
+        liveSource.SourceCopying(area,new DataObjectCopyingEventArgs(drag,true));
+        string dropped="";
+        bool oldHide=hideMarkers;
+        try{
+            hideMarkers=true;liveTarget.UpdateLivePreview();LongLineBench.Idle();
+            Use(true,delegate{
+                liveTarget.SetText("");LongLineBench.Idle();
+                liveTarget.PasteDropAt(drag,false,0);liveTarget.FlushDocumentChanges();LongLineBench.Idle();
+                dropped=Canonical(liveTarget.source.Text);
+            });
+        }finally{hideMarkers=oldHide;liveTarget.UpdateLivePreview();LongLineBench.Idle();}
+        Check("raw-bulk.drag-to-basic",!liveSource.LivePreviewAttached&&!drag.GetDataPresent(DataFormats.Html,false)&&dropped==line,"attached="+liveSource.LivePreviewAttached+", got="+Show(dropped));
+
+        var bulk=new StringBuilder(line);
+        while(bulk.Length<=MarkdownClipboard.MaxCopyChars)bulk.Append('\n').Append('x',1000);
+        string text=bulk.ToString();
+        SetLive(liveSource,text);
+        liveSource.source.Select(0,text.Length);
+        DataObject big=area.Selection.CreateDataObject(area);
+        liveSource.SourceCopying(area,new DataObjectCopyingEventArgs(big,false));
+        string pasted=LivePasteAtEnd(liveTarget,big);
+        Check("raw-bulk.copy-over-limit",MarkdownClipboard.Get(big)==null&&!big.GetDataPresent(DataFormats.Html,false)&&pasted==text,"length="+pasted.Length+", starts="+Show(pasted.Substring(0,Math.Min(40,pasted.Length))));
+
+        MainWindow txt=Create();
+        try{
+            txt.textMode=true;txt.SetText(line);LongLineBench.Idle();txt.SetMode(true);LongLineBench.Idle();
+            var txtArea=txt.source.TextArea;
+            txt.source.Select(0,line.Length);
+            DataObject plain=txtArea.Selection.CreateDataObject(txtArea);
+            txt.SourceCopying(txtArea,new DataObjectCopyingEventArgs(plain,true));
+            string escaped=LivePasteAtEnd(liveTarget,plain);
+            Check("raw-bulk.txt-still-escaped",txt.PlainText&&plain.GetDataPresent(DataFormats.Html,false)&&escaped=="\\# title \\*\\*bold\\*\\*","got="+Show(escaped));
+        }finally{CloseWindow(txt);}
     }
     // Sol r2 #5: an Alt+drag rectangle over three rows (two columns each) with text outside it on
     // every row. Copy without formatting, the Markdown copy, both pastes and the link command touch
@@ -1321,6 +1361,9 @@ static class ClipboardProbe {
         }
         return new System.Windows.Documents.TextRange(doc.ContentStart,doc.ContentEnd).Text.Replace("\r\n","\n").TrimEnd('\n');
     }
+    static object ReadFormat(IDataObject data,string format){object value=null;ClipboardRetry.Try(delegate{value=data.GetData(format,false);});return value;}
+    static string ReadMarkdown(IDataObject data){string value=null;ClipboardRetry.Try(delegate{value=MarkdownClipboard.Read(data);});return value;}
+    static MarkdownClipboard.PayloadKind ReadMarkdownKind(IDataObject data){var value=MarkdownClipboard.PayloadKind.Literal;ClipboardRetry.Try(delegate{value=MarkdownClipboard.ReadKind(data);});return value;}
     static void RunEagerClipboardContract(){
         const string sentinel="EAGER_SENTINEL_271";
         string actual;
@@ -1379,11 +1422,11 @@ static class ClipboardProbe {
             System.Windows.Input.ApplicationCommands.Copy.Execute(null,liveTarget.source.TextArea);
             IDataObject read;
             bool got=ClipboardRetry.TryGetDataObject(out read);
-            string uni=got?read.GetData(DataFormats.UnicodeText,false) as string:null;
-            string str=got?read.GetData(DataFormats.StringFormat,false) as string:null;
-            string md=got?MarkdownClipboard.Get(read):null;
-            var kind=got?MarkdownClipboard.GetKind(read):MarkdownClipboard.PayloadKind.Literal;
-            string rtf=got?read.GetData(DataFormats.Rtf,false) as string:null;
+            string uni=got?ReadFormat(read,DataFormats.UnicodeText) as string:null;
+            string str=got?ReadFormat(read,DataFormats.StringFormat) as string:null;
+            string md=got?ReadMarkdown(read):null;
+            var kind=got?ReadMarkdownKind(read):MarkdownClipboard.PayloadKind.Literal;
+            string rtf=got?ReadFormat(read,DataFormats.Rtf) as string:null;
             string rtfText=RtfVisibleText(rtf);
             Check("eager.roundtrip-heading-live",got&&uni=="## 목록"&&str=="## 목록"&&md=="## 목록"&&kind==MarkdownClipboard.PayloadKind.BlockMarkdown&&kind.PlainText=="목록"&&rtfText=="목록",
                 "uni="+Show(uni)+", str="+Show(str)+", md="+Show(md)+", kind="+kind+", plain="+Show(kind.PlainText)+", rtf="+Show(rtfText));
@@ -1392,10 +1435,10 @@ static class ClipboardProbe {
             liveTarget.source.Select(tblStart,9);
             System.Windows.Input.ApplicationCommands.Copy.Execute(null,liveTarget.source.TextArea);
             got=ClipboardRetry.TryGetDataObject(out read);
-            uni=got?read.GetData(DataFormats.UnicodeText,false) as string:null;
-            str=got?read.GetData(DataFormats.StringFormat,false) as string:null;
-            md=got?MarkdownClipboard.Get(read):null;
-            rtf=got?read.GetData(DataFormats.Rtf,false) as string:null;
+            uni=got?ReadFormat(read,DataFormats.UnicodeText) as string:null;
+            str=got?ReadFormat(read,DataFormats.StringFormat) as string:null;
+            md=got?ReadMarkdown(read):null;
+            rtf=got?ReadFormat(read,DataFormats.Rtf) as string:null;
             const string wantTable="| SKUA | 23 |\r\n| --- | --- |";
             Check("eager.roundtrip-table-live",got&&uni==wantTable&&str==wantTable&&md==wantTable.Replace("\r\n","\n")&&!String.IsNullOrEmpty(rtf),
                 "uni="+Show(uni)+", str="+Show(str)+", md="+Show(md)+", hasRtf="+(!String.IsNullOrEmpty(rtf)));
@@ -1404,8 +1447,8 @@ static class ClipboardProbe {
             liveTarget.source.Select(2,0);
             System.Windows.Input.ApplicationCommands.Copy.Execute(null,liveTarget.source.TextArea);
             got=ClipboardRetry.TryGetDataObject(out read);
-            var lineMarker=got?read.GetData("MSDEVLineSelect",false) as MemoryStream:null;
-            uni=got?read.GetData(DataFormats.UnicodeText,false) as string:null;
+            var lineMarker=got?ReadFormat(read,"MSDEVLineSelect") as MemoryStream:null;
+            uni=got?ReadFormat(read,DataFormats.UnicodeText) as string:null;
             Check("eager.roundtrip-whole-line-marker",got&&lineMarker!=null&&lineMarker.Length==1&&uni=="alpha line\r\n",
                 "marker="+(lineMarker==null?-1:lineMarker.Length)+", uni="+Show(uni));
 
@@ -1415,8 +1458,8 @@ static class ClipboardProbe {
             LongLineBench.Idle();
             System.Windows.Input.ApplicationCommands.Copy.Execute(null,area);
             got=ClipboardRetry.TryGetDataObject(out read);
-            var rectMarker=got?read.GetData(ICSharpCode.AvalonEdit.Editing.RectangleSelection.RectangularSelectionDataType,false) as MemoryStream:null;
-            uni=got?read.GetData(DataFormats.UnicodeText,false) as string:null;
+            var rectMarker=got?ReadFormat(read,ICSharpCode.AvalonEdit.Editing.RectangleSelection.RectangularSelectionDataType) as MemoryStream:null;
+            uni=got?ReadFormat(read,DataFormats.UnicodeText) as string:null;
             liveTarget.SetText("xx\nxx\nxx");LongLineBench.Idle();
             liveTarget.source.Select(1,0);
             System.Windows.Input.ApplicationCommands.Paste.Execute(null,area);
@@ -1431,10 +1474,10 @@ static class ClipboardProbe {
             System.Windows.Input.ApplicationCommands.Copy.Execute(null,liveSource.source.TextArea);
             IDataObject read;
             bool got=ClipboardRetry.TryGetDataObject(out read);
-            string uni=got?read.GetData(DataFormats.UnicodeText,false) as string:null;
-            string str=got?read.GetData(DataFormats.StringFormat,false) as string:null;
-            string html=got?read.GetData(DataFormats.Html,false) as string:null;
-            Check("eager.roundtrip-raw-html",got&&uni=="raw **bold** text"&&str=="raw **bold** text"&&!String.IsNullOrEmpty(html),
+            string uni=got?ReadFormat(read,DataFormats.UnicodeText) as string:null;
+            string str=got?ReadFormat(read,DataFormats.StringFormat) as string:null;
+            string html=got?ReadFormat(read,DataFormats.Html) as string:null;
+            Check("eager.roundtrip-raw-text-only",got&&uni=="raw **bold** text"&&str=="raw **bold** text"&&String.IsNullOrEmpty(html),
                 "uni="+Show(uni)+", str="+Show(str)+", hasHtml="+(!String.IsNullOrEmpty(html)));
         });
 

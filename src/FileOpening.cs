@@ -125,10 +125,10 @@ void CancelFileOpen(){
     if(conversion!=null){
         activeSaveConversionOperation=null;
         try{RollbackSaveConversion(conversion.Document);}
-        finally{try{SetSaveRewriteLock(false);}finally{CompleteFileOpenUnlock(conversion);}}
+        finally{try{SetSaveRewriteLock(false);}finally{CompleteFileOpenUnlock(conversion);ScheduleDiskCompare();}}
         return;
     }
-    HideFileOpenOverlay();documentOperationBusy=saveRewriteLocked;SchedulePendingTabActivation();LayoutMode();
+    HideFileOpenOverlay();documentOperationBusy=saveRewriteLocked;SchedulePendingTabActivation();ScheduleDiskCompare();LayoutMode();
 }
 void QueueFileOpen(string name){EnqueueFileOperation(new FileOperation {Name=name});}
 void QueueModeConversion(){EnqueueFileOperation(NewModeConversionOperation(false,false,false));}
@@ -232,7 +232,7 @@ async Task DrainFileOpens(int generation){
     }finally{
         if(generation==fileOpenGeneration){
             if(fileOpenClosed)FailQueuedFileOpens();
-            fileOpenRunning=false;SchedulePendingTabActivation();
+            fileOpenRunning=false;SchedulePendingTabActivation();ScheduleDiskCompare();
         }
     }
 }
@@ -262,7 +262,7 @@ async Task RunFileOperationAsync(FileOperation operation,CancellationToken cance
             bool ready=operation.TargetPlain==PlainText&&ModeConversionIdentityCurrent(operation.ConversionToken);
             if(ready){
                 cancellation.ThrowIfCancellationRequested();
-                await WriteConvertedToPathAsync(operation.SaveTarget,operation.SaveEncoding,true,operation.SaveApprovedPath,operation.SaveApprovedVersion,operation.SaveExpectedPath,operation.SaveExpectedVersion,operation.SaveResolvedTarget,
+                await WriteConvertedToPathAsync(CaptureForSave(),operation.SaveTarget,operation.SaveEncoding,true,operation.SaveApprovedPath,operation.SaveApprovedVersion,operation.SaveExpectedPath,operation.SaveExpectedVersion,operation.SaveResolvedTarget,
                     beforeCommit:delegate{Dispatcher.Invoke(new Action(delegate{BeginFileOpenSaveCommit(cancellation);}),DispatcherPriority.Background);});
             }else{
                 RollbackSaveConversion(operation.Document);
@@ -408,8 +408,7 @@ async Task<bool> ReopenFileWithEncoding(string full,DiskFile.Target target,int? 
     if(operation!=null)operation.Document=tab;
     int generation=tabSwitchGeneration;
     string reopenPath=path;
-    SyncCleanFromSource();
-    if(HasUnsavedEdits){
+    if(HasConfirmedUnsavedChanges()){
         if(documentOperationBusy){documentOperationBusy=false;SchedulePendingTabActivation();HideFileOpenOverlay();LayoutMode();}
         if(!await ConfirmDocumentAsync(delegate{return SaveConfirmedReopenAsync(cancellation);}))return true;
     }

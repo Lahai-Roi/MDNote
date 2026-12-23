@@ -16,7 +16,7 @@ For headings, lists, and tables, see **Help → Writing Markdown**.
 | Open with Encoding… | | Reopen a file with a chosen encoding when text looks garbled. |
 | ![Save](guide-save.png) Save | Ctrl+S | Save the current document. |
 | Save as… | Ctrl+Shift+S | Save with a new name and encoding. Choosing **HTML files (*.html)** creates only a separate .html file and keeps the open document unchanged. |
-| Compare Documents… | | Compare two documents side by side. |
+| Compare Documents… | | Compare two documents or clipboard text side by side. |
 | Print… | Ctrl+P | Print the document (also used for saving as PDF). |
 | Exit | Alt+F4 | Close the current window only (other windows stay open). |
 
@@ -45,6 +45,8 @@ For headings, lists, and tables, see **Help → Writing Markdown**.
 | ![replace](guide-replace.png) Replace… | Ctrl+H | Find and replace text. |
 | Go To Line… | Ctrl+G | Jump to the entered line number. |
 | Navigate Back / Navigate Forward | Alt+← / Alt+→ | Move back or forward between recent positions. |
+| Sort Lines Ascending / Sort Lines Descending | | Sort the selected lines. |
+| Remove Duplicate Lines | | Keep only one copy of duplicate lines in the selection. |
 
 - Switching to **TXT mode** strips formatting symbols and leaves only visible text, separating table cells with Tabs.
       Switching from TXT back to MD does not turn existing symbols into formatting; press `Ctrl+Z` to undo an accidental switch.
@@ -54,6 +56,7 @@ For headings, lists, and tables, see **Help → Writing Markdown**.
       Image links inside code blocks or inline code are left unchanged.
       Unsaved images are stored in `Documents\MDNote\images` (`<exe folder>\data\images` in the USB portable build) and sent to the Recycle Bin on launch after 7 days.
 - Turn on the `.*` button (**Use regular expression**) next to `Aa` in the Find bar to search with regex patterns and use capture groups like `$1` in Replace.
+- Turn on **Preview** in Replace to choose which matches to change before **Replace all** runs.
 
 ## 3. View
 
@@ -77,6 +80,7 @@ For headings, lists, and tables, see **Help → Writing Markdown**.
 | Use GPU acceleration | | Uses less memory while keeping typing and scrolling speed. Recommended if scrolling stutters on high-DPI or large displays. |
 
 - Turning off **Open files in tabs** splits any open tabs into separate windows.
+- Right-click a heading in the **Outline** to copy the chapter to a new tab or the clipboard.
 - **Word wrap** does not add line breaks to the file.
 - **Text color** on the formatting toolbar applies only to selected text and works separately from **Default text color…**.
 - In **Read** view, `Space` scrolls down one screen and `Shift+Space` scrolls up one screen.

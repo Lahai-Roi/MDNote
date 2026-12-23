@@ -512,7 +512,7 @@ internal static class PasteAbuseProbe {
     }
     static bool Focused(string check, bool pass, string detail, StringBuilder report) {
         Bump(checkCounts, "f:" + check);
-        if (pass) report.Append("- ").Append(check).Append(": PASS\n");
+        if (pass) report.Append("- ").Append(check).Append(": PASS at ").Append(watch.ElapsedMilliseconds).Append(" ms\n");
         else report.Append("- ").Append(check).Append(": FAIL ").Append(OneLine(detail)).Append('\n');
         if (!pass) FocusedFail(check, detail);
         return pass;

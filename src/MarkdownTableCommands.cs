@@ -952,56 +952,50 @@ internal static class MarkdownTableCommands {
                         backslashes++;
                     }
                 }
-                bool padded = false;
-                string serialized = SerializeCellContent(canonical, backslashes, delegate(int trailing) {
-                    padded = NeedsTrailingBackslashBeforePipe(document, lineOffset, lineEnd, replaceEnd, trailing);
-                    return padded;
-                });
-                if (located) refused = BreaksCodeBackslashes(LineText(document, document.GetLineByOffset(lineOffset)), cells, insertOffset - lineOffset, replaceEnd - lineOffset, canonical, backslashes, padded);
+                bool altersCode;
+                string serialized = SerializeCellContent(canonical, ref backslashes, false, out altersCode);
+                bool padded = NeedsTrailingBackslashBeforePipe(document, lineOffset, lineEnd, replaceEnd, backslashes);
+                if (padded) serialized += "\\";
+                if (located && (altersCode || padded)) refused = BreaksCodeBackslashes(LineText(document, document.GetLineByOffset(lineOffset)), cells, insertOffset - lineOffset, replaceEnd - lineOffset, altersCode);
                 return serialized;
             }
         }
         return canonical.Replace("\n", CellBreak);
     }
 
-    static bool HasConsumedCodeBackslash(string text, int leadingBackslashes) {
-        int bs = leadingBackslashes;
-        for (int i = 0; i < text.Length; i++) {
-            char c = text[i];
-            if (c == '|' && (bs & 1) == 1) return true;
-            bs = c == '\\' ? bs + 1 : 0;
-        }
-        return false;
-    }
-
-    static bool BreaksCodeBackslashes(string row, List<MarkdownLivePreview.Cell> cells, int start, int end, string canonical, int backslashes, bool padded) {
-        bool consumes = HasConsumedCodeBackslash(canonical, backslashes);
-        if (!consumes && !padded) return false;
+    static bool BreaksCodeBackslashes(string row, List<MarkdownLivePreview.Cell> cells, int start, int end, bool altersCode) {
         int cell = CellAt(cells, start);
         if (cell < 0 || cell >= cells.Count) return false;
         int openStart, openLen, closeStart;
         if (!CodeSpanAround(row, cells[cell].Start, cells[cell].End, start, out openStart, out openLen, out closeStart)) return false;
-        if (consumes) return true;
+        if (altersCode) return true;
         int endOpen, endLen, endClose;
         return CodeSpanAround(row, cells[cell].Start, cells[cell].End, end, out endOpen, out endLen, out endClose) && endOpen == openStart && end < endClose;
     }
 
     internal static string SerializeTableCell(string value, bool beforeDelimiter = true) {
-        return SerializeCellContent(value.Replace("\r\n", "\n").Replace('\r', '\n'), 0,
-            trailing => beforeDelimiter && (trailing & 1) != 0);
+        int backslashes = 0;
+        bool altersCode;
+        string escaped = SerializeCellContent(value, ref backslashes, false, out altersCode);
+        return beforeDelimiter && (backslashes & 1) != 0 ? escaped + "\\" : escaped;
     }
 
-    static string SerializeCellContent(string canonical, int backslashes, Func<int, bool> padTrailing) {
-        var escaped = new StringBuilder(canonical.Length + 8);
-        foreach (char c in canonical) {
+    internal static string SerializeCellContent(string value, ref int backslashes, bool replacesPipe, out bool altersCode) {
+        value = value.Replace("\r\n", "\n").Replace('\r', '\n');
+        altersCode = false;
+        var escaped = new StringBuilder(value.Length + 8);
+        foreach (char c in value) {
             if (c == '|') {
                 if ((backslashes & 1) == 0) escaped.Append('\\');
+                else if (!replacesPipe) altersCode = true;
             }
-            if (c == '\n') escaped.Append(CellBreak);
-            else escaped.Append(c);
+            if (c == '\n') {
+                if ((backslashes & 1) != 0) { escaped.Append('\\'); altersCode = true; }
+                escaped.Append(CellBreak);
+            } else escaped.Append(c);
             backslashes = c == '\\' ? backslashes + 1 : 0;
+            replacesPipe = false;
         }
-        if (padTrailing(backslashes)) escaped.Append('\\');
         return escaped.ToString();
     }
 
@@ -1166,8 +1160,9 @@ internal static class MarkdownTableCommands {
         for (int p = relative - 1; p >= 0 && row[p] == '\\'; p--) backslashes++;
         for (int i = 0; i <= last; i++) {
             int lead = i == 0 ? backslashes : 0;
-            if (HasConsumedCodeBackslash(parts[i], lead)) { refused = true; return null; }
-            parts[i] = SerializeCellContent(parts[i], lead, trailing => false);
+            bool altersCode;
+            parts[i] = SerializeCellContent(parts[i], ref lead, false, out altersCode);
+            if (altersCode) { refused = true; return null; }
         }
         int contentStart = openStart + openLen;
         bool widen = (relative <= contentStart && parts[0].Length == 0) || (end >= closeStart && parts[last].Length == 0)
@@ -1246,7 +1241,7 @@ internal static class MarkdownTableCommands {
         DocumentLine line = document.GetLineByOffset(selectionStart);
         cells = CappedCells(line, cells, editableCellCount);
         if (selectionLength > 0 && document.GetLineByOffset(Math.Min(selectionEnd, document.TextLength)).LineNumber != line.LineNumber)
-            return CellSelectionEdit(document, selectionStart, selectionLength, CellBreak, null, editableCellCount);
+            return EnterOverSelection(document, selectionStart, selectionLength, null, editableCellCount);
         if (selectionLength == 0) {
             string rowText = LineText(document, line);
             int at = line.Offset + ClampIntoCell(cells, settledColumn >= 0 ? Math.Min(settledColumn, rowText.Length) : selectionStart - line.Offset, rowText);
@@ -1268,7 +1263,9 @@ internal static class MarkdownTableCommands {
                     }
                 }
             }
-            return ReplaceInCell(line.Offset, rowText, cells, at - line.Offset, at - line.Offset, CellBreak);
+            string cellBreak;
+            if (!TryCellInsertText(document, at, 0, "\n", cells, out cellBreak)) return CaretOnly(selectionStart);
+            return ReplaceInCell(line.Offset, rowText, cells, at - line.Offset, at - line.Offset, cellBreak.TrimEnd('\\'));
         }
         int firstCell = CellAt(cells, selectionStart - line.Offset);
         int lastCell = CellAt(cells, selectionEnd - line.Offset);
@@ -1282,7 +1279,17 @@ internal static class MarkdownTableCommands {
                 && endOpen == spanOpen)
                 return CodeSpanBreak(line.Offset, spanRow, enterCellStart, enterCellEnd, spanOpen, spanLen, spanClose, selectionStart - line.Offset, selectionEnd - line.Offset);
         }
-        return CellSelectionEdit(document, selectionStart, selectionLength, CellBreak, cells, editableCellCount);
+        return EnterOverSelection(document, selectionStart, selectionLength, cells, editableCellCount);
+    }
+
+    static CommandResult EnterOverSelection(TextDocument document, int selectionStart, int selectionLength, List<MarkdownLivePreview.Cell> cells,
+        Func<DocumentLine, int> editableCellCount) {
+        CommandResult edit = CellSelectionEdit(document, selectionStart, selectionLength, "\n", cells, editableCellCount);
+        if (edit != null) return edit;
+        int firstLine, lastLine;
+        if (!FindTable(document, selectionStart, out firstLine, out lastLine) ||
+            selectionStart + selectionLength > document.GetLineByNumber(lastLine).EndOffset) return null;
+        return new CommandResult { SelectionStart = selectionStart, SelectionLength = selectionLength };
     }
 
     internal static CommandResult PasteInCell(TextDocument document, int selectionStart, int selectionLength, string insert, List<MarkdownLivePreview.Cell> cells,
@@ -1755,15 +1762,63 @@ internal static class MarkdownTableCommands {
         if (length > 0 || replacement.Length > 0) result.Add(baseOffset + head, length, replacement);
     }
 
-    internal static CommandResult BackspaceInCell(TextDocument document, int caretOffset, List<MarkdownLivePreview.Cell> cells) {
+    static int EdgeAcrossMarkers(string text, List<MarkdownLivePreview.Cell> cells, int at, bool before, bool markersHidden) {
+        int owner = MarkdownLivePreview.OwningCellAt(cells, at);
+        if (owner < 0) return at;
+        MarkdownLivePreview.Cell cell = cells[owner];
+        if (at < cell.Start || at > cell.End || cell.End > text.Length ||
+            text.IndexOf("<br", cell.Start, cell.End - cell.Start, StringComparison.OrdinalIgnoreCase) < 0) return at;
+        string cellText = text.Substring(cell.Start, cell.End - cell.Start);
+        var spans = MarkdownInlineSpans.Build(MarkdownLivePreview.ParseInlineText(cellText, false, conservativeReferences: true), cellText);
+        int edge = at - cell.Start;
+        for (bool moved = true; moved; ) {
+            moved = false;
+            foreach (MarkdownInlineSpans.Span span in spans) {
+                if (span.Kind == MarkdownInlineSpans.SpanKind.Atomic || span.OpenLen <= 0 || span.CloseLen <= 0) continue;
+                bool code = span.Kind == MarkdownInlineSpans.SpanKind.Code;
+                if (!markersHidden && !code && span.Kind != MarkdownInlineSpans.SpanKind.Emphasis) continue;
+                int inner = span.OpenStart + span.OpenLen, outer = span.CloseStart + span.CloseLen;
+                int pad = markersHidden && code ? MarkdownInlineSpans.CodePadding(cellText, inner, span.CloseStart) : 0;
+                int next = edge;
+                if (before) {
+                    if (edge == outer || (pad > 0 && edge == span.CloseStart)) next = span.CloseStart - pad;
+                    else if (edge == inner || edge == inner + pad) next = span.OpenStart;
+                } else {
+                    if (edge == span.OpenStart || (pad > 0 && edge == inner)) next = inner + pad;
+                    else if (edge == span.CloseStart || edge == span.CloseStart - pad) next = outer;
+                }
+                if (next == edge) continue;
+                edge = next;
+                moved = true;
+                break;
+            }
+        }
+        return cell.Start + edge;
+    }
+
+    static CommandResult DeleteCellBreak(int lineOffset, string row, List<MarkdownLivePreview.Cell> cells, int from, int to) {
+        int cell = MarkdownLivePreview.OwningCellAt(cells, from);
+        int left = 0, right = -1;
+        if (cell >= 0) MarkdownLivePreview.CellBounds(cells, cell, out left, out right);
+        if (cell < 0 || from < left || to > right || right > row.Length) return ReplaceInCell(lineOffset, row, cells, from, to, string.Empty);
+        var result = new CommandResult();
+        result.SelectionStart = AppendCellEdit(result, lineOffset, row, left, right, from, to, string.Empty);
+        return result;
+    }
+
+    internal static CommandResult BackspaceInCell(TextDocument document, int caretOffset, List<MarkdownLivePreview.Cell> cells, bool markersHidden = false) {
         if (document == null || cells == null || cells.Count == 0) return null;
         if (caretOffset < 0 || caretOffset > document.TextLength) return null;
         DocumentLine line = document.GetLineByOffset(caretOffset);
         string text = LineText(document, line);
         int relative = caretOffset - line.Offset;
         if (relative < 0 || relative > text.Length) return null;
-        int breakStart = CellBreakBoundary(text, relative, true);
-        if (breakStart >= 0) return ReplaceInCell(line.Offset, text, cells, breakStart, relative, string.Empty);
+        int breakStart = CellBreakBoundary(text, relative, true), edge = relative;
+        if (breakStart < 0) {
+            edge = EdgeAcrossMarkers(text, cells, relative, true, markersHidden);
+            if (edge != relative) breakStart = CellBreakBoundary(text, edge, true);
+        }
+        if (breakStart >= 0) return DeleteCellBreak(line.Offset, text, cells, breakStart, edge);
         int cell = MarkdownLivePreview.OwningCellAt(cells, relative);
         if (cell < 0) {
             if (relative > cells[cells.Count - 1].End) return CaretOnly(line.Offset + MarkdownLivePreview.CellEdge(cells[cells.Count - 1], false));
@@ -1791,15 +1846,19 @@ internal static class MarkdownTableCommands {
         return EmptyCellDelete(line.Offset, text, cells, relative - 1, relative);
     }
 
-    internal static CommandResult DeleteInCell(TextDocument document, int caretOffset, List<MarkdownLivePreview.Cell> cells) {
+    internal static CommandResult DeleteInCell(TextDocument document, int caretOffset, List<MarkdownLivePreview.Cell> cells, bool markersHidden = false) {
         if (document == null || cells == null || cells.Count == 0) return null;
         if (caretOffset < 0 || caretOffset > document.TextLength) return null;
         DocumentLine line = document.GetLineByOffset(caretOffset);
         string text = LineText(document, line);
         int relative = caretOffset - line.Offset;
         if (relative < 0 || relative > text.Length) return null;
-        int breakEnd = CellBreakBoundary(text, relative, false);
-        if (breakEnd > 0) return ReplaceInCell(line.Offset, text, cells, relative, breakEnd, string.Empty);
+        int breakEnd = CellBreakBoundary(text, relative, false), edge = relative;
+        if (breakEnd < 0) {
+            edge = EdgeAcrossMarkers(text, cells, relative, false, markersHidden);
+            if (edge != relative) breakEnd = CellBreakBoundary(text, edge, false);
+        }
+        if (breakEnd > 0) return DeleteCellBreak(line.Offset, text, cells, edge, breakEnd);
         if (relative >= text.Length) return CaretOnly(caretOffset);
         if (text[relative] == '|' && IsSeparatorPipe(text, relative)) return CaretOnly(caretOffset);
         int cell = PaddingCellAt(cells, relative);

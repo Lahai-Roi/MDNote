@@ -95,9 +95,9 @@ static class MathRender {
         if (text == null) return false;
         int p = 0;
         while (p < text.Length && p < 4 && text[p] == ' ') p++;
-        if (p > 3) return false;
+        if (p > 3 || p + 1 >= text.Length || text[p] != '$' || text[p + 1] != '$') return false;
         string body = text.Substring(p).TrimEnd(' ', '\t');
-        if (body.Length < 5 || !body.StartsWith("$$", StringComparison.Ordinal) || !body.EndsWith("$$", StringComparison.Ordinal)) return false;
+        if (body.Length < 5 || !body.EndsWith("$$", StringComparison.Ordinal)) return false;
         string inner = body.Substring(2, body.Length - 4);
         if (inner.IndexOf("$$", StringComparison.Ordinal) >= 0) return false;
         inner = inner.Trim();

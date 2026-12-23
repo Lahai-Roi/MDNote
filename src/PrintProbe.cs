@@ -46,7 +46,7 @@ internal static class PrintProbe {
         internal double MaxRight=Double.MinValue,MinLeft=Double.MaxValue;internal int MaxRightPage;internal bool HasBounds;
         // The right edge of the image drawings alone, so a picture wider than the paper is named
         // as such instead of hiding among the text bounds.
-        internal double ImageMaxRight=Double.MinValue;
+        internal double ImageMaxRight=Double.MinValue,ImageMaxBottom=Double.MinValue;
         // Every glyph run of the pages, in page coordinates: a leading full-width space can be
         // laid out as an advance that its run does not carry as a character, so the TXT check
         // reads where each line starts as well as what it carries.
@@ -633,6 +633,40 @@ internal static class PrintProbe {
         CheckPrintPicture(window,"display-math","$$\n"+formula+"\n$$",false);
         CheckPrintPicture(window,"inline-math","$"+formula+"$",true);
         CheckPrintPicture(window,"mermaid",diagram.ToString(),false);
+        var tower=new StringBuilder("```mermaid\nflowchart TD\n");
+        for(int i=0;i<40;i++)tower.Append("N").Append(i).Append(" --> N").Append(i+1).Append('\n');
+        tower.Append("```");
+        CheckTallPicture(window,"mermaid-tall",tower.ToString());
+        CheckTableEmoji(window);
+    }
+    static void CheckTallPicture(MainWindow window,string label,string markdown){
+        var document=window.CreatePrintDocument(PageWidth,PageHeight,"above\n\n"+markdown+"\n\nbelow",false,"");
+        Image picture=null;
+        foreach(Block block in document.Blocks){var container=block as BlockUIContainer;if(container!=null&&picture==null)picture=container.Child as Image;}
+        Check(label,"tall-vector-fixture",picture!=null&&picture.Source is DrawingImage&&picture.Source.Height>PageHeight,picture==null?"no Image":F(picture.Source.Width)+"x"+F(picture.Source.Height));
+        if(picture==null)return;
+        var resize=typeof(MainWindow).GetMethod("SetPrintPageSize",BindingFlags.Static|BindingFlags.NonPublic);
+        foreach(double pageHeight in new[]{PageHeight,600.0}){
+            resize.Invoke(null,new object[]{document,PageWidth,pageHeight});
+            var paginator=((IDocumentPaginatorSource)document).DocumentPaginator;
+            var scan=ScanPages(paginator);
+            Check(label,"whole-picture-on-page-"+F(pageHeight),scan.ImageMaxBottom>PageMargin&&scan.ImageMaxBottom<=pageHeight-PageMargin+1&&scan.Text.ToString().Contains("below"),
+                "bottom="+F(scan.ImageMaxBottom)+" limit="+F(pageHeight-PageMargin)+" size="+F(picture.Width)+"x"+F(picture.Height)+" pages="+scan.Pages);
+        }
+    }
+    static void CheckTableEmoji(MainWindow window){
+        const string table="<table>\n<caption>cap :smile:</caption>\n<tr><td>a :smile: b</td><td><code>:smile:</code></td></tr>\n</table>";
+        string smile=MarkdownPlainText.EmojiText(":smile:");
+        foreach(bool rich in new[]{false,true}){
+            bool previous=Markdown.RichCopy;
+            try{
+                Markdown.RichCopy=rich;
+                string text;
+                try{var document=ParseSharedFixture(table);text=new TextRange(document.ContentStart,document.ContentEnd).Text;}
+                catch(InvalidOperationException error){text=error.Message;}
+                Check("html-table-emoji","rich="+rich,smile!=":smile:"&&text.Contains("cap "+smile)&&text.Contains("a "+smile+" b")&&text.Contains(":smile:"),text.Replace("\r"," ").Replace("\n"," "));
+            }finally{Markdown.RichCopy=previous;}
+        }
     }
     static void CheckPrintPicture(MainWindow window,string label,string markdown,bool inline){
         const double narrowWidth=360;
@@ -1459,6 +1493,7 @@ internal static class PrintProbe {
         Point second=matrix.Transform(new Point(box.Right,box.Bottom));
         double right=Math.Max(first.X,second.X);
         if(right>scan.ImageMaxRight)scan.ImageMaxRight=right;
+        scan.ImageMaxBottom=Math.Max(scan.ImageMaxBottom,Math.Max(first.Y,second.Y));
     }
     // The page runs grouped into lines: same page and baseline, in the order the page holds them,
     // with the left edge of the line and the left edge of its first run that carries a character.

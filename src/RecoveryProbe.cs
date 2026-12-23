@@ -87,6 +87,7 @@ internal static class RecoveryProbe {
             VerifyCleanSessionReadStamp(check);
             VerifyRevertedTextRecovery(check);
             VerifyDirtySessionDiskChanges(check);
+            VerifyRecreatedFileSession(check);
             VerifyFailedOpenKeepsDocument(outDir,check);
             VerifyPublishStagedFile(outDir,check);
         }catch(Exception ex){all=false;report.Append("EXCEPTION ").Append(ex).Append('\n');}
@@ -683,7 +684,7 @@ internal static class RecoveryProbe {
                         "alias lookup and the pre-restore saved fingerprint");
                     bool proceeds=window.ConfirmOverwriteExternalChange(file);
                     check("save before the restored tab's activation asks before overwrite",!proceeds&&asked.Count==1&&asked[0]=="overwrite","asked="+String.Join(",",asked.ToArray()));
-                    typeof(MainWindow).GetField("externalAskedStamp",Members).SetValue(window,null);
+                    stamp.Declined=null;
                     asked.Clear();
                 }
                 Pump();window.RunExternalCheck();
@@ -691,6 +692,29 @@ internal static class RecoveryProbe {
                 check("dirty session disk check ["+expected+"]",notices==expected&&Unsaved(window)&&SourceText(window)==local,"asked=["+notices+"]");
             }finally{MainWindow.ExternalChangeDialog=null;CloseSessionProbeWindow(window);}
         }
+    }
+    static void VerifyRecreatedFileSession(Action<string,bool,string> check){
+        string file=Path.Combine(RecoveryStore.Root,"session-recreated-"+Guid.NewGuid().ToString("N")+".txt");
+        const string body="text kept only in the editor",replacement="written by another program";
+        File.WriteAllText(file,body,new UTF8Encoding(false));
+        var asked=new List<string>();
+        MainWindow window=NewSessionProbeWindow();List<RecoveryRecord> group;
+        try{
+            Call(window,"LoadFileCore",file);window.SetMode(true);
+            MainWindow.ExternalChangeDialog=delegate(string kind,string name){asked.Add(kind);return false;};
+            File.Delete(file);window.RunExternalCheck();
+            File.WriteAllText(file,replacement,new UTF8Encoding(false));window.RunExternalCheck();
+            group=ReadCapturedGroup(window);
+        }finally{MainWindow.ExternalChangeDialog=null;CloseSessionProbeWindow(window);}
+        bool held=group.Count==1&&!group[0].Clean;
+        foreach(var record in group)Call(null,"ReadSessionRecord",record);
+        window=NewSessionProbeWindow();
+        try{
+            Call(window,"RestoreSessionGroup",group);
+            string notices=String.Join(",",asked.ToArray());
+            check("declining a recreated file keeps the text through a session close",notices=="removed,changed-dirty"&&held&&Unsaved(window)&&SourceText(window)==body&&File.ReadAllText(file)==replacement,
+                "asked=["+notices+"] held="+held+" text="+SourceText(window));
+        }finally{CloseSessionProbeWindow(window);}
     }
     static bool Listed(string id){
         foreach(var item in RecoveryStore.List())if(RecoveryStore.RecordId(item.File)==id)return true;

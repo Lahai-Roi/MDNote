@@ -105,6 +105,7 @@ internal static class LiveLayoutProbeRunner {
             CheckLongCodeCopyHover();
             CheckR48TocAndHtmlOl();
             CheckFix280W6();
+            CheckWordPressDrag();
             CheckW5Preview();
             MeasureContinuationIndent();
         } catch (Exception ex) { Check("exception", false, ex.ToString()); }
@@ -3217,6 +3218,119 @@ internal static class LiveLayoutProbeRunner {
             W6Step("w6-b5 close space repair",delegate { W6CloseSpaceRepair(editor,session); });
             W6Step("w6-c1 table remeasure under caret",delegate { W6TableRemeasureUnderCaret(editor,session); });
             W6Step("w6-b29b reading remeasure",delegate { W6ReadingRemeasure(editor,session); });
+        } finally {session.Dispose();window.Close();}
+    }
+    static string WordUnder(SourceEditor editor,MarkdownLivePreview.Session session,Point point,out int start,out int end) {
+        return session.WordAtPoint(point,out start,out end) && end>start ? editor.Document.GetText(start,end-start) : null;
+    }
+    static bool SteadyWord(MarkdownLivePreview.Session session,Point point) {
+        int start,end,leftStart,leftEnd,rightStart,rightEnd;
+        return session.WordAtPoint(point,out start,out end) &&
+            session.WordAtPoint(new Point(point.X-1,point.Y),out leftStart,out leftEnd) && leftStart==start && leftEnd==end &&
+            session.WordAtPoint(new Point(point.X+1,point.Y),out rightStart,out rightEnd) && rightStart==start && rightEnd==end;
+    }
+    static string DragWord(SourceEditor editor,MarkdownLivePreview.Session session,Point point) {
+        session.WordDragStep(point);
+        return editor.Document.GetText(editor.SelectionStart,editor.SelectionLength);
+    }
+    static string DragAround(SourceEditor editor,MarkdownLivePreview.Session session,Point press,double reachX,double reachY) {
+        string seen=null;
+        foreach (double dx in new[]{-reachX,0,reachX}) foreach (double dy in new[]{-reachY,0,reachY}) {
+            string word=DragWord(editor,session,new Point(press.X+dx,press.Y+dy));
+            if (seen!=null && word!=seen) return seen+"|"+word;
+            seen=word;
+        }
+        return seen;
+    }
+    static Point SameWordBeyond(MarkdownLivePreview.Session session,Point press,double reach) {
+        int start,end,otherStart,otherEnd;
+        if (session.WordAtPoint(press,out start,out end))
+            for (double x=1;x<500;x++)
+                if (Math.Abs(x-press.X)>reach && session.WordAtPoint(new Point(x,press.Y),out otherStart,out otherEnd) && otherStart==start && otherEnd==end) return new Point(x,press.Y);
+        return new Point(Double.NaN,press.Y);
+    }
+    static double RowMiddle(SourceEditor editor,int number) {
+        VisualLine visual=editor.TextArea.TextView.GetOrConstructVisualLine(editor.Document.GetLineByNumber(number));
+        return visual.GetVisualPosition(0,VisualYPosition.LineMiddle).Y-editor.TextArea.TextView.VerticalOffset;
+    }
+    static void CheckWordPressDrag() {
+        const string row="**bold** gamma delta omega\n",text="intro\n\n"+row;
+        double reachX=SystemParameters.MinimumHorizontalDragDistance,reachY=SystemParameters.MinimumVerticalDragDistance;
+        double insideX=Math.Max(0,reachX-0.5),insideY=Math.Max(0,reachY-0.5);
+        var editor=new SourceEditor {FontFamily=new FontFamily("Malgun Gothic"),FontSize=16,WordWrap=true,Text=text};
+        var session=MarkdownLivePreview.Attach(editor,new MarkdownLivePreview.Settings {FontSize=16,Family="Malgun Gothic",LinePercent=150,WordWrap=true});
+        Window window=Host(editor,700);
+        try {
+            window.Show();editor.Select(0,0);Pump(editor);
+            int gamma=text.IndexOf("gamma",StringComparison.Ordinal),start,end;
+            double y=RowMiddle(editor,3);
+            var hidden=new List<Point>();
+            for (double x=1;x<500;x++) if (WordUnder(editor,session,new Point(x,y),out start,out end)=="gamma") hidden.Add(new Point(x,y));
+            editor.Select(gamma,0);Pump(editor);
+            Point none=new Point(Double.NaN,y),press=none,far=none,edge=none,delta=none,own=none;
+            foreach (Point point in hidden) {
+                string word=WordUnder(editor,session,point,out start,out end);
+                if (Double.IsNaN(far.X) && word!=null && word!="gamma" && SteadyWord(session,point)) { press=point;far=SameWordBeyond(session,point,reachX+1); }
+                if (Double.IsNaN(edge.X) && WordUnder(editor,session,new Point(point.X+insideX,y),out start,out end)!=word) edge=point;
+            }
+            for (double x=1;x<500;x++) {
+                string word=WordUnder(editor,session,new Point(x,y),out start,out end);
+                if (Double.IsNaN(own.X) && word=="gamma") own=new Point(x+3,y);
+                if (Double.IsNaN(delta.X) && word=="delta") delta=new Point(x+3,y);
+            }
+            bool shown=session.Raw(editor.Document.GetLineByNumber(3)) && !Double.IsNaN(far.X+edge.X+delta.X+own.X);
+            Check("word press fixture moves another word under the pointer",shown,"hidden="+hidden.Count+" press="+press+" far="+far+" edge="+edge+" delta="+delta+" own="+own);
+            if (!shown) return;
+            session.BeginPress();
+            string bare,still,border,onto,over,below,forward,back,home,again,twice,triple;
+            try {
+                session.BeginWordDragForProbe(gamma,gamma+5);
+                bare=DragWord(editor,session,press);
+                session.BeginWordDragForProbe(gamma,gamma+5,press);
+                still=DragAround(editor,session,press,insideX,insideY);
+                session.BeginWordDragForProbe(gamma,gamma+5,edge);
+                border=DragAround(editor,session,edge,insideX,insideY);
+                session.BeginWordDragForProbe(gamma,gamma+5,press);
+                onto=DragWord(editor,session,far);
+                over=DragWord(editor,session,press);
+                session.BeginWordDragForProbe(gamma,gamma+5,press);
+                below=DragWord(editor,session,new Point(press.X,press.Y+reachY+1));
+                session.BeginWordDragForProbe(gamma,gamma+5,press);
+                forward=DragWord(editor,session,delta);
+                back=DragWord(editor,session,press);
+                home=DragWord(editor,session,own);
+                again=DragWord(editor,session,delta);
+                session.EndWordDrag();
+                session.CacheClick(own);
+                session.TryMultiClick(2);
+                twice=editor.SelectedText;
+                session.BeginWordDragForProbe(gamma,gamma+5,own);
+                session.EndWordDrag();
+                session.TryMultiClick(3);
+                triple=DragWord(editor,session,delta);
+            } finally {session.EndPress();}
+            Check("word drag without a press point extends at once",bare!="gamma" && bare.EndsWith("gamma",StringComparison.Ordinal),"selection=["+bare+"]");
+            Check("word press keeps its word inside the drag distance",still=="gamma","selection=["+still+"]");
+            Check("word press keeps its word across a word border inside the drag distance",border=="gamma","selection=["+border+"]");
+            Check("word press drag onto the word under the press point selects it",onto==bare && over==bare,"far=["+onto+"] press=["+over+"] expected=["+bare+"]");
+            Check("word press drag starts on a vertical move",below==bare,"selection=["+below+"] expected=["+bare+"]");
+            Check("word press drag extends onto the next word",forward=="gamma delta" && again=="gamma delta","selection=["+forward+"] again=["+again+"]");
+            Check("word press drag back over the press point extends normally",back==bare && home=="gamma","press=["+back+"] own=["+home+"] expected=["+bare+"]");
+            Check("word press leaves the triple click line selected",twice=="gamma" && triple==row,"double=["+twice+"] triple=["+triple+"]");
+            session.Update(new MarkdownLivePreview.Settings {FontSize=16,Family="Malgun Gothic",LinePercent=150,WordWrap=true,HideMarkers=true});
+            editor.Select(0,0);Pump(editor);
+            y=RowMiddle(editor,3);
+            double turn=Double.NaN;
+            for (double x=1;x<500 && Double.IsNaN(turn);x++)
+                if (WordUnder(editor,session,new Point(x,y),out start,out end)=="gamma" && WordUnder(editor,session,new Point(x+1,y),out start,out end)=="delta") turn=x;
+            session.BeginPress();
+            string basic;
+            try {
+                session.BeginWordDragForProbe(gamma,gamma+5,new Point(turn,y));
+                basic=Double.IsNaN(turn) ? "no border" : DragWord(editor,session,new Point(turn+1,y));
+                session.EndWordDrag();
+            } finally {session.EndPress();}
+            Check("word press drag in the basic view extends at once",basic=="gamma delta","selection=["+basic+"]");
         } finally {session.Dispose();window.Close();}
     }
     static void CheckW5Preview() {

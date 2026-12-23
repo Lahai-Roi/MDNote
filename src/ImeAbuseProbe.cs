@@ -9,7 +9,9 @@ using System.Windows;
 using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Threading;
+using ICSharpCode.AvalonEdit;
 using ICSharpCode.AvalonEdit.Document;
+using ICSharpCode.AvalonEdit.Editing;
 
 namespace MDNote {
 // --ime-abuse-probe <folder>: seeded IME composition sequences on the live source surface (Basic
@@ -111,7 +113,7 @@ internal static class ImeAbuseProbe {
             handler=delegate(object sender,DispatcherUnhandledExceptionEventArgs args){NoteDispatcher(args);};
             dispatcher.UnhandledException+=handler;
             Application.Current.DispatcherUnhandledException+=handler;
-            if(modeFilter!=0)RunFixedCommits(runs);
+            if(modeFilter!=0){RunFixedCommits(runs);RunFixedRectangles(runs);}
             for(int seed=firstSeed;seed<=lastSeed;seed++){
                 for(int mode=0;mode<2;mode++){
                     if(modeFilter>=0&&modeFilter!=mode)continue;
@@ -276,6 +278,267 @@ internal static class ImeAbuseProbe {
             if(dispatcherFailed)FailOpen("dispatcher",LastDispatcherNote());
             runs.Append("- ").Append(label).Append(": ").Append(sequenceFailures==0?"PASS":"FAIL").Append('\n');
         }
+    }
+    static void RunFixedRectangles(StringBuilder runs) {
+        if(endingFilter!=null)return;
+        currentSeed=0;
+        currentMode="live";
+        runs.Append("\n## Fixed live rectangle compositions\n");
+        RunRectangle(runs,"folded-rectangle",false,true);
+        RunRectangle(runs,"folded-rectangle-wrapped",true,true);
+        RunRectangle(runs,"open-rectangle",false,false);
+        RunRectangle(runs,"bold-rectangle",false,false,"**o** aaaaaaaa\n**o** aaaaaaaa\n**o** aaaaaaaa");
+        RunRectangle(runs,"short-row-rectangle",false,false,"abcdef\nab\nabcdef",true);
+        RunAltPress(runs,"alt-press-at-caret",false);
+        RunAltPress(runs,"alt-press-past-short-row",true);
+    }
+    static void RunRectangle(StringBuilder runs,string label,bool wrapped,bool folds,string three=null,bool erased=false) {
+        string kind=folds?"folded rectangle":"rectangle";
+        string tail=three!=null?"":folds?"\n# Headings long enough\nonly hidden line\n# Following heading\nbbbbbbbbbbbbbbbb":
+            "\n"+Repeat("i",40)+"\n가나다라마바사아자차카타\nbody one is here and longer\n"+Repeat("a",24);
+        int last=three!=null?3:5;
+        currentStep++;
+        currentAction=label;
+        sequenceFailures=0;
+        dispatcherFailed=false;
+        stepNames.Clear();
+        stepNames.Add(label);
+        Bump(opCounts,label);
+        MainWindow window=null;
+        SourceEditor editor=null;
+        try{
+            window=CreateWindow();
+            string first=three!=null?three:!folds?Repeat("W",16):wrapped?Repeat("word ",80):"aaaaaaaaaaaaaaaa";
+            window.SetText(first+tail);
+            window.SetMode(true);
+            Pump();
+            Invoke(window,"SetLiveMode",true);
+            Pump();
+            editor=Field<SourceEditor>(window,"source");
+            var area=editor.TextArea;
+            if(wrapped){
+                editor.WordWrap=true;
+                Pump();
+                window.UpdateLayout();
+                int row=area.TextView.GetOrConstructVisualLine(editor.Document.GetLineByNumber(1)).TextLines[0].Length;
+                first=first.Substring(0,Math.Min(first.Length,row+20));
+                window.SetText(first+tail);
+                Pump();
+                editor=Field<SourceEditor>(window,"source");
+                area=editor.TextArea;
+                editor.WordWrap=true;
+                Pump();
+            }
+            Invoke(window,"FlushDocumentChanges");
+            var c=CreateStep(window,editor);
+            if(c==null)return;
+            c.Label=label;
+            c.Language="ko";
+            c.Before=first+tail;
+            editor.NonKoreanImeLayout=KoreanLayout;
+            PlaceAt(editor,editor.Document.GetLineByNumber(2).EndOffset);
+            var session=editor.RectangleEditSession;
+            bool folded=folds&&session!=null&&session.ToggleHeadingFoldAtCaret();
+            Pump();
+            area.ClearSelection();
+            area.Caret.Position=new TextViewPosition(1,7);
+            Pump();
+            for(int i=0;i<8&&area.Caret.Line!=last;i++){RectangleSelection.BoxSelectDownByLine.Execute(null,area);Pump();}
+            if(erased){
+                System.Windows.Documents.EditingCommands.Backspace.Execute(null,area);Pump();
+                editor.BreakTypingRun();
+                c.Before=DocText(editor);
+            }
+            c.Point=editor.CaretIndex;
+            var box=area.Selection as RectangleSelection;
+            string rows=BoxLines(editor);
+            string drawn=three!=null?"1 2 3":!folds?"1 2 3 4 5":wrapped?"1 1 2 4 5":"1 2 4 5";
+            if(!Check(c,kind+" rows",folded==folds&&box!=null&&box.Length==0&&rows==drawn,"folded="+folded+", rows="+rows+", length="+(box==null?-1:box.Length)))return;
+            var slices=new List<SelectionSegment>(box.Segments);
+            var pads=new List<string>();
+            foreach(var slice in slices){
+                var line=editor.Document.GetLineByOffset(slice.StartOffset);double cells=0;
+                if(erased&&slice.StartOffset==line.EndOffset)
+                    cells=(RectangleSelectionHelper.CornerX(area.TextView,area.Caret.Position)-RectangleSelectionHelper.CornerX(area.TextView,new TextViewPosition(line.LineNumber,line.Length+1)))/area.TextView.WideSpaceWidth;
+                pads.Add(new string(' ',Math.Max(0,(int)Math.Round(cells,MidpointRounding.AwayFromZero))));
+            }
+            if(erased&&!Check(c,"Backspace before a "+kind+" composition",c.Before=="abcde\nab\nabcde"&&pads.Count==3&&pads[1].Length>0,"text="+c.Before.Replace('\n','|')))return;
+            CheckRectangleLayer(c,box,slices);
+
+            area.Focus();
+            Keyboard.Focus(area);
+            Pump();
+            if(!area.IsKeyboardFocused){Skipped(kind+" commit","keyboard focus unavailable");return;}
+            SourceEditor.KoreanLayoutOverride=delegate{return true;};
+            var inline=typeof(SourceEditor).GetMethod("SetImeInline",Members,null,new Type[]{typeof(string)},null);
+            editor.RefuseRectangleImeStart(IntPtr.Zero);
+            editor.ClearSelectionForImeComposition();
+            editor.SimulateImeComposition();
+            string[] syllables=three!=null?new[]{"한","글"}:new[]{"하","나","둘","셋","넷"};
+            inline.Invoke(editor,new object[]{syllables[0]});
+            Pump();
+            string written="",wrong=DocText(editor)==c.Before?null:"preedit changed the text: "+Diff(c.Before,DocText(editor));
+            for(int k=0;k<syllables.Length;k++){
+                bool end=k==syllables.Length-1;
+                if(end)editor.BeginCompositionCommit();
+                c.Note.Invoke(editor,new object[]{(long)(end?GCS_RESULTSTR:GCS_RESULTSTR|GCS_COMPSTR),syllables[k],end?0:1});
+                area.PerformTextInput(syllables[k]);
+                if(end)End(c);else inline.Invoke(editor,new object[]{syllables[k+1]});
+                Pump();
+                written+=syllables[k];
+                string want=c.Before;
+                for(int i=slices.Count-1;i>=0;i--)want=want.Insert(slices[i].StartOffset,pads[i]+written);
+                c.After=DocText(editor);
+                var now=area.Selection as RectangleSelection;
+                if(wrong==null&&(c.After!=want||now==null||now.Length!=0||BoxLines(editor)!=rows))
+                    wrong="after "+written+": "+Diff(want,c.After)+", rows="+BoxLines(editor)+", length="+(now==null?-1:now.Length);
+            }
+            Check(c,kind+" composition writes the drawn rows only",wrong==null,wrong??"");
+            Check(c,kind+" composition ends idle with the fold kept",SourceIdle(window,editor)&&session.UserFoldCount==(folds?1:0),"folds="+session.UserFoldCount+", "+editor.CompositionState());
+            for(int i=0;i<=syllables.Length&&DocText(editor)!=c.Before;i++){Invoke(window,"RestoreEditorHistory",false);Pump();}
+            Check(c,"undo restores the text under a "+kind,DocText(editor)==c.Before,Diff(c.Before,DocText(editor)));
+        }catch(Exception ex){
+            FailOpen(kind+" exception",Describe(ex));
+        }finally{
+            SourceEditor.KoreanLayoutOverride=null;
+            try{if(editor!=null)editor.ResetCompositionSimulation();}catch(Exception){}
+            CloseWindow(window);
+            if(dispatcherFailed)FailOpen("dispatcher",LastDispatcherNote());
+            runs.Append("- ").Append(label).Append(": ").Append(sequenceFailures==0?"PASS":"FAIL").Append('\n');
+        }
+    }
+    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool GetKeyboardState([System.Runtime.InteropServices.Out] byte[] state);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool SetKeyboardState(byte[] state);
+    // SetKeyboardState changes only this thread's key table; no key reaches the desktop.
+    static bool RaiseAltShiftPress(SourceEditor editor) {
+        var free=new byte[256];
+        if(!GetKeyboardState(free))return false;
+        var held=(byte[])free.Clone();
+        foreach(int key in new[]{0x10,0x12,0xA0,0xA4})held[key]=0x80;
+        SetKeyboardState(held);
+        try{
+            if(Keyboard.Modifiers!=(ModifierKeys.Alt|ModifierKeys.Shift))return false;
+            RaiseMouseDown(editor);
+            return true;
+        }finally{SetKeyboardState(free);}
+    }
+    static double RowMiddle(TextArea area,int line) {
+        var visual=area.TextView.GetOrConstructVisualLine(area.Document.GetLineByNumber(line));
+        return visual.GetTextLineVisualYPosition(visual.TextLines[0],ICSharpCode.AvalonEdit.Rendering.VisualYPosition.LineMiddle);
+    }
+    // The pointer cannot be placed in a hidden run: the past-the-row variant puts the anchor a press there would give in the drag state.
+    static void RunAltPress(StringBuilder runs,string label,bool past) {
+        const string row="abcdefgh",text=row+"\nab\n"+row;
+        currentStep++;
+        currentAction=label;
+        sequenceFailures=0;
+        dispatcherFailed=false;
+        stepNames.Clear();
+        stepNames.Add(label);
+        Bump(opCounts,label);
+        MainWindow window=null;
+        SourceEditor editor=null;
+        try{
+            window=CreateWindow();
+            window.SetText(text);
+            window.SetMode(true);
+            Pump();
+            Invoke(window,"SetLiveMode",true);
+            Pump();
+            window.UpdateLayout();
+            Invoke(window,"FlushDocumentChanges");
+            editor=Field<SourceEditor>(window,"source");
+            var area=editor.TextArea;
+            var view=area.TextView;
+            var c=CreateStep(window,editor);
+            if(c==null)return;
+            c.Label=label;
+            c.Language="ko";
+            c.Whole=true;
+            c.Before=text;
+            c.Point=editor.Document.GetLineByNumber(2).EndOffset;
+            editor.NonKoreanImeLayout=KoreanLayout;
+            PlaceAt(editor,c.Point);
+            editor.SimulateImeComposition();
+            c.Note.Invoke(editor,new object[]{(long)GCS_COMPSTR,null,1});
+            Pump();
+            c.Window.mouseDownCompositionCommitted=false;
+            bool raised=RaiseAltShiftPress(editor);
+            if(!Check(c,"Alt press asks for the commit",raised&&c.Window.mouseDownCompositionCommitted&&editor.ImeComposing,
+                "raised="+raised+", committed="+c.Window.mouseDownCompositionCommitted+", composing="+editor.ImeComposing))return;
+            FieldInfo field=typeof(SourceEditor).GetField("altBoxAnchor",Members);
+            double pressed=RectangleSelectionHelper.CornerX(view,new TextViewPosition(1,row.Length));
+            if(past)field.SetValue(editor,RectangleSelectionHelper.DragAnchor(area,pressed,RowMiddle(area,2)));
+            CommitResult(c,new[]{"한"},false,false);
+            string committed=text.Insert(c.Point,"한");
+            c.After=DocText(editor);
+            Check(c,"the syllable an Alt press settles is written once",c.After==committed,Diff(committed,c.After));
+            var anchor=field.GetValue(editor) as RectangleSelectionHelper.BoxState;
+            if(!Check(c,"an Alt drag outlives the commit its press asked for",anchor!=null,"the drag ended"))return;
+
+            double tail=RectangleSelectionHelper.CornerX(view,new TextViewPosition(2,4)),x=past?pressed:tail;
+            int near=1;
+            for(int i=2;i<=row.Length+1;i++)
+                if(Math.Abs(RectangleSelectionHelper.CornerX(view,new TextViewPosition(3,i))-x)<Math.Abs(RectangleSelectionHelper.CornerX(view,new TextViewPosition(3,near))-x))near=i;
+            string pad=new string(' ',Math.Max(0,(int)Math.Round((x-tail)/view.WideSpaceWidth,MidpointRounding.AwayFromZero)));
+            area.Selection=new RectangleSelection(area,area.Caret.Position,new TextViewPosition(3,1));
+            RectangleSelectionHelper.DragBox(area,anchor,x,RowMiddle(area,3));
+            string rows=BoxLines(editor);
+            Check(c,"an Alt drag over a composition leaves one straight box",rows=="2 3"&&area.Selection.Length==0&&(pad.Length>0)==past,
+                "rows="+rows+", length="+area.Selection.Length+", pad="+pad.Length);
+            area.PerformTextInput("X");
+            Pump();
+            string want=row+"\nab한"+pad+"X\n"+row.Insert(near-1,"X");
+            c.After=DocText(editor);
+            Check(c,"letters typed into that box stay in its column",c.After==want,Diff(want,c.After));
+            Check(c,"no composition left open after an Alt drag",SourceIdle(window,editor),editor.CompositionState());
+        }catch(Exception ex){
+            FailOpen("alt press exception",Describe(ex));
+        }finally{
+            try{if(editor!=null)editor.ResetCompositionSimulation();}catch(Exception){}
+            CloseWindow(window);
+            if(dispatcherFailed)FailOpen("dispatcher",LastDispatcherNote());
+            runs.Append("- ").Append(label).Append(": ").Append(sequenceFailures==0?"PASS":"FAIL").Append('\n');
+        }
+    }
+    static void CheckRectangleLayer(StepContext c,RectangleSelection box,List<SelectionSegment> slices) {
+        SourceEditor editor=c.Editor;
+        typeof(SourceEditor).GetMethod("BeginRectangleIme",Members).Invoke(editor,new object[]{box,true});
+        object layer=typeof(SourceEditor).GetField("rectangleIme",Members).GetValue(editor);
+        MethodInfo at=layer.GetType().GetMethod("SliceAt",Members);
+        var got=new StringBuilder();
+        var want=new StringBuilder();
+        foreach(DocumentLine line in editor.Document.Lines){
+            int index=-1;
+            for(int i=slices.Count-1;i>=0;i--)if(editor.Document.GetLineByOffset(slices[i].StartOffset)==line)index=i;
+            want.Append(index).Append(' ');
+            got.Append(at.Invoke(layer,new object[]{line})).Append(' ');
+        }
+        Check(c,"rectangle preedit maps every row to its own slice",got.ToString()==want.ToString(),"expected "+want+", got "+got);
+        layer.GetType().GetMethod("Update",Members,null,new Type[]{typeof(string),typeof(byte[]),typeof(int)},null).Invoke(layer,new object[]{"가나",null,-1});
+        c.Window.UpdateLayout();
+        Pump();
+        bool drawn=(bool)layer.GetType().GetMethod("CharacterRect",Members).Invoke(layer,new object[]{0,null});
+        Check(c,"rectangle preedit is drawn on the caret row",drawn&&!dispatcherFailed,"drawn="+drawn);
+        System.Windows.Media.Brush surface=editor.Background,dark=new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x27,0x27,0x27));
+        editor.Background=dark;
+        object paper=layer.GetType().GetMethod("Paper",Members).Invoke(layer,null);
+        editor.Background=surface;
+        Check(c,"rectangle preedit is painted on the editor's own background",Object.ReferenceEquals(paper,dark),"painted "+paper);
+        typeof(SourceEditor).GetMethod("EndRectangleIme",Members).Invoke(editor,null);
+        Pump();
+    }
+    static string BoxLines(SourceEditor editor) {
+        var box=editor.TextArea.Selection as RectangleSelection;
+        if(box==null)return "none";
+        var text=new StringBuilder();
+        foreach(SelectionSegment slice in box.Segments)text.Append(text.Length>0?" ":"").Append(editor.Document.GetLineByOffset(slice.StartOffset).LineNumber);
+        return text.ToString();
+    }
+    static string Repeat(string piece,int count) {
+        var text=new StringBuilder();
+        for(int i=0;i<count;i++)text.Append(piece);
+        return text.ToString();
     }
     static StepContext CreateStep(MainWindow window,SourceEditor editor) {
         StepContext c=new StepContext();
@@ -1135,7 +1398,7 @@ internal static class ImeAbuseProbe {
         textEnd=landed+insert.Length+((gap&1)!=0?newline.Length:0);
         return c.Before.Insert(landed,((gap&1)!=0?newline:"")+insert+((gap&2)!=0?newline:""));
     }
-    // 11-05 rule (HANDOFF.md:115, MarkdownLivePreview.InsertCommitInsideRun): a result written at the
+    // 11-05 rule (HANDOFF.md:115, MarkdownLivePreview.PlanCommitInsideRun): a result written at the
     // outer edge of a closed inline style's closing run (bold, italic, strikethrough) lands inside
     // the pair, exactly like a typed character. The caret expectation is landed point+length
     // (ExpectedCaret): the caret stays inside the pair. This reads only the line: the run

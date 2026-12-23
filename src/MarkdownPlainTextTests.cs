@@ -1072,6 +1072,7 @@ public partial class MainWindow {
                 removedProjection.Text.StartsWith("[a][id]",StringComparison.Ordinal),"before="+Md2TxtEscape(beforeProjection.Text)+" defined="+Md2TxtEscape(definedProjection.Text)+" removed="+Md2TxtEscape(removedProjection.Text));
             VerifyRound20AttachedReferenceLookup(publish,definedIds,assertCase);
             VerifyRound20ReferenceSearch(window,publish,emptyIds,definedIds,assertCase);
+            VerifyProjectionScanBudget(window,assertCase);
             string[] viewNames={"basic","live"};
             bool[] viewHide={true,false};
             for(int v=0;v<2;v++){
@@ -1538,6 +1539,84 @@ public partial class MainWindow {
             if(window.searchHost.Visibility==System.Windows.Visibility.Visible)window.CloseSearch();
             hideMarkers=oldHide;
             window.UpdateLivePreview();
+        }
+    }
+    static void VerifyProjectionScanBudget(MainWindow window,Action<string,bool,string> assertCase){
+        bool oldHide=hideMarkers;
+        try{
+            hideMarkers=true;
+            window.UpdateLivePreview();
+            var head=new StringBuilder("intro\n\n<table>\n");
+            for(int i=0;i<300;i++)head.Append("<tr><td>r</td></tr>\n");
+            head.Append("</table>\n\n");
+            string start=head.ToString();
+            const string tail="**x** and [x][id]\n\n[id]: https://example.com/x\n";
+            const string replaced="**y** and [y][id]\n\n[id]: https://example.com/x\n";
+            const string warm="x and x\n\n";
+            for(int pass=0;pass<2;pass++){
+                bool scoped=pass==1;
+                string tag="projection.html-table-warmup."+(scoped?"selection":"document");
+                window.OpenSearch(false);
+                window.ShowReplace();
+                window.query.Text="";
+                window.SetText(start+tail);
+                var session=window.livePreview;
+                var doc=window.source.Document;
+                int bodyLine=doc.GetLineByOffset(start.Length).LineNumber;
+                session.QueueBlockWarmup(doc.LineCount);
+                if(scoped){
+                    window.source.Select(start.Length,doc.TextLength-start.Length);
+                    window.matchSelection.IsChecked=true;
+                }
+                bool armed=session.AwaitsBlockWarmupProbe(bodyLine);
+                var part=session.VisibleProjectionRange(start.Length,doc.TextLength);
+                assertCase(tag+".range-hides-markup",armed&&part!=null&&part.Text==warm,"armed="+armed+" text="+(part==null?"null":Md2TxtEscape(part.Text)));
+                window.query.Text="x";
+                window.replacement.Text="y";
+                string count=window.matchCount.Text;
+                assertCase(tag+".find",count.EndsWith(" / 2",StringComparison.Ordinal),"count="+count);
+                window.StartReplaceAll(false,false);
+                LongLineBench.Idle();
+                string after=window.source.Text;
+                assertCase(tag+".replace-all",after==start+replaced,"got="+Md2TxtEscape(after.Length>start.Length?after.Substring(start.Length):after));
+                window.CloseSearch();
+            }
+            window.SetText(start+tail);LongLineBench.Idle();
+            var warmSession=window.livePreview;
+            var warmDoc=window.source.Document;
+            int definitionLine=warmDoc.GetLineByOffset(start.Length+tail.IndexOf("[id]:",StringComparison.Ordinal)).LineNumber;
+            bool registered=WaitForRound20Search(window,delegate{return warmSession.Info(warmDoc.GetLineByNumber(definitionLine)).RefDefinition;});
+            var warmPart=warmSession.VisibleProjectionRange(start.Length,warmDoc.TextLength);
+            assertCase("projection.reference-warmup.definition-is-hidden",registered&&warmPart!=null&&warmPart.Text==warm,"registered="+registered+" text="+(warmPart==null?"null":Md2TxtEscape(warmPart.Text)));
+            const string inserted="first\n";
+            warmDoc.Insert(0,inserted);
+            var shifted=warmSession.VisibleProjectionRange(start.Length+inserted.Length,warmDoc.TextLength);
+            assertCase("projection.reference-warmup.line-added-above",shifted!=null&&shifted.Text==warm,"text="+(shifted==null?"null":Md2TxtEscape(shifted.Text)));
+            var large=new StringBuilder();
+            for(int i=0;i<ParallelSearchThreshold/2;i++)large.Append("a\n");
+            window.SetText(large.Append('\n').Append(tail).ToString());
+            window.OpenSearch(false);
+            window.query.Text="";
+            window.query.Text="x";
+            bool found=WaitForRound20Search(window,delegate{return window.LargeSearchCurrent();});
+            string largeCount=window.matchCount.Text;
+            assertCase("projection.reference-warmup.large-search",found&&largeCount.EndsWith(" / 2",StringComparison.Ordinal),"found="+found+" count="+largeCount);
+            window.CloseSearch();
+        }finally{
+            if(window.searchHost.Visibility==System.Windows.Visibility.Visible)window.CloseSearch();
+            hideMarkers=oldHide;
+            window.UpdateLivePreview();
+        }
+        var lines=new StringBuilder();
+        for(int i=0;i<Live.CommandBlockScanLimit+300;i++)lines.Append("a\n");
+        int at=lines.Length;
+        lines.Append("**x**\n");
+        var editor=new SourceEditor {Text=lines.ToString()};
+        using(var session=Live.Attach(editor,new Live.Settings {Family="Malgun Gothic",FontSize=16,LinePercent=150,HideMarkers=true})){
+            var first=session.VisibleProjectionRange(at,at+5);
+            var second=session.VisibleProjectionRange(at,at+5);
+            assertCase("projection.incomplete-is-withheld-and-not-cached",first==null&&second!=null&&second.Text.StartsWith("x",StringComparison.Ordinal)&&
+                second.Text.IndexOf('*')<0,"first="+(first==null?"null":Md2TxtEscape(first.Text))+" second="+(second==null?"null":Md2TxtEscape(second.Text)));
         }
     }
     static bool WaitForRound20Search(MainWindow window,Func<bool> done){

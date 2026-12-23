@@ -44,7 +44,7 @@ public partial class MainWindow {
         foreach(Window candidate in app.Windows){
             var editor=candidate as MainWindow;
             if(editor==null||editor.fileOpenClosed||editor.placementClosed||editor.closeApproved)continue;
-            if(editor.documentDialogDepth==0)editor.StartFileOpenDrain();
+            if(editor.documentDialogDepth==0){editor.StartFileOpenDrain();editor.ScheduleDiskCompare();}
         }
         app.Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background,new Action(delegate{
             DocumentActivation.FlushDeferredDispatch(app);
@@ -424,11 +424,21 @@ public partial class MainWindow {
             state.Item.BringIntoView();
             if(state.Item.ActualWidth<=0){var pending=state;System.Windows.Threading.Dispatcher.CurrentDispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Loaded,new Action(delegate{if(Object.ReferenceEquals(pending,activeDocument)&&pending.Item!=null)pending.Item.BringIntoView();}));}
         }
-        if(focusSource)FocusActiveSource();
+        focusSourceOnActivation=!focusSource;if(focusSource)FocusActiveSource();
         ScheduleExternalCheck();
         if(readingImmersion)SyncImmersionForTabSwitch();
         if(source!=null)state.NavHistory.BindDocument(source.Document);
         SyncNavigationCaret();
+    }
+    bool focusSourceOnActivation;
+    /* WPF restores focus to the editor that the tab switch detached, so the first key would reach nothing. */
+    void RestoreSourceFocus(){
+        if(!focusSourceOnActivation)return;
+        focusSourceOnActivation=false;
+        Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Loaded,new Action(delegate{
+            var focused=System.Windows.Input.Keyboard.FocusedElement as System.Windows.Media.Visual;
+            if(!fileOpenClosed&&IsActive&&(focused==null||focused==this||!IsAncestorOf(focused)))FocusActiveSource();
+        }));
     }
     internal void FocusActiveSource(){
         if(source==null)return;

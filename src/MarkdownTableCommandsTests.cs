@@ -739,6 +739,21 @@ internal static class MarkdownTableCommandsTests {
         AddCellSelection(cases, "paste lines into inline code splits the span at each break",
             table + "| `a‸b` | e |", 0, "x\ny",
             table + "| `ax`<br>`y‸b` | e |");
+        AddCellSelection(cases, "enter over a selection after a backslash keeps the break a break",
+            table + "| a\\‸bc | e |", 1, null,
+            table + "| a\\\\<br>‸c | e |");
+        AddCellSelection(cases, "enter over two cells after a backslash keeps the break a break",
+            table + "| a\\‸c | d |", 5, null,
+            table + "| a\\\\<br>‸ |  |");
+        AddCellSelection(cases, "paste a line that ends in a backslash keeps the break a break",
+            table + "| c‸ | e |", 0, "p\\\nq",
+            table + "| cp\\\\<br>q‸ | e |");
+        AddCellSelection(cases, "a break already written as text stays text",
+            table + "| ax‸y\\<br>b | e |", 1, "",
+            table + "| ax‸\\<br>b | e |");
+        AddCellSelection(cases, "paste lines ending in a backslash splits the code",
+            table + "| `a‸b` | e |", 0, "C:\\\nfoo",
+            table + "| `aC:\\`<br>`foo‸b` | e |");
         AddCellSelection(cases, "paste a tab into a cell stays literal",
             table + "| c‸ | e |", 0, "a\tb",
             table + "| ca\tb‸ | e |");
@@ -851,15 +866,15 @@ internal static class MarkdownTableCommandsTests {
         };
     }
 
-    static Func<TextDocument, int, CommandResult> CellBackspace() {
+    static Func<TextDocument, int, CommandResult> CellBackspace(bool markersHidden = false) {
         return delegate(TextDocument document, int caret) {
-            return MarkdownTableCommands.BackspaceInCell(document, caret, MarkdownTableCommands.CellsAt(document, caret));
+            return MarkdownTableCommands.BackspaceInCell(document, caret, MarkdownTableCommands.CellsAt(document, caret), markersHidden);
         };
     }
 
-    static Func<TextDocument, int, CommandResult> CellDelete() {
+    static Func<TextDocument, int, CommandResult> CellDelete(bool markersHidden = false) {
         return delegate(TextDocument document, int caret) {
-            return MarkdownTableCommands.DeleteInCell(document, caret, MarkdownTableCommands.CellsAt(document, caret));
+            return MarkdownTableCommands.DeleteInCell(document, caret, MarkdownTableCommands.CellsAt(document, caret), markersHidden);
         };
     }
 
@@ -1284,6 +1299,12 @@ internal static class MarkdownTableCommandsTests {
         Add(cases, "enter at the last cell end stays in the cell",
             "| a | b |\n|---|---|\n| c | d‸ |",
             "| a | b |\n|---|---|\n| c | d<br>‸ |", CellEnter());
+        Add(cases, "enter after a trailing backslash keeps the break a break",
+            "| a | b |\n|---|---|\n| C:\\Users\\‸ | x |",
+            "| a | b |\n|---|---|\n| C:\\Users\\\\<br>‸ | x |", CellEnter());
+        Add(cases, "enter after an escaped backslash adds none",
+            "| a | b |\n|---|---|\n| a\\\\‸ | x |",
+            "| a | b |\n|---|---|\n| a\\\\<br>‸ | x |", CellEnter());
         Add(cases, "enter outside a table returns null",
             "plain ‸text", null, CellEnter());
         Add(cases, "backspace at a cell start moves to the previous cell end",
@@ -1300,6 +1321,24 @@ internal static class MarkdownTableCommandsTests {
         Add(cases, "backspace removes a whole cell break",
             "| a<br>‸b | c |",
             "| a‸b | c |", CellBackspace());
+        Add(cases, "backspace after a break inside code joins the pieces",
+            "| `a`<br>`‸b` | c |", "| `a‸b` | c |", CellBackspace());
+        Add(cases, "backspace after a break before code joins the pieces",
+            "| `a`<br>‸`b` | c |", "| `a‸b` | c |", CellBackspace());
+        Add(cases, "backspace joins code that holds only a space",
+            "| `a`<br>`‸ ` | c |", "| `a‸ ` | c |", CellBackspace());
+        Add(cases, "backspace joins code nested in bold",
+            "| **`a`**<br>**`‸b`** | c |", "| **`a‸b`** | c |", CellBackspace());
+        Add(cases, "backspace joins padded code",
+            "| ``a``<br>`` ‸`b `` | c |", "| ``a‸`b`` | c |", CellBackspace(true));
+        Add(cases, "backspace across an opener leaves the caret before it",
+            "| x<br>**‸b** | c |", "| x‸**b** | c |", CellBackspace());
+        Add(cases, "backspace joins two bold pieces",
+            "| **a**<br>‸**b** | c |", "| **a‸b** | c |", CellBackspace());
+        Add(cases, "backspace crosses a hidden tag",
+            "| x<br><u>‸b</u> | c |", "| x‸<u>b</u> | c |", CellBackspace(true));
+        Add(cases, "backspace leaves a visible tag to the editor",
+            "| x<br><u>‸b</u> | c |", null, CellBackspace());
         Add(cases, "backspace inside cell text is left to the editor",
             "| a‸b | c |", null, CellBackspace());
         Add(cases, "backspace past the last cell returns to its end",
@@ -1314,6 +1353,16 @@ internal static class MarkdownTableCommandsTests {
         Add(cases, "delete before a cell break removes the whole tag",
             "| a‸<br>b | c |",
             "| a‸b | c |", CellDelete());
+        Add(cases, "delete before a break inside code joins the pieces",
+            "| `a‸`<br>`b` | c |", "| `a‸b` | c |", CellDelete());
+        Add(cases, "delete joins code that holds only a space",
+            "| ` ‸`<br>`b` | c |", "| ` ‸b` | c |", CellDelete());
+        Add(cases, "delete joins code nested in bold",
+            "| **`a‸`**<br>**`b`** | c |", "| **`a‸b`** | c |", CellDelete());
+        Add(cases, "delete joins padded code",
+            "| `` a`‸ ``<br>``b`` | c |", "| ``a`‸b`` | c |", CellDelete(true));
+        Add(cases, "delete across a closer leaves the caret after it",
+            "| **a‸**<br>b | c |", "| **a**‸b | c |", CellDelete());
         Add(cases, "delete on a pipe does nothing",
             "| a ‸| b |",
             "| a ‸| b |", CellDelete());

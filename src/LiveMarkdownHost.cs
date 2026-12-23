@@ -167,6 +167,7 @@ public partial class MainWindow {
         return -1;
     }
     static bool LiveAnchorAt(ICSharpCode.AvalonEdit.Document.TextDocument document,MarkdownLivePreview.Session session,ICSharpCode.AvalonEdit.Document.DocumentLine line,string expectedSlug){
+        if(session!=null&&line!=null&&Object.ReferenceEquals(document,session.Document)&&!session.Info(line).StateKnown)return true;
         string text=LiveHeadingText(document,session,line);
         return text!=null&&String.Equals(expectedSlug,AnchorRule.Slug(AnchorLabel(text)),StringComparison.Ordinal);
     }
@@ -454,7 +455,7 @@ public partial class MainWindow {
         if(OutlineStructuralLine(document,line)||OutlineSetextPair(document,line))return true;
         if(!breaks)return false;
         var next=line.NextLine;
-        if(change.InsertionLength>0&&next!=null){
+        if(next!=null){
             if(OutlineStructuralLine(document,next)||OutlineSetextPair(document,next))return true;
             if(OutlineStructuralLine(document,next.NextLine)&&OutlineParagraphLine(document,line))return true;
         }
@@ -588,20 +589,32 @@ public partial class MainWindow {
         var focused=System.Windows.Input.Keyboard.FocusedElement;
         return focused==null?"null":focused.GetType().Name;
     }
-    sealed class ReadingAnchor {internal int Line=1;internal int Offset;internal double Top;}
+    sealed class ReadingAnchor {internal int Line=1;internal int Offset;internal double Top,Height;internal bool Surface;}
+    // Null with keepCaret false also means the caret line could not be measured.
+    ReadingAnchor BeginSurfaceChange(out bool keepCaret){
+        double top,bottom;bool measured=CaretLineSpan(out top,out bottom);
+        keepCaret=measured&&bottom>0&&top<source.ViewportHeight;
+        if(!measured||keepCaret)return null;
+        var anchor=CaptureReadingAnchor();anchor.Surface=true;BeginViewTransition();return anchor;
+    }
+    // A new preview session restores heading folds at Background, after the anchor has settled.
+    void RestoreSurfaceAnchor(ReadingAnchor anchor){
+        if(LivePreviewAttached&&livePreview!=null&&HeadingFold.HasAny(source.Document))livePreview.ReapplyHeadingFolds();
+        RestoreReadingAnchor(anchor,true);
+    }
     ReadingAnchor CaptureReadingAnchor(){
         var anchor=new ReadingAnchor();
         bool caretVisible=false;
         var caretRect=source.GetRectFromCharacterIndex(source.CaretIndex);
         if(!caretRect.IsEmpty&&caretRect.Bottom>0&&caretRect.Top<source.ViewportHeight){
             anchor.Offset=source.CaretIndex;
-            anchor.Line=source.Document.GetLineByOffset(source.CaretIndex).LineNumber;anchor.Top=caretRect.Top;caretVisible=true;
+            anchor.Line=source.Document.GetLineByOffset(source.CaretIndex).LineNumber;anchor.Top=caretRect.Top;anchor.Height=caretRect.Height;caretVisible=true;
         }
         if(!caretVisible){
             int offset=FirstVisibleSourceOffset();
             var rect=source.GetRectFromCharacterIndex(offset);
             anchor.Offset=offset;
-            anchor.Line=source.Document.GetLineByOffset(offset).LineNumber;anchor.Top=rect.IsEmpty?0:rect.Top;
+            anchor.Line=source.Document.GetLineByOffset(offset).LineNumber;anchor.Top=rect.IsEmpty?0:rect.Top;anchor.Height=rect.IsEmpty?0:rect.Height;
         }
         return anchor;
     }
@@ -632,10 +645,13 @@ public partial class MainWindow {
             UpdateLayout();source.ScrollToLine(number-1);UpdateLayout();
             var view=source.TextArea.TextView;view.EnsureVisualLines();
             double chromeTop=source.IsAncestorOf(view)?view.TranslatePoint(new System.Windows.Point(0,0),source).Y-view.Margin.Top:source.Padding.Top;
-            double top=view.GetVisualPosition(new ICSharpCode.AvalonEdit.TextViewPosition(targetDocument.GetLocation(offset)),ICSharpCode.AvalonEdit.Rendering.VisualYPosition.LineTop).Y+chromeTop;
-            double target=top-anchor.Top;
-            if(target<24){double inset=(top+24-anchor.Top)/2;target=inset<0?0:inset;}
+            var position=new ICSharpCode.AvalonEdit.TextViewPosition(targetDocument.GetLocation(offset));
+            double rowTop=view.GetVisualPosition(position,ICSharpCode.AvalonEdit.Rendering.VisualYPosition.LineTop).Y,top=rowTop+chromeTop,anchorTop=anchor.Top;
+            if(anchor.Surface&&anchorTop<0&&anchor.Height>0)anchorTop*=(view.GetVisualPosition(position,ICSharpCode.AvalonEdit.Rendering.VisualYPosition.LineBottom).Y-rowTop)/anchor.Height;
+            double target=top-anchorTop;
+            if(target<24){double inset=(top+24-anchorTop)/2;target=inset<0?0:inset;}
             source.ScrollToVerticalOffset(Math.Max(0,target));
+            if(anchor.Surface){var focus=FocusSurface.Of(source);if(focus!=null)focus.KeepViewAfterBulkEdit();}
         };
         apply();
         Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Loaded,new Action(delegate{apply();}));
@@ -644,11 +660,13 @@ public partial class MainWindow {
     void SetLiveMode(bool live){
         if(ImeTrace.Enabled)ImeTrace.Write("SetLiveMode live="+live+" hideMarkers="+hideMarkers+" focus="+FocusName());
         if(source!=null&&source.OwnsActiveComposition)FinishComposition();
+        bool keepCaret;var anchor=BeginSurfaceChange(out keepCaret);
         hideMarkers=!live;
-        UpdateLivePreview();
+        UpdateLivePreview();if(anchor!=null)RestoreSurfaceAnchor(anchor);else if(keepCaret){KeepCaretLineVisible();QueueKeepCaretLineVisible();}
         SyncOtherWindowPreferences(delegate(MainWindow window){
             if(window.savedPreferences!=null){window.savedPreferences.HideMarkers=hideMarkers;window.lastPreferences=null;}
-            window.UpdateLivePreview();
+            bool otherKeepCaret;var otherAnchor=window.BeginSurfaceChange(out otherKeepCaret);
+            window.UpdateLivePreview();if(otherAnchor!=null)window.RestoreSurfaceAnchor(otherAnchor);else if(otherKeepCaret){window.KeepCaretLineVisible();window.QueueKeepCaretLineVisible();}
         });
         UpdateLiveModeMenu();SavePreferences();
     }

@@ -302,8 +302,11 @@ static class UpdateChecker {
 #endif
         return ParseRelease(text,out latest,out url);
     }
+    internal static void AllowTls12(){
+        if(ServicePointManager.SecurityProtocol!=0)ServicePointManager.SecurityProtocol|=SecurityProtocolType.Tls12;
+    }
     static string Download(){
-        ServicePointManager.SecurityProtocol|=SecurityProtocolType.Tls12;
+        AllowTls12();
         var request=(HttpWebRequest)WebRequest.Create(LatestApi);
         request.Method="GET";request.UserAgent="MDNote";request.Accept="application/vnd.github+json";
         request.Timeout=10000;request.ReadWriteTimeout=10000;

@@ -1,6 +1,6 @@
 ﻿using System;using System.Text;using System.Collections.Generic;using System.Windows.Media;
 namespace MDNote {public partial class MainWindow {
-sealed class PasteNode {
+class PasteNode {
     internal string Tag="",Text="";
     internal PasteAttributes Raw;
     internal PasteWordStyle Word;
@@ -12,6 +12,8 @@ sealed class PasteNode {
     }
     internal PasteChildren Children {get{return new PasteChildren(First);}}
 }
+sealed class PasteLoose:PasteNode {internal PasteStyle Style;}
+struct PasteListItem {internal PasteNode Node;internal PasteStyle Style;}
 struct PasteChildren {
     PasteNode next,current;
     internal PasteChildren(PasteNode first){next=first;current=null;}
@@ -20,7 +22,7 @@ struct PasteChildren {
     public bool MoveNext(){current=next;if(current==null)return false;next=current.Next;return true;}
 }
 struct PasteStyle {
-    internal bool Bold,ExplicitBold,Italic,Strike,Highlight,Underline,PreserveNewlines,PreserveSpaces;
+    internal bool Bold,ExplicitBold,Italic,Strike,Highlight,Underline,PreserveNewlines,PreserveSpaces,KeepWordLabel;
     internal string Color,Link,Tags;
     internal static readonly PasteStyle Empty=new PasteStyle {Color="",Link="",Tags=""};
 }
@@ -95,7 +97,7 @@ sealed class PasteTag {
 }
 struct PasteOpen {
     internal PasteTag Type;
-    internal PasteNode Node,LastItem;
+    internal PasteNode Node;
     internal int Start,End,PreviousDepth,PreviousBoundary;
 }
 sealed class PasteReader {
@@ -261,17 +263,7 @@ sealed class PasteReader {
                         for(int k=path.Count-1;k>0&&!path[k].Node.HasWordLabel;k--)path[k].Node.HasWordLabel=true;
                     }
                 }
-                var parent=path[path.Count-1];
-                if((tag=="ul"||tag=="ol")&&(parent.Node.Tag=="ul"||parent.Node.Tag=="ol")){
-                    if(parent.LastItem==null){
-                        parent.LastItem=new PasteNode {Tag="li"};parent.Node.Add(parent.LastItem);
-                        path[path.Count-1]=parent;
-                    }
-                    parent.LastItem.Add(node);
-                }else{
-                    parent.Node.Add(node);
-                    if(tag=="li"){parent.LastItem=node;path[path.Count-1]=parent;}
-                }
+                path[path.Count-1].Node.Add(node);
             }else if(html[token.End-2]=='/'){
                 ReadAttributes(token,false,out selfClosing);
             }
@@ -338,7 +330,6 @@ static void PasteDropButtons(List<PasteChunk> chunks){
     chunks.RemoveRange(count,chunks.Count-count);
 }
 [ThreadStatic] static bool softPasteLiteral;
-static string PasteLiteral(string value){return PasteLiteral(value,true);}
 static string PasteLiteral(string value,bool canStartBlock,bool escapeDollar=false,bool escapeEquals=false){if(softPasteLiteral)return FullSoftLiteral(value,canStartBlock&&!pasteInTableCell,true,false,false,true,escapeDollar,escapeEquals);string literal=FullLiteralMarkdown(value);return pasteInTableCell?literal.Replace("&#124;","|"):literal;}
 static string RelaxPasteBrackets(string markdown){
     if(markdown==null||markdown.IndexOf("\\[",StringComparison.Ordinal)<0&&markdown.IndexOf("\\]",StringComparison.Ordinal)<0||markdown.Length>256*1024)return markdown;
@@ -569,6 +560,7 @@ static void ApplyPasteCss(string css,ref PasteStyle style,ref bool underline,ref
 }
 static PasteStyle HtmlStyle(PasteNode node,PasteStyle parent){bool pre;return HtmlStyle(node,parent,out pre);}
 static PasteStyle HtmlStyle(PasteNode node,PasteStyle parent,out bool pre){
+    var loose=node as PasteLoose;if(loose!=null){pre=false;return loose.Style;}
     var style=parent;string tag=node.Tag;
     if(tag=="b"||tag=="strong"){style.Bold=true;style.ExplicitBold=true;}
     if(tag=="i"||tag=="em")style.Italic=true;
@@ -610,7 +602,13 @@ static void HtmlChunks(PasteNode node,PasteStyle parent,List<PasteChunk> chunks,
         if(chunks.Count==0||!chunks[chunks.Count-1].Dropped)chunks.Add(new PasteChunk {Text="",Style=parent,Dropped=true});
         return;
     }
-    if(PasteHidden(node)||PasteMsoIgnore(node))return;
+    if(PasteHidden(node))return;
+    if(PasteMsoIgnore(node)){
+        string label=parent.KeepWordLabel?PasteCollapse(PastePlain(node).Trim(),false):"";
+        if(label.Length==0)return;
+        var labelStyle=HtmlStyle(node,parent);labelStyle.PreserveNewlines=false;labelStyle.PreserveSpaces=false;
+        chunks.Add(new PasteChunk {Text=label+" ",Style=labelStyle});return;
+    }
     if(depth>64){chunks.Add(new PasteChunk {Text=PastePlain(node),Style=parent});return;}
     if(node.Tag==""){
         string text=node.Text;int start=0;
@@ -840,6 +838,43 @@ static bool PasteIsListWrapper(PasteNode node,int depth){
     }
     return false;
 }
+static bool PasteHoldsList(PasteNode node,int depth){
+    if(depth>64||PasteHidden(node)||node.Tag=="button"||node.Tag=="table"||node.Tag=="pre")return false;
+    if(node.Tag=="li"||node.Tag=="ul"||node.Tag=="ol")return true;
+    foreach(var child in node.Children)if(PasteHoldsList(child,depth+1))return true;
+    return false;
+}
+static bool PasteHasContent(PasteNode node,int depth){
+    if(PasteHidden(node)||node.Tag=="button")return false;
+    if(node.Tag=="hr"||!String.IsNullOrWhiteSpace(node.Text))return true;
+    if(node.Tag=="img")return !String.IsNullOrWhiteSpace(HtmlAttribute(node.Raw,"alt"));
+    if(depth>64)return !String.IsNullOrWhiteSpace(PastePlain(node));
+    foreach(var child in node.Children)if(PasteHasContent(child,depth+1))return true;
+    return false;
+}
+static void AddPasteLoose(PasteLoose run,List<PasteListItem> items,PasteNode last){
+    if(run==null||!PasteHasContent(run,0))return;
+    if(last==null)items.Add(new PasteListItem {Node=run,Style=run.Style});else last.Add(run);
+}
+static void CollectPasteItems(PasteNode owner,PasteStyle style,List<PasteListItem> items,ref PasteNode last,int depth){
+    PasteLoose run=null;
+    foreach(var child in owner.Children){
+        bool list=child.Tag=="ul"||child.Tag=="ol";
+        if(depth>64||!PasteHoldsList(child,0)){
+            if(run==null)run=new PasteLoose {Tag="section",Style=style};
+            child.Next=null;run.Add(child);continue;
+        }
+        AddPasteLoose(run,items,last);run=null;
+        if(child.Tag=="li"){last=child;items.Add(new PasteListItem {Node=child,Style=style});}
+        else if(list){
+            if(last==null){last=new PasteNode {Tag="li"};items.Add(new PasteListItem {Node=last,Style=style});}
+            child.Next=null;
+            if(depth==0)last.Add(child);
+            else{var holder=new PasteLoose {Tag="section",Style=style};holder.Add(child);last.Add(holder);}
+        }else CollectPasteItems(child,HtmlStyle(child,style),items,ref last,depth+1);
+    }
+    AddPasteLoose(run,items,last);
+}
 struct PasteOrderedState {internal char Delimiter;internal string MsoKey;}
 static int PasteLeadingCheckbox(PasteNode node,int depth){
     if(node==null||depth>16||PasteHidden(node)||PasteMsoIgnore(node))return -1;
@@ -904,8 +939,44 @@ static string IndentPasteListContent(string content,int indentWidth){
     }
     return sb.ToString();
 }
+const int PasteDepthLimit=64;
+sealed class PasteDeepFrame {internal PasteNode Node,Next;internal PasteStyle Style;internal int Start;}
+static bool PasteDeepBoundary(PasteNode n){string tag=n.Tag;return PasteBlock(n)||tag=="caption"||tag=="thead"||tag=="tbody"||tag=="tfoot"||tag=="tr"||tag=="td"||tag=="th";}
+static bool PasteKeepsBlankBlock(PasteNode n){return (n.Tag=="p"||n.Tag=="div")&&PasteHeadingLevel(n)==0&&!PasteHasButton(n,0);}
+static bool PastePreformatted(PasteNode n,bool pre){return n.Tag=="pre"||n.Tag=="div"&&pre&&!PasteHasNonCodeStructure(n,0);}
+static string HtmlDeepChildren(PasteNode node,PasteStyle style){
+    style.KeepWordLabel=true;
+    var blocks=new List<string>();var inline=new List<PasteNode>();var open=new Stack<PasteDeepFrame>();
+    open.Push(new PasteDeepFrame {Node=node,Next=node.First,Style=style});
+    while(open.Count>0){
+        var frame=open.Peek();var child=frame.Next;
+        if(child!=null){
+            frame.Next=child.Next;
+            if(PasteHidden(child))continue;
+            if(child.Tag=="button"||!PasteDeepBoundary(child)&&!PasteHoldsBlock(child,0)){inline.Add(child);continue;}
+        }
+        if(inline.Count>0){
+            string segment=HtmlInline(inline,frame.Style,false);
+            if(!String.IsNullOrWhiteSpace(segment))blocks.Add(segment);
+            inline.Clear();
+        }
+        if(child==null){
+            open.Pop();var done=frame.Node;
+            if(open.Count>0&&blocks.Count==frame.Start&&PasteKeepsBlankBlock(done))blocks.Add("");
+            continue;
+        }
+        bool pre;var childStyle=HtmlStyle(child,frame.Style,out pre);childStyle.KeepWordLabel=true;
+        if(child.Tag=="hr"||PastePreformatted(child,pre)){
+            PasteOrderedState ignored;string leaf=HtmlBlock(child,frame.Style,PasteDepthLimit+1,'.',out ignored);
+            if(leaf.Length>0||PasteKeepsBlankBlock(child))blocks.Add(leaf);
+            continue;
+        }
+        open.Push(new PasteDeepFrame {Node=child,Next=child.First,Style=childStyle,Start=blocks.Count});
+    }
+    return JoinPasteBlocks(blocks);
+}
 static string HtmlChildren(PasteNode node,PasteStyle style,int depth,bool heading=false,bool inListItem=false){PasteOrderedState ignored;return HtmlChildren(node,style,depth,heading,inListItem,new PasteOrderedState(),out ignored);}
-static string HtmlChildren(PasteNode node,PasteStyle style,int depth,bool heading,bool inListItem,PasteOrderedState initialOrdered,out PasteOrderedState trailingOrdered){trailingOrdered=new PasteOrderedState();if(depth>64)return PasteLiteral(PastePlain(node));var result=new List<StringBuilder>();var inline=new List<PasteNode>();bool previousMso=false;PasteOrderedState ordered=initialOrdered;foreach(var child in node.Children){if(PasteHidden(child))continue;if(PasteBlock(child)||PasteHoldsBlock(child,0)){if(inline.Count>0){string segment=HtmlInline(inline,style,heading);if(!String.IsNullOrWhiteSpace(segment)){result.Add(new StringBuilder(segment));previousMso=false;ordered=new PasteOrderedState();}inline.Clear();}bool mso=PasteMsoList(child);string msoKey=mso?MsoListSequence(HtmlAttribute(child.Raw,"style")):"";bool newOrderedRun=child.Tag=="ol"||(mso&&ordered.Delimiter!='\0'&&(String.IsNullOrEmpty(ordered.MsoKey)||!String.Equals(ordered.MsoKey,msoKey,StringComparison.OrdinalIgnoreCase)));char firstOrdered=newOrderedRun?MarkdownWriter.NextOrderedDelimiter(ordered.Delimiter):'.';PasteOrderedState blockOrdered;string block=HtmlBlock(child,style,depth+1,firstOrdered,out blockOrdered,inListItem,ordered);if((mso&&previousMso||inListItem&&PasteIsListWrapper(child,0)&&block.Length>0&&!PasteStartsWithRule(block))&&result.Count>0)result[result.Count-1].Append('\n').Append(block);else if(block.Length>0||((child.Tag=="p"||child.Tag=="div")&&PasteHeadingLevel(child)==0&&!PasteHasButton(child,0)))result.Add(new StringBuilder(block));previousMso=mso;if(block.Length>0){if(mso){if(blockOrdered.Delimiter!='\0')ordered=new PasteOrderedState {Delimiter=blockOrdered.Delimiter,MsoKey=msoKey};else if(String.IsNullOrEmpty(ordered.MsoKey)||!String.Equals(ordered.MsoKey,msoKey,StringComparison.OrdinalIgnoreCase))ordered=new PasteOrderedState();}else ordered=blockOrdered;}}else inline.Add(child);}if(inline.Count>0){string segment=HtmlInline(inline,style,heading);if(!String.IsNullOrWhiteSpace(segment)){result.Add(new StringBuilder(segment));ordered=new PasteOrderedState();}}trailingOrdered=ordered;var joined=new List<string>(result.Count);for(int i=0;i<result.Count;i++)joined.Add(result[i].ToString());return JoinPasteBlocks(joined);}
+static string HtmlChildren(PasteNode node,PasteStyle style,int depth,bool heading,bool inListItem,PasteOrderedState initialOrdered,out PasteOrderedState trailingOrdered){trailingOrdered=new PasteOrderedState();if(depth>PasteDepthLimit)return HtmlDeepChildren(node,style);var result=new List<StringBuilder>();var inline=new List<PasteNode>();bool previousMso=false;PasteOrderedState ordered=initialOrdered;foreach(var child in node.Children){if(PasteHidden(child))continue;if(PasteBlock(child)||PasteHoldsBlock(child,0)){if(inline.Count>0){string segment=HtmlInline(inline,style,heading);if(!String.IsNullOrWhiteSpace(segment)){result.Add(new StringBuilder(segment));previousMso=false;ordered=new PasteOrderedState();}inline.Clear();}bool mso=PasteMsoList(child);string msoKey=mso?MsoListSequence(HtmlAttribute(child.Raw,"style")):"";bool newOrderedRun=child.Tag=="ol"||(mso&&ordered.Delimiter!='\0'&&(String.IsNullOrEmpty(ordered.MsoKey)||!String.Equals(ordered.MsoKey,msoKey,StringComparison.OrdinalIgnoreCase)));char firstOrdered=newOrderedRun?MarkdownWriter.NextOrderedDelimiter(ordered.Delimiter):'.';PasteOrderedState blockOrdered;string block=HtmlBlock(child,style,depth+1,firstOrdered,out blockOrdered,inListItem,ordered);if((mso&&previousMso||inListItem&&PasteIsListWrapper(child,0)&&block.Length>0&&!PasteStartsWithRule(block))&&result.Count>0)result[result.Count-1].Append('\n').Append(block);else if(block.Length>0||PasteKeepsBlankBlock(child))result.Add(new StringBuilder(block));previousMso=mso;if(block.Length>0){if(mso){if(blockOrdered.Delimiter!='\0')ordered=new PasteOrderedState {Delimiter=blockOrdered.Delimiter,MsoKey=msoKey};else if(String.IsNullOrEmpty(ordered.MsoKey)||!String.Equals(ordered.MsoKey,msoKey,StringComparison.OrdinalIgnoreCase))ordered=new PasteOrderedState();}else ordered=blockOrdered;}}else inline.Add(child);}if(inline.Count>0){string segment=HtmlInline(inline,style,heading);if(!String.IsNullOrWhiteSpace(segment)){result.Add(new StringBuilder(segment));ordered=new PasteOrderedState();}}trailingOrdered=ordered;var joined=new List<string>(result.Count);for(int i=0;i<result.Count;i++)joined.Add(result[i].ToString());return JoinPasteBlocks(joined);}
 // Excel clipboard HTML can place <col> directly before <tr> without a row-group wrapper.
 static void HtmlRows(PasteNode node,List<PasteNode> rows,List<int> groups){
     var pending=new Stack<PasteNode>();var groupOf=new Dictionary<PasteNode,int>();int nextGroup=0;
@@ -1005,8 +1076,8 @@ static string FormatPasteHeading(int level,string body){
 }
 static string HtmlBlock(PasteNode node,PasteStyle parent,int depth,char delimiter,out PasteOrderedState lastOrdered,bool inListItem=false,PasteOrderedState previousOrdered=default(PasteOrderedState)){
     lastOrdered=new PasteOrderedState();if(PasteHidden(node)||node.Tag=="button")return "";
-    bool pre;var style=HtmlStyle(node,parent,out pre);if(depth>64)return PasteLiteral(PastePlain(node));string tag=node.Tag;
-    if(tag=="pre"||tag=="div"&&pre&&!PasteHasNonCodeStructure(node,0)){
+    bool pre;var style=HtmlStyle(node,parent,out pre);string tag=node.Tag;
+    if(PastePreformatted(node,pre)){
         bool lineDivs;string raw=Canonical(PastePrePlain(node,out lineDivs));
         if(tag!="pre"&&raw.Length==0)return "";
         if(!lineDivs&&raw.EndsWith("\n",StringComparison.Ordinal))raw=raw.Substring(0,raw.Length-1);
@@ -1017,6 +1088,7 @@ static string HtmlBlock(PasteNode node,PasteStyle parent,int depth,char delimite
         string fence=new string('`',longest+1);return fence+"\n"+raw+"\n"+fence;
     }
     if(tag=="hr")return pasteInTableCell?"":"---";
+    if(depth>PasteDepthLimit)return HtmlDeepChildren(node,style);
     if(tag=="p"&&PasteMsoList(node)){
         if(pasteInTableCell)return HtmlChildren(node,style,depth+1);
         char msoDelim;string msoBody=HtmlMsoList(node,style,depth+1,delimiter,out msoDelim);
@@ -1025,16 +1097,24 @@ static string HtmlBlock(PasteNode node,PasteStyle parent,int depth,char delimite
     }
     if(tag=="ul"||tag=="ol"){
         bool reversed=tag=="ol"&&HtmlBoolAttribute(node.Raw,"reversed");int itemCount=0;
-        if(reversed)foreach(var item in node.Children)if(item.Tag=="li")itemCount++;
+        var entries=new List<PasteListItem>();PasteNode lastItem=null;CollectPasteItems(node,style,entries,ref lastItem,0);
+        if(reversed)foreach(var entry in entries)if(!(entry.Node is PasteLoose))itemCount++;
         int number=1;bool hasStart=tag=="ol"&&Int32.TryParse(HtmlAttribute(node.Raw,"start").Trim(),out number);
         if(!hasStart)number=reversed?Math.Max(1,itemCount):1;
         var items=new StringBuilder();bool hasOrdered=false,prevLiteral=false,endedOrdered=false;int prevNumber=0;
-        foreach(var item in node.Children){
-            if(item.Tag!="li")continue;
+        foreach(var entry in entries){
+            var item=entry.Node;
+            if(item is PasteLoose){
+                string loose=HtmlChildren(item,entry.Style,depth+1);
+                if(loose.Length==0)continue;
+                if(items.Length>0)items.Append(pasteInTableCell?"\n":"\n\n");
+                items.Append(loose);prevLiteral=true;continue;
+            }
             int explicitNumber;if(tag=="ol"&&Int32.TryParse(HtmlAttribute(item.Raw,"value").Trim(),out explicitNumber))number=explicitNumber;
             int checkbox=tag=="ul"?PasteLeadingCheckbox(item,0):0;
             bool isLiteral=tag=="ol"&&number<=0;
-            string content=HtmlChildren(item,HtmlStyle(item,style),depth+1,false,!isLiteral);
+            var itemStyle=HtmlStyle(item,entry.Style);itemStyle.KeepWordLabel=false;
+            string content=HtmlChildren(item,itemStyle,depth+1,false,!isLiteral);
             if(checkbox>0)content=content.TrimStart(' ','\t');
             bool sawLeadingRule=false;
             if(!pasteInTableCell){
@@ -1079,7 +1159,7 @@ static string HtmlBlock(PasteNode node,PasteStyle parent,int depth,char delimite
         return table;
     }
     int level=tag.Length==2&&tag[0]=='h'&&tag[1]>='1'&&tag[1]<='6'?tag[1]-'0':PasteHeadingLevel(node);
-    if(level>0){style.Bold=false;style.ExplicitBold=false;}
+    if(level>0){style.Bold=false;style.ExplicitBold=false;if(!inListItem)style.KeepWordLabel=true;}
     bool transparent=level==0&&tag!="p"&&tag!="blockquote";PasteOrderedState childOrdered;
     string body=HtmlChildren(node,style,depth+1,level>0,inListItem&&transparent,transparent?previousOrdered:new PasteOrderedState(),out childOrdered);
     if(transparent)lastOrdered=childOrdered;
@@ -1105,30 +1185,34 @@ static string HtmlTableBody(PasteNode node,PasteStyle style,int depth){
     if(rows.Count==1){
         PasteNode singleCell=null;int cellCount=0;
         foreach(var cell in rows[0].Children){if(cell.Tag=="td"||cell.Tag=="th"){singleCell=cell;cellCount++;}}
-        if(cellCount==1&&PasteSpan(singleCell,"colspan")==1&&PasteSpan(singleCell,"rowspan")==1)
-            return HtmlChildren(singleCell,HtmlStyle(singleCell,style),depth);
+        if(cellCount==1&&PasteSpan(singleCell,"colspan")==1&&PasteSpan(singleCell,"rowspan")==1){
+            var singleStyle=HtmlStyle(singleCell,style);singleStyle.KeepWordLabel=true;
+            return HtmlChildren(singleCell,singleStyle,depth);
+        }
     }
-    var grids=new List<Dictionary<int,string>>(rows.Count);var carry=new List<int>();int columns=0,groupEnd=0;
+    var grids=new List<Dictionary<int,string>>(rows.Count);var carry=new List<int>();int columns=0,groupEnd=0,gridColumns=0;
+    foreach(var row in rows)gridColumns=Math.Max(gridColumns,PasteRowColumns(row));
     for(int rowIndex=0;rowIndex<rows.Count;rowIndex++){
         var row=rows[rowIndex];
         if(rowIndex==groupEnd){
             groupEnd=rowIndex+1;
             while(groupEnd<rows.Count&&rowGroups[groupEnd]==rowGroups[rowIndex])groupEnd++;
         }
-        var placed=new Dictionary<int,string>();int column=0;
+        var placed=new Dictionary<int,string>();int column=0,widthAfter=PasteRowColumns(row);
         foreach(var cell in row.Children){
             if(cell.Tag!="td"&&cell.Tag!="th")continue;
+            int span=PasteSpan(cell,"colspan");widthAfter-=MarkdownWriter.PasteColumns(span);
             while(column<carry.Count&&carry[column]>0){carry[column]--;column++;}
-            int colspan=PasteSpan(cell,"colspan");
+            int colspan=MarkdownWriter.PasteColumnSpan(span,column,widthAfter,gridColumns);
             int rawRowSpan=PasteExplicitZero(cell,"rowspan")?0:PasteSpan(cell,"rowspan");
-            int rowspan=HtmlTableModel.ClampRowSpan(rawRowSpan,rowIndex,groupEnd,rawRowSpan==0?rows.Count:64);
-            if(!MarkdownWriter.PasteTableFits(rows.Count,column+colspan))return null;
+            int rowspan=HtmlTableModel.ClampRowSpan(rawRowSpan,rowIndex,groupEnd,rows.Count);
             for(int k=1;k<colspan&&column+k<carry.Count;k++)if(carry[column+k]>0){colspan=k;break;}
+            if(!MarkdownWriter.PasteTableFits(rows.Count,column+colspan))return null;
             bool prevInCell=pasteInTableCell,prevInHeader=pasteInTableHeaderCell;
             pasteInTableCell=true;
             bool isHeaderCell=grids.Count==0;
             pasteInTableHeaderCell=isHeaderCell;
-            var cellStyle=HtmlStyle(cell,style);
+            var cellStyle=HtmlStyle(cell,style);cellStyle.KeepWordLabel=true;
             if(isHeaderCell&&!cellStyle.ExplicitBold)cellStyle.Bold=false;
             string cellMarkdown;
             try{cellMarkdown=HtmlChildren(cell,cellStyle,depth);}
@@ -1141,6 +1225,7 @@ static string HtmlTableBody(PasteNode node,PasteStyle style,int depth){
             column+=colspan;
         }
         for(int next=column;next<carry.Count;next++)if(carry[next]>0){carry[next]--;column=next+1;}
+        if(!MarkdownWriter.PasteTableFits(rows.Count,column))return null;
         grids.Add(placed);if(column>columns)columns=column;
     }
     var cellsByRow=PasteGridRows(grids,columns);
@@ -1154,10 +1239,11 @@ static IEnumerable<string[]> PasteGridRows(List<Dictionary<int,string>> grids,in
         yield return cells;
     }
 }
-static int PasteSpan(PasteNode node,string name){int value;return Int32.TryParse(HtmlAttribute(node.Raw,name),out value)&&value>1?Math.Min(64,value):1;}
+static int PasteRowColumns(PasteNode row){int width=0;foreach(var cell in row.Children)if(cell.Tag=="td"||cell.Tag=="th")width+=MarkdownWriter.PasteColumns(PasteSpan(cell,"colspan"));return width;}
+static int PasteSpan(PasteNode node,string name){int value;return Int32.TryParse(HtmlAttribute(node.Raw,name),out value)&&value>1?value:1;}
 static bool PasteExplicitZero(PasteNode node,string name){string value=HtmlAttribute(node.Raw,name);if(value==null)return false;value=value.Trim();if(value.Length==0)return false;foreach(char c in value)if(c!='0')return false;return true;}
 static string HtmlMsoList(PasteNode node,PasteStyle style,int depth,char initialDelimiter,out char lastOrdered){
-    lastOrdered='\0';
+    lastOrdered='\0';style.KeepWordLabel=false;
     int level=node.Word==null?1:node.Word.Level;
     string label=MsoListLabel(node).Trim();
     int end=PasteDigits(label,0,label.Length);

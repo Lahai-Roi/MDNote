@@ -40,6 +40,7 @@ public partial class MainWindow {
             tab.Saved = tab.Text ?? "";
         }
     }
+    internal void ProbeRunLineMove(bool duplicate, bool up) { RunLineMove(duplicate, up); }
     internal void ProbeUndo() { RestoreEditorHistory(false); }
     internal void ProbeRedo() { RestoreEditorHistory(true); }
     internal int ProbeOutlineHeadingCount { get { return outlineHeadingItems == null ? -1 : outlineHeadingItems.Length; } }
@@ -52,6 +53,40 @@ public partial class MainWindow {
         if (!LivePreviewAttached || livePreview == null || source == null || source.Document == null) return false;
         if (lineNumber < 1 || lineNumber > source.Document.LineCount) return false;
         return livePreview.IsHeadingCollapsedLine(source.Document.GetLineByNumber(lineNumber));
+    }
+    internal bool ProbeLineFolded(int lineNumber) {
+        if (!LivePreviewAttached || livePreview == null || source == null || source.Document == null) return false;
+        if (lineNumber < 1 || lineNumber > source.Document.LineCount) return false;
+        return livePreview.IsUserCollapsedLine(source.Document.GetLineByNumber(lineNumber));
+    }
+    internal bool ProbeLineOnScreen(int lineNumber) {
+        if (lineNumber < 1 || lineNumber > source.Document.LineCount || ProbeLineFolded(lineNumber)) return false;
+        UpdateLayout();
+        var view = source.TextArea.TextView;
+        view.EnsureVisualLines();
+        double top = view.GetVisualTopByDocumentLine(lineNumber) - view.VerticalOffset;
+        return top > -1 && top < view.ActualHeight - 1;
+    }
+    internal string ProbeTopLine() {
+        UpdateLayout();
+        var view = source.TextArea.TextView;
+        view.EnsureVisualLines();
+        var line = view.GetDocumentLineByVisualTop(view.VerticalOffset);
+        return source.Document.GetText(line) + " @" + Math.Round(view.GetVisualTopByDocumentLine(line.LineNumber) - view.VerticalOffset);
+    }
+    internal int ProbeLineOf(string value) {
+        for (var line = source.Document.GetLineByNumber(1); line != null; line = line.NextLine)
+            if (source.Document.GetText(line) == value) return line.LineNumber;
+        return 0;
+    }
+    internal string ProbeFoldedHeadings {
+        get {
+            if (!LivePreviewAttached || livePreview == null) return "no live view";
+            string found = "";
+            for (var line = source.Document.GetLineByNumber(1); line != null; line = line.NextLine)
+                if (livePreview.HeadingFoldBelow(line) != null) found += source.Document.GetText(line).TrimStart('#', ' ') + " ";
+            return found.TrimEnd();
+        }
     }
     internal bool ProbeHeadingFoldClick(int lineNumber, bool ctrl, bool shift) {
         if (!LivePreviewAttached || livePreview == null || source == null || source.Document == null) return false;
@@ -223,6 +258,58 @@ internal static class V290Probe {
         }
     }
 
+    internal static string Chapters(int count) {
+        var text = new StringBuilder();
+        for (int i = 1; i <= count; i++) {
+            text.Append("# C").Append(i).Append('\n');
+            for (int j = 1; j <= 10; j++) text.Append("line ").Append(i).Append('.').Append(j).Append('\n');
+            text.Append('\n');
+        }
+        return text.ToString();
+    }
+    internal static bool Fold(MainWindow window, params string[] headings) {
+        bool folded = true;
+        window.ProbeSource.Select(0, 0);
+        PumpWait(30);
+        foreach (string heading in headings) {
+            int line = window.ProbeLineOf(heading);
+            if (line == 0) return false;
+            window.ProbeSource.ScrollToVerticalOffset(window.ProbeSource.TextArea.TextView.GetVisualTopByDocumentLine(line));
+            window.UpdateLayout();
+            PumpWait(30);
+            folded &= window.ProbeHeadingFoldClick(line, true, false);
+            PumpWait(30);
+        }
+        return folded;
+    }
+    internal static string FoldedView(string middle, bool folds) {
+        var text = new StringBuilder();
+        if (folds) {
+            text.Append("<details>\n<summary>S</summary>\n");
+            for (int i = 1; i <= 30; i++) text.Append("hidden ").Append(i).Append('\n');
+            text.Append("</details>\n\n");
+        }
+        text.Append("# Folded\n");
+        for (int i = 1; i <= 30; i++) text.Append("body ").Append(i).Append('\n');
+        text.Append("\n# Open\n\n");
+        for (int i = 1; i <= 60; i++) {
+            if (i == 17) text.Append(middle).Append("\n\n");
+            text.Append('p').Append(i).Append("\n\n");
+        }
+        return text.Append("# Tail\ntail 1\ntail 2\n").ToString();
+    }
+    internal static bool PlaceFoldedView(MainWindow window, bool folds) {
+        window.ProbeSource.Select(0, 0);
+        window.ProbeSource.ScrollToVerticalOffset(0);
+        window.UpdateLayout();
+        PumpWait(60);
+        bool ready = !folds || window.ProbeLineFolded(window.ProbeLineOf("hidden 1")) && Fold(window, "# Folded", "# Tail");
+        window.ProbeSource.ScrollToVerticalOffset(window.ProbeSource.TextArea.TextView.GetVisualTopByDocumentLine(window.ProbeLineOf("p12")) + 5);
+        window.UpdateLayout();
+        PumpWait(60);
+        return ready && window.ProbeFoldedHeadings == (folds ? "Folded Tail" : "") && window.ProbeTopLine().StartsWith("p12 ", StringComparison.Ordinal);
+    }
+
     internal static int Run(string outDir) {
         Directory.CreateDirectory(outDir);
         var lines = new List<string>();
@@ -246,6 +333,8 @@ internal static class V290Probe {
             try {
                 VerifyHeadingFoldLive(window, check);
                 VerifyOutlineReorderLive(window, check);
+                VerifyChapterFoldsLive(window, check);
+                VerifyLineChangeNavigation(window, check);
                 VerifyNavHistoryLive(window, check);
                 VerifyDiffWindowLive(window, check);
                 string shotDir = Environment.GetEnvironmentVariable("MDNOTE_V290_SHOTS");
@@ -541,6 +630,177 @@ internal static class V290Probe {
         check("Direct closing backtick does not leak IME background outside", escOk, escDet);
     }
 
+    static void VerifyChapterFoldsLive(MainWindow window, Action<string, bool, string> check) {
+        string text = Chapters(12);
+        window.SetText(text);
+        window.ProbeSetMode(true);
+        window.ProbeShowOutline(true);
+        PumpWait(300);
+        window.ProbeSource.Select(0, 0);
+        bool ready = Fold(window, "# C1", "# C2", "# C3", "# C4", "# C5", "# C6");
+        const string above = "C1 C2 C3 C4 C5 C6";
+        ChapterMove(window, check, "unfolded chapter below folded ones", ready, 7, 11, true, "# C8", text, above, above);
+
+        ready = Fold(window, "# C10", "# C12");
+        ChapterMove(window, check, "folded chapter between folded ones", ready, 9, 3, false, "# C10", text,
+            "C1 C2 C3 C4 C5 C6 C10 C12", "C1 C2 C3 C10 C4 C5 C6 C12");
+
+        window.SetText(text);
+        PumpWait(300);
+        window.ProbeSource.Select(0, 0);
+        window.ProbeSource.ScrollToVerticalOffset(0);
+        PumpWait(30);
+        int depth = window.ProbeUndoDepth;
+        bool moved = window.ProbeMoveOutlineChapter(0, 1, true);
+        PumpWait(60);
+        check("ChapterFolds without folds a move on screen does not scroll and is one undo step",
+            moved && window.ProbeSource.VerticalOffset == 0 && window.ProbeUndoDepth == depth + 1 && window.CaretLineNumber() == window.ProbeLineOf("# C1"),
+            "moved=" + moved + " offset=" + window.ProbeSource.VerticalOffset + " depth=" + window.ProbeUndoDepth);
+        window.ProbeUndo();
+        PumpWait(60);
+        check("ChapterFolds without folds undo does not scroll", window.ProbeSource.Document.Text == text && window.ProbeSource.VerticalOffset == 0,
+            "offset=" + window.ProbeSource.VerticalOffset);
+
+        foreach (bool gone in new[] { true, false }) {
+            window.SetText("> quote\n\nTitle\n===\nbody\n\n# A\na\n\n# B\nb\n");
+            PumpWait(300);
+            var doc = window.ProbeSource.Document;
+            int shown = window.ProbeOutlineHeadingCount;
+            moved = window.ProbeMoveOutlineChapter(gone ? 0 : 2, 1, gone, delegate { doc.Remove(doc.GetLineByNumber(1).EndOffset, 1); });
+            PumpWait(300);
+            int read = HeadingStructure.Build(doc, CancellationToken.None).Count;
+            string expected = gone ? "> quote\nTitle\n===\nbody\n\n# A\na\n\n# B\nb\n" : "> quote\nTitle\n===\nbody\n\n# B\nb\n# A\na\n\n";
+            check("ChapterFolds a drag that started on an older version " + (gone ? "drops a heading that is gone" : "moves the right chapter"),
+                shown == 3 && moved == !gone && doc.Text == expected, "shown=" + shown + " moved=" + moved + " " + doc.Text.Replace("\n", "\\n"));
+            check("ChapterFolds the outline drops a setext heading that joined the quote above" + (gone ? "" : " after a move"),
+                read == 2 && window.ProbeOutlineHeadingCount == read, "read=" + read + " shown=" + window.ProbeOutlineHeadingCount);
+        }
+
+        window.SetText("> quote\n\nTitle\n===\nbody\n\n# A\na\n");
+        PumpWait(300);
+        var joined = window.ProbeSource.Document;
+        joined.Remove(joined.GetLineByNumber(1).EndOffset, 1);
+        PumpWait(300);
+        check("ChapterFolds deleting the blank line below a quote refreshes the outline", window.ProbeOutlineHeadingCount == 1, "shown=" + window.ProbeOutlineHeadingCount);
+    }
+    static void ChapterMove(MainWindow window, Action<string, bool, string> check, string name, bool ready, int from, int to, bool after,
+        string heading, string original, string before, string expected) {
+        bool started = ready && window.ProbeFoldedHeadings == before;
+        bool moved = window.ProbeMoveOutlineChapter(from, to, after);
+        PumpWait(60);
+        string result = window.ProbeSource.Document.Text;
+        check("ChapterFolds " + name + " lands on screen", started && moved && result != original && window.CaretLineNumber() == window.ProbeLineOf(heading) &&
+            window.ProbeLineOnScreen(window.ProbeLineOf(heading)), "ready=" + ready + " moved=" + moved + " caret=" + window.CaretLineNumber() + " top=" + window.ProbeTopLine());
+        check("ChapterFolds " + name + " keeps the folds", window.ProbeFoldedHeadings == expected, window.ProbeFoldedHeadings);
+        window.ProbeUndo();
+        PumpWait(60);
+        check("ChapterFolds " + name + " undo returns the folds", window.ProbeSource.Document.Text == original && window.ProbeFoldedHeadings == before, window.ProbeFoldedHeadings);
+        window.ProbeRedo();
+        PumpWait(60);
+        check("ChapterFolds " + name + " redo keeps the folds and shows the chapter", window.ProbeSource.Document.Text == result && window.ProbeFoldedHeadings == expected &&
+            window.ProbeLineOnScreen(window.ProbeLineOf(heading)), window.ProbeFoldedHeadings + " top=" + window.ProbeTopLine());
+        window.ProbeUndo();
+        PumpWait(60);
+        check("ChapterFolds " + name + " second undo", window.ProbeSource.Document.Text == original && window.ProbeFoldedHeadings == before, window.ProbeFoldedHeadings);
+    }
+
+    static void VerifyLineChangeNavigation(MainWindow window, Action<string, bool, string> check) {
+        var copied = new TextDocument("# N\nnew\n");
+        var chapter = ChapterPayload.Capture(copied, HeadingStructure.Build(copied, CancellationToken.None)[0], null);
+        const string moving = "one\ntwo\ndelta\nfour\n\n# Next\nend\n";
+        const string numbered = "9. one\n   - child\n10. delta\n    - other\n\n# Next\nend\n";
+        const string chapters = "# One\none\n\n# Two\ndelta\n\n# Next\nend\n";
+        const string unterminated = "# Next\nend\n# One\none\n# Two\ndelta";
+        Action unique = delegate { window.RemoveDuplicateLines(); };
+        Action sort = delegate { window.SortSelectedLines(false); };
+        Action down = delegate { window.ProbeRunLineMove(false, false); };
+        Action copyDown = delegate { window.ProbeRunLineMove(true, false); };
+        Action copyUp = delegate { window.ProbeRunLineMove(true, true); };
+        Action moveFirst = delegate { window.ProbeMoveOutlineChapter(0, 1, true); };
+        Action moveLast = delegate { window.ProbeMoveOutlineChapter(2, 1, false); };
+        Action insert = delegate { window.ChapterProbePlace(chapter, 1); };
+        Action append = delegate { window.ChapterProbePlace(chapter, window.ProbeSource.Document.LineCount + 1); };
+        foreach (string newline in new[] { "\n", "\r\n" }) {
+            LineChange(window, check, "duplicate removal", "alpha\nalpha\nbeta\ngamma\ndelta\n# Next\nend\n", newline, "alpha", "delta", unique, "delta", false);
+            LineChange(window, check, "scattered duplicate removal", "alpha\nbeta\nalpha\ngamma\ndelta\n# Next\nend\n", newline, "alpha", "delta", unique, "gamma", false);
+            LineChange(window, check, "sort", "bravo\nalpha\ncharlie\ndelta\n# Next\nend\n", newline, "bravo", "delta", sort, "delta", false);
+            LineChange(window, check, "line move, passed line", moving, newline, "two", "two", down, "delta", false);
+            LineChange(window, check, "line move, moved line", moving, newline, "two", "two", down, "two", false);
+            LineChange(window, check, "line move, line below", moving, newline, "two", "two", down, "four", false);
+            LineChange(window, check, "numbered line move, passed item", numbered, newline, "one", "one", down, "delta", false);
+            LineChange(window, check, "numbered line move, child of the passed item", numbered, newline, "one", "one", down, "other", false);
+            LineChange(window, check, "numbered line move, child of the moved item", numbered, newline, "one", "one", down, "child", true);
+            LineChange(window, check, "line duplicate", moving, newline, "two", "two", copyDown, "delta", false);
+            LineChange(window, check, "numbered duplicate below", "8. one\n9. two\n10. delta\n\n# Next\nend\n", newline, "two", "two", copyDown, "delta", false);
+            LineChange(window, check, "numbered duplicate above", "8. one\n9. two\n   - delta\n   - tail\n\n# Next\nend\n", newline, "two", "two", copyUp, "delta", false);
+            LineChange(window, check, "chapter move, passed chapter", chapters, newline, null, null, moveFirst, "delta", false);
+            LineChange(window, check, "chapter move, moved chapter", chapters, newline, null, null, moveFirst, "one", false);
+            LineChange(window, check, "last chapter move, line above it", unterminated, newline, null, null, moveLast, "one", true);
+            LineChange(window, check, "last chapter move, moved chapter", unterminated, newline, null, null, moveLast, "delta", false);
+            LineChange(window, check, "chapter insert above", "# One\ndelta\n\n# Next\nend\n", newline, null, null, insert, "delta", false);
+            LineChange(window, check, "chapter insert at the end", "# Next\nend\n\n# One\ndelta", newline, null, null, append, "delta", true);
+
+            string text = "# Top\nhidden\n\n# List\n\nalpha\nalpha\nbeta\ndelta\n\n# Next\nend\n\n# Tail\nlast\n".Replace("\n", newline);
+            string name = "LineNav " + (newline == "\n" ? "LF " : "CRLF ") + "duplicate removal between folded headings";
+            window.SetText(text);
+            PumpWait(300);
+            bool ready = Fold(window, "# Top", "# Next", "# Tail");
+            SelectLines(window, "alpha", "delta");
+            window.RemoveDuplicateLines();
+            PumpWait(30);
+            string changed = window.ProbeSource.Document.Text;
+            check(name + " keeps the folds", ready && changed == text.Replace("alpha" + newline + "alpha", "alpha") && window.ProbeFoldedHeadings == "Top Next Tail", window.ProbeFoldedHeadings);
+            string undone = JumpedBack(window, "delta", false, window.ProbeUndo);
+            check(name + " undo", undone.Length == 0 && window.ProbeSource.Document.Text == text && window.ProbeFoldedHeadings == "Top Next Tail", undone + " " + window.ProbeFoldedHeadings);
+            string redone = JumpedBack(window, "delta", false, window.ProbeRedo);
+            check(name + " redo", redone.Length == 0 && window.ProbeSource.Document.Text == changed && window.ProbeFoldedHeadings == "Top Next Tail", redone + " " + window.ProbeFoldedHeadings);
+        }
+    }
+    static void LineChange(MainWindow window, Action<string, bool, string> check, string name, string text, string newline, string from, string to,
+        Action change, string mark, bool atEnd) {
+        name = "LineNav " + (newline == "\n" ? "LF " : "CRLF ") + name;
+        text = text.Replace("\n", newline);
+        window.SetText(text);
+        window.ProbeSource.Select(0, 0);
+        PumpWait(300);
+        if (from == null) {
+            change();
+            PumpWait(30);
+        } else {
+            string done = JumpedBack(window, mark, atEnd, delegate { SelectLines(window, from, to); change(); });
+            check(name + " returns to the line", done.Length == 0, done);
+        }
+        string changed = window.ProbeSource.Document.Text;
+        string undone = JumpedBack(window, mark, atEnd, window.ProbeUndo);
+        check(name + " undo returns to the line", changed != text && undone.Length == 0 && window.ProbeSource.Document.Text == text,
+            undone + " changed=" + changed.Replace("\r", "\\r").Replace("\n", "\\n"));
+        string redone = JumpedBack(window, mark, atEnd, window.ProbeRedo);
+        check(name + " redo returns to the line", redone.Length == 0 && window.ProbeSource.Document.Text == changed, redone);
+        string both = JumpedBack(window, mark, atEnd, delegate { window.ProbeUndo(); window.ProbeRedo(); });
+        check(name + " undo and redo return to the line", both.Length == 0 && window.ProbeSource.Document.Text == changed, both);
+    }
+    static void SelectLines(MainWindow window, string from, string to) {
+        string text = window.ProbeSource.Document.Text;
+        int start = text.IndexOf(from, StringComparison.Ordinal) + 1;
+        window.ProbeSource.Select(start, from == to ? 0 : text.IndexOf(to, StringComparison.Ordinal) + to.Length - start);
+        Pump();
+    }
+    static int MarkOffset(MainWindow window, string mark, bool atEnd) {
+        return window.ProbeSource.Document.Text.LastIndexOf(mark, StringComparison.Ordinal) + (atEnd ? mark.Length : 0);
+    }
+    static string JumpedBack(MainWindow window, string mark, bool atEnd, Action change) {
+        window.ProbeSource.Select(MarkOffset(window, mark, atEnd), 0);
+        Pump();
+        window.JumpLiveAnchor(window.ProbeSource.Document.Text.IndexOf("# Next", StringComparison.Ordinal));
+        Pump();
+        change();
+        PumpWait(30);
+        bool back = window.NavigateBack();
+        Pump();
+        int expected = MarkOffset(window, mark, atEnd), caret = window.ProbeSource.CaretIndex;
+        return back && caret == expected ? "" : "back=" + back + " caret=" + caret + " expected=" + expected;
+    }
+
     static void VerifyNavHistoryLive(MainWindow window, Action<string, bool, string> check) {
         var sb = new StringBuilder();
         for (int i = 1; i <= 40; i++) sb.Append("# Heading ").Append(i).Append("\nBody ").Append(i).Append('\n');
@@ -691,7 +951,7 @@ internal static class V290Probe {
         }
     }
 
-    static void SaveVisualPng(FrameworkElement element, string path) {
+    internal static void SaveVisualPng(FrameworkElement element, string path) {
         element.UpdateLayout();
         Pump();
         int w = Math.Max(1, (int)Math.Ceiling(element.ActualWidth));

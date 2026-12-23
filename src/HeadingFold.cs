@@ -245,7 +245,20 @@ internal static partial class MarkdownLivePreview {
             ClearHeadingSections(); View.Redraw();
         }
         internal void ReapplyHeadingFolds() {
-            ClearHeadingSections(); View.Redraw(); RefreshHeadingPreferences();
+            ClearHeadingSections(); View.Redraw(); RestoreHeadings(true);
+        }
+        internal Action CaptureFoldedView(int changedLine) {
+            if (!HeadingFold.HasAny(Document) && (detailsSections == null || detailsSections.Count == 0)) return null;
+            int fixedLine = Math.Min(View.GetDocumentLineByVisualTop(View.VerticalOffset).LineNumber, changedLine - 1);
+            double inside = View.VerticalOffset - (fixedLine < 1 ? 0 : View.GetVisualTopByDocumentLine(fixedLine));
+            return delegate {
+                if (disposed) return;
+                double target = inside + (fixedLine < 1 ? 0 : View.GetVisualTopByDocumentLine(fixedLine));
+                if (Math.Abs(target - View.VerticalOffset) <= 0.5) return;
+                scrolling = true;
+                try { Editor.ScrollToVerticalOffset(target); }
+                finally { scrolling = false; }
+            };
         }
         static int HeadingContentEnd(VisualLine line) {
             int column = line.GetVisualColumn(line.FirstDocumentLine.Length);
@@ -393,8 +406,10 @@ internal static partial class MarkdownLivePreview {
             CancelHeadingRefresh();
             RefreshHeadingPreferences();
         }
-        internal void RefreshHeadingPreferences() {
+        internal void RefreshHeadingPreferences() { RestoreHeadings(false); }
+        void RestoreHeadings(bool now) {
             if (!HeadingFold.HasAny(Document) || Editor.ImeBusy || headingRefresh != null || headingVersion == Document.Version) return;
+            int slice = now ? int.MaxValue : BlockWarmSlice, limit = now ? int.MaxValue : KeystrokeBlockScanLimit;
             var version = Document.Version;
             List<DocumentLine> hosts = null;
             DocumentLine host = null, next = null, end = null;
@@ -404,13 +419,13 @@ internal static partial class MarkdownLivePreview {
                 headingRefresh = null;
                 if (disposed || Document.Version != version || Editor.Document != Document || Editor.ImeBusy || headingRefresh != null) return;
                 if (hosts == null) hosts = HeadingFold.OrderedHosts(Document);
-                for (int budget = 0; budget < KeystrokeBlockScanLimit; budget++) {
+                for (int budget = 0; budget < limit; budget++) {
                     if (host == null) {
                         if (index == hosts.Count) { headingValidate = false; headingVersion = version; return; }
                         DocumentLine candidate = hosts[index];
                         if (!HeadingFold.IsCollapsed(Document, candidate) || IsUserCollapsedLine(candidate) ||
                             !headingValidate && HeadingFoldBelow(candidate) != null) { index++; continue; }
-                        if (!blocks.TryEnsure((candidate.NextLine ?? candidate).LineNumber, BlockWarmSlice)) break;
+                        if (!blocks.TryEnsure((candidate.NextLine ?? candidate).LineNumber, slice)) break;
                         index++;
                         level = HeadingLevelAt(candidate);
                         if (level == 0) {
@@ -423,7 +438,7 @@ internal static partial class MarkdownLivePreview {
                         end = null;
                     }
                     if (next != null) {
-                        if (!blocks.TryEnsure((next.NextLine ?? next).LineNumber, BlockWarmSlice)) break;
+                        if (!blocks.TryEnsure((next.NextLine ?? next).LineNumber, slice)) break;
                         int boundary = HeadingLevelAt(next);
                         if (boundary == 0 || boundary > level) { end = next; next = next.NextLine; continue; }
                     }
@@ -439,7 +454,8 @@ internal static partial class MarkdownLivePreview {
                 }
                 headingRefresh = View.Dispatcher.BeginInvoke(DispatcherPriority.Background, step);
             };
-            headingRefresh = View.Dispatcher.BeginInvoke(DispatcherPriority.Background, step);
+            if (now) step();
+            else headingRefresh = View.Dispatcher.BeginInvoke(DispatcherPriority.Background, step);
         }
     }
 }
