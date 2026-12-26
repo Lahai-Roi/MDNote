@@ -280,6 +280,7 @@ public partial class MainWindow {
         return true;
     }
     internal void PageReadingView(int direction){
+        ViewHold.End(source);
         double line=ReadingLineHeight();
         double step=ReadingPageStep(source.ViewportHeight,line);
         double max=Math.Max(0,source.ExtentHeight-source.ViewportHeight);
@@ -604,22 +605,18 @@ public partial class MainWindow {
     }
     bool AdjustReadingAnchorNow(ReadingAnchor anchor){
         if(anchor==null||source==null||source.Document==null||source.Document.LineCount==0)return false;
+        ViewHold.End(source);
         UpdateLayout();
         var view=source.TextArea.TextView;
         if(view==null)return false;
-        double top;
+        double target;
         try{
             view.EnsureVisualLines();
-            var targetDocument=source.Document;
-            int offset=Math.Max(0,Math.Min(anchor.Offset,targetDocument.TextLength));
-            top=view.GetVisualPosition(new ICSharpCode.AvalonEdit.TextViewPosition(targetDocument.GetLocation(offset)),ICSharpCode.AvalonEdit.Rendering.VisualYPosition.LineTop).Y+source.Padding.Top;
+            target=ReadingAnchorTarget(anchor,false);
         }catch(InvalidOperationException){return false;}
         catch(ICSharpCode.AvalonEdit.Rendering.VisualLinesInvalidException){return false;}
-        double target=top-anchor.Top;
-        if(target<24){double inset=(top+24-anchor.Top)/2;target=inset<0?0:inset;}
-        target=Math.Max(0,target);
         bool scrolled=Math.Abs(target-source.VerticalOffset)>0.5;
-        if(scrolled)source.ScrollToVerticalOffset(target);
+        if(scrolled)ScrollToReadingAnchor(target);
         if(!editing){var focus=FocusSurface.Of(source);if(focus!=null)focus.KeepViewAfterBulkEdit();}
         return scrolled;
     }

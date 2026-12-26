@@ -129,13 +129,19 @@ void ApplyTableToolsVisibility(){
     try{
         FrameworkElement surface=source;
         double top=surface.TranslatePoint(new Point(),root).Y,scroll=source.VerticalOffset;
+        bool caretShown=RowShown(source.GetRectFromCharacterIndex(source.CaretIndex));
         tableToolsHost.Visibility=wanted;
         if(tableAlignDivider!=null)tableAlignDivider.Visibility=wanted;
         for(int i=6;i<tableActions.Count;i++)tableActions[i].Visibility=wanted;
         if(shown)UpdateTableDividerFit();
         UpdateLayout();
         double delta=surface.TranslatePoint(new Point(),root).Y-top;
-        if(Math.Abs(delta)>.5)source.ScrollToVerticalOffset(Math.Max(0,scroll+delta));
+        if(Math.Abs(delta)>.5){
+            double target=Math.Max(0,scroll+delta);
+            Rect row=delta>0&&caretShown?source.GetRectFromCharacterIndex(source.CaretIndex):Rect.Empty;
+            if(!row.IsEmpty)target=Math.Min(target,Math.Max(0,source.VerticalOffset+row.Top-source.TextArea.TextView.TranslatePoint(new Point(),source).Y));
+            ViewHold.ScrollVertical(source,target);ViewHold.Rebase(source);
+        }
         // Scrolling alone does not reposition the native caret or IME composition window after the editor moves.
         if(source!=null)source.TextArea.Caret.Show();
     }finally{tableToolsChanging=false;}

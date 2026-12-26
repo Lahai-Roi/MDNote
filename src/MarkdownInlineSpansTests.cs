@@ -35,6 +35,9 @@ internal static class MarkdownInlineSpansTests {
             RunLargeFootnoteIndexCase(failures, ref cases);
             RunCodeFusionCases(failures, ref cases);
             RunEdgeBlankAndPlannerCases(failures, ref cases);
+            RunRegressionFixCases(failures, ref cases);
+            RunEscapeEditCases(failures, ref cases);
+            RunCodeAndEscapeSeams(failures, ref cases);
         } catch (Exception ex) {
             exit = 2;
             failures.Add("EXCEPTION " + ex.GetType().Name + ": " + ex.Message);
@@ -82,7 +85,9 @@ internal static class MarkdownInlineSpansTests {
         string closing, opening;
         bool split = MarkdownInlineSpans.Split(spans, text, caret, out left, out right, out closing, out opening);
         if (!split) { Check(failures, ref cases, name, false, "no split"); return; }
-        string leftSpace = text.Substring(left, caret - left);
+        int spaceStart = caret;
+        while (spaceStart > left && MarkdownLivePreview.IsInlineFlankingWhitespace(text[spaceStart - 1])) spaceStart--;
+        string leftSpace = text.Substring(spaceStart, caret - spaceStart);
         string codeLeft, codeRight;
         int lead;
         MainWindow.SplitInlineCode(spans, text, caret, ref left, ref right, ref closing, ref opening, out codeLeft, out codeRight, out lead);
@@ -269,8 +274,9 @@ internal static class MarkdownInlineSpansTests {
             !MarkdownInlineSpans.UnderscoreIntraword("(_ab_)", 4, 1, false), null);
         Check(failures, ref cases, "rev280 backslash before bold closer does not emit escaped strong tag",
             MarkdownInlineSpans.PlanDelimiterEdit(Build("**C:\\Temp**"), "**C:\\Temp**", 9, 9, "\\", false) == null, null);
+        CommandResult rev280bs = MarkdownInlineSpans.PlanDelimiterEdit(Build("**C:\\a**"), "**C:\\a**", 5, 6, "", false);
         Check(failures, ref cases, "rev280 backspace leaving backslash before bold closer does not emit strong tag",
-            MarkdownInlineSpans.PlanDelimiterEdit(Build("**C:\\a**"), "**C:\\a**", 5, 6, "", false) == null, null);
+            rev280bs != null && Apply("**C:\\a**", rev280bs) == "**C:\\\\**", rev280bs == null ? "null" : Apply("**C:\\a**", rev280bs));
         Check(failures, ref cases, "rev280 delete exposing backslash before bold opener does not emit strong tag",
             MarkdownInlineSpans.PlanDelimiterEdit(Build("C:\\old **folder**"), "C:\\old **folder**", 3, 7, "", false) == null, null);
         Check(failures, ref cases, "rev280 escaped nested closer does not partially rewrite outer star run",
@@ -411,6 +417,16 @@ internal static class MarkdownInlineSpansTests {
         StepTextCase(failures, ref cases, "b2 enter at nested code visual end leaves every pair", "**`` a`b ``**", 8, 13);
         PasteCase(failures, ref cases, "b2 paste newline at padded code visual start", "`` a`b ``", 3, 3, new string[] { "", "x" }, "\n`` xa`b ``");
         PasteCase(failures, ref cases, "b2 paste newline at padded code visual end", "`` a`b ``", 6, 6, new string[] { "x", "" }, "`` a`bx ``\n");
+        foreach (string marker in new[] { "**", "*", "~~", "==" })
+            EnterCase(failures, ref cases, "enter after a backslash closes " + marker, marker + "C:\\temp" + marker, marker.Length + 3,
+                marker + "C:\\\\" + marker, marker + "temp" + marker);
+        EnterCase(failures, ref cases, "enter after an escaped backslash adds nothing", "**C:\\\\temp**", 6, "**C:\\\\**", "**temp**");
+        EnterCase(failures, ref cases, "enter after punctuation closes", "**a:b**", 4, "**a:**", "**b**");
+        PasteCase(failures, ref cases, "paste of a last line ending in a backslash keeps the closer", "**a**", 3, 3, new string[] { "x", "y\\" }, "**ax**\n**y\\\\**");
+        PasteCase(failures, ref cases, "paste of a line break after a backslash closes the first line", "**C:\\temp**", 5, 5, new string[] { "", "x" }, "**C:\\\\**\n**xtemp**");
+        PasteCase(failures, ref cases, "paste of a line ending in a star keeps it inside bold", "**ab**", 3, 3, new string[] { "5*", "c" }, "**a5\\***\n**cb**");
+        PasteCase(failures, ref cases, "paste of a line ending in italic keeps its markers", "**ab**", 3, 3, new string[] { "*i*", "c" }, "**a*i***\n**cb**");
+        PasteCase(failures, ref cases, "paste of a line starting with a tilde opens no fence", "~~ab~~", 3, 3, new string[] { "x", "~y" }, "~~ax~~\n~~\\~yb~~");
         PasteCase(failures, ref cases, "paste ending in a space keeps the space outside a kept closer", "**a**", 3, 3, new string[] { "x", "y " }, "**ax**\n**y** ");
         PasteCase(failures, ref cases, "paste starting with a space keeps the space outside a kept opener", "**a**", 2, 2, new string[] { " x", "y" }, " **x**\n**ya**");
         PasteCase(failures, ref cases, "paste ending in a space before more bold text keeps the space", "**a b**", 3, 3, new string[] { "x", "y " }, "**ax**\n**y  b**");
@@ -464,6 +480,259 @@ internal static class MarkdownInlineSpansTests {
             MarkdownInlineSpans.RepairPlannedDelimiters(new List<MarkdownInlineSpans.Span>(), mixed, false, -1, -1) == null, null);
     }
 
+    static void RunRegressionFixCases(List<string> failures, ref int cases) {
+        string strike = "~~ab~~";
+        CommandResult strikePlan = MarkdownInlineSpans.PlanDelimiterEdit(Build(strike), strike, 6, 6, "~", false);
+        string strikeGot = strikePlan == null ? null : Apply(strike, strikePlan);
+        Check(failures, ref cases, "N2 double tilde repairs to del on literal join",
+            strikeGot == "<del>ab</del>~", strikePlan == null ? "null plan" : Describe(strikeGot));
+        string highlight = "==ab==";
+        CommandResult highlightPlan = MarkdownInlineSpans.PlanDelimiterEdit(Build(highlight), highlight, 6, 6, "=", false);
+        string highlightGot = highlightPlan == null ? null : Apply(highlight, highlightPlan);
+        Check(failures, ref cases, "N2 double equals repairs to mark on literal join",
+            highlightGot == "<mark>ab</mark>=", highlightPlan == null ? "null plan" : Describe(highlightGot));
+        var singleDelims = new List<MarkdownInlineSpans.Span> {
+            Pair(0, 1, 3, 1, "~", "~ab~"), Pair(0, 1, 3, 1, "=", "=ab=")
+        };
+        Check(failures, ref cases, "N2 single tilde and equals are not delimiters",
+            MarkdownInlineSpans.ProjectDelimiters(singleDelims, delegate(int at, int length) { return at; }).Count == 0, null);
+        PasteCase(failures, ref cases, "N75 tiled nested italic inside bold is kept", "**ab**", 3, 3, new string[] { "x", "*italic*", "y" }, "**ax**\n***italic***\n**yb**");
+        PasteCase(failures, ref cases, "N75 untiled single star inside bold is escaped", "**ab**", 3, 3, new string[] { "x", "*a", "y" }, "**ax**\n**\\*a**\n**yb**");
+        PasteCase(failures, ref cases, "N76 first line opener collision escapes tilde", "~~hello~~", 2, 4, new string[] { "~foo", "bar" }, "~~\\~foo~~\n~~barllo~~");
+        PasteCase(failures, ref cases, "N76 last line closer collision escapes star", "**ab**", 4, 4, new string[] { "c", "5*" }, "**abc**\n**5\\***");
+        PasteCase(failures, ref cases, "N51 empty last line escapes leading tilde run", "~~a~ b~~", 3, 3, new string[] { "x", "" }, "~~ax~~\n~~\\~ b~~", 2);
+        PasteCase(failures, ref cases, "empty last line escapes tilde after shifted space", "~~a ~b~~", 3, 3, new[] { "x", "" }, "~~ax~~\n ~~\\~b~~");
+        PasteCase(failures, ref cases, "blank last line escapes star after shifted space", "**a * b**", 3, 3, new[] { "x", "   " }, "**ax**\n    **\\* b**");
+        PasteCase(failures, ref cases, "empty last line escapes star after shifted space", "**a * b**", 3, 3, new[] { "x", "" }, "**ax**\n **\\* b**");
+        PasteCase(failures, ref cases, "empty first line escapes tilde before closer", "~~a~b~~", 4, 4, new[] { "", "x" }, "~~a\\~~~\n~~xb~~");
+        PasteCase(failures, ref cases, "empty first line escapes tilde before shifted closer", "~~a~ b~~", 5, 5, new[] { "", "x" }, "~~a\\~~~ \n~~xb~~");
+        PasteCase(failures, ref cases, "empty first line escapes equals before closer", "==a=b==", 4, 4, new[] { "", "x" }, "==a\\===\n==xb==");
+        PasteCase(failures, ref cases, "N79 paste caret before escaped star", "**2 * 3**", 4, 4, new[] { "x", "" }, "**2 x**\n**\\* 3**", 2);
+        CodePasteCase(failures, ref cases, "N78 dropped code span lets bold move leading space out", "**foo `ab`**", 7, 7, new string[] { "", "x" }, "**foo** \n**`xab`**");
+        CodePasteCase(failures, ref cases, "N78 dropped code span lets bold move trailing space out", "**`ab` bar**", 5, 5, new string[] { "x", "" }, "**`abx`**\n **bar**");
+        CodePasteCase(failures, ref cases, "N78 guard path before shifted closer", @"**C:\ `ab`**", 7, 7, new[] { "", "x" }, "**C:\\\\** \n**`xab`**");
+        CodePasteCase(failures, ref cases, "N78 guard slash before shifted closer", @"**foo\ `ab`**", 8, 8, new[] { "", "x" }, "**foo\\\\** \n**`xab`**");
+        CodePasteCase(failures, ref cases, "N78 star before shifted closer", "**foo * `ab`**", 9, 9, new[] { "", "x" }, "**foo \\*** \n**`xab`**");
+        CodePasteCase(failures, ref cases, "N78 star after shifted opener", "**`ab` * bar**", 5, 5, new[] { "x", "" }, "**`abx`**\n **\\* bar**");
+        CodePasteCase(failures, ref cases, "N78 star before closer", "**foo*`ab`**", 7, 7, new[] { "", "x" }, "**foo\\***\n**`xab`**");
+        CodePasteCase(failures, ref cases, "N78 escaped slash before closer", @"**foo\\`ab`**", 8, 8, new[] { "", "x" }, "**foo\\\\**\n**`xab`**");
+        CodePasteCase(failures, ref cases, "N78 star after opener", "**`ab`*bar**", 5, 5, new[] { "x", "" }, "**`abx`**\n**\\*bar**", 2);
+        CodePasteCase(failures, ref cases, "N78 projected slash before closer", @"**foo\`ab`**", 7, 7, new[] { "", "x" },
+            "**foo\\\\**\n**`xab`**", spans: Build("**fooX`ab`**"));
+        EnterCase(failures, ref cases, "N79 bold split after 3 escapes stray star on opening line", "**3 * 4**", 3, "**3**", "**\\* 4**");
+        EnterCase(failures, ref cases, "N79 strike split after a escapes stray tilde on opening line", "~~a ~ b~~", 3, "~~a~~", "~~\\~ b~~");
+        EnterCase(failures, ref cases, "N79 bold split before 4 escapes stray star on closing line", "**3 * 4**", 6, "**3 \\*** ", "**4**");
+        EnterCase(failures, ref cases, "N79 strike split before b escapes stray tilde on closing line", "~~a ~ b~~", 6, "~~a \\~~~ ", "~~b~~");
+        EnterCase(failures, ref cases, "split escapes only the unescaped tilde next to the closer", @"~~a\~~b~~", 6, @"~~a\~\~~~", "~~b~~");
+        string caretLine = "**2 * 3**";
+        int splitStart, splitEnd, openingSuffixLen;
+        string splitClosing, splitOpening;
+        bool split = MarkdownInlineSpans.Split(Build(caretLine), caretLine, 4, out splitStart, out splitEnd,
+            out splitClosing, out splitOpening, out openingSuffixLen);
+        Check(failures, ref cases, "N79 split caret before escaped star", split && splitOpening == @"**\*" && openingSuffixLen == 2,
+            "opening " + Describe(splitOpening) + " suffix " + openingSuffixLen.ToString(CultureInfo.InvariantCulture));
+        OutsideCodeCase(failures, ref cases, "N85 breakOutsideCode closeIn pads surviving opener", "``a`b``", 4, 7, "X", "`` a` ``X", 9);
+        OutsideCodeCase(failures, ref cases, "N85 breakOutsideCode openIn pads surviving closer", "``a`b``", 0, 3, "X", "X`` `b ``", 1);
+        OutsideCodeCase(failures, ref cases, "N85 breakOutsideCode closeIn preserves far-end leading space", "`` a`b``", 5, 8, "X", "``  a` ``X", 10);
+        OutsideCodeCase(failures, ref cases, "N85 breakOutsideCode openIn preserves far-end trailing space", "``a`b ``", 0, 3, "X", "X`` `b  ``", 1);
+        SelectCase(failures, ref cases, "N94 nested opener whitespace moves outer past exposed space", "~~x *y a* z~~", 2, 6, " ", "  ~~*a* z~~", 1);
+        CloserGuardCase(failures, ref cases, "N77 bold closer", @"**C:\temp**", 5, 9, "", @"**C:\\**", 6, MarkdownInlineSpans.SpanKind.Emphasis);
+        CloserGuardCase(failures, ref cases, "N77 bold closer moved across whitespace", @"**C:\ temp**", 6, 10, "", @"**C:\\** ", 6, MarkdownInlineSpans.SpanKind.Emphasis);
+        CloserGuardCase(failures, ref cases, "N77 link closer", @"[C:\temp](url)", 4, 8, "", @"[C:\\](url)", 5, MarkdownInlineSpans.SpanKind.Link);
+        CloserGuardCase(failures, ref cases, "N77 even backslash run", @"**C:\\temp**", 6, 10, "", @"**C:\\**", 6, MarkdownInlineSpans.SpanKind.Emphasis);
+        CloserGuardCase(failures, ref cases, "N77 code keeps literal backslash", @"`C:\temp`", 4, 8, "", @"`C:\`", 4, MarkdownInlineSpans.SpanKind.Code);
+        CloserGuardCase(failures, ref cases, "N77 partially cut bold closer", @"**C:\temp**", 5, 10, "", @"**C:\\**", 6, MarkdownInlineSpans.SpanKind.Emphasis);
+        CloserGuardCase(failures, ref cases, "N77 fully cut bold closer", @"**C:\temp**", 5, 11, "", @"**C:\\**", 6, MarkdownInlineSpans.SpanKind.Emphasis);
+        CloserGuardCase(failures, ref cases, "N77 replacement ends in a backslash", "**temp**", 2, 6, @"C:\", @"**C:\\**", 6, MarkdownInlineSpans.SpanKind.Emphasis);
+        CloserGuardCase(failures, ref cases, "N77 table keeps escaped pipe", @"| **a\| C:\temp** |", 11, 15, "", @"| **a\| C:\\** |", 12, MarkdownInlineSpans.SpanKind.Emphasis, table: true);
+        CloserGuardCase(failures, ref cases, "N77 caret delete keeps bold closer", @"**C:\p**", 5, 6, "", @"**C:\\**", 6, MarkdownInlineSpans.SpanKind.Emphasis, direct: true);
+        CloserGuardCase(failures, ref cases, "N77 caret delete moves whitespace before guarding", @"**C:\ p**", 6, 7, "", @"**C:\\** ", 6, MarkdownInlineSpans.SpanKind.Emphasis, direct: true);
+        CloserGuardCase(failures, ref cases, "N77 caret delete keeps link closer", @"[C:\p](url)", 4, 5, "", @"[C:\\](url)", 5, MarkdownInlineSpans.SpanKind.Link, direct: true);
+        JoinCase(failures, ref cases, "N77 physical line trailing slash is not a joined escape", @"C:\Temp\", "(memo)", 8, 9, "", @"C:\Temp\memo)", 8);
+        CloserGuardCase(failures, ref cases, "N77 underline closer", @"<u>C:\temp</u>", 6, 10, "", @"<u>C:\\</u>", 7, MarkdownInlineSpans.SpanKind.Tag);
+        CloserGuardCase(failures, ref cases, "N77 restored underline closer", @"<u>C:\temp</u>", 6, 12, "", @"<u>C:\\</u>", 7, MarkdownInlineSpans.SpanKind.Tag);
+        CloserGuardCase(failures, ref cases, "N77 ins caret closer", @"<ins>C:\temp</ins>", 8, 12, "", @"<ins>C:\\</ins>", 9, MarkdownInlineSpans.SpanKind.Tag, direct: true);
+        CloserGuardCase(failures, ref cases, "N77 span closer", "<span style=\"color:red\">C:\\temp</span>", 27, 31, "", "<span style=\"color:red\">C:\\\\</span>", 28, MarkdownInlineSpans.SpanKind.Tag);
+        CloserGuardCase(failures, ref cases, "N77 literal code tag", @"<code>C:\temp</code>", 9, 13, "", @"<code>C:\</code>", 9, MarkdownInlineSpans.SpanKind.Tag);
+        MovedMarkerCase(failures, ref cases, @"**C:\ p**", 5, 6, 7, 9, 5, 8, @"**C:\\** ", 9);
+        MovedMarkerCase(failures, ref cases, @"**C:\ p**", 5, 6, 7, 9, 5, 7, @"**C:\\** ", 8);
+        MovedMarkerCase(failures, ref cases, "**3 * 4**", 5, 6, 7, 9, 5, 8, "<strong>3 *</strong> ", 21);
+        MovedMarkerCase(failures, ref cases, "~~a ~ b~~", 0, 2, 3, 4, 3, 3, " <del>~ b</del>", 6);
+        MovedMarkerCase(failures, ref cases, "**temp * 4**", 0, 2, 6, 7, 3, 1, " <strong>* 4</strong>", 1);
+        foreach (bool direct in new[] { false, true }) {
+            string mode = direct ? " caret delete" : " rebalance";
+            CloserGuardCase(failures, ref cases, "N77 removes escaped backslash" + mode, @"**C:\\**", 4, 6, "", "**C:**", 4, MarkdownInlineSpans.SpanKind.Emphasis, direct: direct);
+            CloserGuardCase(failures, ref cases, "N77 removes escaped star" + mode, @"**5\***", 3, 5, "", "**5**", 3, MarkdownInlineSpans.SpanKind.Emphasis, direct: direct);
+            CloserGuardCase(failures, ref cases, "N77 removes escaped backslash in link" + mode, @"[C:\\](url)", 3, 5, "", "[C:](url)", 3, MarkdownInlineSpans.SpanKind.Link, direct: direct);
+            CloserGuardCase(failures, ref cases, "N77 removes escaped tilde" + mode, @"~~a\~~~", 3, 5, "", "~~a~~", 3, MarkdownInlineSpans.SpanKind.Emphasis, direct: direct);
+        }
+        string path = @"**C:\temp**";
+        int caret = 9;
+        foreach (string expected in new[] { @"**C:\tem**", @"**C:\te**", @"**C:\t**", @"**C:\\**", "**C:**", "**C**", "" }) {
+            int from = path == @"**C:\\**" ? caret - 2 : caret - 1;
+            path = MarkdownInlineSpans.Rebalance(Build(path), path, from, caret, "", out caret);
+            Check(failures, ref cases, "N77 path backspace leaves " + Describe(expected),
+                path == expected && caret == (expected.Length == 0 ? 0 : expected.Length - 2), "got " + Describe(path) + " caret " + caret);
+        }
+        CloserGuardCase(failures, ref cases, "N77 code does not widen punctuation deletion", @"`a\*`", 3, 4, "", @"`a\`", 3, MarkdownInlineSpans.SpanKind.Code);
+        CloserGuardCase(failures, ref cases, "N77 table deletes escaped pipe without removing cell boundaries", @"| **a\|** |", 5, 7,
+            "", "| **a** |", 5, MarkdownInlineSpans.SpanKind.Emphasis, table: true);
+    }
+
+    static void RunCodeAndEscapeSeams(List<string> failures, ref int cases) {
+        SelectCase(failures, ref cases, "code cut ends in literal tick", "``run `ls` now``", 10, 14, "", "`` run `ls` ``", 11);
+        SelectCase(failures, ref cases, "code cut keeps valid padding", "`` `a` b ``", 3, 7, "", "`` b ``", 3);
+        SelectCase(failures, ref cases, "restored code close needs padding", "``a`b`` foo", 4, 11, "", "`` a` ``", 5);
+        SelectCase(failures, ref cases, "restored code open needs padding", "x ``a`b``", 0, 5, "", "`` `b ``", 0);
+        const string siblings = "``a`b`` *``c`d``*";
+        int caret;
+        string repaired = MarkdownInlineSpans.Rebalance(Build(siblings), siblings, 4, 12, "", out caret);
+        var parsed = Build(repaired);
+        Check(failures, ref cases, "crossing sibling code spans keep both fences and italic",
+            repaired == "`` a` ``*`` `d ``*" && caret == 5 && parsed.FindAll(s => s.Kind == MarkdownInlineSpans.SpanKind.Code).Count == 2 &&
+            parsed.Exists(s => s.Kind == MarkdownInlineSpans.SpanKind.Emphasis && s.OpenStart == 8 && s.CloseStart == 17),
+            "got " + Describe(repaired) + " caret " + caret);
+        SelectCase(failures, ref cases, "typing a tick over selected code", "`ab`", 1, 2, "`", "`` `b ``", 4);
+        SelectCase(failures, ref cases, "tick inside restored closer", "`foo` bar", 2, 7, "`", "`` f` ``ar", 5);
+        SelectCase(failures, ref cases, "tick inside restored opener", "a`foo`", 1, 3, "`", "a`` `oo ``", 5);
+        SelectCase(failures, ref cases, "only tick before restored closer", "`ab`cd", 1, 5, "`", "`` ` ``d", 4);
+        SelectCase(failures, ref cases, "only tick after restored opener", "a`ab`d", 1, 4, "`", "a`` ` ``d", 5);
+        SelectCase(failures, ref cases, "tick replaces only the closing fence", "`a`", 2, 3, "`", "`` a` ``", 5);
+        SelectCase(failures, ref cases, "tick before restored padded closer", "`` a` ``x", 4, 9, "`", "`` a` ``", 5);
+        SelectCase(failures, ref cases, "typing across a restored code opener", "x ``a`b``", 0, 5, "y", "y`` `b ``", 1);
+        CommandResult typed = MarkdownInlineSpans.PlanDelimiterEdit(Build("`ab`"), "`ab`", 1, 2, "`", false);
+        Check(failures, ref cases, "delimiter plan retains a replacement tick", typed != null && typed.SelectionStart == 4 &&
+            Apply("`ab`", typed) == "`` `b ``", typed == null ? "no plan" : Describe(Apply("`ab`", typed)));
+        Check(failures, ref cases, "zero-width typing does not rewrite code fences",
+            MarkdownInlineSpans.PlanDelimiterEdit(Build("`ab`"), "`ab`", 1, 1, "`", false) == null, null);
+        SelectCase(failures, ref cases, "deleting a path component keeps both slashes", @"C:\temp\file", 3, 7, "", @"C:\\\file", 4);
+        SelectCase(failures, ref cases, "empty italic closer at path seam", @"C:\x*a*\b", 3, 6, "", @"C:\\\b", 4);
+        SelectCase(failures, ref cases, "empty italic closer before escaped star", @"C:\x*a*\*c*", 3, 6, "", @"C:\\\*c*", 4);
+        SelectCase(failures, ref cases, "single-line display math keeps literal slashes", @"$$\alpha\beta$$", 3, 8, "", @"$$\\beta$$", 3);
+        SelectCase(failures, ref cases, "bold path component deletion", @"**C:\temp\file**", 5, 9, "", @"**C:\\\file**", 6);
+        SelectCase(failures, ref cases, "literal code path component deletion", @"`C:\temp\file`", 4, 8, "", @"`C:\\file`", 4);
+        DeletePlanCase(failures, ref cases, "``run `ls` ``", 10, 11, "`` run `ls` ``", 11);
+        DeletePlanCase(failures, ref cases, "``a`b``", 2, 3, "`` `b ``", 3);
+        Check(failures, ref cases, "valid double fence needs no edit",
+            MarkdownInlineSpans.PlanDelimiterEdit(Build("``a`b``"), "``a`b``", 3, 4, "", false) == null, null);
+        Check(failures, ref cases, "longer tick run does not close a shorter fence",
+            MarkdownInlineSpans.CodeFenceHolds("a```b", 2, "a```b") && !MarkdownInlineSpans.CodeFenceHolds("a``b", 2, "a``b"), null);
+        SelectCase(failures, ref cases, "replacing whole code span with backticks upgrades fence", "x `cmd` y", 2, 7, "run `ls`", "x `` run `ls` `` y", 13);
+        DeletePlanCase(failures, ref cases, @"**a\ \***", 4, 5, @"**a\\\***", 5);
+        DeletePlanCase(failures, ref cases, @"a\ \*b*", 2, 3, @"a\\\*b*", 3, true);
+        Check(failures, ref cases, "literal code slash seam needs no guard",
+            MarkdownInlineSpans.PlanDelimiterEdit(Build(@"`a\ \*b`"), @"`a\ \*b`", 3, 4, "", false) == null, null);
+        string[] markers = { "`", " ``", "</code>", "</CODE>", "</tt>**", "</samp>", "</var>", "</u>", "**`" };
+        int[] lengths = { 1, 3, 7, 7, 5, 7, 6, 0, 0 };
+        for (int i = 0; i < markers.Length; i++) {
+            int length = MarkdownInlineSpans.CodeClosePrefixLength(markers[i]);
+            Check(failures, ref cases, "opaque closer " + Describe(markers[i]), length == lengths[i], "length " + length);
+        }
+    }
+
+    static void DeletePlanCase(List<string> failures, ref int cases, string text, int start, int end, string expected, int caret, bool emptySpans = false) {
+        var spans = emptySpans ? new List<MarkdownInlineSpans.Span>() : Build(text);
+        CommandResult plan = MarkdownInlineSpans.PlanDelimiterEdit(spans, text, start, end, "", false);
+        string actual = plan == null ? null : Apply(text, plan);
+        Check(failures, ref cases, "delete plan " + Describe(text) + " at " + start,
+            plan != null && actual == expected && plan.SelectionStart == caret,
+            plan == null ? "no plan" : "got " + Describe(actual) + " caret " + plan.SelectionStart);
+    }
+
+    static void RunEscapeEditCases(List<string> failures, ref int cases) {
+        foreach (bool hidden in new[] { true, false }) {
+            var editor = new SourceEditor { Text = @"a\*b" };
+            using (var session = MarkdownLivePreview.Attach(editor, new MarkdownLivePreview.Settings { HideMarkers = hidden })) {
+                int at, length, caret;
+                string insert;
+                bool plan = session.PlanInsertRepair(2, "X", out at, out length, out insert, out caret);
+                Check(failures, ref cases, "N77 hidden=" + hidden + " insertion and snap", session.SnapInsertOffset(2) == (hidden ? 1 : 2) &&
+                    (hidden ? plan && at == 1 && length == 0 && insert == "X" && caret == 2 : !plan), "at " + at + " caret " + caret);
+                plan = session.PlanSelectionReplace(2, 3, "X", out at, out length, out insert, out caret);
+                Check(failures, ref cases, "N77 hidden=" + hidden + " selection start",
+                    hidden ? plan && at == 1 && length == 2 && insert == "X" && caret == 2 : !plan, "at " + at + " length " + length);
+                var typing = session.TryGuardedReplace(2, 0, "X", MarkdownLivePreview.EditOrigin.Typing);
+                Check(failures, ref cases, "N77 hidden=" + hidden + " typing caret", typing == MarkdownLivePreview.GuardOutcome.PassThrough &&
+                    editor.CaretOffset == (hidden ? 1 : 2), "caret " + editor.CaretOffset);
+                Check(failures, ref cases, "N77 hidden=" + hidden + " composition insertion", editor.CellClamp(2) == (hidden ? 1 : 2), null);
+                if (!hidden) continue;
+                plan = session.PlanSelectionReplace(0, 2, "X", out at, out length, out insert, out caret);
+                Check(failures, ref cases, "N77 selection end leaves pair", plan && at == 0 && length == 1 && insert == "X" && caret == 1, "length " + length);
+                plan = session.PlanSelectionReplace(1, 2, "X", out at, out length, out insert, out caret);
+                Check(failures, ref cases, "N77 escape-only selection inserts", plan && at == 1 && length == 0 && insert == "X" && caret == 2, "length " + length);
+                var back = session.TryGuardedReplace(2, 0, "", MarkdownLivePreview.EditOrigin.Backspace);
+                Check(failures, ref cases, "N77 mid-pair backspace skips marker",
+                    back == MarkdownLivePreview.GuardOutcome.PassThrough && editor.CaretOffset == 1, "caret " + editor.CaretOffset);
+                var forward = session.TryGuardedReplace(1, 0, "", MarkdownLivePreview.EditOrigin.Delete);
+                Check(failures, ref cases, "N77 forward deletes hidden pair",
+                    forward == MarkdownLivePreview.GuardOutcome.Applied && editor.Text == "ab" && editor.CaretOffset == 1, Describe(editor.Text));
+                editor.Text = @"a\*b";
+                back = session.TryGuardedReplace(3, 0, "", MarkdownLivePreview.EditOrigin.Backspace);
+                Check(failures, ref cases, "N77 backward deletes hidden pair",
+                    back == MarkdownLivePreview.GuardOutcome.Applied && editor.Text == "ab" && editor.CaretOffset == 1, Describe(editor.Text));
+                editor.Text = @"**\***";
+                forward = session.TryGuardedReplace(3, 0, "", MarkdownLivePreview.EditOrigin.Delete);
+                Check(failures, ref cases, "N77 mid-pair delete also removes empty bold",
+                    forward == MarkdownLivePreview.GuardOutcome.Applied && editor.Text == "" && editor.CaretOffset == 0, Describe(editor.Text));
+                editor.Text = @"**C:\ p**";
+                back = session.TryGuardedReplace(7, 0, "", MarkdownLivePreview.EditOrigin.Backspace);
+                Check(failures, ref cases, "N77 hidden whitespace shift guards closer",
+                    back == MarkdownLivePreview.GuardOutcome.Applied && editor.Text == @"**C:\\** " && editor.CaretOffset == 9, Describe(editor.Text));
+                editor.Text = @"`a\*b`";
+                Check(failures, ref cases, "N77 literal code does not snap", session.SnapInsertOffset(3) == 3, null);
+                editor.Text = "| a\\*b | c |\n| --- | --- |";
+                plan = session.PlanSelectionReplace(4, 5, "X", out at, out length, out insert, out caret);
+                Check(failures, ref cases, "N77 table hidden selection", plan && at == 3 && length == 2 && insert == "X" && caret == 4, "at " + at + " length " + length);
+                var cells = session.Info(editor.Document.GetLineByNumber(1)).Cells;
+                var paste = MarkdownTableCommands.PasteInCell(editor.Document, 4, 0, "X", cells, session);
+                Check(failures, ref cases, "N77 table paste before escape", paste != null && paste.SelectionStart == 4 &&
+                    Apply(editor.Text, paste) == "| aX\\*b | c |\n| --- | --- |", paste == null ? "null plan" : Describe(Apply(editor.Text, paste)));
+            }
+        }
+    }
+
+    static void MovedMarkerCase(List<string> failures, ref int cases, string text, int from, int cut, int cutEnd, int to,
+        int seam, int caret, string expected, int expectedCaret) {
+        int[] positions = new int[text.Length];
+        MarkdownInlineSpans.MapCopiedRange(positions, 0, from, 0);
+        MarkdownInlineSpans.MapCopiedRange(positions, cutEnd, to - cutEnd, from);
+        MarkdownInlineSpans.MapCopiedRange(positions, from, cut - from, from + to - cutEnd);
+        MarkdownInlineSpans.MapCopiedRange(positions, to, text.Length - to, to - (cutEnd - cut));
+        string edited = text.Substring(0, from) + text.Substring(cutEnd, to - cutEnd) + text.Substring(from, cut - from) + text.Substring(to);
+        CommandResult plan = MarkdownInlineSpans.PlanMovedMarkers(Build(text), text, edited, positions, seam, caret, false);
+        string result = Apply(text, plan);
+        Check(failures, ref cases, "N77 moved markers " + Describe(text) + " at " + caret,
+            result == expected && plan.SelectionStart == expectedCaret, "got " + Describe(result) + " caret " + plan.SelectionStart);
+    }
+
+    static void CloserGuardCase(List<string> failures, ref int cases, string name, string text,
+        int start, int end, string inserted, string expected, int expectedCaret, MarkdownInlineSpans.SpanKind kind, bool table = false, bool direct = false) {
+        var spans = MarkdownInlineSpans.Build(MarkdownLivePreview.ParseInlineText(text, table), text);
+        int caret;
+        string result;
+        if (direct) {
+            CommandResult plan = MarkdownInlineSpans.PlanDelimiterEdit(spans, text, start, end, inserted, table);
+            result = plan == null ? text.Remove(start, end - start).Insert(start, inserted) : Apply(text, plan);
+            caret = plan == null ? start + inserted.Length : plan.SelectionStart;
+        } else result = MarkdownInlineSpans.Rebalance(spans, text, start, end, inserted, out caret, table: table);
+        var parsed = MarkdownInlineSpans.Build(MarkdownLivePreview.ParseInlineText(result, table), result);
+        bool closes = parsed.Exists(span => span.Kind == kind && span.CloseStart == caret);
+        Check(failures, ref cases, name, result == expected && caret == expectedCaret && closes,
+            "got " + Describe(result) + " caret " + caret.ToString(CultureInfo.InvariantCulture) +
+            (closes ? "" : " no matching closer") + " expected " + Describe(expected) + " caret " + expectedCaret.ToString(CultureInfo.InvariantCulture));
+    }
+
+    static void OutsideCodeCase(List<string> failures, ref int cases, string name, string text,
+        int start, int end, string inserted, string expected, int expectedCaret) {
+        List<MarkdownInlineSpans.Span> spans = Build(text);
+        int caret;
+        string result = MarkdownInlineSpans.Rebalance(spans, text, start, end, inserted, out caret, breakOutsideCode: true);
+        bool ok = result == expected && caret == expectedCaret;
+        string detail = ok ? null : "got " + Describe(result) + " caret " + caret.ToString(CultureInfo.InvariantCulture) +
+            " expected " + Describe(expected) + " caret " + expectedCaret.ToString(CultureInfo.InvariantCulture);
+        Check(failures, ref cases, name, ok, detail);
+    }
+
     static void SelectContainsCase(List<string> failures, ref int cases, string name, string text,
         int start, int end, string inserted, string expectedPart) {
         List<MarkdownInlineSpans.Span> spans = Build(text);
@@ -481,27 +750,29 @@ internal static class MarkdownInlineSpansTests {
     }
 
     static void PasteCase(List<string> failures, ref int cases, string name, string source, int from, int to,
-        string[] lines, string expected) {
+        string[] lines, string expected, int expectedSuffixLen = 0) {
         List<MarkdownInlineSpans.Span> spans = Build(source);
-        int editStart, editEnd;
+        int editStart, editEnd, trailingSuffixLen;
         string before, after;
         bool trailing;
         string balanced = MarkdownInlineSpans.BalancePastedLines(spans, MarkdownInlineSpans.PasteSplitSpans(spans, from, to), source, from, to,
-            lines, null, "\n", false, out editStart, out editEnd, out before, out after, out trailing);
+            lines, null, "\n", false, out editStart, out editEnd, out before, out after, out trailing, out trailingSuffixLen);
         string got = source.Substring(0, editStart) + before + balanced + after + source.Substring(editEnd);
-        Check(failures, ref cases, name, got == expected, "got " + Describe(got) + " expected " + Describe(expected));
+        Check(failures, ref cases, name, got == expected && trailingSuffixLen == expectedSuffixLen,
+            "got " + Describe(got) + " suffix " + trailingSuffixLen + " expected " + Describe(expected) + " suffix " + expectedSuffixLen);
     }
 
     static void CodePasteCase(List<string> failures, ref int cases, string name, string source, int from, int to,
-        string[] lines, string expected) {
-        List<MarkdownInlineSpans.Span> spans = Build(source);
-        int editStart, editEnd;
+        string[] lines, string expected, int expectedSuffixLen = 0, List<MarkdownInlineSpans.Span> spans = null) {
+        if (spans == null) spans = Build(source);
+        int editStart, editEnd, trailingSuffixLen;
         string before, after;
         bool trailing;
         string balanced = MarkdownInlineSpans.BalancePastedLines(spans, MarkdownInlineSpans.PasteSplitSpans(spans, from, to), source, from, to,
-            lines, null, "\n", true, out editStart, out editEnd, out before, out after, out trailing);
+            lines, null, "\n", true, out editStart, out editEnd, out before, out after, out trailing, out trailingSuffixLen);
         string got = source.Substring(0, editStart) + before + balanced + after + source.Substring(editEnd);
-        Check(failures, ref cases, name, got == expected, "got " + Describe(got) + " expected " + Describe(expected));
+        Check(failures, ref cases, name, got == expected && trailingSuffixLen == expectedSuffixLen,
+            "got " + Describe(got) + " suffix " + trailingSuffixLen + " expected " + Describe(expected) + " suffix " + expectedSuffixLen);
     }
 
     static MarkdownInlineSpans.Span Pair(int openStart, int openLen, int closeStart, int closeLen, string marker, string text) {
@@ -568,7 +839,9 @@ internal static class MarkdownInlineSpansTests {
         bool split = MarkdownInlineSpans.Split(spans, text, settled, out editStart, out editEnd, out closing, out opening);
         string left, right;
         if (split) {
-            left = text.Substring(0, editStart) + closing + text.Substring(editStart, settled - editStart);
+            int spaceStart = settled;
+            while (spaceStart > editStart && MarkdownLivePreview.IsInlineFlankingWhitespace(text[spaceStart - 1])) spaceStart--;
+            left = text.Substring(0, editStart) + closing + text.Substring(spaceStart, settled - spaceStart);
             // The product's Enter drops what lies between the break and editEnd (the blanks after it,
             // LiveMarkdownCommands.InlineEnter), so the new line starts at the reopened marker.
             right = opening + text.Substring(editEnd);

@@ -17,35 +17,61 @@ internal sealed class SavedBaseline {
     internal static bool SourcesEqual(ITextSource a,ITextSource b){
         if(Object.ReferenceEquals(a,b))return true;
         if(a==null||b==null||a.TextLength!=b.TextLength)return false;
-        char[] bufA=new char[CompareChunkChars];
-        char[] bufB=new char[CompareChunkChars];
-        using(var readerA=a.CreateReader())using(var readerB=b.CreateReader()){
-            int offA=0,lenA=0,offB=0,lenB=0;
-            for(;;){
-                if(offA>=lenA){lenA=readerA.Read(bufA,0,bufA.Length);offA=0;}
-                if(offB>=lenB){lenB=readerB.Read(bufB,0,bufB.Length);offB=0;}
-                if(lenA==0||lenB==0)return lenA==0&&lenB==0;
-                int count=Math.Min(lenA-offA,lenB-offB);
-                for(int i=0;i<count;i++)if(bufA[offA+i]!=bufB[offB+i])return false;
-                offA+=count;offB+=count;
-            }
-        }
+        if(a is StringTextSource)return SourceMatchesString(b,a.Text);
+        if(b is StringTextSource)return SourceMatchesString(a,b.Text);
+        return EqualChunks(a,b,null);
     }
     internal static bool SourceMatchesString(ITextSource document,string value){
         if(document==null||value==null||document.TextLength!=value.Length)return false;
-        ITextSource snapshot=document is TextDocument?document.CreateSnapshot(0,document.TextLength):document;
-        for(int at=0;at<value.Length;at+=8192){
-            int count=Math.Min(8192,value.Length-at);
-            string chunk=snapshot.GetText(at,count);
-            if(String.CompareOrdinal(chunk,0,value,at,count)!=0)return false;
+        var literal=document as StringTextSource;
+        if(literal!=null)return String.Equals(literal.Text,value,StringComparison.Ordinal);
+        return EqualChunks(document,null,value);
+    }
+    [ThreadStatic] static char[] compareA,compareB;
+    [DllImport("msvcrt.dll",CallingConvention=CallingConvention.Cdecl,ExactSpelling=true)]
+    static extern int memcmp(IntPtr a,IntPtr b,UIntPtr count);
+    static ICSharpCode.AvalonEdit.Utils.Rope<char> ComparisonRope(ITextSource source){
+        if(source is TextDocument)source=source.CreateSnapshot();
+        var snapshot=source as RopeTextSource;
+        return snapshot==null?null:snapshot.GetRope();
+    }
+    static bool EqualChunks(ITextSource a,ITextSource b,string value){
+        int length=a.TextLength;if(length==0)return true;
+        var ropeA=ComparisonRope(a);var ropeB=ComparisonRope(b);
+        using(var readerA=ropeA==null?a.CreateReader():null)using(var readerB=b==null||ropeB!=null?null:b.CreateReader()){
+            char[] left=compareA??new char[CompareChunkChars];compareA=null;
+            char[] right=null;
+            if(b!=null){right=compareB??new char[CompareChunkChars];compareB=null;}
+            GCHandle pinA=default(GCHandle),pinB=default(GCHandle);
+            try{
+                pinA=GCHandle.Alloc(left,GCHandleType.Pinned);
+                pinB=GCHandle.Alloc((object)right??value,GCHandleType.Pinned);
+                IntPtr first=pinA.AddrOfPinnedObject(),second=pinB.AddrOfPinnedObject();
+                for(int offset=0;offset<length;){
+                    int count=Math.Min(length-offset,CompareChunkChars);
+                    if(ropeA!=null)ropeA.CopyTo(offset,left,0,count);
+                    else if(readerA.ReadBlock(left,0,count)!=count)return false;
+                    if(ropeB!=null)ropeB.CopyTo(offset,right,0,count);
+                    else if(readerB!=null&&readerB.ReadBlock(right,0,count)!=count)return false;
+                    IntPtr other=b==null?IntPtr.Add(second,offset*sizeof(char)):second;
+                    if(memcmp(first,other,(UIntPtr)(uint)(count*sizeof(char)))!=0)return false;
+                    offset+=count;
+                }
+                return true;
+            }finally{
+                if(pinA.IsAllocated)pinA.Free();
+                if(pinB.IsAllocated)pinB.Free();
+                int used=Math.Min(length,CompareChunkChars);
+                Array.Clear(left,0,used);compareA=left;
+                if(right!=null){Array.Clear(right,0,used);compareB=right;}
+            }
         }
-        return true;
     }
     internal bool MatchesString(string candidate){
         return SourceMatchesString(Snapshot,candidate);
     }
     internal bool MatchesDocument(ITextSource document){
-        if(document==null||Snapshot==null)return false;
+        if(document==null||Snapshot==null||document.TextLength!=Snapshot.TextLength)return false;
         WeakReference clean=CleanVersion;
         if(clean!=null){
             object target=clean.Target;
@@ -74,8 +100,9 @@ internal class SaveConflictException:IOException {
 }
 internal sealed class SaveTargetInUseException:SaveConflictException {internal SaveTargetInUseException():base(MainWindow.TranslatedText(MainWindow.SavedLanguage(),"이 파일은 다른 탭이나 창에서 이미 열려 있습니다. 그 탭이나 창에서 저장해 주세요.")) {}}
 internal static class FileVersion {
-internal static string Of(byte[] bytes){using(var hash=SHA256.Create())return Convert.ToBase64String(hash.ComputeHash(bytes));}
-internal static string Read(Stream stream){using(var hash=SHA256.Create())return Convert.ToBase64String(hash.ComputeHash(stream));}
+internal static SHA256 CreateHash(){return new SHA256Cng();}
+internal static string Of(byte[] bytes){using(var hash=CreateHash())return Convert.ToBase64String(hash.ComputeHash(bytes));}
+internal static string Read(Stream stream){using(var hash=CreateHash())return Convert.ToBase64String(hash.ComputeHash(stream));}
 internal static string Read(string path){if(!File.Exists(path))return "missing";try{using(var stream=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete))return Read(stream);}catch(FileNotFoundException){return "missing";}catch(DirectoryNotFoundException){return "missing";}}
 }
 internal static class DiskFile {
@@ -251,7 +278,7 @@ internal static class DiskFile {
         return StampFromHandle(name,stream.SafeFileHandle,FileVersion.Read(stream),resolvedPath);
     }
     static DiskStamp VerifyVersion(string path,string name,DiskStamp expected,bool compareIdentity){
-        using(var stream=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read)){
+        using(var stream=OpenSibling(path,FileMode.Open,FileAccess.Read,FileShare.Read)){
             var stamp=ReadVersionStamp(stream,name,path);
             if(compareIdentity&&(expected.Target==null||!expected.Target.SameIdentity(stamp.Target))||stamp.Fingerprint!=expected.Fingerprint)throw new SaveConflictException();
             return stamp;
@@ -268,17 +295,17 @@ internal static class DiskFile {
             string backup=displaced;
             try{
                 string conflict=Path.ChangeExtension(displaced,"conflict.bak");
-                File.Move(displaced,conflict);backup=conflict;
+                MoveSibling(displaced,conflict);backup=conflict;
             }catch(IOException){}catch(UnauthorizedAccessException){}catch(System.Security.SecurityException){}
             throw new SaveConflictException(SaveConflictException.ConflictMessage()+Environment.NewLine+target.Path+Environment.NewLine+backup,published:true,cause:error);
-        }finally{if(verified)DiscardTemp(displaced);}
+        }finally{if(verified)DiscardSibling(displaced);}
     }
     internal static DiskStamp Write(Target target,byte[] bytes,string expectedVersion,Action<string> observe=null,Action beforeCommit=null,bool captureStamp=false){
         string temp=TempPath(target,".tmp");DiskStamp stamp=null,stagedVersion;
         bool tempCreated=false;
         try{
             FileStream staged;
-            try{staged=new FileStream(temp,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None,65536,FileOptions.SequentialScan);tempCreated=true;}
+            try{staged=OpenSibling(temp,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None,65536,FileOptions.SequentialScan);tempCreated=true;}
             catch(UnauthorizedAccessException){
                 if(!target.Exists)throw;
                 if(beforeCommit!=null)beforeCommit();
@@ -308,7 +335,7 @@ internal static class DiskFile {
                     RequireVersion(target,"missing",expectedVersion);
                     if(observe!=null)observe("before-move");
                     target.VerifyCurrent();
-                    try{File.Move(temp,target.Path);tempCreated=false;}catch(IOException){target.VerifyCurrent();throw;}
+                    try{MoveSibling(temp,target.Path);tempCreated=false;}catch(IOException){target.VerifyCurrent();throw;}
                     if(captureStamp)stamp=ReadStamp(target.Name,stagedVersion.Fingerprint);
                 }else{
                     using(var current=new FileStream(target.Path,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete)){
@@ -324,7 +351,7 @@ internal static class DiskFile {
                             try{ReplaceTarget(temp,target.Path,displaced);tempCreated=false;}
                             catch(Exception error){
                                 current.Dispose();
-                                if(File.Exists(displaced))throw RestoreDisplaced(target,displaced,error);
+                                if(SiblingExists(displaced))throw RestoreDisplaced(target,displaced,error);
                                 if(!File.Exists(target.Path))throw new IOException(error.Message+Environment.NewLine+displaced,error);
                                 var io=error as IOException;
                                 if(error is UnauthorizedAccessException||(io!=null&&IsReplaceUnsupported(io)))overwrite=true;
@@ -337,13 +364,13 @@ internal static class DiskFile {
                             }
                         }
                     }
-                    if(overwrite)using(var content=new FileStream(temp,FileMode.Open,FileAccess.Read,FileShare.Read))
+                    if(overwrite)using(var content=OpenSibling(temp,FileMode.Open,FileAccess.Read,FileShare.Read))
                         stamp=WriteLinked(target,content,expectedVersion,captureStamp,TempPath(target,".bak"));
                 }
             }
             if(observe!=null)observe("committed");
             return stamp;
-        }finally{if(tempCreated)DiscardTemp(temp);}
+        }finally{if(tempCreated)DiscardSibling(temp);}
     }
     static void RequireVersion(Target target,string actual,string expected){if(expected!=null&&!String.Equals(actual,expected,StringComparison.Ordinal))throw Changed(actual,target);}
 #if PROBES
@@ -353,16 +380,43 @@ internal static class DiskFile {
 #if PROBES
         if(ReplaceOverride!=null){ReplaceOverride(temp,target,displaced);return;}
 #endif
-        File.Replace(temp,target,displaced);
+        if(!ReplaceFileW(Extended(target),Extended(temp),Extended(displaced),1,IntPtr.Zero,IntPtr.Zero))throw SiblingError(Marshal.GetLastWin32Error());
     }
     static Exception RestoreDisplaced(Target target,string displaced,Exception error){
         if(!File.Exists(target.Path)){
-            try{File.Move(displaced,target.Path);return error;}
+            try{MoveSibling(displaced,target.Path);return error;}
             catch(IOException){}catch(UnauthorizedAccessException){}
         }
         return new IOException(error.Message+Environment.NewLine+displaced,error);
     }
     static string TempPath(Target target,string suffix){return Path.Combine(Path.GetDirectoryName(target.Path),".mdnote-"+Guid.NewGuid().ToString("N")+suffix);}
+    // A TempPath name can pass MAX_PATH beside a document that does not; the managed file calls reject it whatever its prefix.
+    static string Extended(string full){
+        if(full.StartsWith(@"\\?\",StringComparison.Ordinal))return full;
+        return full.StartsWith(@"\\",StringComparison.Ordinal)?@"\\?\UNC\"+full.Substring(2):@"\\?\"+full;
+    }
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true,ExactSpelling=true)]
+    static extern bool ReplaceFileW(string replaced,string replacement,string backup,uint flags,IntPtr exclude,IntPtr reserved);
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true,ExactSpelling=true)]
+    static extern bool DeleteFileW(string path);
+    static Exception SiblingError(int error){
+        string message=new System.ComponentModel.Win32Exception(error).Message;
+        if(error==5)return new UnauthorizedAccessException(message);
+        return new IOException(message,unchecked((int)0x80070000)|error);
+    }
+    static FileStream OpenSibling(string path,FileMode mode,FileAccess access,FileShare share,int bufferSize=4096,FileOptions options=FileOptions.None){
+        uint rights=((access&FileAccess.Read)!=0?0x80000000u:0u)|((access&FileAccess.Write)!=0?0x40000000u:0u);
+        var handle=CreateFileW(Extended(path),rights,(uint)share,IntPtr.Zero,(uint)mode,(uint)options,IntPtr.Zero);
+        if(!handle.IsInvalid)return new FileStream(handle,access,bufferSize);
+        int error=Marshal.GetLastWin32Error();
+        handle.Dispose();
+        throw SiblingError(error);
+    }
+    static void MoveSibling(string path,string moved){
+        if(!MoveFileExW(Extended(path),Extended(moved),0))throw SiblingError(Marshal.GetLastWin32Error());
+    }
+    static bool SiblingExists(string path){using(var handle=OpenMetadata(Extended(path)))return !handle.IsInvalid;}
+    static void DiscardSibling(string path){DeleteFileW(Extended(path));}
     static void DiscardTemp(string path){
         try{File.Delete(path);}catch(IOException){}catch(UnauthorizedAccessException){}
     }
@@ -423,10 +477,10 @@ internal static class DiskFile {
                 RequireVersion(target,original,expectedVersion);
                 target.VerifyCurrent();
                 current.Position=0;
-                using(var old=new FileStream(backup,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None)){
+                using(var old=OpenSibling(backup,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None)){
                     backupCreated=true;
                     current.CopyTo(old);old.Flush(true);
-                    using(var sidecar=new FileStream(metadata,FileMode.CreateNew,FileAccess.Write,FileShare.None)){
+                    using(var sidecar=OpenSibling(metadata,FileMode.CreateNew,FileAccess.Write,FileShare.None)){
                         metadataCreated=true;
                         byte[] record=new UTF8Encoding(false,true).GetBytes("target="+target.Path+"\nidentity="+target.LeaseKey+"\nsha256="+original+"\nbackup="+backup+"\n");
                         sidecar.Write(record,0,record.Length);sidecar.Flush(true);
@@ -444,8 +498,8 @@ internal static class DiskFile {
             }
         }finally{
             if(!keepBackup){
-                if(backupCreated)DiscardTemp(backup);
-                if(metadataCreated)DiscardTemp(metadata);
+                if(backupCreated)DiscardSibling(backup);
+                if(metadataCreated)DiscardSibling(metadata);
             }
         }
     }

@@ -96,6 +96,7 @@ internal static class CompareProbe {
         RunCase("apply random LF", delegate { ApplyRandom("\n"); });
         RunCase("apply random CRLF", delegate { ApplyRandom("\r\n"); });
         RunCase("trailing newline", TrailingNewline);
+        RunCase("tall rows", TallRows);
         RunCase("selection apply", SelectionApply);
         RunCase("selection lost", SelectionLost);
         RunCase("clipboard reads", ClipboardReads);
@@ -496,6 +497,58 @@ internal static class CompareProbe {
         Check("equal endings stay", Aligned("a\n\n", "b\n\n") == "a\n\n" && Aligned("a", "b") == "a", "");
         Check("only one newline is adjusted", Aligned("a\n\n\n", "a") == "a\n\n" && Aligned("a", "a\n\n") == "a\n", "");
         Check("a newline added after a lone CR stays separate", Aligned("a\r", "a\n\n") == "a\r\r", Aligned("a\r", "a\n\n"));
+    }
+    static double RowTop(ListBox list, int row, out double height) {
+        var item = list.ItemContainerGenerator.ContainerFromIndex(row) as FrameworkElement;
+        height = item == null ? 0 : item.ActualHeight;
+        return item == null ? Double.NaN : item.TranslatePoint(new Point(), list).Y;
+    }
+    static int BuiltRows(DependencyObject root) {
+        if (root is ListBoxItem) return 1;
+        int count = 0;
+        for (int i = 0; i < System.Windows.Media.VisualTreeHelper.GetChildrenCount(root); i++) count += BuiltRows(System.Windows.Media.VisualTreeHelper.GetChild(root, i));
+        return count;
+    }
+    static void TallRows() {
+        var lines = new List<string> { "first", new string('가', 6000) };
+        for (int i = 2; i < 3000; i++) lines.Add("line " + i);
+        string left = String.Join("\n", lines.ToArray());
+        lines[2000] = "changed";
+        string right = String.Join("\n", lines.ToArray());
+        MainWindow window = NewWindow();
+        try {
+            window.CompareProbeDocument(left, "\n", true);
+            window.ProbeNewFile();
+            Pump();
+            window.CompareProbeDocument(right, "\n", true);
+            Pump();
+            DiffWindow win = window.ProbeOpenDiffWindow(0, 1);
+            Settle(win); PumpWait(200);
+            var list = (ListBox)Get(win, "list");
+            var view = (ScrollViewer)Get(win, "listScroll");
+            double height, top = RowTop(list, 2000, out height);
+            Check("tall rows: opening shows the difference", top >= 0 && top + height <= list.ActualHeight, "top=" + top + " list=" + list.ActualHeight);
+            Check("tall rows: rows stay virtualized", BuiltRows(list) < 300, "built=" + BuiltRows(list));
+            view.ScrollToVerticalOffset(0); PumpWait(100);
+            view.PageDown(); PumpWait(100);
+            top = RowTop(list, 1, out height);
+            Check("tall rows: a page down stays inside the paragraph", top < 0 && top + height > list.ActualHeight, "top=" + top + " height=" + height);
+            Call(win, "StartDiff", true, false, true);
+            Settle(win); PumpWait(200);
+            double kept = RowTop(list, 1, out height);
+            Check("tall rows: refresh keeps the place", top < 0 && Math.Abs(kept - top) < 2, "top=" + top + " kept=" + kept);
+            win.SelectHunk(0); PumpWait(200);
+            top = RowTop(list, 2000, out height);
+            Check("tall rows: jump shows the difference", top >= 0 && top + height <= list.ActualHeight, "top=" + top);
+            Call(win, "JumpToFraction", 0.5); PumpWait(100);
+            top = RowTop(list, 1500, out height);
+            Check("tall rows: overview jumps by row", top > -height && top < list.ActualHeight, "top=" + top);
+            Call(win, "ToggleWordWrap"); PumpWait(200);
+            Call(win, "SetHorizontalOffset", 120.0, true);
+            Call(win, "StartDiff", true, false, true);
+            Settle(win); PumpWait(200);
+            Check("refresh keeps the sideways place", Math.Abs((double)Get(win, "hOffset") - 120) < 1, "offset=" + Get(win, "hOffset"));
+        } finally { CloseWindow(window); }
     }
 
     static readonly string[] Body = { "above one", "above two", "alpha", "beta", "gamma", "below one", "below two" };

@@ -167,6 +167,8 @@ internal static class LiveSyncProbe {
             var reading=OpenWindow(fileReading);detached.Add(reading);Pump();
             CheckReadingPlace(reading,check);
             CheckTallRowPlace(reading,Path.GetFileName(fileTall),check);
+            CheckCaretRowAfterLateRows(reading,Path.GetFileName(fileTall),check);
+            CheckViewHold(reading,outDir,Path.GetFileName(fileTall),check);
         }catch(Exception ex){check("exception",false,ex.ToString().Replace('\r',' ').Replace('\n',' '));}
         finally{
             foreach(var window in new[]{huge,readLive,iTxt,saveTxt,tabsBasic,tabs,k,j,h,g,f,e,d,c,b,a})if(window!=null){
@@ -184,10 +186,11 @@ internal static class LiveSyncProbe {
         File.WriteAllText(all?passFile:failFile,report.ToString(),new UTF8Encoding(false));
         return all?0:1;
     }
-    static void WriteTallImage(string file){
+    internal static void WriteTallImage(string file){WriteImage(file,200,900);}
+    static void WriteImage(string file,int width,int height){
         var visual=new System.Windows.Media.DrawingVisual();
-        using(var drawing=visual.RenderOpen())drawing.DrawRectangle(System.Windows.Media.Brushes.SteelBlue,null,new Rect(0,0,200,900));
-        var bitmap=new System.Windows.Media.Imaging.RenderTargetBitmap(200,900,96,96,System.Windows.Media.PixelFormats.Pbgra32);bitmap.Render(visual);
+        using(var drawing=visual.RenderOpen())drawing.DrawRectangle(System.Windows.Media.Brushes.SteelBlue,null,new Rect(0,0,width,height));
+        var bitmap=new System.Windows.Media.Imaging.RenderTargetBitmap(width,height,96,96,System.Windows.Media.PixelFormats.Pbgra32);bitmap.Render(visual);
         var encoder=new System.Windows.Media.Imaging.PngBitmapEncoder();encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(bitmap));
         using(var stream=File.Create(file))encoder.Save(stream);
     }
@@ -201,9 +204,11 @@ internal static class LiveSyncProbe {
         foreach(var visual in view.VisualLines)if(visual.VisualTop+visual.Height>view.VerticalOffset+.5)return visual.FirstDocumentLine.LineNumber;
         return 0;
     }
+    // The hold treats a probe's own scroll as foreign and undoes it; a zero wheel notch is the user action that ends it.
+    static void UserActs(SourceEditor source){source.RaiseEvent(new MouseWheelEventArgs(Mouse.PrimaryDevice,Environment.TickCount,0) {RoutedEvent=Mouse.PreviewMouseWheelEvent});}
     static void PutOnTop(MainWindow window,int line){
         var source=ReadField<SourceEditor>(window,"source");
-        source.ScrollToLine(line-1);window.UpdateLayout();Pump();
+        UserActs(source);source.ScrollToLine(line-1);window.UpdateLayout();Pump();
         for(int round=0;round<2;round++){source.ScrollToVerticalOffset(RowEdge(source,line,false)+2);window.UpdateLayout();Pump();}
     }
     static int LineOf(SourceEditor source,string text){
@@ -272,6 +277,85 @@ internal static class LiveSyncProbe {
         Invoke(window,"SetLiveMode",true);Pump();bool shownInLive=(bool)Invoke(window,"CaretLineOnScreen");
         Invoke(window,"SetLiveMode",false);Pump();bool shownAgain=(bool)Invoke(window,"CaretLineOnScreen");
         check("view.visible-caret-stays-visible",shown&&shownInSource&&shownInBasic&&shownInLive&&shownAgain,"before="+shown+", source="+shownInSource+", basic="+shownInBasic+", live="+shownInLive+", basic again="+shownAgain);
+
+        foreach(double height in new[]{0.0,.5}){
+            string at=height==0?"top":"middle";
+            CheckCaretRow(window,check,"view.caret-row-stays-"+at+"-in-source",plain,height,delegate{SetSourceView(window,true);});
+            CheckCaretRow(window,check,"view.caret-row-stays-"+at+"-in-basic",plain,height,delegate{SetSourceView(window,false);});
+            CheckCaretRow(window,check,"view.caret-row-stays-"+at+"-basic-to-live",plain,height,delegate{Invoke(window,"SetLiveMode",true);});
+            CheckCaretRow(window,check,"view.caret-row-stays-"+at+"-live-to-source",plain,height,delegate{SetSourceView(window,true);});
+            CheckCaretRow(window,check,"view.caret-row-stays-"+at+"-source-to-read",plain,height,delegate{window.SetMode(false);});
+            CheckCaretRow(window,check,"view.caret-row-stays-"+at+"-read-to-source",plain,height,delegate{Invoke(window,"SetModeRestoring",true,true);});
+            SetSourceView(window,false);
+            CheckCaretRow(window,check,"view.caret-row-stays-"+at+"-live-to-basic",plain,height,delegate{Invoke(window,"SetLiveMode",false);});
+            CheckCaretRow(window,check,"view.caret-row-returns-"+at+"-after-two-switches",plain,height,delegate{SetSourceView(window,true);SetSourceView(window,false);});
+        }
+    }
+    static void CheckCaretRowAfterLateRows(MainWindow window,string image,Action<string,bool,string> check){
+        var text=new StringBuilder("Start\n\n");
+        for(int i=0;i<60;i++)text.Append("Before ").Append(i).Append("\n\n");
+        text.Append("![tall](").Append(image).Append(")\n\nAfter picture\n\n");
+        for(int i=0;i<60;i++)text.Append("Middle ").Append(i).Append("\n\n");
+        text.Append("| a | b |\n| --- | --- |\n");
+        for(int i=0;i<4;i++)text.Append("| ").Append(new string('가',120)).Append(" | [link](https://example.com/").Append(new string('q',300)).Append(") |\n");
+        text.Append("\nAfter table\n\n");
+        for(int i=0;i<30;i++)text.Append("[ref").Append(i).Append("]: https://example.com/").Append(i).Append('\n');
+        text.Append("\nAfter references\n\n## Tall heading\n\n");
+        for(int i=0;i<60;i++)text.Append("End ").Append(i).Append("\n\n");
+        Invoke(window,"SetLiveMode",false);Pump();
+        Invoke(window,"SetText",text.ToString());window.SetMode(true);Pump();
+        var source=ReadField<SourceEditor>(window,"source");
+        int picture=LineOf(source,"After picture")-2;
+        foreach(string name in new[]{"After picture","After table","After references"}){
+            int line=LineOf(source,name);string id=name.Replace(' ','-').ToLowerInvariant();
+            SetSourceView(window,true);
+            CheckCaretRow(window,check,"view.caret-row-stays-"+id+"-in-basic",line,.4,delegate{
+                MarkdownLivePreview.ProbeImageDecodeDelay=name=="After picture"?400:0;
+                try{SetSourceView(window,false);}finally{MarkdownLivePreview.ProbeImageDecodeDelay=0;}
+                if(name!="After picture")return;
+                Func<double> rowHeight=delegate{return source.TextArea.TextView.GetVisualTopByDocumentLine(picture+1)-source.TextArea.TextView.GetVisualTopByDocumentLine(picture);};
+                double settled=rowHeight();
+                var watch=System.Diagnostics.Stopwatch.StartNew();
+                while(rowHeight()<300&&watch.ElapsedMilliseconds<5000){Pump();System.Threading.Thread.Sleep(10);}
+                check("view.fixture-picture-grew-after-switch",settled<300&&rowHeight()>=300,"picture row="+settled.ToString("0.0")+" -> "+rowHeight().ToString("0.0")+" after "+watch.ElapsedMilliseconds+" ms");
+            });
+            CheckCaretRow(window,check,"view.caret-row-stays-"+id+"-in-source",line,.4,delegate{SetSourceView(window,true);});
+            SetSourceView(window,false);
+            CheckCaretRow(window,check,"view.caret-row-stays-"+id+"-basic-to-live",line,.4,delegate{Invoke(window,"SetLiveMode",true);});
+            Invoke(window,"SetLiveMode",false);Pump();
+        }
+        int heading=LineOf(source,"## Tall heading");
+        SetSourceView(window,true);
+        source.Select(source.Document.GetLineByNumber(heading).Offset,0);
+        UserActs(source);source.ScrollToLine(heading-1);window.UpdateLayout();Pump();
+        source.ScrollToVerticalOffset(RowEdge(source,heading,true)-source.ViewportHeight);window.UpdateLayout();Pump();
+        SetSourceView(window,false);
+        double bottom=RowEdge(source,heading,true)-source.VerticalOffset;
+        check("view.taller-caret-row-at-bottom-is-not-cut",bottom<=source.ViewportHeight+1.5&&bottom>source.ViewportHeight-30,"row bottom="+bottom.ToString("0.0")+", viewport="+source.ViewportHeight.ToString("0.0"));
+
+        Invoke(window,"SetWrap",false);
+        Invoke(window,"SetText","short\n\n"+new string('W',600)+"\n\nend\n");window.SetMode(true);Pump();
+        SetSourceView(window,true);source.Select(0,0);Pump();
+        UserActs(source);source.ScrollToHorizontalOffset(300);window.UpdateLayout();Pump();
+        double left=source.HorizontalOffset;
+        SetSourceView(window,false);double basic=source.HorizontalOffset;
+        SetSourceView(window,true);double back=source.HorizontalOffset;
+        check("view.horizontal-place-stays-without-wrap",left>200&&Math.Abs(basic-left)<=1.5&&Math.Abs(back-left)<=1.5,"left="+left.ToString("0.0")+" -> "+basic.ToString("0.0")+" -> "+back.ToString("0.0"));
+        SetSourceView(window,false);Invoke(window,"SetWrap",true);Pump();
+    }
+    static void CheckCaretRow(MainWindow window,Action<string,bool,string> check,string name,int line,double height,Action change){
+        var source=ReadField<SourceEditor>(window,"source");
+        source.Select(source.Document.GetLineByNumber(line).Offset,0);
+        UserActs(source);source.ScrollToLine(line-1);window.UpdateLayout();Pump();
+        for(int round=0;round<6;round++){
+            source.ScrollToVerticalOffset(Math.Max(0,RowEdge(source,line,false)-height*source.ViewportHeight));window.UpdateLayout();Pump();
+            Rect current=source.GetRectFromCharacterIndex(source.CaretIndex);
+            if(!current.IsEmpty&&Math.Abs(current.Top-(ViewTop(source)+height*source.ViewportHeight))<=2)break;
+        }
+        double before=source.GetRectFromCharacterIndex(source.CaretIndex).Top;
+        change();window.UpdateLayout();Pump();
+        double after=source.GetRectFromCharacterIndex(source.CaretIndex).Top;
+        check(name,Math.Abs(after-before)<=1.5,"caret row top="+before.ToString("0.0")+" -> "+after.ToString("0.0")+", viewport="+source.ViewportHeight.ToString("0.0"));
     }
     static void CheckTallRowPlace(MainWindow window,string image,Action<string,bool,string> check){
         var text=new StringBuilder("Start\n\n");
@@ -291,6 +375,301 @@ internal static class LiveSyncProbe {
         check("view.half-scrolled-image-row-stays-on-screen",height>=300&&bottom>0&&top<source.ViewportHeight,
             "image row height="+height.ToString("0.0")+", source row="+top.ToString("0.0")+".."+bottom.ToString("0.0")+", viewport="+source.ViewportHeight.ToString("0.0"));
         SetSourceView(window,false);
+    }
+    static Rect CaretRow(SourceEditor source){source.TextArea.TextView.EnsureVisualLines();return source.GetRectFromCharacterIndex(source.CaretIndex);}
+    static double ViewTop(SourceEditor source){return source.TextArea.TextView.TranslatePoint(new Point(0,0),source).Y;}
+    static double RowHeight(SourceEditor source,int line){var view=source.TextArea.TextView;return view.GetVisualTopByDocumentLine(line+1)-view.GetVisualTopByDocumentLine(line);}
+    static void Settle(int milliseconds){
+        var watch=System.Diagnostics.Stopwatch.StartNew();
+        do{Pump();System.Threading.Thread.Sleep(10);}while(watch.ElapsedMilliseconds<milliseconds);
+        Pump();
+    }
+    static bool WaitRow(SourceEditor source,int line,double height){
+        var watch=System.Diagnostics.Stopwatch.StartNew();
+        while(RowHeight(source,line)<height&&watch.ElapsedMilliseconds<5000){Pump();System.Threading.Thread.Sleep(10);}
+        return RowHeight(source,line)>=height;
+    }
+    static void Repeat(StringBuilder text,string name,int count){for(int i=0;i<count;i++)text.Append(name).Append(' ').Append(i).Append("\n\n");}
+    static SourceEditor LoadHoldText(MainWindow window,string text){
+        Invoke(window,"SetLiveMode",false);Invoke(window,"SetText",text);window.SetMode(true);Pump();
+        return ReadField<SourceEditor>(window,"source");
+    }
+    // Puts the caret row at a share of the viewport; 1 is the last fully visible row.
+    static void PutCaret(MainWindow window,int offset,double height){
+        var source=ReadField<SourceEditor>(window,"source");
+        int line=source.Document.GetLineByOffset(offset).LineNumber;
+        source.Select(offset,0);UserActs(source);
+        source.ScrollToLine(line-1);window.UpdateLayout();Pump();
+        for(int round=0;round<6;round++){
+            double wantedOffset=Math.Min(height*source.ViewportHeight,Math.Max(0,source.ViewportHeight-24));
+            source.ScrollToVerticalOffset(Math.Max(0,RowEdge(source,line,false)-wantedOffset));window.UpdateLayout();Pump();
+            if(!CaretRow(source).IsEmpty)break;
+        }
+        for(int round=0;round<3;round++){
+            Rect row=CaretRow(source);
+            if(row.IsEmpty)break;
+            double wanted=ViewTop(source)+Math.Min(height*source.ViewportHeight,source.ViewportHeight-row.Height);
+            source.ScrollToVerticalOffset(Math.Max(0,source.VerticalOffset+row.Top-wanted));window.UpdateLayout();Pump();
+        }
+    }
+    // A row that became taller than the space left under it moves up by exactly the part that would be cut.
+    static void CheckHeldCaret(MainWindow window,Action<string,bool,string> check,string name,int picture,double grown,Action change){
+        var source=ReadField<SourceEditor>(window,"source");
+        Rect before=CaretRow(source);bool late=true;double offset=source.VerticalOffset;
+        MarkdownLivePreview.ProbeImageDecodeDelay=picture>0?400:0;
+        try{change();if(picture>0)late=WaitRow(source,picture,grown);}
+        finally{MarkdownLivePreview.ProbeImageDecodeDelay=0;}
+        Settle(600);
+        Rect after=CaretRow(source);
+        double bottom=ViewTop(source)+source.ViewportHeight,cut=after.IsEmpty?0:Math.Max(0,before.Top+after.Height-bottom);
+        check(name,late&&!before.IsEmpty&&!after.IsEmpty&&Math.Abs(after.Top-(before.Top-cut))<=1.5,
+            "caret row="+before.Top.ToString("0.0")+"+"+before.Height.ToString("0.0")+" -> "+after.Top.ToString("0.0")+"+"+after.Height.ToString("0.0")+", view bottom="+bottom.ToString("0.0")+
+            ", late picture row="+(picture>0?RowHeight(source,picture).ToString("0.0"):"none")+", offset="+offset.ToString("0.0")+" -> "+source.VerticalOffset.ToString("0.0"));
+    }
+    static void CheckViewHold(MainWindow window,string outDir,string tall,Action<string,bool,string> check){
+        var files=new System.Collections.Generic.List<string>();
+        try{
+            files.Add(Path.Combine(outDir,"livesync-late.png"));WriteImage(files[0],200,160);
+            for(int i=0;i<8;i++){files.Add(Path.Combine(outDir,"livesync-large-"+i+".png"));WriteImage(files[i+1],1400,1400);}
+            CheckHoldPictures(window,tall,check);
+            CheckHoldTables(window,tall,check);
+            CheckHoldDefinitions(window,check);
+            CheckHoldLargePictures(window,check);
+            CheckHoldTypewriter(window,check);
+            CheckHoldDocumentTop(window,check);
+            CheckHoldTabSwitch(window,check);
+            CheckHoldGivesWay(window,tall,check);
+            CheckHoldFenceCaretGuard(window,tall,check);
+            CheckHoldHeadingMarkStyle(window,check);
+            CheckTypewriterTabSwitchKeepsScroll(window,check);
+        }finally{
+            foreach(string file in files)try{if(File.Exists(file))File.Delete(file);}catch(IOException ex){check("hold cleanup",false,ex.Message.Replace('\r',' ').Replace('\n',' '));}
+        }
+    }
+    static void CheckHoldPictures(MainWindow window,string tall,Action<string,bool,string> check){
+        var text=new StringBuilder("Start\n\n");Repeat(text,"Before",60);
+        text.Append("![one](livesync-large-0.png)\n\n![two](").Append(tall).Append(")\n\nBelow pictures\n\n");Repeat(text,"After",60);
+        var source=LoadHoldText(window,text.ToString());
+        int below=LineOf(source,"Below pictures");
+        SetSourceView(window,true);
+        PutCaret(window,source.Document.GetLineByNumber(below).Offset,.8);
+        CheckHeldCaret(window,check,"hold.caret-below-two-late-pictures",below-2,300,delegate{SetSourceView(window,false);});
+
+        text=new StringBuilder("Start\n\n");Repeat(text,"Before",60);
+        text.Append("![late](").Append(tall).Append(')');for(int i=0;i<400;i++)text.Append(" word").Append(i);
+        text.Append("\n\n");Repeat(text,"After",60);
+        source=LoadHoldText(window,text.ToString());
+        SetSourceView(window,true);
+        int inside=source.Document.Text.IndexOf(" word300",StringComparison.Ordinal)+3,line=source.Document.GetLineByOffset(inside).LineNumber;
+        PutCaret(window,inside,.6);
+        CheckHeldCaret(window,check,"hold.late-picture-and-caret-on-one-wrapped-line",line,RowHeight(source,line)+300,delegate{SetSourceView(window,false);});
+    }
+    static void CheckHoldTables(MainWindow window,string tall,Action<string,bool,string> check){
+        var text=new StringBuilder("Start\n\n");Repeat(text,"Before",60);
+        text.Append("| pic | text |\n| --- | --- |\n| ![cell](").Append(tall).Append(") |");for(int i=0;i<60;i++)text.Append(" word").Append(i);
+        text.Append(" |\n\nBelow picture table\n\n");Repeat(text,"Middle",60);
+        text.Append("| a | b |\n| --- | --- |\n");
+        for(int i=0;i<12;i++)text.Append("| row ").Append(i).Append(" | ").Append(new string('가',90)).Append(" |\n");
+        text.Append("\nBelow plain table\n\n");Repeat(text,"After",60);
+        var source=LoadHoldText(window,text.ToString());
+        int picture=LineOf(source,"Below picture table"),plain=LineOf(source,"Below plain table");
+        SetSourceView(window,true);
+        PutCaret(window,source.Document.GetLineByNumber(picture).Offset,.8);
+        CheckHeldCaret(window,check,"hold.caret-below-table-with-late-picture",picture-2,150,delegate{SetSourceView(window,false);});
+        SetSourceView(window,true);
+        PutCaret(window,source.Document.GetLineByNumber(plain).Offset,.8);
+        CheckHeldCaret(window,check,"hold.caret-below-twelve-row-table",0,0,delegate{SetSourceView(window,false);});
+
+        text=new StringBuilder("Start\n\n");Repeat(text,"Before",60);
+        text.Append("![late](").Append(tall).Append(")\n\n<table>\n<tr><th>Name</th><th>Value</th></tr>\n");
+        for(int i=0;i<4;i++)text.Append("<tr><td>cell ").Append(i).Append("</td><td>value</td></tr>\n");
+        text.Append("</table>\n\n");Repeat(text,"After",60);
+        source=LoadHoldText(window,text.ToString());
+        int table=LineOf(source,"<table>"),row=LineOf(source,"<tr><td>cell 2</td><td>value</td></tr>");
+        SetSourceView(window,true);
+        PutCaret(window,source.Document.GetLineByNumber(row).Offset+9,.3);
+        bool folded=false;
+        CheckHeldCaret(window,check,"hold.caret-inside-html-table-to-reading",table-2,300,delegate{
+            window.SetMode(false);Pump();
+            var watch=System.Diagnostics.Stopwatch.StartNew();
+            while(!folded&&watch.ElapsedMilliseconds<5000){
+                var shown=source.TextArea.TextView.GetVisualLine(row);folded=shown!=null&&shown.FirstDocumentLine.LineNumber<row;
+                Pump();System.Threading.Thread.Sleep(10);
+            }
+        });
+        check("hold.fixture-html-table-drawn-in-reading",folded,"table row "+row+" folded into the table at "+table+"="+folded);
+        window.SetMode(true);Pump();
+    }
+    static void CheckHoldDefinitions(MainWindow window,Action<string,bool,string> check){
+        var text=new StringBuilder("Start\n\n");Repeat(text,"Before",60);
+        for(int i=0;i<400;i++)text.Append("[ref").Append(i).Append("]: https://example.com/").Append(i).Append('\n');
+        text.Append("\nBelow definitions\n\n");Repeat(text,"After",60);
+        var source=LoadHoldText(window,text.ToString());
+        int below=LineOf(source,"Below definitions");
+        SetSourceView(window,true);
+        PutCaret(window,source.Document.GetLineByNumber(below).Offset,.8);
+        CheckHeldCaret(window,check,"hold.caret-below-link-definitions-in-basic",0,0,delegate{SetSourceView(window,false);});
+        CheckHeldCaret(window,check,"hold.caret-below-link-definitions-in-source",0,0,delegate{SetSourceView(window,true);});
+        SetSourceView(window,false);
+    }
+    static void CheckHoldLargePictures(MainWindow window,Action<string,bool,string> check){
+        var text=new StringBuilder("Start\n\n");Repeat(text,"Before",30);
+        for(int i=0;i<8;i++)text.Append("![large](livesync-large-").Append(i).Append(".png)\n\n");
+        text.Append("Below large pictures\n\n");Repeat(text,"After",60);
+        var source=LoadHoldText(window,text.ToString());
+        int below=LineOf(source,"Below large pictures"),drawn=0;
+        for(int line=below-16;line<below;line+=2){PutOnTop(window,line);if(WaitRow(source,line,300))drawn++;}
+        check("hold.fixture-large-pictures-scrolled-through",drawn==8,"drawn="+drawn);
+        PutCaret(window,source.Document.GetLineByNumber(below).Offset,1);
+        CheckHeldCaret(window,check,"hold.caret-on-last-row-below-large-pictures-to-live",below-2,300,delegate{Invoke(window,"SetLiveMode",true);});
+        CheckHeldCaret(window,check,"hold.caret-on-last-row-below-large-pictures-to-source",0,0,delegate{SetSourceView(window,true);});
+        PutCaret(window,source.Document.GetLineByNumber(below).Offset,1);
+        CheckHeldCaret(window,check,"hold.caret-on-last-row-below-large-pictures-from-source",below-2,300,delegate{SetSourceView(window,false);});
+        Invoke(window,"SetLiveMode",false);Pump();
+    }
+    static void CheckHoldTypewriter(MainWindow window,Action<string,bool,string> check){
+        var text=new StringBuilder("Start\n\n");Repeat(text,"Before",60);
+        text.Append("See [link](https://example.com/").Append(new string('q',3000)).Append(") here.\n\nLast line");
+        var source=LoadHoldText(window,text.ToString());
+        try{
+            source.Select(source.Document.TextLength,0);UserActs(source);
+            window.FocusProbeSet(false,true,false);Pump();Pump();
+            CheckHeldCaret(window,check,"hold.typewriter-last-line-below-long-link-in-source",0,0,delegate{SetSourceView(window,true);});
+            CheckHeldCaret(window,check,"hold.typewriter-last-line-below-long-link-in-basic",0,0,delegate{SetSourceView(window,false);});
+        }finally{window.FocusProbeSet(false,false,false);Pump();}
+    }
+    static void CheckHoldDocumentTop(MainWindow window,Action<string,bool,string> check){
+        var text=new StringBuilder();
+        for(int i=0;i<12;i++)text.Append("# Heading ").Append(i).Append('\n');
+        for(int i=0;i<80;i++)text.Append("Body ").Append(i).Append('\n');
+        var source=LoadHoldText(window,text.ToString());
+        SetSourceView(window,true);
+        UserActs(source);source.ScrollToVerticalOffset(0);window.UpdateLayout();Pump();
+        var view=source.TextArea.TextView;view.EnsureVisualLines();int last=0;
+        foreach(var visual in view.VisualLines)if(visual.VisualTop+visual.Height<=source.VerticalOffset+source.ViewportHeight+.5)last=visual.LastDocumentLine.LineNumber;
+        source.Select(source.Document.GetLineByNumber(last).Offset,0);Pump();
+        check("hold.fixture-document-stays-at-the-top",last>12&&source.VerticalOffset<.5,"last row="+last+", offset="+source.VerticalOffset.ToString("0.0"));
+        CheckHeldCaret(window,check,"hold.caret-on-last-row-at-document-top",0,0,delegate{SetSourceView(window,false);});
+    }
+    static void CheckHoldTabSwitch(MainWindow window,Action<string,bool,string> check){
+        var text=new StringBuilder("Start\n\n");Repeat(text,"Before",60);
+        text.Append("![late](livesync-late.png)\n\nBelow late picture\n\n");Repeat(text,"After",60);
+        var source=LoadHoldText(window,text.ToString());
+        int below=LineOf(source,"Below late picture");
+        SetSourceView(window,true);
+        PutCaret(window,source.Document.GetLineByNumber(below).Offset,.6);
+        SetSourceView(window,false);
+        bool drawn=WaitRow(source,below-2,120),late;Settle(300);
+        double offset=source.VerticalOffset;
+        object tab=ReadField<object>(window,"activeDocument");
+        Invoke(window,"CreateTab");Pump();
+        MarkdownLivePreview.ProbeImageDecodeDelay=400;
+        try{Invoke(window,"SelectTabForSwitch",tab,null);Pump();late=WaitRow(source,below-2,120);}
+        finally{MarkdownLivePreview.ProbeImageDecodeDelay=0;}
+        Settle(600);
+        check("hold.tab-switch-keeps-the-exact-offset",drawn&&late&&Object.ReferenceEquals(source,ReadField<SourceEditor>(window,"source"))&&Math.Abs(source.VerticalOffset-offset)<=.5,
+            "offset="+offset.ToString("0.0")+" -> "+source.VerticalOffset.ToString("0.0")+", picture row="+RowHeight(source,below-2).ToString("0.0"));
+    }
+    static void CheckHoldGivesWay(MainWindow window,string tall,Action<string,bool,string> check){
+        var text=new StringBuilder("Start\n\n");Repeat(text,"Before",60);
+        text.Append("![late](").Append(tall).Append(")\n\nBelow picture\n\n");Repeat(text,"Middle",60);
+        text.Append("# Outline target\n\n");Repeat(text,"After",60);
+        var source=LoadHoldText(window,text.ToString());
+        int below=LineOf(source,"Below picture"),target=source.Document.GetLineByNumber(LineOf(source,"# Outline target")).Offset;
+        SetSourceView(window,true);
+        source.Select(target,0);PutOnTop(window,below-6);
+        bool away=!(bool)Invoke(window,"CaretLineOnScreen"),shown;double landed;
+        MarkdownLivePreview.ProbeImageDecodeDelay=400;
+        try{
+            SetSourceView(window,false);Invoke(window,"SelectOutlineOffset",source.CaretIndex);Pump();
+            shown=(bool)Invoke(window,"CaretLineOnScreen");landed=source.VerticalOffset;Settle(1200);
+        }finally{MarkdownLivePreview.ProbeImageDecodeDelay=0;}
+        check("hold.outline-jump-to-the-same-caret-wins",away&&shown&&(bool)Invoke(window,"CaretLineOnScreen")&&Math.Abs(source.VerticalOffset-landed)<=.5,
+            "caret off screen before="+away+", shown after jump="+shown+", offset="+landed.ToString("0.0")+" -> "+source.VerticalOffset.ToString("0.0"));
+
+        SetSourceView(window,true);
+        PutCaret(window,source.Document.GetLineByNumber(below).Offset,.4);
+        bool late;double wheeled;
+        MarkdownLivePreview.ProbeImageDecodeDelay=400;
+        try{
+            SetSourceView(window,false);
+            source.RaiseEvent(new MouseWheelEventArgs(Mouse.PrimaryDevice,Environment.TickCount,120) {RoutedEvent=Mouse.PreviewMouseWheelEvent});Pump();
+            wheeled=source.VerticalOffset;late=WaitRow(source,below-2,300);
+        }finally{MarkdownLivePreview.ProbeImageDecodeDelay=0;}
+        Settle(600);
+        check("hold.wheel-stops-all-correction",late&&Math.Abs(source.VerticalOffset-wheeled)<=.5,
+            "offset after wheel="+wheeled.ToString("0.0")+" -> "+source.VerticalOffset.ToString("0.0")+", picture row="+RowHeight(source,below-2).ToString("0.0"));
+    }
+    static void CheckHoldFenceCaretGuard(MainWindow window,string tall,Action<string,bool,string> check){
+        var text=new StringBuilder("Start\n\n");Repeat(text,"Before",60);
+        text.Append("![late](").Append(tall).Append(")\n\n```js\nlet value = 1;\nlet other = 2;\n```\n\n");Repeat(text,"After",60);
+        var source=LoadHoldText(window,text.ToString());
+        int fence=LineOf(source,"```js");
+        SetSourceView(window,true);
+        PutCaret(window,source.Document.GetLineByNumber(fence).Offset+1,.6);
+        bool heldDuring=false,late=false;
+        Rect landed=Rect.Empty,after=Rect.Empty;
+        double offsetLanded=0;
+        MarkdownLivePreview.ProbeImageDecodeDelay=400;
+        try{
+            SetSourceView(window,false);
+            heldDuring=MainWindow.ViewHeld(source);
+            landed=source.GetRectFromCharacterIndex(source.CaretIndex);
+            offsetLanded=source.VerticalOffset;
+            late=WaitRow(source,fence-2,300);
+        }finally{MarkdownLivePreview.ProbeImageDecodeDelay=0;}
+        Settle(600);
+        after=source.GetRectFromCharacterIndex(source.CaretIndex);
+        check("n14 hold.caret-on-code-fence-survives-late-image",
+            late&&!landed.IsEmpty&&!after.IsEmpty&&Math.Abs(after.Top-landed.Top)<=1.5,
+            "landed="+landed.Top.ToString("0.0")+" -> "+after.Top.ToString("0.0")+", offset="+offsetLanded.ToString("0.0")+" -> "+source.VerticalOffset.ToString("0.0")+", picture="+RowHeight(source,fence-2).ToString("0.0"));
+        check("n14 hold.view-hold-remained-active-on-code-fence",heldDuring,"held="+heldDuring);
+    }
+    static void CheckHoldHeadingMarkStyle(MainWindow window,Action<string,bool,string> check){
+        int oldStyle=ReadField<int>(window,"headingMarkStyle");
+        var text=new StringBuilder("Start\n\n");Repeat(text,"Before",40);
+        text.Append("<table>\n<tr><th>A</th><th>B</th></tr>\n<tr><td>1</td><td>2</td></tr>\n</table>\n\n");
+        text.Append("$$\nx^2 + y^2 = z^2\n$$\n\n");
+        for(int i=0;i<30;i++)text.Append("[ref").Append(i).Append("]: https://example.com/").Append(i).Append('\n');
+        text.Append("\n# Target Heading\n\nBelow heading\n\n");Repeat(text,"After",60);
+        var source=LoadHoldText(window,text.ToString());
+        try{
+            Invoke(window,"SetLiveMode",true);Pump();
+            int below=LineOf(source,"Below heading");
+            PutCaret(window,source.Document.GetLineByNumber(below).Offset,.5);
+            double before=CaretRow(source).Top;
+            bool ok=true;var detail=new StringBuilder("top="+before.ToString("0.0"));
+            foreach(int style in new[]{1,2,0}){
+                Invoke(window,"SetHeadingMarkStyle",style);window.UpdateLayout();Pump();Settle(150);
+                double now=CaretRow(source).Top;
+                detail.Append(" -> ").Append(now.ToString("0.0"));
+                ok&=Math.Abs(now-before)<=1.5;
+            }
+            check("n56 heading-mark-style-keeps-view-position",ok,detail.ToString());
+        }finally{
+            Invoke(window,"SetHeadingMarkStyle",oldStyle);Invoke(window,"SetLiveMode",false);Pump();
+        }
+    }
+    static void CheckTypewriterTabSwitchKeepsScroll(MainWindow window,Action<string,bool,string> check){
+        var text=new StringBuilder();
+        for(int i=0;i<140;i++)text.Append("Typewriter line ").Append(i).Append("\n\n");
+        var source=LoadHoldText(window,text.ToString());
+        object tabA=ReadField<object>(window,"activeDocument");
+        try{
+            source.Select(source.Document.GetLineByNumber(10).Offset,0);
+            window.FocusProbeSet(false,true,false);Pump();Settle(150);
+            UserActs(source);
+            double target=Math.Max(0,RowEdge(source,100,false));
+            source.ScrollToVerticalOffset(target);window.UpdateLayout();Pump();
+            double scrolled=source.VerticalOffset;
+            Invoke(window,"CreateTab");Pump();
+            Invoke(window,"SelectTabForSwitch",tabA,null);Pump();Settle(200);
+            double after=source.VerticalOffset;
+            check("n18 typewriter-tab-switch-keeps-scrolled-position",scrolled>200&&Math.Abs(after-scrolled)<=1.5,
+                "offset="+scrolled.ToString("0.0")+" -> "+after.ToString("0.0"));
+        }finally{
+            window.FocusProbeSet(false,false,false);Pump();
+        }
     }
     static string PlainLineStartCaret(string markdown,string line){
         string plain=new MarkdownPlainText.ModeSource(markdown).Plain(null);

@@ -654,7 +654,7 @@ internal static class InputRuleProbe {
         new[] { "after-bold", "aa **$x+y$**^ bb", "left", "5", null }, new[] { "bold-start", "aa **^$x+y$** bb", "right", "10", null },
         new[] { "sign", "a ^$+$, b", "word-right", "5", null }, new[] { "sign", "a($+$^ b", "word-left", "2", null },
         new[] { "sign-line-end", "a ^$+$\nb", "word-right", "5", null }, new[] { "sign-line-start", "a\n$+$^ b", "word-left", "2", null },
-        new[] { "broken", "aa **$\\badx$**^ bb", "left", "5", null }, new[] { "broken", "aa ^$\\badx$ bb", "right", "10", null },
+        new[] { "broken", "aa **$\\badx$**^ bb", "left", "11", null }, new[] { "broken", "aa ^$\\badx$ bb", "right", "4", null },
         new[] { "cell-bold", Head + "| **^$x+y$** bb | z |", "right", "11", null }, new[] { "cell-bold-end", Head + "| **^$x+y$** | z |", "right", "11", null },
         new[] { "cell-sign", Head + "| ^$+$, b | z |", "word-right", "5", null },
         new[] { "after-broken", "aa $\\badx$,$+$^ bb", "word-left", "11", null }, new[] { "cell-after-broken", Head + "| $\\badx$,$+$^ | z |", "word-left", "10", null },

@@ -31,6 +31,7 @@ internal sealed class CommandResult {
     internal int SelectionLength;
     internal string TypingOpen;
     internal string TypingClose;
+    internal bool KeepMarks;
     internal string TypingMarker;
     internal string SteppedPast;
     internal string DisarmedProperty;
@@ -353,7 +354,7 @@ internal static class MarkdownCommands {
     static MarkPlace MarkInto(int at, int into) { return new MarkPlace { At=at, Into=into, Inserted=true }; }
 
     static void PlanPair(List<PlannedPair> pairs, string marker, MarkPlace open, MarkPlace close) {
-        if (marker[0] == '*' || marker[0] == '_') pairs.Add(new PlannedPair { Open=open, Close=close, Length=marker.Length });
+        if ("*_~=".IndexOf(marker[0]) >= 0) pairs.Add(new PlannedPair { Open=open, Close=close, Length=marker.Length });
     }
 
     static List<PlannedPair> KeptPairs(InlinePiece piece, HashSet<int> replaced) {
@@ -407,11 +408,39 @@ internal static class MarkdownCommands {
         return SettleInlineEdits(piece, edits, pairs, -1, ref untracked);
     }
 
+    static bool PointInsideOriginalMath(InlinePiece piece, int rel) {
+        if (piece == null || piece.Text.IndexOf('$') < 0 || rel <= 0 || rel >= piece.Text.Length) return false;
+        foreach (MarkdownLivePreview.InlineToken token in MarkdownLivePreview.CommandInlineTokens(piece.Document, piece.Text, piece.Table))
+            if (token.Kind == MarkdownLivePreview.InlineTokenKind.Math && token.Start < rel && rel < token.End) return true;
+        return false;
+    }
+
+    static bool WritesIntoMath(InlinePiece piece, List<SourceEdit> edits) {
+        if (piece.Text.IndexOf('$') < 0) return false;
+        SourceEdit[] ordered = AscendingEdits(edits);
+        foreach (SourceEdit edit in ordered) {
+            int rel = edit.Offset - piece.Start;
+            if (PointInsideOriginalMath(piece, rel) || (edit.Length > 0 && PointInsideOriginalMath(piece, rel + edit.Length))) return true;
+        }
+        string edited = ApplyOrderedEdits(piece.Text, piece.Start, ordered, 0, ordered.Length);
+        if (edited.Length > MarkdownLivePreview.ParseLimit) return false;
+        List<MarkdownLivePreview.InlineToken> formulas = MarkdownLivePreview.CommandInlineTokens(piece.Document, edited, piece.Table)
+            .FindAll(token => token.Kind == MarkdownLivePreview.InlineTokenKind.Math);
+        int delta = -piece.Start;
+        foreach (SourceEdit edit in ordered) {
+            int from = edit.Offset + delta, to = from + edit.Text.Length;
+            delta += edit.Text.Length - edit.Length;
+            if (edit.Length == 0 && from < to && formulas.Exists(token => token.Start < from && to < token.End)) return true;
+        }
+        return false;
+    }
+
     static bool SettleInlineEdits(InlinePiece piece, List<SourceEdit> edits, List<PlannedPair> pairs, int trackAt, ref int trackInto) {
         if (!DropRepeatedEdits(edits)) return false;
         if (piece.Text.IndexOf('\\') >= 0)
             foreach (SourceEdit edit in edits.ToArray())
                 if (edit.Length == 0 && edit.Text.Length > 0) GuardMarkerBackslash(piece, edits, edit.Offset);
+        if (WritesIntoMath(piece, edits)) return false;
         if (pairs.Count == 0) return true;
         SourceEdit[] ordered = AscendingEdits(edits);
         string edited = ApplyOrderedEdits(piece.Text, piece.Start, ordered, 0, ordered.Length);
@@ -435,35 +464,65 @@ internal static class MarkdownCommands {
         return false;
     }
 
+    static readonly MarkdownLivePreview.Style[] PlannedStyles = {
+        MarkdownLivePreview.Style.Italic, MarkdownLivePreview.Style.Bold, MarkdownLivePreview.Style.Strike, MarkdownLivePreview.Style.Highlight
+    };
+
+    static int PlannedStyle(string marker) {
+        return marker[0] == '~' ? 2 : marker[0] == '=' ? 3 : marker.Length == 1 ? 0 : 1;
+    }
+
+    static MarkdownLivePreview.Style TokenStyle(MarkdownLivePreview.InlineToken token) {
+        switch (token.Kind) {
+        case MarkdownLivePreview.InlineTokenKind.Emphasis: return MarkdownLivePreview.Style.Italic;
+        case MarkdownLivePreview.InlineTokenKind.Strong: return MarkdownLivePreview.Style.Bold;
+        case MarkdownLivePreview.InlineTokenKind.Strike: return MarkdownLivePreview.Style.Strike;
+        case MarkdownLivePreview.InlineTokenKind.Highlight: return MarkdownLivePreview.Style.Highlight;
+        case MarkdownLivePreview.InlineTokenKind.Html:
+            if (token.Tag == null) return MarkdownLivePreview.Style.None;
+            switch (HtmlEmphasisAlias(token.Tag.Name)) {
+            case "**": return MarkdownLivePreview.Style.Bold;
+            case "*": return MarkdownLivePreview.Style.Italic;
+            case "~~": return MarkdownLivePreview.Style.Strike;
+            case "==": return MarkdownLivePreview.Style.Highlight;
+            default: return MarkdownLivePreview.Style.None;
+            }
+        default: return MarkdownLivePreview.Style.None;
+        }
+    }
+
     static List<MarkdownInlineSpans.Span> UncoveredPairs(InlinePiece piece, string text, List<MarkdownInlineSpans.Span> planned, List<SourceEdit> fixes) {
         bool[] delimiter = new bool[text.Length], opener = new bool[text.Length], closer = new bool[text.Length];
-        int[] italic = new int[text.Length + 1], bold = new int[text.Length + 1];
+        var plain = new int[PlannedStyles.Length][];
+        for (int k = 0; k < plain.Length; k++) plain[k] = new int[text.Length + 1];
         foreach (MarkdownLivePreview.InlineToken token in MarkdownLivePreview.CommandInlineTokens(piece.Document, text, piece.Table)) {
             if (token.Kind != MarkdownLivePreview.InlineTokenKind.Image) MarkdownInlineSpans.MarkRun(delimiter, token.Start, token.BodyStart - token.Start);
             MarkdownInlineSpans.MarkRun(delimiter, token.BodyEnd, token.End - token.BodyEnd);
-            MarkdownLivePreview.Style style = token.Kind == MarkdownLivePreview.InlineTokenKind.Emphasis ? MarkdownLivePreview.Style.Italic
-                : token.Kind == MarkdownLivePreview.InlineTokenKind.Strong ? MarkdownLivePreview.Style.Bold
-                : token.Kind == MarkdownLivePreview.InlineTokenKind.Html && token.Tag != null ? MarkdownLivePreview.HtmlStyle(token.Tag.Name)
-                : MarkdownLivePreview.Style.None;
-            if ((style & (MarkdownLivePreview.Style.Italic | MarkdownLivePreview.Style.Bold)) == 0) continue;
+            MarkdownLivePreview.Style style = TokenStyle(token);
+            bool tracked = false;
+            for (int k = 0; k < plain.Length; k++) {
+                if ((style & PlannedStyles[k]) == 0) continue;
+                tracked = true;
+                plain[k][token.BodyStart]++;
+                plain[k][token.BodyEnd]--;
+            }
+            if (!tracked) continue;
             MarkdownInlineSpans.MarkRun(opener, token.Start, token.BodyStart - token.Start);
             MarkdownInlineSpans.MarkRun(closer, token.BodyEnd, token.End - token.BodyEnd);
-            if ((style & MarkdownLivePreview.Style.Italic) != 0) { italic[token.BodyStart]++; italic[token.BodyEnd]--; }
-            if ((style & MarkdownLivePreview.Style.Bold) != 0) { bold[token.BodyStart]++; bold[token.BodyEnd]--; }
         }
-        int italicDepth = 0, boldDepth = 0, plainItalic = 0, plainBold = 0;
-        for (int p = 0; p <= text.Length; p++) {
-            italicDepth += italic[p]; boldDepth += bold[p];
-            italic[p] = plainItalic; bold[p] = plainBold;
-            if (p == text.Length || delimiter[p] || char.IsWhiteSpace(text[p])) continue;
-            if (italicDepth <= 0) plainItalic++;
-            if (boldDepth <= 0) plainBold++;
+        foreach (int[] row in plain) {
+            int depth = 0, count = 0;
+            for (int p = 0; p <= text.Length; p++) {
+                depth += row[p];
+                row[p] = count;
+                if (p < text.Length && !delimiter[p] && !char.IsWhiteSpace(text[p]) && depth <= 0) count++;
+            }
         }
         return planned.FindAll(delegate(MarkdownInlineSpans.Span span) {
             int start = MapPastFixes(fixes, span.OpenStart), from = MapPastFixes(fixes, span.OpenStart + span.OpenLen);
             int to = MapPastFixes(fixes, span.CloseStart), end = MapPastFixes(fixes, span.CloseStart + span.CloseLen);
-            int[] plain = span.OpenLen == 1 ? italic : bold;
-            return from < to && (plain[to] > plain[from] || Array.IndexOf(opener, false, start, from - start) >= 0
+            int[] counts = plain[PlannedStyle(span.OpenText)];
+            return from < to && (counts[to] > counts[from] || Array.IndexOf(opener, false, start, from - start) >= 0
                 || Array.IndexOf(closer, false, to, end - to) >= 0);
         });
     }
@@ -538,7 +597,7 @@ internal static class MarkdownCommands {
         WidenSelectionToLinks(document, ref selectionStart, ref selectionLength);
         List<LineSegment> segments = InlineSegments(document, selectionStart, selectionLength);
         if (segments.Count == 0) return null;
-        bool htmlEmphasis = marker == "**" || marker == "*";
+        bool htmlEmphasis = true;
         foreach (LineSegment segment in segments) {
             string text = document.GetText(segment.PieceStart, segment.PieceEnd - segment.PieceStart);
             segment.Piece = new InlinePiece(document, text, segment.PieceStart, table || segment.Table, htmlEmphasis);
@@ -660,7 +719,7 @@ internal static class MarkdownCommands {
             }
             if (lead.Length > 0) result.Add(plan.S, 0, lead);
             result.Add(plan.E, 0, marker);
-            PlanPair(pairs, marker, MarkInto(plan.S, 0), MarkInto(plan.E, 0));
+            PlanPair(pairs, marker, lead.Length > 0 ? MarkInto(plan.S, 0) : MarkAt(plan.S), MarkInto(plan.E, 0));
         }
         pairs.AddRange(KeptPairs(piece, removed));
         if (!SettleInlineEdits(piece, result.Edits, pairs)) return null;
@@ -741,7 +800,7 @@ internal static class MarkdownCommands {
         int start, end;
         bool table;
         if (!TryResolvePiece(document, line, offset, maxScanLines, out start, out end, out table)) return null;
-        return new InlinePiece(document, document.GetText(start, end - start), start, table, false);
+        return new InlinePiece(document, document.GetText(start, end - start), start, table, true);
     }
 
     static int SnapHighlightEdge(InlinePiece piece, int at, bool opening) {
@@ -821,6 +880,7 @@ internal static class MarkdownCommands {
             AppendSegment(result, change, ref delta, ref first, ref last);
         }
         if (result.Edits.Count == 0) return null;
+        result.KeepMarks = true;
         result.SelectionStart = first;
         result.SelectionLength = Math.Max(0, last - first);
         result.SortEdits();
@@ -887,10 +947,20 @@ internal static class MarkdownCommands {
         string changed = projected.GetText(2, projected.TextLength - 2);
         if (changed == piece.Text) return OppositeOutcome.Refuse;
         change = new CommandResult();
-        change.Add(piece.Start, piece.Text.Length, changed);
+        AddMinimalReplace(change, piece.Start, piece.Text, changed);
+        change.KeepMarks = true;
         change.SelectionStart = piece.Start + (mappedCaret >= 0 ? mappedCaret : a) - 2;
         change.SelectionLength = mappedCaret >= 0 ? 0 : b - a;
         return OppositeOutcome.Changed;
+    }
+
+    static void AddMinimalReplace(CommandResult result, int offset, string before, string after) {
+        int prefix = 0;
+        int minLen = Math.Min(before.Length, after.Length);
+        while (prefix < minLen && before[prefix] == after[prefix]) prefix++;
+        int suffix = 0;
+        while (suffix < minLen - prefix && before[before.Length - 1 - suffix] == after[after.Length - 1 - suffix]) suffix++;
+        result.Add(offset + prefix, before.Length - prefix - suffix, after.Substring(prefix, after.Length - prefix - suffix));
     }
 
     static bool OppositeRun(InlinePiece piece, InlineRun run, string marker, int start, int end) {
@@ -1167,6 +1237,7 @@ internal static class MarkdownCommands {
         int close = last == null ? plan.E : last.ContentEnd;
         result.Add(close, plan.E - close, trail);
         GuardMarkerBackslash(plan.Piece, result.Edits, plan.S);
+        if (WritesIntoMath(plan.Piece, result.Edits)) return null;
         result.SelectionStart = MapCodeGroupOffset(result.Edits, runs, plan.SelS, false);
         result.SelectionLength = MapCodeGroupOffset(result.Edits, runs, plan.SelE, true) - result.SelectionStart;
         return result;
@@ -1492,8 +1563,13 @@ internal static class MarkdownCommands {
     }
 
     static string HtmlEmphasisAlias(string name) {
-        var style = MarkdownLivePreview.HtmlStyle(name);
-        return style == MarkdownLivePreview.Style.Bold ? "**" : style == MarkdownLivePreview.Style.Italic ? "*" : null;
+        switch (name) {
+        case "strong": case "b": return "**";
+        case "em": case "i": return "*";
+        case "s": case "del": case "strike": return "~~";
+        case "mark": return "==";
+        default: return null;
+        }
     }
 
     static string SpanEmphasisMarker(MarkdownInlineSpans.Span span) {
@@ -1557,7 +1633,7 @@ internal static class MarkdownCommands {
         if (open == null || close == null || string.IsNullOrEmpty(text)) return null;
         string typed = text;
         int origin = caret;
-        if (EndsWithOpenEscape(text) && close.Length > 0 && close[0] != '`') text += "\\";
+        if (EndsWithOpenEscape(text) && close.Length > 0 && MarkdownInlineSpans.CodeClosePrefixLength(close) == 0) text += "\\";
         InlinePiece piece = ResolveInlinePiece(document, document.GetLineByOffset(caret), caret, MarkdownLivePreview.KeystrokeBlockScanLimit);
         if (text.IndexOfAny(new[] { '\r', '\n' }) >= 0) return PlainTyped(document, piece, origin, typed);
         if (piece != null && (exclusiveMarker == "==" || exclusiveMarker == "`")) {
@@ -1586,7 +1662,8 @@ internal static class MarkdownCommands {
                 }
                 string inserted = left + crossOpen + open + text + close + crossClose + right;
                 var split = new CommandResult();
-                split.Add(pieceBase + run.OpenStart, run.CloseEnd - run.OpenStart, inserted);
+                AddMinimalReplace(split, pieceBase + run.OpenStart, value.Substring(run.OpenStart, run.CloseEnd - run.OpenStart), inserted);
+                split.KeepMarks = true;
                 if (!ReadsSplitTyped(piece, run, inserted, left.Length, crossOpen + open, text.Length, close + crossClose)
                     || TypedReadsAsBlock(document, caret, split)) return PlainTyped(document, piece, origin, typed);
                 split.SelectionStart = pieceBase + run.OpenStart + left.Length + crossOpen.Length + open.Length + text.Length;
@@ -1668,14 +1745,19 @@ internal static class MarkdownCommands {
             switch (token.Kind) {
             case MarkdownLivePreview.InlineTokenKind.Emphasis:
             case MarkdownLivePreview.InlineTokenKind.Strong:
+            case MarkdownLivePreview.InlineTokenKind.Strike:
+            case MarkdownLivePreview.InlineTokenKind.Highlight:
                 if (next >= widths.Count || widths[next + 1] != openLength) return false;
+                char runChar = open[widths[next]];
+                bool kindMatches = token.Kind == MarkdownLivePreview.InlineTokenKind.Strike ? runChar == '~'
+                    : token.Kind == MarkdownLivePreview.InlineTokenKind.Highlight ? runChar == '='
+                    : (runChar == '*' || runChar == '_');
+                if (!kindMatches) return false;
                 next += 2;
                 break;
             case MarkdownLivePreview.InlineTokenKind.Code:
                 openLength = closeLength = token.DelimiterLength;
                 break;
-            case MarkdownLivePreview.InlineTokenKind.Strike:
-            case MarkdownLivePreview.InlineTokenKind.Highlight:
             case MarkdownLivePreview.InlineTokenKind.Html:
                 break;
             default:
@@ -1694,17 +1776,23 @@ internal static class MarkdownCommands {
         return MarkdownTableCommands.TryCellInsertText(document, at, 0, text.Replace("\\|", "|"), out text);
     }
 
-    static List<int> DelimiterRuns(string markers, bool closing) {
+    static List<int> DelimiterRuns(string markers, bool closing, bool includeStrikeHighlight = true) {
         var runs = new List<int>();
         for (int i = 0; i < markers.Length; i++) {
             if (markers[i] == '<') {
                 while (i < markers.Length && markers[i] != '>') i++;
                 continue;
             }
-            if (markers[i] != '*' && markers[i] != '_') continue;
+            char ch = markers[i];
+            if (ch != '*' && ch != '_' && (!includeStrikeHighlight || (ch != '~' && ch != '='))) continue;
             int width = 1;
-            while (i + width < markers.Length && markers[i + width] == markers[i]) width++;
+            while (i + width < markers.Length && markers[i + width] == ch) width++;
             int end = i + width;
+            if (ch == '~' || ch == '=') {
+                for (; i + 1 < end; i += 2) { runs.Add(i); runs.Add(2); }
+                i = end - 1;
+                continue;
+            }
             if (!closing && (width & 1) == 1) { runs.Add(i++); runs.Add(1); }
             for (; i + 1 < end; i += 2) { runs.Add(i); runs.Add(2); }
             if (i < end) { runs.Add(i++); runs.Add(1); }
@@ -1714,9 +1802,9 @@ internal static class MarkdownCommands {
     }
 
     static void PlanTypedPairs(List<PlannedPair> pairs, string open, string close, int at, int closeInto) {
-        List<int> opens = DelimiterRuns(open, false), closes = DelimiterRuns(close, true);
+        List<int> opens = DelimiterRuns(open, false, false), closes = DelimiterRuns(close, true, false);
         for (int c = 0, o = opens.Count - 2; c < closes.Count && o >= 0; c += 2, o -= 2) {
-            if (opens[o + 1] != closes[c + 1]) break;
+            if (opens[o + 1] != closes[c + 1] || open[opens[o]] != close[closes[c]]) break;
             PlanPair(pairs, open.Substring(opens[o], opens[o + 1]), MarkInto(at, opens[o]), MarkInto(at, closeInto + closes[c]));
         }
     }
@@ -1785,19 +1873,21 @@ internal static class MarkdownCommands {
             }
         }
         if (captureCrossing) { crossOpen = keepOpen.ToString(); crossClose = keepClose.ToString(); }
-        left = MarkupFragment(value.Substring(highlight.OpenEnd, point - highlight.OpenEnd), string.Empty, closers.ToString(), "==");
-        right = MarkupFragment(value.Substring(point, highlight.CloseStart - point), openers.ToString(), string.Empty, "==");
+        string openMarker = value.Substring(highlight.OpenStart, highlight.OpenEnd - highlight.OpenStart);
+        string closeMarker = value.Substring(highlight.CloseStart, highlight.CloseEnd - highlight.CloseStart);
+        left = MarkupFragment(value.Substring(highlight.OpenEnd, point - highlight.OpenEnd), string.Empty, closers.ToString(), openMarker, closeMarker);
+        right = MarkupFragment(value.Substring(point, highlight.CloseStart - point), openers.ToString(), string.Empty, openMarker, closeMarker);
         return true;
     }
 
-    static string MarkupFragment(string body, string openers, string closers, string marker) {
+    static string MarkupFragment(string body, string openers, string closers, string openMarker, string closeMarker) {
         int a = 0, b = body.Length;
         while (a < b && Char.IsWhiteSpace(body[a])) a++;
         while (b > a && Char.IsWhiteSpace(body[b - 1])) b--;
         if (a == b) return body;
         string inner = body.Substring(a, b - a);
         if (EndsWithOpenEscape(inner)) inner += "\\";
-        return body.Substring(0, a) + marker + openers + inner + closers + marker + body.Substring(b);
+        return body.Substring(0, a) + openMarker + openers + inner + closers + closeMarker + body.Substring(b);
     }
 
     static int MapCaretThroughEdits(List<SourceEdit> edits, int caret) {
@@ -2894,8 +2984,17 @@ internal static class MarkdownCommands {
         LinePrefix prefix = ParsePrefix(text);
         int start = prefix.HeadingLevel > 0 ? prefix.Heading.BodyStart : prefix.BodyStart;
         bool editable = prefix.HeadingLevel > 0 || text.IndexOf('[', start) < 0 || SkipBlockMarker(text, prefix, block, ref start);
+        int end = prefix.HeadingLevel > 0 ? prefix.Heading.BodyEnd : line.Length;
+        if (editable && prefix.HeadingLevel == 0 && start == 0 && text.IndexOf('<') >= 0 && !block.Info.InTable) {
+            InlineHtml.Tag frame, details;
+            if ((InlineHtml.SingleLineBlock(text, out frame) || InlineHtml.DetailsSummaryLine(text, out details, out frame))
+                && MarkdownLivePreview.IsBlockFrame(frame, text, block.Info.Before) && frame.Name != "pre") {
+                start = frame.End;
+                end = frame.CloseStart;
+            }
+        }
         bodyStart = line.Offset + start;
-        bodyEnd = line.Offset + (prefix.HeadingLevel > 0 ? prefix.Heading.BodyEnd : line.Length);
+        bodyEnd = line.Offset + end;
         return editable;
     }
 
@@ -3114,13 +3213,15 @@ internal static class MarkdownCommands {
         return pos >= 0 && sortedPrefixMaxEnd[pos] > offset;
     }
 
-    static void SpliceGuardBlankInEdit(CommandResult result, ref Dictionary<int, int> editTextShift, int resultIdx, int origTextPos, string nl) {
+    static void SpliceGuardBlankInEdit(TextDocument document, CommandResult result, ref Dictionary<int, int> editTextShift, int resultIdx, int origTextPos, string nl) {
         if (editTextShift == null) editTextShift = new Dictionary<int, int>();
         int shift;
         editTextShift.TryGetValue(resultIdx, out shift);
         int pos = origTextPos + shift;
         SourceEdit prev = result.Edits[resultIdx];
-        result.Edits[resultIdx] = new SourceEdit(prev.Offset, prev.Length, prev.Text.Insert(pos, nl));
+        string nextText = prev.Text.Insert(pos, nl);
+        result.Edits[resultIdx] = new SourceEdit(prev.Offset, prev.Length, nextText);
+        if (pos == 0) LineMarks.ExtendGapNote(document, prev.Offset, prev.Text, nextText, prev.Offset + nl.Length, nl.Length);
         editTextShift[resultIdx] = shift + nl.Length;
     }
 
@@ -3130,11 +3231,13 @@ internal static class MarkdownCommands {
         return NewlineConverter.ForLine(document, target, NewlineConverter.DefaultNewline);
     }
 
-    static void InsertGuardBlank(CommandResult result, Dictionary<int, int> offsetToEdit, ref Dictionary<int, int> editTextShift, int lineStart, string nl, bool adjustCaret) {
+    static void InsertGuardBlank(TextDocument document, CommandResult result, Dictionary<int, int> offsetToEdit, ref Dictionary<int, int> editTextShift, int lineStart, string nl, bool adjustCaret) {
         int existing;
         if (offsetToEdit.TryGetValue(lineStart, out existing)) {
             SourceEdit prev = result.Edits[existing];
-            result.Edits[existing] = new SourceEdit(prev.Offset, prev.Length, nl + prev.Text);
+            string nextText = nl + prev.Text;
+            result.Edits[existing] = new SourceEdit(prev.Offset, prev.Length, nextText);
+            LineMarks.ExtendGapNote(document, prev.Offset, prev.Text, nextText, prev.Offset + nl.Length, nl.Length);
             if (editTextShift == null) editTextShift = new Dictionary<int, int>();
             int shift;
             editTextShift.TryGetValue(existing, out shift);
@@ -3269,15 +3372,15 @@ internal static class MarkdownCommands {
                         ? row.PrevDelimiter
                         : GuardBlankNewline(document, prevSurviving, curLine);
                     if (row.PrevNewlineEditResultIdx >= 0) {
-                        SpliceGuardBlankInEdit(result, ref editTextShift, row.PrevNewlineEditResultIdx, row.PrevNewlineEditTextPos, nl);
+                        SpliceGuardBlankInEdit(document, result, ref editTextShift, row.PrevNewlineEditResultIdx, row.PrevNewlineEditTextPos, nl);
                     } else if (row.StartEditResultIdx >= 0 && result.Edits[row.StartEditResultIdx].Offset < curLine.Offset) {
-                        SpliceGuardBlankInEdit(result, ref editTextShift, row.StartEditResultIdx, row.StartEditTextPos, nl);
+                        SpliceGuardBlankInEdit(document, result, ref editTextShift, row.StartEditResultIdx, row.StartEditTextPos, nl);
                     } else if (!IsOffsetStrictlyInsideEdit(sorted, sortedPrefixMaxEnd, curLine.Offset)) {
-                        InsertGuardBlank(result, offsetToEdit, ref editTextShift, curLine.Offset, nl, adjustCaret);
+                        InsertGuardBlank(document, result, offsetToEdit, ref editTextShift, curLine.Offset, nl, adjustCaret);
                     } else if (row.StartEditResultIdx >= 0) {
-                        SpliceGuardBlankInEdit(result, ref editTextShift, row.StartEditResultIdx, row.StartEditTextPos, nl);
+                        SpliceGuardBlankInEdit(document, result, ref editTextShift, row.StartEditResultIdx, row.StartEditTextPos, nl);
                     } else if (row.CharOrig.Length > 0 && row.CharOrig[0] >= 0) {
-                        InsertGuardBlank(result, offsetToEdit, ref editTextShift, row.CharOrig[0], nl, adjustCaret);
+                        InsertGuardBlank(document, result, offsetToEdit, ref editTextShift, row.CharOrig[0], nl, adjustCaret);
                     }
                     finalized.Add(string.Empty);
                     if (startLine.LineNumber <= 200 && newLineNum <= 200)
@@ -3320,7 +3423,7 @@ internal static class MarkdownCommands {
                     nextNew = MarkdownLivePreview.StepGuardPlannedRow(document, startLine, plannedLast, finalized, pTexts, donePending, newLineNum, newFront, newState, out newIsSetext);
                 } else {
                     string nl = GuardBlankNewline(document, prevTrail, origLine);
-                    InsertGuardBlank(result, offsetToEdit, ref editTextShift, origLine.Offset, nl, adjustCaret);
+                    InsertGuardBlank(document, result, offsetToEdit, ref editTextShift, origLine.Offset, nl, adjustCaret);
                     finalized.Add(string.Empty);
                     finalized.Add(origText);
                     plannedLast = origLine;
@@ -3939,9 +4042,15 @@ internal static class MarkdownCommands {
             DocumentLine next = document.GetLineByOffset(offset);
             if (next != null && next.Length > 0) trailing += newline;
         }
+        int addedLines = 0;
+        if (!terminated && !(line.Length == 0 && line.Offset == 0)) addedLines++;
+        if (line.Length > 0) addedLines++;
+        int ruleLine = line.LineNumber + (terminated ? 1 : 0) + addedLines;
+        string rule = ruleLine <= 200 && document.LineCount > 0 && MarkdownLivePreview.FrontMatterEnd(document) == 0
+            && MarkdownLivePreview.IsFrontMatterOpener(LineText(document, document.GetLineByNumber(1))) ? "***" : "---";
         CommandResult result = new CommandResult();
-        result.Add(offset, 0, leading + "---" + (trailing.Length > 0 ? trailing : newline));
-        result.SelectionStart = offset + leading.Length + 3 + newline.Length;
+        result.Add(offset, 0, leading + rule + (trailing.Length > 0 ? trailing : newline));
+        result.SelectionStart = offset + leading.Length + rule.Length + newline.Length;
         result.SelectionLength = 0;
         return result;
     }
@@ -4336,7 +4445,7 @@ internal static class MarkdownCommands {
         LinkSpan existing;
         if (FindLinkEdit(document, selectionStart, selectionLength, out existing))
             return EditLinkDestination(document, existing, selectionStart, selectionLength, url);
-        if (SelectionTouchesInlineCode(document, selectionStart, selectionLength)) return null;
+        if (SelectionTouchesInlineCode(document, selectionStart, selectionLength) || TouchesHtmlAnchor(document, selectionStart, selectionLength)) return null;
         CommandResult result = new CommandResult();
         if (selectionLength == 0) {
             int offset; string piece; bool underlined = false, table;
@@ -4347,14 +4456,17 @@ internal static class MarkdownCommands {
             int bangShift = AddNewLink(result, selectionStart, 0, link, piece, selectionStart - offset);
             result.SelectionStart = selectionStart + bangShift + link.Length;
             result.SelectionLength = 0;
+            if (!table) GuardSetextAfterEdits(document, result);
             result.SortEdits();
             return result;
         }
         List<LineSegment> segments = InlineSegments(document, selectionStart, selectionLength);
         if (segments.Count == 0) return null;
         string target = SerializeLinkDestination(NormalizeLinkDestination(url));
+        bool anyNonTable = false;
         for (int i = 0; i < segments.Count; i++) {
             LineSegment segment = segments[i];
+            if (!segment.Table) anyNonTable = true;
             string piece = document.GetText(segment.PieceStart, segment.PieceEnd - segment.PieceStart);
             int start = segment.Start - segment.PieceStart, end = segment.End - segment.PieceStart;
             bool underlined;
@@ -4368,11 +4480,13 @@ internal static class MarkdownCommands {
             if (segments.Count == 1 && segment.Start == selectionStart && end - start == selectionLength) {
                 result.SelectionStart = selectionStart + bangShift + (underlined ? 0 : UnderlineOpen.Length) + 1;
                 result.SelectionLength = label.Length;
+                if (!segment.Table) GuardSetextAfterEdits(document, result);
                 result.SortEdits();
                 return result;
             }
         }
         if (result.Edits.Count == 0) return null;
+        if (anyNonTable) GuardSetextAfterEdits(document, result);
         FinishSelection(result, selectionStart, selectionStart + selectionLength);
         return result;
     }
@@ -4634,6 +4748,28 @@ internal static class MarkdownCommands {
         return text.ToString();
     }
 
+    static bool TouchesHtmlAnchor(TextDocument document, int start, int length) {
+        if (length == 0) {
+            int offset; string piece; bool table;
+            if (!InlinePieceSlice(document, start, out offset, out piece, out table) || piece.IndexOf('<') < 0) return false;
+            return PieceTouchesHtmlAnchor(document, piece, table, start - offset, start - offset, false);
+        }
+        foreach (LineSegment segment in InlineSegments(document, start, length)) {
+            string piece = document.GetText(segment.PieceStart, segment.PieceEnd - segment.PieceStart);
+            if (piece.IndexOf('<') < 0) continue;
+            if (PieceTouchesHtmlAnchor(document, piece, segment.Table, segment.Start - segment.PieceStart, segment.End - segment.PieceStart, true)) return true;
+        }
+        return false;
+    }
+
+    static bool PieceTouchesHtmlAnchor(TextDocument document, string piece, bool table, int start, int end, bool range) {
+        foreach (var token in MarkdownLivePreview.CommandInlineTokens(document, piece, table))
+            if (token.Kind == MarkdownLivePreview.InlineTokenKind.Html && token.Tag != null && token.Tag.Name == "a"
+                && (range ? token.Start < end && start < token.End : token.Start < start && start < token.End)
+                && !string.IsNullOrEmpty(InlineHtml.Attribute(piece, token.Tag, "href"))) return true;
+        return false;
+    }
+
     internal static CommandResult InsertImages(TextDocument document, int caretOffset, IList<string> references, IList<string> alts, string selectedNewline = NewlineConverter.DefaultNewline) {
         if (!Validate(document, caretOffset, 0)) return null;
         if (references == null || alts == null || references.Count == 0 || references.Count != alts.Count) return null;
@@ -4647,12 +4783,7 @@ internal static class MarkdownCommands {
             if (CaretInsideInlineCode(document, caretOffset) || SelectionTouchesInlineMath(document, caretOffset, 0)) return null;
             LinkSpan link;
             if (FindLinkEdit(document, caretOffset, 0, out link)) return null;
-            int offset; string piece; bool table;
-            if (InlinePieceSlice(document, caretOffset, out offset, out piece, out table) && piece.IndexOf('<') >= 0) {
-                foreach (var token in MarkdownLivePreview.CommandInlineTokens(document, piece, table))
-                    if (token.Kind == MarkdownLivePreview.InlineTokenKind.Html && token.Tag != null && token.Tag.Name == "a" && token.Start < caretOffset - offset && caretOffset - offset < token.End &&
-                        !string.IsNullOrEmpty(InlineHtml.Attribute(piece, token.Tag, "href"))) return null;
-            }
+            if (TouchesHtmlAnchor(document, caretOffset, 0)) return null;
         }
         DocumentLine line = document.GetLineByOffset(caretOffset);
         bool row = prefix.Length == 0 && TableLineKind(document, line) == 1;
@@ -4664,7 +4795,7 @@ internal static class MarkdownCommands {
         }
         CommandResult result = new CommandResult();
         result.Add(caretOffset, 0, text.ToString());
-        if (prefix.Length != 0) GuardSetextAfterEdits(document, result);
+        if (!row) GuardSetextAfterEdits(document, result);
         FinishSelection(result, caretOffset, caretOffset);
         return result;
     }
@@ -4763,6 +4894,7 @@ internal static class MarkdownCommands {
         if (!Validate(document, caret, 0)) return null;
         if (TouchesCode(document, caret, 0)) return null;
         if (!CaretInEditableText(document, ref caret)) return null;
+        if (value != null && SelectionTouchesInlineMath(document, caret, 0)) return null;
         if (value != null && CaretInsideInlineCode(document, caret) && !IsStrictlyInsideWord(document, caret)) return null;
         if (IsStrictlyInsideWord(document, caret)) {
             int wordStart, wordEnd;
@@ -5027,11 +5159,15 @@ internal static class MarkdownCommands {
     }
 
     static CommandResult SetSpanPropertyRange(TextDocument document, int selectionStart, int selectionLength, string property, string value) {
+        return SetSpanPropertyRange(document, null, selectionStart, selectionLength, property, value, true);
+    }
+
+    static CommandResult SetSpanPropertyRange(TextDocument document, InlinePiece prepared, int selectionStart, int selectionLength, string property, string value, bool allowAcross) {
         SpanMatch match;
         List<SpanMatch> enclosed;
         CommandResult crossing;
         InlinePiece inline;
-        if (!TryFindSpan(document, ref selectionStart, ref selectionLength, property, value, out match, out enclosed, out crossing, out inline)) return null;
+        if (!TryFindSpan(document, prepared, ref selectionStart, ref selectionLength, property, value, allowAcross, out match, out enclosed, out crossing, out inline)) return null;
         if (crossing != null) return crossing;
         if (selectionLength <= 0) return null;
         if (value == null && inline != null) {
@@ -5039,30 +5175,34 @@ internal static class MarkdownCommands {
             CommandResult split = ClearPartialSpan(inline, selectionStart, selectionLength, property, out found);
             if (found) return split;
         }
+        bool detached = prepared != null;
         if (match == null) {
             int selectionEnd = selectionStart + selectionLength;
-            List<SourceEdit> edits = SpanRemovals(document, selectionStart, selectionLength, enclosed, property);
+            List<SourceEdit> edits = SpanRemovals(document, detached ? inline : null, selectionStart, selectionLength, enclosed, property);
             if (value != null) {
                 edits.Add(new SourceEdit(selectionStart, 0, SpanOpening(property, value)));
                 edits.Add(new SourceEdit(selectionEnd, 0, SpanClose));
             } else if (edits.Count == 0) return null;
-            return JoinSpanEdits(document, inline, edits, selectionStart, selectionEnd);
+            return JoinSpanEdits(document, inline, edits, selectionStart, selectionEnd, detached);
         }
 
         int innerLength = match.InnerEnd - match.InnerStart;
-        List<SourceEdit> removals = SpanRemovals(document, match.InnerStart, innerLength, enclosed, property);
-        string oldStyle = document.GetText(match.StyleStart, match.StyleLength);
+        List<SourceEdit> removals = SpanRemovals(document, detached ? inline : null, match.InnerStart, innerLength, enclosed, property);
+        string oldStyle = detached ? inline.Text.Substring(match.StyleStart - inline.Start, match.StyleLength) : document.GetText(match.StyleStart, match.StyleLength);
         string newStyle = value == null && !InlineHtml.HasStyleProperty(oldStyle, property) ? oldStyle : MergeStyle(oldStyle, property, value);
         bool styleChanged = !string.Equals(newStyle, oldStyle, StringComparison.Ordinal);
         if (!styleChanged && removals.Count == 0) return null;
-        if (styleChanged && newStyle.Length == 0 && !SpanHasOtherAttributes(document, match)) {
+        bool hasOther = detached
+            ? SpanHasOtherAttributes(inline.Text, match.SpanStart - inline.Start, match.InnerStart - inline.Start, match.AttributeStart - inline.Start, match.AttributeEnd - inline.Start)
+            : SpanHasOtherAttributes(document, match);
+        if (styleChanged && newStyle.Length == 0 && !hasOther) {
             removals.Add(new SourceEdit(match.SpanStart, match.InnerStart - match.SpanStart, string.Empty));
             removals.Add(new SourceEdit(match.InnerEnd, match.SpanEnd - match.InnerEnd, string.Empty));
-            return JoinSpanEdits(document, inline, removals, match.InnerStart, match.InnerEnd);
+            return JoinSpanEdits(document, inline, removals, match.InnerStart, match.InnerEnd, detached);
         }
         string body = null;
         if (removals.Count > 0) {
-            CommandResult inner = JoinSpanEdits(document, inline, removals, match.InnerStart, match.InnerEnd);
+            CommandResult inner = JoinSpanEdits(document, inline, removals, match.InnerStart, match.InnerEnd, detached, combine: true);
             if (inner == null || inner.Edits[0].Offset != match.InnerStart || inner.Edits[0].Length != innerLength) return null;
             body = inner.Edits[0].Text;
         }
@@ -5089,16 +5229,18 @@ internal static class MarkdownCommands {
         return result;
     }
 
-    static CommandResult JoinSpanEdits(TextDocument document, InlinePiece inline, List<SourceEdit> edits, int start, int end) {
+    static CommandResult JoinSpanEdits(TextDocument document, InlinePiece inline, List<SourceEdit> edits, int start, int end, bool detached, bool combine = false) {
         if (inline != null && !SettleInlineEdits(inline, edits, KeptPairs(inline, null))) return null;
-        SourceEdit[] ordered = AscendingEdits(edits);
-        int first = Math.Min(start, ordered[0].Offset), last = end;
-        foreach (SourceEdit edit in ordered) last = Math.Max(last, edit.Offset + edit.Length);
         var joined = new CommandResult();
         joined.Edits.AddRange(edits);
         FinishSelection(joined, start, end);
+        if (detached && !combine) { joined.SortEdits(); return joined; }
+        SourceEdit[] ordered = AscendingEdits(edits);
+        int first = Math.Min(start, ordered[0].Offset), last = end;
+        foreach (SourceEdit edit in ordered) last = Math.Max(last, edit.Offset + edit.Length);
         joined.Edits.Clear();
-        joined.Add(first, last - first, ApplyOrderedEdits(document.GetText(first, last - first), first, ordered, 0, ordered.Length));
+        string slice = detached ? inline.Text.Substring(first - inline.Start, last - first) : document.GetText(first, last - first);
+        joined.Add(first, last - first, ApplyOrderedEdits(slice, first, ordered, 0, ordered.Length));
         return joined;
     }
 
@@ -5134,6 +5276,7 @@ internal static class MarkdownCommands {
             if (a >= b) return null;
             if (a == beforeA && b == beforeB) break;
         }
+        if (PointInsideOriginalMath(inline, a) || PointInsideOriginalMath(inline, b)) return null;
         var leftTags = new List<MarkdownInlineSpans.Span>();
         var rightTags = new List<MarkdownInlineSpans.Span>();
         foreach (var pair in pairs) {
@@ -5339,6 +5482,7 @@ internal static class MarkdownCommands {
         if (pair.Kind != MarkdownInlineSpans.SpanKind.Tag) return false;
         InlineHtml.Tag tag = InlineHtml.Read(pair.OpenText, 0);
         if (tag == null) return false;
+        if (InlineHtml.BlockName(tag.Name)) return false;
         int start, length, attributeStart, attributeEnd;
         return tag.Name != "span" || !FindSpanStyle(pair.OpenText, tag, out start, out length, out attributeStart, out attributeEnd);
     }
@@ -5364,6 +5508,8 @@ internal static class MarkdownCommands {
             while (to < text.Length && MarkdownLivePreview.IsInlineFlankingWhitespace(text[to])) to++;
         foreach (var pair in left) if (from <= pair.OpenStart + pair.OpenLen) return null;
         foreach (var pair in right) if (to >= pair.CloseStart) return null;
+        if (PointInsideOriginalMath(inline, from) || PointInsideOriginalMath(inline, start)
+            || PointInsideOriginalMath(inline, end) || PointInsideOriginalMath(inline, to)) return null;
         string leftClose, leftOpen, rightClose, rightOpen;
         MarkdownInlineSpans.SplitMarkers(left, out leftClose, out leftOpen);
         MarkdownInlineSpans.SplitMarkers(right, out rightClose, out rightOpen);
@@ -5390,21 +5536,26 @@ internal static class MarkdownCommands {
         return result;
     }
 
-    static bool TryFindSpan(TextDocument document, ref int selectionStart, ref int selectionLength, string property, string value,
+    static bool TryFindSpan(TextDocument document, InlinePiece prepared, ref int selectionStart, ref int selectionLength, string property, string value, bool allowAcross,
         out SpanMatch match, out List<SpanMatch> enclosed, out CommandResult crossing, out InlinePiece inline) {
         match = null;
         enclosed = null;
         crossing = null;
-        inline = null;
+        inline = prepared;
         int pieceStart;
         string piece;
         bool table;
-        if (!InlinePieceSlice(document, selectionStart, out pieceStart, out piece, out table))
+        if (prepared != null) {
+            pieceStart = prepared.Start;
+            piece = prepared.Text;
+            table = prepared.Table;
+        } else if (!InlinePieceSlice(document, selectionStart, out pieceStart, out piece, out table)) {
             return !SelectionTouchesInlineCode(document, selectionStart, selectionLength);
+        }
         int start = selectionStart - pieceStart, end = start + selectionLength;
         if (start < 0 || end > piece.Length) return !SelectionTouchesInlineCode(document, selectionStart, selectionLength);
         if (value == null && piece.IndexOf('<') < 0) return true;
-        inline = new InlinePiece(document, piece, pieceStart, table, false);
+        if (inline == null) inline = new InlinePiece(document, piece, pieceStart, table, false);
         WidenToCodeRun(inline.Runs, 0, ref start, ref end);
         selectionStart = pieceStart + start;
         selectionLength = end - start;
@@ -5429,8 +5580,8 @@ internal static class MarkdownCommands {
                 if (end < tag.CloseEnd) rightEdge = tag;
             }
             if (leftEdge != null || rightEdge != null) {
-                if (outerCount > 1) {
-                    crossing = ClearAcrossSpanEdges(document, pieceStart, start, end, property, leftEdge, rightEdge);
+                if (allowAcross && outerCount > 1) {
+                    crossing = ClearAcrossSpanEdges(inline, start, end, property, leftEdge, rightEdge);
                     return crossing != null;
                 }
                 InlineHtml.Tag overlap = leftEdge ?? rightEdge;
@@ -5477,6 +5628,7 @@ internal static class MarkdownCommands {
             }
         }
         if (left.Count != 0 || right.Count != 0) {
+            if (PointInsideOriginalMath(inline, start) || PointInsideOriginalMath(inline, end)) return false;
             crossing = WrapCrossedStylePairs(inline, start, end, property, value, left, right, runCount);
             if (crossing == null) {
                 foreach (var pair in left) end = Math.Min(end, pair.CloseStart);
@@ -5490,24 +5642,52 @@ internal static class MarkdownCommands {
         return true;
     }
 
-    static CommandResult ClearAcrossSpanEdges(TextDocument document, int pieceStart, int start, int end, string property,
+    static CommandResult ClearAcrossSpanEdges(InlinePiece inline, int start, int end, string property,
         InlineHtml.Tag left, InlineHtml.Tag right) {
-        var parts = new List<CommandResult>();
-        if (left != null) parts.Add(SetSpanPropertyRange(document, pieceStart + start, left.CloseStart - start, property, null));
+        int pieceStart = inline.Start;
+        string working = inline.Text;
+        InlinePiece current = inline;
+        int selStart = pieceStart + start, selEnd = pieceStart + end;
+        bool changed = false;
         int middleStart = left == null ? start : left.CloseEnd;
         int middleEnd = right == null ? end : right.Start;
-        if (middleStart < middleEnd) parts.Add(SetSpanPropertyRange(document, pieceStart + middleStart, middleEnd - middleStart, property, null));
-        if (right != null) parts.Add(SetSpanPropertyRange(document, pieceStart + right.End, end - right.End, property, null));
-        var result = new CommandResult();
-        int delta = 0, first = -1, last = 0;
-        foreach (CommandResult part in parts) {
-            if (part == null) continue;
-            AppendSegment(result, part, ref delta, ref first, ref last);
+        int[] starts = { right == null ? 0 : right.End, middleStart, start };
+        int[] ends = { right == null ? 0 : end, middleEnd, left == null ? 0 : left.CloseStart };
+        for (int step = 0; step < 3; step++) {
+            if (starts[step] >= ends[step]) continue;
+            CommandResult part = SetSpanPropertyRange(inline.Document, current, pieceStart + starts[step], ends[step] - starts[step], property, null, false);
+            if (part == null || part.Edits.Count == 0) continue;
+            SourceEdit[] ordered = AscendingEdits(part.Edits);
+            int prevEnd = pieceStart;
+            for (int i = 0; i < ordered.Length; i++) {
+                SourceEdit edit = ordered[i];
+                if (edit.Offset < prevEnd || edit.Offset + edit.Length > pieceStart + working.Length) return null;
+                prevEnd = edit.Offset + edit.Length;
+            }
+            string next = ApplyOrderedEdits(working, pieceStart, ordered, 0, ordered.Length);
+            selStart = MapPosition(ordered, selStart, true);
+            selEnd = MapPosition(ordered, selEnd, false);
+            if (step == 0) selEnd = part.SelectionStart + part.SelectionLength;
+            else if (step == 1) {
+                if (left == null) selStart = part.SelectionStart;
+                if (right == null) selEnd = part.SelectionStart + part.SelectionLength;
+            } else selStart = part.SelectionStart;
+            for (int k = step + 1; k < starts.Length; k++) {
+                if (starts[k] >= ends[k]) continue;
+                starts[k] = MapPosition(ordered, pieceStart + starts[k], true) - pieceStart;
+                ends[k] = MapPosition(ordered, pieceStart + ends[k], false) - pieceStart;
+            }
+            working = next;
+            current = new InlinePiece(inline.Document, working, pieceStart, inline.Table, inline.HtmlEmphasis);
+            changed = true;
         }
-        if (result.Edits.Count == 0) return null;
-        result.SelectionStart = first;
-        result.SelectionLength = last - first;
-        result.SortEdits();
+        if (!changed || working == inline.Text) return null;
+        int prefix = 0;
+        while (prefix < inline.Text.Length && prefix < working.Length && inline.Text[prefix] == working[prefix]) prefix++;
+        int oldEnd = inline.Text.Length, newEnd = working.Length;
+        while (oldEnd > prefix && newEnd > prefix && inline.Text[oldEnd - 1] == working[newEnd - 1]) { oldEnd--; newEnd--; }
+        var result = new CommandResult { SelectionStart = selStart, SelectionLength = Math.Max(0, selEnd - selStart) };
+        result.Add(pieceStart + prefix, oldEnd - prefix, working.Substring(prefix, newEnd - prefix));
         return result;
     }
 
@@ -5519,9 +5699,10 @@ internal static class MarkdownCommands {
             AttributeEnd=offset + attributeEnd, InnerStart=offset + tag.End, InnerEnd=offset + tag.CloseStart };
     }
 
-    static List<SourceEdit> SpanRemovals(TextDocument document, int start, int length, List<SpanMatch> enclosed, string property) {
+    static List<SourceEdit> SpanRemovals(TextDocument document, InlinePiece detached, int start, int length, List<SpanMatch> enclosed, string property) {
+        string slice = detached != null ? detached.Text.Substring(start - detached.Start, length) : document.GetText(start, length);
         return enclosed == null ? new List<SourceEdit>()
-            : new List<SourceEdit>(SpanPropertyRemovals(document.GetText(start, length), start, enclosed, property));
+            : new List<SourceEdit>(SpanPropertyRemovals(slice, start, enclosed, property));
     }
 
     static string StripSpanProperty(TextDocument document, string selected, string property, bool table) {

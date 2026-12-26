@@ -419,7 +419,7 @@ public partial class MainWindow {
     }
     static void SeparateJoinedNewlines(TextDocument document,List<DocumentHistory.Edit> parts){
         var ordered=new List<DocumentHistory.Edit>(parts);ordered.Reverse();
-        for(int k=0;k<ordered.Count;k++){
+        for(int k=ordered.Count-1;k>=0;k--){
             var part=ordered[k];
             bool adjacentBefore=k>0&&ordered[k-1].At+ordered[k-1].Removed.Length==part.At;
             if(!adjacentBefore&&part.At>0&&document.GetCharAt(part.At-1)=='\r'&&(part.At>=document.TextLength||document.GetCharAt(part.At)!='\n')){
@@ -488,6 +488,7 @@ public partial class MainWindow {
             int start=0,length=0;
             if(parts.Count>0){
                 changed=true;source.RunBulkUpdate(delegate{
+                    if(result.KeepMarks)LineMarks.NoteRewrite(document);
                     foreach(var part in parts)document.Replace(part.At,part.Removed.Length,part.Inserted);
                     start=Math.Max(0,Math.Min(result.SelectionStart,document.TextLength));
                     length=Math.Max(0,Math.Min(result.SelectionLength,document.TextLength-start));
@@ -498,7 +499,7 @@ public partial class MainWindow {
                 length=Math.Max(0,Math.Min(result.SelectionLength,document.TextLength-start));
             }
             if(!typedRun)source.Select(start,length);
-            if(!typedRun)History.RecordChanges(parts,beforeCaret,source.CaretIndex,beforeSelectionStart,beforeSelectionLength,beforeSelectionStart>=0?source.SelectionStart:-1,source.SelectionLength,chapterMove);
+            if(!typedRun)History.RecordChanges(parts,beforeCaret,source.CaretIndex,beforeSelectionStart,beforeSelectionLength,beforeSelectionStart>=0?source.SelectionStart:-1,source.SelectionLength,chapterMove,document,result.KeepMarks);
             if(parts.Count>0){sourceSnapshotDirty=true;sourceOutlineDirty=true;}
         }catch(Exception ex){
             loading=true;
@@ -798,14 +799,22 @@ public partial class MainWindow {
         }
         CommandResult link=MarkdownCommands.InsertLink(document,start,length,url);
         if(link==null||link.Edits.Count==0)return false;
-        SourceEdit edit=link.Edits[0];
+        int linkIndex=-1;
+        for(int i=0;i<link.Edits.Count;i++){
+            SourceEdit candidate=link.Edits[i];
+            if(candidate.Offset<=line.EndOffset){linkIndex=i;break;}
+        }
+        if(linkIndex<0)return false;
+        SourceEdit edit=link.Edits[linkIndex];
         bool clamped=length==0&&edit.Length==0&&edit.Offset>start&&edit.Offset<=line.EndOffset;
         if(!clamped&&(edit.Offset!=start||edit.Length!=length))return false;
         int after=edit.Offset+edit.Text.Length;
-        for(int i=1;i<link.Edits.Count;i++){
-            SourceEdit prior=link.Edits[i];
-            if(prior.Offset+prior.Length>edit.Offset)return false;
-            after+=prior.Text.Length-prior.Length;
+        for(int i=0;i<link.Edits.Count;i++){
+            if(i==linkIndex)continue;
+            SourceEdit other=link.Edits[i];
+            if(other.Offset>=line.EndOffset)continue;
+            if(other.Offset+other.Length>edit.Offset)return false;
+            after+=other.Text.Length-other.Length;
         }
         link.SelectionStart=after;link.SelectionLength=0;
         ApplyPasteResult(link,start,length);
@@ -1435,12 +1444,12 @@ public partial class MainWindow {
         string[] lines=MarkdownInlineSpans.PasteLines(markdown);
         bool[] blocks=!code&&!plain?MarkdownInlineSpans.PastedBlockLines(lines):null;
         if(blocks!=null)StripMatchingPastePairs(lines,blocks,enclosing);
-        int editStart,editEnd;string before,after;bool trailingEmptyLine;
+        int editStart,editEnd,trailingSuffixLen;string before,after;bool trailingEmptyLine;
         string balanced=MarkdownInlineSpans.BalancePastedLines(spans,enclosing,text,from,to,lines,blocks,newline,code,
-            out editStart,out editEnd,out before,out after,out trailingEmptyLine);
+            out editStart,out editEnd,out before,out after,out trailingEmptyLine,out trailingSuffixLen);
         bool hasSuffix=after.Length>0||editEnd<text.Length;
         if(prefix!=null)balanced=ContinuePastedLines(balanced,prefix,newline,hasSuffix,nextNumber,PastedListContent(original),hasSuffix&&trailingEmptyLine,text.Substring(0,editStart)+before);
-        var result=new CommandResult {SelectionStart=lineOffset+editStart+before.Length+balanced.Length};
+        var result=new CommandResult {SelectionStart=lineOffset+editStart+before.Length+balanced.Length-trailingSuffixLen};
         string replacement=before+balanced+after;
         if(project){
             string updated=text.Substring(0,editStart)+replacement+text.Substring(editEnd);
@@ -1764,7 +1773,7 @@ public partial class MainWindow {
         int total=0;
         foreach(ICSharpCode.AvalonEdit.Editing.SelectionSegment segment in source.TextArea.Selection.Segments){segments.Add(segment);total+=segment.Length;}
         if(total<=0)return "";
-        bool raw=PlainText||total>MarkdownClipboard.MaxCopyChars;
+        bool raw=PlainText||!LivePreviewAttached||total>MarkdownClipboard.MaxCopyChars;
         var rows=new System.Text.StringBuilder();
         for(int i=0;i<segments.Count;i++){
             if(i>0)rows.Append(documentNewline);
@@ -1945,17 +1954,24 @@ public partial class MainWindow {
             relative=settled;
         }
         string closing,opening;
-        int left,right;
-        bool splitPairs=MarkdownInlineSpans.Split(spans,info.Text,relative,out left,out right,out closing,out opening);
+        int left,right,openingSuffixLen=0;
+        bool splitPairs=MarkdownInlineSpans.Split(spans,info.Text,relative,out left,out right,out closing,out opening,out openingSuffixLen);
         if(!splitPairs){
             if(!moved&&!MarkdownInlineSpans.TouchesMarker(spans,relative))return null;
-            closing="";opening="";left=relative;right=relative;
+            closing="";opening="";left=relative;right=relative;openingSuffixLen=0;
             while(right<info.Text.Length&&(info.Text[right]==' '||info.Text[right]=='\t'))right++;
         }
-        string leftSpace=info.Text.Substring(left,relative-left),rightSpace="";
+        int spaceStart=relative;
+        while(spaceStart>left&&MarkdownLivePreview.IsInlineFlankingWhitespace(info.Text[spaceStart-1]))spaceStart--;
+        string leftSpace=info.Text.Substring(spaceStart,relative-spaceStart),rightSpace="";
         int tail=right;
         string codeLeft="",codeRight="";int codeLead=0;
         if(splitPairs)SplitInlineCode(spans,info.Text,relative,ref left,ref right,ref closing,ref opening,out codeLeft,out codeRight,out codeLead);
+        if(codeRight.Length==0&&opening.Length>0&&right<info.Text.Length&&info.Text[right]=='~'&&AllChar(opening,'~')){
+            int tildes=opening.Length;
+            while(right+tildes-opening.Length<info.Text.Length&&info.Text[right+tildes-opening.Length]=='~')tildes++;
+            if(tildes>=3)codeRight="\\";
+        }
         int editOffset=line.Offset+left,editLength=right-left;
         CommandResult inherited=MarkdownStructuralInput.Enter(document,offset,0,keyEnter,false,documentNewline,line.Offset+tail);
         if(!splitPairs&&inherited!=null){
@@ -1970,7 +1986,7 @@ public partial class MainWindow {
                 if(codeLeft.Length>0)for(int j=0;j<inherited.Edits.Count;j++)if(j!=i&&inherited.Edits[j].Offset<editOffset+editLength&&inherited.Edits[j].Offset+inherited.Edits[j].Length>editOffset)return null;
                 string inserted=codeLeft+closing+leftSpace+(edit.Text==null?"":edit.Text)+rightSpace+opening+codeRight;
                 inherited.Edits[i]=new SourceEdit(editOffset,editLength,inserted);
-                inherited.SelectionStart=editOffset+inserted.Length-codeRight.Length+codeLead;
+                inherited.SelectionStart=editOffset+inserted.Length-codeRight.Length-openingSuffixLen+codeLead;
                 inherited.SelectionLength=0;
                 inherited.SortEdits();
                 return inherited;
@@ -1980,7 +1996,7 @@ public partial class MainWindow {
         string newline=NewlineConverter.ForLine(document,line,documentNewline);
         string split=codeLeft+closing+leftSpace+newline+rightSpace+opening+codeRight;
         result.Add(editOffset,editLength,split);
-        result.SelectionStart=editOffset+split.Length-codeRight.Length+codeLead;
+        result.SelectionStart=editOffset+split.Length-codeRight.Length-openingSuffixLen+codeLead;
         result.SelectionLength=0;
         result.SortEdits();
         return result;
@@ -2012,6 +2028,10 @@ public partial class MainWindow {
         int settled=MarkdownInlineSpans.StepOut(spans,info.Text,relative);
         if(settled!=relative||MarkdownInlineSpans.TouchesMarker(spans,relative))return settled;
         return -1;
+    }
+    static bool AllChar(string text,char ch){
+        for(int i=0;i<text.Length;i++)if(text[i]!=ch)return false;
+        return text.Length>0;
     }
     static bool InsideMarkerRun(MarkdownLivePreview.LineInfo info,int relative){
         foreach(MarkdownLivePreview.Replacement marker in info.Replacements){

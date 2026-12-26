@@ -494,10 +494,6 @@ internal static partial class MarkdownLivePreview {
         DispatcherOperation mermaidPreWork;
         DocumentLine mermaidPreSeen;
         double mermaidPreSeenOffset = double.NaN;
-        int mermaidAnchorLine;
-        double mermaidAnchorY;
-        int mermaidAnchorCaretLine;
-        DispatcherOperation mermaidAnchorWork;
         bool mermaidEdited;
         bool mermaidFenceEdit, mermaidPreStateKnown, mermaidLongPlain;
         BlockState mermaidPreState;
@@ -970,6 +966,11 @@ internal static partial class MarkdownLivePreview {
                 if (!info.Mermaid) continue;
                 if (mermaid != null && mermaid.ContainsKey(line)) continue;
                 PrepareMermaid(line, info);
+                MermaidBlock preparedBlock;
+                VisualLine existing = View.GetVisualLine(line.LineNumber);
+                if (existing != null && mermaid != null && mermaid.TryGetValue(line, out preparedBlock) &&
+                    preparedBlock.Folded && preparedBlock.Closer != null && existing.LastDocumentLine != preparedBlock.Closer)
+                    View.Redraw(existing);
                 prepared++;
                 if (prepared >= MermaidRender.PreRenderBlocks) break;
             }
@@ -1220,20 +1221,21 @@ internal static partial class MarkdownLivePreview {
                     !disposed && MermaidAlive(block.Opener) && View.GetVisualLine(block.Opener.LineNumber) == null)
                     View.GetOrConstructVisualLine(block.Opener);
             }
-            if (!above || mermaidAnchorWork != null || htmlTableAnchorWork != null) return;
+            if (!above || FoldAnchorPending) return;
             View.EnsureVisualLines();
             double after = View.GetVisualTopByDocumentLine(postAnchor) - View.VerticalOffset;
             if (Math.Abs(after - before) <= 0.5) return;
             scrolling = true;
-            try { Editor.ScrollToVerticalOffset(View.VerticalOffset + (after - before)); }
+            try { MainWindow.ScrollVerticalPreservingHold(Editor, View.VerticalOffset + (after - before)); }
             finally { scrolling = false; }
         }
         void MermaidRowNow(DocumentLine opener) {
+            if (disposed || !MermaidAlive(opener)) return;
+            VisualLine stale = View.GetVisualLine(opener.LineNumber);
+            if (stale != null) View.Redraw(stale);
 #if PROBES
             if (MermaidRender.CaretAnchorOff) return;
 #endif
-            if (disposed || !MermaidAlive(opener)) return;
-            if (View.GetVisualLine(opener.LineNumber) != null) return;
             View.GetOrConstructVisualLine(opener);
         }
         void MermaidCollectCaretRange(int from, int to, ref List<MermaidBlock> candidates, ref HashSet<MermaidBlock> seen) {
@@ -1294,9 +1296,10 @@ internal static partial class MarkdownLivePreview {
                 MermaidRender.DiagCaretBlockVisits++;
 #endif
                 if (MermaidPending(block)) {
-                    if (block.Folded && anchorLine == 0) MermaidAnchorTake(out anchorLine, out anchorY);
+                    bool wasFolded = block.Folded;
+                    if (wasFolded && anchorLine == 0) MermaidAnchorTake(out anchorLine, out anchorY);
                     MermaidDefer(block);
-                    MermaidRowNow(block.Opener);
+                    if (wasFolded) MermaidRowNow(block.Opener);
                     continue;
                 }
                 if (MermaidAlive(block.Opener) && !Info(block.Opener).Mermaid) {
@@ -1449,64 +1452,9 @@ internal static partial class MarkdownLivePreview {
             openerNumber = block.Opener.LineNumber;
             return inner.Offset;
         }
-        void MermaidAnchorTake(out int line, out double y) {
-            line = 0;
-            y = 0;
-            if (Document == null || caretLine < 1 || caretLine > Document.LineCount) return;
-            int number = caretLine;
-            foreach (VisualLine row in visible) {
-                if (row.IsDisposed || row.FirstDocumentLine.IsDeleted) continue;
-                if (number < row.FirstDocumentLine.LineNumber || number > row.LastDocumentLine.LineNumber) continue;
-                line = row.FirstDocumentLine.LineNumber;
-                y = row.VisualTop - View.VerticalOffset;
-                return;
-            }
-        }
-        void MermaidAnchorSchedule(int line, double y) {
-            MermaidAnchorCancel();
-            double viewport = Editor.ViewportHeight;
-            if (viewport <= 0) viewport = View.ActualHeight;
-            double limit = viewport - View.DefaultLineHeight;
-            if (limit < 0) limit = 0;
-            if (y > limit) y = limit;
-            if (y < 0) y = 0;
-            mermaidAnchorLine = line;
-            mermaidAnchorY = y;
-            mermaidAnchorCaretLine = Editor.TextArea.Caret.Line;
-            mermaidAnchorWork = View.Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(MermaidAnchorSettle));
-        }
-        void MermaidAnchorCancel() {
-            if (mermaidAnchorWork != null) { mermaidAnchorWork.Abort(); mermaidAnchorWork = null; }
-            mermaidAnchorLine = 0;
-            mermaidAnchorY = double.NaN;
-            mermaidAnchorCaretLine = 0;
-        }
-        void MermaidAnchorSettle() {
-            mermaidAnchorWork = null;
-            int line = mermaidAnchorLine;
-            double anchorY = mermaidAnchorY;
-            int caretLine = mermaidAnchorCaretLine;
-            mermaidAnchorLine = 0;
-            mermaidAnchorY = double.NaN;
-            mermaidAnchorCaretLine = 0;
-            if (disposed || Document == null || !Object.ReferenceEquals(Editor.Document, Document)) return;
-            if (line <= 0 || double.IsNaN(anchorY)) return;
-            if (caretLine > 0 && Editor.TextArea.Caret.Line != caretLine) return;
-            if (line > Document.LineCount) line = Document.LineCount;
-            View.EnsureVisualLines();
-            double target = View.GetVisualTopByDocumentLine(line) - anchorY;
-            double maximum = Editor.ExtentHeight - Editor.ViewportHeight;
-            if (maximum < 0) maximum = 0;
-            if (target < 0) target = 0;
-            if (target > maximum) target = maximum;
-            scrolling = true;
-            try { Editor.ScrollToVerticalOffset(target); }
-            finally { scrolling = false; }
-            int caretNumber = Editor.TextArea.Caret.Line;
-            if (caretNumber < 1 || caretNumber > Document.LineCount || View.ActualHeight <= 0) return;
-            double caretTop = View.GetVisualTopByDocumentLine(caretNumber);
-            if (caretTop < target - 0.5 || caretTop > target + View.ActualHeight - 4) Editor.TextArea.Caret.BringCaretToView();
-        }
+        void MermaidAnchorTake(out int line, out double y) { FoldAnchorTake(out line, out y); }
+        void MermaidAnchorSchedule(int line, double y) { FoldAnchorSchedule(line, y); }
+        void MermaidAnchorCancel() { FoldAnchorCancel(); }
     }
 }
 }

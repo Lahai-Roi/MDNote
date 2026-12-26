@@ -155,6 +155,7 @@ static class MermaidLiveProbe {
                 RemovedMermaidOrderCase();
                 PressCase();
                 OffScreenTopCase();
+                ShiftSelectBoundaryCase();
             } else Check("h-m: skipped, the engine gave no picture", false, EngineState());
             IdleTrimCase();
             if (engine) { TimeoutRetryCase(); StationaryTimeoutCase(false); StationaryTimeoutCase(true); }
@@ -812,6 +813,78 @@ static class MermaidLiveProbe {
             bool refoldedOff = WaitFor(env, delegate { return env.Session.MermaidFoldCount == 1; }, 2000);
             Check("m offscreen top (7A off-screen): line-break edit on closer+1 refolds completely off-screen block",
                 dropped && refoldedOff, "dropped=" + dropped + " refolded=" + refoldedOff + " folds=" + env.Session.MermaidFoldCount);
+        }
+    }
+
+    static void ShiftSelectBoundaryCase() {
+        var sb = new StringBuilder();
+        for (int i = 1; i <= 30; i++) sb.Append("Before ").Append(i).Append('\n');
+        int opener = 31;
+        sb.Append("```mermaid\nflowchart TD\n  A[Start] --> B[Step 1]\n  B --> C[Step 2]\n  C --> D[Step 3]\n  D --> E[Done]\n```\n");
+        int closer = 37;
+        for (int i = 1; i <= 30; i++) sb.Append("After ").Append(i).Append('\n');
+        string text = sb.ToString();
+        foreach (bool hide in new[] { true, false }) {
+            string mode = hide ? "basic" : "live";
+            using (Env env = Open(text, hide, false)) {
+                env.Window.Height = 360;
+                Pump(env);
+                TextView view = env.Editor.TextArea.TextView;
+                Caret(env, closer + 5, 1);
+                env.Editor.TextArea.Caret.BringCaretToView();
+                Pump(env);
+                bool ready = WaitFor(env, delegate { return Shown(env, opener) && Folded(env, opener, closer); }, 4000);
+                Caret(env, closer, 1);
+                env.Editor.TextArea.ClearSelection();
+                env.Editor.ScrollToVerticalOffset(Math.Max(0, view.GetVisualTopByDocumentLine(opener) - 40));
+                Pump(env);
+                double beforeDown = view.GetVisualTopByDocumentLine(closer) - view.VerticalOffset;
+                System.Windows.Documents.EditingCommands.SelectDownByLine.Execute(null, env.Editor.TextArea);
+                Pump(env);
+                double afterDown = view.GetVisualTopByDocumentLine(closer) - view.VerticalOffset;
+                bool downMoved = !env.Editor.TextArea.Selection.IsEmpty && env.Editor.TextArea.Caret.Line == closer + 1;
+                Check("m shift-select " + mode + " Shift+Down from closer does not jump",
+                    ready && downMoved && !Folded(env, opener, closer) && Math.Abs(afterDown - beforeDown) <= 0.5,
+                    "ready=" + ready + " moved=" + downMoved + " line=" + env.Editor.TextArea.Caret.Line + " folded=" + Folded(env, opener, closer) + " before=" + N(beforeDown) + " after=" + N(afterDown));
+
+                Caret(env, opener, 1);
+                env.Editor.TextArea.ClearSelection();
+                env.Editor.ScrollToVerticalOffset(Math.Max(0, view.GetVisualTopByDocumentLine(opener) - 80));
+                Pump(env);
+                double beforeUp = view.GetVisualTopByDocumentLine(opener) - view.VerticalOffset;
+                System.Windows.Documents.EditingCommands.SelectUpByLine.Execute(null, env.Editor.TextArea);
+                Pump(env);
+                double afterUp = view.GetVisualTopByDocumentLine(opener) - view.VerticalOffset;
+                bool upMoved = !env.Editor.TextArea.Selection.IsEmpty && env.Editor.TextArea.Caret.Line == opener - 1;
+                Check("m shift-select " + mode + " Shift+Up from opener does not jump",
+                    ready && upMoved && !Folded(env, opener, closer) && Math.Abs(afterUp - beforeUp) <= 0.5,
+                    "ready=" + ready + " moved=" + upMoved + " line=" + env.Editor.TextArea.Caret.Line + " folded=" + Folded(env, opener, closer) + " before=" + N(beforeUp) + " after=" + N(afterUp));
+
+                if (hide) {
+                    Caret(env, closer + 5, 1);
+                    env.Editor.TextArea.ClearSelection();
+                    Pump(env);
+                    bool refolded = WaitFor(env, delegate { return Folded(env, opener, closer); }, 2000);
+                    double foldH = view.GetVisualTopByDocumentLine(closer + 1) - view.GetVisualTopByDocumentLine(opener);
+                    int downStart = env.Editor.Document.GetLineByNumber(opener - 2).Offset;
+                    int downEnd = env.Editor.Document.GetLineByNumber(closer + 2).Offset;
+                    env.Editor.TextArea.Caret.Offset = downEnd;
+                    env.Editor.TextArea.Selection = ICSharpCode.AvalonEdit.Editing.Selection.Create(env.Editor.TextArea, downStart, downEnd);
+                    Pump(env);
+                    double srcH = view.GetVisualTopByDocumentLine(closer + 1) - view.GetVisualTopByDocumentLine(opener);
+                    env.Editor.ScrollToVerticalOffset(Math.Max(0, view.GetVisualTopByDocumentLine(opener - 2) - 20));
+                    Pump(env);
+                    double rowBefore = view.GetVisualTopByDocumentLine(closer + 1) - view.VerticalOffset;
+                    System.Windows.Documents.EditingCommands.MoveUpByLine.Execute(null, env.Editor.TextArea);
+                    Pump(env);
+                    double rowAfter = view.GetVisualTopByDocumentLine(closer + 1) - view.VerticalOffset;
+                    Check("m shift-select Case C downward selection across diagram then Up keeps closer+1 stable",
+                        refolded && Math.Abs(srcH - foldH) > 40 && env.Editor.TextArea.Caret.Line == closer + 1 && Folded(env, opener, closer) &&
+                        Math.Abs(rowAfter - rowBefore) <= 0.5,
+                        "refolded=" + refolded + " diffH=" + N(srcH - foldH) + " line=" + env.Editor.TextArea.Caret.Line +
+                        " folded=" + Folded(env, opener, closer) + " row=" + N(rowBefore) + "->" + N(rowAfter));
+                }
+            }
         }
     }
 }

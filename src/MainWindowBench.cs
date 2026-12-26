@@ -685,6 +685,7 @@ public partial class MainWindow {
         bool noSearch = outDir.IndexOf("nosearch", StringComparison.OrdinalIgnoreCase) >= 0;
         if (outDir.IndexOf("norecovery", StringComparison.OrdinalIgnoreCase) < 0) RecoveryStore.TestRoot = recovery;
         try {
+            LargeHeapTrim.ResetProbeCounters();
             File.WriteAllText(big, LivePreviewBench.GenerateMarkdown(quick ? 120000 : 12000000, 3001), new UTF8Encoding(false));
             File.WriteAllText(tab, LivePreviewBench.GenerateMarkdown(quick ? 19000 : 1900000, 3002), new UTF8Encoding(false));
             window = new MainWindow { ShowInTaskbar=false, ShowActivated=false, Width=1000, Height=800 };
@@ -729,6 +730,9 @@ public partial class MainWindow {
             report.Append('\n');
             window.saved = window.text;
             // (5) tabs
+            var preBaselineWait = Stopwatch.StartNew();
+            while (LargeHeapTrim.HasPending && preBaselineWait.Elapsed.TotalSeconds < 8) { System.Threading.Thread.Sleep(50); LongLineBench.Idle(); }
+            LargeHeapTrim.ResetProbeCounters();
             long baseline;
             GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
             using (var process = Process.GetCurrentProcess()) baseline = process.PrivateMemorySize64;
@@ -745,12 +749,23 @@ public partial class MainWindow {
             long peak;
             using (var process = Process.GetCurrentProcess()) peak = process.PrivateMemorySize64;
             foreach (DocumentTab state in opened) { window.SwitchTab(state); window.saved = window.text; window.CloseTab(state); LongLineBench.Idle(); }
+            int trimsBeforeIdle = LargeHeapTrim.TrimCount;
+            var idleWait = Stopwatch.StartNew();
+            while (LargeHeapTrim.HasPending && idleWait.Elapsed.TotalSeconds < 8) { System.Threading.Thread.Sleep(50); LongLineBench.Idle(); }
+            bool trimTimedOut = LargeHeapTrim.HasPending;
+            long afterProductTrim;
+            using (var process = Process.GetCurrentProcess()) afterProductTrim = process.PrivateMemorySize64;
+            int trimsTotal = LargeHeapTrim.TrimCount;
+            double lastTrimMs = LargeHeapTrim.LastTrimMilliseconds;
             GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
             long after;
             using (var process = Process.GetCurrentProcess()) after = process.PrivateMemorySize64;
             report.Append(string.Format(CultureInfo.InvariantCulture,
-                "## (5) 20 tabs x {0} chars MD\n\n- open all {1:0} ms, tabs now {2}\n- private MB: baseline {3:0}, peak {4:0}, after close + forced GC {5:0} (retained {6:0})\n",
-                tabLength, openAll, window.documents.Count, baseline / 1048576.0, peak / 1048576.0, after / 1048576.0, (after - baseline) / 1048576.0));
+                "## (5) 20 tabs x {0} chars MD\n\n- open all {1:0} ms, tabs now {2}\n- private MB: baseline {3:0}, peak {4:0}, after close + {5} {6:0}, after close + forced GC {7:0} (retained {8:0})\n- product trim: before-idle {9}, total {10}, pending {11}, last pause {12:0.0} ms\n",
+                tabLength, openAll, window.documents.Count, baseline / 1048576.0, peak / 1048576.0,
+                trimTimedOut ? "idle wait TIMED OUT (no bench GC)" : "product trim (no bench GC)",
+                afterProductTrim / 1048576.0, after / 1048576.0, (after - baseline) / 1048576.0,
+                trimsBeforeIdle, trimsTotal, trimTimedOut, lastTrimMs));
         } catch (Exception ex) {
             exit = 1;
             report.Append("\nFAIL ").Append(ex.GetType().Name).Append(": ").Append(ex.Message.Replace("\n", " ")).Append('\n');

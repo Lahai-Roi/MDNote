@@ -237,8 +237,11 @@ sealed class PasteReader {
         while(Next(out token)){
             if(token.Name==0){
                 var owner=path[path.Count-1].Node;
-                if(!context&&owner.Tag!="button"&&!PasteHidden(owner))
-                    owner.Add(new PasteNode {Text=System.Net.WebUtility.HtmlDecode(html.Substring(token.Start,token.End-token.Start))});
+                if(!context&&owner.Tag!="button"&&!PasteHidden(owner)){
+                    string text=System.Net.WebUtility.HtmlDecode(html.Substring(token.Start,token.End-token.Start));
+                    if(text.IndexOf('\u200B')>=0||text.IndexOf('\uFEFF')>=0)text=text.Replace("\u200B","").Replace("\uFEFF","");
+                    if(text.Length>0)owner.Add(new PasteNode {Text=text});
+                }
                 continue;
             }
             var type=names.Lookup(html,token);
@@ -735,7 +738,7 @@ static string HtmlInline(List<PasteNode> nodes,PasteStyle style,bool heading){
         while(a<b&&Char.IsWhiteSpace(label[a]))a++;
         while(b>a&&Char.IsWhiteSpace(label[b-1]))b--;
         result.Append(label,0,a);
-        if(a<b){if(underline)result.Append("<ins>");result.Append('[').Append(label,a,b-a).Append("](").Append(MarkdownCommands.SerializeLinkDestination(link)).Append(')');if(underline)result.Append("</ins>");lineStart=false;}
+        if(a<b){if(underline)result.Append("<ins>");else MarkdownWriter.EscapeImageBang(result);result.Append('[').Append(label,a,b-a).Append("](").Append(MarkdownCommands.SerializeLinkDestination(link)).Append(')');if(underline)result.Append("</ins>");lineStart=false;}
         result.Append(label,b,label.Length-b);i=end;
     }
     return dropped?result.ToString().Trim(' '):result.ToString();
@@ -759,16 +762,30 @@ static Dictionary<int,int> PasteBacktickSpans(string value){
 }
 static bool PasteLineHasDollarPair(List<PasteChunk> chunks,int index){
     int count=0;
+    string prevLink="";
     for(int i=index;i<chunks.Count&&!chunks[i].Break;i++){
-        if(chunks[i].Code)continue;
         string text=chunks[i].Text;
         for(int k=0;k<text.Length;k++)if(text[k]=='$')count++;
+        string link=chunks[i].Style.Link;
+        if(link.Length>0&&link!=prevLink){
+            string dest=MarkdownCommands.SerializeLinkDestination(link);
+            for(int k=0;k<dest.Length;k++)if(dest[k]=='$')count++;
+        }
+        prevLink=link;
+        if(count>=2)return true;
     }
     return count>=2;
 }
 static bool PasteLineHasHighlightPair(List<PasteChunk> chunks,int index){
     var marks=new PasteHighlights();
+    bool inHighlight=false;
     for(int i=index;i<chunks.Count&&!chunks[i].Break;i++){
+        bool hl=chunks[i].Style.Highlight&&!chunks[i].Code;
+        if(hl!=inHighlight){
+            if(hl){if(marks.Add('=')||marks.Add('='))return true;marks.Add(' ');}
+            else marks.Add(' ');
+            inHighlight=hl;
+        }
         string text=chunks[i].Text;
         if(chunks[i].Code){if(text.Length>0)marks.Add(' ');continue;}
         for(int j=0;j<text.Length;j++)if(marks.Add(text[j]))return true;

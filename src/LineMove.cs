@@ -942,8 +942,17 @@ public partial class MainWindow {
         return source.OwnsActiveComposition;
     }
 
+    static bool CommandChangesText(TextDocument document, CommandResult command) {
+        if (command == null || command.Edits.Count == 0) return false;
+        foreach (var edit in command.Edits) {
+            if (edit.Offset < 0 || edit.Length < 0 || edit.Offset > document.TextLength - edit.Length) return false;
+            string inserted = edit.Text ?? "";
+            if (inserted.Length != edit.Length || String.CompareOrdinal(document.GetText(edit.Offset, edit.Length), inserted) != 0) return true;
+        }
+        return false;
+    }
+
     bool RunLineMove(bool duplicate, bool up) {
-        if (!LineEditAllowed() || LineMoveImeBusy()) return false;
         TextDocument document = source.Document;
         int start = source.SelectionStart;
         int length = source.SelectionLength;
@@ -967,9 +976,9 @@ public partial class MainWindow {
         var plan = LineMoveCommands.Prepare(document, start, length, up, markdown, lastSelectedLine, duplicate, documentNewline);
         if (plan.Command == null) return true;
         if (markdown && LivePreviewAttached && livePreview != null && livePreview.ExpandLineMoveHeadings(plan.First, plan.Last)) return true;
-        if (!markdown) { ApplyCommandResult(plan.Command, start, length); return true; }
         var moved = plan.Remap();
-        ApplyLineRemap(document, moved, delegate { return ApplyCommandResultCore(plan.Command, start, length, chapterMove: moved); });
+        bool unchanged = !duplicate && !source.IsReadOnly && plan.Command.TypingOpen == null && !CommandChangesText(document, plan.Command);
+        ApplyLineRemap(document, moved, delegate { return ApplyCommandResultCore(plan.Command, start, length, chapterMove: moved) || unchanged; });
         return true;
     }
 }

@@ -956,6 +956,7 @@ internal static class MarkdownCommandsProbe {
             "[a‸bc](x%3Cy%3E%09z%0Ad \"keep\")", Link("x<y>\tz\nd"));
         Add(cases, "R2-10 edit keeps angle delimiters and escapes the destination inside them", "[a‸bc](<old> \"keep\")",
             "[a‸bc](<x%3Cy%3E%09z> \"keep\")", Link("x<y>\tz"));
+        Add(cases, "link edit replaces an address with a space", "[a‸bc](old doc.md)", "[a‸bc](new.md)", Link("new.md"));
         Add(cases, "link edits single overlapping link without nesting selected prose", "pre «text [a»bc](u)", "pre «text [a»bc](new)", Link("new"));
         Add(cases, "link replaces only the selected reference occurrence", "[a‸bc][id] [other][id]\n\n[id]: old", "[a‸bc](new) [other][id]\n\n[id]: old", Link("new"));
         Add(cases, "R19-01 link next to undefined tag edits only its destination", "[TODO][See ‸docs](https://old.com)",
@@ -1558,6 +1559,19 @@ internal static class MarkdownCommandsProbe {
         Add(cases, "bold over an italic word nests", "a «*word* b» c", "a **«*word* b»** c", bold);
         Add(cases, "bold over an italic word toggles back", "a «*word* b» c", "a «*word* b» c", bold, 2);
         Add(cases, "bold over exactly an italic word nests", "«*word*»", "**«*word*»**", bold);
+        Add(cases, "highlight ending in an equals sign closes", "«1 + 2 =»", "<mark>«1 + 2 =»</mark>", Inline("=="));
+        Add(cases, "highlight ending in an equals sign toggles back", "«1 + 2 =»", "«1 + 2 =»", Inline("=="), 2);
+        Add(cases, "highlight ending in an equals sign closes in a cell",
+            "| h |\n|---|\n| «1 + 2 =» |", "| h |\n|---|\n| <mark>«1 + 2 =»</mark> |", Inline("=="));
+        Add(cases, "highlight grown over an equals sign closes", "==a==« =»", "<mark>a« =»</mark>", Inline("=="));
+        Add(cases, "strike after a tilde opens", "10~«20»", "10~<del>«20»</del>", Inline("~~"));
+        Add(cases, "strike after a tilde toggles back", "10~«20»", "10~«20»", Inline("~~"), 2);
+        Add(cases, "highlight over a whole formula stays outside it", "«$a = b$»", "==«$a = b$»==", Inline("=="));
+        foreach (string marker in new[] { "**", "*", "~~", "==", "`", "<ins>", "<span style=\"color:#FF0000\">" })
+            Add(cases, "part of a formula refuses " + marker, "x $«a» = b$", null, StyleCommand(marker));
+        foreach (var pair in new[] { new[] { "**", "**" }, new[] { "*", "*" }, new[] { "~~", "~~" }, new[] { "==", "==" }, new[] { "<ins>", "</ins>" } })
+            Add(cases, "pasted line ending in a backslash closes " + pair[0], pair[0] + "a‸b" + pair[1],
+                pair[0] + "aC:\\\\" + pair[1] + "\n" + pair[0] + "D‸b" + pair[1], InlinePasteSplit("C:\\\nD", "\n", false, false));
         AddArm(cases, "armed bold typed before a letter closes after punctuation", "‸100원", "**", "**", ":", "<strong>:‸</strong>100원", bold);
         AddArm(cases, "armed bold typed after a letter opens before punctuation", "release‸", "**", "**", "(", "release<strong>(‸</strong>", bold);
         AddArm(cases, "armed bold typed after a backslash opens", "C:\\‸", "**", "**", "U", "C:\\\\**U‸**", bold);
@@ -3223,7 +3237,173 @@ internal static class MarkdownCommandsProbe {
             }
             return null;
         }));
+        checks.Add(new KeyValuePair<string, Func<string>>("N87 bold inside summary preserves tag", delegate {
+            string partial = AppliedEquals("<summary>title</summary>", 9, 2, Bold(), "<summary>**ti**tle</summary>");
+            if (partial != null) return "partial: " + partial;
+            string word = AppliedEquals("<summary>title</summary>", 11, 0, Bold(), "<summary>**title**</summary>");
+            if (word != null) return "word: " + word;
+            string whole = AppliedEquals("<summary>title</summary>", 0, 24, Bold(), "<summary>**title**</summary>");
+            if (whole != null) return "whole: " + whole;
+            return AppliedEquals("<dt>term</dt>", 0, 13, Bold(), "<dt>**term**</dt>");
+        }));
+        checks.Add(new KeyValuePair<string, Func<string>>("N87 italic inside cite preserves tag", delegate {
+            string inner = AppliedEquals("<cite>work</cite>", 6, 4, Italic(), "<cite>*work*</cite>");
+            if (inner != null) return "inner: " + inner;
+            string whole = AppliedEquals("<cite>work</cite>", 0, 17, Italic(), "*<cite>work</cite>*");
+            return whole;
+        }));
+        checks.Add(new KeyValuePair<string, Func<string>>("N103 color on aligned div wraps inside block frame", delegate {
+            return AppliedEquals("<div align=\"center\">hello</div>", 0, 31, Color("#FF0000"),
+                "<div align=\"center\"><span style=\"color:#FF0000\">hello</span></div>");
+        }));
+        checks.Add(new KeyValuePair<string, Func<string>>("N88 mark and inline code mutual exclusion", delegate {
+            string toggled = AppliedEquals("<mark>1 + 2 =</mark>", 0, 20, Code(), "`1 + 2 =`");
+            if (toggled != null) return "toggle: " + toggled;
+            var doc = new TextDocument("<mark>a=b</mark>");
+            CommandResult split = MarkdownCommands.WrapTyped(doc, 8, "`", "`", "x", "`");
+            if (split == null) return "split returned null";
+            string invalid = ValidateEdits(doc.TextLength, split);
+            if (invalid != null) return invalid;
+            foreach (SourceEdit edit in split.Edits) doc.Replace(edit.Offset, edit.Length, edit.Text);
+            return doc.Text == "<mark>a=</mark>`x`<mark>b</mark>" ? null : "split got \"" + Escape(doc.Text) + "\"";
+        }));
+        checks.Add(new KeyValuePair<string, Func<string>>("N1 N100 inline math boundary guards", delegate {
+            if (MarkdownCommands.ToggleInline(new TextDocument("$a + b$"), 0, 2, "`") != null) return "partial $a code allowed";
+            string whole = AppliedEquals("$a + b$", 0, 7, Code(), "`$a + b$`");
+            if (whole != null) return "whole math code: " + whole;
+            if (MarkdownCommands.SetSpanColor(new TextDocument("<span style=\"color:red\">x $a + b$ y</span>"), 29, 6, null) != null)
+                return "clear partial math span allowed";
+            if (MarkdownCommands.SetSpanColor(new TextDocument("**bold** $a + b$"), 4, 7, "#FF0000") != null)
+                return "color crossing bold into math allowed";
+            if (MarkdownCommands.SetSpanColor(new TextDocument("$a + b$"), 2, 0, "#FF0000") != null)
+                return "caret color inside math allowed";
+            return null;
+        }));
+        checks.Add(new KeyValuePair<string, Func<string>>("N2 armed strike and italic keeps both styles", delegate {
+            var doc = new TextDocument(string.Empty);
+            CommandResult strike = MarkdownCommands.ToggleInline(doc, 0, 0, "~~");
+            CommandResult italic = MarkdownCommands.ToggleInline(doc, 0, 0, "*");
+            if (strike == null || italic == null) return "arm returned null";
+            var armed = new List<MainWindow.ArmedPair>();
+            armed.Add(new MainWindow.ArmedPair { Open=strike.TypingOpen, Close=strike.TypingClose, Marker=strike.TypingMarker });
+            armed.Add(new MainWindow.ArmedPair { Open=italic.TypingOpen, Close=italic.TypingClose, Marker=italic.TypingMarker });
+            CommandResult wrap = MarkdownCommands.WrapTyped(doc, 0, MainWindow.CombineArmed(armed, true), MainWindow.CombineArmed(armed, false), "x", null);
+            if (wrap == null) return "WrapTyped returned null";
+            foreach (SourceEdit edit in wrap.Edits) doc.Replace(edit.Offset, edit.Length, edit.Text);
+            if (doc.Text != "~~*x*~~") return "got \"" + Escape(doc.Text) + "\"";
+            var mismatchDoc = new TextDocument(string.Empty);
+            CommandResult mismatch = MarkdownCommands.WrapTyped(mismatchDoc, 0, "~~", "**", "x", null);
+            if (mismatch != null) {
+                foreach (SourceEdit edit in mismatch.Edits) mismatchDoc.Replace(edit.Offset, edit.Length, edit.Text);
+                if (mismatchDoc.Text == "~~x**") return "cross-paired ~~ with **";
+            }
+            return null;
+        }));
+        checks.Add(new KeyValuePair<string, Func<string>>("N104 clear across span edges has no overlap", delegate {
+            foreach (string marker in new[] { "**", "~~" }) {
+                string input = "<span style=\"color:#FF0000\">" + marker + "hello</span><span style=\"color:#FF0000\"> </span>" + marker;
+                var doc = new TextDocument(input);
+                CommandResult res = MarkdownCommands.SetSpanColor(doc, 30, input.Length - 30, null);
+                if (res == null) return marker + " returned null";
+                string invalid = ValidateEdits(doc.TextLength, res);
+                if (invalid != null) return marker + ": " + invalid;
+                foreach (SourceEdit edit in res.Edits) doc.Replace(edit.Offset, edit.Length, edit.Text);
+                if (doc.Text.IndexOf("hello</span><span", StringComparison.Ordinal) >= 0)
+                    return marker + " did not clear middle span: \"" + Escape(doc.Text) + "\"";
+            }
+            return null;
+        }));
+        checks.Add(new KeyValuePair<string, Func<string>>("N104 clear across span edges preserves unselected color after delimiter rewrite", delegate {
+            const string input = "preface\n**<span style=\"color:red\">hello world</span> <span style=\"color:red\">z </span>**";
+            var doc = new TextDocument(input);
+            int start = input.IndexOf("world", StringComparison.Ordinal);
+            int end = input.IndexOf("z ", StringComparison.Ordinal) + 2;
+            CommandResult res = MarkdownCommands.SetSpanColor(doc, start, end - start, null);
+            if (res == null) return "returned null";
+            string invalid = ValidateEdits(doc.TextLength, res);
+            if (invalid != null) return invalid;
+            foreach (SourceEdit edit in res.Edits) doc.Replace(edit.Offset, edit.Length, edit.Text);
+            string result = doc.Text;
+            if (res.SelectionStart < 0 || res.SelectionStart + res.SelectionLength > result.Length ||
+                result.Substring(res.SelectionStart, res.SelectionLength) != "world z ")
+                return "wrong selection in \"" + Escape(result) + "\"";
+            int coloredSpans = 0;
+            foreach (InlineHtml.Tag tag in InlineHtml.Parse(result).Values) {
+                if (tag.Name != "span") continue;
+                if (result.Substring(tag.Start, tag.End - tag.Start) != "<span style=\"color:red\">" ||
+                    result.Substring(tag.End, tag.CloseStart - tag.End) != "hello ")
+                    return "wrong color span in \"" + Escape(result) + "\"";
+                coloredSpans++;
+            }
+            return coloredSpans == 1 ? null : "unselected color was removed";
+        }));
+        checks.Add(new KeyValuePair<string, Func<string>>("N95 rule below line 1 dashes emits stars", delegate {
+            var doc = new TextDocument("---\nhello");
+            CommandResult res = MarkdownCommands.InsertRule(doc, doc.TextLength);
+            if (res == null) return "InsertRule returned null";
+            string invalid = ValidateEdits(doc.TextLength, res);
+            if (invalid != null) return invalid;
+            foreach (SourceEdit edit in res.Edits) doc.Replace(edit.Offset, edit.Length, edit.Text);
+            if (doc.Text.IndexOf("***", StringComparison.Ordinal) < 0) return "got \"" + Escape(doc.Text) + "\"";
+            return MarkdownLivePreview.FrontMatterEnd(doc) == 0 ? null : "turned into front matter";
+        }));
+        checks.Add(new KeyValuePair<string, Func<string>>("N99 N102 image and link setext and nested anchor guards", delegate {
+            var imgDoc = new TextDocument("\n---");
+            CommandResult img = MarkdownCommands.InsertImages(imgDoc, 0, new string[] { "pic.png" }, new string[] { "alt" });
+            if (img == null) return "InsertImages returned null";
+            string invalid = ValidateEdits(imgDoc.TextLength, img);
+            if (invalid != null) return invalid;
+            foreach (SourceEdit edit in img.Edits) imgDoc.Replace(edit.Offset, edit.Length, edit.Text);
+            if (MarkdownLivePreview.IsSetextUnderline(imgDoc, imgDoc.GetLineByNumber(2), MarkdownLivePreview.CommandBlockScanLimit))
+                return "image triggered setext: \"" + Escape(imgDoc.Text) + "\"";
+            var linkDoc = new TextDocument("\n---");
+            CommandResult link = MarkdownCommands.InsertLink(linkDoc, 0, 0, "https://example.com");
+            if (link == null) return "InsertLink returned null";
+            invalid = ValidateEdits(linkDoc.TextLength, link);
+            if (invalid != null) return invalid;
+            foreach (SourceEdit edit in link.Edits) linkDoc.Replace(edit.Offset, edit.Length, edit.Text);
+            if (MarkdownLivePreview.IsSetextUnderline(linkDoc, linkDoc.GetLineByNumber(2), MarkdownLivePreview.CommandBlockScanLimit))
+                return "link triggered setext: \"" + Escape(linkDoc.Text) + "\"";
+            var anchorDoc = new TextDocument("<a href=\"https://a\">click</a>");
+            if (MarkdownCommands.InsertLink(anchorDoc, 22, 0, "https://b") != null) return "caret inside <a> allowed";
+            if (MarkdownCommands.InsertLink(anchorDoc, 20, 5, "https://b") != null) return "selection inside <a> allowed";
+            return null;
+        }));
         return checks;
+    }
+
+    static Func<TextDocument, int, int, CommandResult> Bold() {
+        return delegate(TextDocument document, int start, int length) {
+            return MarkdownCommands.ToggleInline(document, start, length, "**");
+        };
+    }
+
+    static Func<TextDocument, int, int, CommandResult> Italic() {
+        return delegate(TextDocument document, int start, int length) {
+            return MarkdownCommands.ToggleInline(document, start, length, "*");
+        };
+    }
+
+    static Func<TextDocument, int, int, CommandResult> Code() {
+        return delegate(TextDocument document, int start, int length) {
+            return MarkdownCommands.ToggleInline(document, start, length, "`");
+        };
+    }
+
+    static Func<TextDocument, int, int, CommandResult> Color(string cssColor) {
+        return delegate(TextDocument document, int start, int length) {
+            return MarkdownCommands.SetSpanColor(document, start, length, cssColor);
+        };
+    }
+
+    static string AppliedEquals(string input, int start, int length, Func<TextDocument, int, int, CommandResult> command, string expected) {
+        var document = new TextDocument(input);
+        CommandResult result = command(document, start, length);
+        if (result == null) return "command returned null";
+        string invalid = ValidateEdits(document.TextLength, result);
+        if (invalid != null) return invalid;
+        foreach (SourceEdit edit in result.Edits) document.Replace(edit.Offset, edit.Length, edit.Text);
+        return document.Text == expected ? null : "got \"" + Escape(document.Text) + "\" expected \"" + Escape(expected) + "\"";
     }
 
     static string ArmedCodeThenBold() {

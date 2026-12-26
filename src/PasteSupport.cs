@@ -36,7 +36,8 @@ static string PastedImageFolder(string documentPath){
         string folder=Path.GetDirectoryName(Path.GetFullPath(documentPath));
         string name=Path.GetFileNameWithoutExtension(documentPath);
         if(String.IsNullOrEmpty(folder)||String.IsNullOrEmpty(name))return null;
-        return Path.Combine(folder,name);
+        string own=Path.Combine(folder,name);
+        return SamePicturePath(own,PastedImageTempFolder())?own+"-2":own;
     }catch(Exception){return null;}
 }
 static string WritePng(BitmapSource image,string folder){
@@ -76,8 +77,9 @@ static bool ImageDirectlyInFolder(string file,string folder){
         return !String.IsNullOrEmpty(parent)&&String.Equals(parent.TrimEnd('\\'),wanted,StringComparison.OrdinalIgnoreCase);
     }catch(Exception){return false;}
 }
+static bool IsTempPicture(string file){return ImageDirectlyInFolder(file,PastedImageTempFolder());}
 string ImageLinkReference(string file){
-    if(ImageDirectlyInFolder(file,PastedImageTempFolder()))return MarkdownCommands.ImageReference("",file);
+    if(IsTempPicture(file))return MarkdownCommands.ImageReference("",file);
     return MarkdownCommands.ImageReference(DocumentAssetBasePath(),file);
 }
 static bool SameImageContent(string left,string right){
@@ -240,54 +242,53 @@ string[] ClipboardImageFileList(IDataObject data){
 }
 sealed class PastedImageLink {
     internal int Offset,Length;
-    internal bool Angle;
+    internal bool Angle,Html;
     internal string File;
     internal bool Copy;
-    internal PastedImageLink(int offset,int length,bool angle,string file,bool copy){Offset=offset;Length=length;Angle=angle;File=file;Copy=copy;}
+    internal PastedImageLink(int offset,int length,bool angle,bool html,string file,bool copy){Offset=offset;Length=length;Angle=angle;Html=html;File=file;Copy=copy;}
 }
-static string OldFolderImage(string reference,string oldDir,string oldFolder){
+static bool HasPictureTag(string body){return body.IndexOf("<img",StringComparison.OrdinalIgnoreCase)>=0;}
+static bool MayHavePictures(string body){return body.IndexOf("![",StringComparison.Ordinal)>=0||HasPictureTag(body);}
+static void PastedImageLinks(TextDocument document,string body,List<PastedImageLink> links,string baseFolder,string oldFolder){
+    if(body.IndexOf("![",StringComparison.Ordinal)>=0)foreach(var span in MarkdownLivePreview.ImageSpans(document,body))
+        AddPastedImageLink(links,span.Offset,span.Length,span.Angle,false,span.Source,baseFolder,oldFolder);
+    if(!HasPictureTag(body))return;
+    var lines=new string[document.LineCount];var starts=new int[lines.Length];int count=0;
+    foreach(DocumentLine line in document.Lines){starts[count]=line.Offset;lines[count++]=body.Substring(line.Offset,line.Length);}
+    for(int i=MarkdownLivePreview.FrontMatterEnd(lines)-1;i>=0;i--)lines[i]="";
+    foreach(var tag in MarkdownLivePreview.ScanChapter(lines,new ReferenceTable()).Tags)
+        if(!IsLinkAddress(lines[tag.Line],tag.Start))
+            AddPastedImageLink(links,starts[tag.Line]+tag.Start,tag.Length,false,true,tag.Address,baseFolder,oldFolder);
+}
+static bool IsLinkAddress(string line,int start){
+    int p=start;
+    if(p>0&&(line[p-1]=='"'||line[p-1]=='\''))p--;
+    while(p>0&&Char.IsWhiteSpace(line[p-1]))p--;
+    if(p==0||line[p-1]!='=')return false;
+    p--;while(p>0&&Char.IsWhiteSpace(line[p-1]))p--;
+    return p>=4&&String.Compare(line,p-4,"href",0,4,StringComparison.OrdinalIgnoreCase)==0;
+}
+static void AddPastedImageLink(List<PastedImageLink> links,int offset,int length,bool angle,bool html,string address,string baseFolder,string oldFolder){
+    string file=PictureFile(address,baseFolder);
+    if(file==null)return;
+    bool staged=IsTempPicture(file);
+    if(staged||oldFolder!=null&&ImageInsideFolder(file,oldFolder))links.Add(new PastedImageLink(offset,length,angle,html,file,!staged));
+}
+static string PictureFile(string address,string baseFolder){
     try{
-        bool rooted;
-        string value=LocalPastedImagePath(reference,out rooted);
-        if(String.IsNullOrEmpty(value)||!rooted&&(value.IndexOf(':')>=0||Path.IsPathRooted(value)))return null;
-        string full=Path.GetFullPath(rooted?value:Path.Combine(oldDir,value));
-        if(!ImageInsideFolder(full,oldFolder))return null;
-        return full;
+        bool absolute;Uri remote;
+        string file=MarkdownCommands.ImageDestinationPath(address.Trim(),out absolute,out remote);
+        if(String.IsNullOrEmpty(file)||!absolute&&String.IsNullOrEmpty(baseFolder))return null;
+        return Path.GetFullPath(absolute?file:Path.Combine(baseFolder,file));
     }catch(Exception){return null;}
 }
-static void PastedImageLinks(ICSharpCode.AvalonEdit.Document.TextDocument document,string body,List<PastedImageLink> links,string oldDir,string oldFolder){
-    if(String.IsNullOrEmpty(body)||document==null)return;
-    if(body.IndexOf("![",StringComparison.Ordinal)<0)return;
-    List<MarkdownLivePreview.InlineImageSpan> spans=MarkdownLivePreview.ImageSpans(document,body);
-    for(int i=0;i<spans.Count;i++){
-        MarkdownLivePreview.InlineImageSpan span=spans[i];
-        string raw=span.Source;
-        string file=PastedImageTempFile(raw);
-        bool copy=false;
-        if(file==null&&oldFolder!=null){file=OldFolderImage(raw,oldDir,oldFolder);copy=file!=null;}
-        if(file!=null)links.Add(new PastedImageLink(span.Offset,span.Length,span.Angle,file,copy));
-    }
-}
-static string PastedImageTempFile(string reference){
-    string full,folder,parent;
-    try{
-        bool qualified;
-        string value=LocalPastedImagePath(reference,out qualified);
-        if(!qualified||String.IsNullOrEmpty(value))return null;
-        full=Path.GetFullPath(value);
-        folder=Path.GetFullPath(PastedImageTempFolder());
-        parent=Path.GetDirectoryName(full);
-    }catch(Exception){return null;}
-    if(String.IsNullOrEmpty(parent)||!String.Equals(parent,folder,StringComparison.OrdinalIgnoreCase))return null;
-    return full;
-}
-static string LocalPastedImagePath(string reference,out bool qualified){
-    qualified=false;
-    string value=reference??String.Empty;
-    if(value.Length>=2&&value[0]=='<'&&value[value.Length-1]=='>')value=value.Substring(1,value.Length-2);
-    if(value.IndexOf('<')>=0||value.IndexOf('>')>=0)return null;
-    string suffix;
-    return MarkdownCommands.LocalDestinationPath(value,false,out qualified,out suffix);
+internal static HashSet<string> TempPicturesUsed(string body){
+    var files=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    if(String.IsNullOrEmpty(body)||!MayHavePictures(body))return files;
+    var links=new List<PastedImageLink>();
+    PastedImageLinks(new TextDocument(body),body,links,null,null);
+    foreach(var link in links)files.Add(link.File);
+    return files;
 }
 static List<SourceEdit> ImageEditsInOrder(List<SourceEdit> edits){
     edits.Sort(ImageCompareEdits);
@@ -335,22 +336,22 @@ static void EnsurePastedImageDestination(string folder,PastedImageMoveState move
     throw new IOException(failure.Message,failure);
 }
 PastedImageMoveState PlanPastedImagesForSave(DiskFile.Target destinationTarget,string sourcePath,SaveCapture capture){
-    if(capture.Document==null||capture.Text.IndexOf("![",StringComparison.Ordinal)<0)return null;
+    heldImageRewrite=null;
+    if(capture.Document==null||!MayHavePictures(capture.Text))return null;
     string target=destinationTarget.AssetBase;
     if(capture.Plain||String.Equals(Path.GetExtension(destinationTarget.Name),".txt",StringComparison.OrdinalIgnoreCase))return null;
     string folder=PastedImageFolder(target);
     if(String.IsNullOrEmpty(folder))return null;
     FlushDocumentChanges();
     string effectiveSource=sourcePath??"";
-    string oldDir=null,oldFolder=null;
-    if(effectiveSource.Length>0&&!SamePicturePath(effectiveSource,target)){
+    string baseFolder=MarkdownLivePreview.DocumentBaseFolder(effectiveSource),oldFolder=null;
+    if(baseFolder!=null&&!SamePicturePath(effectiveSource,target)){
         oldFolder=PastedImageFolder(effectiveSource);
-        try{oldDir=Path.GetDirectoryName(Path.GetFullPath(effectiveSource));}catch(Exception){oldDir=null;}
-        if(String.IsNullOrEmpty(oldFolder)||String.IsNullOrEmpty(oldDir)||String.Equals(oldFolder.TrimEnd('\\'),folder.TrimEnd('\\'),StringComparison.OrdinalIgnoreCase)){oldFolder=null;oldDir=null;}
+        if(String.IsNullOrEmpty(oldFolder)||String.Equals(oldFolder.TrimEnd('\\'),folder.TrimEnd('\\'),StringComparison.OrdinalIgnoreCase))oldFolder=null;
     }
     bool current=SaveCaptureCurrent(capture);
     var move=new PastedImageMoveState {Tab=capture.Tab,Editor=capture.Editor,Document=capture.Document,Folder=folder,Body=current?capture.Document.Text:capture.Text};
-    PastedImageLinks(current?capture.Document:new TextDocument(capture.Text),move.Body,move.Links,oldDir,oldFolder);
+    PastedImageLinks(current?capture.Document:new TextDocument(capture.Text),move.Body,move.Links,baseFolder,oldFolder);
     return move.Links.Count==0?null:move;
 }
 static string StagePastedImageCopy(string original,PastedImageMoveState move){
@@ -389,6 +390,7 @@ static void StagePastedImagesForSave(SaveTargetReservation reservation,PastedIma
         string reference=references[link.File];
         if(reference==null)continue;
         if(link.Angle)reference="<"+reference+">";
+        else if(link.Html)reference=reference.Replace("&","&amp;").Replace("'","&#39;");
         if(!String.Equals(move.Body.Substring(link.Offset,link.Length),reference,StringComparison.Ordinal))
             move.Edits.Add(new SourceEdit(link.Offset,link.Length,reference));
     }
@@ -421,6 +423,8 @@ void ApplyPastedImagesForSave(PastedImageMoveState move){
         move.BeforeCaret=source.CaretIndex;
         move.BeforeStart=source.SelectionStart;
         move.BeforeLength=source.SelectionLength;
+        heldImageRewrite=new SaveConversionSnapshot {Document=move.Tab,Before=body,Newline=documentNewline,Path=path,
+            BeforeMode=PlainText,Dirty=TabHasUnsavedChanges(move.Tab),Caret=move.BeforeCaret};
         var parts=new List<DocumentHistory.Edit>();
         foreach(var edit in result.Edits){
             string inserted=edit.Text??"";
@@ -468,7 +472,7 @@ static bool FolderChangedTo(string baseFolder,string target){
 void CommitPastedImageHistory(PastedImageMoveState move){
     if(move==null||move.Parts==null||move.Parts.Count==0)return;
     if(!Object.ReferenceEquals(move.Tab,activeDocument)||!Object.ReferenceEquals(move.Editor,source))return;
-    History.RecordChanges(move.Parts,move.BeforeCaret,move.AfterCaret,move.BeforeStart,move.BeforeLength,move.AfterStart,move.AfterLength);
+    History.RecordChanges(move.Parts,move.BeforeCaret,move.AfterCaret,move.BeforeStart,move.BeforeLength,move.AfterStart,move.AfterLength,document:move.Editor.Document);
     History.SealTypingRun();
     History.MarkSaved();
     UpdateTitle();

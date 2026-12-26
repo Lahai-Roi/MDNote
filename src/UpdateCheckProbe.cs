@@ -63,6 +63,7 @@ static class UpdateCheckProbe {
             RunCase("f-installer-value",delegate{CaseInstallerValue(window);});
             UpdateChecker.ProbeDrive=false;w2=NewWindow();Pump();UpdateChecker.ProbeDrive=true;
             MainWindow second=w2;
+            RunCase("e7-search-composition",delegate{CaseSearchComposition(window,second);});
             RunCase("e7-first-window-only",delegate{CaseFirstWindowOnly(window,second);});
             RunCase("e8-real-dialog",delegate{CaseRealDialog(window);});
             RunCase("e9-help-menu",delegate{CaseHelpMenu(window);});
@@ -404,6 +405,20 @@ static class UpdateCheckProbe {
             Check("R40-05 USB portable ignores installer auto-update value",!MainWindow.autoUpdateCheck,"");
         }finally{UpdateChecker.PortableHook=null;}
         installerValue=null;
+    }
+    static void CaseSearchComposition(MainWindow first,MainWindow second){
+        Check("e7 both windows allow the update dialog before composition",first.CanShowUpdateDialog()&&second.CanShowUpdateDialog(),"");
+        foreach(string name in new[]{"searchComposing","replaceComposing","sidebarSearchComposing"}){
+            FieldInfo field=typeof(MainWindow).GetField(name,Members);
+            object previous=field.GetValue(first);
+            try{
+                field.SetValue(first,"あ");
+                Check("e7 "+name+" blocks the update dialog in the composing window",!first.CanShowUpdateDialog(),"");
+                Check("e7 "+name+" blocks the update dialog in the other window",!second.CanShowUpdateDialog(),"");
+                field.SetValue(first,"");
+                Check("e7 clearing "+name+" allows the update dialog in both windows",first.CanShowUpdateDialog()&&second.CanShowUpdateDialog(),"");
+            }finally{field.SetValue(first,previous);}
+        }
     }
     static void CaseFirstWindowOnly(MainWindow first,MainWindow second){
         UpdateChecker.ResetForProbe();

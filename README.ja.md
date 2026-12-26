@@ -22,6 +22,7 @@
 - インストーラー版: `MDNote-Setup-<バージョン>.exe`
 - ポータブル版: `MDNote-<バージョン>-portable.zip`
 - ポータブルUSB版: `MDNote-<バージョン>-portable-usb.zip`（設定を実行フォルダーに保存します）
+- **winget**: インストールは `winget install LahaiRoi.MDNote`、更新は `winget upgrade LahaiRoi.MDNote`
 - Windows 10/11 64ビット。署名がないため警告が出た場合は **詳細情報 → 実行**
 
 ## 主な機能

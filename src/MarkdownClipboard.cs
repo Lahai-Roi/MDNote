@@ -109,48 +109,95 @@ internal static class MarkdownClipboard {
         MarkdownLivePreview.ListPrefix list;
         bool canIncludeList=MarkdownLivePreview.ReadList(lineText,quote.BodyStart,out list)&&
             start<=line.Offset+list.Body&&start+length>line.Offset+list.MarkerEnd;
-        if(!extendPrefix){
-            string mixed=MixedCodeSelection(document,start,length);
+        bool rawWithoutPrefix=!extendPrefix&&(!canIncludeList||start>line.Offset+list.Start);
+        bool attached=MarkdownLivePreview.HasAttachedSession(document);
+        if(rawWithoutPrefix&&!attached)return document.GetText(start,length);
+        var block=MarkdownPlainText.BlockAtKnown(document,line);
+        if(!block.StateKnown)return rawWithoutPrefix?document.GetText(start,length):null;
+        int copyStart=start;
+        if(!block.BlocksStructuralEditing&&block.Kind!=MarkdownLivePreview.LineBlockKind.Code){
+            if(extendPrefix){
+                int prefix=LivePrefixEnd(lineText);
+                if(prefix>0&&start<=line.Offset+prefix)copyStart=line.Offset;
+            }
+            startsWithList=canIncludeList&&!block.InTable&&copyStart<=line.Offset+list.Start;
+        }
+        if(attached){
+            int resume;
+            string mixed=MixedCodeSelection(document,line,block,copyStart,start+length,out resume);
+            if(resume>=0)return LiveSelection(document,resume,start+length-resume,extendPrefix,out startsWithList);
             if(mixed!=null)return mixed;
         }
-        if(!extendPrefix&&(!canIncludeList||start>line.Offset+list.Start))return document.GetText(start,length);
-        var block=MarkdownPlainText.BlockAtKnown(document,line);
-        if(!block.StateKnown)return null;
-        if(block.BlocksStructuralEditing||block.Kind==MarkdownLivePreview.LineBlockKind.Code)return document.GetText(start,length);
-        int copyStart=start;
-        if(extendPrefix){
-            int prefix=LivePrefixEnd(lineText);
-            if(prefix>0&&start<=line.Offset+prefix)copyStart=line.Offset;
-        }
-        startsWithList=canIncludeList&&!block.InTable&&copyStart<=line.Offset+list.Start;
         return document.GetText(copyStart,length+(start-copyStart));
     }
-    static string MixedCodeSelection(TextDocument document,int start,int length){
-        if(!MarkdownLivePreview.HasAttachedSession(document))return null;
-        var block=MarkdownPlainText.BlockAtKnown(document,document.GetLineByOffset(start));
-        if(!block.StateKnown||block.Kind!=MarkdownLivePreview.LineBlockKind.Code)return null;
-        var segments=MarkdownPlainText.ClassifySelection(document,start,length,false);
-        bool mixed=false;
-        for(int i=0;i<segments.Count&&!mixed;i++)
-            mixed=segments[i].Kind==MarkdownPlainText.SelectionSegmentKind.Markdown||segments[i].Kind==MarkdownPlainText.SelectionSegmentKind.InlineMarkdown;
-        if(!mixed)return null;
-        var result=new System.Text.StringBuilder(length+16);
-        for(int i=0;i<segments.Count;i++){
-            if(i>0)result.Append('\n');
-            string text=segments[i].Text??"";
-            if(segments[i].Kind!=MarkdownPlainText.SelectionSegmentKind.CodeBlock){result.Append(text);continue;}
-            bool trailing=text.EndsWith("\n",StringComparison.Ordinal);
-            string body=trailing?text.Substring(0,text.Length-1):text;
-            int run=0,longest=0;
-            for(int c=0;c<body.Length;c++){
-                run=body[c]=='`'?run+1:0;
-                if(run>longest)longest=run;
-            }
-            string fence=new string('`',Math.Max(3,longest+1));
-            result.Append(fence).Append(segments[i].Language??"").Append('\n').Append(body).Append('\n').Append(fence);
-            if(trailing)result.Append('\n');
+    static bool ClosesFence(TextDocument document,int from,int to,MarkdownLivePreview.LineBlockInfo block){
+        if(to<=from)return false;
+        string slice=document.GetText(from,to-from);
+        return MarkdownLivePreview.IsVerbatimCloserLine(new string[]{slice},0,slice,block.Before,'\0',0);
+    }
+    static string BreakAfter(TextDocument document,DocumentLine line,int at){
+        int from=Math.Max(at,line.EndOffset);
+        return document.GetText(from,line.Offset+line.TotalLength-from);
+    }
+    static string MixedCodeSelection(TextDocument document,DocumentLine first,MarkdownLivePreview.LineBlockInfo firstBlock,int start,int end,out int resume){
+        resume=-1;
+        if(start==0&&end==document.TextLength)return null;
+        DocumentLine last=document.GetLineByOffset(end);
+        if(end==last.Offset&&last.LineNumber>first.LineNumber)last=last.PreviousLine;
+        int rowStart=start;
+        if(last!=first&&firstBlock.FenceOpener!=null&&!firstBlock.IsFenceOpener&&!firstBlock.IsFenceCloser&&start>first.Offset&&start==first.EndOffset){
+            first=first.NextLine;
+            firstBlock=MarkdownPlainText.BlockAtKnown(document,first);
+            if(!firstBlock.StateKnown)return null;
+            rowStart=first.Offset;
         }
-        return result.ToString();
+        if(last==first&&!firstBlock.IsFenceOpener)return null;
+        var lastBlock=last==first?firstBlock:MarkdownPlainText.BlockAtKnown(document,last);
+        if(!lastBlock.StateKnown)return null;
+        DocumentLine firstOpener=firstBlock.FenceOpener,lastOpener=lastBlock.FenceOpener;
+        string prefix=null,suffix=null;
+        int copyStart=start,copyEnd=end;
+        if(last!=first&&firstOpener!=null){
+            if(firstBlock.IsFenceCloser){
+                int markerStart,markerLength;
+                if(MarkdownLivePreview.TryReadFence(document,first,out markerStart,out markerLength)&&rowStart<first.Offset+markerStart+markerLength){
+                    resume=first.Offset+first.TotalLength;
+                    return null;
+                }
+            }else if(firstBlock.IsFenceOpener){
+                DocumentLine opener,closer;char fence;int fenceLength;
+                if(MarkdownLivePreview.TryFencePair(document,first,MarkdownLivePreview.CommandBlockScanLimit,out opener,out fence,out fenceLength,out closer)==MarkdownLivePreview.FenceStatus.Closed)
+                    copyStart=first.Offset;
+            }else if(lastOpener!=firstOpener||lastBlock.IsFenceCloser){
+                prefix=document.GetText(firstOpener.Offset,firstOpener.TotalLength);
+                if(rowStart>first.Offset&&ClosesFence(document,rowStart,first.EndOffset,firstBlock))rowStart=first.Offset;
+                copyStart=rowStart;
+            }
+        }
+        if(lastOpener!=null){
+            if(lastBlock.IsFenceCloser){
+                int markerStart,markerLength;
+                if((lastOpener.Offset>=copyStart||lastOpener==firstOpener&&prefix!=null)&&MarkdownLivePreview.TryReadFence(document,last,out markerStart,out markerLength)&&end<last.Offset+markerStart+markerLength)
+                    copyEnd=last.EndOffset;
+            }else if(lastBlock.IsFenceOpener){
+                DocumentLine opener,closer;char fence;int fenceLength;
+                if(MarkdownLivePreview.TryFencePair(document,last,MarkdownLivePreview.CommandBlockScanLimit,out opener,out fence,out fenceLength,out closer)==MarkdownLivePreview.FenceStatus.Closed){
+                    int sliceStart=Math.Max(copyStart,last.Offset),sliceEnd=Math.Min(end,last.EndOffset);
+                    string lastSlice=sliceEnd>sliceStart?document.GetText(sliceStart,sliceEnd-sliceStart):"";
+                    char sliceFence;int sliceLen;bool sliceBlank;
+                    if(MarkdownLivePreview.TryReadFence(lastSlice,out sliceFence,out sliceLen,out sliceBlank)&&sliceFence==fence&&sliceLen<=fenceLength)
+                        suffix=BreakAfter(document,last,end)+document.GetText(closer);
+                }
+            }else if(lastOpener.Offset>=copyStart||lastOpener==firstOpener&&prefix!=null){
+                DocumentLine opener,closer;char fence;int fenceLength;
+                if(MarkdownLivePreview.TryFencePair(document,last,MarkdownLivePreview.CommandBlockScanLimit,out opener,out fence,out fenceLength,out closer)==MarkdownLivePreview.FenceStatus.Closed){
+                    if(end<last.EndOffset&&ClosesFence(document,last.Offset,end,lastBlock))copyEnd=last.EndOffset;
+                    suffix=BreakAfter(document,last,copyEnd)+document.GetText(closer);
+                }
+            }
+        }
+        if(copyStart==start&&copyEnd==end&&prefix==null&&suffix==null)return null;
+        return prefix+document.GetText(copyStart,copyEnd-copyStart)+suffix;
     }
     internal static int LivePrefixEnd(string line){
         MarkdownLivePreview.HeadingRange heading;

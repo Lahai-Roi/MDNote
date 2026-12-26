@@ -154,7 +154,13 @@ internal static class MarkdownWriter {
                 int first=0,last=output.Length;
                 while(first<last&&Char.IsWhiteSpace(output[first]))first++;
                 while(last>first&&Char.IsWhiteSpace(output[last-1]))last--;
-                if(first<last){output.Insert(last,innerClose).Insert(first,innerOpen);shift+=innerOpen.Length;}
+                if(first<last){
+                    if(innerOpen.EndsWith("==",StringComparison.Ordinal)){
+                        if(output[last-1]=='='&&!HasOddBackslashes(output,last-1)){output.Insert(last-1,'\\');last++;}
+                        if(output[first]=='='){output.Insert(first,'\\');last++;shift++;}
+                    }
+                    output.Insert(last,innerClose).Insert(first,innerOpen);shift+=innerOpen.Length;
+                }
             }
             output.Insert(0,outerOpen).Append(outerClose);
             CheckEmphasis(output,0,closed,shift);
@@ -209,17 +215,24 @@ internal static class MarkdownWriter {
         for(int i=0;i<lines.Length;i++)if(lines[i].Length>0)lines[i]=InlineCode(lines[i],true);
         return String.Join("\n",lines);
     }
+    static bool HasOddBackslashes(StringBuilder text,int at){int bs=0;for(int q=at-1;q>=0&&text[q]=='\\';q--)bs++;return (bs&1)!=0;}
+    internal static void EscapeImageBang(StringBuilder output){if(output.Length==0||output[output.Length-1]!='!'||HasOddBackslashes(output,output.Length-1))return;output.Insert(output.Length-1,'\\');}
     static bool LineHasDollarPair(List<Fragment> merged,int index,int start){
         int count=0;
+        string prevLink=null;
         for(int i=index;i<merged.Count;i++,start=0){
             var f=merged[i];
             if(f.Style=="break")return count>=2;
             if(f.Style=="raw")continue;
-            bool code=f.Style.Split('|')[3]=="1";
+            if(start<f.Text.Length&&f.Link!=null&&!String.Equals(f.Link,prevLink,StringComparison.Ordinal)){
+                string dest=MarkdownCommands.SerializeLinkDestination(f.Link,false);
+                for(int k=0;k<dest.Length;k++)if(dest[k]=='$')count++;
+            }
+            prevLink=f.Link;
             for(int k=start;k<f.Text.Length;k++){
                 char c=f.Text[k];
                 if(c=='\n'||c=='\r')return count>=2;
-                if(!code&&c=='$')count++;
+                if(c=='$')count++;
             }
         }
         return count>=2;
@@ -230,7 +243,7 @@ internal static class MarkdownWriter {
         if(style[3]=="1"){Transition(output,open,wrappers,trail,lead,closed);output.Append(InlineCode(piece,!lineMarkers));return;}
         if(String.IsNullOrWhiteSpace(piece)){EmitWhitespace(piece,wrappers,output,open,trail,closed);return;}
         int at=0;bool staged=false;
-        while(at<piece.Length){char c=piece[at];if(Char.IsWhiteSpace(c)){(staged?trail:lead).Append(c);at++;continue;}int end=at+1;while(end<piece.Length&&!Char.IsWhiteSpace(piece[end]))end++;Transition(output,open,wrappers,trail,lead,closed);output.Append(Escape(piece.Substring(at,end-at),lineMarkers&&OnlySpacesSinceNewline(output),escapeDollar));staged=true;at=end;}
+        while(at<piece.Length){char c=piece[at];if(Char.IsWhiteSpace(c)){(staged?trail:lead).Append(c);at++;continue;}int end=at+1;while(end<piece.Length&&!Char.IsWhiteSpace(piece[end]))end++;Transition(output,open,wrappers,trail,lead,closed);string text=Escape(piece.Substring(at,end-at),lineMarkers&&OnlySpacesSinceNewline(output),escapeDollar);if(text.Length>0&&text[0]=='='&&open.Count>0&&open[open.Count-1].Kind=="highlight"&&output.Length>=2&&output[output.Length-2]=='='&&output[output.Length-1]=='=')text="&#61;"+text.Substring(1);output.Append(text);staged=true;at=end;}
     }
     static void EmitWhitespace(string piece,List<Wrap> wrappers,StringBuilder output,List<Wrap> open,StringBuilder trail,List<Wrap> closed){
         int keep=CommonPrefix(open,wrappers),outer=OuterCount(open);
@@ -277,8 +290,8 @@ internal static class MarkdownWriter {
         else{CloseFrom(output,open,OuterCount(open),closed);Release(output,trail);CloseFrom(output,open,0,closed);Release(output,lead);}
     }
     static int OuterCount(List<Wrap> list){int i=0;while(i<list.Count&&(list[i].Kind=="link"||list[i].Kind=="span"||list[i].Kind=="html"))i++;return i;}
-    static void CloseFrom(StringBuilder output,List<Wrap> open,int keep,List<Wrap> closed){for(int i=open.Count-1;i>=keep;i--){var wrap=open[i];output.Append(CloseMarker(wrap));if(wrap.EmphasisWidth>0){wrap.End=output.Length;closed.Add(wrap);}open.RemoveAt(i);}}
-    static void OpenFrom(StringBuilder output,List<Wrap> open,List<Wrap> wrappers,int from,int to){for(int i=from;i<to;i++){var wrap=new Wrap(wrappers[i].Kind,wrappers[i].Value){At=output.Length};output.Append(OpenMarker(wrap));open.Add(wrap);}}
+    static void CloseFrom(StringBuilder output,List<Wrap> open,int keep,List<Wrap> closed){for(int i=open.Count-1;i>=keep;i--){var wrap=open[i];if(wrap.Kind=="highlight"&&output.Length>0&&output[output.Length-1]=='=')output.Remove(output.Length-1,1).Append("&#61;");output.Append(CloseMarker(wrap));if(wrap.EmphasisWidth>0){wrap.End=output.Length;closed.Add(wrap);}open.RemoveAt(i);}}
+    static void OpenFrom(StringBuilder output,List<Wrap> open,List<Wrap> wrappers,int from,int to){for(int i=from;i<to;i++){if(wrappers[i].Kind=="link")EscapeImageBang(output);var wrap=new Wrap(wrappers[i].Kind,wrappers[i].Value){At=output.Length};output.Append(OpenMarker(wrap));open.Add(wrap);}}
     static void Release(StringBuilder output,StringBuilder buffer){if(buffer.Length>0){output.Append(buffer);buffer.Length=0;}}
     static void FlushPending(StringBuilder output,List<Wrap> open,StringBuilder trail,StringBuilder lead,List<Wrap> closed){CloseFrom(output,open,OuterCount(open),closed);Release(output,trail);CloseFrom(output,open,0,closed);Release(output,lead);}
     static bool LongStarRun(string line,int at){
@@ -361,6 +374,8 @@ internal static class MarkdownWriter {
             if(brush==null||brush.Color.A==0)continue;
             Color color=brush.Color;
             if((color.R==225&&color.G==230&&color.B==238)||(color.R==73&&color.G==83&&color.B==99))continue;
+            int max=Math.Max(color.R,Math.Max(color.G,color.B)),min=Math.Min(color.R,Math.Min(color.G,color.B));
+            if(max-min<=16&&(max>=240||max<=50))continue;
             return true;
         }
         return false;

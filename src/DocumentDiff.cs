@@ -106,14 +106,77 @@ namespace MDNote
             return strings;
         }
 
+        private struct MatchRun
+        {
+            internal int First, End, Delta;
+        }
+
+        private sealed class Frontiers
+        {
+            internal readonly int[] Forward, Reverse;
+
+            internal Frontiers(int distance)
+            {
+                int size = 2 * ((distance + 1) / 2) + 3;
+                Forward = new int[size];
+                Reverse = new int[size];
+            }
+        }
+
+        private sealed class Workspace
+        {
+            private static Workspace spare;
+            internal int[] BoundsA, BoundsB, MapX, MapY, KeysX, KeysY, Table;
+            private MatchRun[] runs;
+            internal readonly Frontiers Vectors = new Frontiers(LineDistance);
+            internal Pairing Pairs;
+
+            internal static Workspace Rent()
+            {
+                return Interlocked.Exchange(ref spare, null) ?? new Workspace();
+            }
+
+            internal void Return()
+            {
+                if (Table != null && Table.Length > MaxLines * 2) Table = null;
+                if (Pairs != null) Pairs.ClearGrams();
+                Interlocked.CompareExchange(ref spare, this, null);
+            }
+
+            internal static int[] Reserve(ref int[] buffer, int size, bool clear = false)
+            {
+                if (buffer == null || buffer.Length < size) buffer = new int[size];
+                else if (clear) Array.Clear(buffer, 0, size);
+                return buffer;
+            }
+
+            internal static int[] Bounds(ref int[] buffer, int length)
+            {
+                return Reserve(ref buffer, Math.Min(MaxLines - 1, length) + 2);
+            }
+
+            internal MatchRun[] ResetRuns(int count)
+            {
+                int size = (count + Lines.Block - 1) / Lines.Block;
+                if (runs == null || runs.Length < size) runs = new MatchRun[size];
+                else Array.Clear(runs, 0, size);
+                return runs;
+            }
+        }
+
         private sealed class Lines
         {
-            private const int Block = 32;
+            internal const int Block = 32;
+            private const int Required = '\r' & '\n' & '\u2028' & '\u2029';
+            private const int FixedBits = ~('\r' | '\n' | '\u2028' | '\u2029') | Required;
             internal readonly string[] Strings;
             internal readonly ITextSource Source;
+            internal readonly string Raw;
             internal int Count, Total;
-            private readonly List<int> offsets;
-            private readonly List<byte> lengths;
+            internal int[] Bounds;
+            private int[] offsets;
+            private byte[] lengths;
+            private int used;
 
             internal Lines(string[] strings, int count, int total)
             {
@@ -122,36 +185,108 @@ namespace MDNote
                 Total = total;
             }
 
-            private Lines(ITextSource source)
+            private Lines(ITextSource source, int[] bounds)
             {
                 Source = source;
-                offsets = new List<int>();
-                lengths = new List<byte>();
+                if (source.GetType() == typeof(StringTextSource)) Raw = source.Text;
+                Bounds = bounds;
+                if (bounds == null) Allocate(Block);
+                else bounds[0] = 0;
+            }
+
+            private void Allocate(int count)
+            {
+                offsets = new int[2 * ((count + Block - 1) / Block)];
+                lengths = new byte[count];
             }
 
             private void Append(int start, int end, bool pair, bool cap)
             {
                 Total++;
                 if (cap && (Total > MaxLines || end > MaxChars)) return;
-                if (Count++ % Block == 0) {
-                    offsets.Add(start);
-                    offsets.Add(lengths.Count);
+                if (Bounds != null) {
+                    Bounds[++Count] = ((end + 1) << 1) + (pair ? 3 : 0);
+                    return;
                 }
-                // Each block starts with absolute offsets; the low length bit denotes CRLF.
-                uint code = ((uint)(end - start) << 1) | (pair ? 1u : 0u);
+                if (Count % Block == 0) {
+                    int i = (Count / Block) * 2;
+                    if (i == offsets.Length) Array.Resize(ref offsets, i * 2);
+                    offsets[i] = start;
+                    offsets[i + 1] = used;
+                }
+                Count++;
+                WriteLength(((uint)(end - start) << 1) | (pair ? 1u : 0u));
+            }
+
+            private void WriteLength(uint code)
+            {
                 while (code >= 128) {
-                    lengths.Add((byte)((code & 127) | 128));
+                    if (used == lengths.Length) Array.Resize(ref lengths, used * 2);
+                    lengths[used++] = (byte)((code & 127) | 128);
                     code >>= 7;
                 }
-                lengths.Add((byte)code);
+                if (used == lengths.Length) Array.Resize(ref lengths, used * 2);
+                lengths[used++] = (byte)code;
+            }
+
+            internal void Freeze(CancellationToken token)
+            {
+                Allocate(Count);
+                int start = 0, block = 0;
+                for (int i = 0; i < Count;) {
+                    token.ThrowIfCancellationRequested();
+                    offsets[block++] = start;
+                    offsets[block++] = used;
+                    int stop = Math.Min(Count, i + Block);
+                    while (i < stop) {
+                        int next = Bounds[++i], pair = next & 1;
+                        int length = (next >> 1) - start - 1 - pair;
+                        uint code = (uint)((length << 1) | pair);
+                        if (code < 128 && used < lengths.Length) lengths[used++] = (byte)code;
+                        else WriteLength(code);
+                        start = next >> 1;
+                    }
+                }
+                Bounds = null;
+            }
+
+            private void IndexRaw(string compare, CancellationToken token, ref bool same)
+            {
+                string text = Raw;
+                int[] bounds = Bounds;
+                int count = 0, total = 1;
+                for (int p = 0; p < text.Length;) {
+                    token.ThrowIfCancellationRequested();
+                    int start = p, stop = p + Math.Min(BufferSize, text.Length - p);
+                    while (p < stop) {
+                        char c = text[p++];
+                        if ((c & FixedBits) != Required) continue;
+                        if (c != '\n' && c != '\r' && (c & ~1) != '\u2028') continue;
+                        int end = p - 1;
+                        bool pair = c == '\r' && p < text.Length && text[p] == '\n';
+                        if (pair) p++;
+                        if (total <= MaxLines && end <= MaxChars)
+                            bounds[++count] = (p << 1) | (pair ? 1 : 0);
+                        total++;
+                    }
+                    if (same && !ReferenceEquals(text, compare))
+                        same = string.CompareOrdinal(text, start, compare, start, p - start) == 0;
+                }
+                if (total <= MaxLines && text.Length <= MaxChars) bounds[++count] = (text.Length + 1) << 1;
+                Count = count;
+                Total = total;
             }
 
             internal static Lines Read(ITextSource source, ITextSource compare, bool cap,
-                CancellationToken token, out bool same)
+                CancellationToken token, out bool same, int[] bounds = null)
             {
                 token.ThrowIfCancellationRequested();
-                var lines = new Lines(source);
+                var lines = new Lines(source, bounds);
                 same = compare != null && source.TextLength == compare.TextLength;
+                if (bounds != null && lines.Raw != null && (!same || compare.GetType() == typeof(StringTextSource))) {
+                    lines.IndexRaw(same ? compare.Text : null, token, ref same);
+                    return lines;
+                }
                 var buffer = new char[BufferSize];
                 var other = same && compare != source ? new char[BufferSize] : null;
                 int begin = 0, offset = 0;
@@ -165,20 +300,29 @@ namespace MDNote
                             same = check.ReadBlock(other, 0, n) == n;
                             for (int j = 0; same && j < n; j++) same = buffer[j] == other[j];
                         }
-                        for (int i = 0; i < n; i++, offset++) {
-                            char c = buffer[i];
-                            if (cr) {
-                                lines.Append(begin, offset - 1, c == '\n', cap);
-                                cr = false;
-                                begin = offset;
-                                if (c == '\n') { begin++; continue; }
-                            }
-                            if (c == '\r') cr = true;
-                            else if (c == '\n' || c == '\u2028' || c == '\u2029') {
-                                lines.Append(begin, offset, false, cap);
-                                begin = offset + 1;
-                            }
+                        int i = 0;
+                        if (cr) {
+                            bool pair = buffer[0] == '\n';
+                            lines.Append(begin, offset - 1, pair, cap);
+                            cr = false;
+                            if (pair) i++;
+                            begin = offset + i;
                         }
+                        for (; i < n; i++) {
+                            char c = buffer[i];
+                            if ((c & FixedBits) != Required) continue;
+                            if (c == '\r') {
+                                if (i + 1 == n) { cr = true; break; }
+                                bool pair = buffer[i + 1] == '\n';
+                                lines.Append(begin, offset + i, pair, cap);
+                                if (pair) i++;
+                            } else {
+                                if (c != '\n' && c != '\u2028' && c != '\u2029') continue;
+                                lines.Append(begin, offset + i, false, cap);
+                            }
+                            begin = offset + i + 1;
+                        }
+                        offset += n;
                     }
                 }
                 if (cr) {
@@ -189,56 +333,94 @@ namespace MDNote
                 return lines;
             }
 
+            private uint ReadLong(uint code, ref int p)
+            {
+                code &= 127;
+                for (int shift = 7; ; shift += 7) {
+                    byte b = lengths[p++];
+                    code |= (uint)(b & 127) << shift;
+                    if (b < 128) return code;
+                }
+            }
+
             internal void Range(int line, out int start, out int length)
             {
+                if (Bounds != null) {
+                    start = Bounds[line] >> 1;
+                    int next = Bounds[line + 1];
+                    length = (next >> 1) - start - 1 - (next & 1);
+                    return;
+                }
                 int block = (line / Block) * 2;
                 start = offsets[block];
                 int p = offsets[block + 1];
                 for (int left = line % Block; ; left--) {
                     uint code = lengths[p++];
-                    if (code >= 128) {
-                        code &= 127;
-                        for (int shift = 7; ; shift += 7) {
-                            byte b = lengths[p++];
-                            code |= (uint)(b & 127) << shift;
-                            if (b < 128) break;
-                        }
-                    }
+                    if (code >= 128) code = ReadLong(code, ref p);
                     length = (int)(code >> 1);
                     if (left == 0) return;
                     start += length + 1 + (int)(code & 1);
                 }
             }
 
-            internal string Text(int line)
+            internal string Text(int line, string share = null)
             {
                 if (Strings != null) return Strings[line];
                 int start, length;
                 Range(line, out start, out length);
-                return length == 0 ? "" : Source.GetText(start, length);
+                if (length == 0) return "";
+                if (Raw == null) return Source.GetText(start, length);
+                if (share != null && share.Length == length && string.CompareOrdinal(Raw, start, share, 0, length) == 0)
+                    return share;
+                return Raw.Substring(start, length);
             }
         }
 
         private sealed class Window
         {
             internal readonly Lines Lines;
-            private readonly char[] buffer;
-            private int start = -BufferSize;
+            private readonly int[] index;
+            private readonly string text;
+            private char[] buffer, previous;
+            private int start = -BufferSize, prior = -BufferSize;
 
             internal Window(Lines lines)
             {
                 Lines = lines;
-                if (lines.Source != null) buffer = new char[BufferSize];
+                index = lines.Bounds;
+                text = lines.Raw;
+            }
+
+            internal string Range(int line, out int offset, out int length)
+            {
+                if (index == null) {
+                    string s = Lines.Strings[line];
+                    offset = 0;
+                    length = s.Length;
+                    return s;
+                }
+                offset = index[line] >> 1;
+                int next = index[line + 1];
+                length = (next >> 1) - offset - 1 - (next & 1);
+                return text;
             }
 
             internal char At(int offset)
             {
                 if (offset < start || offset - start >= BufferSize) {
-                    start = offset - offset % BufferSize;
-                    int length = Math.Min(BufferSize, Lines.Source.TextLength - start);
-                    using (var reader = Lines.Source.CreateReader(start, length)) {
-                        if (reader.ReadBlock(buffer, 0, length) != length) throw new System.IO.EndOfStreamException();
+                    int page = offset - offset % BufferSize;
+                    if (page != prior) {
+                        if (previous == null) previous = new char[BufferSize];
+                        int length = Math.Min(BufferSize, Lines.Source.TextLength - page);
+                        using (var reader = Lines.Source.CreateReader(page, length)) {
+                            if (reader.ReadBlock(previous, 0, length) != length) throw new System.IO.EndOfStreamException();
+                        }
                     }
+                    char[] swap = previous;
+                    previous = buffer;
+                    buffer = swap;
+                    prior = start;
+                    start = page;
                 }
                 return buffer[offset - start];
             }
@@ -266,16 +448,9 @@ namespace MDNote
                 this.options = options;
                 this.token = token;
                 window = source;
-                if (source.Lines.Strings != null) {
-                    text = source.Lines.Strings[line];
-                    start = 0;
-                    end = text.Length;
-                } else {
-                    text = null;
-                    int length;
-                    source.Lines.Range(line, out start, out length);
-                    end = start + length;
-                }
+                int length;
+                text = source.Range(line, out start, out length);
+                end = start + length;
                 pos = start;
             }
 
@@ -302,8 +477,31 @@ namespace MDNote
             internal int Fingerprint()
             {
                 ulong h = 14695981039346656037UL;
-                int c;
-                while ((c = Next()) != -1) h = unchecked((h ^ (uint)c) * 1099511628211UL);
+                const ulong prime = 1099511628211UL;
+                if (text == null) {
+                    int c;
+                    while ((c = Next()) != -1) h = unchecked((h ^ (uint)c) * prime);
+                } else if (!options.IgnoreCase && !options.IgnoreWhitespace) {
+                    for (int i = start; i < end;) {
+                        int stop = i + Math.Min(BufferSize, end - i);
+                        while (i < stop) h = unchecked((h ^ text[i++]) * prime);
+                        if (i != end) token.ThrowIfCancellationRequested();
+                    }
+                } else {
+                    for (int i = start; i < end; i++) {
+                        if (i % BufferSize == 0) token.ThrowIfCancellationRequested();
+                        char c = text[i];
+                        if (options.IgnoreWhitespace && Space(c)) {
+                            int first = i;
+                            while (i + 1 < end && Space(text[i + 1])) {
+                                if (++i % BufferSize == 0) token.ThrowIfCancellationRequested();
+                            }
+                            if (first == start || i + 1 == end) continue;
+                            c = ' ';
+                        } else if (options.IgnoreCase) c = Fold(c);
+                        h = unchecked((h ^ c) * prime);
+                    }
+                }
                 int key = unchecked((int)(h ^ (h >> 32))) & int.MaxValue;
                 return key == 0 ? 1 : key;
             }
@@ -326,10 +524,15 @@ namespace MDNote
             token.ThrowIfCancellationRequested();
             left = left.CreateSnapshot();
             right = right.CreateSnapshot();
-            bool same;
-            Lines a = Lines.Read(left, right, true, token, out same);
-            Lines b = same ? a : Lines.Read(right, null, true, token, out same);
-            return Compare(a, b, options, token, expandedFoldIds);
+            Workspace work = Workspace.Rent();
+            try {
+                bool same;
+                Lines a = Lines.Read(left, right, true, token, out same, Workspace.Bounds(ref work.BoundsA, left.TextLength));
+                Lines b = same ? a : Lines.Read(right, null, true, token, out same, Workspace.Bounds(ref work.BoundsB, right.TextLength));
+                return Compare(a, b, options, token, expandedFoldIds, work);
+            } finally {
+                work.Return();
+            }
         }
 
         internal static DiffResult Compute(string[] leftLines, string[] rightLines, DiffOptions options,
@@ -342,16 +545,26 @@ namespace MDNote
         internal static DiffResult ComputeCore(string[] a, string[] b, int n, int m, int totalA, int totalB,
             DiffOptions options, CancellationToken token, HashSet<int> expanded)
         {
-            return Compare(new Lines(a, n, totalA), new Lines(b, m, totalB), options, token, expanded);
+            token.ThrowIfCancellationRequested();
+            bool bounded = n <= MaxLines && m <= MaxLines;
+            Workspace work = bounded ? Workspace.Rent() : new Workspace();
+            try {
+                return Compare(new Lines(a, n, totalA), new Lines(b, m, totalB), options, token, expanded, work);
+            } finally {
+                if (bounded) work.Return();
+            }
         }
 
-        private static DiffResult Compare(Lines a, Lines b, DiffOptions options, CancellationToken token, HashSet<int> expanded)
+        private static DiffResult Compare(Lines a, Lines b, DiffOptions options, CancellationToken token,
+            HashSet<int> expanded, Workspace work)
         {
             token.ThrowIfCancellationRequested();
             var result = new DiffResult { LeftTotalLines = a.Total, RightTotalLines = b.Total,
                 Truncated = a.Count != a.Total || b.Count != b.Total };
             result.IsApproximate = result.Truncated;
-            if (a != b) new LineAlignment(a, b, result, options, token).Run();
+            if (a != b) new LineAlignment(a, b, result, options, token, work).Run();
+            if (a.Bounds != null) a.Freeze(token);
+            if (b.Bounds != null) b.Freeze(token);
             result.AllSideBySideRows = new Rows(a, b, result, options);
             BuildViews(result, options, expanded, token);
             return result;
@@ -361,25 +574,40 @@ namespace MDNote
         {
             protected readonly CancellationToken Token;
             private readonly int distance;
-            private int[] forward, reverse;
+            private readonly int[] forward, reverse;
 
-            protected Alignment(int distance, CancellationToken token)
+            protected Alignment(int distance, CancellationToken token, Frontiers vectors)
             {
                 this.distance = distance;
                 Token = token;
+                forward = vectors.Forward;
+                reverse = vectors.Reverse;
             }
 
             protected abstract bool Same(int x, int y);
             protected abstract void Matches(int x, int y, int count);
             protected virtual void Unresolved(int x, int y, int endX, int endY) { }
 
+            protected virtual int Snake(int x, int y, int limit, int step)
+            {
+                int count = 0;
+                while (count < limit && Same(x, y)) {
+                    x += step;
+                    y += step;
+                    count++;
+                }
+                return count;
+            }
+
             protected void Walk(int x, int y, int endX, int endY, bool probe)
             {
-                int start = x;
-                while (x < endX && y < endY && Same(x, y)) { x++; y++; }
-                if (x != start) Matches(start, y - (x - start), x - start);
-                int end = endX;
-                while (x < endX && y < endY && Same(endX - 1, endY - 1)) { endX--; endY--; }
+                int prefix = Snake(x, y, Math.Min(endX - x, endY - y), 1);
+                if (prefix != 0) Matches(x, y, prefix);
+                x += prefix;
+                y += prefix;
+                int suffix = Snake(endX - 1, endY - 1, Math.Min(endX - x, endY - y), -1);
+                endX -= suffix;
+                endY -= suffix;
                 if (x < endX && y < endY) {
                     int size = endX - x + endY - y;
                     // Stop the unindexed probe when its diagonal work would exceed a linear scan.
@@ -390,7 +618,7 @@ namespace MDNote
                         Walk(sx, sy, endX, endY, false);
                     } else Unresolved(x, y, endX, endY);
                 }
-                if (endX != end) Matches(endX, endY, end - endX);
+                if (suffix != 0) Matches(endX, endY, suffix);
             }
 
             private bool Bisect(int x0, int y0, int endX, int endY, int limit, out int sx, out int sy)
@@ -399,10 +627,6 @@ namespace MDNote
                 int n = endX - x0, m = endY - y0, delta = n - m;
                 if (Math.Abs(delta) > limit) return false;
                 int radius = (limit + 1) / 2, mid = radius + 1;
-                if (forward == null || forward.Length < mid * 2 + 1) {
-                    forward = new int[mid * 2 + 1];
-                    reverse = new int[mid * 2 + 1];
-                }
                 forward[mid + 1] = reverse[mid + 1] = 0;
                 for (int d = 0; d <= radius; d++) {
                     Token.ThrowIfCancellationRequested();
@@ -418,8 +642,12 @@ namespace MDNote
                             int x = k == -d || (k != d && front[slot - 1] < front[slot + 1])
                                 ? front[slot + 1] : front[slot - 1] + 1;
                             int y = x - k;
-                            while (x < n && y < m && (back ? Same(endX - 1 - x, endY - 1 - y) : Same(x0 + x, y0 + y))) {
-                                x++; y++;
+                            if (x < n && y < m) {
+                                int room = Math.Min(n - x, m - y);
+                                int run = back ? Snake(endX - 1 - x, endY - 1 - y, room, -1)
+                                    : Snake(x0 + x, y0 + y, room, 1);
+                                x += run;
+                                y += run;
                             }
                             front[slot] = x;
                             int diagonal = delta - k;
@@ -440,15 +668,21 @@ namespace MDNote
             private readonly Window left, right;
             private readonly DiffResult result;
             private readonly DiffOptions options;
-            private int[] mapX, mapY;
+            private readonly Workspace work;
+            private readonly MatchRun[] runs;
+            private readonly bool ordinalBlocks;
+            private int[] mapX, mapY, keysX, keysY;
             private int prevX, prevY, comparisons, matchedLines;
             private bool anchoring;
 
-            internal LineAlignment(Lines a, Lines b, DiffResult result, DiffOptions options, CancellationToken token)
-                : base(LineDistance, token)
+            internal LineAlignment(Lines a, Lines b, DiffResult result, DiffOptions options, CancellationToken token, Workspace work)
+                : base(LineDistance, token, work.Vectors)
             {
                 left = new Window(a);
                 right = new Window(b);
+                this.work = work;
+                runs = work.ResetRuns(a.Count);
+                ordinalBlocks = !options.IgnoreCase && a.Raw != null && b.Raw != null;
                 this.result = result;
                 this.options = options;
             }
@@ -460,19 +694,95 @@ namespace MDNote
                 Compact();
             }
 
+            private bool SameBlock(int x, int y, int count)
+            {
+                Lines a = left.Lines, b = right.Lines;
+                int startA = a.Bounds[x] >> 1, startB = b.Bounds[y] >> 1;
+                int endA = a.Bounds[x + count], endB = b.Bounds[y + count];
+                int length = (endA >> 1) - (endA & 1) - 1 - startA;
+                return length <= BufferSize && length == (endB >> 1) - (endB & 1) - 1 - startB &&
+                    string.CompareOrdinal(a.Raw, startA, b.Raw, startB, length) == 0;
+            }
+
+            protected override int Snake(int x, int y, int limit, int step)
+            {
+                if (limit <= 0) return 0;
+                if (mapX != null) return base.Snake(x, y, limit, step);
+                int delta = y - x, count = 0;
+                MatchRun run = runs[x / Lines.Block];
+                if (run.Delta == delta && run.First <= x && x < run.End) {
+                    count = Math.Min(limit, step > 0 ? run.End - x : x - run.First + 1);
+                    if (count == limit) return count;
+                }
+                if (!Same(x + step * count, y + step * count)) return count;
+                count++;
+                while (count < limit) {
+                    Token.ThrowIfCancellationRequested();
+                    int size = Math.Min(limit - count, Lines.Block);
+                    int a = x + step * count, first = step > 0 ? a : a - size + 1;
+                    if (ordinalBlocks && size > 1 && SameBlock(first, first + delta, size)) count += size;
+                    else {
+                        int part = base.Snake(a, a + delta, size, step);
+                        count += part;
+                        if (part != size) break;
+                    }
+                }
+                if (count >= Lines.Block) {
+                    int first = step > 0 ? x : x - count + 1;
+                    run = new MatchRun { First = first, End = first + count, Delta = delta };
+                    for (int i = first / Lines.Block; i <= (run.End - 1) / Lines.Block; i++) runs[i] = run;
+                }
+                return count;
+            }
+
             protected override bool Same(int x, int y)
             {
                 if ((++comparisons & 1023) == 0) Token.ThrowIfCancellationRequested();
-                if (mapX != null) { x = mapX[x]; y = mapY[y]; }
-                if (left.Lines.Strings != null) {
-                    string a = left.Lines.Strings[x], b = right.Lines.Strings[y];
-                    if (object.ReferenceEquals(a, b)) return true;
-                    if (!options.IgnoreWhitespace && a.Length != b.Length) return false;
-                    if (a.Length < BufferSize) {
-                        if (a == b) return true;
-                        if (!options.IgnoreWhitespace && !options.IgnoreCase) return false;
+                if (mapX != null) {
+                    x = mapX[x];
+                    y = mapY[y];
+                    MatchRun run = runs[x / Lines.Block];
+                    if (run.Delta == y - x && run.First <= x && x < run.End) return true;
+                }
+                if (keysX != null && keysX[x] != 0 && keysY[y] != 0 && keysX[x] != keysY[y]) return false;
+                if (left.Lines.Strings != null && ReferenceEquals(left.Lines.Strings[x], right.Lines.Strings[y])) return true;
+                int p, q, n, m;
+                string a = left.Range(x, out p, out n), b = right.Range(y, out q, out m);
+                if (!options.IgnoreWhitespace && n != m) return false;
+                if (a != null && b != null) {
+                    if (n == m && p == q && ReferenceEquals(a, b)) return true;
+                    if (options.IgnoreCase) {
+                        int limit = Math.Min(n, m);
+                        for (int i = 0; i < limit;) {
+                            int stop = i + Math.Min(BufferSize, limit - i);
+                            while (i < stop) {
+                                char l = a[p + i], r = b[q + i];
+                                i++;
+                                if (l == r || ((l ^ r) == 32 && (l | 32) >= 'a' && (l | 32) <= 'z')) continue;
+                                if ((l | r) >= 128 && Fold(l) == Fold(r)) continue;
+                                if (!options.IgnoreWhitespace || (!Space(l) && !Space(r))) return false;
+                                return SameNormalized(x, y);
+                            }
+                            if (i != limit) Token.ThrowIfCancellationRequested();
+                        }
+                        if (n == m) return true;
+                    } else if (n == m) {
+                        int i = 0;
+                        while (i < n) {
+                            int chunk = Math.Min(n - i, BufferSize);
+                            if (string.CompareOrdinal(a, p + i, b, q + i, chunk) != 0) break;
+                            i += chunk;
+                            if (i != n) Token.ThrowIfCancellationRequested();
+                        }
+                        if (i == n) return true;
+                        if (!options.IgnoreWhitespace) return false;
                     }
                 }
+                return SameNormalized(x, y);
+            }
+
+            private bool SameNormalized(int x, int y)
+            {
                 var ca = new Cursor(left, x, options, Token);
                 var cb = new Cursor(right, y, options, Token);
                 int c;
@@ -508,20 +818,31 @@ namespace MDNote
                     LeftLineCount = x - prevX, RightLineCount = y - prevY });
             }
 
-            private static int[] Table(int count)
+            private static int TableSize(int count)
             {
                 int size = 1;
                 while (size < 2 * count) size <<= 1;
-                return new int[size];
+                return size;
             }
 
             private int Locate(int[] table, Window side, int line, bool insert)
             {
                 Token.ThrowIfCancellationRequested();
-                int key = new Cursor(side, line, options, Token).Fingerprint();
+                int[] keys = side == left ? keysX : keysY;
+                int key = keys[line];
+                if (key == 0) {
+                    key = keys[line] = new Cursor(side, line, options, Token).Fingerprint();
+                    if (side == left) {
+                        MatchRun run = runs[line / Lines.Block];
+                        if (run.First <= line && line < run.End) keysY[line + run.Delta] = key;
+                    }
+                }
                 int mask = table.Length - 1;
                 int i = key & mask;
-                while (table[i] != 0 && (table[i] & int.MaxValue) != key) i = (i + 1) & mask;
+                while (table[i] != 0 && (table[i] & int.MaxValue) != key) {
+                    if ((i & 1023) == 0) Token.ThrowIfCancellationRequested();
+                    i = (i + 1) & mask;
+                }
                 if (insert) table[i] = key;
                 return i;
             }
@@ -534,9 +855,14 @@ namespace MDNote
                     return;
                 }
                 int n = endX - x, m = endY - y;
-                mapX = new int[n];
-                mapY = new int[m];
-                int[] table = Table(n);
+                if (keysX == null) {
+                    keysX = Workspace.Reserve(ref work.KeysX, left.Lines.Count, true);
+                    keysY = Workspace.Reserve(ref work.KeysY, right.Lines.Count, true);
+                }
+                mapX = Workspace.Reserve(ref work.MapX, n);
+                mapY = Workspace.Reserve(ref work.MapY, m);
+                int[] table = Workspace.Reserve(ref work.Table, TableSize(n));
+                Array.Clear(table, 0, table.Length);
                 // Discard only impossible matches; hash collisions still pass through Same.
                 for (int i = 0; i < n; i++) {
                     int slot = Locate(table, left, x + i, true);
@@ -561,7 +887,7 @@ namespace MDNote
             {
                 int before = matchedLines;
                 anchoring = true;
-                int[] table = Table(endY - y);
+                int[] table = new int[TableSize(endY - y)];
                 int[] occurrences = new int[table.Length];
                 for (int i = y; i < endY; i++) {
                     int slot = Locate(table, right, mapY[i], true);
@@ -655,8 +981,7 @@ namespace MDNote
                 int gap = b.LeftStartLine - a.LeftStartLine - a.LeftLineCount;
                 int x = b.LeftStartLine - 1 + b.LeftLineCount;
                 int y = b.RightStartLine - 1 + b.RightLineCount;
-                for (int i = 1; i <= gap; i++) if (!Same(x - i, y - i)) return false;
-                return true;
+                return Snake(x - 1, y - 1, gap, -1) == gap;
             }
 
             private void Compact()
@@ -677,6 +1002,7 @@ namespace MDNote
                 }
                 if (first > 0) hunks.RemoveRange(0, first);
                 for (int i = 0; i < hunks.Count; i++) {
+                    if ((i & 255) == 0) Token.ThrowIfCancellationRequested();
                     DiffHunk h = hunks[i];
                     h.Index = i;
                     h.IsApproximate = result.IsApproximate;
@@ -691,107 +1017,137 @@ namespace MDNote
             private void AlignHunk(DiffHunk h)
             {
                 int n = h.LeftLineCount, m = h.RightLineCount;
-                if (n <= 0 || m <= 0 || (n == 1 && m == 1) || n > 64 || m > 64 || n * m > 1024) {
+                if (n <= 0 || m <= 0 || (n == 1 && m == 1) || n > Pairing.MaxSide || m > Pairing.MaxSide ||
+                    n * m > Pairing.MaxCells) {
                     h.ModifiedCount = Math.Min(n, m);
                     return;
                 }
-                var leftKeys = new Dictionary<int, int>[n];
-                var leftLens = new int[n];
-                for (int i = 0; i < n; i++) leftKeys[i] = BuildNgrams(left.Lines.Text(h.LeftStartLine - 1 + i), options.IgnoreCase, out leftLens[i]);
-                var rightKeys = new Dictionary<int, int>[m];
-                var rightLens = new int[m];
-                for (int j = 0; j < m; j++) rightKeys[j] = BuildNgrams(right.Lines.Text(h.RightStartLine - 1 + j), options.IgnoreCase, out rightLens[j]);
+                if (work.Pairs == null) work.Pairs = new Pairing();
+                work.Pairs.Align(left, right, options.IgnoreCase, h, Token);
+            }
+        }
 
-                var sim = new double[n, m];
-                for (int i = 0; i < n; i++) {
-                    for (int j = 0; j < m; j++) {
-                        sim[i, j] = LineSimilarity(leftKeys[i], leftLens[i], rightKeys[j], rightLens[j]);
-                    }
+        private sealed class Pairing
+        {
+            internal const int MaxSide = 64, MaxCells = 1024;
+            private const int GramChars = 512, Mask = 2 * GramChars - 1;
+            private struct Gram
+            {
+                internal int Key, Stamp, Count, Column, Used;
+            }
+            private readonly Gram[] table = new Gram[Mask + 1];
+            private int stamp;
+            private int[] grams;
+            private readonly int[] lengths = new int[MaxSide + 1];
+            private readonly double[] scores = new double[MaxSide + 1];
+            private readonly byte[] steps = new byte[MaxCells], path = new byte[MaxSide * 2];
+
+            internal void ClearGrams()
+            {
+                if (stamp == 0) return;
+                Array.Clear(table, 0, table.Length);
+                Array.Clear(grams, 0, grams.Length);
+                stamp = 0;
+            }
+
+            internal void Align(Window left, Window right, bool ignoreCase, DiffHunk h, CancellationToken token)
+            {
+                int n = h.LeftLineCount, m = h.RightLineCount;
+                Workspace.Reserve(ref grams, (m + 1) * GramChars);
+                stamp++;
+                for (int j = 1; j <= m; j++) {
+                    token.ThrowIfCancellationRequested();
+                    lengths[j] = BuildNgrams(right, h.RightStartLine + j - 2, j * GramChars, ignoreCase);
+                    scores[j] = 0;
                 }
-                var dp = new double[n + 1, m + 1];
-                var step = new byte[n + 1, m + 1];
-                for (int i = 0; i <= n; i++) {
-                    for (int j = 0; j <= m; j++) {
-                        if (i == 0 && j == 0) continue;
-                        double best = -1;
-                        byte dir = 0;
-                        if (j > 0 && dp[i, j - 1] > best) { best = dp[i, j - 1]; dir = 2; }
-                        if (i > 0 && dp[i - 1, j] > best) { best = dp[i - 1, j]; dir = 1; }
-                        if (i > 0 && j > 0 && sim[i - 1, j - 1] >= 0.30) {
-                            double paired = dp[i - 1, j - 1] + sim[i - 1, j - 1];
+                int cell = 0;
+                for (int i = 0; i < n; i++) {
+                    token.ThrowIfCancellationRequested();
+                    int size = BuildNgrams(left, h.LeftStartLine - 1 + i, 0, ignoreCase);
+                    if (i != 0) stamp++;
+                    for (int k = 0; k < size; k++) {
+                        int key = grams[k], slot = Slot(key);
+                        if (table[slot].Stamp != stamp) table[slot] = new Gram { Key = key, Stamp = stamp };
+                        table[slot].Count++;
+                    }
+                    double diagonal = 0;
+                    for (int j = 1; j <= m; j++) {
+                        double up = scores[j], best = scores[j - 1];
+                        byte dir = 2;
+                        if (up > best) { best = up; dir = 1; }
+                        double sim = LineSimilarity(size, j, lengths[j]);
+                        if (sim >= 0.30) {
+                            double paired = diagonal + sim;
                             if (paired > best) { best = paired; dir = 3; }
                         }
-                        dp[i, j] = best;
-                        step[i, j] = dir;
+                        diagonal = up;
+                        scores[j] = best;
+                        steps[cell++] = dir;
                     }
                 }
-                var revL = new List<int>(n + m);
-                var revR = new List<int>(n + m);
-                int ci = n, cj = m;
+                int ci = n, cj = m, count = 0;
                 while (ci > 0 || cj > 0) {
-                    byte dir = step[ci, cj];
-                    if (dir == 3) { revL.Add(--ci); revR.Add(--cj); }
-                    else if (dir == 2) { revL.Add(-1); revR.Add(--cj); }
-                    else { revL.Add(--ci); revR.Add(-1); }
+                    byte dir = ci == 0 ? (byte)2 : cj == 0 ? (byte)1 : steps[(ci - 1) * m + cj - 1];
+                    path[count++] = dir;
+                    if (dir != 2) ci--;
+                    if (dir != 1) cj--;
                 }
-                int count = revL.Count;
                 var rowL = new int[count];
                 var rowR = new int[count];
                 var l2s = new int[n];
                 var r2s = new int[m];
-                int mod = 0;
-                for (int k = 0; k < count; k++) {
-                    int li = revL[count - 1 - k];
-                    int ri = revR[count - 1 - k];
-                    rowL[k] = li;
-                    rowR[k] = ri;
-                    if (li >= 0) l2s[li] = k;
-                    if (ri >= 0) r2s[ri] = k;
-                    if (li >= 0 && ri >= 0) mod++;
+                ci = n;
+                cj = m;
+                for (int k = count - 1; k >= 0; k--) {
+                    int dir = path[count - 1 - k];
+                    rowL[k] = dir == 2 ? -1 : --ci;
+                    rowR[k] = dir == 1 ? -1 : --cj;
+                    if (dir != 2) l2s[ci] = k;
+                    if (dir != 1) r2s[cj] = k;
                 }
                 h.RowLeft = rowL;
                 h.RowRight = rowR;
                 h.LeftToSideRow = l2s;
                 h.RightToSideRow = r2s;
-                h.ModifiedCount = mod;
+                h.ModifiedCount = n + m - count;
             }
 
-            private static Dictionary<int, int> BuildNgrams(string text, bool ignoreCase, out int count)
+            private int BuildNgrams(Window side, int line, int offset, bool ignoreCase)
             {
-                count = 0;
-                var map = new Dictionary<int, int>();
-                if (string.IsNullOrEmpty(text)) return map;
-                int limit = Math.Min(text.Length, 512);
-                int prev = -1;
-                for (int i = 0; i < limit; i++) {
-                    char c = text[i];
+                int start, length;
+                string text = side.Range(line, out start, out length);
+                int limit = start + Math.Min(length, GramChars);
+                int prev = -1, count = 0;
+                for (int i = start; i < limit; i++) {
+                    char c = text == null ? side.At(i) : text[i];
                     if (Space(c)) continue;
                     if (ignoreCase) c = Fold(c);
-                    if (prev >= 0) {
-                        int key = (prev << 16) | c;
-                        int v;
-                        map.TryGetValue(key, out v);
-                        map[key] = v + 1;
-                        count++;
-                    }
+                    if (prev >= 0) grams[offset + count++] = (prev << 16) | c;
                     prev = c;
                 }
-                if (count == 0 && prev >= 0) {
-                    map[prev] = 1;
-                    count = 1;
-                }
-                return map;
+                if (count == 0 && prev >= 0) grams[offset + count++] = prev;
+                return count;
             }
 
-            private static double LineSimilarity(Dictionary<int, int> a, int lenA, Dictionary<int, int> b, int lenB)
+            private int Slot(int key)
+            {
+                int slot = ((key >> 16) * 31 + (key & 65535)) & Mask;
+                while (table[slot].Stamp == stamp && table[slot].Key != key) slot = (slot + 1) & Mask;
+                return slot;
+            }
+
+            private double LineSimilarity(int lenA, int column, int lenB)
             {
                 if (lenA == 0 || lenB == 0) return 0;
-                Dictionary<int, int> small = a.Count <= b.Count ? a : b;
-                Dictionary<int, int> large = a.Count <= b.Count ? b : a;
-                int overlap = 0;
-                foreach (var kv in small) {
-                    int other;
-                    if (large.TryGetValue(kv.Key, out other)) overlap += Math.Min(kv.Value, other);
+                int start = column * GramChars, overlap = 0;
+                for (int j = 0; j < lenB; j++) {
+                    int slot = Slot(grams[start + j]);
+                    if (table[slot].Stamp != stamp) continue;
+                    if (table[slot].Column != column) {
+                        table[slot].Column = column;
+                        table[slot].Used = 0;
+                    }
+                    if (++table[slot].Used <= table[slot].Count) overlap++;
                 }
                 int minLen = Math.Min(lenA, lenB);
                 if (overlap == 0 || (minLen >= 4 && overlap < 2)) return 0;
@@ -823,10 +1179,12 @@ namespace MDNote
             var all = (Rows)result.AllSideBySideRows;
             int context = options.ContextLines > 0 ? options.ContextLines : 3;
             int begin = 0, removed = 0, pairs = 0;
-            var layout = new Position[result.Hunks.Count + 1];
-            for (int i = 0; i < layout.Length; i++) {
+            int count = result.Hunks.Count;
+            var layout = options.DiffOnly ? new Position[count + 1] : null;
+            var unfolded = !options.DiffOnly && result.ModifiedLines != 0 ? new int[count + 1] : null;
+            for (int i = 0; i <= count; i++) {
                 if ((i & 255) == 0) token.ThrowIfCancellationRequested();
-                DiffHunk h = i == result.Hunks.Count ? null : result.Hunks[i];
+                DiffHunk h = i == count ? null : result.Hunks[i];
                 int end = h == null ? all.Count : h.AllRowIndex;
                 int folded = 0;
                 if (options.DiffOnly && (expanded == null || !expanded.Contains(begin))) {
@@ -835,52 +1193,57 @@ namespace MDNote
                     if (h != null) folded -= Math.Min(folded, context);
                     if (folded > 0) removed += folded - 1;
                 }
-                layout[i] = new Position { Side = end - removed, Unified = end - removed + pairs, Folded = folded };
+                int side = end - removed;
+                if (layout != null) layout[i] = new Position { Side = side, Unified = side + pairs, Folded = folded };
+                if (unfolded != null) unfolded[i] = side + pairs;
                 if (h == null) break;
-                h.FirstRowIndex = layout[i].Side;
-                h.FirstUnifiedRowIndex = layout[i].Unified;
+                h.FirstRowIndex = side;
+                h.FirstUnifiedRowIndex = side + pairs;
                 begin = end + h.SideRowCount;
                 pairs += h.ModifiedCount;
             }
             result.SideBySideRows = options.DiffOnly ? new Rows(all, layout, context, null) : all;
-            result.UnifiedRows = new Rows(all, layout, context, result.SideBySideRows);
+            result.UnifiedRows = new Rows(all, layout, context, result.SideBySideRows, unfolded);
         }
 
         private sealed class Rows : IList<DiffRow>, IList
         {
             private readonly Lines left, right;
             private readonly List<DiffHunk> hunks;
-            private readonly DiffOptions options;
+            private readonly bool identical;
             private readonly Position[] layout;
+            private readonly int[] unfolded;
             private readonly int count, context;
             private readonly IList<DiffRow> paired;
             private readonly object key = new object();
-            private DiffRow recent;
+            private volatile DiffRow recent;
+            private volatile int nearby;
 
             internal Rows(Lines left, Lines right, DiffResult result, DiffOptions options)
             {
                 this.left = left;
                 this.right = right;
-                this.options = options;
+                identical = left == right || (left.Source != null && !options.IgnoreWhitespace && !options.IgnoreCase);
                 hunks = result.Hunks;
                 count = left.Count + result.AddedLines;
             }
 
-            internal Rows(Rows all, Position[] layout, int context, IList<DiffRow> paired)
+            internal Rows(Rows all, Position[] layout, int context, IList<DiffRow> paired, int[] unfolded = null)
             {
                 left = all.left;
                 right = all.right;
-                options = all.options;
+                identical = all.identical;
                 hunks = all.hunks;
                 this.layout = layout;
+                this.unfolded = unfolded;
                 this.context = context;
                 this.paired = paired;
-                count = Start(hunks.Count);
+                count = layout == null && unfolded == null ? all.Count : Start(hunks.Count);
             }
 
             private int Start(int i)
             {
-                if (layout == null) return hunks[i].AllRowIndex;
+                if (layout == null) return unfolded == null ? hunks[i].AllRowIndex : unfolded[i];
                 return paired == null ? layout[i].Side : layout[i].Unified;
             }
 
@@ -892,7 +1255,8 @@ namespace MDNote
                     int sideOffset = isLeft
                         ? (h.LeftToSideRow != null ? h.LeftToSideRow[offset] : offset)
                         : (h.RightToSideRow != null ? h.RightToSideRow[offset] : offset);
-                    return UnifiedRow(paired[layout[h.Index].Side + sideOffset], isLeft, j == 0);
+                    int start = layout == null ? h.AllRowIndex : layout[h.Index].Side;
+                    return UnifiedRow(paired[start + sideOffset], isLeft, j == 0);
                 }
                 int li = h.RowLeft != null ? h.RowLeft[j] : (j < h.LeftLineCount ? j : -1);
                 int ri = h.RowRight != null ? h.RowRight[j] : (j < h.RightLineCount ? j : -1);
@@ -913,12 +1277,20 @@ namespace MDNote
 
             private DiffRow At(int index)
             {
-                int lo = 0, hi = hunks.Count;
+                int lo = nearby, hi = hunks.Count;
+                if (lo > 0 && Start(lo - 1) > index) {
+                    hi = lo - 1;
+                    lo = 0;
+                } else if (lo < hi && Start(lo) <= index) {
+                    lo++;
+                    if (lo < hi && Start(lo) > index) hi = lo;
+                } else hi = lo;
                 while (lo < hi) {
                     int mid = (lo + hi) / 2;
                     if (Start(mid) <= index) lo = mid + 1;
                     else hi = mid;
                 }
+                nearby = lo;
                 int x = 0, y = 0, begin = 0, offset = index;
                 if (lo > 0) {
                     DiffHunk h = hunks[lo - 1];
@@ -942,7 +1314,7 @@ namespace MDNote
                 y += offset;
                 string text = left.Text(x);
                 return new DiffRow { Kind = DiffRowKind.Equal, LeftLineNumber = x + 1, RightLineNumber = y + 1,
-                    LeftText = text, RightText = left == right ? text : right.Text(y) };
+                    LeftText = text, RightText = identical ? text : right.Text(y, text) };
             }
 
             internal string[] SliceLines(bool fromLeft, int startLine, int sliceCount)
@@ -1017,25 +1389,32 @@ namespace MDNote
 
         private struct Slice
         {
-            internal int Start, End, Hash;
+            internal ushort Start, End;
+            internal int Hash;
         }
 
         private static int Scalar(string s, int i)
         {
-            return char.IsSurrogatePair(s, i) ? char.ConvertToUtf32(s, i) : s[i];
+            char c = s[i];
+            if (!char.IsHighSurrogate(c) || i + 1 == s.Length || !char.IsLowSurrogate(s[i + 1])) return c;
+            return char.ConvertToUtf32(c, s[i + 1]);
         }
 
         private static int TokenClass(string s, int i)
         {
+            char ch = s[i];
+            if (Space(ch)) return 1;
+            if (ch < 128) {
+                int lower = ch | 32;
+                return (lower >= 'a' && lower <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' ? 2 : 0;
+            }
             int c = Scalar(s, i);
-            if (Space(s[i])) return 1;
             if ((c >= 0x1100 && c <= 0x11ff) || (c >= 0x2e80 && c <= 0x312f) ||
                 (c >= 0x3130 && c <= 0x318f) || (c >= 0x31a0 && c <= 0x31ff) ||
                 (c >= 0x3400 && c <= 0x9fff) || (c >= 0xa960 && c <= 0xa97f) ||
                 (c >= 0xac00 && c <= 0xd7ff) || (c >= 0xf900 && c <= 0xfaff) ||
                 (c >= 0xff66 && c <= 0xff9f) || (c >= 0x20000 && c <= 0x323af)) return 0;
-            if (char.IsLetterOrDigit(s, i) || s[i] == '_') return 2;
-            return 0;
+            return char.IsLetterOrDigit(s, i) ? 2 : 0;
         }
 
         private static bool Regional(int c) { return c >= 0x1f1e6 && c <= 0x1f1ff; }
@@ -1068,23 +1447,24 @@ namespace MDNote
                 slices = new Slice[Math.Max(s.Length, slices == null ? 0 : Math.Min(MaxSpanChars, slices.Length * 2))];
             int count = 0;
             for (int i = 0; i < s.Length;) {
-                int start = i, kind = TokenClass(s, i);
-                i = ElementEnd(s, i);
-                if (kind == 1 && i > start + 1) kind = 0;
-                while (kind != 0 && i < s.Length && TokenClass(s, i) == kind) {
-                    int next = ElementEnd(s, i);
-                    if (kind == 1 && next > i + 1) break;
-                    i = next;
-                }
-                int hash = 0;
+                int start = i, kind = TokenClass(s, i), hash = 0;
+                do {
+                    int next = s[i] != '\r' && !char.IsHighSurrogate(s[i]) &&
+                        (i + 1 == s.Length || s[i + 1] < '\u0300') ? i + 1 : ElementEnd(s, i);
+                    if (kind == 1 && next > i + 1) {
+                        if (i != start) break;
+                        kind = 0;
+                    }
+                    if (kind == 1 && options.IgnoreWhitespace) i = next;
+                    else {
+                        for (; i < next; i++)
+                            hash = unchecked((hash * 31) + (options.IgnoreCase ? Fold(s[i]) : s[i]));
+                    }
+                } while (kind != 0 && i < s.Length && TokenClass(s, i) == kind);
                 if (kind == 1 && options.IgnoreWhitespace) {
                     if (start == 0 || i == s.Length) continue;
-                } else {
-                    for (int j = start; j < i; j++)
-                        hash = unchecked((hash * 31) + (options.IgnoreCase ? Fold(s[j]) : s[j]));
-                    if (hash == 0) hash = 1;
-                }
-                slices[count++] = new Slice { Start = start, End = i, Hash = hash };
+                } else if (hash == 0) hash = 1;
+                slices[count++] = new Slice { Start = (ushort)start, End = (ushort)i, Hash = hash };
             }
             return count;
         }
@@ -1097,7 +1477,7 @@ namespace MDNote
             private int prevX, prevY, countX, countY;
             private DiffSpan[] ls = new DiffSpan[TokenDistance + 2], rs = new DiffSpan[TokenDistance + 2];
 
-            internal WordAlignment() : base(TokenDistance, CancellationToken.None) { }
+            internal WordAlignment() : base(TokenDistance, CancellationToken.None, new Frontiers(TokenDistance)) { }
 
             protected override bool Same(int x, int y)
             {
@@ -1136,6 +1516,7 @@ namespace MDNote
             private static DiffSpan[] Copy(DiffSpan[] spans, int count)
             {
                 if (count == 0) return EmptySpans;
+                if (count == 1) return new[] { spans[0] };
                 var result = new DiffSpan[count];
                 Array.Copy(spans, result, count);
                 return result;

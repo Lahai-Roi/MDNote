@@ -16,7 +16,7 @@ public partial class MainWindow {
         menu.Items.Add(new Separator());customLine=new MenuItem {IsCheckable=true};customLine.Click+=delegate{RunAfterCompositionOrNow(PromptCustomLinePercent);};menu.Items.Add(customLine);UpdateLineMenu();
     }
     void PromptCustomLinePercent(){
-        if(fileOpenClosed||placementClosed||DocumentActionBlocked)return;
+        if(fileOpenClosed||placementClosed||DocumentActionBlocked){if(!fileOpenClosed&&!placementClosed)UpdateLineMenu();return;}
         string value=Input(T("줄 간격 (%)"),customLinePercent.ToString("0.##",CultureInfo.CurrentCulture));
         if(fileOpenClosed||placementClosed)return;
         double percent;

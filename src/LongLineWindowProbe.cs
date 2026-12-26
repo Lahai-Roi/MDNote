@@ -39,7 +39,7 @@ internal static class LongLineWindowProbe {
         report.AppendLine("Wrap on: tall spacer folds in the vertical direction; wrap off: inline fixed-width folds.");
         report.AppendLine("Wrap on folding forces TextView.LineHeight to NaN and restores the app height with struts; a wrapped");
         report.AppendLine("continuation row keeps its own content height (the live preview has the same limitation).");
-        report.AppendLine("Limitations: a viewport taller than the real window can retain folded edge rows; existing generators may still scan a full logical line.");
+        report.AppendLine("Limitations: existing generators may still scan a full logical line.");
         report.AppendLine("An identical CaretOffset assignment raises no caret event; that redundant-set reveal case is not covered.");
         string directory = null, passFile = null;
         int exit = 0, failures = 0;
@@ -175,19 +175,33 @@ internal static class LongLineWindowProbe {
             CheckAppendAtLongLineEnd(true, report, ref failures);
             CheckAppendAtLongLineEnd(false, report, ref failures);
             CheckHorizontalTwoLines(report, ref failures);
+            CheckManyVisibleLines(report, ref failures);
+            CheckMixedWindowMetrics(true, report, ref failures);
+            CheckMixedWindowMetrics(false, report, ref failures);
+            CheckMixedHorizontalScroll(report, ref failures);
+            CheckFoldedComposition(report, ref failures);
+            CheckInvalidatedComposition(true, report, ref failures);
+            CheckInvalidatedComposition(false, report, ref failures);
             CheckHorizontalHugeLine(report, ref failures);
             CheckUnwrappedWordFold(report, ref failures);
             CheckUnwrappedVerticalFold("down", 40, 41, EditingCommands.MoveDownByLine, false, report, ref failures);
             CheckUnwrappedVerticalFold("up", 41, 40, EditingCommands.MoveUpByLine, true, report, ref failures);
             CheckUnwrappedVerticalFold("page down", 10, -1, EditingCommands.MoveDownByPage, true, report, ref failures);
             CheckFlatHeightAfterDelete(report, ref failures);
+            CheckFlatHeightWhileReading(report, ref failures);
             CheckStrutKeepsFirstToken(report, ref failures);
+            CheckWrappedViewportSettles("130K font 16", 16, new string('x', 130000), report, ref failures);
+            CheckWrappedViewportSettles("130K font 8", 8, new string('x', 130000), report, ref failures);
+            CheckWrappedViewportSettles("130K font 48", 48, new string('x', 130000), report, ref failures);
+            CheckWrappedViewportSettles("130K wide then narrow text", 16, new string('가', 65000) + new string('i', 65000), report, ref failures);
+            CheckWrappedViewportSettles("17K font 16", 16, new string('x', 17000), report, ref failures);
             CheckDelimiterReveal(report, ref failures);
             CheckSearchHighlightGeometry(directory, report, ref failures);
             CheckLivePreviewInteraction(directory, report, ref failures);
             MainWindow.VerifyTxtLongLineHost(directory, report, ref failures);
             MainWindow.VerifyFoldSearch(directory, report, ref failures);
             MainWindow.VerifyLongLineDocumentSwap(directory, report, ref failures);
+            MainWindow.VerifyLongLineViewRegressions(directory, report, ref failures);
             exit = failures == 0 ? 0 : 1;
         } catch (Exception ex) {
             exit = 2;
@@ -640,6 +654,195 @@ internal static class LongLineWindowProbe {
         return window;
     }
 
+    static void CheckManyVisibleLines(StringBuilder report, ref int failures) {
+        var rows = new string[75];
+        string body = new string('x', 20000);
+        for (int i = 0; i < rows.Length; i++) rows[i] = body;
+        var editor = new SourceEditor { FontFamily=new FontFamily("Malgun Gothic"), FontSize=6, Height=800, WordWrap=false };
+        TextView view = editor.TextArea.TextView;
+        view.LineHeight = 9;
+        editor.Text = string.Join("\n", rows);
+        Window window = null;
+        using (var session = (LongLineWindow.Session)LongLineWindow.Attach(editor)) {
+            try {
+                window = ShowEditor(editor);
+                double target = editor.ExtentWidth / 2;
+                editor.ScrollToHorizontalOffset(target);
+                Pump(editor);
+                int settled = session.HorizontalRebuilds;
+                Pump(editor);
+                view.EnsureVisualLines();
+                var spans = new List<int>();
+                LongLineWindow.RealSpans(editor, 0, editor.Document.TextLength, spans);
+                int matching = 0;
+                foreach (VisualLine visual in view.VisualLines) {
+                    DocumentLine line = visual.FirstDocumentLine;
+                    int i = (line.LineNumber - 1) * 2;
+                    int start = -1, end = -1;
+                    foreach (VisualLineElement element in visual.Elements) {
+                        if (!(element is VisualLineText)) continue;
+                        if (start < 0) start = element.RelativeTextOffset;
+                        end = element.RelativeTextOffset + element.DocumentLength;
+                    }
+                    if (start > 0 && end < line.Length && i + 1 < spans.Count && spans[i] == line.Offset + start
+                        && spans[i + 1] == line.Offset + end && LineShowsRealTextAtViewport(editor, line)) matching++;
+                }
+                Check(report, ref failures, "R3 75 visible horizontal windows keep scroll and real spans",
+                    matching == rows.Length && spans.Count == rows.Length * 2 && target > editor.ViewportWidth
+                    && Math.Abs(view.HorizontalOffset - target) < editor.ViewportWidth && settled == session.HorizontalRebuilds,
+                    "matching=" + matching + ", spans=" + spans.Count + ", x=" + view.HorizontalOffset + "/" + target
+                    + ", extra_rebuilds=" + (session.HorizontalRebuilds - settled));
+            } finally { if (window != null) window.Close(); }
+        }
+    }
+
+    static void CheckMixedWindowMetrics(bool wrap, StringBuilder report, ref int failures) {
+        var editor = new SourceEditor { FontFamily=new FontFamily("Malgun Gothic"), FontSize=16, WordWrap=wrap };
+        editor.Text = new string('가', 30000) + new string('i', 30000);
+        Window window = null;
+        using (var session = (LongLineWindow.Session)LongLineWindow.Attach(editor)) {
+            try {
+                window = ShowEditor(editor);
+                DocumentLine line = editor.Document.GetLineByNumber(1);
+                LongLineWindow.LineWindow state = session.ForGeneration(line);
+                double cjk = wrap ? state.CharsPerRow : state.LocalCharWidth;
+                double scale = state.CharWidth;
+                bool prefix = state.MeasuredValid && state.End <= 30000;
+                SetCaret(editor, 45000);
+                double ascii = wrap ? state.CharsPerRow : state.LocalCharWidth;
+                int capacity = state.End - state.Start;
+                bool covered = CaretReal(editor);
+                if (!wrap) {
+                    SetCaret(editor, 51000);
+                    covered &= state.CharWidth == scale && state.End - state.Start > capacity
+                        && CaretReal(editor) && HorizontalViewportCovered(editor, line);
+                }
+                Check(report, ref failures, "R3 CJK to ASCII " + (wrap ? "chars per row" : "local width and capacity"),
+                    prefix && state.MeasuredValid && state.Start >= 30000 && (wrap ? ascii > cjk : ascii < cjk)
+                    && covered, "CJK=" + cjk + ", ASCII=" + ascii + ", capacity=" + capacity + "->" + (state.End - state.Start)
+                    + ", window=" + state.Start + ".." + state.End);
+            } finally { if (window != null) window.Close(); }
+        }
+    }
+
+    static bool HorizontalViewportCovered(SourceEditor editor, DocumentLine line) {
+        TextView view = editor.TextArea.TextView;
+        VisualLine visual = view.GetVisualLine(line.LineNumber);
+        if (visual == null || visual.IsDisposed || visual.TextLines.Count != 1) return false;
+        foreach (double x in new[] { view.HorizontalOffset + 1, view.HorizontalOffset + editor.ViewportWidth - 1 }) {
+            int column = ColumnAtX(visual, x);
+            if (!OffsetIsReal(editor, line.Offset + visual.GetRelativeOffset(column))) return false;
+        }
+        return LineShowsRealTextAtViewport(editor, line);
+    }
+
+    static void CheckMixedHorizontalScroll(StringBuilder report, ref int failures) {
+        string narrow = new string('i', 3000), wide = new string('가', 3000);
+        var body = new StringBuilder();
+        for (int i = 0; i < 10; i++) body.Append(narrow).Append(wide);
+        body.Append('\n');
+        for (int i = 0; i < 10; i++) body.Append(wide).Append(narrow);
+        var editor = new SourceEditor { FontFamily=new FontFamily("Malgun Gothic"), FontSize=16, WordWrap=false };
+        editor.Text = body.ToString();
+        Window window = null;
+        using (var session = (LongLineWindow.Session)LongLineWindow.Attach(editor)) {
+            try {
+                window = ShowEditor(editor);
+                DocumentLine first = editor.Document.GetLineByNumber(1), second = editor.Document.GetLineByNumber(2);
+                double width = session.View.GetVisualLine(1).TextLines[0].WidthIncludingTrailingWhitespace;
+                foreach (bool withCaret in new[] { false, true }) {
+                    foreach (int column in new[] { 52500, 43500, 34500 }) {
+                        int before = session.HorizontalRebuilds;
+                        if (withCaret) SetCaret(editor, column);
+                        else {
+                            editor.ScrollToHorizontalOffset(width * column / first.Length);
+                            Pump(editor);
+                        }
+                        int settled = session.HorizontalRebuilds;
+                        bool top = HorizontalViewportCovered(editor, first), bottom = HorizontalViewportCovered(editor, second);
+                        int center = OffsetAtViewportCenter(editor, first);
+                        bool caret = withCaret ? editor.CaretOffset == column && CaretReal(editor) : !CaretReal(editor);
+                        Pump(editor);
+                        Check(report, ref failures, "R4 mixed horizontal scroll " + column + ", with caret=" + withCaret,
+                            top && bottom && center > 30000 && caret && settled > before
+                            && settled - before < LongLineWindow.Session.MaxHorizontalPasses
+                            && session.HorizontalRebuilds == settled, "center=" + center + ", covered=" + top + "/" + bottom
+                            + ", caret_ok=" + caret + ", rebuilds=" + (settled - before) + ", extra=" + (session.HorizontalRebuilds - settled));
+                    }
+                }
+            } finally { if (window != null) window.Close(); }
+        }
+    }
+
+    static void CheckFoldedComposition(StringBuilder report, ref int failures) {
+        var editor = new SourceEditor { FontFamily=new FontFamily("Malgun Gothic"), FontSize=16, WordWrap=false };
+        editor.Text = new string('가', 40000);
+        var notify = typeof(SourceEditor).GetMethod("NotifyCompositionState",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        Window window = null;
+        using (var session = (LongLineWindow.Session)LongLineWindow.Attach(editor)) {
+            try {
+                window = ShowEditor(editor);
+                int at = editor.Document.TextLength / 2;
+                SetCaret(editor, at);
+                foreach (bool prefix in new[] { true, false }) {
+                    editor.ScrollToHorizontalOffset(prefix ? editor.ExtentWidth * 0.75 : 0);
+                    Pump(editor);
+                    bool folded = (prefix ? at < session.WindowStart(1) : at >= session.WindowEnd(1))
+                        && !LongLineWindow.IsRealOffset(editor, at);
+                    editor.SimulateImeComposition();
+                    try {
+                        notify.Invoke(editor, null);
+                        bool revealed = editor.CaretOffset == at && LongLineWindow.IsRealOffset(editor, at) && CaretReal(editor);
+                        Check(report, ref failures, "R3 composition unfolds " + (prefix ? "prefix" : "suffix"),
+                            folded && revealed, "folded_before=" + folded + ", caret_real_after=" + revealed);
+                    } finally { editor.ResetCompositionSimulation(); }
+                }
+            } finally { if (window != null) window.Close(); }
+        }
+    }
+
+    static void CheckInvalidatedComposition(bool wrap, StringBuilder report, ref int failures) {
+        var editor = new SourceEditor { FontFamily=new FontFamily("Malgun Gothic"), FontSize=16, WordWrap=wrap };
+        editor.Text = new string('가', 40000);
+        var notify = typeof(SourceEditor).GetMethod("NotifyCompositionState",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        Window window = null;
+        using (var session = (LongLineWindow.Session)LongLineWindow.Attach(editor)) {
+            try {
+                window = ShowEditor(editor);
+                TextView view = editor.TextArea.TextView;
+                DocumentLine line = editor.Document.GetLineByNumber(1);
+                int at = line.Length / 2;
+                SetCaret(editor, at);
+                VisualLine visual = view.GetVisualLine(1);
+                Point point = visual.GetVisualPosition(visual.GetVisualColumn(at), VisualYPosition.LineMiddle);
+                if (wrap) editor.ScrollToVerticalOffset(point.Y - view.DefaultLineHeight);
+                else editor.ScrollToHorizontalOffset(point.X - editor.ViewportWidth / 4);
+                Pump(editor);
+                double x = view.HorizontalOffset, y = view.VerticalOffset;
+                visual = view.GetVisualLine(1);
+                point = visual.GetVisualPosition(visual.GetVisualColumn(at), VisualYPosition.LineMiddle);
+                bool visible = CaretReal(editor) && at - session.WindowStart(1) >= LongLineWindow.Margin
+                    && session.WindowEnd(1) - at >= LongLineWindow.Margin
+                    && (wrap ? y > 0 && point.Y - y < editor.ViewportHeight / 4 : x > 0 && point.X - x < editor.ViewportWidth / 3);
+                editor.SimulateImeComposition();
+                try {
+                    view.Redraw(line);
+                    bool invalidated = !view.VisualLinesValid;
+                    notify.Invoke(editor, null);
+                    bool stable = view.VisualLinesValid && Math.Abs(view.HorizontalOffset - x) < 1 && Math.Abs(view.VerticalOffset - y) < 1;
+                    Pump(editor);
+                    Check(report, ref failures, "R4 visible composition after redraw, wrap=" + wrap,
+                        visible && invalidated && stable && editor.CaretOffset == at && CaretReal(editor)
+                        && Math.Abs(view.HorizontalOffset - x) < 1 && Math.Abs(view.VerticalOffset - y) < 1,
+                        "visible=" + visible + ", invalidated=" + invalidated + ", immediate=" + stable
+                        + ", x=" + x + "->" + view.HorizontalOffset + ", y=" + y + "->" + view.VerticalOffset);
+                } finally { editor.ResetCompositionSimulation(); }
+            } finally { if (window != null) window.Close(); }
+        }
+    }
+
     // Wrap off: Ctrl+Right/Left whose word start lies beyond the real window must unfold there, not stop at the fold.
     static void CheckUnwrappedWordFold(StringBuilder report, ref int failures) {
         var editor = new SourceEditor { FontFamily=new FontFamily("Malgun Gothic"), FontSize=16, WordWrap=false };
@@ -751,6 +954,39 @@ internal static class LongLineWindowProbe {
         }
     }
 
+    static void CheckFlatHeightWhileReading(StringBuilder report, ref int failures) {
+        string body = new string('가', 20000);
+        var text = new StringBuilder(body);
+        for (int i = 0; i < 300; i++) text.Append("\nshort");
+        text.Append('\n').Append(body);
+        for (int i = 0; i < 100; i++) text.Append("\nlast");
+        var editor = new SourceEditor { FontFamily=new FontFamily("Malgun Gothic"), FontSize=16, WordWrap=true };
+        TextView view = editor.TextArea.TextView;
+        view.LineHeight = 24;
+        editor.Text = text.ToString();
+        Window window = null;
+        using (var session = (LongLineWindow.Session)LongLineWindow.Attach(editor)) {
+            try {
+                window = ShowEditor(editor);
+                int caret = body.Length / 2;
+                SetCaret(editor, caret);
+                bool initial = session.FlatHeight && CaretReal(editor);
+                editor.ScrollToVerticalOffset(view.GetVisualTopByDocumentLine(150));
+                Pump(editor);
+                view.LineHeight = 25;
+                view.Redraw();
+                Pump(editor);
+                bool reset = !session.FlatHeight && view.GetVisualLine(1) == null && view.GetVisualLine(302) == null;
+                editor.ScrollToVerticalOffset(view.GetVisualTopByDocumentLine(302));
+                Pump(editor);
+                int middle = view.GetDocumentLineByVisualTop(view.VerticalOffset + editor.ViewportHeight / 2).LineNumber;
+                Check(report, ref failures, "R3 flat height re-entry keeps reading position away from caret",
+                    initial && reset && session.FlatHeight && editor.CaretOffset == caret && middle == 302,
+                    "initial=" + initial + ", reset=" + reset + ", flat=" + session.FlatHeight + ", middle_line=" + middle);
+            } finally { if (window != null) window.Close(); }
+        }
+    }
+
     // Wrap on with flat height: the zero-width strut at a line start must not let the breaker leave it alone on a blank first row
     // when the first token is wider than the viewport.
     static void CheckStrutKeepsFirstToken(StringBuilder report, ref int failures) {
@@ -777,6 +1013,80 @@ internal static class LongLineWindowProbe {
             try { if (session != null) session.Dispose(); } catch (Exception) { }
             try { if (window != null) { window.Close(); LongLineBench.Idle(); } } catch (Exception) { }
         }
+    }
+
+    static void CheckWrappedViewportSettles(string name, double fontSize, string text, StringBuilder report, ref int failures) {
+        var editor = new SourceEditor { FontFamily=new FontFamily("Malgun Gothic"), FontSize=fontSize, WordWrap=true, Width=2400, Height=1300 };
+        TextView view = editor.TextArea.TextView;
+        editor.Text = text;
+        LongLineWindow.Session session = null;
+        Window window = null;
+        try {
+            session = (LongLineWindow.Session)LongLineWindow.Attach(editor);
+            window = new Window { Left=-20000, Top=0, Width=2400, Height=1300, ShowInTaskbar=false,
+                ShowActivated=false, WindowStartupLocation=WindowStartupLocation.Manual, Content=editor };
+            window.Show();
+            LongLineBench.Idle();
+            Pump(editor);
+            editor.ScrollToVerticalOffset(Math.Max(0, (editor.ExtentHeight - editor.ViewportHeight) / 2));
+            RunQueuedLayout(editor);
+            string scrolled;
+            bool settled = StaysSettled(editor, session, out scrolled);
+            string typed = "skipped";
+            if (settled) {
+                TextViewPosition? center = view.GetPositionFloor(new Point(1, view.VerticalOffset + editor.ViewportHeight / 2));
+                settled = center.HasValue;
+                if (settled) {
+                    SetCaret(editor, editor.Document.GetOffset(center.Value.Location));
+                    editor.TextArea.PerformTextInput("x");
+                    Pump(editor);
+                    settled = StaysSettled(editor, session, out typed) && editor.Document.TextLength == text.Length + 1;
+                }
+            }
+            Check(report, ref failures, "fix292 wrapped viewport settles without input, " + name, settled && view.ActualWidth > 2300 && editor.ViewportHeight > 1200,
+                string.Format(CultureInfo.InvariantCulture, "view={0:0}x{1:0}, after_scroll: {2}, after_typing: {3}",
+                    view.ActualWidth, editor.ViewportHeight, scrolled, typed));
+        } catch (Exception ex) {
+            failures++;
+            report.AppendLine("FAIL exception wrapped viewport settles, " + name + " " + ex);
+        } finally {
+            try { if (session != null) session.Dispose(); } catch (Exception) { }
+            try { if (window != null) { window.Close(); LongLineBench.Idle(); } } catch (Exception) { }
+        }
+    }
+
+    static void RunQueuedLayout(SourceEditor editor) {
+        editor.UpdateLayout();
+        editor.Dispatcher.Invoke(DispatcherPriority.Loaded, new Action(delegate { }));
+    }
+
+    // Counts single queued passes first: a range that never settles would keep Pump from returning.
+    static bool StaysSettled(SourceEditor editor, LongLineWindow.Session session, out string numbers) {
+        TextView view = editor.TextArea.TextView;
+        int start = session.WindowStart(1), end = session.WindowEnd(1), rebuilds = session.VerticalRebuilds;
+        double offset = view.VerticalOffset;
+        bool real = ViewportIsReal(editor);
+        for (int pass = 0; pass < 10; pass++) RunQueuedLayout(editor);
+        bool same = session.VerticalRebuilds == rebuilds && session.WindowStart(1) == start && session.WindowEnd(1) == end
+            && Math.Abs(view.VerticalOffset - offset) < 0.01;
+        if (same) {
+            for (int pass = 0; pass < 3; pass++) Pump(editor);
+            same = session.VerticalRebuilds == rebuilds && Math.Abs(view.VerticalOffset - offset) < 0.01;
+        }
+        numbers = string.Format(CultureInfo.InvariantCulture, "rebuilds={0}->{1}, range={2}..{3}->{4}..{5}, offset={6:0.0}->{7:0.0}, viewport_real={8}",
+            rebuilds, session.VerticalRebuilds, start, end, session.WindowStart(1), session.WindowEnd(1), offset, view.VerticalOffset, real);
+        return same && real && ViewportIsReal(editor);
+    }
+
+    static bool ViewportIsReal(SourceEditor editor) {
+        TextView view = editor.TextArea.TextView;
+        view.EnsureVisualLines();
+        VisualLine visual = view.GetVisualLine(1);
+        if (visual == null || visual.IsDisposed || visual.TextLines.Count == 0) return false;
+        double top = Math.Max(view.VerticalOffset, visual.VisualTop);
+        double bottom = Math.Min(view.VerticalOffset + editor.ViewportHeight, visual.VisualTop + visual.Height);
+        return top < bottom && FoldOnRow(visual, visual.GetTextLineByVisualYPosition(top + 0.01)) == null
+            && FoldOnRow(visual, visual.GetTextLineByVisualYPosition(bottom - 0.01)) == null;
     }
 
     // ------------------------------------------------------------ very long line
@@ -2082,6 +2392,134 @@ public partial class MainWindow {
         } catch (Exception ex) { thrown = ex; }
         Exception closed = CloseSwapWindow(window);
         SwapReport(report, ref failures, "j5 txt markdown toggle", errors, prepared, thrown, closed, "");
+    }
+
+    static void ViewRegressionReport(StringBuilder report, ref int failures, string name, bool ok, string detail) {
+        if (!ok) failures++;
+        report.Append(ok ? "PASS " : "FAIL ").Append(name).Append(": ").Append(detail).Append('\n');
+    }
+
+    internal static void VerifyLongLineViewRegressions(string directory, StringBuilder report, ref int failures) {
+        string mdNoWrap = Path.Combine(directory, "longline-n12-nowrap.md");
+        string mdWrap = Path.Combine(directory, "longline-n13-wrap.md");
+        bool oldHide = hideMarkers;
+        try {
+            string body = LongLineWindowProbe.Generate(100000);
+            string content = "short first\n\n" + body + "\n\nend\n";
+            File.WriteAllText(mdNoWrap, content, new UTF8Encoding(false));
+            File.WriteAllText(mdWrap, content, new UTF8Encoding(false));
+
+            // N12: no-wrap long line F2 preserves horizontal caret visibility without thousands-of-px jump.
+            MainWindow w12 = null;
+            try {
+                hideMarkers = true;
+                w12 = SwapWindow(mdNoWrap);
+                w12.SetMode(true);
+                w12.SetWrap(false);
+                w12.preview.IsChecked = true;
+                PumpLongLineWindow(w12);
+                DocumentLine line = w12.source.Document.GetLineByNumber(3);
+                int caret = line.Offset + 50000;
+                w12.source.Select(caret, 0);
+                w12.source.TextArea.Caret.BringCaretToView();
+                PumpLongLineWindow(w12);
+                TextView view = w12.source.TextArea.TextView;
+                view.EnsureVisualLines();
+                var pos = new ICSharpCode.AvalonEdit.TextViewPosition(w12.source.Document.GetLocation(caret));
+                double beforeX = view.GetVisualPosition(pos, VisualYPosition.LineMiddle).X - view.HorizontalOffset;
+                double beforeOffset = w12.source.HorizontalOffset;
+                w12.preview.IsChecked = false;
+                PumpLongLineWindow(w12);
+                view.EnsureVisualLines();
+                double afterX = view.GetVisualPosition(pos, VisualYPosition.LineMiddle).X - view.HorizontalOffset;
+                double afterOffset = w12.source.HorizontalOffset;
+                bool real = LongLineWindow.IsRealOffset(w12.source, caret);
+                bool inView = afterX >= -2 && afterX <= view.ActualWidth + 2;
+                bool noJump = Math.Abs(afterX - beforeX) <= 120 && beforeOffset > 10000;
+                ViewRegressionReport(report, ref failures, "n12 no-wrap long line F2 keeps horizontal caret visible",
+                    real && inView && noJump,
+                    string.Format(CultureInfo.InvariantCulture, "x={0:0.0}->{1:0.0} (width={2:0.0}), offset={3:0.0}->{4:0.0}, real={5}",
+                        beforeX, afterX, view.ActualWidth, beforeOffset, afterOffset, real));
+            } catch (Exception ex) {
+                ViewRegressionReport(report, ref failures, "n12 no-wrap long line F2 keeps horizontal caret visible", false, ex.Message);
+            } finally {
+                CloseSwapWindow(w12);
+            }
+
+            // N13: wrap ON caret on line 1 scrolled to middle of long line F2 does not collapse to line start.
+            MainWindow w13 = null;
+            try {
+                hideMarkers = true;
+                w13 = SwapWindow(mdWrap);
+                w13.SetMode(true);
+                w13.SetWrap(true);
+                w13.preview.IsChecked = true;
+                PumpLongLineWindow(w13);
+                w13.source.Select(0, 0);
+                PumpLongLineWindow(w13);
+                DocumentLine line = w13.source.Document.GetLineByNumber(3);
+                TextView view = w13.source.TextArea.TextView;
+                VisualLine visual = view.GetOrConstructVisualLine(line);
+                double midY = visual.VisualTop + visual.Height / 2;
+                w13.source.ScrollToVerticalOffset(Math.Max(0, midY - w13.source.ViewportHeight / 2));
+                PumpLongLineWindow(w13);
+                var session = w13.longLines as LongLineWindow.Session;
+                int beforeStart = session == null ? -1 : session.WindowStart(3);
+                double beforeTop = w13.source.VerticalOffset;
+                w13.preview.IsChecked = false;
+                PumpLongLineWindow(w13);
+                int afterStart = session == null ? -1 : session.WindowStart(3);
+                double afterTop = w13.source.VerticalOffset;
+                ViewRegressionReport(report, ref failures, "n13 wrap long line scrolled F2 keeps middle window",
+                    beforeStart > 10000 && afterStart > 10000 && beforeTop > 500 && afterTop > 500,
+                    string.Format(CultureInfo.InvariantCulture, "window_start={0}->{1}, vertical_offset={2:0.0}->{3:0.0}",
+                        beforeStart, afterStart, beforeTop, afterTop));
+            } catch (Exception ex) {
+                ViewRegressionReport(report, ref failures, "n13 wrap long line scrolled F2 keeps middle window", false, ex.Message);
+            } finally {
+                CloseSwapWindow(w13);
+            }
+
+            // N23: FillViewport Extra stays bounded across repeated scrolls and width changes.
+            var editor = new SourceEditor { FontFamily = new FontFamily("Malgun Gothic"), FontSize = 16, WordWrap = true };
+            LongLineWindow.Session capSession = null;
+            Window capWindow = null;
+            try {
+                string text = new string('x', 200000);
+                editor.Text = text;
+                capSession = (LongLineWindow.Session)LongLineWindow.Attach(editor);
+                capWindow = new Window { Left = -20000, Top = 0, Width = 1000, Height = 800, ShowInTaskbar = false,
+                    ShowActivated = false, WindowStartupLocation = WindowStartupLocation.Manual, Content = editor };
+                capWindow.Show();
+                LongLineBench.Idle();
+                TextView view = editor.TextArea.TextView;
+                VisualLine visual = view.GetOrConstructVisualLine(editor.Document.GetLineByNumber(1));
+                double total = visual.Height;
+                int maxExtra = 0;
+                for (int round = 0; round < 3; round++) {
+                    capWindow.Width = round % 2 == 0 ? 1000 : 650;
+                    LongLineBench.Idle();
+                    foreach (double fraction in new[] { 0.1, 0.35, 0.6, 0.85 }) {
+                        editor.ScrollToVerticalOffset(Math.Max(0, total * fraction));
+                        LongLineBench.Idle();
+                        int extra = capSession.WindowExtra(1);
+                        if (extra > maxExtra) maxExtra = extra;
+                    }
+                }
+                ViewRegressionReport(report, ref failures, "n23 FillViewport Extra stays bounded",
+                    maxExtra >= 0 && maxExtra < text.Length / 2,
+                    "max_extra=" + maxExtra + ", line_chars=" + text.Length);
+            } catch (Exception ex) {
+                ViewRegressionReport(report, ref failures, "n23 FillViewport Extra stays bounded", false, ex.Message);
+            } finally {
+                try { if (capSession != null) capSession.Dispose(); } catch (Exception) { }
+                try { if (capWindow != null) { capWindow.Close(); LongLineBench.Idle(); } } catch (Exception) { }
+            }
+        } finally {
+            hideMarkers = oldHide;
+            try { if (File.Exists(mdNoWrap)) File.Delete(mdNoWrap); } catch (IOException) { }
+            try { if (File.Exists(mdWrap)) File.Delete(mdWrap); } catch (IOException) { }
+        }
     }
 }
 }

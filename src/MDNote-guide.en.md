@@ -44,6 +44,7 @@ For headings, lists, and tables, see **Help → Writing Markdown**.
 | ![find](guide-find.png) Find… | Ctrl+F | Search text. |
 | ![replace](guide-replace.png) Replace… | Ctrl+H | Find and replace text. |
 | Go To Line… | Ctrl+G | Jump to the entered line number. |
+| Line Marks | Ctrl+F2 / Alt+F2 / Shift+F2 | Click a line number or press Ctrl+F2 to mark or unmark a line; Alt+F2 goes to the next mark and Shift+F2 goes to the previous mark. Marks are not saved and disappear when the document is closed. |
 | Navigate Back / Navigate Forward | Alt+← / Alt+→ | Move back or forward between recent positions. |
 | Sort Lines Ascending / Sort Lines Descending | | Sort the selected lines. |
 | Remove Duplicate Lines | | Keep only one copy of duplicate lines in the selection. |

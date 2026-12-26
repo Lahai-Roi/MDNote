@@ -53,6 +53,8 @@ void DocumentChanging(object sender,DocumentChangeEventArgs args){
     else EndAltBoxDrag();
     if(RectangleSelectionHelper.HasMultipleRows(TextArea.Selection as RectangleSelection))TextArea.ClearSelection();
     DocumentHistory.BeforeDocumentChange((TextDocument)sender,args.Offset,args.RemovalLength,args.InsertionLength);
+    LineMarks.BeforeChange((TextDocument)sender,args.Offset,args.RemovalLength,args.InsertionLength);
+    LargeHeapTrim.NoteActivity();
 }
 void DocumentUpdateStarted(object sender,EventArgs e){documentUpdating=true;DocumentHistory.BeginEditGroup((TextDocument)sender,SelectionStart,HistorySelectionLength(),InputArea.Typing||typedKeyArmed,typingBroken,typedBackspaceArmed,HasSelectedText());}
 void DocumentUpdateFinished(object sender,EventArgs e){
@@ -200,6 +202,8 @@ void NotifySelectionChanged(){
 internal void NotifyToolsChanged(){if(SelectionChanged!=null)SelectionChanged(this,EventArgs.Empty);}
 internal SourceEditor():base(new SafeAutomationTextArea()){TextArea.CommandBindings.Insert(0,new System.Windows.Input.CommandBinding(System.Windows.Input.ApplicationCommands.SelectAll,SelectAllExecuted));TextArea.KeepImeCompositionWindow=KeepCjkCompositionWindow;DocumentChanged+=delegate{TrackDocument();};TrackDocument();Options.EnableHyperlinks=false;Options.EnableEmailHyperlinks=false;Options.AllowScrollBelowDocument=false;Options.ConvertTabsToSpaces=false;TextArea.SelectionChanged+=delegate{NotifySelectionChanged();};TextArea.Caret.PositionChanged+=delegate{NotifySelectionChanged();ScheduleCompositionFont();CaretPositionChangedForCommit(null,EventArgs.Empty);};TextArea.TextView.VisualLinesChanged+=delegate{ScheduleCompositionFont();};TextArea.TextEntering+=ImeResultEntering;TextArea.TextEntering+=TypingEntering;TextArea.TextEntered+=TypingEntered;TextArea.TextEntering+=CompositionCommitEntering;TextArea.TextEntering+=RectangleTextEntering;TextArea.AddHandler(System.Windows.Input.TextCompositionManager.TextInputEvent,new System.Windows.Input.TextCompositionEventHandler(TypingInputEnded),true);
 TextArea.AddHandler(System.Windows.Input.CommandManager.PreviewExecutedEvent,new System.Windows.Input.ExecutedRoutedEventHandler(TypingCommandExecuting),true);
+AddHandler(System.Windows.Controls.Primitives.ScrollBar.ScrollEvent,new System.Windows.Controls.Primitives.ScrollEventHandler(delegate{ExternalScrollVersion++;}),true);
+AddHandler(System.Windows.Input.Mouse.PreviewMouseWheelEvent,new System.Windows.Input.MouseWheelEventHandler(delegate{ExternalScrollVersion++;}),true);
 TextArea.PreviewMouseLeftButtonDown+=AltBoxMouseDown;TextArea.AddHandler(System.Windows.Input.Mouse.MouseMoveEvent,new System.Windows.Input.MouseEventHandler(AltBoxMouseUpdate),true);TextArea.AddHandler(System.Windows.Input.Mouse.MouseUpEvent,new System.Windows.Input.MouseButtonEventHandler(AltBoxMouseUp),true);
 TextArea.PreviewLostKeyboardFocus+=ImePreviewLostKeyboardFocus;TextArea.LostKeyboardFocus+=TypingFocusLost;TextArea.LostKeyboardFocus+=delegate{Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background,new Action(delegate{RefreshCompositionState("lost focus");}));};System.Windows.DataObject.AddCopyingHandler(TextArea,DragCopying);TextArea.GotKeyboardFocus+=delegate{HookIme();if(imeSource!=null)QueueCompositionFont(imeSource.Handle);ScheduleCompositionFont();};TextArea.PreviewMouseDown+=ImeMouseDown;Loaded+=delegate{HookIme();if(imeParked!=null)ArmImeTimeout();};Unloaded+=delegate{StopPressWatch();DisarmButtonCaret();if(imeTimer!=null)imeTimer.Stop();TextArea.Caret.Hide();UnhookIme();};PresentationSource.AddSourceChangedHandler(this,ImeSourceChanged);if(ImeTrace.Enabled)TraceCompositionEvents();}
 void TraceCompositionEvents(){
@@ -340,7 +344,11 @@ internal string DocumentNewline(){
 internal static string FirstDocumentDelimiter(TextDocument document){
     if(document!=null){
         int limit=Math.Min(document.LineCount,16);
-        for(int lineNumber=1;lineNumber<=limit;lineNumber++){var line=document.GetLineByNumber(lineNumber);if(line.DelimiterLength>0)return document.GetText(line.EndOffset,line.DelimiterLength);}
+        for(int lineNumber=1;lineNumber<=limit;lineNumber++){
+            var line=document.GetLineByNumber(lineNumber);
+            string delimiter=NewlineConverter.DelimiterAt(document,line.EndOffset,line.DelimiterLength);
+            if(delimiter!=null)return delimiter;
+        }
     }
     return null;
 }
@@ -1867,7 +1875,15 @@ internal TextWrapping TextWrapping {get{return WordWrap?TextWrapping.Wrap:TextWr
 
 
 
-internal new void ScrollToLine(int line){base.ScrollToLine(line+1);}
+internal int ExternalScrollVersion;
+internal new void ScrollToLine(int line){if(MainWindow.NotifyExternalScroll(this))ExternalScrollVersion++;base.ScrollToLine(line+1);}
+public new void ScrollTo(int line,int column){if(MainWindow.NotifyExternalScroll(this))ExternalScrollVersion++;base.ScrollTo(line,column);}
+public new void ScrollToHome(){if(MainWindow.NotifyExternalScroll(this))ExternalScrollVersion++;base.ScrollToHome();}
+public new void ScrollToEnd(){if(MainWindow.NotifyExternalScroll(this))ExternalScrollVersion++;base.ScrollToEnd();}
+public new void ScrollToVerticalOffset(double offset){if(MainWindow.NotifyExternalScroll(this))ExternalScrollVersion++;base.ScrollToVerticalOffset(offset);}
+public new void ScrollToHorizontalOffset(double offset){if(MainWindow.NotifyExternalScroll(this))ExternalScrollVersion++;base.ScrollToHorizontalOffset(offset);}
+internal void ScrollToVerticalOffsetInternal(double offset){base.ScrollToVerticalOffset(offset);}
+internal void ScrollToHorizontalOffsetInternal(double offset){base.ScrollToHorizontalOffset(offset);}
 internal int GetLineIndexFromCharacterIndex(int index){return Document.GetLineByOffset(Math.Max(0,Math.Min(index,Document.TextLength))).LineNumber-1;}
 internal int GetCharacterIndexFromLineIndex(int line){return Document.GetLineByNumber(Math.Max(1,Math.Min(line+1,Document.LineCount))).Offset;}
 internal int GetFirstVisibleLineIndex(){var view=TextArea.TextView;view.EnsureVisualLines();return view.VisualLines.Count==0?0:view.VisualLines[0].FirstDocumentLine.LineNumber-1;}
@@ -2187,6 +2203,7 @@ sealed class RectangleRow:Tf.TextSource{
         Tf.TextRunProperties basis=element==null?defaults:element.TextRunProperties;
         if(basis==null||basis.Typeface==null||basis.FontRenderingEmSize<4)basis=defaults;
         basis=ImeInlineStyle.UnselectedForegroundProps(owner,visual,slices,element,basis,defaults,firstSlice);
+        basis=ImeInlineStyle.VisibleForeground(basis,defaults);
         if(slice.Length==0&&pad>0)Append(new string(' ',pad),basis);
         var props=ImeInlineStyle.WithPending(owner,ImeInlineStyle.WithSpanBackground(owner,styleOffset,slice.StartOffset,basis));
         var ime=new ImeInlineSource(gen.Text,gen.Attrs,props);
@@ -2251,6 +2268,9 @@ internal sealed class ImeInlineGenerator:VisualLineElementGenerator{
         if(String.IsNullOrEmpty(Text))return -1;
         var line=CurrentContext.VisualLine;int caret=owner.CaretOffset;
         if(caret<line.FirstDocumentLine.Offset||caret>line.LastDocumentLine.EndOffset)return -1;
+        if(line.Elements!=null)for(int i=0;i<line.Elements.Count;i++)if(line.Elements[i] is MarkdownLivePreview.TableRowElement)return -1;
+        var session=MarkdownLivePreview.SessionFor(owner);
+        if(session!=null&&session.TableRowOwnsComposition(line.FirstDocumentLine))return -1;
         return caret>=startOffset?caret:-1;
     }
     public override VisualLineElement ConstructElement(int offset){
@@ -2443,6 +2463,8 @@ internal static class ImeInlineStyle{
         int lineOffset=visual.FirstDocumentLine.Offset;
         if(!OverlapsSelectedSlice(lineOffset,chosen,slices,startSlice))return basis;
         Brush fallback=defaults==null?null:defaults.ForegroundBrush;
+        if(fallback==null||IsTransparentBrush(fallback))fallback=owner.Foreground;
+        if(IsTransparentBrush(fallback))fallback=Brushes.Black;
         var elements=visual.Elements;
         if(elements!=null){
             int index=-1;
@@ -2494,10 +2516,10 @@ internal static class ImeInlineStyle{
                 if(element.RelativeTextOffset>=relative||element.RelativeTextOffset+element.DocumentLength<relative)continue;
                 if(inside==null||element.RelativeTextOffset>inside.RelativeTextOffset)inside=element;}
             System.Windows.Media.TextFormatting.TextRunProperties mapped=inside==null?null:inside.TextRunProperties;
-            if(mapped!=null&&Usable(mapped))return mapped;
+            if(mapped!=null&&Usable(mapped))return VisibleForeground(mapped,global);
         }
         System.Windows.Media.TextFormatting.TextRunProperties own=self.TextRunProperties;
-        if(own!=null&&Usable(own)&&!Same(own,global.Typeface,global.FontRenderingEmSize,global.ForegroundBrush))return own;
+        if(own!=null&&Usable(own)&&!Same(own,global.Typeface,global.FontRenderingEmSize,global.ForegroundBrush))return VisibleForeground(own,global);
         if(elements!=null){
             int index=-1;for(int i=0;i<elements.Count;i++)if(Object.ReferenceEquals(elements[i],self)){index=i;break;}
             if(index>=0){
@@ -2507,14 +2529,14 @@ internal static class ImeInlineStyle{
                     while(after<elements.Count&&elements[after].DocumentLength==0)after++;
                     int relative=styleOffset-line.FirstDocumentLine.Offset;
                     if(before>=0&&after<elements.Count&&IsVisibleAfterMarker(elements[before],elements[after],relative))
-                        return elements[after].TextRunProperties;
+                        return VisibleForeground(elements[after].TextRunProperties,global);
                 }
                 for(int i=index-1;i>=0;i--){var found=TextProps(elements[i]);if(found!=null)return found;}
                 for(int i=index+1;i<elements.Count;i++){var found=TextProps(elements[i]);if(found!=null)return found;}
-                for(int i=index-1;i>=0;i--){var p=elements[i].TextRunProperties;if(p!=null&&Usable(p))return p;}
+                for(int i=index-1;i>=0;i--){var p=elements[i].TextRunProperties;if(p!=null&&Usable(p)&&!IsTransparentBrush(p.ForegroundBrush))return p;}
             }
         }
-        return global;
+        return VisibleForeground(global,global);
     }
     internal static VisualLineElement CaretRun(VisualLine line,int relative,out bool afterMarker){
         VisualLineElement best=null;afterMarker=false;
@@ -2534,7 +2556,17 @@ internal static class ImeInlineStyle{
     static System.Windows.Media.TextFormatting.TextRunProperties TextProps(VisualLineElement element){
         if(!(element is VisualLineText)||element.DocumentLength<=0)return null;
         System.Windows.Media.TextFormatting.TextRunProperties p=element.TextRunProperties;
-        return p!=null&&Usable(p)?p:null;
+        return p!=null&&Usable(p)&&!IsTransparentBrush(p.ForegroundBrush)?p:null;
+    }
+    static bool IsTransparentBrush(Brush brush){
+        var solid=brush as SolidColorBrush;
+        return solid!=null&&solid.Color.A==0;
+    }
+    internal static System.Windows.Media.TextFormatting.TextRunProperties VisibleForeground(System.Windows.Media.TextFormatting.TextRunProperties p,System.Windows.Media.TextFormatting.TextRunProperties global){
+        if(p==null)return global;
+        if(!IsTransparentBrush(p.ForegroundBrush))return p;
+        Brush fallback=global!=null&&!IsTransparentBrush(global.ForegroundBrush)?global.ForegroundBrush:Brushes.Black;
+        return new ImeForegroundProps(p,fallback);
     }
     static bool Usable(System.Windows.Media.TextFormatting.TextRunProperties p){return p.Typeface!=null&&p.FontRenderingEmSize>=4;}
     internal static bool Same(System.Windows.Media.TextFormatting.TextRunProperties p,Typeface face,double em,Brush brush){

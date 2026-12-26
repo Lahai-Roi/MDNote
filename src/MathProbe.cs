@@ -159,6 +159,7 @@ static class MathProbe {
             ThemeAndShots();
             PrintCases();
             TableCase();
+            FenceAboveMathCase();
         } catch (Exception ex) {
             exit = 1;
             all = false;
@@ -489,6 +490,27 @@ static class MathProbe {
         return null;
     }
     static void EditCases() {
+        foreach (string sample in new[] { "$\\frac{1$", "$\\left(a$" }) {
+            using (MathEnv env = Open("x " + sample + " y", true, false)) {
+                Caret(env, 1, 5);
+                Check("N33 Basic caret enters invalid inline math: " + sample, env.Editor.CaretOffset == 4, null);
+                env.Editor.TextArea.Caret.Offset = 2 + sample.LastIndexOf('$') + 1;
+                Pump(env);
+                EditingCommands.Backspace.Execute(null, env.Editor.TextArea);
+                Pump(env);
+                string expected = "x " + sample.Remove(sample.LastIndexOf('$'), 1) + " y";
+                Check("N33 Basic Backspace removes only the closing dollar: " + sample, env.Editor.Text == expected, env.Editor.Text);
+            }
+        }
+        using (MathEnv env = Open("x $a+b$ y", true, false)) {
+            Caret(env, 1, 5);
+            Check("N33 Basic caret snaps out of valid inline math", env.Editor.CaretOffset == 2, null);
+            env.Editor.TextArea.Caret.Offset = 7;
+            Pump(env);
+            EditingCommands.Backspace.Execute(null, env.Editor.TextArea);
+            Pump(env);
+            Check("N33 Basic Backspace removes valid inline math as a unit", env.Editor.Text == "x  y", env.Editor.Text);
+        }
         using (MathEnv env = Open("$$\nx\n$$\n\ntext", false, false)) {
             TextDocument document = env.Editor.Document;
             Caret(env, 5, 1);
@@ -842,6 +864,29 @@ static class MathProbe {
         int cellPictures = TableMath(printed, out leftover);
         Check("9 print: formulas in table cells become pictures, a price and an unparsable formula stay text",
             cellPictures == 2 && leftover.Contains("$5 and $10") && leftover.Contains("$\\frac{$"), "pictures=" + cellPictures + " cells=" + leftover);
+    }
+
+    static void FenceAboveMathCase() {
+        using (MathEnv env = Open("intro\n\n$$\nx^2 + y^2\n$$\n\nafter\n", true, false)) {
+            TextDocument doc = env.Editor.Document;
+            TCaret(env, 7, 1);
+            Pump(env);
+            DocumentLine openerBefore = doc.GetLineByNumber(3);
+            bool foldedBefore = env.Session.Info(openerBefore).MathCount > 0 && env.Session.MathBelow(openerBefore) != null && env.Session.HasMathFold(openerBefore);
+            doc.Insert(0, "```\n");
+            Pump(env);
+            DocumentLine openerAfter = doc.GetLineByNumber(4);
+            VisualLine bodyVisual = env.Editor.TextArea.TextView.GetVisualLine(5);
+            bool unfolded = env.Session.Info(openerAfter).MathCount == 0 && env.Session.MathBelow(openerAfter) == null &&
+                !env.Session.HasMathFold(openerAfter) && bodyVisual != null && bodyVisual.FirstDocumentLine.LineNumber == 5;
+            doc.Remove(0, 4);
+            Pump(env);
+            DocumentLine openerRestored = doc.GetLineByNumber(3);
+            bool refolded = env.Session.Info(openerRestored).MathCount > 0 && env.Session.MathBelow(openerRestored) != null;
+            Check("F14 fence above rendered display math releases stale fold and refolds when removed",
+                foldedBefore && unfolded && refolded,
+                "foldedBefore=" + foldedBefore + " unfolded=" + unfolded + " refolded=" + refolded);
+        }
     }
 }
 }

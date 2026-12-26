@@ -306,7 +306,7 @@ bool RestoreSessionGroup(List<RecoveryRecord> group){
                     if(tabs.Count!=0||!CanReuseSessionStarter())CreateTab();
                     textMode=record.PlainText;savedTextMode=record.PlainText;
                     explicitCodePage=RecoveryExplicitCodePage(record);
-                    SetMode(true);CaptureTab();
+                    SetModeCore(true,false,false);CaptureTab();
                 }else{
                     string full=Path.GetFullPath(record.OriginalPath);
                     if(SessionPathUnavailable(full,record)){DiscardSession(record);continue;}
@@ -325,8 +325,8 @@ bool RestoreSessionGroup(List<RecoveryRecord> group){
                         if(buffer==body)bytes=null;
                         if(tabs.Count!=0||!CanReuseSessionStarter())CreateTab();
                         ApplyLoadedFile(full,body,record.LoadEncoding,record.LoadFingerprint,bytes,buffer,newline,tabCodePage,record.LoadStamp);
-                        if(record.PlainText!=PlainText){textMode=record.PlainText;savedTextMode=record.PlainText;SetModeRestoring(editing,false);}
-                        if(source!=null&&source.Document!=null)RunWithoutNavigationHistory(delegate{SelectClamped(source,record.Caret,0);});
+                        if(record.PlainText!=PlainText){textMode=record.PlainText;savedTextMode=record.PlainText;SetModeCore(editing,false,false);}
+                        if(source!=null&&source.Document!=null){RunWithoutNavigationHistory(delegate{SelectClamped(source,record.Caret,0);});activeDocument.NeedsCaretReveal=true;}
                         MarkFilePositionBaseline(activeDocument);
                         CaptureTab();
                     }
@@ -340,7 +340,7 @@ bool RestoreSessionGroup(List<RecoveryRecord> group){
                 if(SessionPathUnavailable(full,record)){origin=full;full=null;}
                 if(tabs.Count!=0||!CanReuseSessionStarter())CreateTab();
                 ApplyRestoredDraft(record,body,full,origin,String.IsNullOrEmpty(origin)?null:record.Name);
-                if(source!=null&&source.Document!=null)RunWithoutNavigationHistory(delegate{SelectClamped(source,record.Caret,0);});
+                if(source!=null&&source.Document!=null){RunWithoutNavigationHistory(delegate{SelectClamped(source,record.Caret,0);});activeDocument.NeedsCaretReveal=true;}
                 MarkFilePositionBaseline(activeDocument);
                 CaptureTab();
             }
@@ -354,7 +354,10 @@ bool RestoreSessionGroup(List<RecoveryRecord> group){
         DocumentTab target=previous!=null&&documents.Contains(previous)?previous:activeTab??tabs[0];
         if(!Object.ReferenceEquals(target,activeDocument)){switchingTabs=true;documentTabs.SelectedItem=target.Item;switchingTabs=false;SwitchTab(target);}
         UpdateTitle();RefreshTabCaption();RefreshOutline();ScheduleExternalCheck();
-        if(source!=null&&source.Document!=null){MarkdownLivePreview.Session.SafeBringCaretToView(source.TextArea);if(tabs.Contains(activeDocument))MarkFilePositionBaseline(activeDocument);}
+        if(source!=null&&source.Document!=null){
+            if(tabs.Contains(activeDocument)){HoldRestoredCaretRow();MarkFilePositionBaseline(activeDocument);}
+            else MarkdownLivePreview.Session.SafeBringCaretToView(source.TextArea);
+        }
     }
     return tabs.Count>0;
 }
@@ -563,7 +566,7 @@ void ApplyRestoredDraft(RecoveryRecord record,string body,string full,string ori
     recoveredDocument=true;
     string restoredText=NormalizeLineEndings(body,documentNewline);
     SetText(restoredText);StoreSavedBaseline(restoredText,false);
-    SetMode(true);
+    SetModeCore(true,false,false);
     if(!String.IsNullOrEmpty(origin))RefreshLiveDocumentPath();
 }
 async Task RestoreRecovery(RecoveryRecord record,bool startup=false){
@@ -583,9 +586,11 @@ async Task RestoreRecovery(RecoveryRecord record,bool startup=false){
         string origin=String.IsNullOrEmpty(recovered.OriginalPath)?recovered.RecoveryOriginalPath:recovered.OriginalPath;
         CreateTab();
         ApplyRestoredDraft(recovered,recovered.Text,null,origin,recovered.Name);
+        if(source!=null&&source.Document!=null){RunWithoutNavigationHistory(delegate{SelectClamped(source,recovered.Caret,0);});activeDocument.NeedsCaretReveal=true;}
         CaptureTab();UpdateTitle();
         activeDocument.RecoveryId=id;
         claimedFile=null;
+        HoldRestoredCaretRow();
     }finally{if(claimedFile!=null)RecoveryStore.RelinquishRestore(sourceFile,claimedFile);}
 }
 }}

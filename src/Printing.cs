@@ -173,7 +173,11 @@ public partial class MainWindow {
             }
         }
     }
-    async void Print(){
+    void Print(){
+        if(DocumentActionBlocked||!PrintReady())return;
+        RunAfterEditorComposition("print",delegate{PrintAfterCompositionAsync();});
+    }
+    async void PrintAfterCompositionAsync(){
         try{
             if(DocumentActionBlocked||!PrintReady())return;
             FinishComposition();FlushDocumentChanges();

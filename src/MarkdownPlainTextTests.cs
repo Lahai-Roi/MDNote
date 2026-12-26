@@ -503,6 +503,45 @@ public partial class MainWindow {
             int pipeStart=pipeDoc.GetLineByNumber(3).Offset+2;
             var pipeSelection=MarkdownPlainText.ClassifySelection(pipeDoc,pipeStart,2,false);
             assertTxt("txt.selection-escaped-pipe",pipeSelection.Count==1&&pipeSelection[0].Kind==MarkdownPlainText.SelectionSegmentKind.InlineMarkdown&&pipeSelection[0].Text=="|b");
+
+            string n5Text="Intro\n\n```js\nconst a = 1;\nconst b = 2;\n```";
+            var n5Editor=new SourceEditor {Text=n5Text};
+            using(var n5Session=Live.Attach(n5Editor,new Live.Settings {Family="Malgun Gothic",FontSize=16,LinePercent=150})){
+                int n5PartialLen="Intro\n\n```js\nconst a = 1;".Length;
+                string n5CopyExt=MarkdownClipboard.LiveSelection(n5Editor.Document,0,n5PartialLen,true);
+                string n5CopyNoExt=MarkdownClipboard.LiveSelection(n5Editor.Document,0,n5PartialLen,false);
+                string n5Expected="Intro\n\n```js\nconst a = 1;\n```";
+                string n5Full=MarkdownClipboard.LiveSelection(n5Editor.Document,0,n5Text.Length,true);
+                int n5BodyStart=n5Text.IndexOf("const a = 1;",StringComparison.Ordinal);
+                int n5BodyLen="const a = 1;\nconst b = 2;".Length;
+                string n5Body=MarkdownClipboard.LiveSelection(n5Editor.Document,n5BodyStart,n5BodyLen,false);
+                assertTxt("n5.para-to-mid-code-closes-fence",
+                    n5CopyExt==n5Expected&&n5CopyNoExt==n5Expected&&n5Full==n5Text&&n5Body=="const a = 1;\nconst b = 2;");
+            }
+            string n5ListText="- item\n\n```js\nconst a = 1;\n```";
+            var n5ListEditor=new SourceEditor {Text=n5ListText};
+            using(var n5ListSession=Live.Attach(n5ListEditor,new Live.Settings {Family="Malgun Gothic",FontSize=16,LinePercent=150})){
+                bool n5ListFlag;
+                int n5ListStart=n5ListText.IndexOf("item",StringComparison.Ordinal);
+                int n5ListEnd=n5ListText.IndexOf("const a = 1;",StringComparison.Ordinal)+"const a = 1;".Length;
+                string n5ListCopy=MarkdownClipboard.LiveSelection(n5ListEditor.Document,n5ListStart,n5ListEnd-n5ListStart,true,out n5ListFlag);
+                assertTxt("n5.list-to-mid-code-preserves-startsWithList",
+                    n5ListFlag&&n5ListCopy=="- item\n\n```js\nconst a = 1;\n```");
+            }
+
+            string n123Id,n123Body;bool n123Note;
+            assertTxt("n123.leading-tab-not-ref-definition",
+                MarkdownPlainText.DefinitionStart("\t[TODO]: done")==0&&
+                !MarkdownPlainText.TryDefinition("\t[TODO]: https://example.com",out n123Id,out n123Body,out n123Note)&&
+                MarkdownPlainText.Convert("\t[TODO]: https://example.com").Contains("[TODO]: https://example.com"));
+
+            var n124PathDoc=new ICSharpCode.AvalonEdit.Document.TextDocument("C:\\Users\\Hasu\\notes.md");
+            string n124PathCopy=MarkdownPlainText.ConvertSelection(n124PathDoc,0,"C:\\Users\\".Length,true);
+            var n124TagDoc=new ICSharpCode.AvalonEdit.Document.TextDocument("Hello\n**# Tag** and more");
+            string n124TagPartial=MarkdownPlainText.ConvertSelection(n124TagDoc,0,"Hello\n**# Tag".Length,true);
+            string n124TagWhole=MarkdownPlainText.ConvertSelection(n124TagDoc,0,"Hello\n**# Tag**".Length,true);
+            assertTxt("n124.partial-trailing-backslash-and-repaired-last-line",
+                n124PathCopy=="C:\\Users\\"&&n124TagPartial=="Hello\n# Tag"&&n124TagWhole=="Hello\n# Tag");
             string[,] exportBlocks={
                 {"r6-reference-prose","[Note]: this is important\n\n[Note]","[Note]: this is important\n\n[Note]"},
                 {"r6-quoted-toc","> [TOC]","[TOC]"},

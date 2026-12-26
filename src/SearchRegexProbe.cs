@@ -526,6 +526,7 @@ static class SearchRegexProbe {
         Query(window,"",false,true);
         RunG2aCases(window);
         LongMatchHighlight(window);
+        IndexedNewlineHighlight(window);
         RoundThreeSearch(window);
         RoundFourSearch(window);
         ScopeSearch(window);
@@ -1019,6 +1020,30 @@ static class SearchRegexProbe {
         Find(window);settled=WaitForCount(window);
         CheckLongMatchHighlight(window,editor,highlight,true,settled);
         Query(window,"",false,true);
+    }
+    static void IndexedNewlineHighlight(MainWindow window){
+        const int rows=4200;
+        var body=new StringBuilder();
+        for(int i=0;i<rows;i++)body.Append("short row\n");
+        Open(window,body.ToString(),false);
+        var editor=Source(window);
+        bool wordWrap=editor.WordWrap;
+        try{
+            editor.WordWrap=false;
+            Query(window,"\\n",true,true);
+            bool settled=WaitForCount(window);
+            editor.ScrollToLine(4100);window.UpdateLayout();Pump();
+            editor.TextArea.TextView.EnsureVisualLines();
+            var highlight=Field<SearchHighlight>(window,"sourceHighlight");
+            if(highlight!=null)highlight.Reposition();
+            int rectangles=highlight==null?0:highlight.GeometryCount;
+            Check("indexed-newline-highlight-no-wrap",
+                settled&&Count(window)==rows&&highlight!=null&&highlight.SourceStart<0&&highlight.ExtraCount==rows&&rectangles>0,
+                "count="+Count(window)+" rectangles="+rectangles);
+        }finally{
+            editor.WordWrap=wordWrap;
+            Query(window,"",false,true);
+        }
     }
     static void CheckLongMatchHighlight(MainWindow window,SourceEditor editor,SearchHighlight highlight,bool current,bool settled){
         editor.ScrollToLine(2500);window.UpdateLayout();Pump();
@@ -1584,6 +1609,26 @@ static class SearchRegexProbe {
             if(gotWord&&ws>=0&&we<=ed.Document.TextLength&&we>=ws)picked=ed.Document.GetText(ws,we-ws);
         }
         Check("k3-word-at-point-scrolled",gotWord&&picked=="word149"&&view.VerticalOffset>view.ActualHeight,"scroll="+view.VerticalOffset+" actualH="+view.ActualHeight+" got="+gotWord+" picked=["+picked+"]");
+        var wrapFindDoc=new StringBuilder();
+        for(int i=0;i<100;i++)wrapFindDoc.Append("short line ").Append(i).Append('\n');
+        for(int i=0;i<350;i++)wrapFindDoc.Append("long wrapped paragraph filler words ");
+        wrapFindDoc.Append("UNIQUE_WRAP_TAIL\n");
+        Open(window,wrapFindDoc.ToString(),false);
+        Query(window,"UNIQUE_WRAP_TAIL",false,true);
+        Find(window);Pump(120);
+        bool wrapVisible=(bool)typeof(MainWindow).GetMethod("CaretRowOnScreen",BindingFlags.Static|BindingFlags.NonPublic).Invoke(null,new object[]{ed});
+        Check("r1-wrapped-paragraph-find-visible",wrapVisible&&ed.SelectedText=="UNIQUE_WRAP_TAIL","visible="+wrapVisible+" sel=["+ed.SelectedText+"] voff="+view.VerticalOffset);
+        var tableWrapDoc=new StringBuilder("| ColA | ColB |\n| --- | --- |\n| TARGET_FIND | cell |\n\n");
+        for(int i=0;i<40;i++)tableWrapDoc.Append("filler line ").Append(i).Append('\n');
+        for(int i=0;i<300;i++)tableWrapDoc.Append("wrapped paragraph body text words ");
+        tableWrapDoc.Append("TARGET_FIND\n");
+        Open(window,tableWrapDoc.ToString(),false);
+        Query(window,"TARGET_FIND",false,true);
+        Find(window);Pump(120);
+        Find(window);Pump(120);
+        bool tableWrapVisible=(bool)typeof(MainWindow).GetMethod("CaretRowOnScreen",BindingFlags.Static|BindingFlags.NonPublic).Invoke(null,new object[]{ed});
+        Check("r2-table-to-wrapped-paragraph-find-visible",tableWrapVisible&&ed.SelectedText=="TARGET_FIND"&&ed.CaretOffset>1000,
+            "visible="+tableWrapVisible+" caret="+ed.CaretOffset+" voff="+view.VerticalOffset);
         // K4-live: backtick fence with backtick in info string is not a fence; tilde with backticks still is
         Open(window,"```foo``` bar\nplain\n",false);
         object k4Info1=session==null?null:session.Info(ed.Document.GetLineByNumber(1));

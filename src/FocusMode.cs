@@ -121,8 +121,9 @@ public partial class MainWindow {
         int blockStart,blockEnd,selectionStart,selectionEnd;
         int caretLine;int caretKind=-1;
         DispatcherOperation blockWork,centreWork;
-        bool centrePending;int centrePasses;double centredRowTop=Double.NaN;int centredLine;
-        bool marginHooked,applyingMargin;
+        bool centrePending,centreFast;int centrePasses;double centredRowTop=Double.NaN;int centredLine;
+        bool marginHooked,applyingMargin,loadedOnce;
+        Size lastWindowSize;
         DependencyPropertyDescriptor marginDescriptor;
 #if PROBES
         internal int BlockComputes,Centres,Redraws;
@@ -134,6 +135,7 @@ public partial class MainWindow {
 #endif
         FocusSurface(SourceEditor editor,MainWindow owner){
             this.editor=editor;this.owner=owner;view=editor.TextArea.TextView;
+            lastWindowSize=new Size(owner.ActualWidth,owner.ActualHeight);
             editor.TextArea.Caret.PositionChanged+=CaretChanged;
             editor.TextArea.SelectionChanged+=SelectionChanged;
             editor.DocumentChanged+=EditorDocumentChanged;HookDocument();
@@ -148,7 +150,10 @@ public partial class MainWindow {
         void AreaSizeChanged(object sender,SizeChangedEventArgs e){
             if(!typeOn||applyingMargin)return;
             if(Math.Abs(e.NewSize.Height-e.PreviousSize.Height)<=0.5&&Math.Abs(e.NewSize.Width-e.PreviousSize.Width)<=0.5)return;
-            ApplyBottomSpace();ArmCentre();
+            Size winSize=new Size(owner.ActualWidth,owner.ActualHeight);
+            bool winResized=Math.Abs(winSize.Width-lastWindowSize.Width)>0.5||Math.Abs(winSize.Height-lastWindowSize.Height)>0.5;
+            lastWindowSize=winSize;
+            ApplyBottomSpace();if(!ViewHeld(editor)||winResized)ArmCentre();
         }
         void ArmCentre(){centredRowTop=Double.NaN;centrePending=true;centrePasses=0;QueueCentre();}
         internal void CentreAfterJump(){
@@ -158,8 +163,11 @@ public partial class MainWindow {
         internal void KeepViewAfterBulkEdit(){if(!typeOn)return;CancelCentre();centredRowTop=Double.NaN;}
         void EditorLoaded(object sender,RoutedEventArgs e){
             if(!typeOn)return;
+            lastWindowSize=new Size(owner.ActualWidth,owner.ActualHeight);
             HookMargin();ApplyBottomSpace();
-            ArmCentre();
+            bool shouldCentre=!loadedOnce||!Double.IsNaN(centredRowTop)||centrePending;
+            loadedOnce=true;
+            if(shouldCentre)ArmCentre();
         }
         internal void Sync(int focus,bool typewriter){
             bool focusWas=focusOn,typeWas=typeOn;int levelWas=level;focusOn=focus!=0;level=focus;typeOn=typewriter;
@@ -173,7 +181,8 @@ public partial class MainWindow {
                 blockStart=blockEnd=0;selectionStart=selectionEnd=0;
             }
             if(typewriter){
-                if(editor.IsLoaded)HookMargin();
+                lastWindowSize=new Size(owner.ActualWidth,owner.ActualHeight);
+                if(editor.IsLoaded){HookMargin();loadedOnce=true;}
                 ApplyBottomSpace();
                 if(!typeWas){centredRowTop=Double.NaN;centrePending=true;QueueCentre();}
             }else{
@@ -196,7 +205,7 @@ public partial class MainWindow {
                     if(line.LineNumber!=caretLine||(level==1&&FocusBlocks.Kind(document,line)!=caretKind))QueueBlock();
                 }
             }
-            if(typeOn&&!owner.loading){centrePending=true;QueueCentre();}
+            if(typeOn&&!owner.loading){centrePending=true;centrePasses=0;QueueCentre(true);}
         }
         void CaretChanged(object sender,EventArgs e){if(focusOn&&editor.TextArea.Caret.Line!=caretLine)QueueBlock();}
         void SelectionChanged(object sender,EventArgs e){
@@ -263,25 +272,32 @@ public partial class MainWindow {
                              !(key>=Key.NumPad0&&key<=Key.Divide)&&!(key>=Key.Oem1&&key<=Key.OemBackslash))return;
                     break;
             }
-            centrePending=true;QueueCentre();
+            centrePending=true;centrePasses=0;QueueCentre(true);
         }
-        void MouseUsed(object sender,EventArgs e){if(!typeOn)return;CancelCentre();centredRowTop=Double.NaN;}
-        void QueueCentre(){
-            if(centreWork!=null)return;
-            centreWork=editor.Dispatcher.BeginInvoke(DispatcherPriority.Loaded,new Action(Centre));
+        internal void NoteMouseScroll(){if(!typeOn)return;CancelCentre();centredRowTop=Double.NaN;}
+        internal static void NoteMouseScroll(SourceEditor editor){var surface=Of(editor);if(surface!=null)surface.NoteMouseScroll();}
+        void MouseUsed(object sender,EventArgs e){NoteMouseScroll();}
+        void QueueCentre(bool fast=false){
+            if(centreWork!=null){
+                if(!fast||centreFast)return;
+                centreWork.Abort();centreWork=null;
+            }
+            centreFast=fast;
+            centreWork=editor.Dispatcher.BeginInvoke(fast?DispatcherPriority.DataBind:DispatcherPriority.Loaded,new Action(Centre));
         }
-        void CancelCentre(){if(centreWork!=null){centreWork.Abort();centreWork=null;}centrePending=false;centrePasses=0;}
+        void CancelCentre(){if(centreWork!=null){centreWork.Abort();centreWork=null;}centrePending=false;centreFast=false;centrePasses=0;}
         void Centre(){
-            centreWork=null;if(!typeOn||!centrePending)return;
+            centreWork=null;centreFast=false;if(!typeOn||!centrePending)return;
             if(document==null||!editor.IsLoaded||editor.ViewportHeight<=0||editor.TextArea.ActualHeight<=0){CancelCentre();return;}
             var caret=editor.TextArea.Caret;int line=caret.Line;bool verify=centrePasses>0;
             if(!verify&&line==centredLine&&!Double.IsNaN(centredRowTop)&&editor.OwnsActiveComposition){CancelCentre();return;}
+            view.EnsureVisualLines();
             double top=view.GetVisualPosition(caret.Position,VisualYPosition.LineTop).Y,bottom=view.GetVisualPosition(caret.Position,VisualYPosition.LineBottom).Y;
             if(!verify&&line==centredLine&&!Double.IsNaN(centredRowTop)&&Math.Abs(top-centredRowTop)<0.5){CancelCentre();return;}
             centredRowTop=top;centredLine=line;
             double target=CentreOffset((top+bottom)/2);
             if(Math.Abs(target-editor.VerticalOffset)>1){
-                EnsureBottomSpace(target);editor.ScrollToVerticalOffset(target);
+                Reserve(target);ViewHold.ScrollVertical(editor,target);ViewHold.Rebase(editor);
 #if PROBES
                 Centres++;
 #endif
@@ -303,7 +319,9 @@ public partial class MainWindow {
             if(editor.VerticalOffset<=0&&remaining+editor.VerticalOffset<=0)return;
             SetBottom(BottomFor(remaining));
         }
-        void EnsureBottomSpace(double target){
+        internal double EndSpace{get{return typeOn?BottomLimit():24;}}
+        internal void Reserve(double target){
+            if(!typeOn||applyingMargin||!editor.IsLoaded)return;
             double bottom=BottomFor(Remaining(target));if(bottom>view.Margin.Bottom+0.1)SetBottom(bottom);
         }
         void SetBottom(double bottom){

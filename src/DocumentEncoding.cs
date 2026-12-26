@@ -1,4 +1,5 @@
 ﻿using System;using System.IO;using System.Text;using System.Threading;using System.Windows;using System.Windows.Controls;
+using System.Runtime.InteropServices;
 using ICSharpCode.AvalonEdit;using ICSharpCode.AvalonEdit.Document;using ICSharpCode.AvalonEdit.Editing;
 namespace MDNote {
 internal static class DocumentEncoding {
@@ -19,11 +20,15 @@ internal static class NewlineConverter {
         return detected;
     }
     internal static string ForLine(TextDocument document,DocumentLine line,string selectedNewline=DefaultNewline){
-        if(line.DelimiterLength>0)return document.GetText(line.EndOffset,line.DelimiterLength);
+        string found=DelimiterAt(document,line.EndOffset,line.DelimiterLength);
+        if(found!=null)return found;
         var previous=line.PreviousLine;
-        return previous!=null&&previous.DelimiterLength>0?document.GetText(previous.EndOffset,previous.DelimiterLength):selectedNewline;
+        return (previous==null?null:DelimiterAt(document,previous.EndOffset,previous.DelimiterLength))??selectedNewline;
     }
     internal static string DelimiterAt(char current,char next){return current=='\n'?"\n":current=='\r'?(next=='\n'?"\r\n":"\r"):null;}
+    internal static string DelimiterAt(TextDocument document,int start,int length){
+        return length==0?null:length==2?"\r\n":DelimiterAt(document.GetCharAt(start),'\0');
+    }
     static byte DelimiterCode(string newline){return (byte)(newline=="\r\n"?3:newline=="\r"?2:1);}
     static string DelimiterFromCode(byte code){return code==3?"\r\n":code==2?"\r":"\n";}
     internal static void Normalize(TextDocument document,string targetNewline,out string previousNewline,out byte[] previousMixed,SourceEditor editor=null){
@@ -33,49 +38,126 @@ internal static class NewlineConverter {
         string previous;byte[] mixed;
         return Apply(document,targetNewline,expectedNewline,targetMixed,expectedMixed,false,out previous,out mixed,editor);
     }
+    static readonly StringTextSource InsertCr=new StringTextSource("\r"),InsertLf=new StringTextSource("\n");
+    struct DelimiterEdits {
+        internal int First,Count;
+        internal int[] Offsets;
+        internal byte Before,After;
+        internal byte[] BeforeMixed,AfterMixed;
+        internal byte From(int i){return BeforeMixed==null?Before:BeforeMixed[First+i];}
+        internal byte To(int i){return AfterMixed==null?After:DelimiterCode(DelimiterFromCode(AfterMixed[First+i]));}
+        internal static char Insertion(byte from,byte to){return from==3?'\0':to==3?(from==1?'\r':'\n'):to==1?'\n':'\r';}
+    }
+    static char[] spareRopeBlock;
+    static void ReplaceUntracked(TextDocument document,DelimiterEdits edits){
+        var map=new OffsetChangeMap();
+        int count=edits.Count;
+        for(int i=count-1;i>=0;i--){
+            byte from=edits.From(i),to=edits.To(i);
+            if(from!=to&&(from==3||to==3))map.Add(new OffsetChangeMapEntry(edits.Offsets[i],from==3?1:0,to==3?1:0));
+        }
+        map.Freeze();
+        const int blockChars=16384;
+        char[] buffer=Interlocked.Exchange(ref spareRopeBlock,null)??new char[Math.Min(document.TextLength,blockChars)];
+        RopeTextSource replacement;
+        try{replacement=ConvertBreaks(document,edits,buffer);}
+        finally{
+            if(buffer.Length==blockChars){
+                Array.Clear(buffer,0,buffer.Length);
+                Interlocked.CompareExchange(ref spareRopeBlock,buffer,null);
+            }
+        }
+        document.Replace(0,document.TextLength,replacement,map);
+    }
+    static RopeTextSource ConvertBreaks(TextDocument document,DelimiterEdits edits,char[] buffer){
+        var rope=new ICSharpCode.AvalonEdit.Utils.Rope<char>();
+        int count=edits.Count;
+        int position=0,used=0;
+        using(var reader=document.CreateReader()){
+            for(int i=0;i<=count;i++){
+                byte from=i==count?(byte)0:edits.From(i),to=i==count?(byte)0:edits.To(i);
+                if(i<count&&from==to)continue;
+                bool remove=i<count&&to!=3;
+                int end=i==count?document.TextLength:edits.Offsets[i]+(remove?1:0);
+                while(position<end){
+                    int n=Math.Min(end-position,buffer.Length-used);
+                    if(reader.ReadBlock(buffer,used,n)!=n)throw new EndOfStreamException();
+                    position+=n;used+=n;
+                    if(remove&&position==end)used--;
+                    if(used==buffer.Length){rope.InsertRange(rope.Length,buffer,0,used);used=0;}
+                }
+                if(i==count)break;
+                if(from!=3){
+                    buffer[used++]=DelimiterEdits.Insertion(from,to);
+                    if(used==buffer.Length){rope.InsertRange(rope.Length,buffer,0,used);used=0;}
+                }
+            }
+        }
+        if(used>0)rope.InsertRange(rope.Length,buffer,0,used);
+        return new RopeTextSource(rope);
+    }
     static bool Apply(TextDocument document,string targetNewline,string expectedNewline,byte[] targetMixed,byte[] expectedMixed,bool captureMixed,out string previousNewline,out byte[] previousMixed,SourceEditor editor){
         previousNewline=null;previousMixed=null;
-        if(document.LineCount<=1)return expectedMixed==null&&targetMixed==null;
-        string value=document.Text;int delimiter=0;bool changed=false;
-        for(int i=0;i<value.Length;i++){
-            string found=DelimiterAt(value[i],i+1<value.Length?value[i+1]:'\0');if(found==null)continue;
+        int count=document.LineCount-1;
+        if(count==0)return expectedMixed==null&&targetMixed==null;
+        var edits=new DelimiterEdits();
+        int changed=0,offset=0,delimiter=0;
+        var line=document.GetLineByNumber(1);
+        for(int lineIndex=0;lineIndex<count;lineIndex++,line=line.NextLine){
+            offset+=line.TotalLength;
+            int start=offset-line.DelimiterLength;
+            string found=DelimiterAt(document,start,line.DelimiterLength);
+            if(found==null)continue;
             if(expectedMixed!=null){
                 if(delimiter>=expectedMixed.Length||expectedMixed[delimiter]!=DelimiterCode(found))return false;
             }else if(expectedNewline!=null&&expectedNewline!=found)return false;
+            if(targetMixed!=null&&delimiter>=targetMixed.Length)return false;
             if(previousMixed==null&&expectedMixed==null&&previousNewline!=null&&previousNewline!=found){
                 if(!captureMixed)return false;
-                previousMixed=new byte[document.LineCount-1];
+                previousMixed=new byte[count];
                 byte first=DelimiterCode(previousNewline);
                 for(int n=0;n<delimiter;n++)previousMixed[n]=first;
                 previousNewline=null;
             }
             if(previousMixed!=null)previousMixed[delimiter]=DelimiterCode(found);
             else if(delimiter==0)previousNewline=found;
-            if(targetMixed!=null&&delimiter>=targetMixed.Length)return false;
             string target=targetMixed==null?targetNewline:DelimiterFromCode(targetMixed[delimiter]);
-            if(found!=target)changed=true;
+            if(found!=target){
+                if(edits.Offsets==null){edits.First=delimiter;edits.Offsets=new int[count-delimiter];}
+                if(found[0]=='\r'&&target[0]=='\r')start++;
+                changed++;
+            }
+            if(edits.Offsets!=null)edits.Offsets[delimiter-edits.First]=start;
             delimiter++;
-            i+=found.Length-1;
         }
-        if((expectedMixed!=null&&delimiter!=expectedMixed.Length)||(targetMixed!=null&&delimiter!=targetMixed.Length))return false;
+        if(delimiter==0)return expectedMixed==null&&targetMixed==null;
+        if(expectedMixed!=null&&delimiter!=expectedMixed.Length||targetMixed!=null&&delimiter!=targetMixed.Length)return false;
         if(previousMixed!=null&&delimiter!=previousMixed.Length)Array.Resize(ref previousMixed,delimiter);
-        if(changed){
+        if(changed!=0){
+            edits.Count=delimiter-edits.First;
+            edits.Before=DelimiterCode(previousNewline);
+            edits.BeforeMixed=expectedMixed??previousMixed;
+            edits.After=DelimiterCode(targetNewline);
+            edits.AfterMixed=targetMixed;
+            object marks=LineMarks.Capture(document);
             Action apply=delegate{
-                for(int i=value.Length-1;i>=0;i--){
-                    char c=value[i];if(c!='\r'&&c!='\n')continue;
-                    bool pair=c=='\n'&&i>0&&value[i-1]=='\r';
-                    int start=pair?--i:i;
-                    string found=value.Substring(start,pair?2:1);
-                    delimiter--;
-                    string target=targetMixed==null?targetNewline:DelimiterFromCode(targetMixed[delimiter]);
-                    if(found==target)continue;
-                    int prefix=0;while(prefix<found.Length&&prefix<target.Length&&found[prefix]==target[prefix])prefix++;
-                    int suffix=0;while(suffix<found.Length-prefix&&suffix<target.Length-prefix&&found[found.Length-1-suffix]==target[target.Length-1-suffix])suffix++;
-                    document.Replace(start+prefix,found.Length-prefix-suffix,target.Substring(prefix,target.Length-prefix-suffix));
+                if(changed>1&&editor==null&&marks==null&&document.LineTrackers.Count==0){
+                    ReplaceUntracked(document,edits);
+                    return;
+                }
+                for(int i=edits.Count-1;i>=0;i--){
+                    byte from=edits.From(i),to=edits.To(i);
+                    if(from==to)continue;
+                    char insert=DelimiterEdits.Insertion(from,to);
+                    document.Replace(edits.Offsets[i],to==3?0:1,insert=='\r'?InsertCr:insert=='\n'?InsertLf:StringTextSource.Empty);
                 }
             };
-            if(editor!=null)editor.RunBulkUpdate(apply);
-            else using(document.RunUpdate()){apply();}
+            try{
+                if(editor!=null)editor.RunBulkUpdate(apply);
+                else using(document.RunUpdate()){apply();}
+            }finally{
+                LineMarks.Restore(document,marks);
+            }
         }
         return true;
     }
@@ -194,14 +276,15 @@ static string ReadTextFileVersion(string name,out Encoding encoding,out string v
 static string ReadTextFileVersion(string name,out Encoding encoding,out string version,out byte[] bytes){string newline;bool alreadyNormalized;return ReadTextStreamVersion(name,null,true,out encoding,out version,out bytes,out newline,out alreadyNormalized);}
 static string ReadTextFileForOpen(string name,int? codePage,out Encoding encoding,out string version,out byte[] bytes,out string newline,out bool alreadyNormalized){return ReadTextStreamVersion(name,codePage,true,out encoding,out version,out bytes,out newline,out alreadyNormalized);}
 const int ReadChunkBytes=16384;
+const int MaxBufferedChars=8*1024*1024;
 static string ReadTextStreamVersion(string name,int? codePage,bool needMixedBytes,out Encoding encoding,out string version,out byte[] bytes,out string newline,out bool alreadyNormalized,Action<DiskStamp> takeStamp=null,CancellationToken cancellation=default(CancellationToken),int? inferredCodePage=null,string expectedFingerprint=null){
     cancellation.ThrowIfCancellationRequested();
-    using(var stream=new FileStream(name,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete,ReadChunkBytes,FileOptions.SequentialScan)){
+    using(var stream=new FileStream(name,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete,1,FileOptions.SequentialScan)){
         cancellation.ThrowIfCancellationRequested();
         if(takeStamp!=null)takeStamp(DiskFile.StampFromHandle(name,stream.SafeFileHandle,null));
         long limit=stream.Length;
-        byte[] byteBuf=new byte[ReadChunkBytes];
-        int firstCount=ReadStreamChunk(stream,byteBuf,(int)Math.Min(byteBuf.Length,limit),cancellation);
+        byte[] byteBuf=new byte[(int)Math.Min(limit,ReadChunkBytes)];
+        int firstCount=ReadStreamChunk(stream,byteBuf,byteBuf.Length,cancellation);
         int offset=0,detected=0;
         if(codePage!=1200&&firstCount>=4&&byteBuf[0]==0xFF&&byteBuf[1]==0xFE&&byteBuf[2]==0&&byteBuf[3]==0){offset=4;detected=12000;}
         else if(firstCount>=4&&byteBuf[0]==0&&byteBuf[1]==0&&byteBuf[2]==0xFE&&byteBuf[3]==0xFF){offset=4;detected=12001;}
@@ -220,37 +303,24 @@ static string ReadTextStreamVersion(string name,int? codePage,bool needMixedByte
             case 12001:encoding=new UTF32Encoding(true,bom,true);break;
             default:encoding=Encoding.GetEncoding(selectedPage,EncoderFallback.ExceptionFallback,DecoderFallback.ExceptionFallback);break;
         }
-        string text=null;
-        version=null;
-        int crlf=0,lf=0,cr=0;
-        bool retryAuto=false;
-        try{
-            text=DecodeStreamText(stream,byteBuf,firstCount,offset,limit,encoding,out version,out crlf,out lf,out cr,cancellation);
-            if(inferredLegacy.HasValue&&!String.Equals(version,expectedFingerprint,StringComparison.Ordinal))retryAuto=true;
-        }catch(DecoderFallbackException){
-            if(bom||codePage.HasValue)throw;
-            retryAuto=true;
-        }
-        if(retryAuto){
-            if(inferredLegacy.HasValue){
-                encoding=new UTF8Encoding(false,true);
-                stream.Position=0;
-                firstCount=ReadStreamChunk(stream,byteBuf,(int)Math.Min(byteBuf.Length,limit),cancellation);
-                try{
-                    text=DecodeStreamText(stream,byteBuf,firstCount,0,limit,encoding,out version,out crlf,out lf,out cr,cancellation);
-                }catch(DecoderFallbackException){
-                    encoding=StrictEncoding(3);
-                    stream.Position=0;
-                    firstCount=ReadStreamChunk(stream,byteBuf,(int)Math.Min(byteBuf.Length,limit),cancellation);
-                    text=DecodeStreamText(stream,byteBuf,firstCount,0,limit,encoding,out version,out crlf,out lf,out cr,cancellation);
-                }
-            }else{
-                encoding=StrictEncoding(3);
-                stream.Position=0;
-                firstCount=ReadStreamChunk(stream,byteBuf,(int)Math.Min(byteBuf.Length,limit),cancellation);
-                text=DecodeStreamText(stream,byteBuf,firstCount,0,limit,encoding,out version,out crlf,out lf,out cr,cancellation);
+        string text;
+        int crlf,lf,cr;
+        bool automatic=!bom&&!codePage.HasValue;
+        for(;;){
+            try{
+                text=DecodeStreamText(stream,byteBuf,firstCount,offset,limit,encoding,inferredLegacy.HasValue?expectedFingerprint:null,out version,out crlf,out lf,out cr,cancellation);
+                if(text!=null)break;
+            }catch(DecoderFallbackException){
+                if(!automatic)throw;
             }
+            cancellation.ThrowIfCancellationRequested();
+            automatic=inferredLegacy.HasValue;
+            encoding=automatic?(Encoding)new UTF8Encoding(false,true):StrictEncoding(3);
+            inferredLegacy=null;
+            stream.Position=0;
+            firstCount=ReadStreamChunk(stream,byteBuf,byteBuf.Length,cancellation);
         }
+        cancellation.ThrowIfCancellationRequested();
         newline=ChooseNewline(crlf,lf,cr);
         alreadyNormalized=newline=="\r"||(newline=="\r\n"?(lf==0&&cr==0):(crlf==0&&cr==0));
         bytes=null;
@@ -261,6 +331,7 @@ static string ReadTextStreamVersion(string name,int? codePage,bool needMixedByte
                 bytes=new byte[(int)len];
                 if(ReadStreamChunk(stream,bytes,bytes.Length,cancellation)!=bytes.Length||!String.Equals(FileVersion.Of(bytes),version,StringComparison.Ordinal))
                     throw new IOException(new System.ComponentModel.Win32Exception(1237).Message);
+                cancellation.ThrowIfCancellationRequested();
             }
         }
         return text;
@@ -277,59 +348,125 @@ static int ReadStreamChunk(FileStream stream,byte[] buffer,int count,Cancellatio
     cancellation.ThrowIfCancellationRequested();
     return total;
 }
-static string DecodeStreamText(FileStream stream,byte[] byteBuf,int firstCount,int firstOffset,long limit,Encoding encoding,out string version,out int crlf,out int lf,out int cr,CancellationToken cancellation){
+sealed class DecodedBuffer {
+    string value;
+    int written;
+    internal DecodedBuffer(int length){value=new string('\0',length);}
+    internal void Append(char[] chars,int count){
+        if(count>value.Length-written)throw new IOException(new System.ComponentModel.Win32Exception(1237).Message);
+        var pin=GCHandle.Alloc(value,GCHandleType.Pinned);
+        try{Marshal.Copy(chars,0,IntPtr.Add(pin.AddrOfPinnedObject(),checked(written*sizeof(char))),count);}
+        finally{pin.Free();}
+        written+=count;
+    }
+    internal string Finish(){
+        string result=value;value=null;
+        return written==result.Length?result:result.Substring(0,written);
+    }
+}
+sealed class DecodePages {
+    const int PageChars=2*ReadChunkBytes;
+    static DecodePages spare;
+    readonly char[][] blocks=new char[MaxBufferedChars/PageChars][];
+    readonly int[] used=new int[MaxBufferedChars/PageChars];
+    int page,length;
+    internal static DecodePages Rent(){return Interlocked.Exchange(ref spare,null)??new DecodePages();}
+    internal void Decode(Decoder decoder,byte[] bytes,int start,int end,bool last,ref int crlf,ref int lf,ref int cr,ref bool pendingCr){
+        bool complete;
+        do{
+            if(used[page]>=PageChars)page++;
+            int at=used[page],read,decoded;
+            char[] block=blocks[page]??(blocks[page]=new char[PageChars+1]);
+            decoder.Convert(bytes,start,end-start,block,at,block.Length-at,last,out read,out decoded,out complete);
+            start+=read;
+            if(decoded==0)continue;
+            CountStreamNewlines(block,at,at+decoded,ref crlf,ref lf,ref cr,ref pendingCr);
+            used[page]+=decoded;
+            length+=decoded;
+        }while(!complete);
+    }
+    internal string Finish(CancellationToken cancellation){
+        if(length==0)return "";
+        if(page==0)return new string(blocks[0],0,length);
+        var result=new DecodedBuffer(length);
+        for(int i=0;i<=page;i++){
+            cancellation.ThrowIfCancellationRequested();
+            result.Append(blocks[i],used[i]);
+        }
+        return result.Finish();
+    }
+    internal void Release(){
+        for(int i=0;i<=page;i++){
+            if(blocks[i]!=null)Array.Clear(blocks[i],0,blocks[i].Length);
+            used[i]=0;
+        }
+        page=length=0;
+        Interlocked.CompareExchange(ref spare,this,null);
+    }
+}
+static string DecodeStreamText(FileStream stream,byte[] byteBuf,int firstCount,int firstOffset,long limit,Encoding encoding,string requiredVersion,out string version,out int crlf,out int lf,out int cr,CancellationToken cancellation){
     Decoder decoder=encoding.GetDecoder();
-    char[] charBuf=new char[encoding.GetMaxCharCount(byteBuf.Length)];
-    byte[] emptyBytes=new byte[0];
-    var builder=new StringBuilder();
+    bool single=firstCount==limit;
+    bool wide=!single&&(encoding.CodePage==1200||encoding.CodePage==1201)&&limit<=Int32.MaxValue;
+    bool paged=!single&&!wide&&limit<=MaxBufferedChars&&encoding.GetMaxCharCount((int)limit)<=MaxBufferedChars;
+    var result=wide?new DecodedBuffer((int)((limit-firstOffset)/sizeof(char))):null;
+    var builder=single||wide||paged?null:new StringBuilder();
+    char[] charBuf=paged?null:new char[encoding.GetMaxCharCount(byteBuf.Length)];
+    var pages=paged?DecodePages.Rent():null;
+    int used=0;
     crlf=0;lf=0;cr=0;
     bool pendingCr=false;
-    using(var hash=System.Security.Cryptography.SHA256.Create()){
-        int chunkCount=firstCount;
-        int byteStart=firstOffset;
-        bool first=true;
-        for(;;){
-            cancellation.ThrowIfCancellationRequested();
-            if(!first){
-                byteStart=0;
-                int count=(int)Math.Min(byteBuf.Length,limit-stream.Position);
-                chunkCount=count>0?stream.Read(byteBuf,0,count):0;
-            }
-            first=false;
-            if(chunkCount<=0)break;
-            hash.TransformBlock(byteBuf,0,chunkCount,null,0);
-            int payloadCount=chunkCount-byteStart;
-            if(payloadCount>0){
-                int decoded=decoder.GetChars(byteBuf,byteStart,payloadCount,charBuf,0,false);
-                if(decoded>0){
-                    CountStreamNewlines(charBuf,decoded,ref crlf,ref lf,ref cr,ref pendingCr);
-                    builder.Append(charBuf,0,decoded);
+    try{
+        using(var hash=FileVersion.CreateHash()){
+            int chunkCount=firstCount,byteStart=firstOffset;
+            long remaining=limit;
+            for(;;){
+                cancellation.ThrowIfCancellationRequested();
+                if(chunkCount>0)hash.TransformBlock(byteBuf,0,chunkCount,null,0);
+                remaining-=chunkCount;
+                bool last=chunkCount==0||remaining==0;
+                if(paged)pages.Decode(decoder,byteBuf,byteStart,chunkCount,last,ref crlf,ref lf,ref cr,ref pendingCr);
+                else{
+                    used=decoder.GetChars(byteBuf,byteStart,chunkCount-byteStart,charBuf,0,last);
+                    if(used>0){
+                        CountStreamNewlines(charBuf,0,used,ref crlf,ref lf,ref cr,ref pendingCr);
+                        if(wide)result.Append(charBuf,used);
+                        else if(!single)builder.Append(charBuf,0,used);
+                    }
                 }
+                if(last)break;
+                cancellation.ThrowIfCancellationRequested();
+                byteStart=0;
+                chunkCount=stream.Read(byteBuf,0,(int)Math.Min(byteBuf.Length,remaining));
             }
+            if(pendingCr)cr++;
+            hash.TransformFinalBlock(byteBuf,0,0);
+            version=Convert.ToBase64String(hash.Hash);
         }
-        int tail=decoder.GetChars(emptyBytes,0,0,charBuf,0,true);
-        if(tail>0){
-            CountStreamNewlines(charBuf,tail,ref crlf,ref lf,ref cr,ref pendingCr);
-            builder.Append(charBuf,0,tail);
-        }
-        if(pendingCr)cr++;
-        hash.TransformFinalBlock(emptyBytes,0,0);
-        version=Convert.ToBase64String(hash.Hash);
+        cancellation.ThrowIfCancellationRequested();
+        if(requiredVersion!=null&&!String.Equals(version,requiredVersion,StringComparison.Ordinal))return null;
+        if(single)return new string(charBuf,0,used);
+        if(wide)return result.Finish();
+        return paged?pages.Finish(cancellation):builder.ToString();
+    }finally{
+        if(pages!=null)pages.Release();
     }
-    return builder.ToString();
 }
-static void CountStreamNewlines(char[] chars,int count,ref int crlf,ref int lf,ref int cr,ref bool pendingCr){
-    int i=0;
+static void CountStreamNewlines(char[] chars,int i,int end,ref int crlf,ref int lf,ref int cr,ref bool pendingCr){
     if(pendingCr){
         pendingCr=false;
-        if(chars[0]=='\n'){crlf++;i=1;}
+        if(chars[i]=='\n'){crlf++;i++;}
         else cr++;
     }
-    for(;i<count;i++){
-        string found=NewlineConverter.DelimiterAt(chars[i],i+1<count?chars[i+1]:'\0');
-        if(found=="\r\n"){crlf++;i++;}
-        else if(found=="\n")lf++;
-        else if(found=="\r"){if(i+1==count)pendingCr=true;else cr++;}
+    for(;i<end;i++){
+        char c=chars[i];
+        if(c>'\r')continue;
+        if(c=='\n')lf++;
+        else if(c=='\r'){
+            if(i+1==end)pendingCr=true;
+            else if(chars[i+1]=='\n'){crlf++;i++;}
+            else cr++;
+        }
     }
 }
 bool saveInProgress;

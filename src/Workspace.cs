@@ -11,7 +11,7 @@ namespace MDNote {
 public partial class MainWindow {
     internal sealed class DocumentTab {internal DocumentHistory History=new DocumentHistory();internal string RecoveryId=RecoveryStore.NewDraftId(),RecoveryName,RecoveryOriginalPath;internal object RecoveryVersion,RecoveryCommittedVersion;internal bool Recovered;internal string Path="",Text="",Saved="",Fingerprint,FingerprintPath;internal SavedBaseline SavedBaseline;internal bool TextElided;internal bool? TextMode;internal bool Editing,Preview=false;internal Encoding Encoding=new UTF8Encoding(false,true);internal string Newline="\n";internal TabItem Item;internal SourceEditor Source;internal byte[] OriginalBytes;internal EventHandler SourceLayout;internal string ViewSignature;internal SearchHighlight SourceHighlight;internal OutlineState OutlineState;
         internal NavigationHistory NavHistory=new NavigationHistory();
-        internal bool Dirty,PositionPending;internal string Caption;
+        internal bool Dirty,PositionPending,NeedsCaretReveal;internal string Caption;
         internal WeakReference ViewBaselineVersion;internal int ViewBaselineCaret;internal double ViewBaselineTop,ViewBaselineLeft;
         internal string CaptionTip;
         internal DiskStamp Stamp;
@@ -399,6 +399,7 @@ public partial class MainWindow {
         /* AvalonEdit cancels active IME composition when detaching the editor causes focus loss. */
         CommitCompositionBeforeViewChange();
         if(state==activeDocument)return;
+        ViewHold.End(source);
         if(fileOpenCompositionSurfaceChanging!=null)fileOpenCompositionSurfaceChanging();
         CancelOutlineDrag();
         CancelLiveLinkSearch();
@@ -429,6 +430,7 @@ public partial class MainWindow {
         if(readingImmersion)SyncImmersionForTabSwitch();
         if(source!=null)state.NavHistory.BindDocument(source.Document);
         SyncNavigationCaret();
+        if(activeDocument!=null&&activeDocument.NeedsCaretReveal){HoldRestoredCaretRow();MarkFilePositionBaseline(activeDocument);}
     }
     bool focusSourceOnActivation;
     /* WPF restores focus to the editor that the tab switch detached, so the first key would reach nothing. */
@@ -460,6 +462,7 @@ public partial class MainWindow {
         bool isActive=state==null||Object.ReferenceEquals(state,activeDocument);
         var oldSource=state==null?source:(state.Source??(isActive?source:null));
         var oldDocument=oldSource==null?null:oldSource.Document;
+        int releasedChars=oldDocument==null?0:oldDocument.TextLength;
         bool releasesActiveSurface=isActive||Object.ReferenceEquals(oldSource,source);
         if(releasesActiveSurface){
             if(fileOpenCompositionSurfaceChanging!=null)fileOpenCompositionSurfaceChanging();
@@ -479,6 +482,7 @@ public partial class MainWindow {
             if(longLine!=null){if(Object.ReferenceEquals(longLines,longLine))longLines=null;longLine.Dispose();}
             var focusSurface=FocusSurface.Of(oldSource);
             if(focusSurface!=null)focusSurface.Release();
+            ViewHold.End(oldSource);
             oldSource.TextArea.Caret.Hide();
             oldSource.ClearDragSource();
             ForgetTableKeySource(oldSource);
@@ -530,11 +534,12 @@ public partial class MainWindow {
         }
         if(state!=null){
             state.Source=null;state.SourceLayout=null;state.SourceHighlight=null;state.ViewSignature=null;
-            if(!transferring){state.NavHistory.BindDocument(null);stagedUndoImages.Remove(state);state.Text=state.Saved="";state.SavedBaseline=null;state.TextElided=false;state.History=new DocumentHistory();state.OriginalBytes=null;state.RecoveryVersion=null;state.RecoveryCommittedVersion=null;}
+            if(!transferring){state.NavHistory.BindDocument(null);stagedUndoImages.Remove(state);state.Text=state.Saved="";state.SavedBaseline=null;state.TextElided=false;state.History=new DocumentHistory();state.OriginalBytes=null;state.RecoveryVersion=null;state.RecoveryCommittedVersion=null;LargeHeapTrim.Released(releasedChars);}
         }else if(fileOpenClosed&&documents.Count==0){
             System.Windows.Input.FocusManager.SetFocusedElement(this,null);
             if(oldSource!=null&&area!=null&&area.Children.Contains(oldSource))area.Children.Remove(oldSource);
             source=null;releasedSource=null;insetSurface=null;insetDocument=null;
+            LargeHeapTrim.Released(releasedChars);
         }
         if(releasesActiveSurface)DropSearchCache(true);
     }

@@ -13,12 +13,17 @@ internal static class LineSortCommands {
     internal sealed class LinePlan {
         internal CommandResult Command;
         internal MarkdownLivePreview.LineOrderRefusal Refusal;
-        internal int Last, Removed;
-        internal DocumentHistory.ChapterMoveDescriptor Remap() { return DocumentHistory.ChapterMoveDescriptor.Insert(Last - Removed + 1, -Removed); }
+        internal int First, Last, Removed;
+        internal int[] Sources;
+        internal DocumentHistory.ChapterMoveDescriptor Remap() {
+            var move = DocumentHistory.ChapterMoveDescriptor.Insert(Last - Removed + 1, -Removed);
+            LineMarks.KeepOrder(move, First, Last - First + 1, Sources);
+            return move;
+        }
     }
 
     internal static LinePlan Prepare(TextDocument document, int first, int last, LineSortMode mode, bool markdown) {
-        var plan = new LinePlan { Last = last };
+        var plan = new LinePlan { First = first, Last = last };
         int count = last - first + 1;
         var texts = new string[count];
         var breaks = new string[count];
@@ -78,7 +83,7 @@ internal static class LineSortCommands {
             if (rowBreaks[i] == "\r" && rows[i + 1].Length == 0 && rowBreaks[i + 1] == "\n") rowBreaks[i] = "\r\n";
 
         if (mode != LineSortMode.Unique) rows = numbered;
-        int[] sources = origin.ToArray();
+        int[] sources = plan.Sources = origin.ToArray();
         if (markdown) {
             plan.Refusal = MarkdownLivePreview.CheckLineOrder(document, first, last, rows, sources, texts);
             if (plan.Refusal != MarkdownLivePreview.LineOrderRefusal.None) return plan;
@@ -284,8 +289,7 @@ public partial class MainWindow {
                 return;
             }
             var kept = plan.Remap();
-            if (!(markdown ? ApplyLineRemap(document, kept, delegate { return ApplyCommandResultCore(plan.Command, start, length, chapterMove: kept); })
-                : ApplyCommandResult(plan.Command, start, length))) return;
+            if (!ApplyLineRemap(document, kept, delegate { return ApplyCommandResultCore(plan.Command, start, length, chapterMove: kept); })) return;
             source.Focus();
             ShowStatusNotice(mode == LineSortMode.Unique ? String.Format(T("중복된 줄 {0:N0}개를 지웠습니다."), plan.Removed) : T("줄을 정렬했습니다."));
         } catch (Exception ex) { ReportCommandFailure(ex); }

@@ -22,6 +22,7 @@
 - 설치 버전: `MDNote-Setup-<버전>.exe`
 - 포터블 버전: `MDNote-<버전>-portable.zip`
 - 포터블 USB 버전: `MDNote-<버전>-portable-usb.zip` (설정을 실행폴더에 저장합니다)
+- **winget**: 설치는 `winget install LahaiRoi.MDNote`, 업데이트는 `winget upgrade LahaiRoi.MDNote`
 - Windows 10/11 64비트. 서명이 없어 경고가 뜨면 **추가 정보 → 실행**
 
 ## 주요 기능

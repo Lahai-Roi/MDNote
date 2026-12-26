@@ -644,6 +644,9 @@ internal static class LivePreviewProbe {
             FrontMatterDetailsCase(ref all, report, editor, session);
             HiddenFenceWholeLineCutCase(ref all, report, editor, session, settings);
             ReferenceAfterFoldCases(ref all, report, editor, session, settings);
+            ReferenceUncollapsedUnderFenceCase(ref all, report, editor, session, settings);
+            FoldHostTailClickAndDragCase(ref all, report);
+            HeadingFoldBoundaryEditCase(ref all, report, editor, session, settings);
             RenderedBlockReplacesInnerFold(ref all, report, editor, session);
             LooseListTableOwnerCase(ref all, report, editor, session);
             SingleRowTableRectangleCase(ref all, report, editor, session, settings);
@@ -1188,6 +1191,122 @@ internal static class LivePreviewProbe {
         } finally {
             session.HostCutCopy = oldWriter;
             editor.Options.CutCopyWholeLine = oldWholeLine;
+            settings.HideMarkers = oldHide; session.Update(settings);
+        }
+    }
+
+    static void ReferenceUncollapsedUnderFenceCase(ref bool all, StringBuilder report, SourceEditor editor,
+        MarkdownLivePreview.Session session, MarkdownLivePreview.Settings settings) {
+        bool oldHide = settings.HideMarkers;
+        settings.HideMarkers = true; session.Update(settings);
+        try {
+            editor.Text = "intro\npara\n[ref]: https://example.invalid/a\n[ref2]: https://example.invalid/b\n\nafter\n";
+            editor.Select(editor.Document.GetLineByNumber(6).Offset, 0);
+            Pump(editor);
+            var doc = editor.Document;
+            bool foldedBefore = session.ReferenceBelow(doc.GetLineByNumber(2)) != null;
+            doc.Insert(0, "```\n");
+            Pump(editor);
+            bool unfolded = session.ReferenceBelow(doc.GetLineByNumber(3)) == null &&
+                !session.Info(doc.GetLineByNumber(4)).RefDefinition && OwnVisualLine(editor.TextArea.TextView, 4);
+            Check(ref all, report, "F14 fence above hidden reference definition releases stale collapse",
+                foldedBefore && unfolded, "foldedBefore=" + foldedBefore + " unfolded=" + unfolded);
+        } finally {
+            settings.HideMarkers = oldHide; session.Update(settings);
+        }
+    }
+
+    static void FoldHostTailClickAndDragCase(ref bool all, StringBuilder report) {
+        var box = new System.Windows.Controls.TextBox { Text = "find" };
+        var editor = new SourceEditor { FontFamily = new FontFamily("Malgun Gothic"), FontSize = 16, WordWrap = true };
+        var settings = new MarkdownLivePreview.Settings { FontSize = 16, Family = "Malgun Gothic", LinePercent = 150, WordWrap = true, HideMarkers = true };
+        var session = MarkdownLivePreview.Attach(editor, settings);
+        var panel = new System.Windows.Controls.Grid();
+        panel.Children.Add(box);
+        panel.Children.Add(editor);
+        var win = new Window { Left = -20000, Top = 0, Width = 700, Height = 500, ShowInTaskbar = false, ShowActivated = false, WindowStyle = WindowStyle.None, Content = panel };
+        try {
+            editor.Text = "# Folded heading\nbody one\nbody two\n\n# after\n";
+            win.Show();
+            Pump(editor);
+            var doc = editor.Document;
+            var host = doc.GetLineByNumber(1);
+            editor.Select(doc.GetLineByNumber(5).Offset, 0);
+            HeadingFold.SetCollapsed(doc, host, true);
+            session.RefreshHeadingPreferences();
+            Pump(editor);
+            var view = editor.TextArea.TextView;
+            VisualLine visual = view.GetVisualLine(1);
+            var folded = session.HeadingFoldBelow(host);
+            if (visual == null || folded == null) {
+                Check(ref all, report, "F12 fold host tail click focuses editor and clamps drag", false, "folded=" + (folded != null));
+                return;
+            }
+            System.Windows.Input.FocusManager.SetFocusedElement(win, box);
+            double midY = visual.VisualTop + visual.Height * 0.5 - view.VerticalOffset;
+            double tailX = visual.TextLines[0].WidthIncludingTrailingWhitespace + 40 - view.HorizontalOffset;
+            Point tailViewPoint = new Point(tailX, midY);
+            MethodInfo place = typeof(MarkdownLivePreview.Session).GetMethod("PlaceFoldHostTailCaret", BindingFlags.Instance | BindingFlags.NonPublic);
+            MethodInfo clamp = typeof(MarkdownLivePreview.Session).GetMethod("ClampFoldHostTailOffset", BindingFlags.Instance | BindingFlags.NonPublic);
+            bool handled = (bool)place.Invoke(session, new object[] { tailViewPoint, false });
+            bool focused = System.Windows.Input.FocusManager.GetFocusedElement(win) == editor.TextArea;
+            Pump(editor);
+            int clampedTail = (int)clamp.Invoke(session, new object[] { tailViewPoint + view.ScrollOffset, doc.GetLineByNumber(3).EndOffset });
+            int normalText = (int)clamp.Invoke(session, new object[] { new Point(10, visual.VisualTop + visual.Height * 0.5), host.Offset + 2 });
+            Check(ref all, report, "F12 fold host tail click focuses editor and clamps drag",
+                handled && editor.CaretOffset == host.EndOffset && focused && clampedTail == host.EndOffset && normalText == host.Offset + 2,
+                "handled=" + handled + " caret=" + editor.CaretOffset + "/" + host.EndOffset + " focused=" + focused + " clamped=" + clampedTail + " normal=" + normalText);
+        } finally {
+            try { session.Dispose(); } catch (Exception) { }
+            try { win.Close(); } catch (Exception) { }
+        }
+    }
+
+    static void HeadingFoldBoundaryEditCase(ref bool all, StringBuilder report, SourceEditor editor,
+        MarkdownLivePreview.Session session, MarkdownLivePreview.Settings settings) {
+        bool oldHide = settings.HideMarkers;
+        settings.HideMarkers = true; session.Update(settings);
+        try {
+            editor.Text = "# H1\nbody 1\nbody 2\n# H2\nnext text\n# H3\ntail\n";
+            editor.Select(editor.Document.GetLineByNumber(6).Offset, 0);
+            Pump(editor);
+            var doc = editor.Document;
+            var h1 = doc.GetLineByNumber(1);
+            HeadingFold.SetCollapsed(doc, h1, true);
+            session.RefreshHeadingPreferences();
+            Pump(editor);
+            var fold1 = session.HeadingFoldBelow(h1);
+            if (fold1 == null) {
+                Check(ref all, report, "F22 typing below folded heading keeps unrelated fold intact", false, "setup fold missing");
+                return;
+            }
+            doc.Insert(doc.GetLineByNumber(4).EndOffset, "x");
+            bool keptOnHeading = ReferenceEquals(fold1, session.HeadingFoldBelow(h1)) && fold1.IsCollapsed;
+            doc.Insert(doc.GetLineByNumber(5).EndOffset, "y");
+            bool keptOnNext = ReferenceEquals(fold1, session.HeadingFoldBelow(h1)) && fold1.IsCollapsed;
+            Pump(editor);
+            doc.Remove(doc.GetLineByNumber(4).Offset, 2);
+            Pump(editor);
+            var expanded = session.HeadingFoldBelow(h1);
+            bool grewWhenHeadingLost = expanded != null && expanded.End.LineNumber >= 4;
+
+            editor.Text = "## H1\nbody\n## H2\nnext\n## H3\ntail\n";
+            editor.Select(editor.Document.GetLineByNumber(5).Offset, 0);
+            Pump(editor);
+            var subH1 = doc.GetLineByNumber(1);
+            HeadingFold.SetCollapsed(doc, subH1, true);
+            session.RefreshHeadingPreferences();
+            Pump(editor);
+            var subFold = session.HeadingFoldBelow(subH1);
+            doc.Insert(doc.GetLineByNumber(3).Offset, "#");
+            Pump(editor);
+            var subExpanded = session.HeadingFoldBelow(subH1);
+            bool grewOnLevelChange = subFold != null && subExpanded != null && subExpanded.End.LineNumber >= 4;
+
+            Check(ref all, report, "F22 typing below folded heading keeps unrelated fold intact and updates on boundary change",
+                keptOnHeading && keptOnNext && grewWhenHeadingLost && grewOnLevelChange,
+                "heading=" + keptOnHeading + " next=" + keptOnNext + " lost=" + grewWhenHeadingLost + " level=" + grewOnLevelChange);
+        } finally {
             settings.HideMarkers = oldHide; session.Update(settings);
         }
     }
@@ -4476,6 +4595,147 @@ internal static class NoRevealProbe {
         } catch (Exception ex) { a3Error = ex.GetType().Name + ": " + ex.Message; }
         Check(ref all, report, "A3 a disposed session releases its attach count", a3Error == null && attached && released,
             "attached=" + attached + " released=" + released + " error=" + a3Error);
+
+        Wave293Cases(ref all, report, dir);
+    }
+
+    static void Wave293Cases(ref bool all, StringBuilder report, string dir) {
+        const BindingFlags Members = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+        // N31: keyboard delete during active table drag rebases anchor without crashing.
+        {
+            var e = new SourceEditor { FontFamily = new FontFamily("Malgun Gothic"), FontSize = 16, WordWrap = false, Background = Brushes.White, Foreground = Brushes.Black };
+            e.Text = "| a | b |\n| --- | --- |\n| c | d |\n";
+            var s = new MarkdownLivePreview.Settings { FontSize = 16, Family = "Malgun Gothic", LinePercent = 150, Dark = false, WordWrap = false, BaseDirectory = dir, HideMarkers = true };
+            var sess = MarkdownLivePreview.Attach(e, s);
+            var w = new Window { Left = -20000, Top = 0, Width = 800, Height = 600, ShowInTaskbar = false, ShowActivated = false, WindowStyle = WindowStyle.None, Content = e };
+            string err = null;
+            bool active = false;
+            try {
+                w.Show(); Pump(e);
+                sess.BeginTableDrag(e.Document.TextLength - 2);
+                e.Document.Remove(0, 6);
+                Pump(e);
+                active = sess.TableDragActive;
+                sess.EndTableDrag();
+            } catch (Exception ex) { err = ex.GetType().Name + ": " + ex.Message; }
+            try { sess.Dispose(); } catch (Exception) { }
+            try { w.Close(); } catch (Exception) { }
+            Check(ref all, report, "N31 table drag anchor rebases on edit without crashing", err == null && active, "active=" + active + " err=" + err);
+        }
+        // N43: hovering right margin of unwrapped code block keeps copy hover active.
+        {
+            var e = new SourceEditor { FontFamily = new FontFamily("Malgun Gothic"), FontSize = 16, WordWrap = false, Background = Brushes.White, Foreground = Brushes.Black };
+            e.Text = "```txt\nhi\n```\n";
+            var s = new MarkdownLivePreview.Settings { FontSize = 16, Family = "Malgun Gothic", LinePercent = 150, Dark = false, WordWrap = false, BaseDirectory = dir, HideMarkers = true };
+            var sess = MarkdownLivePreview.Attach(e, s);
+            var w = new Window { Left = -20000, Top = 0, Width = 800, Height = 600, ShowInTaskbar = false, ShowActivated = false, WindowStyle = WindowStyle.None, Content = e };
+            string err = null;
+            int opener = -1;
+            try {
+                w.Show(); Pump(e);
+                e.TextArea.TextView.EnsureVisualLines();
+                VisualLine line2 = e.TextArea.TextView.GetVisualLine(2);
+                MethodInfo refresh = typeof(MarkdownLivePreview.Session).GetMethod("RefreshHoverAt", Members);
+                if (line2 != null && refresh != null) {
+                    Point rightMargin = new Point(Math.Max(300, e.TextArea.TextView.ActualWidth - 40), line2.VisualTop - e.TextArea.TextView.VerticalOffset + line2.Height / 2);
+                    refresh.Invoke(sess, new object[] { rightMargin, false, false });
+                    opener = sess.CodeCopyOpener;
+                }
+            } catch (Exception ex) { err = ex.GetType().Name + ": " + ex.Message; }
+            try { sess.Dispose(); } catch (Exception) { }
+            try { w.Close(); } catch (Exception) { }
+            Check(ref all, report, "N43 hover over right margin of unwrapped code block keeps copy hover", err == null && opener == 1, "opener=" + opener + " err=" + err);
+        }
+        // N28/N34/N36/N67: hidden-row caret targets and tri-state mark navigation.
+        {
+            var e = new SourceEditor { FontFamily = new FontFamily("Malgun Gothic"), FontSize = 16, WordWrap = true, Background = Brushes.White, Foreground = Brushes.Black };
+            e.Text = "---\ntitle: x\n---";
+            var s = new MarkdownLivePreview.Settings { FontSize = 16, Family = "Malgun Gothic", LinePercent = 150, Dark = false, WordWrap = true, BaseDirectory = dir, HideMarkers = true };
+            var sess = MarkdownLivePreview.Attach(e, s);
+            var w = new Window { Left = -20000, Top = 0, Width = 800, Height = 600, ShowInTaskbar = false, ShowActivated = false, WindowStyle = WindowStyle.None, Content = e };
+            string err = null;
+            bool okFmEof = false, okFenceAfterFm = false, okSetext = false, okDetails = false;
+            try {
+                w.Show(); Pump(e);
+                int t;
+                int st = sess.TryHiddenMarkCaretTargetState(e.Document.GetLineByNumber(3), out t, true);
+                okFmEof = st == 1 && t == e.Document.GetLineByNumber(2).EndOffset;
+
+                e.Text = "---\ntitle: x\n---\n```txt\ncode\n```\n";
+                Pump(e);
+                st = sess.TryHiddenMarkCaretTargetState(e.Document.GetLineByNumber(3), out t, true);
+                okFenceAfterFm = st == 1 && t == e.Document.GetLineByNumber(5).Offset;
+
+                e.Text = "Title\n===\nbody\n";
+                Pump(e);
+                MethodInfo clamp = typeof(MarkdownLivePreview.Session).GetMethod("ClampCommitOffset", Members);
+                int clamped = clamp == null ? -1 : (int)clamp.Invoke(sess, new object[] { e.Document.GetLineByNumber(2).Offset });
+                okSetext = clamped >= e.Document.GetLineByNumber(3).Offset || clamped == e.Document.GetLineByNumber(1).EndOffset;
+
+                e.Text = "```txt\ncode\n```\n<details>\n<summary>s</summary>\nhidden\n</details>\nafter\n";
+                Pump(e);
+                st = sess.TryHiddenMarkCaretTargetState(e.Document.GetLineByNumber(3), out t, true);
+                okDetails = st == 1 && e.Document.GetLineByOffset(t).LineNumber != 6;
+            } catch (Exception ex) { err = ex.GetType().Name + ": " + ex.Message; }
+            try { sess.Dispose(); } catch (Exception) { }
+            try { w.Close(); } catch (Exception) { }
+            Check(ref all, report, "N28/N34/N36/N67 hidden-row caret targets skip fences/front-matter/setext/details",
+                err == null && okFmEof && okFenceAfterFm && okSetext && okDetails,
+                "fmEof=" + okFmEof + " fenceAfterFm=" + okFenceAfterFm + " setext=" + okSetext + " details=" + okDetails + " err=" + err);
+        }
+        // N44: fence inside expanded HTML table is not treated as markdown code fence.
+        {
+            var e = new SourceEditor { FontFamily = new FontFamily("Malgun Gothic"), FontSize = 16, WordWrap = true, Background = Brushes.White, Foreground = Brushes.Black };
+            e.Text = "<table>\n<tr><td>\n```txt\ncode\n```\n</td></tr>\n</table>\n";
+            var s = new MarkdownLivePreview.Settings { FontSize = 16, Family = "Malgun Gothic", LinePercent = 150, Dark = false, WordWrap = true, BaseDirectory = dir, HideMarkers = true };
+            var sess = MarkdownLivePreview.Attach(e, s);
+            var w = new Window { Left = -20000, Top = 0, Width = 800, Height = 600, ShowInTaskbar = false, ShowActivated = false, WindowStyle = WindowStyle.None, Content = e };
+            string err = null;
+            bool ok = false;
+            try {
+                w.Show(); Pump(e);
+                MarkdownLivePreview.LineInfo line3 = sess.Info(e.Document.GetLineByNumber(3));
+                ok = line3 != null && !line3.FenceLine && !line3.Code;
+            } catch (Exception ex) { err = ex.GetType().Name + ": " + ex.Message; }
+            try { sess.Dispose(); } catch (Exception) { }
+            try { w.Close(); } catch (Exception) { }
+            Check(ref all, report, "N44 fence inside HTML table is not parsed as code fence", err == null && ok, "ok=" + ok + " err=" + err);
+        }
+        // N47/N48: InsertPartialClose keeps non-code armed markers outside code and escapes trailing backslash.
+        {
+            var e = new SourceEditor { FontFamily = new FontFamily("Malgun Gothic"), FontSize = 16, WordWrap = true, Background = Brushes.White, Foreground = Brushes.Black };
+            var s = new MarkdownLivePreview.Settings { FontSize = 16, Family = "Malgun Gothic", LinePercent = 150, Dark = false, WordWrap = true, BaseDirectory = dir, HideMarkers = true };
+            var sess = MarkdownLivePreview.Attach(e, s);
+            var w = new Window { Left = -20000, Top = 0, Width = 800, Height = 600, ShowInTaskbar = false, ShowActivated = false, WindowStyle = WindowStyle.None, Content = e };
+            string err = null;
+            string afterCode = null, afterEsc = null;
+            try {
+                w.Show();
+                MethodInfo insertPartial = typeof(MarkdownLivePreview.Session).GetMethod("InsertPartialClose", Members);
+                if (insertPartial != null) {
+                    e.Text = "`abc`"; Pump(e);
+                    DocumentLine l1 = e.Document.GetLineByNumber(1);
+                    var i1 = sess.Info(l1);
+                    var sp1 = MarkdownInlineSpans.Build(MarkdownLivePreview.ParseInlineText(i1.Text, false, true), i1.Text);
+                    object[] args1 = new object[] { l1, i1, sp1, 4, "`", "**", "x", "**", "`", "", 0, false };
+                    insertPartial.Invoke(sess, args1);
+                    afterCode = e.Document.Text;
+
+                    e.Text = "**ab** "; Pump(e);
+                    DocumentLine l2 = e.Document.GetLineByNumber(1);
+                    var i2 = sess.Info(l2);
+                    var sp2 = MarkdownInlineSpans.Build(MarkdownLivePreview.ParseInlineText(i2.Text, false, true), i2.Text);
+                    object[] args2 = new object[] { l2, i2, sp2, 7, "**", "", "\\", "", "**", "", 0, false };
+                    insertPartial.Invoke(sess, args2);
+                    afterEsc = e.Document.Text;
+                }
+            } catch (Exception ex) { err = ex.GetType().Name + ": " + ex.Message; }
+            try { sess.Dispose(); } catch (Exception) { }
+            try { w.Close(); } catch (Exception) { }
+            Check(ref all, report, "N47/N48 InsertPartialClose avoids code nesting and escapes trailing backslash",
+                err == null && afterCode == "`abc`**x**" && afterEsc != null && afterEsc.Contains("\\\\**"),
+                "code='" + Flat(afterCode) + "' esc='" + Flat(afterEsc) + "' err=" + err);
+        }
     }
 
     static string Flat(string text) {

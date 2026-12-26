@@ -50,6 +50,7 @@ static class SvgToWpfProbe {
             TooManyCheck();
             MalformedCheck();
             HostileCheck();
+            PathAndColorRegressionChecks();
         } catch (Exception ex) {
             Check("probe run", false, ex.GetType().Name + ": " + ex.Message);
         }
@@ -450,6 +451,41 @@ static class SvgToWpfProbe {
         Drawing plain = SvgToWpf.Convert(attributes, new SvgTheme(), out width, out height, out error);
         Check("onload only converts", plain != null, error == null ? "ok" : error);
         Check("onload only skips nothing", SvgToWpf.DiagLastSkipped == 0, "skipped=" + SvgToWpf.DiagLastSkipped);
+    }
+
+    static void PathAndColorRegressionChecks() {
+        double width, height;
+        string error;
+        string qSvg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"80\" height=\"30\">" +
+            "<path d=\"M 0,10 Q 10,0 20,10 t 20,0 T 60,10 z\" fill=\"none\" stroke=\"black\" stroke-width=\"2\"/></svg>";
+        Drawing qDraw = SvgToWpf.Convert(qSvg, new SvgTheme(), out width, out height, out error);
+        Rect qBounds = qDraw == null ? Rect.Empty : qDraw.Bounds;
+        Check("N120 smooth quadratic path t/T bounds", qDraw != null && !qBounds.IsEmpty && qBounds.Width > 50 && SvgToWpf.DiagLastSkipped == 0,
+            qDraw == null ? error : Bounds(qDraw));
+
+        string colorSvg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"10\">" +
+            "<rect x=\"0\" y=\"0\" width=\"10\" height=\"10\" fill=\"hsl(210, 50%, 40%)\"/>" +
+            "<rect x=\"10\" y=\"0\" width=\"10\" height=\"10\" fill=\"hsla(120 100% 25% / 50%)\"/>" +
+            "<rect x=\"20\" y=\"0\" width=\"10\" height=\"10\" fill=\"lightgrey\"/>" +
+            "<rect x=\"30\" y=\"0\" width=\"10\" height=\"10\" fill=\"rebeccapurple\"/></svg>";
+        byte[] pHsl = PixelAt(colorSvg, new SvgTheme(), 40, 10, 5, 5, out error);
+        byte[] pHsla = PixelAt(colorSvg, new SvgTheme(), 40, 10, 15, 5, out error);
+        byte[] pGrey = PixelAt(colorSvg, new SvgTheme(), 40, 10, 25, 5, out error);
+        byte[] pPurple = PixelAt(colorSvg, new SvgTheme(), 40, 10, 35, 5, out error);
+        Check("N121 hsl/hsla/lightgrey/rebeccapurple colors",
+            IsRgb(pHsl, 51, 102, 153) &&
+            pHsla != null && pHsla[3] >= 126 && pHsla[3] <= 129 && pHsla[1] >= 62 && pHsla[1] <= 66 && pHsla[2] == 0 && pHsla[0] == 0 &&
+            IsRgb(pGrey, 211, 211, 211) &&
+            IsRgb(pPurple, 102, 51, 153),
+            "hsl=" + Hex(pHsl) + " hsla=" + Hex(pHsla) + " grey=" + Hex(pGrey) + " purple=" + Hex(pPurple) + " " + error);
+
+        string urlSvg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"40\">" +
+            "<path d=\"M 10,10 L 30,10 L 30,30 L 10,30 z\" fill=\"url(#grad-0) var(--pele-accent, #7aa2f7)\" stroke=\"url(#grad-1) hsl(0, 100%, 50%)\" stroke-width=\"4\"/></svg>";
+        byte[] pFill = PixelAt(urlSvg, new SvgTheme(), 40, 40, 20, 20, out error);
+        byte[] pStroke = PixelAt(urlSvg, new SvgTheme(), 40, 40, 10, 20, out error);
+        Check("N125 url() fallback fill and stroke",
+            IsRgb(pFill, 0x7a, 0xa2, 0xf7) && IsRgb(pStroke, 255, 0, 0),
+            "fill=" + Hex(pFill) + " stroke=" + Hex(pStroke) + " " + error);
     }
 
     static void WriteReport() {

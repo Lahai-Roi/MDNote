@@ -644,6 +644,21 @@ static class HtmlExportProbe {
         Has("img-korean-name",HtmlExporter.Convert("![그림](사진/그림.png)","C:\\d\\a.md","C:\\d\\a.html"),"src=\"%EC%82%AC%EC%A7%84/%EA%B7%B8%EB%A6%BC.png\" alt=\"그림\"");
         Has("img-percent-name",HtmlExporter.Convert("![x](a%2350%25.png)","C:\\d\\a.md","C:\\d\\a.html"),"src=\"a%2350%25.png\"");
         Has("img-title-attribute",HtmlExporter.Convert("![x](a.png \"설명\")","C:\\d\\a.md","C:\\d\\a.html"),"src=\"a.png\" alt=\"x\" title=\"설명\"");
+        Has("img-space-in-address",HtmlExporter.Convert("![x](my photo.png) ![y](my photo.png \"설명\") ![z](my (1) photo.png)","C:\\d\\a.md","C:\\d\\a.html"),
+            "src=\"my%20photo.png\" alt=\"x\"","src=\"my%20photo.png\" alt=\"y\" title=\"설명\"","src=\"my%20%281%29%20photo.png\" alt=\"z\"");
+        string spaceAddress,spaceTitle;
+        MarkdownPlainText.TargetParts("new file.md",0,11,out spaceAddress,out spaceTitle);
+        Check("link-space-in-address",spaceAddress=="new file.md"&&spaceTitle.Length==0,spaceAddress+"|"+spaceTitle);
+        MarkdownPlainText.TargetParts("new file.md (title)",0,19,out spaceAddress,out spaceTitle);
+        Check("link-space-in-address-title",spaceAddress=="new file.md"&&spaceTitle=="title",spaceAddress+"|"+spaceTitle);
+        string fmUnicode="---\ntitle: a\u2028b\u2029c\n---\nBodyLine1\nBodyLine2";
+        string fmUnicodeHtml=HtmlExporter.Convert(fmUnicode,"","");
+        Has("frontmatter-unicode-linesep-keeps-body",fmUnicodeHtml,"BodyLine1","BodyLine2");
+        string fmUnicodeShort="---\ntitle: a\u2028b\u2029c\n---\nOnlyBody";
+        Has("frontmatter-unicode-linesep-no-index-oob",HtmlExporter.Convert(fmUnicodeShort,"",""),"OnlyBody");
+        string nestedTableToc="[TOC]\n\n<table>\n<tr><td><table><tr><td>x</td></tr></table></td></tr>\n<h2>Summary</h2>\n</table>\n\n## Summary\n";
+        string nestedTableTocHtml=HtmlExporter.Convert(nestedTableToc,"","");
+        Check("toc-rejected-html-table-id-match",nestedTableTocHtml.Contains("href=\"#summary-1\"")&&nestedTableTocHtml.Contains("id=\"summary-1\""),nestedTableTocHtml);
         Has("img-unsupported-scheme",HtmlExporter.Convert("![x](ftp://h/a.png)","C:\\d\\a.md","C:\\d\\a.html","ko","[이미지: "),"<span class=\"missing-image\">[이미지: x]</span>");
         string fallbackHtml=HtmlExporter.Convert("![a\\*b &amp; :smile: \\:smile:](ftp://example.com/p.png)","","","ko","[이미지 & < :smile:: ");
         Has("img-fallback-text-formatting",fallbackHtml,"<span class=\"missing-image\">[이미지 &amp; &lt; :smile:: a*b &amp; \U0001F604 :smile:]</span>");

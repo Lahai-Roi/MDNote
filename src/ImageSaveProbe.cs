@@ -396,6 +396,158 @@ internal static class ImageSaveProbe {
         finally{SafeClose(saver);SafeClose(holder);}
     }
 
+    static void MakeStale(params string[] files){
+        DateTime stale=DateTime.UtcNow.AddDays(-10);
+        foreach(string file in files){File.SetCreationTimeUtc(file,stale);File.SetLastWriteTimeUtc(file,stale);}
+    }
+    static System.Collections.Generic.List<string> Swept(MainWindow window,string folder){
+        var recycled=new System.Collections.Generic.List<string>();
+        var oldRecycle=ImageTempCleanup.RecycleOverride;
+        ImageTempCleanup.RecycleOverride=delegate(System.Collections.Generic.List<string> files){recycled.AddRange(files);};
+        try{ImageTempCleanup.RunProbeCleanup(window,folder);}finally{ImageTempCleanup.RecycleOverride=oldRecycle;}
+        return recycled;
+    }
+    static RecoveryRecord ReadDraft(string id){
+        string[] files=Directory.GetFiles(RecoveryStore.Root,"*-"+id+".draft");
+        return files.Length==1?RecoveryStore.Read(files[0]):null;
+    }
+    static MainWindow OpenWindow(string file){
+        MainWindow window=new MainWindow {ShowInTaskbar=false,ShowActivated=false,Width=900,Height=700};
+        window.Show();
+        Call(window,"LoadFileCore",file);Pump();
+        window.SetMode(true);Pump();
+        return window;
+    }
+    static string FirstPicture(string text,string folder){
+        string opener=text.IndexOf("![a](",StringComparison.Ordinal)>=0?"![a](":"<img src=\"";
+        int from=text.IndexOf(opener,StringComparison.Ordinal);
+        if(from<0)return null;
+        from+=opener.Length;
+        int to=text.IndexOf(opener[0]=='!'?')':'"',from);
+        return to<0?null:Path.GetFullPath(Path.Combine(folder,Uri.UnescapeDataString(text.Substring(from,to-from))));
+    }
+
+    // Case 10: a document whose picture folder would be the staging folder itself (MDNote\images.md).
+    static void RunPictureFolderClash(string kind){
+        string name="case10-"+kind,oldRoot=RecoveryStore.TestRoot;
+        MainWindow window=null,later=null;
+        try{
+            string dir=Path.Combine(OutDir,name),staging=Path.Combine(dir,"images"),recovery=Path.Combine(dir,"recovery");
+            ResetFolder(dir);Directory.CreateDirectory(staging);Directory.CreateDirectory(recovery);
+            MainWindow.ImageTempFolderOverride=staging;RecoveryStore.TestRoot=recovery;
+            string picture=Path.Combine(staging,"pasted.png"),target=Path.Combine(dir,kind=="export"?"images.html":"images.md"),error;
+            WriteImage(picture);
+            if(kind=="earlier"){
+                File.WriteAllText(target,"![a](images/pasted.png)\n",new UTF8Encoding(false));
+                window=OpenWindow(target);
+                Source(window).Document.Insert(0,"edited ");Pump();
+                SaveWith(window,false,null,out error);
+            }else{
+                window=NewWindow();
+                ResetEditor(window,"![a]("+RefOf(picture)+")\n");
+                SaveWith(window,false,target,out error);
+            }
+            string linked=File.Exists(target)?FirstPicture(ReadDisk(target),dir):null;
+            SafeClose(window);window=null;
+            MakeStale(picture);
+            later=NewWindow();
+            var recycled=Swept(later,staging);
+            Check(name+" the picture of the closed document survives the sweep",linked!=null&&File.Exists(linked)&&!recycled.Contains(linked)&&recycled.Contains(picture),
+                "linked picture outside the staging folder, staged picture swept","linked="+linked+" swept="+String.Join(";",recycled.ToArray())+" "+error);
+        }catch(Exception ex){Check(name+" run",false,"no exception",ex.GetType().Name+": "+ex.Message);}
+        finally{SafeClose(window);SafeClose(later);RecoveryStore.ReleaseTestOwner();RecoveryStore.TestRoot=oldRoot;}
+    }
+
+    // Case 11: Save As carries the pictures of the old document folder for <img> as it does for ![ ]( ).
+    static void RunPictureTagSaveAs(){
+        string name="case11-tag-save-as";
+        MainWindow window=null;
+        try{
+            string dir=Path.Combine(OutDir,name),from=Path.Combine(dir,"from"),to=Path.Combine(dir,"to"),staging=Path.Combine(dir,"staging");
+            ResetFolder(dir);Directory.CreateDirectory(Path.Combine(from,"doc"));Directory.CreateDirectory(to);Directory.CreateDirectory(staging);
+            MainWindow.ImageTempFolderOverride=staging;
+            string origin=Path.Combine(from,"doc.md"),moved=Path.Combine(to,"doc.md"),error;
+            const string text="<img src=\"doc/p.png\" width=\"40\">\n";
+            WriteImage(Path.Combine(from,"doc","p.png"));
+            File.WriteAllText(origin,text,new UTF8Encoding(false));
+            window=OpenWindow(origin);
+            bool saved=SaveWith(window,true,moved,out error);
+            bool copied=File.Exists(Path.Combine(to,"doc","p.png"));
+            Check(name+" the picture follows the document",saved&&copied&&Nl(ReadDisk(moved))==text,"saved=True copied=True, same text","saved="+saved+" copied="+copied+" "+error);
+        }catch(Exception ex){Check(name+" run",false,"no exception",ex.GetType().Name+": "+ex.Message);}
+        finally{SafeClose(window);}
+    }
+
+    // Case 12: the sweep reads <img> addresses the way a save does, entities included, in open documents and in drafts.
+    static void RunPictureTagSweep(){
+        string name="case12-tag-sweep",oldRoot=RecoveryStore.TestRoot;
+        MainWindow window=null;
+        try{
+            string dir=Path.Combine(OutDir,name),staging=Path.Combine(dir,"staging"),recovery=Path.Combine(dir,"recovery");
+            ResetFolder(dir);Directory.CreateDirectory(staging);Directory.CreateDirectory(recovery);
+            MainWindow.ImageTempFolderOverride=staging;RecoveryStore.TestRoot=recovery;
+            string open=Path.Combine(staging,"R&D.png"),drafted=Path.Combine(staging,"Kim's.png"),coded=Path.Combine(staging,"coded.png"),orphan=Path.Combine(staging,"orphan.png"),error;
+            foreach(string file in new string[]{open,drafted,coded,orphan})WriteImage(file);
+            string tail="`![c]("+RefOf(coded)+")`\n";
+            window=NewWindow();
+            ResetEditor(window,"<img src=\""+RefOf(open).Replace("&","&amp;")+"\" width=\"40\">\n\n"+tail);
+            RecoveryStore.WriteSync(RecoveryStore.NewDraftId(),new RecoveryRecord {Name="draft",OriginalPath="",CodePage=65001,Newline="\n"},null,
+                "<img src='"+RefOf(drafted).Replace("'","&#39;")+"'>\n");
+            MakeStale(open,drafted,coded,orphan);
+            var recycled=Swept(window,staging);
+            Check(name+" only the unused picture is swept",recycled.Count==1&&recycled.Contains(orphan),orphan,String.Join(";",recycled.ToArray()));
+            string target=Path.Combine(dir,"doc.md"),expected="<img src=\"doc/R&amp;D.png\" width=\"40\">\n\n"+tail;
+            bool saved=SaveWith(window,false,target,out error);
+            Check(name+" the saved address keeps its entity",saved&&Nl(ReadDisk(target))==expected&&File.Exists(Path.Combine(dir,"doc","R&D.png")),expected,
+                "saved="+saved+" "+(File.Exists(target)?ReadDisk(target):"(no file)")+" "+error);
+        }catch(Exception ex){Check(name+" run",false,"no exception",ex.GetType().Name+": "+ex.Message);}
+        finally{SafeClose(window);RecoveryStore.ReleaseTestOwner();RecoveryStore.TestRoot=oldRoot;}
+    }
+
+    // Case 13: a recovery draft taken after the addresses were rewritten and before the file is in place.
+    static void RunRecoveryDuringSave(){
+        string name="case13-recovery-during-save",oldRoot=RecoveryStore.TestRoot;
+        MainWindow window=null;
+        try{
+            string dir=Path.Combine(OutDir,name),staging=Path.Combine(dir,"staging"),recovery=Path.Combine(dir,"recovery");
+            ResetFolder(dir);Directory.CreateDirectory(staging);Directory.CreateDirectory(recovery);
+            MainWindow.ImageTempFolderOverride=staging;RecoveryStore.TestRoot=recovery;
+            string picture=Path.Combine(staging,"pasted.png"),target=Path.Combine(dir,"doc.md"),error;
+            WriteImage(picture);
+            string text="![a]("+RefOf(picture)+")\n",live=null,drafted=null,origin=null;
+            window=NewWindow();
+            Field<DispatcherTimer>(window,"recoveryTimer").Stop();
+            ResetEditor(window,text);
+            object tab=Field<object>(window,"activeDocument");
+            string id=Field<string>(tab,"RecoveryId");
+            MainWindow.AtomicWriteObserver=delegate(string phase){
+                if(phase!="durable-temp")return;
+                window.Dispatcher.Invoke(new Action(delegate{
+                    live=Text(window);
+                    if(!(bool)Call(window,"CaptureRecoveryDraft",tab,true))return;
+                    var record=ReadDraft(id);
+                    if(record!=null){drafted=record.Text;origin=record.OriginalPath;}
+                }));
+            };
+            bool saved=SaveWith(window,false,target,out error);
+            string written=File.Exists(target)?Nl(ReadDisk(target)):null;
+            Check(name+" the save commits the rewritten address",saved&&written=="![a](doc/pasted.png)\n"&&Nl(live)==written,"![a](doc/pasted.png)","saved="+saved+" file="+written+" live="+live+" "+error);
+            Check(name+" the draft of an unplaced document keeps the staged address",Nl(drafted)==text&&origin=="",text,"draft="+drafted+" path="+origin);
+            Check(name+" the committed save leaves no draft",ReadDraft(id)==null,"no draft","draft kept");
+            Source(window).Document.Insert(0,"later ");Pump();
+            string plain=Path.Combine(dir,"doc.txt");
+            drafted=origin=null;
+            saved=SaveWith(window,true,plain,out error);
+            MainWindow.AtomicWriteObserver=null;
+            Check(name+" the draft of the next save holds the text of that save",saved&&Nl(drafted)=="later "+written&&origin==target,"later "+written+" "+target,"saved="+saved+" draft="+drafted+" path="+origin+" "+error);
+            Source(window).Document.Insert(0,"again ");Pump();
+            bool captured=(bool)Call(window,"CaptureRecoveryDraft",tab,true);
+            var after=ReadDraft(id);
+            Check(name+" the next draft follows the saved document",captured&&after!=null&&after.OriginalPath==plain&&Nl(after.Text)==Nl(Text(window)),Text(window)+" "+plain,after==null?"(no draft)":after.OriginalPath+" "+after.Text);
+        }catch(Exception ex){Check(name+" run",false,"no exception",ex.GetType().Name+": "+ex.Message);}
+        finally{MainWindow.AtomicWriteObserver=null;SafeClose(window);RecoveryStore.ReleaseTestOwner();RecoveryStore.TestRoot=oldRoot;}
+    }
+
     static void WriteReport(){
         string marker=Path.Combine(OutDir,"image-save-"+(All?"PASS":"FAIL")+".txt");
         string opposite=Path.Combine(OutDir,"image-save-"+(All?"FAIL":"PASS")+".txt");
@@ -458,11 +610,20 @@ internal static class ImageSaveProbe {
             RunCase("caseInlineHtmlCode","<code>![a]({1})</code>\n![b]({2})",new bool[]{false,true});
             RunCase("caseUnfinishedImageNextLine","![unfinished](\n![ok]({1})",new bool[]{true});
             RunCase("caseUnfinishedImageSameLine","![unfinished]( ![ok]({1})",new bool[]{true});
+            RunCase("caseTagQuotes","<img src=\"{1}\" width=\"300\">\n\n<img alt='x' src='{2}'>\n\ntext <img src={3} width=80> ![d]({4})",new bool[]{true,true,true,true});
+            RunCase("caseTagLiteral","`<img src=\"{1}\">`\n\n<!-- <img src=\"{2}\"> -->\n\n\\<img src=\"{3}\">\n\n```\n<img src=\"{4}\">\n```\n\n<code><img src=\"{5}\"></code>\n\n<img src=\"{6}\">",new bool[]{false,false,false,false,false,true});
+            RunCase("caseTagTables","| a | b |\n| --- | --- |\n| <img src=\"{1}\" width=\"20\"> | x |\n\n<table>\n<tr><td><img\n  src=\"{2}\"></td><td><a href=\"{3}\">o</a></td></tr>\n</table>",new bool[]{true,true,false});
+            RunCase("caseTagBlocks","<p align=\"center\">\r\n<img src=\"{1}\">\r\n</p>\r\n\r\n<picture>\r\n<source srcset=\"{2} 2x\">\r\n<img src=\"{3}\">\r\n</picture>",new bool[]{true,true,true});
+            RunCase("caseTagFrontMatter","---\ncover: <img src=\"{1}\">\n---\n<img src=\"{2}\">",new bool[]{false,true});
             RunShared("case6",false);
             RunShared("case6w",true);
             RunFailedShared();
             RunSaveUndoAndDraft();
             RunFailingHtmlExport();
+            foreach(string kind in new string[]{"save","earlier","export"})RunPictureFolderClash(kind);
+            RunPictureTagSaveAs();
+            RunPictureTagSweep();
+            RunRecoveryDuringSave();
             Check("r44-08-unc-no-recycle-bin",!ImageTempCleanup.SupportsRecycleBin(@"\\server\share\img.png"),"false",ImageTempCleanup.SupportsRecycleBin(@"\\server\share\img.png").ToString());
             if(DispatchError!=null)Check("dispatcher exception",false,"none",DispatchError.GetType().Name+": "+DispatchError.Message);
         }catch(Exception ex){Check("probe run",false,"no exception",ex.GetType().Name+": "+ex.Message);}

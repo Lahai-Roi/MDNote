@@ -52,9 +52,7 @@ static class ImageTempCleanup {
         var doomedVariants=new List<string[]>();
         foreach(string file in doomed)doomedVariants.Add(NameVariants(Path.GetFileName(file)));
         var spared=new bool[doomed.Count];
-        int maxVariantLength=MaxVariantLength(doomedVariants);
-        foreach(var snapshot in freshSnapshots)if(MarkReferenced(snapshot,doomedVariants,spared,maxVariantLength)==0)return new List<string>();
-        foreach(string openText in freshTexts)if(MarkReferenced(openText,doomedVariants,spared)==0)return new List<string>();
+        if(MarkOpen(freshSnapshots,freshTexts,doomed,doomedVariants,spared))return new List<string>();
         var still=new List<string>();
         for(int i=0;i<doomed.Count;i++)if(!spared[i])still.Add(doomed[i]);
         return still;
@@ -130,6 +128,23 @@ static class ImageTempCleanup {
         }
         return remaining;
     }
+    static int MarkUsed(string text,List<string> files,bool[] keep){
+        var used=MainWindow.TempPicturesUsed(text);
+        int open=0;
+        for(int i=0;i<keep.Length;i++){
+            if(used.Contains(files[i]))keep[i]=true;
+            if(!keep[i])open++;
+        }
+        return open;
+    }
+    static bool MarkOpen(List<ITextSource> snapshots,List<string> texts,List<string> files,List<string[]> variants,bool[] keep){
+        int maxVariantLength=MaxVariantLength(variants);
+        foreach(var snapshot in snapshots)if(MarkReferenced(snapshot,variants,keep,maxVariantLength)==0)return true;
+        foreach(string text in texts)if(MarkReferenced(text,variants,keep)==0)return true;
+        foreach(var snapshot in snapshots)if(MarkUsed(snapshot.Text,files,keep)==0)return true;
+        foreach(string text in texts)if(MarkUsed(text,files,keep)==0)return true;
+        return false;
+    }
     enum RecoveryDirectoryState {Present,Missing,Unknown}
     static RecoveryDirectoryState RecoveryRootState(string root){
         try{
@@ -158,7 +173,7 @@ static class ImageTempCleanup {
         string full=Path.GetFullPath(folder);
         if(full.TrimEnd('\\').Length<4)return;
         DateTime cutoff=DateTime.UtcNow-TimeSpan.FromDays(StaleDays);
-        var candidates=new List<FileInfo>();
+        var candidates=new List<string>();
         var variants=new List<string[]>();
         foreach(string file in Directory.GetFiles(full)){
             try{
@@ -168,15 +183,13 @@ static class ImageTempCleanup {
                 if(info.Length>ItemCap)continue;
                 DateTime newest=info.CreationTimeUtc>info.LastWriteTimeUtc?info.CreationTimeUtc:info.LastWriteTimeUtc;
                 if(newest>=cutoff)continue;
-                candidates.Add(info);
+                candidates.Add(info.FullName);
                 variants.Add(NameVariants(info.Name));
             }catch(Exception){}
         }
         if(candidates.Count==0)return;
         var keep=new bool[candidates.Count];
-        int maxVariantLength=MaxVariantLength(variants);
-        foreach(var snapshot in openSnapshots)if(MarkReferenced(snapshot,variants,keep,maxVariantLength)==0)return;
-        foreach(string openText in openTexts)if(MarkReferenced(openText,variants,keep)==0)return;
+        if(MarkOpen(openSnapshots,openTexts,candidates,variants,keep))return;
         string root=RecoveryStore.Root;
         var rootState=RecoveryRootState(root);
         if(rootState==RecoveryDirectoryState.Unknown)return;
@@ -197,10 +210,13 @@ static class ImageTempCleanup {
                 }catch(Exception){return;}
                 if(MarkReferenced(Encoding.Unicode.GetString(bytes),variants,keep)==0)return;
                 if(bytes.Length>1&&MarkReferenced(Encoding.Unicode.GetString(bytes,1,bytes.Length-1),variants,keep)==0)return;
+                string body;
+                try{body=RecoveryStore.Read(draft).Text;}catch(InvalidDataException){continue;}catch(Exception){return;}
+                if(MarkUsed(body,candidates,keep)==0)return;
             }
         }
         var doomed=new List<string>();
-        for(int i=0;i<candidates.Count;i++)if(!keep[i])doomed.Add(candidates[i].FullName);
+        for(int i=0;i<candidates.Count;i++)if(!keep[i])doomed.Add(candidates[i]);
         if(doomed.Count>0&&ui!=null)doomed=SpareReopened(doomed,ui);
         if(doomed.Count>0){
 #if PROBES

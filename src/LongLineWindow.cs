@@ -51,6 +51,16 @@ internal static class LongLineWindow {
         return session != null && session.RevealRange(start, length);
     }
 
+    internal static bool PrepareAnchor(SourceEditor editor, int offset, double screenY) {
+        Session session = Find(editor);
+        return session != null && session.PrepareVerticalAnchor(offset, screenY);
+    }
+
+    internal static bool PrepareHorizontalAnchor(SourceEditor editor, int offset) {
+        Session session = Find(editor);
+        return session != null && session.PrepareSideAnchor(offset);
+    }
+
     internal struct WindowRange {
         internal readonly int Start, End;
 
@@ -85,12 +95,15 @@ internal static class LongLineWindow {
 
     internal sealed class LineWindow {
         internal DocumentLine Line;
+        internal LinkedListNode<DocumentLine> CacheNode;
         internal WindowRange Range;
         internal int Start { get { return Range.Start; } }
         internal int End { get { return Range.End; } }
-        internal double CharsPerRow, RowHeight, Width, FontSize, CharWidth;
-        internal Typeface Typeface;
-        internal bool Horizontal;
+        internal double CharsPerRow, RowHeight, Width, FontSize, CharWidth, LocalCharWidth;
+        internal int Extra, MeasuredStart, MeasuredEnd;
+        internal Typeface Typeface, MeasuredRunTypeface;
+        internal double MeasuredRunSize;
+        internal bool Horizontal, MeasuredValid;
     }
 
     internal abstract class Fold : VisualLineElement {
@@ -206,13 +219,16 @@ internal static class LongLineWindow {
         }
     }
 
-    internal sealed class Session : IDisposable {
+    internal sealed class Session : IDisposable, IVisualLineTransformer {
         readonly SourceEditor editor;
         readonly WindowGenerator generator;
         readonly StrutGenerator struts;
         readonly DependencyPropertyDescriptor lineHeightDescriptor;
+        readonly Action layoutCallback;
         readonly Dictionary<DocumentLine, LineWindow> windows = new Dictionary<DocumentLine, LineWindow>();
         readonly LinkedList<DocumentLine> cacheOrder = new LinkedList<DocumentLine>();
+        readonly List<int> foldEdges = new List<int>();
+        bool edgesValid;
         TextDocument document;
         DispatcherOperation pending;
         LineWindow changingWindow;
@@ -222,7 +238,7 @@ internal static class LongLineWindow {
         internal int VerticalRebuilds, HorizontalRebuilds;
 #endif
         bool disposed, busy, deferredLayout, deferredCaretSync, confirmCaret, lastWrap;
-        const int MaxHorizontalPasses = 6;
+        internal const int MaxHorizontalPasses = 6;
         int horizontalPasses;
         double lastCaretY = double.NaN;
         double restoreLineHeight;
@@ -239,15 +255,18 @@ internal static class LongLineWindow {
 
         internal Session(SourceEditor editor) {
             this.editor = editor;
+            layoutCallback = ProcessLayout;
             restoreLineHeight = View.LineHeight;
             generator = new WindowGenerator(this);
             struts = new StrutGenerator(this);
             BringToFront();
+            View.LineTransformers.Add(this);
             lineHeightDescriptor = DependencyPropertyDescriptor.FromProperty(TextView.LineHeightProperty, typeof(TextView));
             if (lineHeightDescriptor != null) lineHeightDescriptor.AddValueChanged(View, LineHeightChanged);
             editor.DocumentChanged += DocumentReplaced;
+            editor.CompositionStateUpdated += CompositionStateUpdated;
             editor.TextArea.Caret.PositionChanged += CaretChanged;
-            editor.TextArea.TextEntering += CaretChanged;
+            editor.TextArea.TextEntering += TextEntering;
             editor.PreviewMouseDown += PreviewMouse;
             editor.PreviewMouseMove += PreviewMouse;
             CommandManager.AddPreviewExecutedHandler(editor, PreviewExecuted);
@@ -275,6 +294,32 @@ internal static class LongLineWindow {
             View.ElementGenerators.Insert(1, struts);
         }
 
+        void IVisualLineTransformer.Transform(ITextRunConstructionContext context, IList<VisualLineElement> elements) {
+            DocumentLine line = context.VisualLine.FirstDocumentLine;
+            if (line.Length <= Threshold || !lastWrap || !DocumentCurrent()) return;
+            LineWindow state = Cached(line);
+            if (state == null || state.Horizontal || !(state.CharsPerRow > 0 && state.CharsPerRow < line.Length)) return;
+            int stride = (int)Math.Ceiling(state.CharsPerRow);
+            int origin = line.Offset;
+            ITextSource source = document;
+            for (int i = 0; i < elements.Count; i++) {
+                VisualLineElement element = elements[i];
+                if (element.DocumentLength <= stride || element.GetType() != typeof(VisualLineText)) continue;
+                if (element.RelativeTextOffset < state.Start || element.RelativeTextOffset + element.DocumentLength > state.End) continue;
+                int start = origin + element.RelativeTextOffset, end = start + element.DocumentLength;
+                int at = start + stride;
+                while (at < end) {
+                    int space = source.IndexOf(' ', at - 1, end - at);
+                    if (space < 0) break;
+                    if (char.IsLetterOrDigit(document.GetCharAt(space + 1))) {
+                        element.Split(element.VisualColumn + (space + 1 - start), elements, i);
+                        break;
+                    }
+                    at = space + 2;
+                }
+            }
+        }
+
         void LineHeightChanged(object sender, EventArgs e) {
             if (disposed || settingLineHeight || double.IsNaN(View.LineHeight)) return;
             restoreLineHeight = View.LineHeight;
@@ -290,15 +335,44 @@ internal static class LongLineWindow {
 
         void ResetWindows() {
             windows.Clear(); cacheOrder.Clear();
+            edgesValid = false;
             horizontalPasses = 0;
             lastWrap = editor.WordWrap;
         }
-        void Forget(DocumentLine line) { windows.Remove(line); cacheOrder.Remove(line); }
+        void Forget(DocumentLine line) {
+            LineWindow state;
+            if (!windows.TryGetValue(line, out state)) return;
+            windows.Remove(line);
+            cacheOrder.Remove(state.CacheNode);
+            edgesValid = false;
+        }
+        void TrimWindows(int incoming) {
+            if (cacheOrder.Count + incoming <= 64 || !View.VisualLinesValid) return;
+            var visuals = View.VisualLines;
+            int cap = Math.Max(64, visuals.Count + 16);
+            if (cacheOrder.Count + incoming <= cap) return;
+            var keep = new HashSet<DocumentLine>();
+            foreach (VisualLine visual in visuals) keep.Add(visual.FirstDocumentLine);
+            int caret = editor.TextArea.Caret.Line;
+            var node = cacheOrder.First;
+            while (node != null && cacheOrder.Count + incoming > cap) {
+                DocumentLine line = node.Value;
+                node = node.Next;
+                if (!keep.Contains(line) && (line.IsDeleted || line.LineNumber != caret)) Forget(line);
+            }
+        }
+        void SetRange(LineWindow state, WindowRange range) { state.Range = range; edgesValid = false; }
+        bool Alive(DocumentLine line) {
+            return document != null && line != null && !line.IsDeleted
+                && line.LineNumber >= 1 && line.LineNumber <= document.LineCount
+                && Object.ReferenceEquals(document.GetLineByNumber(line.LineNumber), line);
+        }
         void PruneWindows() {
             List<DocumentLine> stale = null;
             foreach (DocumentLine line in cacheOrder)
-                if (line.IsDeleted || line.Length <= Threshold) { if (stale == null) stale = new List<DocumentLine>(); stale.Add(line); }
+                if (!Alive(line) || line.Length <= Threshold) { if (stale == null) stale = new List<DocumentLine>(); stale.Add(line); }
             if (stale != null) foreach (DocumentLine line in stale) Forget(line);
+            TrimWindows(0);
         }
         LineWindow Cached(DocumentLine line) {
             LineWindow state;
@@ -309,6 +383,9 @@ internal static class LongLineWindow {
         }
         internal int WindowStart(int lineNumber) { var state = Cached(lineNumber); return state == null ? -1 : state.Start; }
         internal int WindowEnd(int lineNumber) { var state = Cached(lineNumber); return state == null ? -1 : state.End; }
+#if PROBES
+        internal int WindowExtra(int lineNumber) { var state = Cached(lineNumber); return state == null ? -1 : state.Extra; }
+#endif
 
         void TrackDocument(TextDocument next) {
             if (document != null) {
@@ -353,20 +430,26 @@ internal static class LongLineWindow {
         }
 
         void DocumentChanged(object sender, DocumentChangeEventArgs e) {
+            edgesValid = false;
             horizontalPasses = 0;
             LineWindow state = changingWindow;
             changingWindow = null;
+            if (e.Offset == 0 && e.RemovalLength > 0 && e.InsertionLength == document.TextLength && windows.Count > 0) {
+                ResetWindows();
+                QueueLayout();
+                return;
+            }
             if (state == null && !changingTail) { if (windows.Count > 0 && e.RemovalLength > 0) QueueLayout(); return; }
             DocumentLine line = state == null ? document.GetLineByOffset(e.Offset) : state.Line;
-            if (line.IsDeleted || line.Length <= Threshold) { Forget(line); return; }
+            if (!Alive(line) || line.Length <= Threshold) { Forget(line); return; }
             if (state == null) {
                 if (line.EndOffset == e.Offset + e.InsertionLength) CurrentWindow(line, line.Length);
             } else if (changingTail || (!state.Horizontal && changingEnd == line.EndOffset)) {
-                int width = state.Horizontal ? Math.Max(WindowChars, state.End - state.Start) : VerticalCapacity(state);
-                state.Range = new WindowRange(document, line, line.Length - width, line.Length, width);
+                int width = state.Horizontal ? Math.Max(HorizontalCapacity(state), state.End - state.Start) : VerticalCapacity(state, true);
+                SetRange(state, new WindowRange(document, line, line.Length - width, line.Length, width));
             } else {
-                state.Range = state.Horizontal ? new WindowRange(document, line, changingStart - line.Offset, changingEnd - line.Offset)
-                    : Starting(state, line, changingStart - line.Offset);
+                SetRange(state, state.Horizontal ? new WindowRange(document, line, changingStart - line.Offset, changingEnd - line.Offset)
+                    : Starting(line, changingStart - line.Offset, VerticalCapacity(state, state.Start == 0)));
             }
         }
 
@@ -379,36 +462,48 @@ internal static class LongLineWindow {
             if (lastWrap != editor.WordWrap) ResetWindows();
             LineWindow state = Cached(line);
             if (state == null) {
-                if (cacheOrder.Count >= 64) Forget(cacheOrder.First.Value);
+                TrimWindows(1);
                 if (target < 0) target = Math.Max(0, CaretAt(line));
                 double width = View.ActualWidth > 1 ? View.ActualWidth : Math.Max(100, editor.ActualWidth);
                 double space = Math.Max(1, View.WideSpaceWidth);
                 state = new LineWindow { Line = line, Horizontal = !lastWrap, RowHeight = View.DefaultLineHeight,
-                    CharsPerRow = Math.Max(8, width / space), CharWidth = space };
-                state.Range = Centered(state, line, target);
+                    CharsPerRow = Math.Max(8, width / space), CharWidth = space, LocalCharWidth = space };
+                SetRange(state, Centered(state, line, target));
                 windows.Add(line, state);
-                cacheOrder.AddLast(line);
+                state.CacheNode = cacheOrder.AddLast(line);
+            } else if (state.CacheNode != cacheOrder.Last) {
+                cacheOrder.Remove(state.CacheNode);
+                cacheOrder.AddLast(state.CacheNode);
             }
             return state;
         }
 
         void CaretChanged(object sender, EventArgs e) { if (!busy) SyncCaret(false); }
-        void SyncCaret(bool confirm) {
+        void TextEntering(object sender, EventArgs e) { if (!busy) SyncCaret(false, false); }
+        void CompositionStateUpdated(bool composing) { if (composing && !busy) SyncCaret(true, false); }
+        void SyncCaret(bool confirm, bool remember = true) {
             if (!ReadyForCaretLayout(true)) return;
             DocumentLine line = document.GetLineByNumber(editor.TextArea.Caret.Line);
-            LineWindow state = ForGeneration(line);
+            LineWindow state = line.Length > Threshold ? CurrentWindow(line) : null;
             if (state != null) {
                 int at = CaretAt(line);
-                double shown = confirm ? Screen(state, at) : 0;
                 bool move = !state.Range.Contains(at) || (state.Start > 0 && at - state.Start < Margin)
                     || (state.End < line.Length && state.End - at < Margin);
+                if (confirm && !move && !View.VisualLinesValid) {
+                    bool previousBusy = busy;
+                    busy = true;
+                    try { View.EnsureVisualLines(); }
+                    finally { busy = previousBusy; }
+                }
+                double shown = confirm && !move ? Screen(state, at) : 0;
                 if (move || (confirm && !(shown >= 0 && shown <= Viewport))) {
                     double screen = TargetScreen(state, at);
                     Rebuild(state, move ? Around(state, at, screen) : state.Range, at, screen);
                     if (!confirm && !state.Horizontal) QueueLayout(true);
+                    remember = true;
                 }
             }
-            RememberCaret();
+            if (remember && !busy) RememberCaret();
         }
 
         internal bool RevealRange(int start, int length) {
@@ -421,23 +516,107 @@ internal static class LongLineWindow {
             int beginning = Math.Min(start - line.Offset, line.Length);
             int finish = beginning + Math.Min(Math.Max(1, length), line.Length - beginning);
             int anchor = finish - beginning == length && editor.CaretOffset - start == length ? finish : beginning;
-            double inset = state.Horizontal ? HorizontalInset : 0;
-            double first = Screen(state, beginning), last = Screen(state, finish);
-            if (Math.Min(first, last) >= inset && Math.Max(first, last) <= Viewport - inset) return true;
+            bool bothReal = state.Range.Contains(beginning) && state.Range.Contains(finish);
+            if (bothReal) {
+                double inset = state.Horizontal ? HorizontalInset : 0;
+                double first = Screen(state, beginning), last = Screen(state, finish);
+                if (Math.Min(first, last) >= inset && Math.Max(first, last) <= Viewport - inset) return true;
+            }
             double screen = TargetScreen(state, anchor);
-            WindowRange range = Around(state, anchor, screen);
-            if (state.Horizontal && finish - beginning <= MaxHorizontalWindowChars) {
+            WindowRange range;
+            if (state.Horizontal && bothReal) range = state.Range;
+            else if (state.Horizontal && finish - beginning <= MaxHorizontalWindowChars) {
                 int padding = Math.Min(Margin, (MaxHorizontalWindowChars - (finish - beginning)) / 2);
                 range = new WindowRange(document, line, beginning - padding, finish + Math.Min(padding, line.Length - finish));
-            } else if (!state.Horizontal && finish - beginning <= VerticalCapacity(state) && (range.Start > beginning || range.End < finish))
-                range = Starting(state, line, range.Start > beginning ? beginning : finish - VerticalCapacity(state));
+            } else {
+                range = Around(state, anchor, screen);
+                if (!state.Horizontal && (range.Start > beginning || range.End < finish)) {
+                    int width = range.End - range.Start;
+                    if (finish - beginning > width) width = BaseVerticalCapacity(state, true);
+                    if (finish - beginning <= width)
+                        range = Starting(line, range.Start > beginning ? beginning : finish - width, width);
+                }
+            }
             Rebuild(state, range, anchor, screen, anchor == beginning ? finish : beginning);
             if (!state.Horizontal) QueueLayout(true);
             return true;
         }
 
+        internal bool PrepareVerticalAnchor(int offset, double screenY) {
+            if (busy || !editor.WordWrap || !DocumentCurrent() || document.IsInUpdate) return false;
+            if (offset < 0 || offset > document.TextLength) return false;
+            DocumentLine line = document.GetLineByOffset(offset);
+            if (line.Length <= Threshold) return false;
+            int relative = Math.Max(0, Math.Min(line.Length, offset - line.Offset));
+            if (lastWrap != editor.WordWrap) ResetWindows();
+            bool hadState = Cached(line) != null;
+            LineWindow state = CurrentWindow(line, relative);
+            bool inReal = offset < document.TextLength ? InRealWindow(offset) : (relative >= state.Start && state.End == line.Length);
+            if (hadState && inReal) return false;
+            double viewport = Viewport;
+            double clamped = IsFinite(screenY) ? Math.Max(0, Math.Min(viewport, screenY)) : viewport / 2;
+            WindowRange range = Around(state, relative, clamped);
+            bool previousBusy = busy;
+            busy = true;
+            try {
+                Install(state, range);
+                View.EnsureVisualLines();
+            } finally { busy = previousBusy; }
+            return true;
+        }
+
+        internal bool PrepareSideAnchor(int offset) {
+            if (busy || editor.WordWrap || !DocumentCurrent() || document.IsInUpdate) return false;
+            if (offset < 0 || offset > document.TextLength) return false;
+            DocumentLine line = document.GetLineByOffset(offset);
+            if (line.Length <= Threshold) return false;
+            int relative = Math.Max(0, Math.Min(line.Length, offset - line.Offset));
+            if (lastWrap != editor.WordWrap) ResetWindows();
+            bool hadState = Cached(line) != null;
+            LineWindow state = CurrentWindow(line, relative);
+            bool inReal = offset < document.TextLength ? InRealWindow(offset) : (relative >= state.Start && state.End == line.Length);
+            if (hadState && inReal) return false;
+            WindowRange range = Centered(state, line, relative);
+            bool previousBusy = busy;
+            busy = true;
+            try {
+                Install(state, range);
+                View.EnsureVisualLines();
+            } finally { busy = previousBusy; }
+            return true;
+        }
+
+        int FirstEdgeAfter(int offset) {
+            if (!edgesValid || document.IsInUpdate) {
+                foldEdges.Clear();
+                foreach (LineWindow state in windows.Values) {
+                    DocumentLine line = state.Line;
+                    if (!Alive(line) || line.Length <= Threshold) continue;
+                    int start = line.Offset;
+                    if (state.Start > 0) {
+                        foldEdges.Add(start);
+                        foldEdges.Add(start + Math.Min(line.TotalLength, state.Start));
+                    }
+                    if (state.End < line.Length) {
+                        foldEdges.Add(start + state.End);
+                        foldEdges.Add(start + line.TotalLength);
+                    }
+                }
+                foldEdges.Sort();
+                edgesValid = !document.IsInUpdate;
+            }
+            int left = 0, right = foldEdges.Count;
+            while (left < right) {
+                int mid = (left + right) / 2;
+                if (foldEdges[mid] <= offset) left = mid + 1;
+                else right = mid;
+            }
+            return left;
+        }
+
         internal bool InRealWindow(int offset) {
-            if (!DocumentCurrent() || offset < 0 || offset >= document.TextLength) return true;
+            if (!DocumentCurrent() || offset < 0 || offset >= document.TextLength || windows.Count == 0) return true;
+            if (!document.IsInUpdate) return (FirstEdgeAfter(offset) & 1) == 0;
             DocumentLine line = document.GetLineByOffset(offset);
             LineWindow state = Cached(line);
             int relative = offset - line.Offset;
@@ -448,19 +627,14 @@ internal static class LongLineWindow {
             if (!DocumentCurrent()) { AppendSpan(spans, start, end); return; }
             end = Math.Min(end, document.TextLength);
             int at = Math.Max(0, start);
-            while (at < end) {
-                DocumentLine line = document.GetLineByOffset(at);
-                int stop = Math.Min(end, line.Offset + line.TotalLength);
-                int realFrom = at, realTo = stop;
-                LineWindow state = Cached(line);
-                if (state != null) {
-                    realFrom = Math.Max(at, line.Offset + state.Start);
-                    if (state.End < line.Length) realTo = Math.Min(realTo, line.Offset + state.End);
-                }
-                AppendSpan(spans, realFrom, realTo);
-                if (stop <= at) break;
-                at = stop;
+            if (at >= end) return;
+            int i = FirstEdgeAfter(at);
+            if ((i & 1) != 0) at = foldEdges[i++];
+            for (; i < foldEdges.Count && foldEdges[i] < end; i += 2) {
+                AppendSpan(spans, at, foldEdges[i]);
+                at = foldEdges[i + 1];
             }
+            AppendSpan(spans, at, end);
         }
 
         static void AppendSpan(List<int> spans, int from, int to) {
@@ -478,7 +652,10 @@ internal static class LongLineWindow {
         internal static bool IsFinite(double value) { return !double.IsNaN(value) && !double.IsInfinity(value); }
 
         double Position(VisualLine visual, int relative) {
-            return Axis(visual.GetVisualPosition(visual.GetVisualColumn(relative), VisualYPosition.LineMiddle));
+            int column = visual.GetVisualColumn(relative);
+            TextLine row = visual.GetTextLine(column);
+            return editor.WordWrap ? visual.GetTextLineVisualYPosition(row, VisualYPosition.LineMiddle)
+                : visual.GetTextLineVisualXPosition(row, column);
         }
 
         double Screen(LineWindow state, int relative) {
@@ -497,30 +674,42 @@ internal static class LongLineWindow {
         }
 
         WindowRange Around(LineWindow state, int at, double screen) {
-            double bias = state.Horizontal ? 0 : (Viewport / 2 - screen) * state.CharsPerRow / state.RowHeight;
-            int room = VerticalCapacity(state) / 2 - Margin;
-            return Centered(state, state.Line, at + (int)Math.Round(Math.Max(-room, Math.Min(room, bias))));
+            if (state.Horizontal) return Centered(state, state.Line, at);
+            double bias = (Viewport / 2 - screen) * state.CharsPerRow / state.RowHeight;
+            int room = BaseVerticalCapacity(state, false) / 2 - Margin;
+            double center = at + Math.Round(Math.Max(-room, Math.Min(room, bias)));
+            return Centered(state, state.Line, (int)Math.Max(0, Math.Min(state.Line.Length, center)));
         }
 
-        int VerticalCapacity(LineWindow state) {
-            if (state.Horizontal) return WindowChars;
+        int BaseVerticalCapacity(LineWindow state, bool edge) {
             double height = Scroll.ViewportHeight;
             if (!IsFinite(height) || height <= 1 || !(state.RowHeight > 0) || !(state.CharsPerRow > 0)) return WindowChars;
-            double needed = Math.Ceiling(height / state.RowHeight + 1) * state.CharsPerRow;
-            if (!(needed > WindowChars)) return WindowChars;
-            return (int)Math.Min(MaxHorizontalWindowChars, Math.Ceiling(needed) + 2 * Margin);
+            double rows = Math.Ceiling(height / state.RowHeight) + (edge ? 2 : 1);
+            double needed = Math.Ceiling(rows * state.CharsPerRow);
+            return needed > WindowChars ? (int)Math.Min(state.Line.Length, needed + (edge ? 2 * Margin : 0)) : WindowChars;
         }
 
-        WindowRange Starting(LineWindow state, DocumentLine line, int start) {
-            int capacity = VerticalCapacity(state);
-            if (capacity <= WindowChars) return new WindowRange(document, line, start);
-            capacity = Math.Min(capacity, line.Length);
+        int VerticalCapacity(LineWindow state, bool edge) {
+            return (int)Math.Min(state.Line.Length, (long)BaseVerticalCapacity(state, edge) + state.Extra);
+        }
+
+        int HorizontalCapacity(LineWindow state) {
+            double width = Scroll.ViewportWidth;
+            double charWidth = state.LocalCharWidth > 0 ? state.LocalCharWidth : state.CharWidth;
+            if (!IsFinite(width) || width <= 1 || !(charWidth > 0)) return WindowChars;
+            return (int)Math.Min(WindowChars, 2 * Margin + Math.Ceiling(width / charWidth));
+        }
+
+        WindowRange Starting(DocumentLine line, int start, int capacity) {
             start = Math.Max(0, Math.Min(line.Length - capacity, start));
-            return new WindowRange(document, line, start, start + capacity);
+            return new WindowRange(document, line, start, start + capacity, capacity <= WindowChars ? MaxHorizontalWindowChars : capacity);
         }
 
         WindowRange Centered(LineWindow state, DocumentLine line, int center) {
-            return Starting(state, line, center - VerticalCapacity(state) / 2);
+            int capacity = state.Horizontal ? HorizontalCapacity(state) : BaseVerticalCapacity(state, true);
+            if (!state.Horizontal && center > capacity / 2 && line.Length - center > capacity - capacity / 2)
+                capacity = BaseVerticalCapacity(state, false);
+            return Starting(line, center - capacity / 2, capacity);
         }
 
         void RememberCaret() {
@@ -536,17 +725,47 @@ internal static class LongLineWindow {
 #if PROBES
             if (state.Horizontal) HorizontalRebuilds++; else VerticalRebuilds++;
 #endif
-            state.Range = range;
+            if (!state.Horizontal) {
+                int basis = BaseVerticalCapacity(state, range.Start == 0 || range.End == state.Line.Length);
+                state.Extra = (int)Math.Min(4L * basis, Math.Max(0, range.End - range.Start - basis));
+            }
+            SetRange(state, range);
             View.Redraw(state.Line.Offset, state.Line.Length);
         }
 
-        void Rebuild(LineWindow state, WindowRange range, int anchor, double screen, int opposite = -1) {
-            if (!DocumentCurrent() || document.IsInUpdate || state.Line.IsDeleted) return;
+        static bool ShowsRange(VisualLine visual, LineWindow state) {
+            if (visual == null || visual.IsDisposed || visual.FirstDocumentLine != state.Line) return false;
+            Fold prefix = EdgeFold(visual, true), suffix = EdgeFold(visual, false);
+            return (prefix == null ? state.Start == 0 : prefix.DocumentLength == state.Start && (prefix is HFoldElement) == state.Horizontal)
+                && (suffix == null ? state.End == state.Line.Length
+                    : suffix.DocumentLength == state.Line.Length - state.End && (suffix is HFoldElement) == state.Horizontal);
+        }
+
+        double FitVerticalOffset(LineWindow state, VisualLine visual, double position, double offset) {
+            Fold first = EdgeFold(visual, true), last = EdgeFold(visual, false);
+            double low = first == null ? 0 : visual.GetTextLineVisualYPosition(visual.GetTextLine(first.ObjectColumn), VisualYPosition.LineBottom);
+            double high = last == null ? double.PositiveInfinity
+                : visual.GetTextLineVisualYPosition(visual.GetTextLine(last.ObjectColumn), VisualYPosition.LineTop) - Viewport;
+            if (low > high) return offset;
+            double fit = Math.Max(low, Math.Min(high, offset));
+            return Math.Abs(fit - offset) <= state.RowHeight && position >= fit && position <= fit + Viewport ? fit : offset;
+        }
+
+        void Rebuild(LineWindow state, WindowRange range, int anchor, double screen, int opposite = -1, bool force = false) {
+            if (!DocumentCurrent() || document.IsInUpdate || !Alive(state.Line)) return;
             bool previousBusy = busy;
             busy = true;
             try {
-                Install(state, range);
-                VisualLine visual = View.GetOrConstructVisualLine(state.Line);
+                VisualLine visual = !force && state.Range.Same(range) && View.VisualLinesValid
+                    ? View.GetVisualLine(state.Line.LineNumber) : null;
+                if (!ShowsRange(visual, state)) {
+                    Install(state, range);
+                    visual = View.GetOrConstructVisualLine(state.Line);
+                    if (!state.Horizontal && MeasureWindow(state, visual)) {
+                        Install(state, range);
+                        visual = View.GetOrConstructVisualLine(state.Line);
+                    }
+                }
                 double position = Position(visual, Math.Max(range.Start, Math.Min(range.End, anchor)));
                 double offset = position - screen;
                 if (state.Horizontal && range.Contains(opposite)) {
@@ -560,8 +779,8 @@ internal static class LongLineWindow {
                     if (left <= right) offset = Math.Max(left, Math.Min(right, offset));
                 }
                 if (state.Horizontal) Scroll.SetHorizontalOffset(Math.Max(0, offset));
-                else Scroll.SetVerticalOffset(Math.Max(0, offset));
-                View.EnsureVisualLines();
+                else Scroll.SetVerticalOffset(Math.Max(0, FitVerticalOffset(state, visual, position, offset)));
+                if (!View.VisualLinesValid) View.EnsureVisualLines();
             } finally { busy = previousBusy; }
         }
 
@@ -572,22 +791,61 @@ internal static class LongLineWindow {
             confirmCaret |= confirm;
             if (disposed || pending != null) return;
             // AvalonEdit raises VisualLinesChanged during MeasureOverride, where redraw and visual-line construction are unsafe.
-            pending = View.Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(delegate {
-                pending = null;
-                ProcessLayout();
-            }));
+            pending = View.Dispatcher.BeginInvoke(DispatcherPriority.Loaded, layoutCallback);
         }
 
-        static Fold FoldIn(VisualLine visual, int first, int count) {
-            foreach (VisualLineElement element in visual.Elements) {
+        static Fold EdgeFold(VisualLine visual, bool prefix) {
+            var elements = visual.Elements;
+            int step = prefix ? 1 : -1;
+            for (int i = prefix ? 0 : elements.Count - 1; i >= 0 && i < elements.Count; i += step) {
+                VisualLineElement element = elements[i];
+                if (element.DocumentLength == 0 || element.RelativeTextOffset >= visual.FirstDocumentLine.Length) continue;
                 Fold fold = element as Fold;
-                if (fold != null && fold.ObjectColumn >= first && fold.ObjectColumn < first + count) return fold;
+                return fold != null && fold.Prefix == prefix ? fold : null;
             }
             return null;
         }
 
+        static Fold FoldIn(VisualLine visual, int first, int count) {
+            Fold fold = EdgeFold(visual, true);
+            if (fold != null && fold.ObjectColumn >= first && fold.ObjectColumn < first + count) return fold;
+            fold = EdgeFold(visual, false);
+            return fold != null && fold.ObjectColumn >= first && fold.ObjectColumn < first + count ? fold : null;
+        }
+
         static FoldElement FoldOnRow(VisualLine visual, TextLine row) {
             return FoldIn(visual, visual.GetTextLineVisualStartColumn(row), row.Length) as FoldElement;
+        }
+        static double FoldShown(VisualLine visual, bool prefix, double first, double last) {
+            if (first >= last) return 0;
+            FoldElement fold = EdgeFold(visual, prefix) as FoldElement;
+            if (fold == null) return 0;
+            TextLine row = visual.GetTextLine(fold.ObjectColumn);
+            if (row != visual.GetTextLineByVisualYPosition(prefix ? first + 0.01 : last - 0.01)) return 0;
+            return prefix ? Math.Min(last, visual.GetTextLineVisualYPosition(row, VisualYPosition.LineBottom)) - first
+                : last - Math.Max(first, visual.GetTextLineVisualYPosition(row, VisualYPosition.LineTop));
+        }
+        static int CharsToFill(LineWindow state, VisualLine visual, double height, int start, int end) {
+            if (height <= 0) return 0;
+            double chars = state.CharsPerRow, rowHeight = state.RowHeight;
+            MeasureRows(visual, visual.GetVisualColumn(start), visual.GetVisualColumn(end), ref chars, ref rowHeight);
+            return (int)Math.Min(state.Line.Length, Math.Ceiling((height / rowHeight + 1) * chars));
+        }
+        void FillViewport(LineWindow state, int anchor, double screen) {
+            DocumentLine line = state.Line;
+            while (DocumentCurrent() && !document.IsInUpdate && Alive(line)) {
+                VisualLine visual = View.GetVisualLine(line.LineNumber);
+                if (visual == null || visual.IsDisposed || visual.TextLines.Count == 0) return;
+                double origin = Origin, first = Math.Max(origin, visual.VisualTop), last = Math.Min(origin + Viewport, visual.VisualTop + visual.Height);
+                double above = FoldShown(visual, true, first, last), below = FoldShown(visual, false, first, last);
+                if (above <= 0 && below <= 0) return;
+                int pivot = Math.Max(state.Start, Math.Min(state.End, anchor));
+                int before = Math.Min(state.Start, CharsToFill(state, visual, above, state.Start, pivot));
+                int after = Math.Min(line.Length - state.End, CharsToFill(state, visual, below, pivot, state.End));
+                WindowRange next = new WindowRange(document, line, state.Start - before, state.End + after, line.Length);
+                if (next.Same(state.Range)) return;
+                Rebuild(state, next, anchor, screen);
+            }
         }
         static int ColumnAtX(VisualLine visual, double x) {
             TextLine row = visual.TextLines[0];
@@ -630,56 +888,115 @@ internal static class LongLineWindow {
         }
 
         bool MeasureWindow(LineWindow state, VisualLine visual) {
-            var face = new Typeface(editor.FontFamily, editor.FontStyle, editor.FontWeight, editor.FontStretch);
-            bool fresh = !face.Equals(state.Typeface) || state.FontSize != editor.FontSize || Math.Abs(state.Width - View.ActualWidth) > 0.5;
-            if (!fresh && !state.Horizontal) return false;
-            if (fresh && state.Typeface != null) horizontalPasses = 0;
-            state.Typeface = face;
-            state.FontSize = editor.FontSize;
-            state.Width = View.ActualWidth;
+            if (!ShowsRange(visual, state) || visual.TextLines.Count == 0) return false;
+            var elements = visual.Elements;
+            int index = 0;
+            while (index < elements.Count && (elements[index] is Fold || elements[index].DocumentLength == 0)) index++;
+            if (index == elements.Count) return false;
+            var run = elements[index].TextRunProperties;
+            if (run == null) return false;
+            Typeface face = state.Typeface;
+            bool sameFace = face != null && face.FontFamily.Equals(editor.FontFamily) && face.Style == editor.FontStyle
+                && face.Weight == editor.FontWeight && face.Stretch == editor.FontStretch;
+            bool sameEditor = sameFace && state.FontSize == editor.FontSize && Math.Abs(state.Width - View.ActualWidth) <= 0.5;
+            bool scaleChanged = !state.MeasuredValid || !sameEditor || !Object.Equals(run.Typeface, state.MeasuredRunTypeface)
+                || run.FontRenderingEmSize != state.MeasuredRunSize;
+            if (!scaleChanged && Math.Abs(state.Start - state.MeasuredStart) < Margin
+                && Math.Abs(state.End - state.MeasuredEnd) < Margin) return false;
+            state.MeasuredValid = false;
             int first = visual.GetVisualColumn(state.Start), end = visual.GetVisualColumn(state.End);
+            bool redraw;
             if (state.Horizontal) {
                 TextLine text = visual.TextLines[0];
                 double measured = (Distance(text, end) - Distance(text, first)) / (state.End - state.Start);
                 if (!IsFinite(measured) || measured <= 0) return false;
-                bool redraw = fresh && Math.Abs(state.CharWidth - measured) > state.CharWidth * 0.01;
-                state.CharWidth = measured;
-                return redraw;
+                state.LocalCharWidth = measured;
+                redraw = scaleChanged && Math.Abs(state.CharWidth - measured) > state.CharWidth * 0.01;
+                if (scaleChanged) state.CharWidth = measured;
+            } else {
+                double oldChars = state.CharsPerRow, oldHeight = state.RowHeight;
+                if (!MeasureRows(visual, first, end, ref state.CharsPerRow, ref state.RowHeight)) return false;
+                redraw = Math.Abs(oldChars - state.CharsPerRow) > 0.01 || Math.Abs(oldHeight - state.RowHeight) > 0.01;
             }
-            int column = 0, chars = 0, rows = 0;
+            if (!sameEditor) {
+                state.Extra = 0;
+                if (face != null) horizontalPasses = 0;
+            }
+            if (!sameFace) state.Typeface = new Typeface(editor.FontFamily, editor.FontStyle, editor.FontWeight, editor.FontStretch);
+            state.FontSize = editor.FontSize;
+            state.Width = View.ActualWidth;
+            state.MeasuredStart = state.Start;
+            state.MeasuredEnd = state.End;
+            state.MeasuredRunTypeface = run.Typeface;
+            state.MeasuredRunSize = run.FontRenderingEmSize;
+            state.MeasuredValid = true;
+            return redraw;
+        }
+
+        static int RowOffset(VisualLine visual, int column, ref int index) {
+            var elements = visual.Elements;
+            while (index < elements.Count) {
+                VisualLineElement element = elements[index];
+                if (column < element.VisualColumn + element.VisualLength) return element.GetRelativeOffset(column);
+                index++;
+            }
+            return visual.GetRelativeOffset(column);
+        }
+
+        static bool MeasureRows(VisualLine visual, int first, int end, ref double charsPerRow, ref double rowHeight) {
+            int column = 0, chars = 0, rows = 0, index = 0;
             double height = 0;
             foreach (TextLine row in visual.TextLines) {
+                if (column >= end) break;
                 int next = column + row.Length;
-                if (column >= first && next <= end && row.NewlineLength == 0 && FoldIn(visual, column, row.Length) == null) {
-                    int count = visual.GetRelativeOffset(next) - visual.GetRelativeOffset(column);
+                if (column >= first && next <= end && row.NewlineLength == 0) {
+                    int at = RowOffset(visual, column, ref index);
+                    int count = RowOffset(visual, next, ref index) - at;
                     if (count > 0) { chars += count; rows++; height += row.Height; }
                 }
                 column = next;
             }
-            double oldChars = state.CharsPerRow, oldHeight = state.RowHeight;
-            if (rows > 0 && chars > 0) {
-                state.CharsPerRow = Math.Max(1, (double)chars / rows);
-                state.RowHeight = height / rows;
+            if (rows <= 0 || chars <= 0 || !IsFinite(height) || height <= 0) return false;
+            charsPerRow = Math.Max(1, (double)chars / rows);
+            rowHeight = height / rows;
+            return true;
+        }
+
+        bool CaretVisibleInViewport() {
+            if (!View.VisualLinesValid) return false;
+            foreach (VisualLine visual in View.VisualLines) {
+                if (visual.IsDisposed || visual.TextLines.Count == 0) continue;
+                DocumentLine line = visual.FirstDocumentLine;
+                if (line.IsDeleted) continue;
+                int at = CaretAt(line);
+                if (at < 0) continue;
+                LineWindow state = Cached(line);
+                if (state == null || !ShowsRange(visual, state) || !state.Range.Contains(at)
+                    || (at == state.End && at < line.Length)) return false;
+                double y = Position(visual, at) - Origin;
+                return y >= 0 && y <= Viewport;
             }
-            return Math.Abs(oldChars - state.CharsPerRow) > 0.01 || Math.Abs(oldHeight - state.RowHeight) > 0.01;
+            return false;
         }
 
         void ProcessLayout() {
+            pending = null;
             if (busy || !DocumentCurrent()) return;
             if (document.IsInUpdate) { deferredLayout = true; return; }
             if (lastWrap != editor.WordWrap) ResetWindows();
             PruneWindows();
             bool flat = lastWrap && !previewOwnsHeight && windows.Count != 0 && document.TextLength > Threshold && !double.IsNaN(restoreLineHeight);
             if (flat != flatHeight) {
+                bool caretVisible = flat && CaretVisibleInViewport();
                 flatHeight = flat;
                 SetLineHeight(flat ? double.NaN : restoreLineHeight);
-                QueueLayout(flat);
+                QueueLayout(caretVisible);
                 return;
             }
             deferredLayout = false;
             busy = true;
             try {
-                View.EnsureVisualLines();
+                if (!View.VisualLinesValid) View.EnsureVisualLines();
                 if (deferredCaretSync || confirmCaret) {
                     bool confirm = confirmCaret;
                     deferredCaretSync = confirmCaret = false;
@@ -696,52 +1013,57 @@ internal static class LongLineWindow {
             List<LineWindow> changed = null;
             LineWindow owner = null;
             int anchor = 0;
-            bool caretOwned = false, ownerIsCaret = false;
+            bool caretOwned = false, ownerIsCaret = false, redraw = false;
             foreach (VisualLine visual in View.VisualLines) {
                 DocumentLine line = visual.FirstDocumentLine;
                 if (visual.IsDisposed || line.IsDeleted || line.Length <= Threshold || visual.TextLines.Count == 0) continue;
+                double rowWidth = lastWrap ? 0 : visual.TextLines[0].WidthIncludingTrailingWhitespace;
                 double first = lastWrap ? Math.Max(origin, visual.VisualTop) : origin;
-                double last = Math.Min(origin + viewport, lastWrap ? visual.VisualTop + visual.Height : visual.TextLines[0].WidthIncludingTrailingWhitespace);
+                double last = Math.Min(origin + viewport, lastWrap ? visual.VisualTop + visual.Height : rowWidth);
                 if (first >= last) continue;
+                if (!lastWrap && horizontalPasses >= MaxHorizontalPasses) return;
                 LineWindow state = CurrentWindow(line);
                 bool metrics = MeasureWindow(state, visual), owns = false;
                 WindowRange range = state.Range;
                 int caret = CaretAt(line), at;
+                double atScreen = 0;
                 if (state.Horizontal) {
-                    if (horizontalPasses >= MaxHorizontalPasses) return;
                     double ignored;
-                    at = OffsetAt(visual, first, out ignored);
-                    int right = OffsetAt(visual, last - 0.01, out ignored);
+                    at = OffsetAt(visual, first, out atScreen);
+                    int right = last >= rowWidth - 0.5 ? line.Length : OffsetAt(visual, last - 0.01, out ignored);
                     owns = at <= caret && caret <= right;
                     if (owns) caretOwned = true;
                     if (at < state.Start || right > state.End) {
                         int from = at - Margin, to = right + Math.Min(Margin, line.Length - right);
                         if (owns) {
-                            from = Math.Min(from, caret - WindowChars / 2);
-                            to = Math.Max(to, caret + Math.Min(WindowChars / 2, line.Length - caret));
+                            int half = HorizontalCapacity(state) / 2;
+                            from = Math.Min(from, caret - half);
+                            to = Math.Max(to, caret + Math.Min(half, line.Length - caret));
+                        }
+                        double prefix = from * state.CharWidth;
+                        if (prefix > first && prefix <= MaxFoldWidth) {
+                            int left = (int)(first / state.CharWidth);
+                            if (to - left <= MaxHorizontalWindowChars) from = left;
                         }
                         range = new WindowRange(document, line, from, to);
                     }
                 } else {
-                    bool folded = FoldOnRow(visual, visual.GetTextLineByVisualYPosition(first + 0.01)) != null
-                        || FoldOnRow(visual, visual.GetTextLineByVisualYPosition(last - 0.01)) != null;
+                    bool folded = FoldShown(visual, true, first, last) > 0 || FoldShown(visual, false, first, last) > 0;
                     if (!folded && !metrics) continue;
                     at = OffsetAt(visual, (first + last) / 2, out screen);
-                    if (folded) {
-                        range = Centered(state, line, at);
-                        bool fits = (state.End - state.Start) * state.RowHeight / state.CharsPerRow >= last - first;
-                        double hysteresis = Math.Min(Margin, state.CharsPerRow * 2);
-                        if (fits && state.Range.Contains(at) && Math.Abs(range.Start - state.Start) < hysteresis) range = state.Range;
-                    }
                     double y = Screen(state, caret);
-                    if (y >= 0 && y <= viewport && (!folded || !range.Contains(caret))) {
+                    bool visibleCaret = y >= 0 && y <= viewport;
+                    if (folded && (metrics || !visibleCaret || !state.Range.Contains(at))) range = Centered(state, line, at);
+                    if (visibleCaret && (range.Same(state.Range) || !range.Contains(caret))) {
                         range = state.Range; at = caret; screen = y;
                     }
                 }
-                if (!metrics && state.Range.Same(range)) continue;
-                state.Range = range;
+                bool changedRange = metrics || !state.Range.Same(range);
+                if (state.Horizontal && !changedRange) continue;
+                if (changedRange) SetRange(state, range);
                 if (owner == null || owns) {
                     owner = state;
+                    redraw = changedRange;
                     ownerIsCaret = owns;
                     if (state.Horizontal && owns) {
                         anchor = caret;
@@ -749,6 +1071,7 @@ internal static class LongLineWindow {
                         screen = caretScreen >= HorizontalInset && caretScreen <= viewport - HorizontalInset ? caretScreen : viewport / 2;
                     } else {
                         anchor = at;
+                        if (state.Horizontal) screen = atScreen;
                     }
                 }
                 if (!state.Horizontal) break;
@@ -765,7 +1088,8 @@ internal static class LongLineWindow {
                 }
                 foreach (LineWindow state in changed) if (state != owner) Install(state, state.Range);
             }
-            Rebuild(owner, owner.Range, anchor, screen);
+            if (redraw) Rebuild(owner, owner.Range, anchor, screen, force: true);
+            if (!owner.Horizontal) FillViewport(owner, anchor, screen);
         }
 
         void PreviewMouse(object sender, MouseEventArgs e) {
@@ -884,7 +1208,8 @@ internal static class LongLineWindow {
             visual = View.GetOrConstructVisualLine(state.Line);
             row = visual.GetTextLine(visual.GetVisualColumn(relative));
             int column = visual.GetVisualColumn(row, x, false), rowStart = visual.GetTextLineVisualStartColumn(row);
-            if (column >= rowStart + row.Length && column <= visual.VisualLength) column = Math.Max(rowStart, rowStart + row.Length - 1);
+            if (rowStart + row.Length < visual.VisualLength && column >= rowStart + row.Length && column <= visual.VisualLength)
+                column = Math.Max(rowStart, rowStart + row.Length - 1);
             if (column <= visual.VisualLength && WindowRange.SplitsPair(document, state.Line, visual.GetRelativeOffset(column))) column--;
             MoveCaret(visual.GetTextViewPosition(column), select, x);
             e.Handled = true;
@@ -911,13 +1236,15 @@ internal static class LongLineWindow {
             liveSessions.Remove(editor);
             if (pending != null) { pending.Abort(); pending = null; }
             editor.DocumentChanged -= DocumentReplaced;
+            editor.CompositionStateUpdated -= CompositionStateUpdated;
             editor.TextArea.Caret.PositionChanged -= CaretChanged;
-            editor.TextArea.TextEntering -= CaretChanged;
+            editor.TextArea.TextEntering -= TextEntering;
             editor.PreviewMouseDown -= PreviewMouse;
             editor.PreviewMouseMove -= PreviewMouse;
             CommandManager.RemovePreviewExecutedHandler(editor, PreviewExecuted);
             View.VisualLinesChanged -= LayoutChanged;
             View.ScrollOffsetChanged -= ScrollChanged;
+            View.LineTransformers.Remove(this);
             View.ElementGenerators.Remove(generator);
             View.ElementGenerators.Remove(struts);
             if (lineHeightDescriptor != null) lineHeightDescriptor.RemoveValueChanged(View, LineHeightChanged);

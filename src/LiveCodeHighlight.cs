@@ -7,10 +7,10 @@ namespace MDNote {
 internal sealed class LiveCodeHighlight : DocumentColorizingTransformer {
     internal enum TokenKind { None=0, Comment=1, String=2, Number=3, Keyword=4 }
     internal struct Token { internal int Start, Length; internal TokenKind Kind; }
-    const string CommentTextHex="#5A7150", CommentDarkHex="#91A18C";
-    const string StringTextHex="#92512D", StringDarkHex="#DAB48B";
-    const string NumberTextHex="#246D58", NumberDarkHex="#A6C7B7";
-    const string KeywordTextHex="#7541A0", KeywordDarkHex="#BAA8E0";
+    const string CommentTextHex="#1F7A50", CommentDarkHex="#78C09A";
+    const string StringTextHex="#A9431A", StringDarkHex="#F0A56E";
+    const string NumberTextHex="#0064E0", NumberDarkHex="#79B8FF";
+    const string KeywordTextHex="#842DBD", KeywordDarkHex="#D0A3FF";
     static readonly Brush CommentText=Ui.Brush(CommentTextHex), CommentDark=Ui.Brush(CommentDarkHex);
     static readonly Brush StringText=Ui.Brush(StringTextHex), StringDark=Ui.Brush(StringDarkHex);
     static readonly Brush NumberText=Ui.Brush(NumberTextHex), NumberDark=Ui.Brush(NumberDarkHex);

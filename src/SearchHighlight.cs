@@ -50,6 +50,7 @@ internal sealed class SearchHighlight : Adorner {
         if(map.HighlightRanges==null)map.HighlightRanges=new MatchRanges(map,matches,plainLength,documentLength);
     }
     internal sealed class MatchRanges {
+        [ThreadStatic]static int indexedLine;
         readonly MainWindow.SearchMap map;
         readonly List<int> matches;
         readonly int plainLength,documentLength;
@@ -59,6 +60,10 @@ internal sealed class SearchHighlight : Adorner {
         internal MatchRanges(MainWindow.SearchMap map,List<int> matches,int plainLength,int documentLength){
             this.map=map;this.matches=matches;this.plainLength=plainLength;this.documentLength=documentLength;
             if(matches.Count<=IndexedThreshold){
+                if(map.SourceOffsets==null&&map.LineViewStarts==null&&map.Lengths!=null&&map.Lengths.Count==matches.Count&&!map.Lengths.Contains(0)){
+                    ExtraStarts=matches;ExtraLengths=map.Lengths;
+                    return;
+                }
                 ExtraLengths=new List<int>(matches.Count);
                 if(map.SourceOffsets==null&&map.Lengths==null&&plainLength>0){
                     ExtraStarts=matches;
@@ -67,13 +72,22 @@ internal sealed class SearchHighlight : Adorner {
                 }
                 ExtraStarts=new List<int>(matches.Count);
             }else if(map.SourceOffsets==null)return;
+            if(map.SourceOffsets==null){
+                int line=-1;
+                for(int i=0;i<matches.Count;i++){
+                    int at=matches[i],length=Length(i);
+                    if(length==0)continue;
+                    if(map.LineViewStarts!=null&&at>=0)map.DocumentRange(at,length,documentLength,ref line,out at,out length);
+                    if(length>0){ExtraStarts.Add(at);ExtraLengths.Add(length);}
+                }
+                return;
+            }
             bool sorted=true,endsSorted=true;
             int lastStart=0,lastEnd=0;
             for(int i=0;i<matches.Count;i++){
                 int at,length;bool isProtected;
                 MainWindow.MapMatchSourceRange(map,matches[i],Length(i),documentLength,out at,out length,out isProtected);
                 if(ExtraStarts!=null&&length>0){ExtraStarts.Add(at);ExtraLengths.Add(length);}
-                if(map.SourceOffsets==null)continue;
                 int end=at+length;
                 if(starts==null&&(at!=DirectStart(i)||end!=DirectEnd(i))){
                     starts=new int[matches.Count];ends=new int[matches.Count];
@@ -112,14 +126,14 @@ internal sealed class SearchHighlight : Adorner {
         }
         int DirectStart(int index){
             int pos=matches[index];
-            if(map.SourceOffsets==null)return map.DocumentOffset(pos);
+            if(map.SourceOffsets==null)return map.AdvanceDocumentOffset(pos,ref indexedLine);
             return pos<map.SourceOffsets.Length?map.SourceOffsets[pos]:(map.SourceEndOffset>=0?map.SourceEndOffset:documentLength);
         }
         int DirectEnd(int index){
             int length=Length(index);
             if(length==0)return DirectStart(index);
             int end=matches[index]+length;
-            if(map.SourceOffsets==null)return map.DocumentOffset(end);
+            if(map.SourceOffsets==null)return map.AdvanceDocumentOffset(end,ref indexedLine);
             return map.SourceEnds!=null?map.SourceEnds[end-1]:map.SourceOffsets[end-1]+1;
         }
         internal int SourceStart(int index){return starts==null?DirectStart(index):starts[index];}
@@ -186,13 +200,13 @@ internal sealed class SearchHighlight : Adorner {
                     end=line.Offset+Math.Min(line.Length,visual.GetRelativeOffset(column));
                 }
             }
-            if(indexedExtras!=null&&!source.WordWrap&&visual.TextLines.Count==1){
+            if(indexedExtras!=null&&!source.WordWrap&&visual.TextLines.Count==1&&!HasTableProjection(visual)){
                 var row=visual.TextLines[0];
                 int left=visual.GetVisualColumn(row,view.HorizontalOffset,false);
                 int right=visual.GetVisualColumn(row,view.HorizontalOffset+view.ActualWidth,false);
                 int firstColumn=Math.Max(0,Math.Min(left,right)-1),lastColumn=Math.Min(visual.VisualLength,Math.Max(left,right)+1);
-                first=Math.Max(first,line.Offset+Math.Min(line.Length,visual.GetRelativeOffset(firstColumn)));
-                end=Math.Min(end,line.Offset+Math.Min(line.TotalLength,visual.GetRelativeOffset(lastColumn)));
+                if(firstColumn>0)first=Math.Max(first,line.Offset+Math.Min(line.Length,visual.GetRelativeOffset(firstColumn)));
+                if(lastColumn<visual.VisualLength)end=Math.Min(end,line.Offset+Math.Min(line.TotalLength,visual.GetRelativeOffset(lastColumn)));
             }
             LongLineWindow.RealSpans(source,first,end,realSpans);
             visibleSpans.AddRange(realSpans);
@@ -256,7 +270,11 @@ internal sealed class SearchHighlight : Adorner {
 public partial class MainWindow {
     SearchHighlight sourceHighlight;
     SearchHighlight EnsureSourceHighlight(){
-        if(sourceHighlight==null){var layer=AdornerLayer.GetAdornerLayer(source);if(layer!=null){sourceHighlight=new SearchHighlight(source);layer.Add(sourceHighlight);var highlight=sourceHighlight;source.LayoutUpdated+=delegate{highlight.Reposition();};source.AddHandler(ScrollViewer.ScrollChangedEvent,new ScrollChangedEventHandler(delegate{highlight.Reposition();}));source.SizeChanged+=delegate{highlight.Reposition();};}}
+        if(sourceHighlight!=null&&VisualTreeHelper.GetParent(sourceHighlight)!=null)return sourceHighlight;
+        var layer=AdornerLayer.GetAdornerLayer(source);
+        if(layer==null)return sourceHighlight;
+        if(sourceHighlight==null){sourceHighlight=new SearchHighlight(source);var highlight=sourceHighlight;source.LayoutUpdated+=delegate{highlight.Reposition();};source.AddHandler(ScrollViewer.ScrollChangedEvent,new ScrollChangedEventHandler(delegate{highlight.Reposition();}));source.SizeChanged+=delegate{highlight.Reposition();};}
+        layer.Add(sourceHighlight);
         return sourceHighlight;
     }
     void UpdateSearchHighlight(SearchMap map,int index){

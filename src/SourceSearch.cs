@@ -2,6 +2,7 @@
 namespace MDNote {public partial class MainWindow {
 CancellationTokenSource parallelSearchCancellation;TextDocument parallelSearchDocument;ITextSourceVersion parallelSearchVersion;string parallelSearchQuery;StringComparison parallelSearchComparison;SearchProjectionKey parallelSearchKey;SearchMap parallelSearchMap;List<int> parallelSearchMatches;int pendingSearchDirection;bool pendingSearchStrictAfter;TextAnchor pendingSearchAnchor;TextDocument pendingSearchAnchorDocument;bool pendingSearchAfterCaption;int pendingSearchAfterVis=-1;bool searchWindowClosed;
 const int ParallelSearchThreshold=32*1024;
+ITextSource pendingRegexSnapshot;
 bool pendingSearchRecordNavHistory;Action pendingReplace;
 bool LargeSourceSearch {get{
     if(!CodeMode||source==null||source.Document==null)return false;
@@ -17,8 +18,133 @@ bool ParallelSearchReferenceGenerationChanged(SearchProjectionKey current){
     return parallelSearchKey.Equals(current);
 }
 bool LargeSearchCurrent(){return parallelSearchMap!=null&&!parallelSearchMap.TimedOut&&ParallelSearchKeyCurrent();}
-void CancelParallelSearch(){CancelReplaceExpansion();if(parallelSearchCancellation!=null){parallelSearchCancellation.Cancel();parallelSearchCancellation.Dispose();parallelSearchCancellation=null;}parallelSearchMap=null;parallelSearchMatches=null;parallelSearchDocument=null;parallelSearchVersion=null;parallelSearchKey=new SearchProjectionKey();pendingSearchDirection=0;pendingSearchStrictAfter=false;pendingSearchAnchor=null;pendingSearchAnchorDocument=null;pendingSearchAfterCaption=false;pendingSearchAfterVis=-1;pendingReplace=null;}
+void CancelParallelSearch(){CancelReplaceExpansion();if(parallelSearchCancellation!=null){parallelSearchCancellation.Cancel();parallelSearchCancellation.Dispose();parallelSearchCancellation=null;}pendingRegexSnapshot=null;parallelSearchMap=null;parallelSearchMatches=null;parallelSearchDocument=null;parallelSearchVersion=null;parallelSearchKey=new SearchProjectionKey();pendingSearchDirection=0;pendingSearchStrictAfter=false;pendingSearchAnchor=null;pendingSearchAnchorDocument=null;pendingSearchAfterCaption=false;pendingSearchAfterVis=-1;pendingReplace=null;}
 const int SearchBlockSize=16384;
+static readonly int SearchParallelism=Math.Max(1,Environment.ProcessorCount-1);
+static bool ImmutableSearchSnapshot(ITextSource source){
+    return source.GetType()==typeof(RopeTextSource)||source.GetType()==typeof(StringTextSource);
+}
+static int SearchWorkers(int length,int slots){
+    if(length<1024*1024)return 1;
+    return Math.Min(Math.Min(slots,length/ParallelSearchThreshold),SearchParallelism);
+}
+sealed class LiteralSkip {
+    internal readonly string Word;
+    readonly int[] distances=new int[256],ordinalDistances;
+    readonly bool ignoreCase,regex;
+    internal const int UseFramework=-2;
+    internal LiteralSkip(string word,bool ignoreCase,bool regex){
+        this.ignoreCase=ignoreCase;this.regex=regex;
+        if(ignoreCase&&!regex)ordinalDistances=new int[256];
+        Word=regex&&ignoreCase?word.ToLowerInvariant():word;
+        int last=Word.Length-1;
+        for(int i=0;i<distances.Length;i++)distances[i]=Word.Length;
+        for(int i=0;i<=last;i++){
+            char c=Word[i];
+            distances[c&255]=last-i;
+            if(ignoreCase&&(uint)((c|32)-'a')<26)distances[c^32]=last-i;
+        }
+    }
+    internal static LiteralSkip ForLiteral(string word,StringComparison comparison){
+        if(comparison==StringComparison.Ordinal)return new LiteralSkip(word,false,false);
+        if(comparison!=StringComparison.OrdinalIgnoreCase)return null;
+        const string letters="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+        for(int i=0;i<word.Length;i++){
+            char c=word[i];
+            if(c>=128&&(Char.IsSurrogate(c)||letters.IndexOf(c.ToString(),StringComparison.OrdinalIgnoreCase)>=0))return null;
+        }
+        return new LiteralSkip(word,true,false);
+    }
+    int OrdinalDistance(char c){
+        int slot=c&255,entry=Volatile.Read(ref ordinalDistances[slot]);
+        if(((uint)entry>>16)==c)return entry&65535;
+        int distance=Word.Length-1-Word.LastIndexOf(c.ToString(),StringComparison.OrdinalIgnoreCase);
+        Volatile.Write(ref ordinalDistances[slot],(c<<16)|distance);
+        return distance;
+    }
+    internal int Find(string text,char[] buffer,int at,int until){
+        string word=Word;
+        int last=word.Length-1,work=until-at+last;
+        int[] skip=distances;
+        while(at<until){
+            char tail=text!=null?text[at+last]:buffer[at+last];
+            int shift=ignoreCase&&tail>=128?(regex?skip[Char.ToLowerInvariant(tail)&255]:OrdinalDistance(tail)):skip[tail&255];
+            if(shift!=0){
+                if(shift>=until-at)break;
+                at+=shift;continue;
+            }
+            int i=0;
+            for(;i<=last;i++){
+                char c=text!=null?text[at+i]:buffer[at+i],n=word[i];
+                if(c==n)continue;
+                if(!ignoreCase)break;
+                if((c|n)<128){
+                    if((c^n)==32&&(uint)((c|32)-'a')<26)continue;
+                    break;
+                }
+                if(regex){
+                    if(Char.ToLowerInvariant(c)==n)continue;
+                    break;
+                }
+                if(c>=128){
+                    int same=last-OrdinalDistance(c);
+                    if(same==i||same>i&&String.Compare(word,same,word,i,1,StringComparison.OrdinalIgnoreCase)==0)continue;
+                }
+                break;
+            }
+            if(i>last)return at;
+            work-=i;
+            if(work<0)return UseFramework;
+            at++;
+        }
+        return -1;
+    }
+}
+sealed class SearchBufferWriter : System.IO.TextWriter {
+    static readonly Stack<SearchBufferWriter> pool=new Stack<SearchBufferWriter>();
+    internal List<int> Hits=new List<int>();
+    ICSharpCode.AvalonEdit.Utils.Rope<char> rope;
+    char[] target;
+    int next,end,used;
+    internal static SearchBufferWriter Rent(ITextSource source){
+        SearchBufferWriter writer;
+        lock(pool)writer=pool.Count==0?new SearchBufferWriter():pool.Pop();
+        if(source!=null&&source.GetType()==typeof(RopeTextSource))writer.rope=((RopeTextSource)source).GetRope();
+        return writer;
+    }
+    internal void Release(){
+        rope=null;
+        if(used>0){Array.Clear(target,0,used);used=0;}
+        if(Hits.Capacity>SearchBlockSize)Hits=new List<int>();else Hits.Clear();
+        lock(pool)if(pool.Count<SearchParallelism)pool.Push(this);
+    }
+    public override System.Text.Encoding Encoding {get{return System.Text.Encoding.Unicode;}}
+    public override void Write(char value){
+        if(next>=end)throw new System.IO.InvalidDataException();
+        target[next++]=value;
+    }
+    public override void Write(char[] buffer,int index,int count){
+        if(count>end-next)throw new System.IO.InvalidDataException();
+        Array.Copy(buffer,index,target,next,count);next+=count;
+    }
+    public override void Write(string value){
+        if(value==null)return;
+        if(value.Length>end-next)throw new System.IO.InvalidDataException();
+        value.CopyTo(0,target,next,value.Length);next+=value.Length;
+    }
+    internal char[] Fill(ITextSource source,int offset,int count){
+        if(target==null)target=new char[2*SearchBlockSize];
+        used=Math.Max(used,count);
+        if(rope!=null)rope.CopyTo(offset,target,0,count);
+        else if(source is StringTextSource)source.Text.CopyTo(offset,target,0,count);
+        else{
+            next=0;end=count;
+            source.WriteTextTo(this,offset,count);
+            if(next!=end)throw new System.IO.EndOfStreamException();
+        }
+        return target;
+    }
+}
 static List<int> ParallelTextMatches(string text,string needle,StringComparison comparison,CancellationToken token){
     return LiteralSearch(null,text,needle,comparison,token,0,text.Length);
 }
@@ -26,6 +152,7 @@ static List<int> ParallelSourceMatches(ITextSource source,string needle,StringCo
     return LiteralSearch(source,source is StringTextSource?source.Text:null,needle,comparison,token,0,source.TextLength);
 }
 static List<int> ScopedLiteralMatches(SearchMap map,ITextSource source,string needle,StringComparison comparison,CancellationToken token){
+    token.ThrowIfCancellationRequested();
     string text=source==null?map.Text:(source is StringTextSource?source.Text:null);
     int origin=map.LiteralBase;
     List<int> runs=SearchScopeRuns(map,origin+(text!=null?text.Length:source.TextLength),token);
@@ -33,6 +160,7 @@ static List<int> ScopedLiteralMatches(SearchMap map,ITextSource source,string ne
     for(int r=0;r<runs.Count;r+=2){
         List<int> part=LiteralSearch(source,text,needle,comparison,token,runs[r]-origin,runs[r+1]-origin);
         for(int i=0;i<part.Count;i++){
+            if((i&(SearchBlockSize-1))==0)token.ThrowIfCancellationRequested();
             int pos=origin+part[i];
             if(SearchScopeKeeps(map,pos,needle.Length))result.Add(pos);
         }
@@ -41,40 +169,49 @@ static List<int> ScopedLiteralMatches(SearchMap map,ITextSource source,string ne
 }
 static List<int> LiteralSearch(ITextSource source,string text,string needle,StringComparison comparison,CancellationToken token,int from,int to){
     int length=to-from,width=needle.Length;
-    if(width==0||width>length)return new List<int>();
     token.ThrowIfCancellationRequested();
+    if(width==0||width>length)return new List<int>();
     int limit=to-width+1,slots=length/width;
-    int workers=length>=1024*1024?Math.Min(slots,Math.Max(1,Math.Min(4,Environment.ProcessorCount-1))):1;
+    int workers=text!=null||ImmutableSearchSnapshot(source)?SearchWorkers(length,slots):1;
+    LiteralSkip skip=width<=SearchBlockSize&&(text==null||length>=SearchBlockSize)?LiteralSkip.ForLiteral(needle,comparison):null;
+    ITextSource buffered=text==null&&skip!=null?source:null;
     if(workers==1){
         var result=new List<int>();
-        ScanLiteralRange(source,text,needle,comparison,token,from,limit,result,null);
+        var writer=buffered==null?null:SearchBufferWriter.Rent(buffered);
+        try{ScanPlannedRange(source,text,needle,comparison,token,from,limit,result,null,skip,writer);}
+        finally{if(writer!=null)writer.Release();}
+        token.ThrowIfCancellationRequested();
         return result;
     }
     var bounds=new int[workers+1];
     bounds[0]=from;
     for(int i=1;i<workers;i++)bounds[i]=from+(int)((long)slots*i/workers)*width;
     bounds[workers]=limit;
-    var parts=new List<int>[workers];
-    Parallel.For(0,workers,new ParallelOptions {MaxDegreeOfParallelism=workers,CancellationToken=token},delegate(int worker){
-        var hits=new List<int>();
-        ScanLiteralRange(source,text,needle,comparison,token,bounds[worker],bounds[worker+1],hits,null);
-        parts[worker]=hits;
-    });
-    var merged=parts[0];
-    int capacity=merged.Count;
-    for(int i=1;i<workers;i++)capacity+=parts[i].Count;
-    if(merged.Capacity<capacity)merged.Capacity=capacity;
-    for(int i=1;i<workers;i++){
+    var parts=new SearchBufferWriter[workers];
+    try{
+        Parallel.For(0,workers,new ParallelOptions {MaxDegreeOfParallelism=workers,CancellationToken=token},delegate(int worker){
+            var part=parts[worker]=SearchBufferWriter.Rent(buffered);
+            ScanPlannedRange(source,text,needle,comparison,token,bounds[worker],bounds[worker+1],part.Hits,null,skip,part);
+        });
+        int capacity=0;
+        for(int i=0;i<workers;i++)capacity+=parts[i].Hits.Count;
+        var merged=new List<int>(capacity);
+        merged.AddRange(parts[0].Hits);
+        for(int i=1;i<workers;i++){
+            token.ThrowIfCancellationRequested();
+            int next=merged.Count==0?0:merged[merged.Count-1]+width;
+            ScanPlannedRange(source,text,needle,comparison,token,Math.Max(next,bounds[i]),bounds[i+1],merged,parts[i].Hits,skip,parts[i]);
+        }
         token.ThrowIfCancellationRequested();
-        int next=merged.Count==0?0:merged[merged.Count-1]+width;
-        ScanLiteralRange(source,text,needle,comparison,token,Math.Max(next,bounds[i]),bounds[i+1],merged,parts[i]);
-    }
-    return merged;
+        return merged;
+    }finally{foreach(var part in parts)if(part!=null)part.Release();}
 }
-static void ScanLiteralRange(ITextSource source,string text,string needle,StringComparison comparison,CancellationToken token,int at,int until,List<int> hits,List<int> suffix){
+static void ScanPlannedRange(ITextSource source,string text,string needle,StringComparison comparison,CancellationToken token,int at,int until,List<int> hits,List<int> suffix,LiteralSkip skip,SearchBufferWriter writer){
     int width=needle.Length,blockSize=Math.Max(SearchBlockSize,width);
     int blockEnd=0,origin=0,saved=0;
     string segment=text;
+    char[] buffer=null;
+    bool native=skip==null;
     while(at<until){
         token.ThrowIfCancellationRequested();
         if(suffix!=null){
@@ -90,14 +227,22 @@ static void ScanLiteralRange(ITextSource source,string text,string needle,String
         }
         if(at>=blockEnd){
             blockEnd=at+Math.Min(blockSize,until-at);
+            native=skip==null;
             if(text==null){
                 origin=at;
-                segment=source.GetText(at,blockEnd-at+(width-1));
+                int size=blockEnd-at+(width-1);
+                if(native)segment=source.GetText(at,size);
+                else{buffer=writer.Fill(source,at,size);segment=null;}
             }
         }
         int local=at-origin;
-        int found=segment[local]==needle[0]&&String.CompareOrdinal(segment,local,needle,0,width)==0
-            ?local:segment.IndexOf(needle,local,blockEnd-at+(width-1),comparison);
+        int found=native?LiteralSkip.UseFramework:skip.Find(text,buffer,local,blockEnd-origin);
+        if(found==LiteralSkip.UseFramework){
+            native=true;
+            if(segment==null)segment=new string(buffer,0,blockEnd-origin+(width-1));
+            found=segment[local]==needle[0]&&String.CompareOrdinal(segment,local,needle,0,width)==0
+                ?local:segment.IndexOf(needle,local,blockEnd-at+(width-1),comparison);
+        }
         if(found<0){at=blockEnd;continue;}
         hits.Add(origin+found);
         at=origin+found+width;
@@ -119,6 +264,7 @@ bool RefreshParallelSearch(bool retryTimeout=false){
     TextDocument anchorDocument=sameRefOnly?pendingSearchAnchorDocument:null;
     bool afterCaption=sameRefOnly&&pendingSearchAfterCaption;
     Action replace=sameRefOnly?pendingReplace:null;
+    ITextSource snapshot=pendingRegexSnapshot!=null&&parallelSearchKey.Equals(key)?pendingRegexSnapshot:null;
     CancelParallelSearch();
     pendingReplace=replace;
     pendingSearchDirection=direction;
@@ -130,7 +276,9 @@ bool RefreshParallelSearch(bool retryTimeout=false){
     parallelSearchKey=key;parallelSearchDocument=key.Document;parallelSearchVersion=key.Version as ITextSourceVersion;parallelSearchQuery=QueryText();parallelSearchComparison=Comparison;
     parallelSearchCancellation=new CancellationTokenSource();
     matchCount.Text=T("검색 중…");matchCount.ToolTip=null;RefreshReplaceButtonState();UpdateSearchHighlight(null,-1);
-    StartLargeSearch(parallelSearchCancellation,key.LiveVisible?null:parallelSearchDocument.CreateSnapshot(),parallelSearchKey,parallelSearchQuery,parallelSearchComparison);
+    if(!key.LiveVisible&&snapshot==null)snapshot=parallelSearchDocument.CreateSnapshot();
+    if(key.RegexOn&&!key.LiveVisible&&!key.ScopeActive&&ImmutableSearchSnapshot(snapshot))pendingRegexSnapshot=snapshot;
+    StartLargeSearch(parallelSearchCancellation,snapshot,parallelSearchKey,parallelSearchQuery,parallelSearchComparison);
     return true;
 }
 bool CanPublishParallelSearch(CancellationTokenSource request){return !searchWindowClosed&&parallelSearchCancellation==request&&searchHost.Visibility==Visibility.Visible&&ParallelSearchKeyCurrent();}
@@ -198,5 +346,6 @@ async void RunLargeSearch(CancellationTokenSource cancellation,ITextSource snaps
         if(Dispatcher.CheckAccess())restart();else if(!Dispatcher.HasShutdownStarted)Dispatcher.BeginInvoke(restart);
     }
     catch(Exception){if(CanPublishParallelSearch(cancellation))matchCount.Text=T("검색 실패");}
+    finally{if(parallelSearchCancellation==cancellation)pendingRegexSnapshot=null;}
 }
 }}

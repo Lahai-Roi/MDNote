@@ -27,6 +27,7 @@ public partial class MainWindow {
     Button sidebarSearchButton,sidebarSearchClear;
     Border sidebarSearchSlot,sidebarSearchFrame;
     TextBox sidebarSearchBox;
+    string sidebarSearchComposing="";
     TextBlock sidebarSearchHint,sidebarSearchCount;
     bool outlineSearchOpen,folderSearchOpen,sidebarSearchSyncing;
     string outlineSearchQuery=String.Empty,folderSearchQuery=String.Empty,outlineSearchStatus=String.Empty,folderSearchStatus=String.Empty;
@@ -44,7 +45,7 @@ public partial class MainWindow {
         sidebarSearchButton=CreateSidebarSearchButton();Grid.SetColumn(sidebarSearchButton,2);tabHeader.Children.Add(sidebarSearchButton);
         var tabFrame=new Border {Child=tabHeader,BorderThickness=new Thickness(0,0,0,1)};tabFrame.SetResourceReference(Border.BorderBrushProperty,"Line");
         var hostGrid=new Grid();hostGrid.RowDefinitions.Add(new RowDefinition {Height=GridLength.Auto});hostGrid.RowDefinitions.Add(new RowDefinition {Height=GridLength.Auto});hostGrid.RowDefinitions.Add(new RowDefinition {Height=new GridLength(1,GridUnitType.Star)});hostGrid.Children.Add(tabFrame);Grid.SetRow(outlineBody,2);outlineBody.Children.Add(outline);hostGrid.Children.Add(outlineBody);outlineHostGrid=hostGrid;
-        outlineHost.Child=hostGrid;outlineHost.SetResourceReference(Border.BackgroundProperty,"Ribbon");outlineHost.SetResourceReference(Border.BorderBrushProperty,"Line");outlineHost.BorderThickness=new Thickness(1,0,0,0);DockPanel.SetDock(outlineHost,Dock.Right);root.Children.Add(outlineHost);UpdateOutlineTabChrome();
+        outlineHost.Child=hostGrid;outlineHost.SetResourceReference(Border.BackgroundProperty,"Ribbon");outlineHost.SetResourceReference(Border.BorderBrushProperty,"Line");outlineHost.BorderThickness=new Thickness(1,0,0,0);DockPanel.SetDock(outlineHost,Dock.Right);root.Children.Add(outlineHost);UpdateOutlineTabChrome();System.Windows.Input.KeyboardNavigation.SetTabNavigation(outlineHost,outline.Visibility==Visibility.Visible?System.Windows.Input.KeyboardNavigationMode.Continue:System.Windows.Input.KeyboardNavigationMode.None);
         outlineGrip.Template=(ControlTemplate)System.Windows.Markup.XamlReader.Parse("<ControlTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' TargetType='Thumb'><Border Background='{TemplateBinding Background}'/></ControlTemplate>");outlineGrip.SetResourceReference(Control.BackgroundProperty,"Line");DockPanel.SetDock(outlineGrip,Dock.Right);root.Children.Add(outlineGrip);outline.IsVisibleChanged+=delegate{bool shown=outline.Visibility==Visibility.Visible;outlinePanelOpen=shown;if(shown)ApplyOutlinePanelWidth();else outlineHost.Width=0;outlineGrip.Visibility=outline.Visibility;if(folderPanel!=null)folderPanel.Visibility=shown&&outlineFilesTab?Visibility.Visible:Visibility.Collapsed;Active(outlineButton,shown);outlineButton.ToolTip=OutlineToggleTip();if(outlineMenuToggle!=null)outlineMenuToggle.IsChecked=shown;System.Windows.Input.KeyboardNavigation.SetTabNavigation(outlineHost,shown?System.Windows.Input.KeyboardNavigationMode.Continue:System.Windows.Input.KeyboardNavigationMode.None);if(!shown&&outlineHost.IsKeyboardFocusWithin&&source!=null&&IsActive)source.Focus();if(!shown)SyncFolderSearch();HideImmersionChrome();};outline.SizeChanged+=delegate{if(outline.Visibility==Visibility.Visible&&outlineHost.Width>0&&!Double.IsNaN(outline.Width)&&Math.Abs(outlineHost.Width-outline.Width)>0.1)ApplyOutlinePanelWidth();};
         outlineGrip.DragStarted+=delegate{BeginOutlineDrag();};
         outlineGrip.DragDelta+=delegate(object sender,System.Windows.Controls.Primitives.DragDeltaEventArgs args){
@@ -136,7 +137,13 @@ public partial class MainWindow {
         var slot=new Border {Child=frame,Padding=new Thickness(8,6,8,6),BorderThickness=new Thickness(0,0,0,1),Visibility=Visibility.Collapsed};
         slot.SetResourceReference(Border.BackgroundProperty,"Ribbon");slot.SetResourceReference(Border.BorderBrushProperty,"Line");Grid.SetRow(slot,1);
         box.GotKeyboardFocus+=delegate{frame.SetResourceReference(Border.BorderBrushProperty,"Accent");};
-        box.LostKeyboardFocus+=delegate{frame.SetResourceReference(Border.BorderBrushProperty,"ButtonLine");};
+        box.LostKeyboardFocus+=delegate{sidebarSearchComposing="";frame.SetResourceReference(Border.BorderBrushProperty,"ButtonLine");};
+        System.Windows.Input.TextCompositionEventHandler trackComposition=delegate(object sender,System.Windows.Input.TextCompositionEventArgs e){
+            sidebarSearchComposing=e.TextComposition==null?"":(e.TextComposition.CompositionText??"");
+        };
+        System.Windows.Input.TextCompositionManager.AddPreviewTextInputStartHandler(box,trackComposition);
+        System.Windows.Input.TextCompositionManager.AddPreviewTextInputUpdateHandler(box,trackComposition);
+        System.Windows.Input.TextCompositionManager.AddPreviewTextInputHandler(box,delegate{sidebarSearchComposing="";});
         box.TextChanged+=delegate{
             if(sidebarSearchSyncing||!ActiveSidebarSearchOpen())return;
             if(outlineFilesTab)SetFolderSearchQuery(box.Text);else SetOutlineSearchQuery(box.Text);
@@ -197,7 +204,8 @@ public partial class MainWindow {
         if(open)FocusSidebarSearchBox();
     }
     void ToggleSidebarSearch(){
-        if(ActiveSidebarSearchOpen())CloseSidebarSearch();else SetSidebarSearchOpen(true);
+        if(ActiveSidebarSearchOpen())CloseSidebarSearch();
+        else RunAfterEditorComposition("sidebar search",delegate{if(!ActiveSidebarSearchOpen())SetSidebarSearchOpen(true);});
     }
     void CloseSidebarSearch(){
         bool files=outlineFilesTab;
@@ -323,7 +331,7 @@ public partial class MainWindow {
         outlineButton.IsEnabled=true;
         Active(outlineButton,outline.Visibility==Visibility.Visible);
     }
-    static IEnumerable<Paragraph> EnumerateParagraphs(BlockCollection blocks){foreach(Block block in blocks){var paragraph=block as Paragraph;if(paragraph!=null)yield return paragraph;else if(block is Section){foreach(var child in EnumerateParagraphs(((Section)block).Blocks))yield return child;}else if(block is System.Windows.Documents.List){foreach(ListItem item in ((System.Windows.Documents.List)block).ListItems)foreach(var child in EnumerateParagraphs(item.Blocks))yield return child;}}}
+    static IEnumerable<Paragraph> EnumerateParagraphs(BlockCollection blocks){foreach(Block block in blocks){var paragraph=block as Paragraph;if(paragraph!=null)yield return paragraph;else if(block is Section){foreach(var child in EnumerateParagraphs(((Section)block).Blocks))yield return child;}else if(block is System.Windows.Documents.List){foreach(ListItem item in ((System.Windows.Documents.List)block).ListItems)foreach(var child in EnumerateParagraphs(item.Blocks))yield return child;}else if(block is System.Windows.Documents.Table){foreach(TableRowGroup group in ((System.Windows.Documents.Table)block).RowGroups)foreach(TableRow row in group.Rows)foreach(TableCell cell in row.Cells)foreach(var child in EnumerateParagraphs(cell.Blocks))yield return child;}}}
     static BlockCollection ParentBlocks(Block block){var parent=block.Parent;if(parent is FlowDocument)return ((FlowDocument)parent).Blocks;if(parent is Section)return ((Section)parent).Blocks;if(parent is ListItem)return ((ListItem)parent).Blocks;if(parent is TableCell)return ((TableCell)parent).Blocks;return null;}
     void SetHeading(int level){LiveHeading(level);}
     void ClearTextColor(){LiveColor(null);}

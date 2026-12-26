@@ -16,7 +16,26 @@ namespace MDNote {
 internal delegate bool UpdateOfferDialog(string version,string url);
 #endif
 public partial class MainWindow {
-    void CheckForUpdates(){UpdateChecker.Run(this);}
+    void CheckForUpdates(){if(!CanHostUpdateDialog())return;RunAfterUpdateComposition(delegate{if(CanHostUpdateDialog())UpdateChecker.Run(this);});}
+    internal bool CanHostUpdateDialog(){return IsLoaded&&!closeApproved&&!placementClosed&&!DocumentActionBlocked&&!IsDocumentDialogOpen&&!MainWindow.HasOpenDocumentDialog(Application.Current);}
+    internal bool CanShowUpdateDialog(){return CanHostUpdateDialog()&&!IsUpdateComposing();}
+    internal bool CanShowUpdateStrip(){return IsLoaded&&!closeApproved&&!placementClosed;}
+    internal bool WindowOwnsComposition(){
+        return EditorOwnsComposition()||!string.IsNullOrEmpty(searchComposing)||!string.IsNullOrEmpty(replaceComposing)||!string.IsNullOrEmpty(sidebarSearchComposing)||SourceEditor.WindowCompositionActive(this);
+    }
+    internal static bool HasActiveComposition(Application app){
+        if(app==null)return false;
+        foreach(Window candidate in app.Windows){
+            var w=candidate as MainWindow;
+            if(w!=null&&w.IsLoaded&&w.WindowOwnsComposition())return true;
+        }
+        return false;
+    }
+    internal bool IsUpdateComposing(){
+        var app=Application.Current;
+        return app!=null&&IsLoaded?HasActiveComposition(app):WindowOwnsComposition();
+    }
+    internal void RunAfterUpdateComposition(Action action){RunAfterEditorComposition("update check",action);}
     internal void UpdateDialogOpening(){try{FocusActiveSource();}catch(Exception){}}
     internal void UpdateDialogClosed(){try{if(IsLoaded)FocusActiveSource();}catch(Exception){}}
     internal static bool? autoUpdateChoice;
@@ -123,7 +142,7 @@ public partial class MainWindow {
             if(other.savedPreferences!=null){other.savedPreferences.SkippedUpdateVersion=skippedUpdateVersion;other.lastPreferences=null;}
         });
     }
-    void ClickUpdateStripDetails(Version current,Version latest,string url){UpdateChecker.ShowDetails(this,current,latest,url);}
+    void ClickUpdateStripDetails(Version current,Version latest,string url){if(!CanHostUpdateDialog())return;RunAfterUpdateComposition(delegate{if(CanHostUpdateDialog())UpdateChecker.ShowDetails(this,current,latest,url);});}
 #if PROBES
     internal void ClickUpdateStripDetails(){ClickUpdateStripLink(0);}
     internal void ClickUpdateStripSkip(){if(updateStripSkipBox!=null)updateStripSkipBox.IsChecked=updateStripSkipBox.IsChecked!=true;}
@@ -177,11 +196,12 @@ static class UpdateChecker {
     static bool inFlight,autoScheduled,manualPending;
     static MainWindow manualOwner;
 #if PROBES
-    internal static void ResetForProbe(){inFlight=false;autoScheduled=false;manualPending=false;manualOwner=null;}
+    internal static void ResetForProbe(){ClearPendingRetry();inFlight=false;autoScheduled=false;manualPending=false;manualOwner=null;}
 #endif
     internal static Version CurrentVersion(){return Normalize(Assembly.GetExecutingAssembly().GetName().Version);}
     internal static void Run(MainWindow window){Start(window,false);}
     static void Start(MainWindow window,bool auto){
+        if(!auto)ClearPendingRetry();
         if(inFlight){
             if(!auto){manualPending=true;manualOwner=window;}
 #if PROBES
@@ -218,31 +238,47 @@ static class UpdateChecker {
 #endif
         }
     }
-    static MainWindow PickOwner(MainWindow window){
-        MainWindow owner=UsableOwner(window);
+    static MainWindow PickOwner(MainWindow window,bool requireDialog){
+        MainWindow owner=UsableOwner(window,requireDialog);
+        if(owner==null&&requireDialog&&UsableOwner(window,false)!=null)return null;
         if(owner==null&&Application.Current!=null){
             foreach(Window other in Application.Current.Windows){
                 MainWindow candidate=other as MainWindow;
-                if(candidate!=null&&UsableOwner(candidate)!=null){owner=candidate;break;}
+                if(candidate!=null&&UsableOwner(candidate,requireDialog)!=null){owner=candidate;break;}
             }
         }
         return owner;
+    }
+    static DispatcherTimer retryTimer;
+    static void ClearPendingRetry(){if(retryTimer!=null){retryTimer.Stop();retryTimer=null;}}
+    static void QueueManualRetry(MainWindow window,bool ok,Version current,Version latest,string url){
+        ClearPendingRetry();
+        retryTimer=new DispatcherTimer {Interval=TimeSpan.FromMilliseconds(250)};
+        retryTimer.Tick+=delegate{
+            if(PickOwner(window,false)==null){ClearPendingRetry();return;}
+            MainWindow ready=PickOwner(window,true);
+            if(ready!=null){ClearPendingRetry();Present(ready,ok,current,latest,url);}
+        };
+        retryTimer.Start();
     }
     static void Deliver(MainWindow window,bool auto,bool ok,Version current,Version latest,string url){
         if(auto){
             if(!ok||latest==null||latest.CompareTo(current)<=0)return;
             if(IsSkipped(MainWindow.skippedUpdateVersion,latest))return;
-            MainWindow stripOwner=PickOwner(window);
+            MainWindow stripOwner=PickOwner(window,false);
             if(stripOwner!=null)stripOwner.ShowUpdateStrip(current,latest,url);
             return;
         }
-        MainWindow owner=PickOwner(window);
-        if(owner!=null)Present(owner,ok,current,latest,url);
+        ClearPendingRetry();
+        MainWindow owner=PickOwner(window,true);
+        if(owner!=null){Present(owner,ok,current,latest,url);return;}
+        if(PickOwner(window,false)!=null)QueueManualRetry(window,ok,current,latest,url);
     }
-    static MainWindow UsableOwner(MainWindow window){
+    static MainWindow UsableOwner(MainWindow window,bool requireDialog){
         try{
             if(window==null||!window.IsLoaded)return null;
             if(PresentationSource.FromVisual(window)==null)return null;
+            if(requireDialog?!window.CanShowUpdateDialog():!window.CanShowUpdateStrip())return null;
             return window;
         }catch(Exception){return null;}
     }
@@ -289,7 +325,7 @@ static class UpdateChecker {
         }
     }
     internal static void ShowDetails(MainWindow window,Version current,Version latest,string url){
-        Offer(window,current,latest,url);
+        Deliver(window,false,true,current,latest,url);
     }
 
     static bool Fetch(out Version latest,out string url){

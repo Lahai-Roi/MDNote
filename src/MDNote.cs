@@ -1338,6 +1338,7 @@ public static class Program {
         if(args.Length==2&&args[0]=="--chapter-clipboard-probe"){IsSelfTest=true;return ChapterCopyProbe.Run(args[1],true);}
         if(args.Length==2&&args[0]=="--compare-probe"){IsSelfTest=true;return CompareProbe.Run(args[1]);}
         if(args.Length==2&&args[0]=="--line-sort-probe"){IsSelfTest=true;return LineSortProbe.Run(args[1]);}
+        if(args.Length==2&&args[0]=="--line-mark-probe"){IsSelfTest=true;return LineMarkProbe.Run(args[1]);}
         if(args.Length==2&&args[0]=="--input-rule-probe"){IsSelfTest=true;return InputRuleProbe.Run(args[1]);}
         if(args.Length==2&&args[0]=="--v290-probe"){IsSelfTest=true;return MainWindow.VerifyV290(args[1]);}
         if(args.Length==2&&args[0]=="--mermaid-undo-probe"){IsSelfTest=true;return MainWindow.VerifyMermaidUndo(args[1]);}

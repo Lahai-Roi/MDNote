@@ -22,6 +22,7 @@
 - 安裝版：`MDNote-Setup-<版本>.exe`
 - 可攜版：`MDNote-<版本>-portable.zip`
 - USB 可攜版：`MDNote-<版本>-portable-usb.zip`（設定儲存在執行資料夾中）
+- **winget**：安裝用 `winget install LahaiRoi.MDNote`，更新用 `winget upgrade LahaiRoi.MDNote`
 - Windows 10/11 64 位元。未簽章，若跳出警告請點選 **其他資訊 → 仍要執行**
 
 ## 主要功能

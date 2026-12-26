@@ -496,6 +496,7 @@ static class ReadingImmersionProbe {
             /* the caret stays on line 1 while the wheel took the view away from it */
             editor.TextArea.Caret.Offset=0;Pump();Pump();
             double max=Math.Max(0,editor.ExtentHeight-editor.ViewportHeight);
+            editor.RaiseEvent(new MouseWheelEventArgs(Mouse.PrimaryDevice,Environment.TickCount,0) {RoutedEvent=Mouse.PreviewMouseWheelEvent});
             editor.ScrollToVerticalOffset(Math.Min(max,editor.ViewportHeight*4));Pump();Pump();
             int before=TopLine(editor),centres=surface==null?-1:surface.Centres;
             window.SetReadingImmersion(true);Pump();Pump();

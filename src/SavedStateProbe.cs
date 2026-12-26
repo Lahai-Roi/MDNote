@@ -531,7 +531,45 @@ internal static class SavedStateProbe {
         }
     }
 
+    static void CaseUnicodeNewlines(){
+        string[] before={"first\u2028second\nthird\n","first\r\nsecond\u2029third\r\n","A\nB\u2028C\r\nD\rE\u2029F"};
+        string[] after={"first\u2028second\r\nthird\r\n","first\nsecond\u2029third\n","A\r\nB\u2028C\r\nD\r\nE\u2029F"};
+        for(int i=0;i<before.Length;i++){
+            var doc=new ICSharpCode.AvalonEdit.Document.TextDocument(before[i]);
+            int lines=doc.LineCount;
+            string target=i==1?"\n":"\r\n",previous;byte[] mixed;
+            NewlineConverter.Normalize(doc,target,out previous,out mixed);
+            bool normalized=doc.Text==after[i]&&doc.LineCount==lines;
+            bool captured=i==2?previous==null&&mixed!=null&&mixed.Length==3&&mixed[0]==1&&mixed[1]==3&&mixed[2]==2:
+                previous==(i==0?"\n":"\r\n")&&mixed==null;
+            bool undone=NewlineConverter.Replay(doc,previous??target,target,mixed,null)&&doc.Text==before[i]&&doc.LineCount==lines;
+            bool redone=NewlineConverter.Replay(doc,target,previous,null,mixed)&&doc.Text==after[i]&&doc.LineCount==lines;
+            Assert("newline.unicode."+i,normalized&&captured&&undone&&redone,
+                "normalize="+normalized+" captured="+captured+" undo="+undone+" redo="+redone);
+            if(i==1){
+                bool forLine=NewlineConverter.ForLine(doc,doc.GetLineByNumber(2),"\r\n")=="\n";
+                Assert("newline.unicode.previous",forLine,"U+2029 line uses its previous LF");
+            }
+        }
+        var leading=new ICSharpCode.AvalonEdit.Document.TextDocument(before[0]);
+        bool selected=NewlineConverter.ForLine(leading,leading.GetLineByNumber(1),"\r\n")=="\r\n";
+        bool detected=SourceEditor.FirstDocumentDelimiter(leading)=="\n";
+        Assert("newline.unicode.leading",selected&&detected,"selected="+selected+" detected="+detected);
+        const string separatorsOnly="A\u2028B\u2029C";
+        var only=new ICSharpCode.AvalonEdit.Document.TextDocument(separatorsOnly);
+        int onlyLines=only.LineCount;
+        string onlyPrevious;byte[] onlyMixed;
+        NewlineConverter.Normalize(only,"\r\n",out onlyPrevious,out onlyMixed);
+        bool replay=NewlineConverter.Replay(only,"\n","\r\n",null,null);
+        bool rejected=!NewlineConverter.Replay(only,"\n",null,null,new byte[0])&&
+            !NewlineConverter.Replay(only,"\n",null,new byte[0],null);
+        bool fallback=NewlineConverter.ForLine(only,only.GetLineByNumber(2),"\r\n")=="\r\n"&&SourceEditor.FirstDocumentDelimiter(only)==null;
+        Assert("newline.unicode.only",onlyPrevious==null&&onlyMixed==null&&replay&&rejected&&fallback&&only.Text==separatorsOnly&&only.LineCount==onlyLines,
+            "replay="+replay+" rejected="+rejected+" fallback="+fallback);
+    }
+
     static void CaseNewlineFold(string outRoot){
+        CaseUnicodeNewlines();
         const string mixed="a\r\rb\n\nc\r\n";
         var mixedDoc=new ICSharpCode.AvalonEdit.Document.TextDocument(mixed);
         string previous;byte[] previousMixed;

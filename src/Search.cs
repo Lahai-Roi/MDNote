@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Text;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Documents;
@@ -242,8 +243,8 @@ public partial class MainWindow {
     }
     [System.Runtime.InteropServices.DllImport("imm32.dll",EntryPoint="ImmGetContext")]static extern IntPtr SearchImmGetContext(IntPtr hWnd);
     [System.Runtime.InteropServices.DllImport("imm32.dll",EntryPoint="ImmReleaseContext")]static extern bool SearchImmReleaseContext(IntPtr hWnd,IntPtr hIMC);
-    void ShowSearch(){OpenSearch(false);}
-    void ShowReplace(){if(!editing){if(DocumentActionBlocked)return;SetMode(true);if(!editing)return;}OpenSearch(true);}
+    void ShowSearch(){RunAfterEditorComposition("search",delegate{OpenSearch(false);});}
+    void ShowReplace(){RunAfterEditorComposition("replace",delegate{if(!editing){if(DocumentActionBlocked)return;SetMode(true);if(!editing)return;}OpenSearch(true);});}
     void OpenSearch(bool replace){EnsureSearchBuilt();DisarmSearchSelectionCollapse();search.Visibility=Visibility.Visible;searchHost.Visibility=Visibility.Visible;replaceRow.Visibility=replace?Visibility.Visible:Visibility.Collapsed;if(readingImmersion)ApplyPageInsets();UpdateSearchToggles();RefreshSearchNow();query.Focus();query.SelectAll();}
     void CloseSearch(){
         if(!searchBuilt){if(source!=null)source.Focus();return;}
@@ -644,13 +645,33 @@ public partial class MainWindow {
             return sourceOffset;
         }
         internal int DocumentOffset(int viewOffset){
+            int line=-1;
+            return AdvanceDocumentOffset(viewOffset,ref line);
+        }
+        internal int AdvanceDocumentOffset(int viewOffset,ref int line){
             if(LineViewStarts==null)return viewOffset;
             if(viewOffset<=0)return LineDocStarts[0];
             int last=LineViewStarts.Length-1;
             if(viewOffset>=LineViewStarts[last])return LineDocStarts[last];
             int low=0,high=last-1;
+            if((uint)line<(uint)last&&LineViewStarts[line]<=viewOffset){
+                low=line;
+                int step=1;
+                while(step<=high-low&&LineViewStarts[low+step]<=viewOffset){low+=step;step*=2;}
+                high=low+Math.Min(step-1,high-low);
+            }
             while(low<high){int mid=(low+high+1)>>1;if(LineViewStarts[mid]<=viewOffset)low=mid;else high=mid-1;}
+            line=low;
             return LineDocStarts[low]+(viewOffset-LineViewStarts[low]);
+        }
+        internal void DocumentRange(int matchPos,int visLen,int documentLength,ref int line,out int start,out int length){
+            start=AdvanceDocumentOffset(matchPos,ref line);
+            int endOffset=visLen==0?start:AdvanceDocumentOffset(matchPos+visLen,ref line);
+            if(start<0)start=0;
+            if(start>documentLength)start=documentLength;
+            if(endOffset<start)endOffset=start;
+            if(endOffset>documentLength)endOffset=documentLength;
+            length=endOffset-start;
         }
     }
     ICSharpCode.AvalonEdit.Document.TextDocument rawLfDocument;
@@ -679,19 +700,20 @@ public partial class MainWindow {
         if(String.IsNullOrEmpty(raw)||raw.IndexOf('\r')<0){
             lfText=raw??"";lineViewStarts=null;lineDocStarts=null;return;
         }
-        NormalizeLfBuffer(raw.ToCharArray(),System.Threading.CancellationToken.None,out lfText,out lineViewStarts,out lineDocStarts);
+        CompactLfSnapshot(new StringTextSource(raw),System.Threading.CancellationToken.None,out lfText,out lineViewStarts,out lineDocStarts,0);
     }
     static bool SplitsCrLf(ITextSource text,int offset){
         return offset>0&&offset<text.TextLength&&text.GetCharAt(offset)=='\n'&&text.GetCharAt(offset-1)=='\r';
     }
     static void BuildScopedLfView(SearchMap map,ITextSource source,System.Threading.CancellationToken token){
+        token.ThrowIfCancellationRequested();
         int start=map.ScopeStart,end=map.ScopeEnd;
         if(start<end&&SplitsCrLf(source,start))start++;
         map.SplitStartPair=SplitsSourcePair(source,start);
         map.SplitEndPair=SplitsSourcePair(source,end);
         if(map.LineViewStarts!=null)return;
         string text;
-        BuildSnapshotLfView(source.CreateSnapshot(start,end-start),token,out text,out map.LineViewStarts,out map.LineDocStarts,start);
+        ReadLfSnapshot(source.CreateSnapshot(start,end-start),token,out text,out map.LineViewStarts,out map.LineDocStarts,start);
         if(map.LineViewStarts==null){
             map.LineViewStarts=new int[]{0,text.Length};
             map.LineDocStarts=new int[]{start,end};
@@ -699,45 +721,123 @@ public partial class MainWindow {
         if(start<end&&SplitsCrLf(source,end))map.LineDocStarts[map.LineDocStarts.Length-1]++;
         map.Text=text;
     }
-    static void BuildSnapshotLfView(ITextSource snapshot,System.Threading.CancellationToken token,out string lfText,out int[] lineViewStarts,out int[] lineDocStarts,int origin=0){
-        int length=snapshot.TextLength;
-        if(snapshot.IndexOf('\r',0,length)<0){
-            lfText=snapshot.Text;lineViewStarts=null;lineDocStarts=null;return;
-        }
-        token.ThrowIfCancellationRequested();
-        var buffer=new char[length];
-        using(var reader=snapshot.CreateReader()){
-            for(int at=0;at<length;){
-                token.ThrowIfCancellationRequested();
-                int size=Math.Min(length-at,SearchBlockSize);
-                if(reader.ReadBlock(buffer,at,size)!=size)throw new System.IO.EndOfStreamException();
-                at+=size;
+    sealed class LfSnapshot {
+        internal static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ITextSource,LfSnapshot> Views=
+            new System.Runtime.CompilerServices.ConditionalWeakTable<ITextSource,LfSnapshot>();
+        static readonly WeakReference latest=new WeakReference(null);
+        internal readonly string Text;
+        internal readonly int[] ViewStarts,DocStarts;
+        internal LfSnapshot(string text,int[] views,int[] docs){Text=text;ViewStarts=views;DocStarts=docs;}
+        internal void Remember(ITextSource snapshot){
+            lock(Views){
+                var previous=latest.Target as ITextSource;
+                if(Object.ReferenceEquals(previous,snapshot))return;
+                if(previous!=null)Views.Remove(previous);
+                Views.Add(snapshot,this);
+                latest.Target=snapshot;
             }
         }
-        NormalizeLfBuffer(buffer,token,out lfText,out lineViewStarts,out lineDocStarts,origin);
     }
-    static void NormalizeLfBuffer(char[] buffer,System.Threading.CancellationToken token,out string lfText,out int[] lineViewStarts,out int[] lineDocStarts,int origin=0){
-        int size=2;
-        for(int i=0;i<buffer.Length;i++){
-            if((i&16383)==0)token.ThrowIfCancellationRequested();
-            if(buffer[i]=='\r'||(buffer[i]=='\n'&&(i==0||buffer[i-1]!='\r')))size++;
-        }
-        lineViewStarts=new int[size];lineDocStarts=new int[size];
-        lineDocStarts[0]=origin;
-        int line=1,written=0;
-        for(int i=0;i<buffer.Length;i++){
-            if((written&16383)==0)token.ThrowIfCancellationRequested();
-            char c=buffer[i];
-            if(c=='\r'){
-                if(i+1<buffer.Length&&buffer[i+1]=='\n')i++;
-                c='\n';
-            }
-            buffer[written++]=c;
-            if(c=='\n'){lineViewStarts[line]=written;lineDocStarts[line++]=origin+i+1;}
-        }
-        lineViewStarts[line]=written;lineDocStarts[line]=origin+buffer.Length;
+    static void BuildSnapshotLfView(ITextSource snapshot,System.Threading.CancellationToken token,out string lfText,out int[] lineViewStarts,out int[] lineDocStarts,int origin=0){
         token.ThrowIfCancellationRequested();
-        lfText=new string(buffer,0,written);
+        bool retain=origin==0&&snapshot.TextLength>=ParallelSearchThreshold&&ImmutableSearchSnapshot(snapshot);
+        LfSnapshot view;
+        if(retain&&LfSnapshot.Views.TryGetValue(snapshot,out view)){
+            lfText=view.Text;lineViewStarts=view.ViewStarts;lineDocStarts=view.DocStarts;
+            return;
+        }
+        ReadLfSnapshot(snapshot,token,out lfText,out lineViewStarts,out lineDocStarts,origin);
+        if(retain)new LfSnapshot(lfText,lineViewStarts,lineDocStarts).Remember(snapshot);
+    }
+    static void ReadLfSnapshot(ITextSource snapshot,System.Threading.CancellationToken token,out string lfText,out int[] lineViewStarts,out int[] lineDocStarts,int origin){
+        token.ThrowIfCancellationRequested();
+        if(!ImmutableSearchSnapshot(snapshot))snapshot=new StringTextSource(snapshot.Text);
+        int length=snapshot.TextLength;
+        for(int at=0;at<length;){
+            token.ThrowIfCancellationRequested();
+            int count=Math.Min(SearchBlockSize,length-at);
+            if(snapshot.IndexOf('\r',at,count)>=0){
+                CompactLfSnapshot(snapshot,token,out lfText,out lineViewStarts,out lineDocStarts,origin);
+                return;
+            }
+            at+=count;
+        }
+        token.ThrowIfCancellationRequested();
+        lfText=snapshot.Text;lineViewStarts=null;lineDocStarts=null;
+        token.ThrowIfCancellationRequested();
+    }
+    sealed class LfPart {
+        internal int Start,End,FirstLine,ViewStart,ViewLength,Lines;
+        internal SearchBufferWriter Writer;
+        internal void Read(ITextSource snapshot,System.Threading.CancellationToken token,IntPtr destination,int[] views,int[] docs,int origin){
+            if(Writer==null)Writer=SearchBufferWriter.Rent(snapshot);
+            int offset=Start,written=0,line=FirstLine;
+            while(offset<End){
+                token.ThrowIfCancellationRequested();
+                int count=Math.Min(End-offset,SearchBlockSize);
+                char[] buffer=Writer.Fill(snapshot,offset,count);
+                if(offset+count<End&&buffer[count-1]=='\r')count--;
+                if(views==null){
+                    for(int i=0;i<count;i++){
+                        char c=buffer[i];
+                        if(c>'\r')continue;
+                        if(c=='\r'){
+                            Lines++;
+                            if(i+1<count&&buffer[i+1]=='\n'){i++;ViewLength--;}
+                        }else if(c=='\n')Lines++;
+                    }
+                    ViewLength+=count;
+                }else{
+                    int size=0;
+                    for(int i=0;i<count;i++){
+                        char c=buffer[i];
+                        if(c!='\r'&&c!='\n'){buffer[size++]=c;continue;}
+                        if(c=='\r'&&i+1<count&&buffer[i+1]=='\n')i++;
+                        buffer[size++]='\n';
+                        views[line]=ViewStart+written+size;docs[line++]=origin+offset+i+1;
+                    }
+                    if(size>ViewLength-written)throw new System.IO.InvalidDataException();
+                    Marshal.Copy(buffer,0,IntPtr.Add(destination,checked((ViewStart+written)*2)),size);
+                    written+=size;
+                }
+                offset+=count;
+            }
+            if(views!=null&&(written!=ViewLength||line!=FirstLine+Lines))throw new System.IO.InvalidDataException();
+        }
+    }
+    static void CompactLfSnapshot(ITextSource snapshot,System.Threading.CancellationToken token,out string lfText,out int[] lineViewStarts,out int[] lineDocStarts,int origin){
+        int length=snapshot.TextLength,workers=SearchWorkers(length,length);
+        var parts=new LfPart[workers];
+        int start=0;
+        for(int i=0;i<workers;i++){
+            int end=(int)((long)length*(i+1)/workers);
+            if(SplitsCrLf(snapshot,end))end++;
+            parts[i]=new LfPart {Start=start,End=end};
+            start=end;
+        }
+        var options=new System.Threading.Tasks.ParallelOptions {MaxDegreeOfParallelism=workers,CancellationToken=token};
+        try{
+            if(workers==1)parts[0].Read(snapshot,token,IntPtr.Zero,null,null,origin);
+            else System.Threading.Tasks.Parallel.For(0,workers,options,delegate(int i){parts[i].Read(snapshot,token,IntPtr.Zero,null,null,origin);});
+            int lines=1,size=0;
+            foreach(var part in parts){
+                part.FirstLine=lines;part.ViewStart=size;
+                lines+=part.Lines;size+=part.ViewLength;
+            }
+            token.ThrowIfCancellationRequested();
+            int[] views=new int[lines+1],docs=new int[lines+1];
+            docs[0]=origin;views[lines]=size;docs[lines]=origin+length;
+            // Only the unpublished string is pinned; workers own disjoint slices and join before publication.
+            string result=new string('\0',size);
+            GCHandle pin=GCHandle.Alloc(result,GCHandleType.Pinned);
+            try{
+                IntPtr address=pin.AddrOfPinnedObject();
+                if(workers==1)parts[0].Read(snapshot,token,address,views,docs,origin);
+                else System.Threading.Tasks.Parallel.For(0,workers,options,delegate(int i){parts[i].Read(snapshot,token,address,views,docs,origin);});
+            }finally{pin.Free();}
+            token.ThrowIfCancellationRequested();
+            lfText=result;lineViewStarts=views;lineDocStarts=docs;
+        }finally{foreach(var part in parts)if(part.Writer!=null)part.Writer.Release();}
     }
     bool LiveVisibleSearch {get{return CodeMode&&LivePreviewAttached&&livePreview.SearchHiddenMarkup;}}
     static SearchMap FromVisibleProjection(MarkdownLivePreview.Session.VisibleProjection proj){
@@ -883,51 +983,157 @@ public partial class MainWindow {
         internal int Length {get{return Match.Length;}}
         internal MapRegexMatch(Rx.Match match,int runStart,int runEnd){Match=match;RunStart=runStart;RunEnd=runEnd;}
     }
+    struct MapRegexCursor {
+        readonly SearchMap map;
+        readonly string text;
+        readonly List<int> runs;
+        int next,start,end;
+        string run;
+        Rx.Match found;
+        internal MapRegexCursor(SearchMap map,System.Threading.CancellationToken token){
+            this.map=map;text=map.Text;
+            runs=map.ScopeStart<0?null:SearchScopeRuns(map,text.Length,token);
+            next=start=0;end=text.Length;run=runs==null?text:null;found=null;
+        }
+        internal bool MoveNext(Rx.Regex regex,System.Threading.CancellationToken token,int budgetMilliseconds,System.Diagnostics.Stopwatch clock,out MapRegexMatch match){
+            while(true){
+                if(run==null){
+                    if(runs==null||next>=runs.Count){match=default(MapRegexMatch);return false;}
+                    start=runs[next++];end=runs[next++];run=text.Substring(start,end-start);
+                }
+                found=NextRegexMatch(regex,run,found,token,budgetMilliseconds,clock);
+                if(found==null){run=null;continue;}
+                int index=start+found.Index;
+                if(found.Length==0?SplitsMapSourcePair(map,index):runs!=null&&!ValidMatchSpan(map,index,found.Length))continue;
+                if(runs!=null&&!SearchScopeKeeps(map,index,found.Length))continue;
+                match=new MapRegexMatch(found,start,end);return true;
+            }
+        }
+    }
     static IEnumerable<MapRegexMatch> EnumerateMapRegex(SearchMap map,Rx.Regex regex,System.Threading.CancellationToken token,int budgetMilliseconds,System.Diagnostics.Stopwatch clock){
         if(clock==null)clock=System.Diagnostics.Stopwatch.StartNew();
-        string text=map.Text;
-        if(map.ScopeStart<0){
-            foreach(Rx.Match found in EnumerateRegex(regex,text,token,budgetMilliseconds,clock)){
-                if(found.Length==0&&SplitsMapSourcePair(map,found.Index))continue;
-                yield return new MapRegexMatch(found,0,text.Length);
-            }
-            yield break;
-        }
-        List<int> runs=SearchScopeRuns(map,text.Length,token);
-        for(int r=0;r<runs.Count;r+=2){
-            int start=runs[r],end=runs[r+1];
-            string run=text.Substring(start,end-start);
-            foreach(Rx.Match found in EnumerateRegex(regex,run,token,budgetMilliseconds,clock)){
-                int index=start+found.Index;
-                if(found.Length==0?SplitsMapSourcePair(map,index):!ValidMatchSpan(map,index,found.Length))continue;
-                if(SearchScopeKeeps(map,index,found.Length))yield return new MapRegexMatch(found,start,end);
-            }
-        }
+        var cursor=new MapRegexCursor(map,token);
+        MapRegexMatch match;
+        while(cursor.MoveNext(regex,token,budgetMilliseconds,clock,out match))yield return match;
     }
     static IEnumerable<Rx.Match> EnumerateRegex(Rx.Regex regex,string text,System.Threading.CancellationToken token,int budgetMilliseconds,System.Diagnostics.Stopwatch clock=null){
         if(clock==null)clock=System.Diagnostics.Stopwatch.StartNew();
         Rx.Match found=null;
+        while((found=NextRegexMatch(regex,text,found,token,budgetMilliseconds,clock))!=null)yield return found;
+    }
+    static Rx.Match NextRegexMatch(Rx.Regex regex,string text,Rx.Match found,System.Threading.CancellationToken token,int budgetMilliseconds,System.Diagnostics.Stopwatch clock){
         while(true){
             CheckRegexBudget(regex,text,token,budgetMilliseconds,clock);
             found=found==null?regex.Match(text):found.NextMatch();
             CheckRegexBudget(regex,text,token,budgetMilliseconds,clock);
-            if(!found.Success)yield break;
-            if(found.Length==0||ValidSurrogateSpan(text,found.Index,found.Length))yield return found;
+            if(!found.Success)return null;
+            if(found.Length==0||ValidSurrogateSpan(text,found.Index,found.Length))return found;
         }
     }
-    static void CheckRegexBudget(Rx.Regex regex,string text,System.Threading.CancellationToken token,int budgetMilliseconds,System.Diagnostics.Stopwatch clock){
+    static long CheckRegexBudget(Rx.Regex regex,string text,System.Threading.CancellationToken token,int budgetMilliseconds,System.Diagnostics.Stopwatch clock){
         token.ThrowIfCancellationRequested();
-        if(clock.ElapsedMilliseconds>=budgetMilliseconds)throw new Rx.RegexMatchTimeoutException(text,regex.ToString(),TimeSpan.FromMilliseconds(budgetMilliseconds));
+        long now=clock.ElapsedMilliseconds;
+        if(now>=budgetMilliseconds)throw new Rx.RegexMatchTimeoutException(text,regex.ToString(),TimeSpan.FromMilliseconds(budgetMilliseconds));
+        return now;
     }
     static void ScanRegex(Rx.Regex regex,string text,List<int> starts,List<int> lengths,System.Threading.CancellationToken token,int budgetMilliseconds){
         if(regex==null||String.IsNullOrEmpty(text))return;
         foreach(Rx.Match found in EnumerateRegex(regex,text,token,budgetMilliseconds,null)){starts.Add(found.Index);lengths.Add(found.Length);}
     }
+    static LiteralSkip LinearRegexPrefix(Rx.Regex regex,string pattern){
+        const Rx.RegexOptions allowed=Rx.RegexOptions.IgnoreCase|Rx.RegexOptions.Multiline|Rx.RegexOptions.Singleline|Rx.RegexOptions.CultureInvariant|Rx.RegexOptions.Compiled|Rx.RegexOptions.ExplicitCapture;
+        if((regex.Options&~allowed)!=0||pattern.Length==0||pattern.Length>SearchBlockSize)return null;
+        bool ignoreCase=(regex.Options&Rx.RegexOptions.IgnoreCase)!=0;
+        if(ignoreCase&&(regex.Options&Rx.RegexOptions.CultureInvariant)==0)return null;
+        int width=pattern.Length;
+        bool afterRepeat=false,space=false;
+        for(int i=0;i<pattern.Length;i++){
+            char c=pattern[i];
+            bool repeat=c=='\\',white;
+            if(repeat){
+                if(i==0||i+2>=pattern.Length||pattern[i+2]!='+'||(pattern[i+1]!='s'&&pattern[i+1]!='S'))return null;
+                width=Math.Min(width,i);
+                white=pattern[i+1]=='s';i+=2;
+            }else{
+                if(".^$*+?{}[]()|".IndexOf(c)>=0||Char.IsSurrogate(c))return null;
+                if(ignoreCase&&c>=128&&Char.ToUpperInvariant(c)!=Char.ToLowerInvariant(c))return null;
+                white=Char.IsWhiteSpace(c);
+            }
+            if(afterRepeat&&space==white)return null;
+            afterRepeat=repeat;space=white;
+        }
+        return new LiteralSkip(pattern.Substring(0,width),ignoreCase,true);
+    }
+    static long LinearRegexTime(Rx.Regex regex,string text,System.Threading.CancellationToken token,int budget,System.Diagnostics.Stopwatch clock,long started){
+        long now=CheckRegexBudget(regex,text,token,budget,clock);
+        if(regex.MatchTimeout!=Rx.Regex.InfiniteMatchTimeout&&now-started>=regex.MatchTimeout.TotalMilliseconds)
+            throw new Rx.RegexMatchTimeoutException(text,regex.ToString(),regex.MatchTimeout);
+        return now;
+    }
+    static bool CollectLinearRegex(Rx.Regex regex,string text,List<int> starts,List<int> lengths,System.Threading.CancellationToken token,int budget,System.Diagnostics.Stopwatch clock){
+        token.ThrowIfCancellationRequested();
+        if(regex.GetType()!=typeof(Rx.Regex))return false;
+        string pattern=regex.ToString();
+        LiteralSkip prefix=LinearRegexPrefix(regex,pattern);
+        if(prefix==null)return false;
+        int width=prefix.Word.Length,at=0,limit=text.Length-width+1,lastCheck=0;
+        bool ignoreCase=(regex.Options&Rx.RegexOptions.IgnoreCase)!=0;
+        bool timed=regex.MatchTimeout!=Rx.Regex.InfiniteMatchTimeout;
+        long started=CheckRegexBudget(regex,text,token,budget,clock),rejected=0;
+        while(at<limit){
+            int stop=at+Math.Min(limit-at,SearchBlockSize);
+            int hit=prefix.Find(text,null,at,stop);
+            if(hit==LiteralSkip.UseFramework)return false;
+            if(hit<0){
+                LinearRegexTime(regex,text,token,budget,clock,started);
+                at=stop;continue;
+            }
+            int end=hit+width,i=width;
+            for(;i<pattern.Length;i++){
+                char c=pattern[i];
+                if(c=='\\'){
+                    bool white=pattern[i+1]=='s';
+                    int first=end;
+                    while(end<text.Length&&Char.IsWhiteSpace(text[end])==white){
+                        end++;
+                        if((end&(SearchBlockSize-1))==0)LinearRegexTime(regex,text,token,budget,clock,started);
+                    }
+                    if(first==end)break;
+                    i+=2;
+                }else{
+                    if(end==text.Length||text[end]!=c&&(!ignoreCase||Char.ToLowerInvariant(text[end])!=Char.ToLowerInvariant(c)))break;
+                    end++;
+                }
+            }
+            if(i<pattern.Length){
+                LinearRegexTime(regex,text,token,budget,clock,started);
+                rejected+=end-hit;
+                if(rejected>text.Length)return false;
+                at=hit+1;continue;
+            }
+            if(timed||end-lastCheck>=SearchBlockSize){
+                started=LinearRegexTime(regex,text,token,budget,clock,started);
+                lastCheck=end;
+            }
+            if(ValidSurrogateSpan(text,hit,end-hit)){starts.Add(hit);lengths.Add(end-hit);}
+            at=end;
+        }
+        CheckRegexBudget(regex,text,token,budget,clock);
+        return true;
+    }
     static List<int> CollectRegexMatches(SearchMap map,Rx.Regex regex,System.Threading.CancellationToken token,int budgetMilliseconds){
+        token.ThrowIfCancellationRequested();
         var starts=new List<int>();var lengths=new List<int>();
         map.Lengths=lengths;
         if(regex!=null){
-            try{foreach(MapRegexMatch found in EnumerateMapRegex(map,regex,token,budgetMilliseconds,null)){starts.Add(found.Index);lengths.Add(found.Length);}}
+            try{
+                var clock=System.Diagnostics.Stopwatch.StartNew();
+                if(map.ScopeStart<0&&CollectLinearRegex(regex,map.Text,starts,lengths,token,budgetMilliseconds,clock))return starts;
+                starts.Clear();lengths.Clear();
+                var cursor=new MapRegexCursor(map,token);
+                MapRegexMatch found;
+                while(cursor.MoveNext(regex,token,budgetMilliseconds,clock,out found)){starts.Add(found.Index);lengths.Add(found.Length);}
+            }
             catch(Rx.RegexMatchTimeoutException){starts.Clear();lengths.Clear();map.TimedOut=true;}
         }
         return starts;
@@ -1225,18 +1431,21 @@ public partial class MainWindow {
         }
         source.ScrollToLine(source.GetLineIndexFromCharacterIndex(at));
         bool windowRevealed=LongLineWindow.Reveal(source,at,length);
+        if(!source.WordWrap&&!windowRevealed)RevealSourceHorizontally(at,length);
         // Deferred long-line layout can move the match out of view after the initial reveal.
         QueueSearchCaretReveal();
-        if(!source.WordWrap&&!windowRevealed)RevealSourceHorizontally(at,length);
-        var focusSurface=FocusSurfaceOf(source);if(focusSurface!=null)focusSurface.CentreAfterJump();
+        ViewHold.End(source);var focusSurface=FocusSurfaceOf(source);if(focusSurface!=null)focusSurface.CentreAfterJump();
         if(recordNavHistory)RecordNavigationJump(origin,at);
         return true;
     }
     void QueueSearchCaretReveal(){
         SourceEditor editor=source;
         if(editor==null)return;
+        int expectedCaret=editor.CaretOffset;
+        int expectedScrollVer=editor.ExternalScrollVersion;
         editor.Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background,new Action(delegate{
             if(!Object.ReferenceEquals(editor,source)||editor.Document==null)return;
+            if(editor.CaretOffset!=expectedCaret||editor.ExternalScrollVersion!=expectedScrollVer)return;
             if(!CaretRowOnScreen(editor))MarkdownLivePreview.Session.SafeBringCaretToView(editor.TextArea);
         }));
     }
@@ -1249,7 +1458,7 @@ public partial class MainWindow {
         int caret=Math.Max(0,Math.Min(editor.CaretOffset,editor.Document.TextLength));
         ICSharpCode.AvalonEdit.Document.DocumentLine line=editor.Document.GetLineByOffset(caret);
         ICSharpCode.AvalonEdit.Rendering.VisualLine visual=view.GetVisualLine(line.LineNumber);
-        if(visual==null||visual.IsDisposed)return true;
+        if(visual==null||visual.IsDisposed)return false;
         int relative=caret-line.Offset;
         int column=Math.Max(0,Math.Min(visual.GetVisualColumn(Math.Min(relative,line.Length)),visual.VisualLength));
         Point position=visual.GetVisualPosition(column,ICSharpCode.AvalonEdit.Rendering.VisualYPosition.LineMiddle);
@@ -1382,13 +1591,8 @@ public partial class MainWindow {
         length=visLen;
         if(map==null||matchPos<0)return;
         if(map.LineViewStarts!=null){
-            start=map.DocumentOffset(matchPos);
-            int endOffset=visLen==0?start:map.DocumentOffset(matchPos+visLen);
-            if(start<0)start=0;
-            if(start>documentLength)start=documentLength;
-            if(endOffset<start)endOffset=start;
-            if(endOffset>documentLength)endOffset=documentLength;
-            length=endOffset-start;
+            int line=-1;
+            map.DocumentRange(matchPos,visLen,documentLength,ref line,out start,out length);
             return;
         }
         int[] offsets=map.SourceOffsets;
@@ -1776,6 +1980,8 @@ public partial class MainWindow {
         object beforeVersion=anchorDocument.Version;
         TextAnchor anchor=!isProtected?VisibleMatchAnchor(at+length,AnchorMovementType.AfterInsertion):null;
         if(!isProtected){
+            if(LivePreviewAttached&&livePreview!=null&&at+length>=0&&at+length<=anchorDocument.TextLength)
+                livePreview.ResolveEditThrough(at+length,MarkdownLivePreview.CommandBlockScanLimit);
             searchBusy=true;try{
                 done=ApplySearchMatch(map.SourceOffsets!=null,at,at+length,replaceWith,selectReplacement:true);
                 if(done&&length==0&&anchor!=null&&source.SelectionLength==0&&source.CaretOffset<anchor.Offset)source.Select(anchor.Offset,0);
@@ -1878,26 +2084,38 @@ public partial class MainWindow {
             else if(origAnchor<at+len){mapped=beforeValPos+(afterInsertion?valLen:0);locked=true;}
         }
     }
+    /* LineMarks drops a line whose start falls inside one document change, so a change may not run from an edit that ends at a line start into text that line keeps. */
+    static bool CutsLineStart(int first,int end,int lineStart,int lineEnd,bool solid,int nextAt,int nextEnd){
+        bool joined=nextAt<=end,takesBreak=nextEnd>lineEnd;
+        return end==lineStart&&end>first?!(joined&&takesBreak):first==lineStart&&takesBreak&&!(solid&&joined);
+    }
     int[] PrecomputeLiveGroups(int count,SearchHighlight.MatchRanges ranges,bool?[] inTable){
         TextDocument document=source.Document;
+        if(livePreview!=null&&LivePreviewAttached&&count>0){
+            int maxMatchEnd=0;
+            for(int i=0;i<count;i++){int end=ranges.SourceEnd(i);if(end>maxMatchEnd)maxMatchEnd=end;}
+            if(maxMatchEnd<=document.TextLength)
+                livePreview.ResolveEditThrough(maxMatchEnd,MarkdownLivePreview.CommandBlockScanLimit);
+        }
         var endOi=new int[count];
         for(int i=0;i<count;i++)endOi[i]=-1;
-        int gStart=0;
+        int gStart=0;bool cut=false;
         while(gStart<count){
             int gFirst=ranges.SourceStart(gStart),gEnd=ranges.SourceEnd(gStart);
             DocumentLine line0=document.GetLineByOffset(gFirst);
-            int gLast=gStart;
+            int gLast=gStart;bool resumed=cut;cut=false;
             if(gFirst<=line0.EndOffset){
-                int gLineEnd=document.GetLineByOffset(gEnd).EndOffset;
+                DocumentLine gLine=document.GetLineByOffset(gEnd);bool solid=true;
                 while(gLast+1<count){
                     int nStart=ranges.SourceStart(gLast+1);
-                    if(nStart>gLineEnd)break;
-                    gLast++;
-                    int nEnd=ranges.SourceEnd(gLast);
-                    if(nEnd>gEnd){gEnd=nEnd;if(gEnd>gLineEnd)gLineEnd=document.GetLineByOffset(gEnd).EndOffset;}
+                    if(nStart>gLine.EndOffset)break;
+                    int nEnd=ranges.SourceEnd(gLast+1);
+                    if(CutsLineStart(gFirst,gEnd,gLine.Offset,gLine.EndOffset,solid,nStart,nEnd)){cut=true;break;}
+                    gLast++;if(nStart>gEnd)solid=false;
+                    if(nEnd>gEnd){gEnd=nEnd;if(gEnd>gLine.EndOffset)gLine=document.GetLineByOffset(gEnd);}
                 }
             }
-            if(gLast>gStart||(inTable!=null&&inTable[gStart].GetValueOrDefault())){
+            if(gLast>gStart||cut||resumed||(inTable!=null&&inTable[gStart].GetValueOrDefault())){
                 int headOi=count-1-gLast,tailOi=count-1-gStart;
                 endOi[headOi]=tailOi;
             }
@@ -1996,7 +2214,10 @@ public partial class MainWindow {
         if(!SearchScopeAllows(activeStart,activeEnd))return false;
         if(RectangleSelectionHelper.JoinsNewline(document,activeStart,activeEnd-activeStart,activeText))return false;
         if(livePreview.StructureGate(activeStart,activeEnd-activeStart,activeText))return false;
-        if(activeEnd>activeStart||activeText.Length>0)document.Replace(activeStart,activeEnd-activeStart,activeText);
+        if(activeEnd>activeStart||activeText.Length>0){
+            if(activeCount>=2&&activeStart==0&&activeEnd==document.TextLength)LineMarks.NoteRewrite(document);
+            document.Replace(activeStart,activeEnd-activeStart,activeText);
+        }
         if(caretOrig>=activeStart&&caretOrig<=activeEnd)
             caretAnchor=VisibleMatchAnchor(mappedCaret,caretInsideMatch?AnchorMovementType.AfterInsertion:AnchorMovementType.BeforeInsertion);
         if(viewOrig>=activeStart&&viewOrig<=activeEnd)
@@ -2026,6 +2247,12 @@ public partial class MainWindow {
                 }
             }
             int[] liveGroupEndOi=!visible&&livePreview!=null&&LivePreviewAttached?PrecomputeLiveGroups(count,ranges,visInTable):null;
+            if(visible&&livePreview!=null&&LivePreviewAttached&&count>0){
+                int maxMatchEnd=0;
+                for(int i=0;i<count;i++){int end=ranges.SourceEnd(i);if(end>maxMatchEnd)maxMatchEnd=end;}
+                if(maxMatchEnd<=source.Document.TextLength)
+                    livePreview.ResolveEditThrough(maxMatchEnd,MarkdownLivePreview.CommandBlockScanLimit);
+            }
             var rawViewAnchor=!visible&&keepView.Line>0?VisibleMatchAnchor(source.Document.GetLineByNumber(keepView.Line).Offset,AnchorMovementType.AfterInsertion):null;
             bool caretInsideMatch=false;
             for(int i=0;i<count;i++){if(!ranges.IsProtected(i)&&ranges.SourceStart(i)<caretAtStart&&caretAtStart<ranges.SourceEnd(i)){caretInsideMatch=true;break;}}
@@ -2091,6 +2318,7 @@ public partial class MainWindow {
             var editStarts=new List<int>();
             var editLengths=new List<int>();
             var editTexts=new List<string>();
+            var editCoalesced=new List<bool>();
             var rawSnapshot=PlainText||LivePreviewAttached?null:MarkdownLivePreview.SnapshotTableRows(source.Document);
             SearchCellRow rawRow=null;
             int gStartIdx=0,previousEditEnd=0;
@@ -2100,7 +2328,7 @@ public partial class MainWindow {
                 int gFirstAt,gFirstLen;bool dummyProt;
                 MatchSourceRange(map,gStartIdx,matches[gStartIdx],queryLength,out gFirstAt,out gFirstLen,out dummyProt);
                 int gEnd=gFirstAt+gFirstLen;
-                int gLineEnd=source.Document.GetLineByOffset(gEnd).EndOffset;
+                DocumentLine gLine=source.Document.GetLineByOffset(gEnd);bool gSolid=true;
                 int gLastIdx=gStartIdx;
                 int gCellLeft=-1,gScopeStart,gScopeEnd;
                 if(rawSnapshot!=null&&SearchScopeBounds(out gScopeStart,out gScopeEnd)&&rawSnapshot.IsTableRow(gFirstAt)){
@@ -2110,14 +2338,14 @@ public partial class MainWindow {
                 while(gLastIdx+1<count){
                     int nextAt,nextLen;bool nextProt;
                     MatchSourceRange(map,gLastIdx+1,matches[gLastIdx+1],queryLength,out nextAt,out nextLen,out nextProt);
-                    if(nextAt>gLineEnd)break;
+                    if(nextAt>gLine.EndOffset||CutsLineStart(gFirstAt,gEnd,gLine.Offset,gLine.EndOffset,gSolid,nextAt,nextAt+nextLen))break;
                     if(gCellLeft>=0){
                         SearchCell nextCell=SearchCellAt(source.Document,nextAt,nextAt+nextLen,ref rawRow);
                         if(nextCell.Row!=null&&nextCell.Left!=gCellLeft)break;
                     }
-                    gLastIdx++;
+                    gLastIdx++;if(nextAt>gEnd)gSolid=false;
                     int nextEnd=nextAt+nextLen;
-                    if(nextEnd>gEnd){gEnd=nextEnd;if(gEnd>gLineEnd)gLineEnd=source.Document.GetLineByOffset(gEnd).EndOffset;}
+                    if(nextEnd>gEnd){gEnd=nextEnd;if(gEnd>gLine.EndOffset)gLine=source.Document.GetLineByOffset(gEnd);}
                 }
                 bool direct=gStartIdx==gLastIdx&&(rawSnapshot==null||!rawSnapshot.IsTableRow(gFirstAt));
                 StringBuilder rewritten=null;
@@ -2201,14 +2429,14 @@ public partial class MainWindow {
                     if(collisions==null&&gFirstAt>=previousEditEnd&&SearchScopeAllows(gFirstAt,gEnd)&&
                         !RectangleSelectionHelper.JoinsNewline(document,gFirstAt,gEnd-gFirstAt,text)&&
                         !RectangleSelectionHelper.JoinsNewline(left,first)){
-                        editStarts.Add(gFirstAt);editLengths.Add(gEnd-gFirstAt);editTexts.Add(text);
+                        editStarts.Add(gFirstAt);editLengths.Add(gEnd-gFirstAt);editTexts.Add(text);editCoalesced.Add(!direct);
                         previousEditEnd=gEnd;previousEditLast=text.Length>0?text[text.Length-1]:left;
                     }else{bulkSkipped=skippedBefore+gLastIdx-gStartIdx+1;caretShift=shiftBefore;shift=lineShiftBefore;caretLocked=caretLockedBefore;}
                 }
                 newlineSkips=null;
                 gStartIdx=gLastIdx+1;
             }
-            if(editStarts.Count>0)source.RunBulkUpdate(delegate{for(int ei=editStarts.Count-1;ei>=0;ei--)source.Document.Replace(editStarts[ei],editLengths[ei],editTexts[ei]);});
+            if(editStarts.Count>0)source.RunBulkUpdate(delegate{for(int ei=editStarts.Count-1;ei>=0;ei--){int start=editStarts[ei],len=editLengths[ei];if(editCoalesced[ei]&&start==0&&len==source.Document.TextLength)LineMarks.NoteRewrite(source.Document);source.Document.Replace(start,len,editTexts[ei]);}});
             caretAfter=caretAtStart+caretShift;
             if(bulkSkipped>0){replaced-=bulkSkipped;skipped=bulkSkipped+T("개는 구조에 걸려 건너뛰었습니다.");}
             source.BreakTypingRun();

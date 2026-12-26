@@ -189,6 +189,7 @@ internal static class FindAbuseProbe {
                 RunCloseReopen(window, liveMode);
                 RunCloseSelection(window);
                 RunTabHighlight(window);
+                RunTabHighlightReturn(window);
                 RunLargeHighlight(window);
                 RunReplaceComposition(window);
                 RunRandomSequence(window, liveMode, random, 12);
@@ -1332,6 +1333,23 @@ internal static class FindAbuseProbe {
         OpenFind(window);
         TypeQuery(window, "alpha", false);
         CheckCountAndHighlight("tab-reopen");
+    }
+    static void RunTabHighlightReturn(MainWindow window) {
+        currentAction = "tab-highlight-return";
+        ResetDocument(window, "alpha 하나\n\nalpha 둘\n");
+        OpenFind(window);
+        TypeQuery(window, "alpha", false);
+        object first = Field<object>(window, "activeDocument");
+        Invoke(window, "CreateTab");
+        Pump(200);
+        window.UpdateLayout();
+        Invoke(window, "SwitchTab", first);
+        Pump(200);
+        window.UpdateLayout();
+        SearchHighlight highlight = Field<SearchHighlight>(window, "sourceHighlight");
+        bool drawn = highlight != null && System.Windows.Media.VisualTreeHelper.GetParent(highlight) != null;
+        Check("tab-highlight-return", BarOpen(window) && drawn && ExtraCount(highlight) == 2, "open bar, 2 extras on screen",
+            "open=" + BarOpen(window) + ", on screen=" + drawn + ", extras=" + ExtraCount(highlight), "(after switching back)");
     }
 
     /* Item 4: a document past 32K (live view or TXT) searched a snapshot off the UI thread and the

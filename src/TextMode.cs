@@ -295,24 +295,35 @@ sealed class SaveConversionSnapshot {
     internal bool BeforeMode,BeforeEditing,BeforePreview,Dirty;
     internal int Caret;
     internal NewlineConverter.SelectionState Selection;
+    internal object Marks;
 }
 bool saveConversionDeferred;
-SaveConversionSnapshot heldSaveConversion;
-SaveConversionSnapshot RecoverySnapshotUntilSaveCommit(DocumentTab state){
+SaveConversionSnapshot heldSaveConversion,heldImageRewrite;
+SaveConversionSnapshot HeldConversion(DocumentTab state){
     var held=heldSaveConversion;
     return held!=null&&held.Document==state?held:null;
+}
+SaveConversionSnapshot RecoverySnapshotUntilSaveCommit(DocumentTab state){
+    if(!saveRewriteLocked)heldImageRewrite=null;
+    return heldImageRewrite!=null&&heldImageRewrite.Document==state?heldImageRewrite:HeldConversion(state);
 }
 void CommitTextMode(bool beforeMode,string before,string after,int caret,bool beforeEditing,bool beforePreview,bool forSave=false){
     after=NormalizeLineEndings(after,documentNewline);
     BeginViewTransition();CancelEditorRefresh();
+    var doc=source==null?null:source.Document;
+    object beforeMarks=LineMarks.Capture(doc);
+    DocumentHistory.Edit modeEdit=null;
     if(forSave||saveConversionDeferred){
         heldSaveConversion=new SaveConversionSnapshot {Document=activeDocument,Before=before,After=after,Newline=documentNewline,Path=path,
             BeforeMode=beforeMode,BeforeEditing=beforeEditing,BeforePreview=beforePreview,Dirty=TabHasUnsavedChanges(activeDocument),
-            Caret=source.CaretIndex,Selection=NewlineConverter.SelectionState.Capture(source)};
-    }else History.Record(before,after,beforeMode,!beforeMode);
-    textMode=!beforeMode;text=after;SetPreviewSilently(false);Render();LayoutMode();
+            Caret=source.CaretIndex,Selection=NewlineConverter.SelectionState.Capture(source),Marks=beforeMarks};
+    }else modeEdit=History.Record(before,after,beforeMode,!beforeMode);
+    bool changed=!String.Equals(before,after,StringComparison.Ordinal);
+    textMode=!beforeMode;if(changed)text=after;SetPreviewSilently(false);RenderSurface(changed);LayoutMode();
+    LineMarks.KeepSnapshot(doc,modeEdit,beforeMarks);
     RunWithoutNavigationHistory(delegate{if(PlainText)source.CaretIndex=ActualSourceOffset(after,caret);else PlaceLiveLiteralCaret(before,caret);});
     source.Focus();PositionCaretAfterTextModeChange();UpdateTextModeMenu();CaptureTab();
+    if(!forSave&&!saveConversionDeferred)LargeHeapTrim.Released((long)(before==null?0:before.Length)+(after==null?0:after.Length));
 }
 void PositionCaretAfterTextModeChange(){
     PositionCaretInView();
@@ -404,28 +415,33 @@ void RestoreTextModeView(bool beforeEditing,bool beforePreview){
 }
 
 void FinishSaveConversion(DocumentTab state){
-    var held=RecoverySnapshotUntilSaveCommit(state);
+    var held=HeldConversion(state);
     if(held==null)return;
     heldSaveConversion=null;
-    state.History.Record(held.Before,held.After,held.BeforeMode,!held.BeforeMode);
+    var edit=state.History.Record(held.Before,held.After,held.BeforeMode,!held.BeforeMode);
+    var doc=state==activeDocument?(source==null?null:source.Document):(state.Source==null?null:state.Source.Document);
+    LineMarks.KeepSnapshot(doc,edit,held.Marks);
     state.History.SealTypingRun();
     if(state==activeDocument)UpdateUndoRedoTools();
+    LargeHeapTrim.Released((long)(held.Before==null?0:held.Before.Length)+(held.After==null?0:held.After.Length));
 }
 void RollbackSaveConversion(DocumentTab state){
-    var held=RecoverySnapshotUntilSaveCommit(state);
+    var held=HeldConversion(state);
     if(held==null)return;
     try{
         if(state==null||state!=activeDocument||!String.Equals(text,held.After,StringComparison.Ordinal))return;
         RestoreSaveConversion(held);
-    }finally{heldSaveConversion=null;}
+    }finally{heldSaveConversion=null;LargeHeapTrim.Released((long)(held.Before==null?0:held.Before.Length)+(held.After==null?0:held.After.Length));}
 }
 void RestoreSaveConversion(SaveConversionSnapshot held){
     BeginViewTransition();text=held.Before;textMode=held.BeforeMode;RestoreTextModeView(held.BeforeEditing,held.BeforePreview);Render();LayoutMode();
+    LineMarks.Restore(source==null?null:source.Document,held.Marks);
+    if(textGutter!=null)textGutter.InvalidateIfChanged();
     RunWithoutNavigationHistory(delegate{held.Selection.Restore(source);});
     source.Focus();PositionCaretAfterTextModeChange();UpdateTextModeMenu();CaptureTab();
 }
 void RollbackSaveConversionView(bool beforeEditing,bool beforePreview){
-    bool held=RecoverySnapshotUntilSaveCommit(activeDocument)!=null;
+    bool held=HeldConversion(activeDocument)!=null;
     RollbackSaveConversion(activeDocument);
     if(!held)RestoreTextModeView(beforeEditing,beforePreview);
 }

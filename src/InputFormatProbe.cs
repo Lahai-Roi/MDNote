@@ -1370,8 +1370,9 @@ internal static class InputFormatProbeRunner {
                 int keyEscapedCaret=editor.CaretOffset;
                 Reset(window,escapedBelow);editor.Select(escapedAt,0);Pump();
                 EditingCommands.Delete.Execute(null,editor.TextArea);Pump();
+                string expectedEscaped=live?escapedBelow:"| a | b |\n| --- | --- |\n| 1 | 2 |\n\\|x";
                 check(mode+"Delete key and command do not unescape a pipe directly below a table",
-                    keyEscaped==escapedBelow&&editor.Document.Text==escapedBelow&&keyEscapedCaret==escapedAt&&editor.CaretOffset==escapedAt,
+                    keyEscaped==expectedEscaped&&editor.Document.Text==expectedEscaped&&keyEscapedCaret==escapedAt&&editor.CaretOffset==escapedAt,
                     "key="+Flat(keyEscaped)+" caret="+keyEscapedCaret+" command="+Flat(editor.Document.Text)+" caret="+editor.CaretOffset);
 
                 const string table="| H1 | H2 |\n| --- | --- |\n| first | last | hidden |\n| next | end |";

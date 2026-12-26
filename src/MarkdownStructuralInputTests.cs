@@ -186,6 +186,15 @@ internal static class MarkdownStructuralInputProbe {
                 all = false;
                 report.Append("FAIL 2.7.1 fix2 pasted fences + symmetric child shift and fix3 ScanListRun continuations: ").Append(sequenceDetail).Append('\n');
             }
+            cases++;
+            if (RunCodeMapAndStructuralRegressionChecks(out sequenceDetail)) {
+                passed++;
+                report.Append("PASS regression checks N123/N108/N110/N93/N81/N19\n");
+            } else {
+                failed++;
+                all = false;
+                report.Append("FAIL regression checks N123/N108/N110/N93/N81/N19: ").Append(sequenceDetail).Append('\n');
+            }
             if (extra != null) {
                 report.Append("\n## Live view list autoformat\n");
                 Action<string, bool, string> extraCheck = delegate(string name, bool ok, string detail) {
@@ -1680,6 +1689,107 @@ internal static class MarkdownStructuralInputProbe {
         return true;
     }
 
+    static bool RunCodeMapAndStructuralRegressionChecks(out string detail) {
+        if (MarkdownLivePreview.PossibleDefinitionText("\t[a]: b", true) ||
+            MarkdownLivePreview.PossibleDefinitionText(" \t[TODO]: done", true) ||
+            !MarkdownLivePreview.PossibleDefinitionText("   [a]: https://example.com", true)) {
+            detail = "N123 PossibleDefinitionText tab indent check failed";
+            return false;
+        }
+
+        var fencedCommentDoc = new TextDocument("```\n<!--\n```\n<table><tr><td>a</td></tr></table>");
+        var fencedComments = new MarkdownLivePreview.HtmlCommentAbove(fencedCommentDoc, 1);
+        if (fencedComments.StartsInComment(fencedCommentDoc.GetLineByNumber(4))) {
+            detail = "N108 fenced <!-- should not start a comment";
+            return false;
+        }
+        var inlineCommentDoc = new TextDocument("`<!--`\n<table><tr><td>a</td></tr></table>");
+        var inlineComments = new MarkdownLivePreview.HtmlCommentAbove(inlineCommentDoc, 1);
+        if (inlineComments.StartsInComment(inlineCommentDoc.GetLineByNumber(2))) {
+            detail = "N108 inline code `<!--` should not start a comment";
+            return false;
+        }
+        var realCommentDoc = new TextDocument("<!--\n<table><tr><td>a</td></tr></table>");
+        var realComments = new MarkdownLivePreview.HtmlCommentAbove(realCommentDoc, 1);
+        if (!realComments.StartsInComment(realCommentDoc.GetLineByNumber(2))) {
+            detail = "N108 real <!-- should start a comment";
+            return false;
+        }
+
+        var codeDoc = new TextDocument("`foo` bar");
+        bool codeA, codeB;
+        MarkdownLivePreview.ClassifyCodeEndpoints(codeDoc, 0, 4, out codeA, out codeB);
+        if (codeA || codeB) {
+            detail = "N110 whole `foo` selection should not be code: a=" + codeA + " b=" + codeB;
+            return false;
+        }
+        MarkdownLivePreview.ClassifyCodeEndpoints(codeDoc, 0, 3, out codeA, out codeB);
+        if (codeA || !codeB) {
+            detail = "N110 partial `foo selection should end in code: a=" + codeA + " b=" + codeB;
+            return false;
+        }
+        MarkdownLivePreview.ClassifyCodeEndpoints(codeDoc, 4, 4, out codeA, out codeB);
+        if (!codeA || !codeB) {
+            detail = "N110 caret before closing backtick should be code: a=" + codeA + " b=" + codeB;
+            return false;
+        }
+
+        StringBuilder longDetails = new StringBuilder("<details>\nbody\n</details>\n");
+        for (int i = 0; i < 220; i++) longDetails.Append("plain\n");
+        var detailsDoc = new TextDocument(longDetails.ToString());
+        using (var cache = new MarkdownLivePreview.BlockCache(detailsDoc)) {
+            cache.TryEnsure(detailsDoc.LineCount, int.MaxValue);
+            int bodyOffset = detailsDoc.GetLineByNumber(2).Offset;
+            if (!MarkdownLivePreview.Session.StructureGate(detailsDoc, cache, new SourceEdit[] { new SourceEdit(bodyOffset, detailsDoc.TextLength - bodyOffset, "") })) {
+                detail = "N93 deleting from inside closed <details> to EOF in >200-line doc should be rejected";
+                return false;
+            }
+        }
+        var fenceAboveUnclosedDoc = new TextDocument("```\ncode\n```\n```\nunclosed");
+        using (var cache = new MarkdownLivePreview.BlockCache(fenceAboveUnclosedDoc)) {
+            cache.TryEnsure(fenceAboveUnclosedDoc.LineCount, int.MaxValue);
+            DocumentLine closer = fenceAboveUnclosedDoc.GetLineByNumber(3);
+            if (!MarkdownLivePreview.Session.StructureGate(fenceAboveUnclosedDoc, cache, new SourceEdit[] { new SourceEdit(closer.Offset, closer.Length, "") })) {
+                detail = "N93 deleting closer above unclosed fence should be rejected";
+                return false;
+            }
+        }
+
+        var quotedPasteDoc = new TextDocument("> 1. first\n> 2. existing");
+        var quotedPasteRes = new CommandResult { SelectionStart = quotedPasteDoc.GetLineByNumber(2).Offset + "> 1. a\n>\n> 2. b\n".Length };
+        quotedPasteRes.Add(quotedPasteDoc.GetLineByNumber(2).Offset, 0, "> 1. a\n>\n> 2. b\n");
+        MarkdownStructuralInput.RenumberAfterPaste(quotedPasteDoc, quotedPasteRes, "> 1. ", -1, -1, true);
+        string quotedGot = ApplyEditsForTest(quotedPasteDoc, quotedPasteRes);
+        const string quotedWant = "> 1. first\n> 2. a\n>\n> 3. b\n> 4. existing";
+        if (quotedGot != quotedWant) {
+            detail = "N81 quoted blank paste got=[" + Escape(quotedGot) + "] want=[" + Escape(quotedWant) + "]";
+            return false;
+        }
+        var crossQuoteDoc = new TextDocument("> 1. first\n> 2. existing");
+        var crossQuoteRes = new CommandResult { SelectionStart = crossQuoteDoc.GetLineByNumber(2).Offset + "> 1. a\n\n> 1. b\n".Length };
+        crossQuoteRes.Add(crossQuoteDoc.GetLineByNumber(2).Offset, 0, "> 1. a\n\n> 1. b\n");
+        MarkdownStructuralInput.RenumberAfterPaste(crossQuoteDoc, crossQuoteRes, "> 1. ", -1, -1, true);
+        string crossGot = ApplyEditsForTest(crossQuoteDoc, crossQuoteRes);
+        const string crossWant = "> 1. first\n> 1. a\n\n> 1. b\n> 2. existing";
+        if (crossGot != crossWant) {
+            detail = "N81 empty line should not bleed across quotes: got=[" + Escape(crossGot) + "] want=[" + Escape(crossWant) + "]";
+            return false;
+        }
+
+        var mixedDoc = new TextDocument("1. alpha\n2. beta\n1) gamma\n2) delta");
+        int selStart = mixedDoc.GetLineByNumber(2).Offset;
+        int selEnd = mixedDoc.GetLineByNumber(3).EndOffset;
+        var mixedRes = MarkdownStructuralInput.Tab(mixedDoc, selStart, selEnd - selStart, false);
+        string mixedGot = ApplyEditsForTest(mixedDoc, mixedRes);
+        const string mixedWant = "1. alpha\n   1. beta\n   1) gamma\n1) delta";
+        if (mixedGot != mixedWant) {
+            detail = "N19 mixed ordered Tab got=[" + Escape(mixedGot) + "] want=[" + Escape(mixedWant) + "]";
+            return false;
+        }
+
+        detail = null;
+        return true;
+    }
     internal static string TabNumberedRows(int count, string prefix, int first, bool repeat) {
         StringBuilder text = new StringBuilder();
         for (int i = 0; i < count; i++) {
@@ -1929,6 +2039,15 @@ internal static class MarkdownStructuralInputProbe {
         Add(cases, "enter selection in bullet CRLF", "- a«b»\r\nc", "- a\r\n- ‸\r\nc", EnterKey());
         Add(cases, "enter whole plain line selection", "«abc»", "\n‸", EnterKey());
         Add(cases, "enter multi line selection", "- a«b\nc»d", "- a\n- ‸d", EnterKey());
+        Add(cases, "enter selection to the next bullet keeps one marker", "- a«b\n»- c", "- a\n- ‸c", EnterKey());
+        Add(cases, "enter selection to the next task keeps its box", "- [ ] a«b\r\n»- [x] c", "- [ ] a\r\n- [x] ‸c", EnterKey());
+        Add(cases, "enter selection to a later number keeps one marker", "1. x«x\n2. a\n»3. y\n4. z", "1. x\n2. ‸y\n3. z", EnterKey());
+        Add(cases, "enter selection to a later two digit number keeps one marker", "9. x«x\n10. a\n»11. y", "9. x\n10. ‸y", EnterKey());
+        Add(cases, "enter selection to a one digit shorter number moves the caret with it", "1. x«x\n»10. y", "1. x\n2. ‸y", EnterKey());
+        Add(cases, "enter selection past the next marker still continues the list", "1. x«x\n2. »y\n3. z", "1. x\n2. ‸y\n3. z", EnterKey());
+        Add(cases, "enter selection to a nested item keeps its level", "1. a«b\n   - x\n»   - c\n2. d", "1. a\n   - ‸c\n2. d", EnterKey());
+        Add(cases, "enter selection to the next quote line keeps one marker", "> a«b\n»> c", "> a\n> ‸c", EnterKey());
+        Add(cases, "enter selection to a quoted bullet keeps its quote", "> - a«b\n> »- c", "> - a\n> - ‸c", EnterKey());
         Add(cases, "enter selection in task", "- [ ] a«b»c", "- [ ] a\n- [ ] ‸c", EnterKey());
         Add(cases, "enter selection in quote CRLF", "> a«b»c\r\nz", "> a\r\n> ‸c\r\nz", EnterKey());
         Add(cases, "enter selection in fence", "```\n  a«b»c\n```", "```\n  a\n  ‸c\n```", EnterKey());

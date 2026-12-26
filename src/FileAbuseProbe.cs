@@ -641,6 +641,7 @@ internal static class FileAbuseProbe {
 
         OpenWhileWritingCase(mixedText);
         LinkedSaveCase();
+        LongFolderSaveCase();
         MixedNewlineToggleCase(mixedText);
         foreach (Sample sample in samples) CleanCase(sample);
         if (BudgetLeft()) RunRefusalCases();
@@ -720,6 +721,34 @@ internal static class FileAbuseProbe {
         } finally { MainWindow.SaveTargetInUseNotice = null; CloseQuiet(saver); CloseQuiet(owner); EndCase(); }
     }
 
+    // A folder whose own path is so long that a staged name beside the document passes MAX_PATH while the document does not.
+    static void LongFolderSaveCase() {
+        string folder = CaseDir("save-long-folder");
+        while (folder.Length < 235) folder = Path.Combine(folder, new string('d', Math.Min(235 - folder.Length, 60)));
+        Directory.CreateDirectory(folder);
+        string file = WriteFile(folder, "a.md", Utf8NoBom("one\n")), copy = Path.Combine(folder, "b.md"), alias = Path.Combine(folder, "c.md");
+        BeginCase("save-long-folder", "folder path of " + folder.Length + " characters: save in place -> Save As a new file -> save through a hard link -> save with the write failing");
+        MainWindow window = null;
+        try {
+            window = NewWindow(); window.LoadFile(file); Pump(120); EnterEdit(window);
+            Source(window).Document.Insert(0, "two "); Pump(100);
+            Check("long-folder-replace", SaveInPlace(window) && ReadUtf8(file) == "two one\n", "replaced file", Esc(ReadUtf8(file)));
+            Source(window).Document.Insert(0, "three "); Pump(100);
+            Check("long-folder-new-file", SaveAsWithPicker(window, copy) && ReadUtf8(copy) == "three two one\n" && ReadUtf8(file) == "two one\n", "new file, first file untouched", "save failed or bytes differ");
+            if (!CreateHardLinkW(alias, copy, IntPtr.Zero)) throw new System.ComponentModel.Win32Exception(System.Runtime.InteropServices.Marshal.GetLastWin32Error());
+            Source(window).Document.Insert(0, "four "); Pump(100);
+            Check("long-folder-hardlink", SaveInPlace(window) && ReadUtf8(copy) == "four three two one\n" && ReadUtf8(alias) == "four three two one\n", "both names hold the new text", Esc(ReadUtf8(copy)) + " / " + Esc(ReadUtf8(alias)));
+            Source(window).Document.Insert(0, "five "); Pump(100);
+            Exception failure = null;
+            MainWindow.AtomicWriteObserver = delegate(string phase) { if (phase == "durable-temp") throw new IOException("probe: simulated failure before commit"); };
+            try { SaveInPlace(window); } catch (Exception error) { failure = error; } finally { MainWindow.AtomicWriteObserver = null; }
+            Check("long-folder-failure-keeps-file", failure is IOException && failure.Message == "probe: simulated failure before commit" && ReadUtf8(copy) == "four three two one\n" && HasUnsaved(window), "injected failure, file kept, still dirty", failure == null ? "no error" : OneLine(failure.ToString()));
+            string[] left = Directory.GetFileSystemEntries(folder);
+            Check("long-folder-no-leftovers", left.Length == 3, "the three documents only", left.Length + " entries");
+        } catch (Exception error) {
+            Check("no-exception", false, "no exception", OneLine(error.ToString()));
+        } finally { MainWindow.AtomicWriteObserver = null; CloseQuiet(window); EndCase(); }
+    }
     static void MixedNewlineToggleCase(string mixed) {
         string dir = CaseDir("mixed-newline-toggle");
         byte[] original = Utf8Bom(mixed), expected = Utf8Bom("a\nb\nc\nd\n");

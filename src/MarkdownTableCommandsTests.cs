@@ -668,6 +668,16 @@ internal static class MarkdownTableCommandsTests {
         return edited.Text;
     }
 
+    static Func<TextDocument, int, string> BoundaryFirstLineCheck(string insert) {
+        return delegate(TextDocument document, int start) {
+            var plan = MarkdownTableCommands.PlanBoundarySelection(document, start, 12);
+            var result = plan == null || plan.Refused ? null : plan.Build(insert);
+            if (result == null) return "no edit";
+            string invalid = ValidateEdits(document.TextLength, result);
+            return invalid ?? Apply(document, result).Split('\n')[0];
+        };
+    }
+
     static void AddCellSelection(List<CellSelectionCase> cases, string name, string input, int length, string insert, string expected) {
         CellSelectionCase item = new CellSelectionCase();
         item.Name = name;
@@ -736,6 +746,27 @@ internal static class MarkdownTableCommandsTests {
         AddCellSelection(cases, "enter over a selection inside inline code splits the span",
             table + "| `a ‸b c` | e |", 1, null,
             table + "| `a `<br>`‸ c` | e |");
+        AddCellSelection(cases, "enter from inside inline code to outside breaks after the span",
+            table + "| x `a‸b` cd | e |", 4, null,
+            table + "| x `a`<br>‸d | e |");
+        AddCellSelection(cases, "enter from an inner backtick to outside pads the closed span",
+            table + "| ``a`‸x`` c | e |", 4, null,
+            table + "| `` a` ``<br>‸c | e |");
+        AddCellSelection(cases, "enter from the opening tick breaks before the rest of the span",
+            table + "| x ‸`ab` c | e |", 2, null,
+            table + "| x <br>‸`b` c | e |");
+        AddCellSelection(cases, "enter over a whole inline code leaves no ticks around the break",
+            table + "| x ‸`ab` c | e |", 4, null,
+            table + "| x <br>‸ c | e |");
+        AddCellSelection(cases, "enter from one inline code into another keeps both spans",
+            table + "| `a‸b` x `cd` | e |", 6, null,
+            table + "| `a`<br>‸`cd` | e |");
+        AddCellSelection(cases, "enter from inline code in bold keeps the bold outside",
+            table + "| **`a‸b`** cd | e |", 4, null,
+            table + "| **`a`<br>‸** cd | e |");
+        AddCellSelection(cases, "paste lines from inside inline code to outside breaks after the span",
+            table + "| x `a‸b` cd | e |", 4, "p\nq",
+            table + "| x `a`p<br>q‸d | e |");
         AddCellSelection(cases, "paste lines into inline code splits the span at each break",
             table + "| `a‸b` | e |", 0, "x\ny",
             table + "| `ax`<br>`y‸b` | e |");
@@ -1724,6 +1755,11 @@ internal static class MarkdownTableCommandsTests {
             "‸| a | b |\n| --- | --- |\n| c | d |", "null refused=false", PasteRefusalCheck(33, "x"));
         AddHelper(cases, "RC-09b plain paste in a cell is planned",
             "| a | b |\n| --- | --- |\n| ‸c | d |", "edit refused=false", PasteRefusalCheck(0, "x"));
+        const string boldAcrossTable = "**bold‸** tail\n\n| a | b |\n| --- | --- |\n| 1 | 2 |";
+        AddHelper(cases, "N83 multiline paste across a table boundary keeps the paragraph closer",
+            boldAcrossTable, "**bold**x", BoundaryFirstLineCheck("x\ny"));
+        AddHelper(cases, "N83 Enter across a table boundary keeps the paragraph closer",
+            boldAcrossTable, "**bold**", BoundaryFirstLineCheck("\n"));
 
         // Button state: enabled only when the command would do something, and the tooltip carries
         // the reason whenever it would not (the user report was a dead button with no hint).

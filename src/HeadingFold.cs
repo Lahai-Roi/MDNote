@@ -83,9 +83,9 @@ internal static partial class MarkdownLivePreview {
         DispatcherOperation headingRefresh;
         ITextSourceVersion headingVersion;
         bool headingValidate;
-        DocumentLine editedHeadingHost;
-        bool editedHeadingAtx;
-        int editedHeadingLevel;
+        DocumentLine editedHeadingHost, editedBoundaryLine, editedPrevBoundaryLine;
+        bool editedHeadingAtx, editedBoundaryAtx, editedPrevBoundaryAtx;
+        int editedHeadingLevel, editedBoundaryLevel, editedPrevBoundaryLevel;
 
         internal CollapsedLineSection HeadingFoldBelow(DocumentLine heading) {
             HeadingSection fold;
@@ -256,7 +256,7 @@ internal static partial class MarkdownLivePreview {
                 double target = inside + (fixedLine < 1 ? 0 : View.GetVisualTopByDocumentLine(fixedLine));
                 if (Math.Abs(target - View.VerticalOffset) <= 0.5) return;
                 scrolling = true;
-                try { Editor.ScrollToVerticalOffset(target); }
+                try { MainWindow.ScrollVerticalPreservingHold(Editor, target); }
                 finally { scrolling = false; }
             };
         }
@@ -366,12 +366,26 @@ internal static partial class MarkdownLivePreview {
             RedrawHeading(old); RedrawHeading(heading);
         }
         void HeadingFoldBeforeEdit(DocumentLine first, DocumentLine last, bool whole) {
-            editedHeadingHost = null;
+            editedHeadingHost = editedBoundaryLine = editedPrevBoundaryLine = null;
             if (whole) { ClearHeadingSections(); return; }
             if (headingIndex == null) return;
             var hits = new List<FoldInterval>();
             FoldInterval.Overlap(headingIndex, Math.Max(1, first.LineNumber - 2), last.LineNumber + 1, false, hits);
             foreach (HeadingSection fold in hits) {
+                if (fold.CloserAnchor.Line < first.LineNumber) {
+                    if (first == last && !changeMultiline) {
+                        if (fold.CloserAnchor.Line == first.LineNumber - 1 && editedBoundaryLine == null) {
+                            editedBoundaryLine = first;
+                            editedBoundaryAtx = IsHeadingLine(ShortText(Document, first));
+                            editedBoundaryLevel = HeadingLevelAt(first);
+                        } else if (fold.CloserAnchor.Line == first.LineNumber - 2 && editedPrevBoundaryLine == null && first.PreviousLine != null) {
+                            editedPrevBoundaryLine = first.PreviousLine;
+                            editedPrevBoundaryAtx = IsHeadingLine(ShortText(Document, first.PreviousLine));
+                            editedPrevBoundaryLevel = HeadingLevelAt(first.PreviousLine);
+                        }
+                    }
+                    continue;
+                }
                 if (first == last && fold.Host == first && !changeMultiline) {
                     int level = HeadingLevelAt(first);
                     string text = ShortText(Document, first);
@@ -388,10 +402,20 @@ internal static partial class MarkdownLivePreview {
         }
         void HeadingFoldAfterEdit(bool structural) {
             DocumentLine host = editedHeadingHost;
-            editedHeadingHost = null;
+            DocumentLine boundary = editedBoundaryLine;
+            DocumentLine prevBoundary = editedPrevBoundaryLine;
+            editedHeadingHost = editedBoundaryLine = editedPrevBoundaryLine = null;
             if (host != null && (host.IsDeleted || HeadingLevelAt(host) != editedHeadingLevel ||
                 IsHeadingLine(ShortText(Document, host)) != editedHeadingAtx)) {
                 ReleaseHeadingBelow(host); RedrawHeading(host);
+                headingValidate = true;
+                QueueHeadingRestore();
+                return;
+            }
+            if ((boundary != null && (boundary.IsDeleted || HeadingLevelAt(boundary) != editedBoundaryLevel ||
+                IsHeadingLine(ShortText(Document, boundary)) != editedBoundaryAtx)) ||
+                (prevBoundary != null && (prevBoundary.IsDeleted || HeadingLevelAt(prevBoundary) != editedPrevBoundaryLevel ||
+                IsHeadingLine(ShortText(Document, prevBoundary)) != editedPrevBoundaryAtx))) {
                 headingValidate = true;
                 QueueHeadingRestore();
                 return;

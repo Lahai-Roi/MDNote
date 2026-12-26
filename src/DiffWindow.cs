@@ -100,7 +100,7 @@ namespace MDNote {
         ScrollViewer detailScroll, listScroll;
         System.Windows.Controls.Primitives.ScrollBar hScrollBar;
         readonly TranslateTransform hTransform=new TranslateTransform();
-        double hOffset, maxLineWidth, sideNumberWidth=NumberWidth, unifiedNumberWidth=UnifiedNumberWidth, detailNumberWidth=DetailNumberWidth;
+        double hOffset, maxLineWidth, sideNumberWidth=NumberWidth, unifiedNumberWidth=UnifiedNumberWidth, detailNumberWidth=DetailNumberWidth, viewTop, keepTop=-1;
         DiffListBox list;
         DiffOverview overview;
         DiffSourceOption leftOption, rightOption;
@@ -261,6 +261,7 @@ namespace MDNote {
                 if(!string.IsNullOrEmpty(noticeKey))noticeText.Text=T(noticeKey);
             }
             if(fontChanged){
+                KeepTop();
                 codeFont=ResolveCodeFont(host.EditorFontFamily);
                 detailLeftNo.FontFamily=codeFont;detailRightNo.FontFamily=codeFont;
                 detailLeftText.FontFamily=codeFont;detailRightText.FontFamily=codeFont;
@@ -292,7 +293,7 @@ namespace MDNote {
             unified=on;
             UpdateSplitBackdrop();
             if(result==null&&previewRows==null)return;
-            int keep=currentHunk;RebindRows(0,-1);RestoreHunk(keep);
+            int keep=currentHunk;RebindRows(-1,-1);RestoreHunk(keep);
         }
         internal string T(string key){var text=host.Translate(key);return string.IsNullOrEmpty(text)?key:text;}
 
@@ -476,12 +477,13 @@ namespace MDNote {
             ScrollViewer.SetVerticalScrollBarVisibility(list,ScrollBarVisibility.Visible);
             VirtualizingPanel.SetIsVirtualizing(list,true);
             VirtualizingPanel.SetVirtualizationMode(list,VirtualizationMode.Recycling);
-            VirtualizingPanel.SetScrollUnit(list,ScrollUnit.Item);
+            VirtualizingPanel.SetScrollUnit(list,ScrollUnit.Pixel);
             AutomationProperties.SetName(list,T("문서 비교"));
             list.SelectionChanged+=ListSelectionChanged;
             list.PreviewMouseWheel+=ListPreviewMouseWheel;
             list.AddHandler(ScrollViewer.ScrollChangedEvent,new ScrollChangedEventHandler(ListScrollChanged));
             list.Loaded+=delegate{EnsureScroll();AlignPaneHeader();UpdateHorizontalScrollBar();};
+            list.SizeChanged+=delegate(object sender,SizeChangedEventArgs e){if(e.WidthChanged&&wordWrap)KeepTop();};
             grid.Children.Add(list);
             emptyText=new TextBlock {FontSize=CaptionSize,HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center,TextAlignment=TextAlignment.Center,
                 TextWrapping=TextWrapping.Wrap,Margin=new Thickness(24),IsHitTestVisible=false,Visibility=Visibility.Collapsed};
@@ -521,7 +523,7 @@ namespace MDNote {
             if(emptyGutter==null)return;
             bool show=ShowGutter;
             double width=show?GutterWidth:1;
-            if(emptyGutter.Width.Value!=width){emptyGutter.Width=new GridLength(width);dropGutter.Width=new GridLength(width);}
+            if(emptyGutter.Width.Value!=width){emptyGutter.Width=new GridLength(width);dropGutter.Width=new GridLength(width);if(wordWrap)KeepTop();}
             emptyDivider.BorderThickness=show?new Thickness(1,0,1,0):new Thickness(1,0,0,0);
             if(rightRoleCol!=null)rightRoleCol.MinWidth=show?sideNumberWidth:Math.Max(0,sideNumberWidth-16);
             var panel=FindDescendant<VirtualizingStackPanel>(list);
@@ -987,7 +989,7 @@ namespace MDNote {
             e.Handled=true;
         }
         void ToggleWordWrap(){
-            wordWrap=!wordWrap;SetActive(wordWrapButton,wordWrap);
+            wordWrap=!wordWrap;SetActive(wordWrapButton,wordWrap);KeepTop();
             SetHorizontalOffset(0,true);
             var panel=FindDescendant<VirtualizingStackPanel>(list);
             if(panel!=null)foreach(UIElement child in panel.Children){
@@ -1195,8 +1197,7 @@ namespace MDNote {
             }
             published=next;publishedCopyLocked=true;
             if(unchanged){UpdateTitle();return;}
-            var view=EnsureScroll();
-            double offset=keepView&&view!=null?view.VerticalOffset:0;
+            double offset=keepView?CurrentTopPosition():-1;
             int keepRow=keepView?list.SelectedIndex:-1;
             result=null;resultOptions=default(DiffOptions);hunks=null;currentHunk=-1;
             canApplyLeft=false;canApplyRight=false;
@@ -1253,8 +1254,7 @@ namespace MDNote {
             ApplyResult(computed,options,keepView);
         }
         void ApplyResult(DiffResult computed,DiffOptions options,bool keepView){
-            var view=EnsureScroll();
-            double offset=keepView&&view!=null?view.VerticalOffset:0;
+            double offset=keepView?CurrentTopPosition():-1;
             int keepHunk=keepView?currentHunk:-1,keepRow=keepView?list.SelectedIndex:-1;
             result=computed;resultOptions=options;previewRows=null;previewTruncated=false;
             canApplyLeft=CanApply(leftOption,rightOption);canApplyRight=CanApply(rightOption,leftOption);
@@ -1283,6 +1283,7 @@ namespace MDNote {
         }
 
         void RebindRows(double offset,int selectIndex){
+            keepTop=-1;
             displayRows=result!=null?(unified?AsList(result.UnifiedRows):AsList(result.SideBySideRows)):previewRows;
             BuildHunkMap();
             if(selectIndex<0)currentHunk=-1;
@@ -1291,15 +1292,16 @@ namespace MDNote {
             emptyText.Visibility=Visibility.Collapsed;
             UpdateSplitBackdrop();
             UpdateDetail(null);
-            SetHorizontalOffset(0,true);
+            bool keep=offset>=0;
+            double left=keep?hOffset:0;
+            if(!keep)SetHorizontalOffset(0,true);
             if(!wordWrap)RecalcHorizontalExtent();else UpdateHorizontalScrollBar();
-            if(offset<=0){var top=EnsureScroll();if(top!=null)top.ScrollToVerticalOffset(0);}
-            if(offset<=0&&selectIndex<0)return;
+            if(!keep){var top=EnsureScroll();if(top!=null)top.ScrollToVerticalOffset(0);}
+            if(!keep&&selectIndex<0)return;
             var rows=displayRows;
             Dispatcher.BeginInvoke(DispatcherPriority.Loaded,new Action(delegate{
                 if(closed||rows==null||rows!=displayRows)return;
-                var view=EnsureScroll();
-                if(view!=null&&offset>0)view.ScrollToVerticalOffset(offset);
+                if(keep){PlaceRow(offset,0);SetHorizontalOffset(left,true);}
                 if(selectIndex>=0&&selectIndex<rows.Count)list.SelectedIndex=selectIndex;
             }));
         }
@@ -1429,9 +1431,13 @@ namespace MDNote {
         void ScrollRowIntoView(int row){
             var view=EnsureScroll();
             if(view==null||view.ViewportHeight<=0){if(displayRows!=null&&row<displayRows.Count)list.ScrollIntoView(displayRows[row]);return;}
-            double top=view.VerticalOffset,height=view.ViewportHeight;
-            if(row>=top&&row<top+height-1)return;
-            view.ScrollToVerticalOffset(Math.Max(0,row-Math.Floor(height/3)));
+            double height=view.ViewportHeight;
+            var item=list.ItemContainerGenerator.ContainerFromIndex(row) as FrameworkElement;
+            if(item!=null&&item.ActualHeight>0){
+                double top=item.TranslatePoint(new Point(),view).Y;
+                if(top>-0.5&&top+Math.Min(item.ActualHeight,height)<=height+0.5)return;
+            }
+            PlaceRow(row,Math.Floor(height/3));
         }
         void MoveHunk(int delta){
             int count=hunks==null?0:hunks.Count;
@@ -1439,8 +1445,7 @@ namespace MDNote {
             int target=-1;
             if(currentHunk>=0)target=currentHunk+delta;
             else{
-                var view=EnsureScroll();
-                int selected=list.SelectedIndex,anchor=selected>=0?selected:view==null?0:(int)view.VerticalOffset;
+                int selected=list.SelectedIndex,anchor=selected>=0?selected:(int)Math.Ceiling(TopPosition());
                 if(delta>0){for(int i=0;i<count;i++)if(hunkStartRow[i]>anchor||selected<0&&hunkStartRow[i]>=anchor){target=i;break;}}
                 else{for(int i=count-1;i>=0;i--)if(hunkStartRow[i]>=0&&hunkStartRow[i]<anchor){target=i;break;}}
             }
@@ -1459,7 +1464,7 @@ namespace MDNote {
             if(result==null)return;
             resultOptions=BuildOptions(resultOptions.IgnoreWhitespace,resultOptions.IgnoreCase,diffOnly);
             DocumentDiff.RebuildDisplayRows(result,resultOptions,expandedFoldIds);
-            int keep=currentHunk;RebindRows(0,-1);RestoreHunk(keep);
+            int keep=currentHunk;RebindRows(-1,-1);RestoreHunk(keep);
         }
         void ToggleIgnoreWhitespace(){
             ignoreWhitespace=!ignoreWhitespace;SetActive(ignoreSpaceButton,ignoreWhitespace);
@@ -1471,8 +1476,7 @@ namespace MDNote {
         }
         void ExpandFold(int foldId){
             if(result==null||!expandedFoldIds.Add(foldId))return;
-            var view=EnsureScroll();
-            double offset=view==null?0:view.VerticalOffset;
+            double offset=CurrentTopPosition();
             DocumentDiff.RebuildDisplayRows(result,resultOptions,expandedFoldIds);
             RebindRows(offset,-1);UpdateNavState();
         }
@@ -1531,13 +1535,82 @@ namespace MDNote {
         }
         void ListScrollChanged(object sender,ScrollChangedEventArgs e){
             if(e.OriginalSource!=EnsureScroll())return;
-            overview.SetViewport(e.VerticalOffset,e.ViewportHeight,e.ExtentHeight);
+            double bottom;
+            VisibleRows(out viewTop,out bottom);
+            overview.SetViewport(viewTop,bottom-viewTop,displayRows==null?0:displayRows.Count);
             if(e.ViewportWidthChange!=0)AlignPaneHeader();
         }
         void JumpToFraction(double fraction){
             var view=EnsureScroll();
             if(view==null||displayRows==null||displayRows.Count==0)return;
-            view.ScrollToVerticalOffset(Math.Max(0,fraction*view.ExtentHeight-view.ViewportHeight/2));
+            PlaceRow(fraction*displayRows.Count,view.ViewportHeight/2);
+        }
+        /* Pixel scrolling estimates the height of rows it has not built, so a place is kept as row number + part of that row. */
+        bool VisibleRows(out double top,out double bottom){
+            top=bottom=0;
+            var panel=list==null?null:FindDescendant<VirtualizingStackPanel>(list);
+            if(panel==null)return false;
+            bool found=false;
+            foreach(UIElement child in panel.Children){
+                var item=child as DiffRowItem;
+                int index=item==null||item.ActualHeight<=0?-1:list.ItemContainerGenerator.IndexFromContainer(item);
+                if(index<0)continue;
+                double y=item.TranslatePoint(new Point(),panel).Y,height=item.ActualHeight;
+                if(y+height<=0.5||y>=panel.ActualHeight-0.5)continue;
+                double from=y<-0.5?index-y/height:index,to=index+Math.Min(1,(panel.ActualHeight-y)/height);
+                if(!found||from<top)top=from;
+                if(!found||to>bottom)bottom=to;
+                found=true;
+            }
+            return found;
+        }
+        double TopPosition(){double top,bottom;VisibleRows(out top,out bottom);return top;}
+        double CurrentTopPosition(){return keepTop>=0?keepTop:TopPosition();}
+        void PlaceRow(double position,double y){
+            var view=EnsureScroll();
+            var panel=list==null?null:FindDescendant<VirtualizingStackPanel>(list);
+            int count=displayRows==null?0:displayRows.Count;
+            if(view==null||panel==null||count==0||view.ViewportHeight<=0)return;
+            int row=Math.Max(0,Math.Min(count-1,(int)position));
+            double part=Math.Max(0,Math.Min(1,position-row));
+            list.UpdateLayout();
+            panel.BringIndexIntoViewPublic(row);
+            bool settled=false;
+            for(int pass=0;pass<6;pass++){
+                list.UpdateLayout();
+                var item=list.ItemContainerGenerator.ContainerFromIndex(row) as FrameworkElement;
+                if(item==null){
+                    panel.BringIndexIntoViewPublic(row);
+                    list.UpdateLayout();
+                    item=list.ItemContainerGenerator.ContainerFromIndex(row) as FrameworkElement;
+                    if(item==null)break;
+                }
+                double gap=item.TranslatePoint(new Point(),panel).Y+part*item.ActualHeight-y;
+                if(Math.Abs(gap)<1){settled=true;break;}
+                double maxOffset=Math.Max(0,view.ScrollableHeight);
+                double target=Math.Max(0,Math.Min(maxOffset,panel.VerticalOffset+gap));
+                if(Math.Abs(target-panel.VerticalOffset)<0.5){settled=true;break;}
+                view.ScrollToVerticalOffset(target);
+            }
+            if(!settled){
+                var item=list.ItemContainerGenerator.ContainerFromIndex(row) as FrameworkElement;
+                double point=item==null?double.NaN:item.TranslatePoint(new Point(),panel).Y+part*item.ActualHeight;
+                if(item==null||point<-1||point>view.ViewportHeight+1){
+                    panel.BringIndexIntoViewPublic(row);
+                    list.UpdateLayout();
+                }
+            }
+            if(keepTop>=0)keepTop=TopPosition();
+        }
+        void KeepTop(){
+            if(keepTop>=0)return;
+            keepTop=viewTop;
+            var rows=displayRows;
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded,new Action(delegate{
+                if(closed||rows!=displayRows)return;
+                double top=keepTop;keepTop=-1;
+                if(top>=0)PlaceRow(top,0);
+            }));
         }
         ScrollViewer EnsureScroll(){
             if(listScroll==null&&list!=null)listScroll=FindDescendant<ScrollViewer>(list);

@@ -6,6 +6,7 @@ public partial class MainWindow {
     int SurfaceLength {get{return source==null||source.Document==null?0:source.Document.TextLength;}}
     bool LivePreviewWanted {get{return !PlainText&&!(editing&&preview.IsChecked==true);}}
     bool LivePreviewAttached {get{return livePreview!=null&&!livePreview.IsDisposed&&source!=null&&livePreview.Editor==source&&livePreview.Document==source.Document;}}
+    internal bool LivePreviewCaretGuardActive(){return livePreview!=null&&!livePreview.IsDisposed&&livePreview.CaretGuardActive;}
     string DocumentBasePath(){
         if(path.Length==0&&recoveredDocument&&activeDocument!=null){
             string original=activeDocument.RecoveryOriginalPath;
@@ -181,6 +182,7 @@ public partial class MainWindow {
     }
     internal static void JumpLiveAnchor(SourceEditor editor,int offset){
         if(editor==null||editor.Document==null)return;
+        ViewHold.End(editor);
         offset=Math.Max(0,Math.Min(offset,editor.Document.TextLength));
         editor.Select(offset,0);MarkdownLivePreview.Session.SafeBringCaretToView(editor.TextArea);editor.Focus();
         var surface=FocusSurfaceOf(editor);if(surface!=null)surface.CentreAfterJump();
@@ -589,34 +591,69 @@ public partial class MainWindow {
         var focused=System.Windows.Input.Keyboard.FocusedElement;
         return focused==null?"null":focused.GetType().Name;
     }
-    sealed class ReadingAnchor {internal int Line=1;internal int Offset;internal double Top,Height;internal bool Surface;}
-    // Null with keepCaret false also means the caret line could not be measured.
-    ReadingAnchor BeginSurfaceChange(out bool keepCaret){
-        double top,bottom;bool measured=CaretLineSpan(out top,out bottom);
-        keepCaret=measured&&bottom>0&&top<source.ViewportHeight;
-        if(!measured||keepCaret)return null;
-        var anchor=CaptureReadingAnchor();anchor.Surface=true;BeginViewTransition();return anchor;
+    sealed class ReadingAnchor {internal int Offset,SideOffset;internal double Top,Height,Left,SideX;internal bool Caret,HasSideAnchor;}
+    ReadingAnchor BeginSurfaceChange(){
+        if(!ReadingSurfaceReady())return null;
+        var anchor=CaptureReadingAnchor();BeginViewTransition();return anchor;
     }
     // A new preview session restores heading folds at Background, after the anchor has settled.
     void RestoreSurfaceAnchor(ReadingAnchor anchor){
         if(LivePreviewAttached&&livePreview!=null&&HeadingFold.HasAny(source.Document))livePreview.ReapplyHeadingFolds();
-        RestoreReadingAnchor(anchor,true);
+        var focus=FocusSurface.Of(source);if(focus!=null)focus.KeepViewAfterBulkEdit();
+        ViewHold.Start(this,anchor);
     }
     ReadingAnchor CaptureReadingAnchor(){
-        var anchor=new ReadingAnchor();
-        bool caretVisible=false;
-        var caretRect=source.GetRectFromCharacterIndex(source.CaretIndex);
-        if(!caretRect.IsEmpty&&caretRect.Bottom>0&&caretRect.Top<source.ViewportHeight){
-            anchor.Offset=source.CaretIndex;
-            anchor.Line=source.Document.GetLineByOffset(source.CaretIndex).LineNumber;anchor.Top=caretRect.Top;anchor.Height=caretRect.Height;caretVisible=true;
-        }
-        if(!caretVisible){
-            int offset=FirstVisibleSourceOffset();
-            var rect=source.GetRectFromCharacterIndex(offset);
-            anchor.Offset=offset;
-            anchor.Line=source.Document.GetLineByOffset(offset).LineNumber;anchor.Top=rect.IsEmpty?0:rect.Top;anchor.Height=rect.IsEmpty?0:rect.Height;
-        }
+        var anchor=new ReadingAnchor {Offset=source.CaretIndex,Left=source.HorizontalOffset};
+        var row=source.GetRectFromCharacterIndex(anchor.Offset);anchor.Caret=RowShown(row);
+        if(!anchor.Caret){anchor.Offset=FirstVisibleSourceOffset();row=source.GetRectFromCharacterIndex(anchor.Offset);}
+        if(!row.IsEmpty){anchor.Top=row.Top;anchor.Height=row.Height;}
+        CaptureSideAnchor(anchor);
         return anchor;
+    }
+    void CaptureSideAnchor(ReadingAnchor anchor){
+        anchor.HasSideAnchor=false;anchor.SideOffset=0;anchor.SideX=0;
+        if(source==null||source.WordWrap||source.Document==null)return;
+        int offset=Math.Max(0,Math.Min(anchor.Offset,source.Document.TextLength));
+        var line=source.Document.GetLineByOffset(offset);
+        if(line.Length<=LongLineWindow.Threshold)return;
+        var view=source.TextArea.TextView;
+        if(view==null||!view.VisualLinesValid)return;
+        if(anchor.Caret){
+            double x;
+            if(TryVisualXOnScreen(source.Document,view,offset,out x)&&x>=0&&x<=view.ActualWidth){
+                anchor.HasSideAnchor=true;anchor.SideOffset=offset;anchor.SideX=x;return;
+            }
+        }
+        var visual=view.GetVisualLine(line.LineNumber);
+        int leftOffset=line.Offset;
+        if(visual!=null&&!visual.IsDisposed&&visual.TextLines.Count>0){
+            var lineRow=visual.TextLines[0];
+            var hit=lineRow.GetCharacterHitFromDistance(Math.Max(0,Math.Min(lineRow.WidthIncludingTrailingWhitespace,view.HorizontalOffset)));
+            int column=Math.Max(0,Math.Min(visual.VisualLength,hit.FirstCharacterIndex));
+            leftOffset=line.Offset+visual.GetRelativeOffset(column);
+        }
+        leftOffset=Math.Max(line.Offset,Math.Min(line.EndOffset,leftOffset));
+        anchor.HasSideAnchor=true;anchor.SideOffset=leftOffset;anchor.SideX=0;
+    }
+    static bool TryVisualXOnScreen(ICSharpCode.AvalonEdit.Document.TextDocument document,ICSharpCode.AvalonEdit.Rendering.TextView view,int offset,out double x){
+        x=double.NaN;
+        if(document==null||view==null)return false;
+        var pos=new ICSharpCode.AvalonEdit.TextViewPosition(document.GetLocation(Math.Max(0,Math.Min(offset,document.TextLength))));
+        double docX=view.GetVisualPosition(pos,ICSharpCode.AvalonEdit.Rendering.VisualYPosition.LineMiddle).X;
+        double screenX=docX-view.HorizontalOffset;
+        if(double.IsNaN(screenX)||double.IsInfinity(screenX))return false;
+        x=screenX;return true;
+    }
+    double HorizontalAnchorOffset(ReadingAnchor anchor){
+        if(!anchor.HasSideAnchor||source==null||source.Document==null)return double.NaN;
+        var view=source.TextArea.TextView;if(view==null)return double.NaN;
+        int offset=Math.Max(0,Math.Min(anchor.SideOffset,source.Document.TextLength));
+        var line=source.Document.GetLineByOffset(offset);
+        var visual=view.GetOrConstructVisualLine(line);
+        if(visual==null||visual.IsDisposed)return double.NaN;
+        double liveX;
+        if(!TryVisualXOnScreen(source.Document,view,offset,out liveX))return double.NaN;
+        return Math.Max(0,view.HorizontalOffset+liveX-anchor.SideX);
     }
     int FirstVisibleSourceOffset(){
         var view=source.TextArea.TextView;if(view==null)return 0;
@@ -634,39 +671,40 @@ public partial class MainWindow {
         int start;
         return ModeLines.Locate(value,offset,out start);
     }
-    void RestoreReadingAnchor(ReadingAnchor anchor,bool firstLayoutOnly=false){
+    void RestoreReadingAnchor(ReadingAnchor anchor){
         if(anchor==null)return;
+        ViewHold.End(source);
         DocumentTab document=activeDocument;int version=viewTransitionVersion;
         Action apply=delegate{
             if(fileOpenClosed||version!=viewTransitionVersion||!Object.ReferenceEquals(activeDocument,document))return;
             var targetDocument=source.Document;if(targetDocument==null||targetDocument.LineCount==0)return;
-            int offset=Math.Max(0,Math.Min(anchor.Offset,targetDocument.TextLength));
-            int number=targetDocument.GetLineByOffset(offset).LineNumber;
+            int number=targetDocument.GetLineByOffset(Math.Max(0,Math.Min(anchor.Offset,targetDocument.TextLength))).LineNumber;
             UpdateLayout();source.ScrollToLine(number-1);UpdateLayout();
-            var view=source.TextArea.TextView;view.EnsureVisualLines();
-            double chromeTop=source.IsAncestorOf(view)?view.TranslatePoint(new System.Windows.Point(0,0),source).Y-view.Margin.Top:source.Padding.Top;
-            var position=new ICSharpCode.AvalonEdit.TextViewPosition(targetDocument.GetLocation(offset));
-            double rowTop=view.GetVisualPosition(position,ICSharpCode.AvalonEdit.Rendering.VisualYPosition.LineTop).Y,top=rowTop+chromeTop,anchorTop=anchor.Top;
-            if(anchor.Surface&&anchorTop<0&&anchor.Height>0)anchorTop*=(view.GetVisualPosition(position,ICSharpCode.AvalonEdit.Rendering.VisualYPosition.LineBottom).Y-rowTop)/anchor.Height;
-            double target=top-anchorTop;
-            if(target<24){double inset=(top+24-anchorTop)/2;target=inset<0?0:inset;}
-            source.ScrollToVerticalOffset(Math.Max(0,target));
-            if(anchor.Surface){var focus=FocusSurface.Of(source);if(focus!=null)focus.KeepViewAfterBulkEdit();}
+            var view=source.TextArea.TextView;
+            view.EnsureVisualLines();
+            if(wordWrap)LongLineWindow.PrepareAnchor(source,anchor.Offset,anchor.Top-SourceChromeTop(source));
+            else if(anchor.HasSideAnchor)LongLineWindow.PrepareHorizontalAnchor(source,anchor.SideOffset);
+            view.EnsureVisualLines();
+            ScrollToReadingAnchor(ReadingAnchorTarget(anchor,false));
+            if(!wordWrap&&anchor.HasSideAnchor){
+                double left=HorizontalAnchorOffset(anchor);
+                if(!double.IsNaN(left))source.ScrollToHorizontalOffset(Math.Min(left,Math.Max(0,source.ExtentWidth-source.ViewportWidth)));
+            }
         };
         apply();
         Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Loaded,new Action(delegate{apply();}));
-        Dispatcher.BeginInvoke(firstLayoutOnly?System.Windows.Threading.DispatcherPriority.Loaded:System.Windows.Threading.DispatcherPriority.ContextIdle,new Action(delegate{if(version==viewTransitionVersion){apply();EndViewTransition(firstLayoutOnly);}}));
+        Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.ContextIdle,new Action(delegate{if(version==viewTransitionVersion){apply();EndViewTransition();}}));
     }
     void SetLiveMode(bool live){
         if(ImeTrace.Enabled)ImeTrace.Write("SetLiveMode live="+live+" hideMarkers="+hideMarkers+" focus="+FocusName());
         if(source!=null&&source.OwnsActiveComposition)FinishComposition();
-        bool keepCaret;var anchor=BeginSurfaceChange(out keepCaret);
+        var anchor=BeginSurfaceChange();
         hideMarkers=!live;
-        UpdateLivePreview();if(anchor!=null)RestoreSurfaceAnchor(anchor);else if(keepCaret){KeepCaretLineVisible();QueueKeepCaretLineVisible();}
+        UpdateLivePreview();if(anchor!=null)RestoreSurfaceAnchor(anchor);
         SyncOtherWindowPreferences(delegate(MainWindow window){
             if(window.savedPreferences!=null){window.savedPreferences.HideMarkers=hideMarkers;window.lastPreferences=null;}
-            bool otherKeepCaret;var otherAnchor=window.BeginSurfaceChange(out otherKeepCaret);
-            window.UpdateLivePreview();if(otherAnchor!=null)window.RestoreSurfaceAnchor(otherAnchor);else if(otherKeepCaret){window.KeepCaretLineVisible();window.QueueKeepCaretLineVisible();}
+            var otherAnchor=window.BeginSurfaceChange();
+            window.UpdateLivePreview();if(otherAnchor!=null)window.RestoreSurfaceAnchor(otherAnchor);
         });
         UpdateLiveModeMenu();SavePreferences();
     }
@@ -683,11 +721,13 @@ public partial class MainWindow {
     void SetHeadingMarkStyle(int style){
         if(style<0||style>2)style=0;
         if(source!=null&&source.OwnsActiveComposition)FinishComposition();
+        var anchor=BeginSurfaceChange();
         headingMarkStyle=style;if(style!=2)headingMarkLast=style;
-        UpdateLivePreview();
+        UpdateLivePreview();if(anchor!=null)RestoreSurfaceAnchor(anchor);
         SyncOtherWindowPreferences(delegate(MainWindow window){
             if(window.savedPreferences!=null){window.savedPreferences.HeadingMarkStyle=headingMarkStyle;window.savedPreferences.HeadingMarkLast=headingMarkLast;window.lastPreferences=null;}
-            window.UpdateLivePreview();
+            var otherAnchor=window.BeginSurfaceChange();
+            window.UpdateLivePreview();if(otherAnchor!=null)window.RestoreSurfaceAnchor(otherAnchor);
         });
         UpdateHeadingMarksMenu();SavePreferences();
     }

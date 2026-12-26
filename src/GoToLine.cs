@@ -28,7 +28,10 @@ namespace MDNote {public partial class MainWindow {
         var document=source.Document;
         if(line<1||line>document.LineCount)return false;
         var target=document.GetLineByNumber(line);
-        if(!PlainText&&livePreview!=null&&livePreview.IsHiddenCaretRow(target))return false;
+        if(!PlainText&&livePreview!=null){
+            livePreview.ResolveEditThrough(target.EndOffset,MarkdownLivePreview.CommandBlockScanLimit);
+            if(livePreview.IsHiddenCaretRow(target))return false;
+        }
         int oldStart=source.SelectionStart,oldLength=source.SelectionLength;
         double oldScroll=source.VerticalOffset;
         int offset=target.Offset;
@@ -41,10 +44,51 @@ namespace MDNote {public partial class MainWindow {
         if(target.Length>0)LongLineWindow.Reveal(source,offset,1);
         return true;
     }
+    bool GoToLineMarkNumber(int line,bool forward){
+        return RunNavigationJump(delegate{return GoToLineMarkNumberCore(line,forward);});
+    }
+    bool GoToLineMarkNumberCore(int line,bool forward){
+        if(source==null||source.Document==null)return false;
+        var document=source.Document;
+        if(line<1||line>document.LineCount)return false;
+        var target=document.GetLineByNumber(line);
+        int offset=target.Offset;
+        bool hiddenFence=false;
+        if(!PlainText&&livePreview!=null){
+            livePreview.ResolveEditThrough(target.EndOffset,MarkdownLivePreview.CommandBlockScanLimit);
+            if(livePreview.IsHiddenCaretRow(target)){
+                int hiddenState=livePreview.TryHiddenMarkCaretTargetState(target,out offset,forward);
+                if(hiddenState<0)return false;
+                if(hiddenState>0)hiddenFence=true;
+                else{hiddenFence=false;offset=target.Offset;}
+            }
+        }
+        int oldStart=source.SelectionStart,oldLength=source.SelectionLength;
+        double oldScroll=source.VerticalOffset;
+        JumpLiveAnchor(source,offset);
+        if(!hiddenFence&&(CaretLineNumber()!=line||(!PlainText&&livePreview!=null&&livePreview.IsCollapsedLine(target)))){
+            source.Select(Math.Min(oldStart,document.TextLength),Math.Min(oldLength,Math.Max(0,document.TextLength-oldStart)));
+            source.ScrollToVerticalOffset(oldScroll);
+            return false;
+        }
+        if(hiddenFence){
+            source.ScrollToLine(line-1);
+            lastMarkDocument=new WeakReference(document);
+            lastMarkVersion=new WeakReference(document.Version);
+            lastMarkLine=line;
+            lastMarkCaret=source.CaretIndex;
+        }else{
+            lastMarkDocument=null;
+            lastMarkVersion=null;
+            if(target.Length>0)LongLineWindow.Reveal(source,offset,1);
+        }
+        return true;
+    }
     internal bool GoToLineHidden(int line){
         if(PlainText||livePreview==null||source==null||source.Document==null)return false;
         if(line<1||line>source.Document.LineCount)return false;
         var target=source.Document.GetLineByNumber(line);
+        livePreview.ResolveEditThrough(target.EndOffset,MarkdownLivePreview.CommandBlockScanLimit);
         return livePreview.IsHiddenCaretRow(target)||(!livePreview.IsUserCollapsedLine(target)&&livePreview.IsCollapsedLine(target));
     }
     static bool OnlyDigits(string value){

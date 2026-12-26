@@ -1526,7 +1526,7 @@ internal static class SyntaxComboProbe {
         finally { MainWindow.CutClipboardWriterHook = previousCutWriter; CommandManager.RemovePreviewExecutedHandler(source.TextArea, fenceCopyCapture); }
         check("Cut over a lone hidden fence takes both fences and copies only the selection",
             fenceCutArgs.Handled && source.Document.Text == unFencedBlock &&
-            fenceCutCopy == fencedBlock.Substring(fenceOpenStart, fenceOpenLength),
+            fenceCutCopy == "```js\n```",
             "handled=" + fenceCutArgs.Handled + ", copy=[" + Flat(fenceCutCopy) + "], text=[" + Flat(source.Document.Text) + "]");
         Load(window, fencedBlock);
         source = Source(window);

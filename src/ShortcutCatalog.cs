@@ -74,6 +74,10 @@ namespace MDNote {
             Add(list,group,"edit.find","찾기…","Ctrl+F");
             Add(list,group,"edit.replace","바꾸기…","Ctrl+H");
             Add(list,group,"edit.goToLine","줄 번호로 이동…","Ctrl+G");
+            Add(list,group,"edit.toggleLineMark","이 줄 표시 켜기/끄기","Ctrl+F2",scope:editing);
+            Add(list,group,"edit.nextLineMark","다음 표시로 이동","Alt+F2",scope:editing);
+            Add(list,group,"edit.previousLineMark","이전 표시로 이동","Shift+F2",scope:editing);
+            Add(list,group,"edit.clearLineMarks","모든 표시 지우기",scope:editing);
             Add(list,group,"edit.navigateBack","이전 위치로 이동","Alt+Left",scope:editor);
             Add(list,group,"edit.navigateForward","다음 위치로 이동","Alt+Right",scope:editor);
             Add(list,group,"edit.moveLineUp","줄 위로 이동","Alt+Up",scope:editing);

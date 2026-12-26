@@ -45,8 +45,8 @@ namespace MDNote {public partial class MainWindow {
             return state.Text!=state.Saved;
         }
         if(state.SavedBaseline!=null){
-            if(state.Dirty)return true;
             if(state.Source!=null&&state.Source.Document!=null)return !state.SavedBaseline.MatchesDocument(state.Source.Document);
+            if(state.Dirty)return true;
             return !state.SavedBaseline.MatchesString(state.Text);
         }
         if(state.TextElided&&state.Source!=null&&state.Source.Document!=null)return state.Source.Document.TextLength>0;

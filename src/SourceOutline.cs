@@ -755,6 +755,7 @@ public partial class MainWindow {
     bool ApplyLineRemap(TextDocument doc,DocumentHistory.ChapterMoveDescriptor move,Func<bool> apply,Func<int,int> mapOffset=null,int landing=-1){
         if(mapOffset==null)mapOffset=ChapterMoveOffsetMap(doc,move);
         var folds=HeadingFold.CaptureRemap(doc);
+        var marks=LineMarks.CaptureRemap(doc);var redoTop=History.PendingChapterMove(true);
         var detailsFolds=DetailsFold.CaptureRemap(doc);
         var session=LivePreviewAttached?livePreview:null;
         var visibleDetails=session==null?null:session.CaptureDetailsRemap();
@@ -762,6 +763,9 @@ public partial class MainWindow {
         var remapOutline=mapOffset==null?null:CaptureOutlineMoveState(doc);
         if(mapOffset!=null&&activeDocument!=null)activeDocument.NavHistory.CaptureBeforeMove(doc);
         if(!apply())return false;
+        // An undo hands over a reversed copy; the original, which owns the sort order, is on the redo stack by now.
+        var nextRedo=History.PendingChapterMove(true);
+        marks(LineMarks.MapOf(move,!Object.ReferenceEquals(redoTop,move)&&!Object.ReferenceEquals(redoTop,nextRedo)?nextRedo:null));
         if(remapOutline!=null)remapOutline(mapOffset);
         detailsFolds(move.MapLine);
         if(session!=null&&!session.IsDisposed)visibleDetails(move.MapLine);
@@ -771,6 +775,7 @@ public partial class MainWindow {
             JumpLiveAnchor(source,landing);
             if(keepView!=null)QueueCaretRowVisible();
         }else if(keepView!=null)keepView();
+        if(textGutter!=null)textGutter.InvalidateIfChanged();
         return true;
     }
     static Func<int,int> ChapterMoveOffsetMap(TextDocument doc,DocumentHistory.ChapterMoveDescriptor move){

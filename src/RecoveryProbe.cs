@@ -79,6 +79,9 @@ internal static class RecoveryProbe {
             VerifyRecoveredSaveAsStart(outDir,check);
             VerifyRestoredDraftStaysUnsaved(outDir,check);
             VerifyRestoredDraftSourceView(check);
+            VerifyRestoredDraftCaretRow(outDir,check);
+            VerifyInactiveRestoredTabRevealsOnce(check);
+            VerifyRestoreRecoveryAppliesCaret(outDir,check);
             VerifyEmptySessionDiscard(check);
             VerifySavedRestoredDraftIsGone(outDir,check);
             VerifyOneLineDraftNewline(check);
@@ -405,6 +408,120 @@ internal static class RecoveryProbe {
                     sawUnchecked&&guarded&&preview.IsChecked==false&&!Field<bool>(window,"loading")&&Field<bool>(window,"recoveredDocument")&&Field<string>(window,"path")== (full??"")&&Field<bool?>(window,"textMode")==plain&&SourceText(window)==body&&Unsaved(window),
                     "unchecked="+sawUnchecked+", guarded="+guarded+", loading="+Field<bool>(window,"loading")+", text="+SourceText(window));
             }finally{CloseSessionProbeWindow(window);}
+        }
+    }
+    static bool CaretRowShown(SourceEditor editor,out string detail){
+        var view=editor.TextArea.TextView;view.EnsureVisualLines();
+        Rect row=editor.GetRectFromCharacterIndex(editor.CaretIndex);
+        double top=view.TranslatePoint(new Point(0,0),editor).Y,bottom=top+editor.ViewportHeight;
+        detail="caret line="+editor.TextArea.Caret.Line+", row="+(row.IsEmpty?"none":row.Top.ToString("0.0")+".."+row.Bottom.ToString("0.0"))+", view="+top.ToString("0.0")+".."+bottom.ToString("0.0")+", offset="+editor.VerticalOffset.ToString("0.0");
+        return !row.IsEmpty&&row.Top>=top-1&&row.Bottom<=bottom+1;
+    }
+    static void VerifyRestoredDraftCaretRow(string outDir,Action<string,bool,string> check){
+        if(Application.Current==null)new Application {ShutdownMode=ShutdownMode.OnExplicitShutdown};
+        string image=Path.Combine(outDir,"generated-late-picture.png"),origin=Path.Combine(outDir,"generated-caret-row.md");
+        MainWindow window=null;
+        try{
+            LiveSyncProbe.WriteTallImage(image);
+            var text=new StringBuilder("Start\n\n");
+            for(int i=0;i<150;i++)text.Append("Before ").Append(i).Append("\n\n");
+            text.Append("![late](").Append(Path.GetFileName(image)).Append(")\n\n");
+            int caret=text.Length+3;
+            text.Append("Caret row\n\n");
+            for(int i=0;i<3;i++)text.Append("After ").Append(i).Append("\n\n");
+            var group=new List<RecoveryRecord>{
+                new RecoveryRecord {Name="first.md",OriginalPath="",RecoveryOriginalPath=origin,CodePage=65001,Newline="\n",LoadedText="first draft"},
+                new RecoveryRecord {Name="second.md",OriginalPath="",RecoveryOriginalPath=origin,CodePage=65001,Newline="\n",LoadedText=text.ToString(),Caret=caret,Active=true}
+            };
+            window=NewSessionProbeWindow();
+            MarkdownLivePreview.ProbeImageDecodeDelay=1500;
+            Call(window,"RestoreSessionGroup",group);Pump();
+            var editor=Field<SourceEditor>(window,"source");var view=editor.TextArea.TextView;
+            string detail;bool shown=CaretRowShown(editor,out detail);
+            check("a restored long draft shows its caret row",window.OpenDocumentCount==2&&editor.CaretIndex==caret&&shown,"tabs="+window.OpenDocumentCount+", caret="+editor.CaretIndex+"/"+caret+", "+detail);
+            int picture=editor.Document.GetLineByOffset(caret).LineNumber-2;
+            Func<double> height=delegate{return view.GetVisualTopByDocumentLine(picture+1)-view.GetVisualTopByDocumentLine(picture);};
+            double early=height();
+            bool grew=LongLineWindowProbe.WaitUntil(delegate{Pump();return height()>=300;},8000);
+            for(int i=0;i<10;i++){Pump();System.Threading.Thread.Sleep(20);}
+            shown=CaretRowShown(editor,out detail);
+            check("a late picture above does not push the restored caret row away",early<300&&grew&&shown,"picture row="+early.ToString("0.0")+" -> "+height().ToString("0.0")+", "+detail);
+        }finally{
+            MarkdownLivePreview.ProbeImageDecodeDelay=0;
+            CloseSessionProbeWindow(window);
+            try{if(File.Exists(image))File.Delete(image);}catch(IOException){}
+        }
+    }
+    static void VerifyInactiveRestoredTabRevealsOnce(Action<string,bool,string> check){
+        if(Application.Current==null)new Application {ShutdownMode=ShutdownMode.OnExplicitShutdown};
+        MainWindow window=null;
+        try{
+            var body=new StringBuilder();
+            int caret=0;
+            for(int i=0;i<180;i++){if(i==150)caret=body.Length+2;body.Append("Line ").Append(i).Append(" generated content\n\n");}
+            var group=new List<RecoveryRecord>{
+                new RecoveryRecord {Name="inactive.md",OriginalPath="",CodePage=65001,Newline="\n",LoadedText=body.ToString(),Caret=caret,Active=false},
+                new RecoveryRecord {Name="active.md",OriginalPath="",CodePage=65001,Newline="\n",LoadedText="short active tab",Caret=0,Active=true}
+            };
+            window=NewSessionProbeWindow();
+            Call(window,"RestoreSessionGroup",group);Pump();
+            var documents=(System.Collections.IList)typeof(MainWindow).GetField("documents",Members).GetValue(window);
+            object active=Field<object>(window,"activeDocument");
+            object inactive=null;
+            foreach(object tab in documents)if(!Object.ReferenceEquals(tab,active))inactive=tab;
+            bool flaggedBefore=inactive!=null&&TabField<bool>(inactive,"NeedsCaretReveal");
+            Call(window,"SwitchTab",inactive);Pump();
+            var editor=Field<SourceEditor>(window,"source");
+            string detail;bool revealed=CaretRowShown(editor,out detail);
+            bool clearedAfter=inactive!=null&&!TabField<bool>(inactive,"NeedsCaretReveal");
+            check("n15 inactive restored tab reveals caret on first switch",
+                flaggedBefore&&revealed&&clearedAfter&&editor.CaretIndex==caret,
+                "flagged="+flaggedBefore+", cleared="+clearedAfter+", caret="+editor.CaretIndex+"/"+caret+", "+detail);
+            editor.RaiseEvent(new System.Windows.Input.MouseWheelEventArgs(System.Windows.Input.Mouse.PrimaryDevice,Environment.TickCount,0) {RoutedEvent=System.Windows.Input.Mouse.PreviewMouseWheelEvent});
+            editor.ScrollToVerticalOffset(0);Pump();
+            double scrolledTop=editor.VerticalOffset;
+            Call(window,"SwitchTab",active);Pump();
+            Call(window,"SwitchTab",inactive);Pump();
+            double secondSwitchTop=editor.VerticalOffset;
+            check("n15 restored tab does not snap back on second switch",
+                scrolledTop<50&&secondSwitchTop<50,
+                "offset="+scrolledTop.ToString("0.0")+" -> "+secondSwitchTop.ToString("0.0"));
+        }finally{CloseSessionProbeWindow(window);}
+    }
+    static void VerifyRestoreRecoveryAppliesCaret(string outDir,Action<string,bool,string> check){
+        if(Application.Current==null)new Application {ShutdownMode=ShutdownMode.OnExplicitShutdown};
+        string id=Guid.NewGuid().ToString("N");
+        var body=new StringBuilder();
+        int caret=0;
+        for(int i=0;i<150;i++){if(i==120)caret=body.Length+3;body.Append("Recovered ").Append(i).Append(" line\n\n");}
+        var record=new RecoveryRecord {Name="n64-caret.md",OriginalPath="",PlainText=false,CodePage=65001,Newline="\n",Caret=caret};
+        MainWindow window=null;
+        try{
+            WriteDraft(id,record,body.ToString());
+            string crashed=Path.Combine(RecoveryStore.Root,Guid.NewGuid().ToString("N")+"-"+id+".draft");
+            File.Move(DraftFile(id),crashed);
+            RecoveryStore.ReleaseTestOwner();
+            RecoveryRecord listed=null;
+            foreach(var item in RecoveryStore.List())if(RecoveryStore.RecordId(item.File)==id)listed=item;
+            if(listed==null){check("n64 RestoreRecovery applies recovered.Caret",false,"draft not listed");return;}
+            window=NewSessionProbeWindow();
+            var previousContext=System.Threading.SynchronizationContext.Current;
+            System.Threading.SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(Dispatcher.CurrentDispatcher));
+            try{
+                var restore=(System.Threading.Tasks.Task)Call(window,"RestoreRecovery",listed,false);
+                var watch=System.Diagnostics.Stopwatch.StartNew();
+                while(!restore.IsCompleted&&watch.ElapsedMilliseconds<10000){Dispatcher.CurrentDispatcher.Invoke(DispatcherPriority.Background,new Action(delegate{}));System.Threading.Thread.Sleep(1);}
+                restore.GetAwaiter().GetResult();
+            }finally{System.Threading.SynchronizationContext.SetSynchronizationContext(previousContext);}
+            Pump();
+            var editor=Field<SourceEditor>(window,"source");
+            string detail;bool shown=CaretRowShown(editor,out detail);
+            check("n64 RestoreRecovery applies recovered.Caret",
+                editor.CaretIndex==caret&&shown,
+                "caret="+editor.CaretIndex+"/"+caret+", "+detail);
+        }finally{
+            RecoveryStore.Remove(id);
+            CloseSessionProbeWindow(window);
         }
     }
     static bool HasDirtyMarks(MainWindow window,object tab){

@@ -401,6 +401,7 @@ public partial class MainWindow {
             VerifyLateAnchors(live,check);
             live.saved=live.text;live.savedTextMode=live.PlainText;live.Close();live=null;
             Verify271ForegroundOwnership(outDir,check);
+            VerifyWrappedLinkEmptySpace(check);
         }catch(Exception ex){all=false;exit=2;report.Append("EXCEPTION ").Append(ex).Append('\n');}
         finally {
             Markdown.LinkOpener=null;ProbeDefaults.Live=oldDefault;
@@ -795,6 +796,38 @@ public partial class MainWindow {
             refsTxt.Contains(formula+"\n- minus\n# hash\n[^math]: fake\n")&&!refsTxt.Contains("$$")&&MarkdownPlainText.Convert("$$ "+formula+" $$")==formula,null);
     }
 
+    static void VerifyWrappedLinkEmptySpace(Action<string,bool,string> check){
+        const string url="https://example.invalid/long";
+        const string text="[alpha beta gamma delta epsilon zeta eta theta iota]("+url+")";
+        var editor=new SourceEditor {FontFamily=new FontFamily("Malgun Gothic"),FontSize=16,WordWrap=true};
+        var settings=new MarkdownLivePreview.Settings {FontSize=16,Family="Malgun Gothic",LinePercent=150,WordWrap=true,HideMarkers=true};
+        var session=MarkdownLivePreview.Attach(editor,settings);
+        var window=new Window {Left=-20000,Top=0,Width=220,Height=300,ShowInTaskbar=false,ShowActivated=false,WindowStyle=WindowStyle.None,Content=editor};
+        try{
+            editor.Text=text+"\n\nafter";
+            editor.Select(editor.Document.GetLineByNumber(3).Offset,0);
+            window.Show();
+            LinkProbePump(window);
+            var view=editor.TextArea.TextView;
+            VisualLine visual=view.GetVisualLine(1);
+            if(visual==null||visual.TextLines.Count<2){
+                check("F16 wrapped link empty space returns no link hit",false,"lines="+(visual==null?0:visual.TextLines.Count));
+                return;
+            }
+            System.Windows.Media.TextFormatting.TextLine upper=visual.TextLines[0];
+            double midY=visual.VisualTop+upper.Height*0.5-view.VerticalOffset;
+            Point emptyPoint=new Point(upper.WidthIncludingTrailingWhitespace+25-view.HorizontalOffset,midY);
+            Point lastGlyphPoint=new Point(Math.Max(2,upper.Width-3)-view.HorizontalOffset,midY);
+            int emptyHit=session.LinkHitOffset(emptyPoint);
+            int lastHit=session.LinkHitOffset(lastGlyphPoint);
+            string lastUrl=lastHit>=0?session.LinkAt(lastHit):null;
+            check("F16 wrapped link empty space returns no link hit",emptyHit==-1&&lastUrl==url,
+                "emptyHit="+emptyHit+" lastHit="+lastHit+" lastUrl="+(lastUrl??"null")+" lines="+visual.TextLines.Count+" w="+upper.Width.ToString("0.#",CultureInfo.InvariantCulture));
+        }finally{
+            try{session.Dispose();}catch(Exception){}
+            try{window.Close();}catch(Exception){}
+        }
+    }
     static void LinkProbePump(Window window) {
         window.UpdateLayout();
         var frame=new DispatcherFrame();

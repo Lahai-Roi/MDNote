@@ -122,6 +122,10 @@ namespace MDNote {public partial class MainWindow {
             case "edit.find":ToggleSearch(false);break;
             case "edit.replace":ToggleSearch(true);break;
             case "edit.goToLine":ShowGoToLine();break;
+            case "edit.toggleLineMark":ToggleCaretLineMark();break;
+            case "edit.nextLineMark":GoToLineMark(true);break;
+            case "edit.previousLineMark":GoToLineMark(false);break;
+            case "edit.clearLineMarks":ClearLineMarks();break;
             case "edit.navigateBack":return NavigateBack();
             case "edit.navigateForward":return NavigateForward();
             case "edit.moveLineUp":RunLineMove(false,true);break;

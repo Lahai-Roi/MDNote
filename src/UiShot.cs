@@ -1,3 +1,4 @@
+#if PROBES
 using System;
 using System.IO;
 using System.Text;
@@ -13,6 +14,19 @@ public partial class MainWindow {
     internal static int CaptureUiShots(string outDir) {
         outDir = Path.GetFullPath(outDir); Directory.CreateDirectory(outDir);
         if (System.Windows.Application.Current == null) new System.Windows.Application { ShutdownMode = System.Windows.ShutdownMode.OnExplicitShutdown };
+        string input = Path.Combine(outDir, "input");
+        if (Directory.Exists(input)) {
+            bool before = ProbeDefaults.Live;
+            try {
+                foreach (string file in Directory.GetFiles(input, "*.md")) {
+                    string name = Path.GetFileNameWithoutExtension(file);
+                    Shot(outDir, name + "-light", file, true, false, true, 680, 1180, 0);
+                    Shot(outDir, name + "-dark", file, true, true, true, 680, 1180, 0);
+                }
+            } finally { ProbeDefaults.Live = before; }
+            File.WriteAllText(Path.Combine(outDir, "ui-shot-PASS.txt"), "PASS\n");
+            return 0;
+        }
         var md = new StringBuilder();
         md.Append("# 다크 모드 확인\n\n본문 **굵게** `인라인 코드` 와 [링크](https://example.com).\n\n- [x] 끝난 일\n- [ ] 할 일\n\n");
         for (int i = 1; i <= 10; i++) md.Append(i).Append(". 번호 목록 ").Append(i).Append('\n');
@@ -141,3 +155,4 @@ public partial class MainWindow {
     }
 }
 }
+#endif

@@ -35,6 +35,11 @@ public partial class MainWindow {
         return HtmlPasteProbeStrip(text, caret, 0, payload);
     }
     // The probe lives outside MainWindow, so the pure string-to-Markdown paste conversion is exposed here (no clipboard).
+    internal static int HtmlPasteProbeEnumerateParagraphCount(System.Windows.Documents.FlowDocument doc) {
+        int count = 0;
+        foreach (var p in EnumerateParagraphs(doc.Blocks)) count++;
+        return count;
+    }
     internal static string HtmlPasteProbeMarkdown(string html, bool soft = false) {
         if (!soft) return ClipboardMarkdown(html);
         bool previous = softPasteLiteral;
@@ -984,6 +989,72 @@ internal static class HtmlPasteProbeRunner {
         string unclosedStyleFrag = MainWindow.HtmlPasteProbeMarkdown("<html><body><style>.a{color:red}<!--StartFragment--><p>Visible</p><!--EndFragment--></body></html>", true);
         Check("rev280 unclosed style before StartFragment does not swallow fragment",
             unclosedStyleFrag != null && unclosedStyleFrag.Contains("Visible") && !unclosedStyleFrag.Contains("color:red"), unclosedStyleFrag ?? "<null>");
+
+        int tableParaCount = MainWindow.HtmlPasteProbeEnumerateParagraphCount(rtfTableDoc);
+        Check("N62 EnumerateParagraphs includes RTF table cell paragraphs", tableParaCount == 2, tableParaCount.ToString(CultureInfo.InvariantCulture));
+        var bgDoc = new System.Windows.Documents.FlowDocument { FontSize = 16 };
+        var bgP = new System.Windows.Documents.Paragraph();
+        bgP.Inlines.Add(new System.Windows.Documents.Run("white") { Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(255, 255, 255)) });
+        bgP.Inlines.Add(new System.Windows.Documents.Run(" "));
+        bgP.Inlines.Add(new System.Windows.Documents.Run("dark") { Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(30, 30, 30)) });
+        bgP.Inlines.Add(new System.Windows.Documents.Run(" "));
+        bgP.Inlines.Add(new System.Windows.Documents.Run("keep") { Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(255, 255, 0)) });
+        bgDoc.Blocks.Add(bgP);
+        string bgMd = MarkdownWriter.Write(bgDoc);
+        Check("N62 neutral white/dark backgrounds not highlighted while yellow kept",
+            bgMd.Contains("==keep==") && !bgMd.Contains("==white==") && !bgMd.Contains("==dark=="), bgMd);
+
+        string zwSoft = MainWindow.HtmlPasteProbeMarkdown("<p><strong>hello</strong>\u200B<strong>world</strong></p>", true);
+        string zwHard = MainWindow.HtmlPasteProbeMarkdown("<p><strong>hello</strong>\u200B<strong>world</strong></p>", false);
+        string zwEnt = MainWindow.HtmlPasteProbeMarkdown("<p><strong>hello</strong>&#8203;<strong>world</strong></p>", true);
+        string zwBom = MainWindow.HtmlPasteProbeMarkdown("<p><strong>hello</strong>\uFEFF<strong>world</strong></p>", true);
+        Check("N69 zero-width between bold spans does not produce ****",
+            zwSoft == "**helloworld**" && zwHard == "**helloworld**" && zwEnt == "**helloworld**" && zwBom == "**helloworld**",
+            zwSoft + " | " + zwHard + " | " + zwEnt + " | " + zwBom);
+
+        string n70Code = MainWindow.HtmlPasteProbeMarkdown("<p>cost $5 and <code>$HOME</code></p>", true);
+        string n70Link = MainWindow.HtmlPasteProbeMarkdown("<p>cost $5 and <a href=\"https://example.com/$id\">link</a></p>", true);
+        Check("N70 HTML paste counts $ inside code and link URL",
+            n70Code == "cost \\$5 and `$HOME`" && n70Link == "cost \\$5 and [link](https://example.com/$id)",
+            n70Code + " | " + n70Link);
+        var n70Doc = new System.Windows.Documents.FlowDocument { FontSize = 16 };
+        var n70P = new System.Windows.Documents.Paragraph();
+        n70P.Inlines.Add(new System.Windows.Documents.Run("cost $5 and "));
+        n70P.Inlines.Add(new System.Windows.Documents.Run("$HOME") { FontFamily = new System.Windows.Media.FontFamily("Consolas, Malgun Gothic") });
+        n70Doc.Blocks.Add(n70P);
+        string n70Writer = MarkdownWriter.Write(n70Doc);
+        Check("N70 MarkdownWriter counts $ inside inline code", n70Writer == "cost &#36;5 and `$HOME`", n70Writer);
+
+        string n72Soft = MainWindow.HtmlPasteProbeMarkdown("<p>필독!<a href=\"https://a\">공지</a></p>", true);
+        string n72Hard = MainWindow.HtmlPasteProbeMarkdown("<p>필독!<a href=\"https://a\">공지</a></p>", false);
+        Check("N72 HTML paste escapes ! before link",
+            n72Soft == "필독\\![공지](https://a/)" && n72Hard == "필독\\![공지](https://a/)",
+            n72Soft + " | " + n72Hard);
+        var n72Doc = new System.Windows.Documents.FlowDocument { FontSize = 16 };
+        var n72P = new System.Windows.Documents.Paragraph();
+        n72P.Inlines.Add(new System.Windows.Documents.Run("필독!"));
+        var n72Link = new System.Windows.Documents.Hyperlink(new System.Windows.Documents.Run("공지")) { NavigateUri = new Uri("https://a/") };
+        n72P.Inlines.Add(n72Link);
+        n72Doc.Blocks.Add(n72P);
+        string n72Writer = MarkdownWriter.Write(n72Doc);
+        Check("N72 MarkdownWriter escapes ! before link", n72Writer == "필독\\![공지](https://a/)", n72Writer);
+
+        string n73Inner = MainWindow.HtmlPasteProbeMarkdown("<p><mark>x==y</mark></p>", true);
+        string n73SameLine = MainWindow.HtmlPasteProbeMarkdown("<p>x==y <mark>note</mark></p>", true);
+        string n73Trail = MainWindow.HtmlPasteProbeMarkdown("<p><mark>foo=</mark></p>", true);
+        string n73Lead = MainWindow.HtmlPasteProbeMarkdown("<p><mark>=foo</mark></p>", true);
+        Check("N73 HTML paste escapes == with mark and boundary =",
+            n73Inner == "==x\\==y==" && n73SameLine == "x\\==y ==note==" && n73Trail == "==foo\\===" && n73Lead == "==\\=foo==",
+            n73Inner + " | " + n73SameLine + " | " + n73Trail + " | " + n73Lead);
+        var n73Doc = new System.Windows.Documents.FlowDocument { FontSize = 16 };
+        var n73P = new System.Windows.Documents.Paragraph();
+        var n73Yellow = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(255, 255, 0));
+        n73P.Inlines.Add(new System.Windows.Documents.Run("foo=") { Background = n73Yellow });
+        n73P.Inlines.Add(new System.Windows.Documents.Run(" "));
+        n73P.Inlines.Add(new System.Windows.Documents.Run("=bar") { Background = n73Yellow });
+        n73Doc.Blocks.Add(n73P);
+        string n73Writer = MarkdownWriter.Write(n73Doc);
+        Check("N73 MarkdownWriter escapes boundary = inside highlight", n73Writer == "==foo&#61;== ==&#61;bar==", n73Writer);
     }
 }
 }

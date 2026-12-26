@@ -36,6 +36,7 @@ internal static class MemoryProbe {
             MeasureFrontMatterReleased();
             MeasureTenTabs();
             MeasureLargeDocument(outRoot);
+            VerifyLargeHeapTrimAndModeHistory(outRoot);
             report.Append("\n## loaded assemblies\n");
             foreach(var assembly in AppDomain.CurrentDomain.GetAssemblies())report.Append("- ").Append(assembly.GetName().Name).Append('\n');
             AppendGcSummary();
@@ -245,6 +246,108 @@ internal static class MemoryProbe {
             FullGcSample("large 8MB: after full GC");
             LohCompactSample("large 8MB: after LOH compact");
         }finally{Step("large 8MB closing");CloseWindow(window);}
+    }
+    static void CheckInvariant(bool ok,string name,string detail){
+        if(!ok)leakFailures++;
+        report.Append("- ").Append(ok?"PASS ":"LEAK ").Append(name).Append(": ").Append(detail).Append('\n');
+    }
+    static void VerifyLargeHeapTrimAndModeHistory(string outRoot){
+        MainWindow first=null,second=null;
+        string dir=Path.Combine(outRoot,"large-trim-check");
+        try{
+            Directory.CreateDirectory(dir);
+            Step("large-trim-check start");
+            first=CreateLiveWindow();
+            LargeHeapTrim.ResetProbeCounters();
+            // 1. Small tab close must not arm LargeHeapTrim.
+            for(int i=0;i<3;i++){
+                first.CreateTab();first.SetText(SmallFixture);first.saved=SmallFixture;first.recoveredDocument=false;LongLineBench.Idle();
+                var smallTab=first.activeDocument;first.CloseTab(smallTab);LongLineBench.Idle();
+            }
+            CheckInvariant(!LargeHeapTrim.HasPending&&LargeHeapTrim.TrimCount==0,"small-tabs-no-trim",
+                "pending="+LargeHeapTrim.HasPending+" trims="+LargeHeapTrim.TrimCount);
+
+            // 2. Small-diff mode switch on a >2.2M-char doc (whole-string alias would exceed 8 MB) must preserve prior undo history.
+            string smallDiffFile=Path.Combine(dir,"small-diff-large.md");
+            var smallDiffBuilder=new StringBuilder("# **Title**\n\n");
+            string plainLine="Plain body line with no markdown syntax whatsoever 0123456789.\n";
+            while(smallDiffBuilder.Length<2300000)smallDiffBuilder.Append(plainLine);
+            File.WriteAllText(smallDiffFile,smallDiffBuilder.ToString(),new UTF8Encoding(false));
+            smallDiffBuilder=null;
+            first.CreateTab();first.LoadFileCore(smallDiffFile);LongLineBench.Idle();
+            first.source.Document.Insert(0,"A");first.FlushDocumentChanges();first.History.SealTypingRun();
+            first.ToggleTextMode();
+            var waitSmall=Stopwatch.StartNew();
+            while(!first.PlainText&&waitSmall.Elapsed.TotalSeconds<30){System.Threading.Thread.Sleep(20);LongLineBench.Idle();}
+            LongLineBench.Idle();
+            CheckInvariant(first.PlainText&&first.History.UndoDepth>=2,"large-small-diff-keeps-undo",
+                "plain="+first.PlainText+" undoDepth="+first.History.UndoDepth);
+
+            // 3. Large >8MB mode switch with shared prefix/suffix aliases whole strings (reference identity) and round-trips Undo/Redo, LineMarks, and SavedBaseline.
+            string bigModeFile=Path.Combine(dir,"big-mode-5m.md");
+            var bigBuilder=new StringBuilder("PREFIX LINE\n\n");
+            string mdBlock="## Heading\nText with **bold** and `code` and *italic* markers here.\n\n";
+            while(bigBuilder.Length<4600000)bigBuilder.Append(mdBlock);
+            bigBuilder.Append("SUFFIX LINE\n");
+            string bigOriginal=bigBuilder.ToString();bigBuilder=null;
+            File.WriteAllText(bigModeFile,bigOriginal,new UTF8Encoding(false));
+            first.CreateTab();first.LoadFileCore(bigModeFile);LongLineBench.Idle();
+            LineMarks.Toggle(first.source.Document,first.source.Document.GetLineByNumber(1));
+            bool markBefore=LineMarks.HasAny(first.source.Document);
+            first.ToggleTextMode();
+            var waitBig=Stopwatch.StartNew();
+            while(!first.PlainText&&waitBig.Elapsed.TotalSeconds<60){System.Threading.Thread.Sleep(20);LongLineBench.Idle();}
+            LongLineBench.Idle();
+            string afterTxt=first.source.Text;
+            var aliasHistory=new DocumentHistory();
+            var aliasEdit=aliasHistory.Record(bigOriginal,afterTxt,false,true);
+            string aliasUndone=aliasHistory.Undo(afterTxt);
+            string aliasRedone=aliasHistory.Redo(bigOriginal);
+            bool aliasRefOk=aliasEdit!=null&&aliasEdit.At==0&&Object.ReferenceEquals(aliasEdit.Removed,bigOriginal)&&
+                Object.ReferenceEquals(aliasEdit.Inserted,afterTxt)&&Object.ReferenceEquals(aliasUndone,bigOriginal)&&
+                Object.ReferenceEquals(aliasRedone,afterTxt);
+            aliasHistory=null;aliasEdit=null;aliasUndone=null;aliasRedone=null;
+            bool txtOk=first.PlainText&&afterTxt.Length<bigOriginal.Length&&first.bufferTextElided;
+            first.Undo();LongLineBench.Idle();
+            bool undoOk=!first.PlainText&&first.source.Document.TextLength==bigOriginal.Length&&first.source.Text==bigOriginal&&
+                LineMarks.HasAny(first.source.Document)==markBefore&&first.SourceMatchesSaved()&&first.bufferTextElided;
+            first.Redo();LongLineBench.Idle();
+            bool redoOk=first.PlainText&&first.source.Document.TextLength==afterTxt.Length&&first.source.Text==afterTxt&&first.bufferTextElided;
+            CheckInvariant(aliasRefOk&&txtOk&&undoOk&&redoOk,"large-mode-alias-undo-redo",
+                "ref="+aliasRefOk+" txt="+txtOk+" undo="+undoOk+" redo="+redoOk);
+            bigOriginal=null;afterTxt=null;
+
+            // 4. Tab transfer of a large tab must not count toward LargeHeapTrim (check PendingBytes directly).
+            var waitSettle=Stopwatch.StartNew();
+            while(LargeHeapTrim.HasPending&&waitSettle.Elapsed.TotalSeconds<6){System.Threading.Thread.Sleep(50);LongLineBench.Idle();}
+            LongLineBench.Idle();
+            LargeHeapTrim.ResetProbeCounters();
+            long pendingBeforeTransfer=LargeHeapTrim.PendingBytes;
+            second=CreateLiveWindow();
+            var bigTab=first.activeDocument;
+            bool moved=TabTransfer.Move(first,bigTab.Item,second,second.OpenDocumentCount);
+            LongLineBench.Idle();
+            CheckInvariant(moved&&pendingBeforeTransfer==0&&LargeHeapTrim.PendingBytes==0&&!LargeHeapTrim.HasPending&&LargeHeapTrim.TrimCount==0,"large-transfer-no-trim",
+                "moved="+moved+" before="+pendingBeforeTransfer+" after="+LargeHeapTrim.PendingBytes+" trims="+LargeHeapTrim.TrimCount);
+
+            // 5. Closing >=16MB of large tabs triggers one idle product trim with no manual GC.
+            for(int i=0;i<2;i++){
+                second.CreateTab();second.LoadFileCore(bigModeFile);LongLineBench.Idle();
+                var tab=second.activeDocument;second.saved=second.text;second.CloseTab(tab);LongLineBench.Idle();
+            }
+            var waitTrim=Stopwatch.StartNew();
+            while(LargeHeapTrim.HasPending&&waitTrim.Elapsed.TotalSeconds<6){System.Threading.Thread.Sleep(50);LongLineBench.Idle();}
+            CheckInvariant(LargeHeapTrim.TrimCount==1&&!LargeHeapTrim.HasPending,"large-close-idle-trim",
+                "trims="+LargeHeapTrim.TrimCount+" pauseMs="+LargeHeapTrim.LastTrimMilliseconds.ToString("0.0",CultureInfo.InvariantCulture));
+            CloseWindow(second);second=null;
+            CloseWindow(first);first=null;
+        }catch(Exception ex){
+            leakFailures++;
+            report.Append("LEAK large-trim-check EXCEPTION ").Append(ex.GetType().Name).Append(": ").Append(ex.Message).Append('\n');
+        }finally{
+            CloseWindow(second);CloseWindow(first);
+            try{if(Directory.Exists(dir))Directory.Delete(dir,true);}catch(Exception){}
+        }
     }
     // The render stack is process-wide and stays loaded after the window closes, so listing here still
     // shows what the first live window pulled in: GDI+, the JIT, the WPF/Direct3D stack and drivers.

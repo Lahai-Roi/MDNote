@@ -888,28 +888,39 @@ internal static class MarkdownTableCommands {
     }
 
     internal static string CellInsertText(TextDocument document, int selectionStart, int selectionLength, string value, List<MarkdownLivePreview.Cell> cells) {
-        bool refused;
-        return CellInsertCore(document, selectionStart, selectionLength, value, cells, true, out refused);
+        bool refused, hasCellBreak;
+        return CellInsertCore(document, selectionStart, selectionLength, value, cells, true, out refused, out hasCellBreak);
     }
 
     internal static bool TryCellInsertText(TextDocument document, int selectionStart, int selectionLength, string value, out string serialized, bool trailingEmptyCheck = true) {
+        bool hasCellBreak;
+        return TryCellInsertText(document, selectionStart, selectionLength, value, out serialized, out hasCellBreak, trailingEmptyCheck);
+    }
+
+    internal static bool TryCellInsertText(TextDocument document, int selectionStart, int selectionLength, string value, out string serialized, out bool hasCellBreak, bool trailingEmptyCheck = true) {
         List<MarkdownLivePreview.Cell> cells = null;
         if (document != null && selectionStart >= 0 && selectionStart <= document.TextLength) {
             DocumentLine line = document.GetLineByOffset(selectionStart);
             cells = MarkdownLivePreview.SplitCells(LineText(document, line));
         }
-        return TryCellInsertText(document, selectionStart, selectionLength, value, cells, out serialized, trailingEmptyCheck);
+        return TryCellInsertText(document, selectionStart, selectionLength, value, cells, out serialized, out hasCellBreak, trailingEmptyCheck);
     }
 
     internal static bool TryCellInsertText(TextDocument document, int selectionStart, int selectionLength, string value, List<MarkdownLivePreview.Cell> cells, out string serialized, bool trailingEmptyCheck = true) {
+        bool hasCellBreak;
+        return TryCellInsertText(document, selectionStart, selectionLength, value, cells, out serialized, out hasCellBreak, trailingEmptyCheck);
+    }
+
+    internal static bool TryCellInsertText(TextDocument document, int selectionStart, int selectionLength, string value, List<MarkdownLivePreview.Cell> cells, out string serialized, out bool hasCellBreak, bool trailingEmptyCheck = true) {
         bool refused;
-        string text = CellInsertCore(document, selectionStart, selectionLength, value, cells, trailingEmptyCheck, out refused);
+        string text = CellInsertCore(document, selectionStart, selectionLength, value, cells, trailingEmptyCheck, out refused, out hasCellBreak);
         serialized = refused ? null : text;
         return !refused;
     }
 
-    static string CellInsertCore(TextDocument document, int selectionStart, int selectionLength, string value, List<MarkdownLivePreview.Cell> cells, bool allowTrailingEmptyCheck, out bool refused) {
+    static string CellInsertCore(TextDocument document, int selectionStart, int selectionLength, string value, List<MarkdownLivePreview.Cell> cells, bool allowTrailingEmptyCheck, out bool refused, out bool hasCellBreak) {
         refused = false;
+        hasCellBreak = false;
         if (value == null) return string.Empty;
         string canonical = value.Replace("\r\n", "\n").Replace('\r', '\n');
         bool trailingEmptyCheck = allowTrailingEmptyCheck && canonical.Length == 0 && selectionLength > 0 && document != null && cells != null && cells.Count > 0 && selectionStart >= 0 && selectionStart <= document.TextLength;
@@ -953,13 +964,14 @@ internal static class MarkdownTableCommands {
                     }
                 }
                 bool altersCode;
-                string serialized = SerializeCellContent(canonical, ref backslashes, false, out altersCode);
+                string serialized = SerializeCellContent(canonical, ref backslashes, false, out altersCode, out hasCellBreak);
                 bool padded = NeedsTrailingBackslashBeforePipe(document, lineOffset, lineEnd, replaceEnd, backslashes);
                 if (padded) serialized += "\\";
                 if (located && (altersCode || padded)) refused = BreaksCodeBackslashes(LineText(document, document.GetLineByOffset(lineOffset)), cells, insertOffset - lineOffset, replaceEnd - lineOffset, altersCode);
                 return serialized;
             }
         }
+        hasCellBreak = canonical.IndexOf('\n') >= 0;
         return canonical.Replace("\n", CellBreak);
     }
 
@@ -969,6 +981,7 @@ internal static class MarkdownTableCommands {
         int openStart, openLen, closeStart;
         if (!CodeSpanAround(row, cells[cell].Start, cells[cell].End, start, out openStart, out openLen, out closeStart)) return false;
         if (altersCode) return true;
+        if (end == closeStart + openLen) return true;
         int endOpen, endLen, endClose;
         return CodeSpanAround(row, cells[cell].Start, cells[cell].End, end, out endOpen, out endLen, out endClose) && endOpen == openStart && end < endClose;
     }
@@ -981,8 +994,14 @@ internal static class MarkdownTableCommands {
     }
 
     internal static string SerializeCellContent(string value, ref int backslashes, bool replacesPipe, out bool altersCode) {
+        bool hasCellBreak;
+        return SerializeCellContent(value, ref backslashes, replacesPipe, out altersCode, out hasCellBreak);
+    }
+
+    internal static string SerializeCellContent(string value, ref int backslashes, bool replacesPipe, out bool altersCode, out bool hasCellBreak) {
         value = value.Replace("\r\n", "\n").Replace('\r', '\n');
         altersCode = false;
+        hasCellBreak = false;
         var escaped = new StringBuilder(value.Length + 8);
         foreach (char c in value) {
             if (c == '|') {
@@ -992,6 +1011,7 @@ internal static class MarkdownTableCommands {
             if (c == '\n') {
                 if ((backslashes & 1) != 0) { escaped.Append('\\'); altersCode = true; }
                 escaped.Append(CellBreak);
+                hasCellBreak = true;
             } else escaped.Append(c);
             backslashes = c == '\\' ? backslashes + 1 : 0;
             replacesPipe = false;
@@ -1304,17 +1324,24 @@ internal static class MarkdownTableCommands {
         if (document == null || cells == null || cells.Count == 0 || insert == null) return null;
         if (selectionStart < 0 || selectionLength < 0) return null;
         if (selectionStart > document.TextLength || selectionLength > document.TextLength - selectionStart) return null;
+        if (session != null) {
+            int end = selectionStart + selectionLength;
+            session.CanonEscapeRange(ref selectionStart, ref end);
+            selectionLength = end - selectionStart;
+        }
         if (SelectionCoversWholeTables(document, selectionStart, selectionLength)) return null;
         DocumentLine line = document.GetLineByOffset(selectionStart);
         Func<DocumentLine, int> editable = editableCellCount ?? (session != null ? (Func<DocumentLine, int>)session.EditableTableCellCount : null);
         cells = CappedCells(line, cells, editable);
         bool oneCell = selectionLength == 0 || !SpansCellBoundary(document, selectionStart, selectionLength, cells);
         string text = insert;
+        bool hasCellBreak = false;
         CommandResult widened = null;
         if (oneCell) {
             text = CodeSpanBreaks(document, selectionStart, selectionLength, insert, cells, out widened, out refused);
             if (refused) return null;
-            if (text == null && !TryCellInsertText(document, selectionStart, selectionLength, insert, cells, out text)) { refused = true; return null; }
+            if (text != null) hasCellBreak = insert.IndexOfAny(new[] { '\r', '\n' }) >= 0;
+            else if (!TryCellInsertText(document, selectionStart, selectionLength, insert, cells, out text, out hasCellBreak)) { refused = true; return null; }
         }
         CommandResult plan;
         if (widened != null) plan = widened;
@@ -1322,13 +1349,13 @@ internal static class MarkdownTableCommands {
             int at = line.Offset + ClampIntoCell(cells, selectionStart - line.Offset, LineText(document, line));
             plan = new CommandResult { SelectionStart = at + text.Length };
             if (text.Length > 0) plan.Add(at, 0, text);
-        } else plan = CellSelectionEdit(document, selectionStart, selectionLength, text, cells, editable, oneCell);
+        } else plan = CellSelectionEdit(document, selectionStart, selectionLength, text, cells, editable, oneCell, hasCellBreak);
         if (plan == null) { refused = true; return null; }
         if (session == null || widened != null || selectionLength > 0 || plan.Edits.Count != 1) return plan;
         SourceEdit cell = plan.Edits[0];
         int editStart, editLength, caret;
         string editText;
-        if (!session.PlanGuardedReplace(cell.Offset, cell.Length, cell.Text, out editStart, out editLength, out editText, out caret, true)) return plan;
+        if (!session.PlanGuardedReplace(cell.Offset, cell.Length, cell.Text, out editStart, out editLength, out editText, out caret, true, hasCellBreak)) return plan;
         var repaired = new CommandResult { SelectionStart = caret };
         if (editLength > 0 || editText.Length > 0) repaired.Add(editStart, editLength, editText);
         return repaired;
@@ -1384,7 +1411,7 @@ internal static class MarkdownTableCommands {
     }
 
     static CommandResult CellSelectionEdit(TextDocument document, int selectionStart, int selectionLength, string insert,
-        List<MarkdownLivePreview.Cell> cells = null, Func<DocumentLine, int> editableCellCount = null, bool insertEscaped = false) {
+        List<MarkdownLivePreview.Cell> cells = null, Func<DocumentLine, int> editableCellCount = null, bool insertEscaped = false, bool insertHasCellBreak = false) {
         int selectionEnd = selectionStart + selectionLength;
         DocumentLine row = document.GetLineByOffset(selectionStart);
         if (cells != null && selectionEnd <= row.EndOffset) {
@@ -1396,8 +1423,9 @@ internal static class MarkdownTableCommands {
             if (cell == CellAt(cells, to) && from >= left && to <= right) {
                 var single = new CommandResult();
                 string singleInsert = insert;
-                if (!insertEscaped && !TryCellInsertText(document, selectionStart, selectionLength, insert, cells, out singleInsert)) return null;
-                single.SelectionStart = AppendCellEdit(single, row.Offset, LineText(document, row), left, right, from, to, singleInsert);
+                bool singleHasBreak = insertHasCellBreak;
+                if (!insertEscaped && !TryCellInsertText(document, selectionStart, selectionLength, insert, cells, out singleInsert, out singleHasBreak)) return null;
+                single.SelectionStart = AppendCellEdit(single, row.Offset, LineText(document, row), left, right, from, to, singleInsert, singleHasBreak);
                 return single;
             }
         }
@@ -1564,24 +1592,26 @@ internal static class MarkdownTableCommands {
                     int at = boundaryTarget.Value - line.Offset;
                     int to = Math.Max(at, b - line.Offset);
                     string escaped;
-                    if (!TryCellInsertText(document, line.Offset + at, to - at, insert, cells, out escaped)) { anchor = -1; return false; }
+                    bool escapedBreak;
+                    if (!TryCellInsertText(document, line.Offset + at, to - at, insert, cells, out escaped, out escapedBreak)) { anchor = -1; return false; }
                     if (at < cell.Start) {
                         result.Add(line.Offset + at, 0, escaped);
                         insertCaret = line.Offset + at + escaped.Length;
                     } else {
-                        insertCaret = AppendCellEdit(result, line.Offset, rowText, cell.Start, cell.End, at, to, escaped);
+                        insertCaret = AppendCellEdit(result, line.Offset, rowText, cell.Start, cell.End, at, to, escaped, escapedBreak);
                     }
                     insertedInCell = true;
                     continue;
                 }
                 if (b <= a) continue;
                 string cellInsert = string.Empty;
+                bool cellInsertBreak = false;
                 if (hasInsert && !insertedInCell && anchor >= line.Offset + cell.Start && anchor <= line.Offset + cell.End) {
-                    if (!TryCellInsertText(document, a, b - a, insert, cells, out cellInsert)) { anchor = -1; return false; }
+                    if (!TryCellInsertText(document, a, b - a, insert, cells, out cellInsert, out cellInsertBreak)) { anchor = -1; return false; }
                     insertedInCell = true;
                 }
                 int cellCaret = AppendCellEdit(result, line.Offset, rowText, cell.Start, cell.End,
-                    a - line.Offset, b - line.Offset, cellInsert);
+                    a - line.Offset, b - line.Offset, cellInsert, cellInsertBreak);
                 if (firstEditedCellStart < 0) {
                     firstEditedCellStart = line.Offset + cell.Start;
                     firstCaret = cellCaret;
@@ -1610,7 +1640,7 @@ internal static class MarkdownTableCommands {
             (!header || MarkdownLivePreview.IsTableHeaderPair(text, LineText(document, line.NextLine)));
     }
 
-    static int AppendCellEdit(CommandResult result, int rowOffset, string row, int left, int right, int from, int to, string insert) {
+    static int AppendCellEdit(CommandResult result, int rowOffset, string row, int left, int right, int from, int to, string insert, bool hasCellBreak = false) {
         if (from < left) left = from;
         if (to > right) right = to;
         string cellText = row.Substring(left, right - left);
@@ -1620,7 +1650,8 @@ internal static class MarkdownTableCommands {
         string updated;
         if (spans.Count > 0) {
             WidenToSpanMarkers(spans, ref start, ref end);
-            updated = MarkdownInlineSpans.Rebalance(spans, cellText, start, end, insert, out caret);
+            updated = MarkdownInlineSpans.Rebalance(spans, cellText, start, end, insert, out caret,
+                breakOutsideCode: hasCellBreak);
         } else {
             updated = cellText.Substring(0, start) + insert + cellText.Substring(end);
             caret = start + insert.Length;
@@ -1723,6 +1754,30 @@ internal static class MarkdownTableCommands {
         if (spans == null || spans.Count == 0) {
             rebalanced = text.Substring(0, relStart) + insert + text.Substring(relEnd);
             localCaret = relStart + insert.Length;
+        } else if (insert.IndexOfAny(new[] { '\r', '\n' }) >= 0) {
+            string balancedSource = text;
+            int from = relStart, to = relEnd;
+            MarkdownInlineSpans.ProjectPasteSelection(ref spans, ref balancedSource, ref from, ref to);
+            var enclosing = MarkdownInlineSpans.PasteSplitSpans(spans, from, to);
+            if (enclosing.Count > 0) {
+                int br = insert.IndexOfAny(new[] { '\r', '\n' });
+                string newline = insert[br] == '\r' && br + 1 < insert.Length && insert[br + 1] == '\n' ? "\r\n" : insert.Substring(br, 1);
+                string[] lines = MarkdownInlineSpans.PasteLines(insert);
+                bool inCode = enclosing.Exists(delegate(MarkdownInlineSpans.Span s) {
+                    return s.Kind == MarkdownInlineSpans.SpanKind.Code && from >= s.OpenStart + s.OpenLen && to <= s.CloseStart;
+                });
+                bool[] blocks = inCode ? null : MarkdownInlineSpans.PastedBlockLines(lines);
+                int editStart, editEnd, trailingSuffixLen;
+                string before, after;
+                bool trailingEmptyLine;
+                string balanced = MarkdownInlineSpans.BalancePastedLines(spans, enclosing, balancedSource, from, to, lines, blocks, newline, inCode,
+                    out editStart, out editEnd, out before, out after, out trailingEmptyLine, out trailingSuffixLen);
+                rebalanced = balancedSource.Substring(0, editStart) + before + balanced + after + balancedSource.Substring(editEnd);
+                localCaret = editStart + before.Length + balanced.Length - trailingSuffixLen;
+            } else {
+                rebalanced = balancedSource.Substring(0, from) + insert + balancedSource.Substring(to);
+                localCaret = from + insert.Length;
+            }
         } else {
             WidenToSpanMarkers(spans, ref relStart, ref relEnd);
             rebalanced = MarkdownInlineSpans.Rebalance(spans, text, relStart, relEnd, insert, out localCaret);

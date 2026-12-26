@@ -19,7 +19,7 @@ static class ClipboardProbe {
         bool old=ProbeDefaults.Live;
         try{
             liveSource=Create();liveTarget=Create();
-            RunCases();RunWholeDocument();RunBlankLine();RunWord();RunRichEmphasis();RunPrecedence();RunParagraphGaps();RunReadableCopy();RunLiveTableCells();RunMergedTable();RunWordList();RunPasteEscapes();RunRawCopy();RunRawBulkData();RunRectangle();RunCut();RunDragMoveParity();
+            RunCases();RunCodeFenceCut();RunMixedCodeSelections();RunWholeDocument();RunBlankLine();RunWord();RunRichEmphasis();RunPrecedence();RunParagraphGaps();RunReadableCopy();RunLiveTableCells();RunMergedTable();RunWordList();RunPasteEscapes();RunRawCopy();RunRawBulkData();RunRectangle();RunCut();RunDragMoveParity();
             RunEagerClipboardContract();
             RunNativeTextCopy();
         }catch(Exception ex){all=false;report.Append("EXCEPTION: ").Append(ex.ToString()).Append('\n');}
@@ -138,6 +138,191 @@ static class ClipboardProbe {
         Case("heading",heading,3,heading.Length-3,heading);
         string table="| a | b |\n| --- | --- |\n| 1 | 2 |";
         Case("table",table,0,table.Length,table);
+    }
+    static void RunCodeFenceCut(){
+        const string sample="head\n\n```text\none\ntwo\n```\n\ntail";
+        bool old=hideMarkers;
+        try{
+            foreach(bool basic in new[]{true,false}){
+                hideMarkers=basic;
+                SetLive(liveSource,sample);liveSource.UpdateLivePreview();liveTarget.UpdateLivePreview();LongLineBench.Idle();
+                string mode=basic?".basic":".live";
+                int two=sample.IndexOf("two",StringComparison.Ordinal),below=sample.IndexOf("\n\ntail",StringComparison.Ordinal)+1,open=sample.IndexOf("```",StringComparison.Ordinal);
+                DataObject data=LiveCopy(liveSource,two,below-two);
+                string payload=Canonical(MarkdownClipboard.Get(data)),plain=Canonical(data.GetData(DataFormats.UnicodeText) as string);
+                Check("code-fence.below"+mode,payload=="```text\ntwo\n```"&&plain==payload,"payload="+Show(payload)+" text="+Show(plain));
+                string exact=MarkdownClipboard.LiveSelection(liveSource.source.Document,two,below-two,false);
+                Check("code-fence.below-keeps-delimiter"+mode,exact=="```text\ntwo\n```\n","payload="+Show(exact));
+                string got=LivePasteAtEnd(liveTarget,data);
+                Check("code-fence.below-paste"+mode,got=="```text\ntwo\n```","got="+Show(got));
+                payload=MarkdownClipboard.Get(LiveCopy(liveSource,two,3));
+                Check("code-fence.inside"+mode,payload=="two","payload="+Show(payload));
+                payload=Canonical(MarkdownClipboard.Get(LiveCopy(liveSource,open,below-open)));
+                Check("code-fence.whole"+mode,payload=="```text\none\ntwo\n```","payload="+Show(payload));
+                RunFenceBoundaryCopyAndCut(basic,mode);
+            }
+        }finally{hideMarkers=old;liveSource.UpdateLivePreview();liveTarget.UpdateLivePreview();LongLineBench.Idle();}
+    }
+    const string MixedCodeSample="```text\none\ntwo\n```\ntail";
+    static void RunFenceBoundaryCopyAndCut(bool basic,string mode){
+        SetLive(liveSource,MixedCodeSample);
+        var source=liveSource.source;
+        var closer=source.Document.GetLineByNumber(4);
+        bool whole=source.Options.CutCopyWholeLine;
+        try{
+            source.Options.CutCopyWholeLine=true;
+            source.Select(closer.Offset,0);
+            var data=new DataObject();
+            var args=new DataObjectCopyingEventArgs(data,false);
+            liveSource.SourceCopying(source.TextArea,args);
+            string payload=MarkdownClipboard.Get(data);
+            if(basic)
+                Check("r3-closer-whole-line-copy"+mode,!args.CommandCancelled&&source.CaretIndex>=closer.Offset+closer.TotalLength&&payload=="tail",
+                    "cancelled="+args.CommandCancelled+" caret="+source.CaretIndex+" payload="+Show(payload));
+            else
+                Check("r3-closer-whole-line-copy"+mode,!args.CommandCancelled&&payload=="```\n"&&UnicodeOf(data)=="```\r\n",
+                    "cancelled="+args.CommandCancelled+" payload="+Show(payload)+" text="+Show(UnicodeOf(data)));
+        }finally{source.Options.CutCopyWholeLine=whole;}
+        foreach(bool bodyEnd in new[]{false,true}){
+            SetLive(liveSource,MixedCodeSample);
+            closer=source.Document.GetLineByNumber(4);
+            int start=bodyEnd?closer.PreviousLine.EndOffset:closer.Offset;
+            source.Select(start,source.Document.TextLength-start);
+            DataObject data;
+            int calls=CutThroughHook(liveSource,true,out data);
+            string payload=data==null?null:MarkdownClipboard.Get(data);
+            string remaining=SourceText(liveSource);
+            if(basic)
+                Check((bodyEnd?"r3-body-eol-cut":"r3-closer-cut")+mode,
+                    calls==1&&payload=="tail"&&UnicodeOf(data)=="tail"&&remaining.Contains("one\ntwo")&&!remaining.Contains("tail"),
+                    "calls="+calls+" payload="+Show(payload)+" remaining="+Show(remaining));
+            else
+                Check((bodyEnd?"r3-body-eol-cut":"r3-closer-cut")+mode,
+                    calls==0&&remaining==MixedCodeSample,
+                    "calls="+calls+" payload="+Show(payload)+" remaining="+Show(remaining));
+        }
+    }
+    static void RunMixedCodeSelections(){
+        const string empty="Intro\n~~~python\n~~~\nNext\n~~~js\nx";
+        MixedCodeCase("n5.keeps-empty-tilde-fence",empty+"\n~~~",0,empty.Length,empty+"\n~~~");
+        const string nested="1. First\n\n   ```js\n   x = 1;\n   ```\n\n2. Second\n\n```py\ny";
+        MixedCodeCase("n5.keeps-list-fence-indent",nested+"\n``` ",0,nested.Length,nested+"\n``` ");
+        const string whole="---\r\ntitle: Sample\r\n---\n\n1. First\n\n   ~~~js\r\n   ~~~\r\n\nTail\n";
+        MixedCodeCase("n5.keeps-front-matter-on-select-all",whole,0,whole.Length,whole);
+        const string pre="Intro\n\n<pre>\r\n  a &amp; b\r\n</pre>\n\n  ~~~~ js {#sample}\r\n  x";
+        MixedCodeCase("n5.keeps-pre-and-matching-tilde-closer",pre+"\r\n  ~~~~~ ",0,pre.Length,pre+"\r\n  ~~~~~ ");
+        MixedCodeCase("n5.completes-a-cut-closer",pre+"\r\n  ~~~~~ ",0,pre.Length+6,pre+"\r\n  ~~~~~ ");
+        const string opening="  ~~~~ js {#sample}\r\n  x\r\n  ~~~~~ \nTail";
+        MixedCodeCase("n5.completes-a-cut-opener",opening,4,opening.Length-4,opening);
+        const string closerStart="```text\none\n```\ntail";
+        int closerAt=closerStart.IndexOf("```\ntail",StringComparison.Ordinal);
+        MixedCodeCase("n5.r2-closer-start-drops-orphan",closerStart,closerAt,closerStart.Length-closerAt,"tail");
+        const string closerToSecond="```text\none\n```\nmiddle\n```js\nx\n```";
+        int c2At=closerToSecond.IndexOf("```\nmiddle",StringComparison.Ordinal);
+        int c2End=closerToSecond.LastIndexOf('\n');
+        MixedCodeCase("n5.r2-closer-start-to-second-fence",closerToSecond,c2At,c2End-c2At,"middle\n```js\nx\n```");
+        const string midOpener="hello world\n```python\nprint(1)\n```";
+        MixedCodeCase("n5.r2-mid-opener-end-closes",midOpener,5,12," world\n```py\n```");
+        const string unclosed="```python\nprint(1)";
+        MixedCodeCase("n5.r2-unclosed-mid-opener-no-extend",unclosed,3,unclosed.Length-3,"python\nprint(1)");
+
+        const string d=MixedCodeSample;
+        int one=d.IndexOf("one",StringComparison.Ordinal),two=d.IndexOf("two",StringComparison.Ordinal);
+        int close=d.LastIndexOf("```",StringComparison.Ordinal),eol=close-1;
+        MixedCodeCase("r3-body-eol-to-tail",d,eol,d.Length-eol,"tail");
+        MixedCodeCase("r3-body-eol-inside",d,two-1,4,"\ntwo");
+        MixedCodeCase("r3-body-eol-to-closer",d,eol,4,"\n```");
+        MixedCodeCase("r3-body-eol-more-body",d,two-1,d.Length-two+1,"```text\ntwo\n```\ntail");
+        MixedCodeCase("r3-closer-only-break",d,close,4,"```\n");
+        MixedCodeCase("r3-closer-only",d,close,3,"```");
+        MixedCodeCase("r3-closer-slice-break",d,close+1,3,"``\n");
+        MixedCodeCase("r3-closer-mid-to-tail",d,close+1,d.Length-close-1,"tail");
+        MixedCodeCase("r3-closer-eol-to-tail",d,close+3,5,"\ntail");
+        MixedCodeCase("r3-body-only-break",d,two,4,"two\n");
+        MixedCodeCase("r3-body-to-partial-closer",d,two+1,4,"```text\nwo\n```");
+        MixedCodeCase("r3-body-to-body",d,one+1,5,"ne\ntw");
+        MixedCodeCase("r3-opener-only-break",d,0,one,"```text\n```");
+        MixedCodeCase("r3-opener-partial-break",d,1,one-1,"``text\n");
+        MixedCodeCase("r3-opener-partial-info",d,0,5,"```te\n```");
+        MixedCodeCase("r3-opener-info-to-body",d,3,one-1,"```text\non\n```");
+        MixedCodeCase("r3-opener-indent-slice","  ~~~~js\nx\n~~~~",1,7," ~~~~js\n~~~~");
+        MixedCodeCase("r3-opener-other-fence","~~~ ```\nx\n~~~",4,3,"```");
+        MixedCodeCase("r3-opener-longer-slice","~~~ ~~~~\nx\n~~~",4,4,"~~~~");
+        MixedCodeCase("r3-opener-shorter-slice","~~~~js\nx\n~~~~",1,5,"~~~js\n~~~~");
+        MixedCodeCase("r3-truncated-body-closes","~~~\n~~~more\n~~~\ntail",0,7,"~~~\n~~~more\n~~~");
+        MixedCodeCase("r3-truncated-body-short","~~~~\n~~~more\n~~~~\nx",0,8,"~~~~\n~~~\n~~~~");
+        MixedCodeCase("r3-truncated-body-spaces","```\n  ``` x\n```\nz",0,10,"```\n  ``` x\n```");
+        MixedCodeCase("r3-body-start-closes","~~~\nab ~~~\n~~~\ntail",7,12,"~~~\nab ~~~\n~~~\ntail");
+        MixedCodeCase("r3-body-start-short","~~~~\nab ~~~\n~~~~\ntail",8,13,"~~~~\n~~~\n~~~~\ntail");
+        MixedCodeCase("r3-body-slice-only","~~~\n~~~more\n~~~",4,3,"~~~");
+        MixedCodeCase("r3-body-half-crlf","~~~\r\nabc\r\n~~~",0,9,"~~~\r\nabc\r\n~~~");
+        MixedCodeCase("r3-opener-crlf","~~~\r\nabc\r\n~~~",0,5,"~~~\r\n~~~");
+        MixedCodeCase("r3-empty-body-to-tail","~~~\n\n~~~\nx",4,6,"~~~\n\n~~~\nx");
+        MixedCodeCase("r3-adjacent-fences","```\nx\n```\n~~~\ny\n~~~",6,9,"~~~\ny\n~~~");
+        RunMixedCodeListFlags();
+        RunMixedCodeSweep();
+    }
+    static void MixedCodeCase(string name,string text,int start,int length,string expected){
+        var editor=new SourceEditor{Text=text};
+        using(var session=MarkdownLivePreview.Attach(editor,new MarkdownLivePreview.Settings{Family="Malgun Gothic",FontSize=16,LinePercent=150})){
+            string copied=MarkdownClipboard.LiveSelection(editor.Document,start,length,false);
+            Check(name,copied==expected,"payload="+Show(copied)+" expected="+Show(expected));
+        }
+    }
+    static void RunMixedCodeListFlags(){
+        const string text="```text\none\n```\n- item";
+        var editor=new SourceEditor{Text=text};
+        using(var session=MarkdownLivePreview.Attach(editor,new MarkdownLivePreview.Settings{Family="Malgun Gothic",FontSize=16,LinePercent=150})){
+            var closer=editor.Document.GetLineByNumber(3);
+            foreach(bool extend in new[]{false,true})foreach(bool bodyEnd in new[]{false,true}){
+                int start=bodyEnd?closer.PreviousLine.EndOffset:closer.Offset;
+                bool startsWithList;
+                string copied=MarkdownClipboard.LiveSelection(editor.Document,start,text.Length-start,extend,out startsWithList);
+                Check((bodyEnd?"r3-body-eol-list":"r3-closer-list")+" extend="+extend,
+                    copied=="- item"&&startsWithList,"payload="+Show(copied)+" list="+startsWithList);
+            }
+        }
+    }
+    static void RunMixedCodeSweep(){
+        foreach(string text in new[]{MixedCodeSample,"~~~\nab ~~~\n~~~more\n~~~\ntail",
+            "```\nx\n```\n~~~\ny\n~~~","a\r\n  ~~~~js\r\nx\r\n ~~~~~ \r\nb"}){
+            var editor=new SourceEditor{Text=text};
+            using(var session=MarkdownLivePreview.Attach(editor,new MarkdownLivePreview.Settings{Family="Malgun Gothic",FontSize=16,LinePercent=150})){
+                var document=editor.Document;
+                int total=0,balanced=0,failures=0;
+                string failure=null;
+                for(int start=0;start<document.TextLength;start++){
+                    var first=document.GetLineByOffset(start);
+                    var head=MarkdownPlainText.BlockAtKnown(document,first);
+                    bool body=head.InFence&&!head.IsFenceLine;
+                    for(int end=start+1;end<=document.TextLength;end++){
+                        total++;
+                        string copied=MarkdownClipboard.LiveSelection(document,start,end-start,false);
+                        var last=document.GetLineByOffset(end-1);
+                        var tail=MarkdownPlainText.BlockAtKnown(document,last);
+                        bool single=first==last||body&&start>first.Offset&&start==first.EndOffset&&first.NextLine==last;
+                        bool inside=body&&!tail.IsFenceLine&&head.FenceOpener==tail.FenceOpener;
+                        bool ok=!String.IsNullOrEmpty(copied);
+                        if(ok&&!single&&!inside){
+                            balanced++;
+                            string[] lines=MarkdownClipboard.CanonicalNewlines(copied).Split('\n');
+                            var state=new MarkdownLivePreview.BlockState();
+                            for(int i=0;i<lines.Length;i++){
+                                bool opened;
+                                state=MarkdownLivePreview.StepPastedBlock(lines,i,null,-1,state,out opened);
+                            }
+                            ok=state.Fence=='\0';
+                        }
+                        if(!ok){
+                            failures++;
+                            if(failure==null)failure=" range="+start+".."+end+" payload="+Show(copied);
+                        }
+                    }
+                }
+                Check("r3-mixed-sweep "+Show(text),failures==0&&balanced>0,
+                    "ranges="+total+" balance checks="+balanced+" failures="+failures+failure);
+            }
+        }
     }
     static void RunWholeDocument(){
         string expected="# 제목\n\n본문 **굵게** 문단.";
@@ -784,7 +969,21 @@ static class ClipboardProbe {
         string payload=MarkdownClipboard.Get(data);
         Check("rectangle.copy-payload",payload==rowsSource,"payload="+Show(payload));
         string plainText=MarkdownClipboard.GetKind(data).PlainText;
-        Check("rectangle.copy-payload-plain",Canonical(plainText)=="1\n2\n3","plain="+Show(plainText));
+        Check("rectangle.copy-payload-plain",Canonical(plainText)==rowsSource,"plain="+Show(plainText));
+        bool oldHide=hideMarkers;DataObject liveData=null;
+        try{
+            hideMarkers=false;liveTarget.UpdateLivePreview();LongLineBench.Idle();
+            Use(true,delegate{
+                liveTarget.SetText(marked);LongLineBench.Idle();
+                var area=liveTarget.source.TextArea;
+                area.Selection=new ICSharpCode.AvalonEdit.Editing.RectangleSelection(area,new ICSharpCode.AvalonEdit.TextViewPosition(1,3),new ICSharpCode.AvalonEdit.TextViewPosition(3,8));
+                LongLineBench.Idle();
+                liveData=area.Selection.CreateDataObject(area);
+                liveTarget.SourceCopying(area,new DataObjectCopyingEventArgs(liveData,false));
+            });
+        }finally{hideMarkers=oldHide;liveTarget.UpdateLivePreview();LongLineBench.Idle();}
+        string livePlain=liveData==null?null:MarkdownClipboard.GetKind(liveData).PlainText;
+        Check("rectangle.copy-payload-plain-live",Canonical(livePlain)=="1\n2\n3","plain="+Show(livePlain));
         string live=LivePasteAtEnd(liveTarget,data);
         Check("rectangle.copy-paste-live",live==rowsSource,"got="+Show(live));
         string raw=LivePasteAtEnd(liveSource,data);

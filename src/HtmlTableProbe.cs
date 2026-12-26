@@ -168,6 +168,7 @@ static class HtmlTableProbe {
             TrailingHtmlAfterTableAndFencedShortcutCase();
             TableExtentSingleOwnerCase();
             OneLineTableCases();
+            ShiftSelectBoundaryCase();
             Check("no fold guards tripped", MarkdownLivePreview.DiagFoldGuards == guardsBefore,
                 "guards+" + (MarkdownLivePreview.DiagFoldGuards - guardsBefore));
         } catch (Exception ex) {
@@ -2133,6 +2134,154 @@ static class HtmlTableProbe {
         int count = 0, at = 0;
         while ((at = s.IndexOf("<div class=\"table-wrap\">", at, StringComparison.Ordinal)) >= 0) { count++; at += 24; }
         return count;
+    }
+
+    static void ShiftSelectBoundaryCase() {
+        var sb = new StringBuilder();
+        for (int i = 1; i <= 30; i++) sb.Append("Before ").Append(i).Append('\n');
+        int opener = 31;
+        sb.Append("<table>\n<tr><th>H1</th><th>H2</th></tr>\n<tr><td>A1</td><td>B1</td></tr>\n<tr><td>A2</td><td>B2</td></tr>\n<tr><td>A3</td><td>B3</td></tr>\n<tr><td>A4</td><td>B4</td></tr>\n<tr><td>A5</td><td>B5</td></tr>\n<tr><td>A6</td><td>B6</td></tr>\n<tr><td>A7</td><td>B7</td></tr>\n<tr><td>A8</td><td>B8</td></tr>\n</table>\n");
+        int closer = 41;
+        for (int i = 1; i <= 30; i++) sb.Append("After ").Append(i).Append('\n');
+        string text = sb.ToString();
+        foreach (bool hide in new[] { true, false }) {
+            string mode = hide ? "basic" : "live";
+            using (Env env = Open(text, hide, false, 800)) {
+                env.Window.Height = 360;
+                Pump(env);
+                TextView view = env.Editor.TextArea.TextView;
+                Caret(env, closer + 5, 1);
+                env.Editor.TextArea.Caret.BringCaretToView();
+                Pump(env);
+                bool ready = WaitFor(env, delegate { return Shown(env, opener) && Folded(env, opener, closer); }, 2000);
+                Caret(env, closer, 1);
+                env.Editor.TextArea.ClearSelection();
+                env.Editor.ScrollToVerticalOffset(Math.Max(0, view.GetVisualTopByDocumentLine(opener) - 40));
+                Pump(env);
+                double beforeDown = view.GetVisualTopByDocumentLine(closer) - view.VerticalOffset;
+                System.Windows.Documents.EditingCommands.SelectDownByLine.Execute(null, env.Editor.TextArea);
+                Pump(env);
+                double afterDown = view.GetVisualTopByDocumentLine(closer) - view.VerticalOffset;
+                bool downMoved = !env.Editor.TextArea.Selection.IsEmpty && env.Editor.TextArea.Caret.Line == closer + 1;
+                Check("shift-select " + mode + " Shift+Down from closer does not jump",
+                    ready && downMoved && !Folded(env, opener, closer) && Math.Abs(afterDown - beforeDown) <= 0.5,
+                    "ready=" + ready + " moved=" + downMoved + " line=" + env.Editor.TextArea.Caret.Line + " folded=" + Folded(env, opener, closer) + " before=" + beforeDown.ToString("0.0", CultureInfo.InvariantCulture) + " after=" + afterDown.ToString("0.0", CultureInfo.InvariantCulture));
+
+                Caret(env, opener, 1);
+                env.Editor.TextArea.ClearSelection();
+                env.Editor.ScrollToVerticalOffset(Math.Max(0, view.GetVisualTopByDocumentLine(opener) - 80));
+                Pump(env);
+                double beforeUp = view.GetVisualTopByDocumentLine(opener) - view.VerticalOffset;
+                System.Windows.Documents.EditingCommands.SelectUpByLine.Execute(null, env.Editor.TextArea);
+                Pump(env);
+                double afterUp = view.GetVisualTopByDocumentLine(opener) - view.VerticalOffset;
+                bool upMoved = !env.Editor.TextArea.Selection.IsEmpty && env.Editor.TextArea.Caret.Line == opener - 1;
+                Check("shift-select " + mode + " Shift+Up from opener does not jump",
+                    ready && upMoved && !Folded(env, opener, closer) && Math.Abs(afterUp - beforeUp) <= 0.5,
+                    "ready=" + ready + " moved=" + upMoved + " line=" + env.Editor.TextArea.Caret.Line + " folded=" + Folded(env, opener, closer) + " before=" + beforeUp.ToString("0.0", CultureInfo.InvariantCulture) + " after=" + afterUp.ToString("0.0", CultureInfo.InvariantCulture));
+            }
+        }
+
+        // Case A: source taller than folded table near top of document (offset 0) -> Shift+Down from closer must not jump.
+        var topSb = new StringBuilder("Intro\n<table>\n");
+        for (int r = 1; r <= 6; r++) topSb.Append("<tr>\n  <td>R").Append(r).Append("C1</td>\n  <td>R").Append(r).Append("C2</td>\n</tr>\n");
+        topSb.Append("</table>\n");
+        int topOpener = 2, topCloser = 27;
+        for (int i = 1; i <= 40; i++) topSb.Append("Tail ").Append(i).Append('\n');
+        using (Env env = Open(topSb.ToString(), true, false, 800)) {
+            env.Window.Height = 900;
+            Pump(env);
+            TextView view = env.Editor.TextArea.TextView;
+            Caret(env, topCloser + 2, 1);
+            Pump(env);
+            bool ready = WaitFor(env, delegate { return Shown(env, topOpener) && Folded(env, topOpener, topCloser); }, 2000);
+            double foldedHeight = view.GetVisualTopByDocumentLine(topCloser + 1) - view.GetVisualTopByDocumentLine(topOpener);
+            Caret(env, topCloser, 1);
+            env.Editor.TextArea.ClearSelection();
+            env.Editor.ScrollToVerticalOffset(0);
+            Pump(env);
+            double sourceHeight = view.GetVisualTopByDocumentLine(topCloser + 1) - view.GetVisualTopByDocumentLine(topOpener);
+            double offBefore = view.VerticalOffset;
+            double rowBefore = view.GetVisualTopByDocumentLine(topCloser) - view.VerticalOffset;
+            System.Windows.Documents.EditingCommands.SelectDownByLine.Execute(null, env.Editor.TextArea);
+            Pump(env);
+            double offAfter = view.VerticalOffset;
+            double rowAfter = view.GetVisualTopByDocumentLine(topCloser) - view.VerticalOffset;
+            bool moved = !env.Editor.TextArea.Selection.IsEmpty && env.Editor.TextArea.Caret.Line == topCloser + 1;
+            Check("shift-select top-clamp Shift+Down stays at offset 0",
+                ready && sourceHeight > foldedHeight + 40 && moved && !Folded(env, topOpener, topCloser) &&
+                Math.Abs(offBefore) <= 0.5 && Math.Abs(offAfter - offBefore) <= 0.5 && Math.Abs(rowAfter - rowBefore) <= 0.5,
+                "ready=" + ready + " srcH=" + sourceHeight.ToString("0.0", CultureInfo.InvariantCulture) + " foldH=" + foldedHeight.ToString("0.0", CultureInfo.InvariantCulture) +
+                " moved=" + moved + " off=" + offBefore.ToString("0.0", CultureInfo.InvariantCulture) + "->" + offAfter.ToString("0.0", CultureInfo.InvariantCulture) +
+                " row=" + rowBefore.ToString("0.0", CultureInfo.InvariantCulture) + "->" + rowAfter.ToString("0.0", CultureInfo.InvariantCulture));
+        }
+
+        // Case B: upward selection across table A ending above A, then clicking folded table B keeps B's opener at its clicked screen top.
+        var twoSb = new StringBuilder();
+        for (int i = 1; i <= 40; i++) twoSb.Append("Top ").Append(i).Append('\n');
+        int aOpener = 41;
+        twoSb.Append("<table>\n");
+        for (int r = 1; r <= 6; r++) twoSb.Append("<tr>\n  <td>A").Append(r).Append("</td>\n  <td>B").Append(r).Append("</td>\n</tr>\n");
+        twoSb.Append("</table>\n");
+        int aCloser = 66;
+        twoSb.Append("Between\n");
+        int bOpener = 68;
+        twoSb.Append("<table>\n<tr><td>Second 1</td><td>Second 2</td></tr>\n<tr><td>Second 3</td><td>Second 4</td></tr>\n</table>\n");
+        int bCloser = 71;
+        for (int i = 1; i <= 30; i++) twoSb.Append("Bottom ").Append(i).Append('\n');
+        using (Env env = Open(twoSb.ToString(), true, false, 800)) {
+            env.Window.Height = 900;
+            Pump(env);
+            TextView view = env.Editor.TextArea.TextView;
+            Caret(env, bCloser + 3, 1);
+            env.Editor.ScrollToVerticalOffset(Math.Max(0, view.GetVisualTopByDocumentLine(aOpener) - 40));
+            Pump(env);
+            bool ready = WaitFor(env, delegate {
+                return Shown(env, aOpener) && Folded(env, aOpener, aCloser) && Shown(env, bOpener) && Folded(env, bOpener, bCloser);
+            }, 2000);
+            int selStart = env.Editor.Document.GetLineByNumber(aOpener - 2).Offset;
+            int selEnd = env.Editor.Document.GetLineByNumber(aCloser + 1).Offset;
+            env.Editor.TextArea.Caret.Offset = selStart;
+            env.Editor.TextArea.Selection = ICSharpCode.AvalonEdit.Editing.Selection.Create(env.Editor.TextArea, selEnd, selStart);
+            Pump(env);
+            env.Editor.ScrollToVerticalOffset(Math.Max(0, view.GetVisualTopByDocumentLine(aOpener - 2) - 20));
+            Pump(env);
+            bool aOpenBFold = !Folded(env, aOpener, aCloser) && Folded(env, bOpener, bCloser);
+            double offBefore = view.VerticalOffset;
+            double bTopBefore = view.GetVisualTopByDocumentLine(bOpener) - view.VerticalOffset;
+            bool pressed = env.Session.HtmlTablePress(new Point(40, bTopBefore + 12));
+            Pump(env);
+            double offAfter = view.VerticalOffset;
+            double bTopAfter = view.GetVisualTopByDocumentLine(bOpener) - view.VerticalOffset;
+            Check("shift-select Case B click B while A selected keeps B opener at previous top",
+                ready && aOpenBFold && pressed && Folded(env, aOpener, aCloser) && !Folded(env, bOpener, bCloser) &&
+                Math.Abs(bTopAfter - bTopBefore) <= view.DefaultLineHeight,
+                "ready=" + ready + " aOpenBFold=" + aOpenBFold + " pressed=" + pressed +
+                " aFold=" + Folded(env, aOpener, aCloser) + " bFold=" + Folded(env, bOpener, bCloser) +
+                " off=" + offBefore.ToString("0.0", CultureInfo.InvariantCulture) + "->" + offAfter.ToString("0.0", CultureInfo.InvariantCulture) +
+                " bTop=" + bTopBefore.ToString("0.0", CultureInfo.InvariantCulture) + "->" + bTopAfter.ToString("0.0", CultureInfo.InvariantCulture));
+
+            // Case C: select downward across table A to closer+2, then press plain Up (MoveUpByLine).
+            double foldH = view.GetVisualTopByDocumentLine(aCloser + 1) - view.GetVisualTopByDocumentLine(aOpener);
+            int downStart = env.Editor.Document.GetLineByNumber(aOpener - 2).Offset;
+            int downEnd = env.Editor.Document.GetLineByNumber(aCloser + 2).Offset;
+            env.Editor.TextArea.Caret.Offset = downEnd;
+            env.Editor.TextArea.Selection = ICSharpCode.AvalonEdit.Editing.Selection.Create(env.Editor.TextArea, downStart, downEnd);
+            Pump(env);
+            double srcH = view.GetVisualTopByDocumentLine(aCloser + 1) - view.GetVisualTopByDocumentLine(aOpener);
+            env.Editor.ScrollToVerticalOffset(Math.Max(0, view.GetVisualTopByDocumentLine(aOpener - 2) - 20));
+            Pump(env);
+            double rowBeforeUp = view.GetVisualTopByDocumentLine(aCloser + 1) - view.VerticalOffset;
+            System.Windows.Documents.EditingCommands.MoveUpByLine.Execute(null, env.Editor.TextArea);
+            Pump(env);
+            double rowAfterUp = view.GetVisualTopByDocumentLine(aCloser + 1) - view.VerticalOffset;
+            Check("shift-select Case C downward selection across A then Up keeps closer+1 stable",
+                srcH - foldH > 40 && env.Editor.TextArea.Caret.Line == aCloser + 1 && Folded(env, aOpener, aCloser) &&
+                Math.Abs(rowAfterUp - rowBeforeUp) <= 0.5,
+                "diffH=" + (srcH - foldH).ToString("0.0", CultureInfo.InvariantCulture) + " line=" + env.Editor.TextArea.Caret.Line +
+                " aFold=" + Folded(env, aOpener, aCloser) +
+                " row=" + rowBeforeUp.ToString("0.0", CultureInfo.InvariantCulture) + "->" + rowAfterUp.ToString("0.0", CultureInfo.InvariantCulture));
+        }
     }
 }
 

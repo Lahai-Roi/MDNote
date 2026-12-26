@@ -165,6 +165,28 @@ internal static class DetailsFold {
         return found;
     }
 
+    internal static bool HasNearbyOpener(TextDocument document, DocumentLine target) {
+        if (document == null || target == null || target.IsDeleted) return false;
+        int floor = Math.Max(1, target.LineNumber - MarkdownLivePreview.HtmlLineLimit);
+        for (DocumentLine line = target.PreviousLine; line != null && line.LineNumber >= floor; line = line.PreviousLine) {
+            if (line.Length < 9 || line.Length > MarkdownLivePreview.ParseLimit) continue;
+            int head = Math.Min(5, line.Length), p = 0;
+            while (p < head) {
+                char c = document.GetCharAt(line.Offset + p);
+                if (c != ' ' && c != '\t') break;
+                p++;
+            }
+            if (p > 3 || document.GetCharAt(line.Offset + p) != '<') continue;
+            string value = document.GetText(line.Offset, line.Length);
+            int start;
+            InlineHtml.Tag tag = InlineHtml.BlockTagLine(value, out start);
+            if (tag != null && tag.Name == "details" && !tag.Closing) return true;
+            InlineHtml.Tag detTag, sumTag;
+            if (InlineHtml.DetailsSummaryLine(value, out detTag, out sumTag)) return true;
+        }
+        return false;
+    }
+
     internal static IEnumerable<Block> EnclosingChildren(TextDocument document, Block outer, DocumentLine target,
         Func<DocumentLine, bool> literal) {
         int depth = 0, candidates = 0, floor = outer.Summary.LineNumber;
@@ -438,7 +460,7 @@ internal static partial class MarkdownLivePreview {
                 DocumentLine docLine = CurrentDocumentLine(line.FirstDocumentLine);
                 if (docLine == null) continue;
                 LineInfo info = Info(docLine);
-                if (info.Code || info.SummaryStart >= 0) continue;
+                if (info.SummaryStart >= 0) continue;
                 if (info.HtmlDetailDepth > 0 && !IsDetailsCollapsedLine(docLine)) {
                     candidate = docLine;
                     return true;
@@ -501,12 +523,12 @@ internal static partial class MarkdownLivePreview {
                 detailsSeen = true;
                 InstallDetails(block);
                 RedrawDetails(block);
-                if (adjust && mermaidAnchorWork == null && htmlTableAnchorWork == null) {
+                if (adjust && !FoldAnchorPending) {
                     View.EnsureVisualLines();
                     double after = View.GetVisualTopByDocumentLine(postAnchor) - View.VerticalOffset;
                     if (Math.Abs(after - before) > 0.5) {
                         scrolling = true;
-                        try { Editor.ScrollToVerticalOffset(View.VerticalOffset + (after - before)); }
+                        try { MainWindow.ScrollVerticalPreservingHold(Editor, View.VerticalOffset + (after - before)); }
                         finally { scrolling = false; }
                     }
                 }
@@ -541,6 +563,38 @@ internal static partial class MarkdownLivePreview {
             if (detailsIndex == null || line == null || line.IsDeleted) return null;
             int target = line.LineNumber;
             return (DetailsSection)FoldInterval.Overlap(detailsIndex, target, target, true, null);
+        }
+        internal bool IsMarkInCollapsedSection(DocumentLine line) {
+            if (IsUserCollapsedLine(line)) return true;
+            if (disposed || Document == null || line == null || line.IsDeleted) return false;
+            if (IsLineInUnrenderedHeadingFold(line)) return true;
+            if (blocks.HasResolvedBefore(line.LineNumber + 1)) {
+                if (!HtmlHas(blocks.Before(line.LineNumber), HtmlDetails)) return false;
+            } else if (!DetailsFold.HasNearbyOpener(Document, line)) {
+                return false;
+            }
+            if (!blocks.TryEnsure(Math.Min(Document.LineCount, line.LineNumber + HtmlLineLimit), int.MaxValue)) return false;
+            if (!HtmlHas(blocks.Before(line.LineNumber), HtmlDetails)) return false;
+            foreach (DetailsFold.Block block in DetailsFold.EnclosingBlocks(Document, line, DetailsLiteralLine)) {
+                if (!DetailsDepthAllowed(block) || DetailsHeadingConflict(block)) continue;
+                if (!DetailsIsExpanded(block)) return true;
+            }
+            return false;
+        }
+        bool IsLineInUnrenderedHeadingFold(DocumentLine line) {
+            if (!HeadingFold.HasAny(Document)) return false;
+            int target = line.LineNumber;
+            foreach (DocumentLine host in HeadingFold.OrderedHosts(Document)) {
+                if (host.LineNumber >= target) break;
+                if (headingSections.ContainsKey(host)) continue;
+                int level = HeadingLevelForCommand(host);
+                if (level == 0) continue;
+                DocumentLine start, end;
+                if (HeadingStructure.TryFindSectionRange(Document, host, level, !IsHeadingLine(ShortText(Document, host)),
+                    l => false, HeadingLevelForCommand, out start, out end) &&
+                    start.LineNumber <= target && target <= end.LineNumber && !CrossesDetails(host, end)) return true;
+            }
+            return false;
         }
         void RedrawDetails(DetailsFold.Block block) {
             View.Redraw(block.Summary.Offset, block.Closer.EndOffset - block.Summary.Offset);
@@ -578,25 +632,37 @@ internal static partial class MarkdownLivePreview {
             return (info.Header && HideDelimiter(line)) || (info.Setext && HideDelimiter(line)) ||
                 HeadingFoldBelow(line) != null || DetailsBelow(line) != null || ReferenceBelow(line) != null || MathBelow(line) != null;
         }
+        bool IsFoldHostTailOffset(Point docPoint, int offset, out DocumentLine line) {
+            line = null;
+            if (!View.VisualLinesValid) return false;
+            VisualLine visual = View.GetVisualLineFromVisualTop(docPoint.Y);
+            if (visual == null || visual.IsDisposed) return false;
+            DocumentLine first = visual.FirstDocumentLine;
+            if (first == null || first.IsDeleted) return false;
+            LineInfo info = Info(first);
+            if ((info.Table || info.Header) && info.Cells != null && info.Cells.Count > 0) return false;
+            if (MathBelow(first) != null) return false;
+            if (!HasFoldedTail(first, info) || offset <= first.EndOffset) return false;
+            line = first;
+            return true;
+        }
+        int ClampFoldHostTailOffset(Point docPoint, int offset) {
+            DocumentLine line;
+            return IsFoldHostTailOffset(docPoint, offset, out line) ? line.EndOffset : offset;
+        }
         bool PlaceFoldHostTailCaret(Point point, bool extend) {
             if (!View.VisualLinesValid) return false;
             Point docPoint = point + View.ScrollOffset;
-            VisualLine visual = View.GetVisualLineFromVisualTop(docPoint.Y);
-            if (visual == null || visual.IsDisposed) return false;
-            DocumentLine line = visual.FirstDocumentLine;
-            if (line == null || line.IsDeleted) return false;
-            LineInfo info = Info(line);
-            if ((info.Table || info.Header) && info.Cells != null && info.Cells.Count > 0) return false;
-            if (!HasFoldedTail(line, info)) return false;
             var pos = View.GetPosition(docPoint);
             if (!pos.HasValue) return false;
-            int offset = Document.GetOffset(pos.Value.Location);
-            if (offset <= line.EndOffset) return false;
+            DocumentLine line;
+            if (!IsFoldHostTailOffset(docPoint, Document.GetOffset(pos.Value.Location), out line)) return false;
             var caret = Editor.TextArea.Caret;
             ICSharpCode.AvalonEdit.TextViewPosition before = caret.Position;
             caret.Offset = line.EndOffset;
             if (extend) Editor.TextArea.Selection = Editor.TextArea.Selection.StartSelectionOrSetEndpoint(before, caret.Position);
             else Editor.TextArea.Selection = ICSharpCode.AvalonEdit.Editing.Selection.Create(Editor.TextArea, line.EndOffset, line.EndOffset);
+            Editor.TextArea.Focus();
             SafeBringCaretToView(Editor.TextArea);
             return true;
         }
@@ -676,8 +742,10 @@ internal static partial class MarkdownLivePreview {
             if (right || down && heading != null) {
                 if (right) {
                     if (e.Command == EditingCommands.MoveRightByCharacter && !Editor.TextArea.Selection.IsEmpty) return;
-                    int next = visual.GetNextCaretPosition(column, LogicalDirection.Forward, CaretPositioningMode.Normal, false);
-                    if (next >= 0 && (visual.FirstDocumentLine.Offset + visual.GetRelativeOffset(next) < line.EndOffset || !OnlyInvisibleBetween(visual, column, next))) return;
+                    if (caret.Offset < line.EndOffset) {
+                        int next = visual.GetNextCaretPosition(column, LogicalDirection.Forward, CaretPositioningMode.Normal, false);
+                        if (next >= 0 && (visual.FirstDocumentLine.Offset + visual.GetRelativeOffset(next) < line.EndOffset || !OnlyInvisibleBetween(visual, column, next))) return;
+                    }
                 }
                 ICSharpCode.AvalonEdit.TextViewPosition previous = caret.Position;
                 caret.Offset = ExpandArrowFold(line, heading, fold).Offset;

@@ -85,6 +85,11 @@ internal static class EditExtrasProbe {
                 VerifyBoxState(ref all,report,mdWindow,txtWindow);
                 VerifyR12CCases(ref all,report,mdWindow);
                 VerifyOpusR6Cases(ref all,report,mdWindow);
+                VerifyFix292InlineCases(ref all,report,mdWindow);
+                VerifyLiveSelectionDelete(ref all,report,mdWindow);
+                VerifyShrunkHtmlTable(ref all,report,mdWindow);
+                VerifyWave293TableAndEditCases(ref all,report,mdWindow);
+                VerifyBasicInlineEditSeams(ref all,report,mdWindow);
             }finally{
                 Discard(mdWindow);mdWindow.Close();
                 Discard(txtWindow);txtWindow.Close();
@@ -1138,6 +1143,109 @@ internal static class EditExtrasProbe {
     //     fence-pair removal rule.
     // #3: Basic-view empty-selection whole-line Cut on a table header whose delimiter row is hidden
     //     is refused without writing to the clipboard (via CutClipboardWriterHook); Live view stays raw.
+    static void VerifyFix292InlineCases(ref bool all,StringBuilder report,MainWindow win){
+        // F17: joining ordered list item with inline code/italic continuation rebalances markers and keeps renumbering + undo.
+        string codeDoc="1. `code`\n`code`\n3. next";
+        ResetWindow(win,codeDoc,true,false,false);
+        SourceEditor ed=SourceOf(win);
+        ed.Select(ed.Document.GetLineByNumber(1).EndOffset,0);Pump();
+        System.Windows.Documents.EditingCommands.Delete.Execute(null,ed.TextArea);Pump();
+        string codeAfter=ed.Document.Text;
+        int codeUndo=UndoSteps(win,codeDoc);
+        Check(ref all,report,"F17 basic Delete joins ordered item with inline code without exposing markers",
+            codeAfter=="1. `codecode`\n2. next"&&codeUndo==1,
+            "after=["+Shown(codeAfter)+"] undoSteps="+codeUndo+" undo=["+Shown(ed.Document.Text)+"]");
+
+        string italicDoc="1. *a*\n*b*\n3. next";
+        ResetWindow(win,italicDoc,true,false,false);
+        ed=SourceOf(win);
+        ed.Select(ed.Document.GetLineByNumber(2).Offset,0);Pump();
+        System.Windows.Documents.EditingCommands.Backspace.Execute(null,ed.TextArea);Pump();
+        string italicAfter=ed.Document.Text;
+        int italicUndo=UndoSteps(win,italicDoc);
+        Check(ref all,report,"F17 basic Backspace joins ordered item with italic without exposing markers",
+            italicAfter=="1. *ab*\n2. next"&&italicUndo==1,
+            "after=["+Shown(italicAfter)+"] undoSteps="+italicUndo+" undo=["+Shown(ed.Document.Text)+"]");
+
+        // 6a: multi-cell ReplaceMultiCell with newline serialized to <br> breaks outside inline code.
+        string tbl="| `ab` | cd |\n| --- | --- |\n| 1 | 2 |";
+        ResetWindow(win,tbl,true,false,false);
+        ed=SourceOf(win);
+        var sess=FieldOf(win,"livePreview") as MarkdownLivePreview.Session;
+        int cStart=ed.Document.Text.IndexOf("b",StringComparison.Ordinal);
+        int cEnd=ed.Document.Text.IndexOf("c",StringComparison.Ordinal)+1;
+        ed.Select(cStart,cEnd-cStart);Pump();
+        int multiOut=sess==null?-1:sess.ReplaceMultiCell("x\ny",false,true);Pump();
+        string row1=ed.Document.GetText(ed.Document.GetLineByNumber(1));
+        int brIdx=row1.IndexOf("<br>",StringComparison.Ordinal);
+        int ticksBefore=0;
+        for(int i=0;i<brIdx;i++)if(row1[i]=='`')ticksBefore++;
+        Check(ref all,report,"6a multi-cell paste with <br> breaks outside inline code",
+            multiOut>=0&&brIdx>=0&&ticksBefore%2==0,
+            "out="+multiOut+" row1=["+Shown(row1)+"] ticksBefore="+ticksBefore);
+
+        // 6b: InlineEnter on ~~10|~20~~ must not form a ~~~ tilde fence.
+        string strikeDoc="~~10~20~~";
+        ResetWindow(win,strikeDoc,true,false,false);
+        ed=SourceOf(win);
+        sess=FieldOf(win,"livePreview") as MarkdownLivePreview.Session;
+        ed.Select(4,0);Pump();
+        var enterStrike=typeof(MainWindow).GetMethod("PlanSourceEnter",Members).Invoke(win,new object[]{true}) as CommandResult;
+        if(enterStrike!=null&&enterStrike.Edits.Count>0){
+            ed.Document.BeginUpdate();
+            try{foreach(SourceEdit edit in enterStrike.Edits)ed.Document.Replace(edit.Offset,edit.Length,edit.Text);}
+            finally{ed.Document.EndUpdate();}
+            ed.Select(enterStrike.SelectionStart,0);
+        }
+        Pump();
+        string sLine1=ed.Document.LineCount>=1?ed.Document.GetText(ed.Document.GetLineByNumber(1)):"";
+        string sLine2=ed.Document.LineCount>=2?ed.Document.GetText(ed.Document.GetLineByNumber(2)):"";
+        bool notFence=ed.Document.LineCount==2&&!sLine2.StartsWith("~~~",StringComparison.Ordinal)&&sess!=null&&!sess.Info(ed.Document.GetLineByNumber(2)).FenceLine;
+        Check(ref all,report,"6b InlineEnter on ~~10|~20~~ escapes leading tilde instead of creating fence",
+            notFence&&sLine1=="~~10~~"&&sLine2=="~~\\~20~~",
+            "l1=["+Shown(sLine1)+"] l2=["+Shown(sLine2)+"]");
+
+        // 6c: Enter across bold text into next list item balances closing marker on first line.
+        string listBold="- **abcdef**\n- ghi";
+        ResetWindow(win,listBold,true,false,false);
+        ed=SourceOf(win);
+        int bStart=ed.Document.Text.IndexOf("d",StringComparison.Ordinal);
+        int bEnd=ed.Document.Text.IndexOf("g",StringComparison.Ordinal);
+        ed.Select(bStart,bEnd-bStart);Pump();
+        var enterList=typeof(MainWindow).GetMethod("PlanSourceEnter",Members).Invoke(win,new object[]{true}) as CommandResult;
+        if(enterList!=null&&enterList.Edits.Count>0){
+            ed.Document.BeginUpdate();
+            try{foreach(SourceEdit edit in enterList.Edits)ed.Document.Replace(edit.Offset,edit.Length,edit.Text);}
+            finally{ed.Document.EndUpdate();}
+            ed.Select(enterList.SelectionStart,0);
+        }
+        Pump();
+        string lLine1=ed.Document.LineCount>=1?ed.Document.GetText(ed.Document.GetLineByNumber(1)):"";
+        bool balancedList=lLine1=="- **abc**";
+        int listUndo=UndoSteps(win,listBold);
+        Check(ref all,report,"6c Enter across bold into next list item closes bold marker on first line",
+            balancedList&&listUndo==1,
+            "l1=["+Shown(lLine1)+"] undoSteps="+listUndo+" undo=["+Shown(ed.Document.Text)+"]");
+
+        string paraBold="**abcdef**\n- ghi";
+        ResetWindow(win,paraBold,true,false,false);
+        ed=SourceOf(win);
+        bStart=ed.Document.Text.IndexOf("d",StringComparison.Ordinal);
+        bEnd=ed.Document.Text.IndexOf("g",StringComparison.Ordinal);
+        ed.Select(bStart,bEnd-bStart);Pump();
+        var enterPara=typeof(MainWindow).GetMethod("PlanSourceEnter",Members).Invoke(win,new object[]{true}) as CommandResult;
+        if(enterPara!=null&&enterPara.Edits.Count>0){
+            ed.Document.BeginUpdate();
+            try{foreach(SourceEdit edit in enterPara.Edits)ed.Document.Replace(edit.Offset,edit.Length,edit.Text);}
+            finally{ed.Document.EndUpdate();}
+            ed.Select(enterPara.SelectionStart,0);
+        }
+        Pump();
+        string pLine1=ed.Document.LineCount>=1?ed.Document.GetText(ed.Document.GetLineByNumber(1)):"";
+        Check(ref all,report,"6c Enter across bold paragraph into list item closes bold marker on first line",
+            pLine1=="**abc**",
+            "l1=["+Shown(pLine1)+"] text=["+Shown(ed.Document.Text)+"]");
+    }
     static void VerifyOpusR6Cases(ref bool all,StringBuilder report,MainWindow win){
         // #2a: Live view (HideMarkers = false) keeps closing fence and leaves trailing prose outside code.
         string emptyFence="hello\n```python\n\n```\nafter";
@@ -2392,6 +2500,288 @@ internal static class EditExtrasProbe {
             text.Append(slice.StartOffset+(slice.Length>0?"+"+slice.Length:"")+"@"+slice.StartVisualColumn+"/row"+visual.TextLines.IndexOf(visual.GetTextLine(slice.StartVisualColumn,false))+" ");
         }
         return text.ToString();
+    }
+    static void VerifyLiveSelectionDelete(ref bool all,StringBuilder report,MainWindow win){
+        string[] source={"[hello](url)","<u>hello</u>","## title","<span style=\"color:red\">x</span>","**hello**","[hello](url)"};
+        string[] selected={"hello","hello","#","red","hello","url"};
+        string[] expected={"","","# title","<span style=\"color:\">x</span>","","[hello]()"};
+        for(int i=0;i<source.Length;i++){
+            ResetWindow(win,source[i],true,true,false);
+            var editor=SourceOf(win);
+            editor.Select(source[i].IndexOf(selected[i],StringComparison.Ordinal),selected[i].Length);Pump();
+            System.Windows.Documents.EditingCommands.Delete.Execute(null,editor.TextArea);Pump();
+            Check(ref all,report,"N55 Live selection delete: "+source[i]+" / "+selected[i],
+                editor.Document.Text==expected[i],"text="+editor.Document.Text);
+        }
+    }
+    static void VerifyShrunkHtmlTable(ref bool all,StringBuilder report,MainWindow win){
+        const string start="<table>\n<tr>\n<td>";
+        const string end="\nvalue\n</td>\n</tr>\n</table>\n\nafter";
+        foreach(string padding in new[]{Repeat("padding\n",400),Repeat("padding",2900)}){
+            ResetWindow(win,start+padding+end,true,false,false);
+            var editor=SourceOf(win);
+            var session=(MarkdownLivePreview.Session)FieldOf(win,"livePreview");
+            session.Info(editor.Document.GetLineByNumber(1));
+            editor.Document.Remove(start.Length,padding.Length);Pump();
+            int value=editor.Document.GetLineByNumber(4).Offset;
+            bool replaced=session.ReplaceVisible(value,value+5,"a & b");
+            Check(ref all,report,"N106 shrunk HTML table escapes visible replacement, padding length="+padding.Length,
+                replaced&&editor.Document.Text==start+end.Replace("value","a &amp; b"),"replaced="+replaced);
+        }
+        foreach(bool lines in new[]{false,true}){
+            string body=lines?Repeat("a\n",HtmlTableModel.BlockLines-5):Repeat("x",HtmlTableModel.SourceLimit/2)+"\n"+Repeat("y",HtmlTableModel.SourceLimit/2)+"\n";
+            var doc=new ICSharpCode.AvalonEdit.Document.TextDocument(start+"\n"+body+"</td>\n</tr>\n</table>");
+            var before=MarkdownLivePreview.BlockAt(doc,doc.GetLineByNumber(4));
+            if(lines)doc.Replace(doc.GetLineByNumber(4).EndOffset,1," ");
+            else doc.Remove(doc.GetLineByNumber(4).Offset,100);
+            var after=MarkdownLivePreview.BlockAt(doc,doc.GetLineByNumber(4));
+            Check(ref all,report,"N106 detached HTML table shrinks below "+(lines?"line":"character")+" limit",
+                before.StateKnown&&!before.InHtmlTable&&after.StateKnown&&after.InHtmlTable,"before="+before.InHtmlTable+" after="+after.InHtmlTable);
+        }
+    }
+    static void VerifyBasicInlineEditSeams(ref bool all,StringBuilder report,MainWindow win){
+        ResetWindow(win,"`foo`",true,false,false);
+        var editor=SourceOf(win);
+        editor.Select(4,0);Pump();
+        editor.TextArea.PerformTextInput(" ");Pump();
+        bool armed=(bool)Call(win,"LiveInline","bold");
+        editor.TextArea.PerformTextInput("b");Pump();
+        Check(ref all,report,"N47 bold typing after space at an inline code closer",
+            armed&&editor.Document.Text=="`foo` **b**","text=["+editor.Document.Text+"]");
+
+        const string code="``a`bxcxd``";
+        ResetWindow(win,code,true,false,false);
+        editor=SourceOf(win);
+        var session=(MarkdownLivePreview.Session)FieldOf(win,"livePreview");
+        int left=code.IndexOf('x'),right=code.LastIndexOf('x');
+        bool later,earlier;
+        session.BeginVisibleReplaceBatch();
+        try{
+            later=session.ReplaceVisible(right,right+1,"`");
+            earlier=session.ReplaceVisible(left,left+1,"`");
+        }finally{session.EndVisibleReplaceBatch();}
+        Check(ref all,report,"N37 replace all in one inline code span",
+            later&&earlier&&editor.Document.Text=="``a`b`c`d``","text=["+editor.Document.Text+"]");
+
+        ResetWindow(win,code,true,false,false);
+        editor=SourceOf(win);
+        session=(MarkdownLivePreview.Session)FieldOf(win,"livePreview");
+        bool scoped=session.ReplaceVisible(left,left+1,"`",left,left+1);
+        Check(ref all,report,"N37 scoped replacement inside an inline code span",
+            scoped&&editor.Document.Text=="``a`b`cxd``","text=["+editor.Document.Text+"]");
+
+        VisibleCodeBatch(ref all,report,win,"`a b a`","`","`` ` b ` ``");
+        VisibleCodeBatch(ref all,report,win,"``a` `a``","","`` ` ` ``");
+        ResetWindow(win,"`a b`",true,false,false);
+        editor=SourceOf(win);
+        session=(MarkdownLivePreview.Session)FieldOf(win,"livePreview");
+        bool outside=session.ReplaceVisible(1,2,"`",2,4);
+        scoped=session.ReplaceVisible(1,2,"`",1,4);
+        Check(ref all,report,"scoped replacement permits only hidden code fences outside the selection",
+            !outside&&scoped&&editor.Document.Text=="`` ` b ``","outside="+outside+" scoped="+scoped+" text=["+editor.Document.Text+"]");
+
+        ResetWindow(win,"`foo`*a x*",true,false,false);
+        editor=SourceOf(win);
+        session=(MarkdownLivePreview.Session)FieldOf(win,"livePreview");
+        outside=session.ReplaceVisible(3,7,"`",2,7);
+        scoped=session.ReplaceVisible(3,7,"`",2,8);
+        Check(ref all,report,"scoped code wrapper excludes only fences, not the moved emphasis marker",
+            !outside&&scoped&&editor.Document.Text=="`` fo` `` *x*","outside="+outside+" scoped="+scoped+" text=["+editor.Document.Text+"]");
+        VisibleCodeBatch(ref all,report,win,"*x a*`` `a` ``"," ","*x*  ` `",6,2);
+
+        const string math="$$\n\\alpha\\beta\n$$";
+        ResetWindow(win,math,true,false,false);
+        editor=SourceOf(win);
+        editor.Select(math.IndexOf("alpha",StringComparison.Ordinal),5);Pump();
+        System.Windows.Documents.EditingCommands.Delete.Execute(null,editor.TextArea);Pump();
+        string mathDeleted=editor.Document.Text;
+        editor.TextArea.PerformTextInput("gamma");Pump();
+        Check(ref all,report,"math command selection Delete then typing keeps literal slashes",
+            mathDeleted=="$$\n\\\\beta\n$$"&&editor.Document.Text=="$$\n\\gamma\\beta\n$$",
+            "deleted=["+mathDeleted+"] text=["+editor.Document.Text+"]");
+
+        const string yaml="---\npath: C:\\temp\\file\n---",yamlDeleted="---\npath: C:\\\\file\n---";
+        int temp=yaml.IndexOf("temp",StringComparison.Ordinal);
+        foreach(bool selection in new[]{false,true}){
+            ResetWindow(win,yaml,true,false,false);
+            editor=SourceOf(win);
+            if(selection){
+                editor.Select(temp,4);Pump();
+                System.Windows.Documents.EditingCommands.Delete.Execute(null,editor.TextArea);Pump();
+            }else{
+                editor.Select(temp+4,0);Pump();
+                for(int i=0;i<4;i++){System.Windows.Documents.EditingCommands.Backspace.Execute(null,editor.TextArea);Pump();}
+            }
+            Check(ref all,report,"YAML path "+(selection?"selection Delete":"four Backspaces")+" keeps literal slashes",
+                editor.Document.Text==yamlDeleted,"text=["+editor.Document.Text+"]");
+        }
+        VisibleSeam(ref all,report,win,yaml,temp,temp+4,"",yamlDeleted);
+        VisibleSeam(ref all,report,win,@"C:\x*a*\b",3,6,"",@"C:\\\b");
+
+        const string plainPath=@"C:\temp\file";
+        foreach(bool selection in new[]{false,true}){
+            ResetWindow(win,plainPath,true,false,false);
+            editor=SourceOf(win);
+            if(selection){
+                editor.Select(3,4);Pump();
+                System.Windows.Documents.EditingCommands.Delete.Execute(null,editor.TextArea);Pump();
+            }else{
+                editor.Select(7,0);Pump();
+                for(int i=0;i<4;i++){System.Windows.Documents.EditingCommands.Backspace.Execute(null,editor.TextArea);Pump();}
+            }
+            string deleted=editor.Document.Text;
+            int caret=editor.CaretOffset;
+            editor.TextArea.PerformTextInput("new");Pump();
+            Check(ref all,report,(selection?"selection Delete":"four Backspaces")+" then type a new path component",
+                deleted==@"C:\\\file"&&caret==4&&editor.Document.Text==@"C:\\new\file",
+                "deleted=["+deleted+"] caret="+caret+" text=["+editor.Document.Text+"]");
+        }
+        VisibleSeam(ref all,report,win,plainPath,3,7,"",@"C:\\\file");
+        const string path=@"**C:\temp**";
+        ResetWindow(win,path,true,false,false);
+        editor=SourceOf(win);
+        editor.Select(path.Length-2,0);Pump();
+        foreach(string expected in new[]{@"**C:\tem**",@"**C:\te**",@"**C:\t**",@"**C:\\**","**C:**","**C**",""}){
+            System.Windows.Documents.EditingCommands.Backspace.Execute(null,editor.TextArea);Pump();
+            string actual=editor.Document.Text;
+            Check(ref all,report,"N77 Backspace inside bold yields ["+expected+"]",actual==expected,"text=["+actual+"]");
+            if(actual!=expected)break;
+        }
+        VisibleSeam(ref all,report,win,"``a`b``",2,3,"","`` `b ``");
+        VisibleSeam(ref all,report,win,"``a`b``",4,5,"","`` a` ``");
+        VisibleSeam(ref all,report,win,"``a`b`` foo",4,11,"","`` a` ``");
+        VisibleSeam(ref all,report,win,"x ``a`b``",0,5,"","`` `b ``");
+        VisibleSeam(ref all,report,win,"`a b `",1,2,"","`  b  `");
+        VisibleSeam(ref all,report,win,"` a `",2,3," ","` `");
+        VisibleSeam(ref all,report,win,"x ``a`x`b``",6,7,"","x ```a``b```");
+        VisibleSeam(ref all,report,win,@"**a\b**",4,5,"",@"**a\\**");
+        VisibleSeam(ref all,report,win,@"<u>a\b</u>",5,6,"",@"<u>a\\</u>");
+        VisibleSeam(ref all,report,win,@"[a\b](https://x)",3,4,"",@"[a\\](https://x)");
+        VisibleSeam(ref all,report,win,@"**a\ b**",5,6,"",@"**a\\** ");
+        VisibleSeam(ref all,report,win,@"**a\\b**",5,6,"",@"**a\\**");
+        foreach(bool back in new[]{false,true}){
+            DeleteSeam(ref all,report,win,@"**a\ \***",back?5:4,back,@"**a\\\***",5);
+            DeleteSeam(ref all,report,win,@"a\ \*b*",back?3:2,back,@"a\\\*b*",3);
+        }
+        DeleteSeam(ref all,report,win,@"| a\b\|c |"+"\n| --- |",4,false,@"| a\\\|c |"+"\n| --- |",5);
+        foreach(string text in new[]{"<tt>foo</tt>","<samp>foo</samp>","<var>foo</var>","`` foo ``"})
+            CodeSpaceSeam(ref all,report,win,text,true,text+" **b**");
+        CodeSpaceSeam(ref all,report,win,"`` foo ``",false,@"`` foo \ ``");
+        CodeSpaceSeam(ref all,report,win,"<code>foo</code>",false,@"<code>foo \</code>");
+    }
+    static void VisibleCodeBatch(ref bool all,StringBuilder report,MainWindow win,string text,string insert,string expected,int leftLength=1,int rightLength=1){
+        ResetWindow(win,text,true,false,false);
+        var editor=SourceOf(win);
+        var session=(MarkdownLivePreview.Session)FieldOf(win,"livePreview");
+        int left=text.IndexOf('a'),right=text.LastIndexOf('a');
+        var first=editor.Document.CreateAnchor(left);
+        var last=editor.Document.CreateAnchor(left+leftLength);
+        first.MovementType=ICSharpCode.AvalonEdit.Document.AnchorMovementType.AfterInsertion;
+        last.MovementType=ICSharpCode.AvalonEdit.Document.AnchorMovementType.BeforeInsertion;
+        first.SurviveDeletion=last.SurviveDeletion=true;
+        bool later,earlier;
+        session.BeginVisibleReplaceBatch();
+        try{
+            later=session.ReplaceVisible(right,right+rightLength,insert);
+            earlier=session.ReplaceVisible(first.Offset,last.Offset,insert);
+        }finally{session.EndVisibleReplaceBatch();}
+        Check(ref all,report,"replace all with changed inline code fences ["+text+"]",
+            later&&earlier&&editor.Document.Text==expected,"later="+later+" earlier="+earlier+" text=["+editor.Document.Text+"]");
+    }
+    static void VisibleSeam(ref bool all,StringBuilder report,MainWindow win,string text,int start,int end,string insert,string expected){
+        ResetWindow(win,text,true,false,false);
+        var editor=SourceOf(win);
+        var session=(MarkdownLivePreview.Session)FieldOf(win,"livePreview");
+        bool replaced=session.ReplaceVisible(start,end,insert);
+        Check(ref all,report,"ReplaceVisible ["+text+"] at "+start,replaced&&editor.Document.Text==expected,
+            "replaced="+replaced+" text=["+editor.Document.Text+"] expected=["+expected+"]");
+    }
+    static void DeleteSeam(ref bool all,StringBuilder report,MainWindow win,string text,int at,bool back,string expected,int caret){
+        ResetWindow(win,text,true,false,false);
+        var editor=SourceOf(win);
+        editor.Select(at,0);Pump();
+        var command=back?System.Windows.Documents.EditingCommands.Backspace:System.Windows.Documents.EditingCommands.Delete;
+        command.Execute(null,editor.TextArea);Pump();
+        Check(ref all,report,(back?"Backspace":"Delete")+" escape seam ["+text.Replace("\n"," ")+"]",
+            editor.Document.Text==expected&&editor.CaretOffset==caret,"text=["+editor.Document.Text.Replace("\n"," ")+"] caret="+editor.CaretOffset);
+    }
+    static void CodeSpaceSeam(ref bool all,StringBuilder report,MainWindow win,string text,bool bold,string expected){
+        ResetWindow(win,text,true,false,false);
+        var editor=SourceOf(win);
+        editor.Select(text.IndexOf("foo",StringComparison.Ordinal)+3,0);Pump();
+        editor.TextArea.PerformTextInput(" ");Pump();
+        bool armed=!bold||(bool)Call(win,"LiveInline","bold");
+        editor.TextArea.PerformTextInput(bold?"b":"\\");Pump();
+        Check(ref all,report,"N47 "+(bold?"bold":"slash")+" after space at ["+text+"]",
+            armed&&editor.Document.Text==expected,"text=["+editor.Document.Text+"] expected=["+expected+"]");
+    }
+    static void VerifyWave293TableAndEditCases(ref bool all,StringBuilder report,MainWindow win){
+        // N80: literal <br> pasted into table code span stays inside code (breakOutsideCode == false).
+        {
+            var doc=new ICSharpCode.AvalonEdit.Document.TextDocument("| `a` | b |\n| --- | --- |\n");
+            var cells=MarkdownLivePreview.SplitCells(doc.GetText(doc.GetLineByNumber(1)));
+            string serialized;bool hasBreak;
+            bool ok=MarkdownTableCommands.TryCellInsertText(doc,3,0,"<br>",cells,out serialized,out hasBreak)&&!hasBreak;
+            var plan=MarkdownTableCommands.PasteInCell(doc,3,0,"<br>",cells);
+            string after=doc.Text;
+            if(plan!=null&&plan.Edits.Count>0){
+                var built=new ICSharpCode.AvalonEdit.Document.TextDocument(doc.Text);
+                for(int i=0;i<plan.Edits.Count;i++)built.Replace(plan.Edits[i].Offset,plan.Edits[i].Length,plan.Edits[i].Text);
+                after=built.Text;
+            }
+            Check(ref all,report,"N80 literal <br> paste inside table code span stays inside code",
+                ok&&after.StartsWith("| `<br>a` |",StringComparison.Ordinal),"hasBreak="+hasBreak+" after='"+after.Replace("\n","\\n")+"'");
+        }
+        // N45: SeparateJoinedNewlines iterates right-to-left to prevent chained \r+\n joins.
+        {
+            var doc=new ICSharpCode.AvalonEdit.Document.TextDocument("\r> \r> \n");
+            var parts=new List<DocumentHistory.Edit>{
+                new DocumentHistory.Edit {At=4,Removed="> ",Inserted=""},
+                new DocumentHistory.Edit {At=1,Removed="> ",Inserted=""}
+            };
+            MethodInfo sep=typeof(MainWindow).GetMethod("SeparateJoinedNewlines",Members);
+            string err=null;
+            try{if(sep!=null)sep.Invoke(null,new object[]{doc,parts});}catch(Exception ex){err=ex.GetType().Name;}
+            var applied=new ICSharpCode.AvalonEdit.Document.TextDocument(doc.Text);
+            for(int i=0;i<parts.Count;i++)applied.Replace(parts[i].At,parts[i].Removed.Length,parts[i].Inserted);
+            Check(ref all,report,"N45 mixed CR/LF quote strip avoids chained CRLF join",
+                err==null&&applied.Text.IndexOf("\r\n",StringComparison.Ordinal)<0,"text='"+applied.Text.Replace("\r","\\r").Replace("\n","\\n")+"' err="+err);
+        }
+        // N52: Source view rectangle readable text preserves raw markdown.
+        {
+            ResetWindow(win,"**aa**\n**bb**",true,true,true);
+            var ed=SourceOf(win);
+            var rect=new ICSharpCode.AvalonEdit.Editing.RectangleSelection(ed.TextArea,new ICSharpCode.AvalonEdit.TextViewPosition(1,1),new ICSharpCode.AvalonEdit.TextViewPosition(2,7));
+            ed.TextArea.Selection=rect;Pump();
+            string text=(string)Call(win,"ReadableRectangleText");
+            Check(ref all,report,"N52 source view rectangle readable text keeps raw markdown",
+                text!=null&&text.Contains("**aa**")&&text.Contains("**bb**"),"text='"+(text==null?"null":text.Replace("\r","").Replace("\n","\\n"))+"'");
+        }
+        // N83: multiline paste across paragraph-to-table boundary balances inline markers.
+        {
+            var doc=new ICSharpCode.AvalonEdit.Document.TextDocument("**bold**\n\n| a | b |\n| --- | --- |\n| 1 | 2 |");
+            var plan=MarkdownTableCommands.PlanBoundarySelection(doc,4,10);
+            var result=plan==null?null:plan.Build("x\ny");
+            string after=doc.Text;
+            if(result!=null){
+                var built=new ICSharpCode.AvalonEdit.Document.TextDocument(doc.Text);
+                for(int i=0;i<result.Edits.Count;i++)built.Replace(result.Edits[i].Offset,result.Edits[i].Length,result.Edits[i].Text);
+                after=built.Text;
+            }
+            string firstLine=after.Split('\n')[0];
+            int count=0,pos=0;
+            while((pos=firstLine.IndexOf("**",pos,StringComparison.Ordinal))>=0){count++;pos+=2;}
+            Check(ref all,report,"N83 multiline paste across paragraph-table boundary balances markers",
+                result!=null&&(count&1)==0,"first='"+firstLine+"' markers="+count);
+        }
+        // N84: BreaksCodeBackslashes refuses backslash doubling when selection ends right after closing backtick.
+        {
+            var doc=new ICSharpCode.AvalonEdit.Document.TextDocument("| `a\\` | b |\n| --- | --- |\n");
+            var cells=MarkdownLivePreview.SplitCells(doc.GetText(doc.GetLineByNumber(1)));
+            MethodInfo breaks=typeof(MarkdownTableCommands).GetMethod("BreaksCodeBackslashes",Members);
+            bool hit=breaks!=null&&(bool)breaks.Invoke(null,new object[]{doc.GetText(doc.GetLineByNumber(1)),cells,3,6,false});
+            Check(ref all,report,"N84 BreaksCodeBackslashes includes selection ending at close backtick",hit,"hit="+hit);
+        }
     }
     static void VerifyStructuralRows(ref bool all,StringBuilder report,MainWindow win){
         const string yaml="---\ntitle: test\n---\nbody";

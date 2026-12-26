@@ -22,6 +22,7 @@ A fast, Notepad-light Markdown & TXT editor for Windows.
 - Installer: `MDNote-Setup-<version>.exe`
 - Portable: `MDNote-<version>-portable.zip`
 - Portable USB: `MDNote-<version>-portable-usb.zip` (stores settings in the app folder)
+- **winget**: `winget install LahaiRoi.MDNote` to install, `winget upgrade LahaiRoi.MDNote` to update
 - Windows 10/11 64-bit. Unsigned binary — if warned, click **More info → Run anyway**
 
 ## Key Features

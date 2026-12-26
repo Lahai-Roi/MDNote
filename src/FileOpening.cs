@@ -206,7 +206,7 @@ async Task<bool> WaitForFileOpenCompositionAsync(CancellationToken cancellation)
     owner.DocumentChanged+=invalidated;
     try{
         using(cancellation.Register(invalidate)){
-            RunAfterEditorComposition("file open",delegate{ready.TrySetResult(!EditorOwnsComposition());});
+            RunAfterEditorComposition("file open",delegate{ready.TrySetResult(!EditorOwnsComposition());},true,invalidate);
             return await ready.Task&&!cancellation.IsCancellationRequested&&!fileOpenClosed&&!placementClosed&&
                 switchGeneration==tabSwitchGeneration&&Object.ReferenceEquals(tab,activeDocument)&&Object.ReferenceEquals(owner,source)&&
                 Object.ReferenceEquals(doc,owner.Document)&&!EditorOwnsComposition();
