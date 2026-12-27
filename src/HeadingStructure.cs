@@ -23,10 +23,39 @@ internal sealed class HeadingStructure {
         return Build(document.CreateSnapshot(), cancellation);
     }
     internal static List<HeadingEntry> Build(ITextSource snapshot, CancellationToken cancellation, Action<MarkdownLivePreview.StreamBlockLine> observe = null) {
+        return BuildCore(snapshot, cancellation, observe, true);
+    }
+    internal sealed class FoldScan {
+        internal readonly List<HeadingEntry> Entries;
+        readonly byte[] details;
+        readonly System.Collections.BitArray literal;
+        internal bool RequiresDocumentState;
+        internal FoldScan(TextDocument document) {
+            details = new byte[document.LineCount + 1];
+            literal = new System.Collections.BitArray(details.Length);
+            Entries = BuildCore(document.CreateSnapshot(), CancellationToken.None, Observe, false);
+        }
+        void Observe(MarkdownLivePreview.StreamBlockLine row) {
+            if (row.LineNumber >= details.Length || row.Length > HtmlTableModel.SourceLimit) {
+                RequiresDocumentState = true;
+                return;
+            }
+            if (row.Block.After.HtmlDepth != 0)
+                details[row.LineNumber] = (byte)MarkdownLivePreview.FoldDetailsDepth(ref row.Block.After);
+            if (row.Length >= 9 && (row.Block.InFrontMatter || MarkdownLivePreview.IsVerbatimOpen(row.Block.Before)))
+                literal[row.LineNumber] = true;
+        }
+        bool Literal(DocumentLine line) { return literal[line.LineNumber]; }
+        internal bool Crosses(TextDocument document, int from, int to) {
+            int starts = details[from - 1];
+            if (starts != details[to]) return true;
+            return starts != 0 && !DetailsFold.SameBoundary(document, from, to, starts, Literal, this);
+        }
+    }
+    static List<HeadingEntry> BuildCore(ITextSource snapshot, CancellationToken cancellation,
+        Action<MarkdownLivePreview.StreamBlockLine> observe, bool titles) {
         var entries = new List<HeadingEntry>();
         var open = new Stack<int>();
-        var prevRow = new MarkdownLivePreview.StreamBlockLine();
-        var currentRow = new MarkdownLivePreview.StreamBlockLine();
         Action<int, int> close = delegate(int last, int offset) {
             int index = open.Pop();
             HeadingEntry entry = entries[index];
@@ -34,20 +63,12 @@ internal sealed class HeadingStructure {
             entry.SectionEndOffset = offset;
             entries[index] = entry;
         };
-        MarkdownLivePreview.WalkHeadings(snapshot, cancellation, delegate(int offset, int level, string title) {
-            bool setext = offset != currentRow.Offset;
-            var row = setext ? prevRow : currentRow;
-            if (!MarkdownLivePreview.IsTopLevelSectionHeading(row.Text, row.Block, setext, setext ? currentRow.Block : default(MarkdownLivePreview.LineBlockInfo))) return;
-            int number = row.LineNumber;
-            while (open.Count != 0 && entries[open.Peek()].Level >= level) close(number - 1, offset);
+        int lastLine = MarkdownLivePreview.WalkHeadingRows(snapshot, cancellation, true, titles, delegate(HeadingEntry row) {
+            while (open.Count != 0 && entries[open.Peek()].Level >= row.Level) close(row.LineNumber - 1, row.Offset);
             open.Push(entries.Count);
-            entries.Add(new HeadingEntry { LineNumber = number, Offset = offset, Level = level, RawTitle = title,
-                IsSetext = setext, BodyStartLine = number + (setext ? 2 : 1) });
-        }, delegate(MarkdownLivePreview.StreamBlockLine line) {
-            prevRow = currentRow; currentRow = line;
-            if (observe != null) observe(line);
-        });
-        while (open.Count != 0) close(currentRow.LineNumber, snapshot.TextLength);
+            entries.Add(row);
+        }, observe);
+        while (open.Count != 0) close(lastLine, snapshot.TextLength);
         return entries;
     }
     internal static bool TryFindSectionRange(TextDocument document, DocumentLine headingLine, int headingLevel,

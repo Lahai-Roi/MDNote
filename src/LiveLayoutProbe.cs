@@ -82,6 +82,11 @@ internal static class LiveLayoutProbeRunner {
                 Compare(directory, width, wrap);
             }
             CheckCacheContract();
+            W6Step("IME layout ownership",CheckCompositionLayout);
+            W6Step("visible plan bounds",CheckVisiblePlanBounds);
+            W6Step("folded marker consumption",CheckFoldedMarkers);
+            foreach(int number in new[]{2,3,4,5})
+                W6Step("reference edit "+number,delegate { CheckReferenceEdit(number); });
             CheckTableReferenceRemeasure();
             CheckStructuralEdits();
             CheckListDelimiterContinuity();
@@ -171,6 +176,142 @@ internal static class LiveLayoutProbeRunner {
             Check(key + " editable raw cell mapping", mapped, "all source offsets round-trip");
             Save(richWindow, Path.Combine(directory, key + "-basic.png"));
         } finally { session.Dispose(); basicSession.Dispose(); richWindow.Close(); liveWindow.Close(); basicWindow.Close(); }
+    }
+    static void CheckCompositionLayout() {
+        const string table="| A | B |\n| --- | ---: |\n| first | second |";
+        var editor=new SourceEditor {Text=table,FontSize=16,WordWrap=true};
+        var view=editor.TextArea.TextView;
+        double size;Typeface face;
+        var session=MarkdownLivePreview.Attach(editor,DashSettings(true));
+        var window=Host(editor,520);
+        try {
+            long builds=MarkdownLivePreview.DiagLineBuilds;
+            Point absent=LiveCompositionGeometry.Position(editor,out size,out face);
+            Check("IME lookup leaves unlaid row alone",Double.IsNaN(absent.X)&&Double.IsNaN(absent.Y)&&view.GetVisualLine(1)==null&&
+                builds==MarkdownLivePreview.DiagLineBuilds,absent.ToString());
+            window.Show();editor.Select(table.IndexOf("second",StringComparison.Ordinal)+2,0);Pump(editor);
+            var other=new SourceEditor {Text=table};
+            using(var second=MarkdownLivePreview.Attach(other,DashSettings(true))) {
+                double left,right;
+                bool found=session.CaretCellHorizontal(out left,out right);
+                double expected=left+(right-left)*.75;
+                SetField(session,"tableCaretRect",new Rect(expected,0,1,16));
+                SetField(second,"tableCaretRect",new Rect(left,0,1,16));
+                Point point=LiveCompositionGeometry.Position(editor,out size,out face);
+                Check("IME uses own drawn cell with two sessions",found&&right>left&&Math.Abs(point.X-expected)<.01,point+" expected="+expected);
+            }
+            var type=session.GetType();
+            SetField(session,"compositionLive",true);
+            type.GetMethod("RequestCompositionReapply",Members).Invoke(session,null);
+            var stale=(DispatcherOperation)Field(session,"compositionReapply");
+            int previous=(int)Field(session,"layoutGeneration");
+            var state=type.GetMethod("CompositionStateUpdated",Members);
+            state.Invoke(session,new object[]{false});
+            state.Invoke(session,new object[]{true});
+            int current=(int)Field(session,"layoutGeneration");
+            stale.Priority=DispatcherPriority.Send;
+            stale.Wait();
+            var next=(DispatcherOperation)Field(session,"compositionReapply");
+            Check("old IME reapply yields to restarted composition",current!=previous&&next!=null&&next!=stale&&
+                (bool)Field(session,"compositionLive")&&(int)Field(session,"layoutGeneration")==current,
+                "generation="+previous+" -> "+current);
+            state.Invoke(session,new object[]{false});
+        } finally {session.Dispose();window.Close();}
+    }
+    static void CheckVisiblePlanBounds() {
+        const string original="one **two** three";
+        var editor=new SourceEditor {Text=original};
+        using(var session=MarkdownLivePreview.Attach(editor,DashSettings(true))) {
+            int changes=0;
+            editor.Document.Changing+=delegate {changes++;};
+            var valid=new SourceEdit(1,1,"X");
+            var tail=new SourceEdit(original.Length-2,1,"Y");
+            Check("visible plan valid pair permitted",!session.StructureGate(new[]{tail,valid}),original);
+            foreach(var bad in new[]{new SourceEdit(-1,1,"X"),new SourceEdit(original.Length,1,"X"),new SourceEdit(original.Length+1,0,"X")}) {
+                bool rejected=session.StructureGate(new[]{tail,bad,valid});
+                Check("visible plan rejects edit at "+bad.Offset,rejected&&changes==0&&editor.Text==original,"changes="+changes);
+            }
+            Check("visible replacement rejects past document before mutation",!session.ReplaceVisible(1,original.Length+1,"X")&&changes==0&&editor.Text==original,"changes="+changes);
+        }
+    }
+    const string ReferenceFixture="top\nhost\n[a]: /one\n[b]: /two\nafter\nend";
+    static void PrepareProbeReference(MarkdownLivePreview.Session session,DocumentLine definition,string id) {
+        int resolved=-1;
+        session.ResolveDefinition(id,false,delegate(int offset) {resolved=offset;});
+        Check("registered reference "+id+" on line "+definition.LineNumber,resolved==definition.Offset,"offset="+resolved);
+        session.SyncReference(definition);
+    }
+    static void CheckReferenceEdit(int number) {
+        var editor=new SourceEditor {Text=ReferenceFixture};
+        var doc=editor.Document;
+        var line=doc.GetLineByNumber(number);
+        var host=doc.GetLineByNumber(2);
+        MarkdownLivePreview.Session session=null;
+        string early=null;
+        doc.Changed+=delegate {early=session.Info(line).Text;};
+        using(session=MarkdownLivePreview.Attach(editor,DashSettings(true))) {
+            PrepareProbeReference(session,host.NextLine,"a");
+            var fold=session.ReferenceBelow(host);
+            bool grouped=fold!=null&&fold.IsCollapsed&&fold.End==doc.GetLineByNumber(4);
+            string before=session.Info(line).Text;
+            var cache=(IDictionary)Field(session,"lines");
+            bool released=false,invalidated=false;
+            doc.Changing+=delegate {
+                released=grouped&&!fold.IsCollapsed&&session.ReferenceBelow(host)==null;
+                invalidated=!cache.Contains(line);
+            };
+            doc.Replace(line.EndOffset-1,1,"Z");
+            Check("reference group released before edit "+number,released,"grouped="+grouped);
+            Check("same-length edit parsed by first Changed observer "+number,invalidated&&early==before.Substring(0,before.Length-1)+"Z","early="+early);
+        }
+    }
+    static MarkdownLivePreview.MarkerGenerator ProbeMarkers(MarkdownLivePreview.Session session,DocumentLine line,MarkdownLivePreview.LineInfo info) {
+        var generator=new MarkdownLivePreview.MarkerGenerator(session);
+        SetField(generator,"line",line);SetField(generator,"info",info);
+        SetField(generator,"lineOffset",line.Offset);SetField(generator,"lineEnd",line.EndOffset);
+        return generator;
+    }
+    static void CheckFoldedMarkers() {
+        var editor=new SourceEditor {Text=ReferenceFixture};
+        using(var session=MarkdownLivePreview.Attach(editor,DashSettings(true))) {
+            var host=editor.Document.GetLineByNumber(2);
+            PrepareProbeReference(session,host.NextLine,"a");
+            var fold=session.ReferenceBelow(host);
+            int length=editor.Document.GetLineByNumber(4).EndOffset-host.EndOffset;
+            var info=new MarkdownLivePreview.LineInfo {Text=editor.Document.GetText(host)};
+            info.Replacements.Add(new MarkdownLivePreview.Replacement {Start=0,Length=3});
+            info.Replacements.Add(new MarkdownLivePreview.Replacement {Start=2,Length=2});
+            var generator=ProbeMarkers(session,host,info);
+            int start=generator.GetFirstInterestedOffset(host.Offset);
+            var first=generator.ConstructElement(start);
+            int next=generator.GetFirstInterestedOffset(start+first.DocumentLength);
+            Check("overlap skipped, unparsed host covers references",start==host.Offset&&first.DocumentLength==3&&next==host.EndOffset&&
+                generator.ConstructElement(next).DocumentLength==length,"next="+next);
+            typeof(MarkdownLivePreview).GetMethod("SortReplacements",Members).Invoke(null,new object[]{info});
+            Check("overlapping replacement removed before generation",info.Replacements.Count==1&&info.Replacements[0].Length==3,"count="+info.Replacements.Count);
+            foreach(var kind in new[]{MarkdownLivePreview.ReplacementKind.Toc,MarkdownLivePreview.ReplacementKind.Backref}) {
+                info.Replacements.Clear();
+                info.Replacements.Add(new MarkdownLivePreview.Replacement {Start=host.Length,Kind=kind});
+                generator=ProbeMarkers(session,host,info);
+                var element=generator.ConstructElement(generator.GetFirstInterestedOffset(host.EndOffset));
+                bool arrow=kind==MarkdownLivePreview.ReplacementKind.Toc ? element is MarkdownLivePreview.TocElement : element is MarkdownLivePreview.BackrefElement;
+                Check(kind+" consumes folded tail once",arrow&&element.DocumentLength==length&&generator.GetFirstInterestedOffset(host.EndOffset+length)==-1,"length="+element.DocumentLength);
+            }
+            session.PrepareDelimiter(host.PreviousLine,true);
+            Check("folding host releases its reference group",fold!=null&&!fold.IsCollapsed&&session.ReferenceBelow(host)==null,"host="+host.LineNumber);
+        }
+        editor=new SourceEditor {Text="top\n\nTitle\n---\n\n| A | B |\n| --- | --- |\n| x | y |\n\n***\n[id]: /link\nend"};
+        using(var session=MarkdownLivePreview.Attach(editor,DashSettings(true))) {
+            foreach(int number in new[]{3,6,10}) {
+                var line=editor.Document.GetLineByNumber(number);
+                if(number==10)PrepareProbeReference(session,line.NextLine,"id");
+                var info=session.Info(line);
+                var generator=ProbeMarkers(session,line,info);
+                int offset=generator.GetFirstInterestedOffset(line.EndOffset);
+                Check("folded delimiter before visual layout "+number,(number==10?info.Rule:number==6?info.Header:info.Setext)&&offset==line.EndOffset&&
+                    generator.ConstructElement(offset).DocumentLength==line.NextLine.EndOffset-offset,"offset="+offset);
+            }
+        }
     }
     static void CheckCacheContract() {
         const string fixture="Cache fixture\n\n| key | value |\n| --- | --- |\n| 1 | repeated cell |\n| 22 | repeated cell |\n\nunrelated body\n\n| other | value |\n| --- | --- |\n| 999 | independent |\n\nend";

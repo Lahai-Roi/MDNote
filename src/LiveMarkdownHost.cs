@@ -21,16 +21,29 @@ public partial class MainWindow {
         if(resolved!=null&&SameFullPath(opened,resolved.Name))return resolved.AssetBase;
         return opened;
     }
+    Func<string,string> liveTranslate;
+    Func<string> liveNewline;
+    Action<string> liveNotice;
+    Action liveTocRequested;
+    SourceEditor.ArmedTypingStyleHandler liveTypingStyle;
+    SourceEditor.ArmedTypingStyleHandler LiveTypingStyle {
+        get{if(liveTypingStyle==null)liveTypingStyle=TryApplyArmedTypingStyleAt;return liveTypingStyle;}
+    }
     MarkdownLivePreview.Settings LiveSettings(){
+        if(liveTranslate==null){
+            liveTranslate=T;liveNotice=ShowStatusNotice;liveNewline=delegate{return documentNewline;};
+            liveTocRequested=delegate{if(source!=null)EnsureTocHeadingsSoon();};
+        }
         string directory=MarkdownLivePreview.DocumentBaseFolder(DocumentAssetBasePath());
-        return new MarkdownLivePreview.Settings {FontSize=fontSize,Family=family,LinePercent=linePercent,Dark=dark,TextColor=customColor,WordWrap=wordWrap,BaseDirectory=directory,ReadOnly=!editing||documentOperationBusy,Busy=documentOperationBusy,HideMarkers=hideMarkers||MarkdownLivePreview.Settings.HideMarkersFromEnvironment(),HeadingMarks=headingMarkStyle!=2,HeadingHash=headingMarkStyle==1,Translate=T,Notice=ShowStatusNotice,
-            Newline=delegate{return documentNewline;},ApplyArmedTypingStyle=TryApplyArmedTypingStyleAt,Toc=tocData,TocRequested=delegate{if(source!=null)EnsureTocHeadingsSoon();}};
+        var settings=new MarkdownLivePreview.Settings {FontSize=fontSize,Family=family,LinePercent=linePercent,Dark=dark,TextColor=customColor,WordWrap=wordWrap,BaseDirectory=directory,ReadOnly=!editing||documentOperationBusy,Busy=documentOperationBusy,HeadingMarks=headingMarkStyle!=2,HeadingHash=headingMarkStyle==1,Translate=liveTranslate,Notice=liveNotice,
+            Newline=liveNewline,ApplyArmedTypingStyle=LiveTypingStyle,Toc=tocData,TocRequested=liveTocRequested};
+        settings.HideMarkers|=hideMarkers;
+        return settings;
     }
     void ApplySourceFace(){
         if(source==null)return;
-        string wanted=!PlainText&&editing&&preview.IsChecked==true?MarkdownLivePreview.SourceFace(family).Source:family;
-        if(String.Equals(source.FontFamily.Source,wanted,StringComparison.Ordinal))return;
-        source.FontFamily=new System.Windows.Media.FontFamily(wanted);
+        var wanted=!PlainText&&editing&&preview.IsChecked==true?MarkdownLivePreview.SourceFace(family):EditorFamily();
+        if(!String.Equals(source.FontFamily.Source,wanted.Source,StringComparison.Ordinal))source.FontFamily=wanted;
     }
     int viewGeneration;
     string lastViewStateKey;
@@ -49,10 +62,10 @@ public partial class MainWindow {
         if(livePreview!=null&&!LivePreviewAttached)DetachLivePreview(false);
         if(!LivePreviewWanted){
             if(livePreview!=null)DetachLivePreview(true);
-            source.TryApplyArmedTypingStyle=PlainText?null:(SourceEditor.ArmedTypingStyleHandler)TryApplyArmedTypingStyleAt;
+            source.TryApplyArmedTypingStyle=PlainText?null:LiveTypingStyle;
             UpdateLongLines(true);RefreshSearchForView();return;
         }
-        source.TryApplyArmedTypingStyle=TryApplyArmedTypingStyleAt;
+        source.TryApplyArmedTypingStyle=LiveTypingStyle;
         if(livePreview==null){
             bool previous=LongLinesAttached;
             livePreview=MarkdownLivePreview.Attach(source,LiveSettings());livePreview.LinkActivated+=OpenLiveLink;livePreview.TocJump+=LiveTocJump;livePreview.Edited+=LivePreviewEdited;HookLiveCodeMenu(source.TextArea);HookSourceNewlineEntering(source.TextArea);
@@ -98,6 +111,7 @@ public partial class MainWindow {
         if(livePreview.TocSeen)EnsureTocHeadingsSoon();
     }
     void OpenLiveLink(string url){
+        CancelLiveLinkSearch();
         if(url.StartsWith("#mdnote-footnote-",StringComparison.Ordinal))url="#^"+Uri.UnescapeDataString(url.Substring(17));
         if(url.StartsWith("#^",StringComparison.Ordinal)){OpenLiveFootnote(url.Substring(2));return;}
         if(url.StartsWith("ref:",StringComparison.Ordinal)){OpenLiveReference(url.Substring(4));return;}
@@ -107,8 +121,9 @@ public partial class MainWindow {
     void OpenLiveFootnote(string id){
         string marker="[^"+id+"]:";
         if(!LivePreviewAttached)return;
+        int search=liveLinkSearch;
         livePreview.ResolveDefinition(id,true,delegate(int offset){
-            if(offset<0||source==null||source.Document==null)return;
+            if(search!=liveLinkSearch||offset<0||source==null||source.Document==null)return;
             var document=source.Document;
             if(offset>document.TextLength)return;
             var line=document.GetLineByOffset(offset);
@@ -118,8 +133,9 @@ public partial class MainWindow {
     }
     void OpenLiveReference(string id){
         if(!LivePreviewAttached)return;
+        int search=liveLinkSearch;
         livePreview.ResolveDefinition(id,false,delegate(int offset){
-            if(offset<0||source==null||source.Document==null)return;
+            if(search!=liveLinkSearch||offset<0||source==null||source.Document==null)return;
             var document=source.Document;
             if(offset>document.TextLength)return;
             var line=document.GetLineByOffset(offset);
@@ -174,9 +190,12 @@ public partial class MainWindow {
     }
     internal void JumpLiveAnchor(int offset){
         if(source==null||source.Document==null)return;
+        CancelLiveLinkSearch();
+        int search=liveLinkSearch;
         var doc=source.Document;var version=doc.Version;
         int target=Math.Max(0,Math.Min(offset,doc.TextLength));
         RunAfterEditorComposition("anchor jump",delegate{
+            if(search!=liveLinkSearch||source==null||source.Document!=doc)return;
             RunNavigationJump(delegate{JumpLiveAnchor(source,version.MoveOffsetTo(doc.Version,target));return true;});
         });
     }
@@ -279,7 +298,7 @@ public partial class MainWindow {
     bool LongLinesAttached {
         get{
             var session=longLines as LongLineWindow.Session;
-            return session!=null&&session.IsAttached&&Object.ReferenceEquals(session.Editor,source);
+            return session!=null&&Object.ReferenceEquals(session.Editor,source)&&session.IsAttached;
         }
     }
     void UpdateLongLines(bool wanted){
@@ -297,11 +316,14 @@ public partial class MainWindow {
         livePreview=null;
         session.LinkActivated-=OpenLiveLink;session.TocJump-=LiveTocJump;session.Edited-=LivePreviewEdited;
         session.HostPaste=null;session.HostCutCopy=null;session.HasArmedTypingStyle=null;session.Toc=null;
-        if(session.Options!=null){session.Options.Translate=null;session.Options.Notice=null;session.Options.ApplyArmedTypingStyle=null;session.Options.TocRequested=null;session.Options.Toc=null;}
+        if(session.Options!=null){session.Options.Translate=null;session.Options.Notice=null;session.Options.ApplyArmedTypingStyle=null;session.Options.Newline=null;session.Options.TocRequested=null;session.Options.Toc=null;}
         session.Dispose();
         if(restoreLines&&owner==source&&!fileOpenClosed&&activeDocument!=null)ApplySourceLines();
         var window=longLines as LongLineWindow.Session;
-        if(window!=null&&Object.ReferenceEquals(window.Editor,owner))window.PreviewDeactivated();
+        if(window!=null&&Object.ReferenceEquals(window.Editor,owner)){
+            if(Object.ReferenceEquals(owner,source)||Double.IsNaN(window.View.LineHeight))window.PreviewDeactivated();
+            else UpdateLongLines(false);
+        }
     }
     struct OutlineBlockStamp {
         internal bool Known;
@@ -353,7 +375,12 @@ public partial class MainWindow {
             (info.InMath?1024:0)|
             (info.Before.Math>0?2048:0)|
             (info.After.Math>0?4096:0)|
-            (((int)info.Kind&3)<<13);
+            (((int)info.Kind&3)<<13)|
+            (info.Before.Quote>0?32768:0)|
+            (info.After.Quote>0?65536:0)|
+            (info.After.QuoteParagraph?131072:0)|
+            (info.InTable?262144:0)|
+            (info.After.Setext?524288:0);
         return stamp;
     }
     static int OutlineRawLineMarker(ICSharpCode.AvalonEdit.Document.TextDocument document,ICSharpCode.AvalonEdit.Document.DocumentLine line){
@@ -370,6 +397,7 @@ public partial class MainWindow {
         if(MathRender.IsDollarLine(text))return 5;
         if(MathRender.OneLineDisplay(text,out unusedMath))return 7;
         if(line.LineNumber<=200&&(String.Equals(text,"---",StringComparison.Ordinal)||String.Equals(text,"...",StringComparison.Ordinal)))return 6;
+        if(MarkdownLivePreview.IsTableDelimiter(text))return 9;
         return 0;
     }
     void OutlineDocumentChanging(object sender,ICSharpCode.AvalonEdit.Document.DocumentChangeEventArgs change){
@@ -404,7 +432,12 @@ public partial class MainWindow {
         outlinePreBlockValid=false;outlinePreQuoteValid=false;
         if(document==null||change==null||PlainText)return false;
         var editedLine=document.GetLineByOffset(Math.Min(change.Offset,document.TextLength));
-        if(hadQuote&&outlinePreQuoteState!=MarkdownLivePreview.OutlineQuoteState(OutlineLineText(document,editedLine)))return true;
+        if(hadQuote){
+            int quote=MarkdownLivePreview.OutlineQuoteState(OutlineLineText(document,editedLine));
+            if(outlinePreQuoteState!=quote&&(outlinePreQuoteState>0||quote>0||
+                !hadPre||cache==null||!cache.IsCurrentFor(document)||
+                OutlineSetextPair(document,editedLine.NextLine)))return true;
+        }
         if(cache==null||!cache.IsCurrentFor(document))return OutlineRawContainerChanged(document,change)||OutlineHeadingMayChange(document,change);
         int newFirst=document.GetLineByOffset(Math.Min(change.Offset,document.TextLength)).LineNumber;
         int newLast=change.InsertionLength==0?newFirst:document.GetLineByOffset(Math.Min(change.Offset+change.InsertionLength,document.TextLength)).LineNumber;
@@ -465,7 +498,7 @@ public partial class MainWindow {
     }
     static bool OutlineSensitive(ICSharpCode.AvalonEdit.Document.ITextSource text){
         if(text.TextLength>256)return true;
-        for(int i=0;i<text.TextLength;i++){char c=text.GetCharAt(i);if(c=='#'||c=='='||c=='-'||c=='>')return true;}
+        for(int i=0;i<text.TextLength;i++){char c=text.GetCharAt(i);if(c=='#'||c=='='||c=='-'||c=='>'||c=='|')return true;}
         return false;
     }
     static bool OutlineMultilineChange(ICSharpCode.AvalonEdit.Document.DocumentChangeEventArgs change){
@@ -576,16 +609,12 @@ public partial class MainWindow {
         CommitCompositionForMenu("key");
     }
     void CommitCompositionForMenu(string reason){
-        if(!IsActive||reason=="menu hover")return;
+        if(!IsActive)return;
         if(MenuOwnsFocus()){
             if(ImeTrace.Enabled)ImeTrace.Write("menu commit skipped menu focus reason="+reason+" focus="+FocusName());
             return;
         }
-        if(source==null||source.Visibility!=System.Windows.Visibility.Visible)return;
-        source.RefreshCompositionState("menu "+reason);
-        if(!source.OwnsActiveComposition)return;
-        if(ImeTrace.Enabled)ImeTrace.Write("menu commit source reason="+reason+" "+source.CompositionState()+" focus="+FocusName());
-        source.BeginCompositionCommit();
+        BeginEditorCommit("menu "+reason);
     }
     internal static string FocusName(){
         var focused=System.Windows.Input.Keyboard.FocusedElement;
@@ -697,7 +726,11 @@ public partial class MainWindow {
     }
     void SetLiveMode(bool live){
         if(ImeTrace.Enabled)ImeTrace.Write("SetLiveMode live="+live+" hideMarkers="+hideMarkers+" focus="+FocusName());
-        if(source!=null&&source.OwnsActiveComposition)FinishComposition();
+        if(HasQueuedEditorActions()){
+            RunAfterEditorComposition("live mode",delegate{SetLiveMode(live);},onDropped:UpdateLiveModeMenu);
+            return;
+        }
+        CommitCompositionBeforeViewChange();
         var anchor=BeginSurfaceChange();
         hideMarkers=!live;
         UpdateLivePreview();if(anchor!=null)RestoreSurfaceAnchor(anchor);
@@ -720,7 +753,11 @@ public partial class MainWindow {
     }
     void SetHeadingMarkStyle(int style){
         if(style<0||style>2)style=0;
-        if(source!=null&&source.OwnsActiveComposition)FinishComposition();
+        if(HasQueuedEditorActions()){
+            RunAfterEditorComposition("heading marks",delegate{SetHeadingMarkStyle(style);},onDropped:UpdateHeadingMarksMenu);
+            return;
+        }
+        CommitCompositionBeforeViewChange();
         var anchor=BeginSurfaceChange();
         headingMarkStyle=style;if(style!=2)headingMarkLast=style;
         UpdateLivePreview();if(anchor!=null)RestoreSurfaceAnchor(anchor);
@@ -1439,6 +1476,7 @@ public partial class MainWindow {
 internal static partial class MarkdownLivePreview {
     internal static int OutlineQuoteState(string text){
         if(text==null)return 0;
+        if(BlankLine(text))return -1;
         QuotePrefix quote=QuoteMarkers(text);
         return quote.Depth==0?0:(quote.Depth<<1)|(QuoteBodyParagraph(text,quote.BodyStart)?1:0);
     }

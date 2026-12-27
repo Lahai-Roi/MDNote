@@ -78,11 +78,30 @@ internal static class LineMoveCommands {
             return InsertBefore != 0 ? DocumentHistory.ChapterMoveDescriptor.Insert(InsertBefore, Last - First + 1) :
                 DocumentHistory.ChapterMoveDescriptor.Swap(First, UpperLast - First + 1, LowerFirst - UpperLast - 1, Last - LowerFirst + 1);
         }
+
+        internal Func<int, int> RotationOffsetMap(TextDocument document) {
+            if (!Command.RotatedNeighbour) return null;
+            int start = document.GetLineByNumber(First).Offset;
+            int upperEnd = document.GetLineByNumber(UpperLast).EndOffset;
+            int lowerStart = document.GetLineByNumber(LowerFirst).Offset;
+            DocumentLine last = document.GetLineByNumber(Last);
+            int end = last.EndOffset, stop = last.NextLine == null ? int.MaxValue : last.NextLine.Offset;
+            return delegate(int offset) {
+                if (offset < start) return Math.Min(offset, document.TextLength);
+                if (offset >= stop) return -1;
+                int moved = offset < lowerStart ? Math.Min(offset, upperEnd) + (end - upperEnd)
+                    : Math.Min(offset, end) - (lowerStart - start);
+                return Math.Min(moved, document.GetLineByOffset(moved).EndOffset);
+            };
+        }
     }
 
     internal static LinePlan Prepare(TextDocument document, int selectionStart, int selectionLength, bool up, bool markdown,
         int lastSelectedLine, bool duplicate, string selectedNewline) {
         var plan = new LinePlan();
+        bool plain = markdown && !duplicate && lastSelectedLine == 0 &&
+            PlainRotation(document, selectionStart, selectionLength, up);
+        if (plain) markdown = false;
         Unit unit = FindUnit(document, selectionStart, selectionLength, markdown, lastSelectedLine);
         if (unit == null) return plan;
         plan.First = unit.First;
@@ -99,8 +118,55 @@ internal static class LineMoveCommands {
             plan.LowerFirst = up ? unit.First : nFirst;
             plan.Last = up ? unit.Last : nLast;
             plan.Command = MoveCore(document, selectionStart, selectionLength, up, markdown, unit, nFirst, nLast);
+            if (plain && plan.Command != null) plan.Command.ClosedRotation = plan.Command.RotatedNeighbour;
         }
         return plan;
+    }
+
+    static bool PlainRotation(TextDocument document, int start, int length, bool up) {
+        if (document == null || start < 0 || length <= 0 || length > document.TextLength - start) return false;
+        DocumentLine first = document.GetLineByOffset(start), last = document.GetLineByOffset(start + length - 1);
+        if (first == last) return false;
+        DocumentLine adjacent = up ? first.PreviousLine : last.NextLine;
+        if (adjacent == null) return false;
+        DocumentLine head = up ? adjacent : first, tail = up ? last : adjacent;
+        if (tail.LineNumber > MarkdownLivePreview.CommandBlockScanLimit) return false;
+        if (up && adjacent.Length == 0 && first.Length != 0 && head.PreviousLine != null &&
+            (head.PreviousLine.Length == 0 || !char.IsLetter(document.GetCharAt(head.PreviousLine.Offset)))) return false;
+        int from = head.Offset, to = tail.EndOffset;
+        if (from <= to - from) from = 0;
+        else {
+            var block = BlockAtCommand(document, head);
+            var before = block.Before;
+            if (block.BlocksStructuralEditing || before.HtmlDepth != 0 || before.Table ||
+                before.Quote != 0 || before.List != null) return false;
+        }
+        DocumentLine next = tail.NextLine;
+        if (next != null && next.Length > 0) {
+            char leadNext = document.GetCharAt(next.Offset);
+            if (!char.IsLetterOrDigit(leadNext) && leadNext != '#') return false;
+        }
+        bool lead = true, digits = false;
+        using (var reader = document.CreateReader(from, to - from)) {
+            var buffer = new char[Math.Min(to - from, MarkdownLivePreview.ParseLimit)];
+            int read;
+            while ((read = reader.Read(buffer, 0, buffer.Length)) != 0) {
+                for (int i = 0; i < read; i++) {
+                    char c = buffer[i];
+                    if (c == '\r' || c == '\n') { lead = true; continue; }
+                    if (lead) {
+                        if (!char.IsLetterOrDigit(c) && c != '#') return false;
+                        digits = c >= '0' && c <= '9';
+                        lead = false;
+                    } else if (digits) {
+                        if (c == '.' || c == ')') return false;
+                        digits = c >= '0' && c <= '9';
+                    }
+                    if (c == '|' || c == '<') return false;
+                }
+            }
+        }
+        return true;
     }
 
     static CommandResult MoveCore(TextDocument document, int selectionStart, int selectionLength, bool up, bool markdown,
@@ -123,20 +189,18 @@ internal static class LineMoveCommands {
         DocumentLine upperLastLine = up ? neighbourLast : unitLast;
         DocumentLine lowerFirstLine = up ? unitFirst : neighbourFirst;
         DocumentLine lowerLastLine = up ? unitLast : neighbourLast;
-        string upperText = document.GetText(upperStart, upperEnd - upperStart);
-        string between = document.GetText(upperEnd, lowerStart - upperEnd);
-        string lowerText = document.GetText(lowerStart, lowerEnd - lowerStart);
+        string upperRule = null, lowerRule = null;
         DocumentLine afterRuleLine = null;
         string afterRuleStars = null;
         if (unit.Rich) {
             DocumentLine beforeLine = upperFirstLine.PreviousLine;
             if (beforeLine != null && MarkdownLivePreview.IsThematicBreakAt(document, lowerFirstLine, MarkdownLivePreview.CommandBlockScanLimit)) {
                 string stars = MarkdownLivePreview.NeutralizeDashRule(LineText(document, lowerFirstLine));
-                if (stars != null && BlockAtCommand(document, beforeLine).After.Setext) lowerText = ReplaceFirstLine(lowerText, stars);
+                if (stars != null && BlockAtCommand(document, beforeLine).After.Setext) lowerRule = stars;
             }
             if (MarkdownLivePreview.IsThematicBreakAt(document, upperFirstLine, MarkdownLivePreview.CommandBlockScanLimit)) {
                 string stars = MarkdownLivePreview.NeutralizeDashRule(LineText(document, upperFirstLine));
-                if (stars != null && BlockAtCommand(document, lowerLastLine).After.Setext) upperText = ReplaceFirstLine(upperText, stars);
+                if (stars != null && BlockAtCommand(document, lowerLastLine).After.Setext) upperRule = stars;
             }
             DocumentLine afterLine = lowerLastLine.NextLine;
             if (afterLine != null && MarkdownLivePreview.IsThematicBreakAt(document, afterLine, MarkdownLivePreview.CommandBlockScanLimit)) {
@@ -147,6 +211,20 @@ internal static class LineMoveCommands {
                 }
             }
         }
+        string between = document.GetText(upperEnd, lowerStart - upperEnd);
+        if (unitFirst != unitLast && neighbourFirst == neighbourLast && between.Length == upperLastLine.DelimiterLength &&
+            ((neighbourFirst.Length > 0 && unitFirst.Length > 0 && unitLast.Length > 0) ||
+             (CharAt(document, upperStart - 1) != '\r' && CharAt(document, upperEnd - 1) != '\r' &&
+              CharAt(document, lowerEnd - 1) != '\r' && between[between.Length - 1] != '\r')) &&
+            upperRule == null && lowerRule == null && afterRuleLine == null && (!unit.Rich || !unit.Info.Ordered) &&
+            !(markdown && upperStart == 0 && lowerFirstLine.Length == 3 && LineText(document, lowerFirstLine) == "---") &&
+            (!up || (long)document.TextLength + between.Length + neighbourFirst.Length <= int.MaxValue)) {
+            return RotateNeighbour(document, selectionStart, selectionLength, up, unitFirst, unitLast, neighbourFirst, between);
+        }
+        string upperText = document.GetText(upperStart, upperEnd - upperStart);
+        string lowerText = document.GetText(lowerStart, lowerEnd - lowerStart);
+        if (upperRule != null) upperText = ReplaceFirstLine(upperText, upperFirstLine, upperRule);
+        if (lowerRule != null) lowerText = ReplaceFirstLine(lowerText, lowerFirstLine, lowerRule);
         string assembled = lowerText + between + upperText;
         if (markdown && upperStart == 0 && CreatesFrontMatterOnMove(document, lowerEnd, assembled)) return null;
 
@@ -183,9 +261,51 @@ internal static class LineMoveCommands {
         return result;
     }
 
-    static string ReplaceFirstLine(string block, string replacement) {
-        int breakAt = block.IndexOfAny(new char[] { '\r', '\n' });
-        return breakAt < 0 ? replacement : replacement + block.Substring(breakAt);
+    static CommandResult RotateNeighbour(TextDocument document, int start, int length, bool up, DocumentLine first,
+        DocumentLine last, DocumentLine adjacent, string between) {
+        string neighbour = LineText(document, adjacent);
+        int span = neighbour.Length + between.Length;
+        int end = start + length;
+        if (end > last.EndOffset) end = last.EndOffset + (up ? between.Length : adjacent.DelimiterLength);
+        var result = new CommandResult {
+            SelectionStart = start + (up ? -span : span),
+            SelectionLength = Math.Max(0, end - start)
+        };
+        result.RotatedNeighbour = true;
+        if (SameRows(document, first, last, neighbour, between)) return result;
+        if (up) {
+            result.Add(last.EndOffset, 0, between + neighbour);
+            result.Add(adjacent.Offset, span, "");
+        } else {
+            result.Add(last.EndOffset, span, "");
+            result.Add(first.Offset, 0, neighbour + between);
+        }
+        return result;
+    }
+
+    static bool SameRows(TextDocument document, DocumentLine first, DocumentLine last, string neighbour, string between) {
+        int size = neighbour.Length + between.Length;
+        int offset = first.Offset, length = last.EndOffset - offset;
+        if (first.Length != neighbour.Length || last.Length != neighbour.Length ||
+            length % size != neighbour.Length || first.DelimiterLength != between.Length) return false;
+        for (int i = 0; i < neighbour.Length; i++) if (document.GetCharAt(offset + i) != neighbour[i]) return false;
+        if (document.GetCharAt(offset + neighbour.Length) != between[0]) return false;
+        using (var reader = document.CreateReader(offset + size, length - size)) {
+            var buffer = new char[Math.Min(length - size, MarkdownLivePreview.ParseLimit)];
+            int read, column = 0;
+            while ((read = reader.Read(buffer, 0, buffer.Length)) != 0) {
+                for (int i = 0; i < read; i++) {
+                    char expected = column < neighbour.Length ? neighbour[column] : between[column - neighbour.Length];
+                    if (buffer[i] != expected) return false;
+                    if (++column == size) column = 0;
+                }
+            }
+        }
+        return true;
+    }
+
+    static string ReplaceFirstLine(string block, DocumentLine first, string replacement) {
+        return replacement + block.Substring(first.Length);
     }
 
     static int FirstBreakLength(string between) {
@@ -246,9 +366,11 @@ internal static class LineMoveCommands {
         int lastOfTable2 = lastOfTable1;
         bool truncated2 = truncated1;
         bool inTable2 = inTable1;
+        MarkdownLivePreview.ListState tailList = null;
         if (lastLine != firstLine) {
             MarkdownLivePreview.LineBlockInfo lastBlock = BlockAtCommand(document, lastLine);
             if (!lastBlock.StateKnown) { unit.Blocked = true; return unit; }
+            tailList = lastBlock.After.List;
             if (IsLiteralBlock(lastBlock)) {
                 inTable2 = false;
                 firstOfTable2 = 0;
@@ -276,8 +398,19 @@ internal static class LineMoveCommands {
         if (!unit.Info.IsItem) unit.Last = LazyQuoteEnd(document, unit.Last);
         if (unit.Info.IsItem) {
             unit.Item = true;
+            if (lastLine != firstLine && tailList == null) return unit;
             int selectedLast = unit.Last;
-            int extended = ExtendChildren(document, selectedLast, unit.Info.Content, unit.Info.QuoteDepth);
+            int content = unit.Info.Content;
+            if (tailList != null) {
+                var head = BlockAtCommand(document, document.GetLineByNumber(unit.First)).After.List;
+                if (head != null) {
+                    while (tailList != null && (tailList.QuoteDepth > head.QuoteDepth ||
+                        tailList.QuoteDepth == head.QuoteDepth && tailList.Depth > head.Depth)) tailList = tailList.Parent;
+                    if (tailList != null && tailList.QuoteDepth == head.QuoteDepth)
+                        content = unit.Indent - head.Indent + tailList.Content;
+                }
+            }
+            int extended = ExtendChildren(document, selectedLast, content, unit.Info.QuoteDepth);
             if (extended < 0) { unit.Blocked = true; return unit; }
             unit.Last = extended;
             if (extended != selectedLast && (TableRunsPast(document, extended) ||
@@ -311,11 +444,24 @@ internal static class LineMoveCommands {
     static bool RangeKeepsVerbatim(TextDocument document, int first, int last) {
         int limit = MarkdownLivePreview.CommandBlockScanLimit;
         if (last - first >= limit) return false;
-        for (int n = first + 1; n <= last; n++) {
+        if (last <= first) return true;
+        DocumentLine line = document.GetLineByNumber(first + 1);
+        if (first + 1 < last) {
+            DocumentLine tail = document.GetLineByNumber(last);
+            int start = line.Offset, length = tail.EndOffset - start;
+            if (document.IndexOf('`', start, length) < 0 && document.IndexOf('~', start, length) < 0 &&
+                document.IndexOf('<', start, length) < 0 && document.IndexOf('$', start, length) < 0) {
+                MarkdownLivePreview.LineBlockInfo head = BlockAtCommand(document, line);
+                if (!head.BlocksStructuralEditing && !MarkdownLivePreview.HasDetailsContainer(head.Before) &&
+                    !MarkdownLivePreview.HasDetailsContainer(head.After) && BlockAtCommand(document, tail).StateKnown) return true;
+            }
+        }
+        for (int n = first + 1; n <= last; n++, line = line.NextLine) {
             int blockFirst, blockLast;
             bool unknown;
-            if (MarkdownLivePreview.TryVerbatimBlockExtent(document, document.GetLineByNumber(n), limit, out blockFirst, out blockLast, out unknown)) {
+            if (MarkdownLivePreview.TryVerbatimBlockExtent(document, line, limit, out blockFirst, out blockLast, out unknown)) {
                 if (blockFirst < first || blockLast > last) return false;
+                if (n != blockLast) line = document.GetLineByNumber(blockLast);
                 n = blockLast;
             } else if (unknown) return false;
         }
@@ -413,6 +559,12 @@ internal static class LineMoveCommands {
         return !torn;
     }
 
+    static bool IsSiblingBlock(TextDocument document, int number, ref bool torn) {
+        MarkdownLivePreview.LineBlockInfo block = BlockAtCommand(document, document.GetLineByNumber(number));
+        if (!block.StateKnown) { torn = true; return false; }
+        return !IsLiteralBlock(block) && !block.InTable;
+    }
+
     static bool FindSibling(TextDocument document, Unit unit, bool up, ref int nFirst, ref int nLast, ref bool torn) {
         int total = document.LineCount;
         if (up) {
@@ -445,6 +597,7 @@ internal static class LineMoveCommands {
             }
             if (k < limit && k >= 1) { torn = true; return false; }
             if (k >= limit && info != null && info.IsItem && info.Indent == unit.Indent && info.QuoteDepth == unit.Info.QuoteDepth) {
+                if (!IsSiblingBlock(document, k, ref torn)) return false;
                 int childEnd = ExtendChildren(document, k, info.Content, info.QuoteDepth);
                 if (childEnd < 0) { torn = true; return false; }
                 if (jumpedFrom > 0 && childEnd < jumpedFrom) return false;
@@ -465,17 +618,14 @@ internal static class LineMoveCommands {
             if (n <= bound) {
                 LineInfo info = Parse(LineText(document, n));
                 if (info.IsItem && info.Indent == unit.Indent && info.QuoteDepth == unit.Info.QuoteDepth && (n == unit.Last + 1 || unit.Item)) {
-                    MarkdownLivePreview.LineBlockInfo nextBlock = BlockAtCommand(document, document.GetLineByNumber(n));
-                    if (!nextBlock.StateKnown) { torn = true; return false; }
-                    if (!IsLiteralBlock(nextBlock)) {
-                        int childEnd = ExtendChildren(document, n, info.Content, info.QuoteDepth);
-                        if (childEnd < 0) { torn = true; return false; }
-                        if (childEnd > n && (TableRunsPast(document, childEnd) ||
-                            !RangeKeepsVerbatim(document, n, childEnd))) { torn = true; return false; }
-                        nFirst = n;
-                        nLast = childEnd;
-                        return true;
-                    }
+                    if (!IsSiblingBlock(document, n, ref torn)) return false;
+                    int childEnd = ExtendChildren(document, n, info.Content, info.QuoteDepth);
+                    if (childEnd < 0) { torn = true; return false; }
+                    if (childEnd > n && (TableRunsPast(document, childEnd) ||
+                        !RangeKeepsVerbatim(document, n, childEnd))) { torn = true; return false; }
+                    nFirst = n;
+                    nLast = childEnd;
+                    return true;
                 }
             }
         }
@@ -573,7 +723,7 @@ internal static class LineMoveCommands {
         string lowerText = text;
         if (unit.Rich && MarkdownLivePreview.IsThematicBreakAt(document, unitFirst, MarkdownLivePreview.CommandBlockScanLimit)) {
             string stars = MarkdownLivePreview.NeutralizeDashRule(LineText(document, unitFirst));
-            if (stars != null && BlockAtCommand(document, unitLast).After.Setext) lowerText = ReplaceFirstLine(text, stars);
+            if (stars != null && BlockAtCommand(document, unitLast).After.Setext) lowerText = ReplaceFirstLine(text, unitFirst, stars);
         }
 
         int selectionEnd = selectionStart + selectionLength;
@@ -691,10 +841,12 @@ internal static class LineMoveCommands {
 
     static List<NumberEdit> Spots(string text, int indent, int quoteDepth) {
         List<NumberEdit> spots = new List<NumberEdit>();
-        bool boundary = false, crossedBoundary = false;
+        bool boundary = false;
         LineInfo owner = null;
+        MarkdownLivePreview.ListState level = null;
         TextDocument snippet = new TextDocument(text);
         MarkdownLivePreview.WalkBlocks(snippet.CreateSnapshot(), System.Threading.CancellationToken.None, delegate(MarkdownLivePreview.StreamBlockLine entry) {
+            if (boundary) return;
             var block = entry.Block;
             string lineText = entry.Text;
             if (lineText == null || lineText.Length != entry.Length) lineText = snippet.GetText(entry.Offset, entry.Length);
@@ -704,15 +856,22 @@ internal static class LineMoveCommands {
                 return;
             }
             if (MarkdownLivePreview.HasDetailsContainer(block.Before) || MarkdownLivePreview.HasDetailsContainer(block.After)) return;
-            if (info.Indent != indent || info.QuoteDepth != quoteDepth || !info.IsItem) return;
-            if (owner != null && !SameListKind(owner, info)) boundary = true;
+            if (info.Indent != indent || info.QuoteDepth != quoteDepth || !info.IsItem) {
+                if (owner != null) {
+                    var parent = block.After.List;
+                    while (parent != null && parent != level) parent = parent.Parent;
+                    if (parent == null) boundary = true;
+                }
+                return;
+            }
+            if (owner != null && !SameListKind(owner, info)) { boundary = true; return; }
             if (info.Ordered) {
-                if (boundary && spots.Count > 0) crossedBoundary = true;
                 if (owner == null) owner = info;
+                level = block.After.List;
                 spots.Add(new NumberEdit(entry.Offset + info.NumberAt, info.NumberLength, null, info.Number));
             }
         });
-        return crossedBoundary ? null : spots;
+        return boundary ? null : spots;
     }
 
     static List<NumberEdit> RenumberMarks(string original, string assembled, int indent, int quoteDepth) {
@@ -934,7 +1093,7 @@ public partial class MainWindow {
             System.Windows.Input.RoutedCommand box = up ? (System.Windows.Input.RoutedCommand)ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectUpByLine : ICSharpCode.AvalonEdit.Editing.RectangleSelection.BoxSelectDownByLine;
             if (box.CanExecute(null, source.TextArea)) box.Execute(null, source.TextArea);
         };
-        if (source.PendingCommitOnly) RunAfterEditorComposition("line move", run, captureCommitTarget:false);
+        if (source.PendingCommitOnly || source.HasQueuedCompositionActions) RunAfterEditorComposition("line move", run, captureCommitTarget:false);
         else run();
     }
 
@@ -978,7 +1137,8 @@ public partial class MainWindow {
         if (markdown && LivePreviewAttached && livePreview != null && livePreview.ExpandLineMoveHeadings(plan.First, plan.Last)) return true;
         var moved = plan.Remap();
         bool unchanged = !duplicate && !source.IsReadOnly && plan.Command.TypingOpen == null && !CommandChangesText(document, plan.Command);
-        ApplyLineRemap(document, moved, delegate { return ApplyCommandResultCore(plan.Command, start, length, chapterMove: moved) || unchanged; });
+        ApplyLineRemap(document, moved, delegate { return ApplyCommandResultCore(plan.Command, start, length, chapterMove: moved) || unchanged; },
+            plan.RotationOffsetMap(document));
         return true;
     }
 }

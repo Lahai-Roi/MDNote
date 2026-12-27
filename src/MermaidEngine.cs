@@ -261,6 +261,7 @@ static class MermaidEngine {
     }
     static void Loop(ref Engine engine) {
         int renders = 0;
+        bool collectOnIdle = false;
         int lastWork = Environment.TickCount;
         while (true) {
             Job job = null;
@@ -278,18 +279,24 @@ static class MermaidEngine {
                     int elapsed = unchecked(Environment.TickCount - lastWork);
                     int remaining = idle - elapsed;
                     if (remaining <= 0) { exit = true; break; }
-                    Monitor.Wait(gate, remaining > 500 ? 500 : remaining);
+                    if (!Monitor.Wait(gate, remaining > 500 ? 500 : remaining) && collectOnIdle && waiting.Count == 0) break;
                 }
             }
             if (exit) {
                 engine.Dispose();
                 widths.Clear();
                 faces.Clear();
+                Array.Clear(measures, 0, measures.Length);
                 lock (gate) {
                     thread = null;
                     if (waiting.Count > 0) EnsureEngineLocked();
                 }
                 return;
+            }
+            if (job == null) {
+                engine.Garbage();
+                collectOnIdle = false;
+                continue;
             }
             bool abandoned, superseded;
             lock (gate) { abandoned = job.Abandoned; superseded = job.Superseded; }
@@ -319,9 +326,8 @@ static class MermaidEngine {
                 if (engine == null) { FailWaiting("unavailable"); return; }
                 renders = 0;
             }
-            bool empty;
-            lock (gate) empty = waiting.Count == 0;
-            if (empty || renders % 10 == 0) engine.Garbage();
+            collectOnIdle = renders % 10 != 0;
+            if (!collectOnIdle && renders != 0) engine.Garbage();
             lastWork = Environment.TickCount;
         }
     }
@@ -339,6 +345,23 @@ static class MermaidEngine {
     }
 
 
+    struct WidthKey : IEquatable<WidthKey> {
+        internal string Font, Text;
+        internal int FontHash;
+        public bool Equals(WidthKey other) { return Font == other.Font && Text == other.Text; }
+        public override bool Equals(object other) { return other is WidthKey && Equals((WidthKey)other); }
+        public override int GetHashCode() { return FontHash ^ Text.GetHashCode(); }
+    }
+    sealed class MeasureStyle {
+        internal string Family, Key;
+        internal int Hash;
+        internal double Size, Dip;
+        internal Typeface Face;
+    }
+    static readonly MeasureStyle[] measures = new MeasureStyle[8];
+    static readonly Dictionary<string, Typeface> faces = new Dictionary<string, Typeface>(StringComparer.Ordinal);
+    static readonly Dictionary<WidthKey, double> widths = new Dictionary<WidthKey, double>();
+
     internal static double MeasureText(string text, double size, int flags) {
         try {
             if (text == null) text = "";
@@ -347,18 +370,23 @@ static class MermaidEngine {
             if ((flags & 24) != 0) size = size / 1.2;
             double pixelsPerDip = hostPixelsPerDip;
             string family = (flags & 4) != 0 ? "Consolas" : hostFamily;
-            string key = family + "|" + (flags & 7).ToString(CultureInfo.InvariantCulture) + "|" + size.ToString("0.###", CultureInfo.InvariantCulture)
-                + "|" + pixelsPerDip.ToString("0.###", CultureInfo.InvariantCulture) + "|" + text;
+            MeasureStyle style = measures[flags & 7];
+            if (style == null || style.Size != size || style.Dip != pixelsPerDip || style.Family != family) {
+                string font = family + "|" + (flags & 7).ToString(CultureInfo.InvariantCulture) + "|" + size.ToString("0.###", CultureInfo.InvariantCulture)
+                    + "|" + pixelsPerDip.ToString("0.###", CultureInfo.InvariantCulture);
+                string faceKey = family + "|" + (flags & 3).ToString(CultureInfo.InvariantCulture);
+                Typeface face;
+                if (!faces.TryGetValue(faceKey, out face)) {
+                    face = new Typeface(new FontFamily(family), (flags & 2) != 0 ? FontStyles.Italic : FontStyles.Normal, (flags & 1) != 0 ? FontWeights.Bold : FontWeights.Normal, FontStretches.Normal);
+                    if (faces.Count >= 64) faces.Clear();
+                    faces[faceKey] = face;
+                }
+                measures[flags & 7] = style = new MeasureStyle { Family = family, Key = font, Hash = font.GetHashCode(), Face = face, Size = size, Dip = pixelsPerDip };
+            }
+            var key = new WidthKey { Font = style.Key, Text = text, FontHash = style.Hash };
             double width;
             if (widths.TryGetValue(key, out width)) return width;
-            string faceKey = family + "|" + (flags & 3).ToString(CultureInfo.InvariantCulture);
-            Typeface face;
-            if (!faces.TryGetValue(faceKey, out face)) {
-                face = new Typeface(new FontFamily(family), (flags & 2) != 0 ? FontStyles.Italic : FontStyles.Normal, (flags & 1) != 0 ? FontWeights.Bold : FontWeights.Normal, FontStretches.Normal);
-                if (faces.Count >= 64) faces.Clear();
-                faces[faceKey] = face;
-            }
-            FormattedText formatted = new FormattedText(text, CultureInfo.InvariantCulture, FlowDirection.LeftToRight, face, size, Brushes.Black, pixelsPerDip);
+            FormattedText formatted = new FormattedText(text, CultureInfo.InvariantCulture, FlowDirection.LeftToRight, style.Face, size, Brushes.Black, pixelsPerDip);
             width = formatted.WidthIncludingTrailingWhitespace;
             if (widths.Count >= 20000) widths.Clear();
             widths[key] = width;
@@ -367,31 +395,26 @@ static class MermaidEngine {
             return 0;
         }
     }
-    static readonly Dictionary<string, Typeface> faces = new Dictionary<string, Typeface>(StringComparer.Ordinal);
-    static readonly Dictionary<string, double> widths = new Dictionary<string, double>(StringComparer.Ordinal);
 
 
-    static string BuildCall(string source, string family, double size) {
-        return "(function(){try{var r=pele.render(" + JsString(source) + ",{fontFamily:" + JsString(string.IsNullOrEmpty(family) ? "Segoe UI" : family)
-            + ",fontSize:" + size.ToString("0.###", CultureInfo.InvariantCulture)
-            + ",links:false,measurer:{width:function(t,s,f){return hostMeasure(t,s,f);}}});"
-            + "return 'OK|'+r.width+'|'+r.height+'|'+r.svg;}catch(e){return 'ERR|'+(e&&e.message?e.message:String(e));}})()";
-    }
-    static string JsString(string s) {
-        if (s == null) s = "";
-        StringBuilder b = new StringBuilder("\"");
-        foreach (char c in s) {
-            if (c == '"' || c == '\\') { b.Append('\\').Append(c); }
-            else if (c < 32 || c > 126) { b.Append("\\u").Append(((int)c).ToString("x4")); }
-            else b.Append(c);
-        }
-        return b.Append('"').ToString();
+    const string Renderer =
+        "(function(source,family,size){try{var widths=new Map();" +
+        "var r=pele.render(source,{fontFamily:family,fontSize:+size,links:false,measurer:{width:function(t,s,f){" +
+        "var last=widths.get(t);if(last&&last.s===s&&last.f===f)return last.w;" +
+        "var w=hostMeasure(t,s,f);widths.set(t,{s:s,f:f,w:w});return w;}}});" +
+        "return 'OK|'+r.width+'|'+r.height+'|'+r.svg;}catch(e){return 'ERR|'+(e&&e.message?e.message:String(e));}})";
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct RenderArguments {
+        internal IntPtr Self, Source, Family, Size;
     }
 
     sealed class Engine {
-        IntPtr runtime, context;
+        IntPtr runtime, context, render;
         static Native.NativeFn keep;
-        int cookie;
+        RenderArguments fontArgs;
+        string fontFamily;
+        double fontSize;
         readonly object timerLock = new object();
         Timer timer;
         int generation;
@@ -422,8 +445,13 @@ static class MermaidEngine {
                 string bundle = Bundle();
                 if (bundle == null) { error = "resource pele.js.deflate is missing"; return false; }
                 IntPtr result;
-                code = Native.JsRunScript(bundle, new IntPtr(++cookie), "pele.js", out result);
+                code = Native.JsRunScript(bundle, new IntPtr(1), "pele.js", out result);
                 if (code != 0) { error = "bundle 0x" + code.ToString("x") + ExceptionText(); return false; }
+                code = Native.JsRunScript(Renderer, new IntPtr(2), "", out result);
+                uint references;
+                if (code == 0) code = Native.JsAddRef(result, out references);
+                if (code != 0) { error = "renderer 0x" + code.ToString("x") + ExceptionText(); return false; }
+                render = result;
                 return true;
             } catch (DllNotFoundException ex) { error = "chakra.dll: " + ex.Message; }
             catch (EntryPointNotFoundException ex) { error = "chakra.dll entry point: " + ex.Message; }
@@ -464,46 +492,65 @@ static class MermaidEngine {
 #if PROBES
             DiagRenders++;
 #endif
-            string call = BuildCall(source, hostFamily, size);
-            Arm();
-            IntPtr value = IntPtr.Zero;
-            int code;
-            try { code = Native.JsRunScript(call, new IntPtr(++cookie), "", out value); }
-            catch (Exception ex) {
+            RenderArguments args = fontArgs;
+            try {
+                int code = Native.JsGetUndefinedValue(out args.Self);
+                if (code == 0 && fontFamily != hostFamily) {
+                    code = Native.HoldString(hostFamily, out args.Family);
+                    if (code == 0) {
+                        Release(fontArgs.Family);
+                        fontArgs.Family = args.Family;
+                        fontFamily = hostFamily;
+                    }
+                }
+                if (!fatal && code == 0 && fontSize != size) {
+                    code = Native.HoldString(size.ToString("0.###", CultureInfo.InvariantCulture), out args.Size);
+                    if (code == 0) {
+                        Release(fontArgs.Size);
+                        fontArgs.Size = args.Size;
+                        fontSize = size;
+                    }
+                }
+                if (fatal) { Broken = true; result.Error = "unavailable"; return result; }
+                if (code == 0) code = Native.HoldString(source ?? "", out args.Source);
+                if (code == 0) {
+                    IntPtr value;
+                    Arm();
+                    try { code = Native.JsCallFunction(render, ref args, 4, out value); }
+                    finally { Disarm(); }
+                    if (fatal) { Broken = true; result.Error = "unavailable"; return result; }
+                    if (code == 0) {
+                        if (ExecutionDisabled()) Recover();
+                        if (!fatal) Native.ReadResult(value, result);
+                        if (fatal) { Broken = true; result.Error = "unavailable"; }
+                        return result;
+                    }
+                }
+                if (ExecutionDisabled() || code == Native.ErrorScriptTerminated || code == Native.ErrorInDisabledState) {
+                    Recover();
+                    return ScriptTimeLimit();
+                }
+                string text = ExceptionText();
+                result.Error = text.Length > 2 ? text.Substring(2) : "script 0x" + code.ToString("x");
+                return result;
+            } catch (Exception ex) {
                 NoteFault(ex);
-                Disarm();
                 Broken = true;
                 result.Error = fatal ? "unavailable" : ex.GetType().Name + ": " + ex.Message;
                 return result;
+            } finally {
+                Release(args.Source);
             }
-            Disarm();
-            if (fatal) { Broken = true; result.Error = "unavailable"; return result; }
-            if (code == 0) {
-                if (ExecutionDisabled()) Recover();
-                string payload = "";
-                try { if (!fatal) payload = Native.Str(value); } catch (Exception ex) { NoteFault(ex); }
-                if (fatal) { Broken = true; result.Error = "unavailable"; return result; }
-                if (payload.StartsWith("OK|", StringComparison.Ordinal)) {
-                    string[] parts = payload.Split(new char[] { '|' }, 4);
-                    double number;
-                    if (parts.Length == 4 && double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out number)) result.Width = number;
-                    if (parts.Length == 4 && double.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out number)) result.Height = number;
-                    if (parts.Length == 4) result.Svg = parts[3];
-                    if (result.Svg == null || result.Svg.Length == 0) result.Error = "empty svg";
-                } else if (payload.StartsWith("ERR|", StringComparison.Ordinal)) {
-                    result.Error = payload.Substring(4);
-                } else {
-                    result.Error = payload.Length == 0 ? "no result" : payload;
-                }
-                return result;
-            }
-            if (ExecutionDisabled() || code == Native.ErrorScriptTerminated || code == Native.ErrorInDisabledState) {
-                Recover();
-                return ScriptTimeLimit();
-            }
-            string text = ExceptionText();
-            result.Error = text.Length > 2 ? text.Substring(2) : "script 0x" + code.ToString("x");
-            return result;
+        }
+
+        [System.Runtime.ExceptionServices.HandleProcessCorruptedStateExceptions]
+        [System.Security.SecurityCritical]
+        void Release(IntPtr value) {
+            if (fatal || value == IntPtr.Zero) return;
+            try {
+                uint references;
+                if (Native.JsRelease(value, out references) != 0) Broken = true;
+            } catch (Exception ex) { NoteFault(ex); Broken = true; }
         }
 
         void Arm() {
@@ -579,7 +626,12 @@ static class MermaidEngine {
             }
             if (rt != IntPtr.Zero && hostRuntime == rt) hostRuntime = IntPtr.Zero;
             if (fatal) return;
-            if (ctx != IntPtr.Zero) {
+            Release(fontArgs.Size);
+            Release(fontArgs.Family);
+            fontArgs = new RenderArguments();
+            Release(render);
+            render = IntPtr.Zero;
+            if (ctx != IntPtr.Zero && !fatal) {
                 try { Native.JsSetCurrentContext(IntPtr.Zero); } catch (Exception ex) { NoteFault(ex); }
             }
             if (rt != IntPtr.Zero && !fatal) {
@@ -603,6 +655,10 @@ static class MermaidEngine {
         [DllImport("chakra.dll")] internal static extern int JsSetCurrentContext(IntPtr context);
         [DllImport("chakra.dll")] internal static extern int JsDisposeRuntime(IntPtr runtime);
         [DllImport("chakra.dll", CharSet = CharSet.Unicode)] internal static extern int JsRunScript(string script, IntPtr sourceContext, string sourceUrl, out IntPtr result);
+        [DllImport("chakra.dll")] internal static extern int JsAddRef(IntPtr value, out uint count);
+        [DllImport("chakra.dll")] internal static extern int JsRelease(IntPtr value, out uint count);
+        [DllImport("chakra.dll", CharSet = CharSet.Unicode)] static extern int JsPointerToString(string chars, UIntPtr length, out IntPtr value);
+        [DllImport("chakra.dll")] internal static extern int JsCallFunction(IntPtr function, ref RenderArguments args, ushort count, out IntPtr value);
         [DllImport("chakra.dll")] internal static extern int JsConvertValueToString(IntPtr value, out IntPtr str);
         [DllImport("chakra.dll")] internal static extern int JsStringToPointer(IntPtr value, out IntPtr chars, out UIntPtr length);
         [DllImport("chakra.dll")] internal static extern int JsGetAndClearException(out IntPtr exception);
@@ -622,6 +678,40 @@ static class MermaidEngine {
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         internal delegate IntPtr NativeFn(IntPtr callee, bool isConstruct, IntPtr args, ushort argCount, IntPtr state);
 
+        internal static int HoldString(string text, out IntPtr arg) {
+            arg = IntPtr.Zero;
+            IntPtr value;
+            uint references;
+            int code = JsPointerToString(text, new UIntPtr((uint)text.Length), out value);
+            if (code == 0) code = JsAddRef(value, out references);
+            if (code == 0) arg = value;
+            return code;
+        }
+
+        static int Delimiter(IntPtr chars, int from, int length) {
+            while (from < length && Marshal.ReadInt16(chars, from * 2) != '|') from++;
+            return from;
+        }
+        internal static void ReadResult(IntPtr value, MermaidResult result) {
+            IntPtr chars;
+            UIntPtr size;
+            if (JsStringToPointer(value, out chars, out size) != 0 || size == UIntPtr.Zero) { result.Error = "no result"; return; }
+            int length = checked((int)size.ToUInt32());
+            if (length < 3 || Marshal.ReadInt16(chars) != 'O' || Marshal.ReadInt16(chars, 2) != 'K' || Marshal.ReadInt16(chars, 4) != '|') {
+                string message = Marshal.PtrToStringUni(chars, length);
+                result.Error = message.StartsWith("ERR|", StringComparison.Ordinal) ? message.Substring(4) : message;
+                return;
+            }
+            int widthEnd = Delimiter(chars, 3, length);
+            int heightEnd = Delimiter(chars, widthEnd + 1, length);
+            if (heightEnd < length) {
+                double.TryParse(Marshal.PtrToStringUni(IntPtr.Add(chars, 6), widthEnd - 3), NumberStyles.Float, CultureInfo.InvariantCulture, out result.Width);
+                double.TryParse(Marshal.PtrToStringUni(IntPtr.Add(chars, (widthEnd + 1) * 2), heightEnd - widthEnd - 1), NumberStyles.Float, CultureInfo.InvariantCulture, out result.Height);
+                result.Svg = Marshal.PtrToStringUni(IntPtr.Add(chars, (heightEnd + 1) * 2), length - heightEnd - 1);
+            }
+            if (string.IsNullOrEmpty(result.Svg)) result.Error = "empty svg";
+        }
+
         [System.Runtime.ExceptionServices.HandleProcessCorruptedStateExceptions]
         [System.Security.SecurityCritical]
         internal static IntPtr MeasureFn(IntPtr callee, bool isConstruct, IntPtr args, ushort argCount, IntPtr state) {
@@ -637,7 +727,7 @@ static class MermaidEngine {
                     IntPtr styleValue = Marshal.ReadIntPtr(args, IntPtr.Size * 3);
                     double size, style;
                     if (JsNumberToDouble(sizeValue, out size) == 0 && JsNumberToDouble(styleValue, out style) == 0) {
-                        double width = MermaidEngine.MeasureText(Str(text), size, (int)style);
+                        double width = MermaidEngine.MeasureText(Str(text, true), size, (int)style);
                         if (JsDoubleToNumber(width, out answer) != 0) answer = IntPtr.Zero;
                     }
                 }
@@ -656,11 +746,12 @@ static class MermaidEngine {
             if (rt == IntPtr.Zero) return false;
             return JsIsRuntimeExecutionDisabled(rt, out disabled) == 0 && disabled;
         }
-        internal static string Str(IntPtr value) {
+        internal static string Str(IntPtr value, bool expectString = false) {
             IntPtr str, chars;
             UIntPtr length;
-            if (JsConvertValueToString(value, out str) != 0) return "";
-            if (JsStringToPointer(str, out chars, out length) != 0) return "";
+            if (!expectString || JsStringToPointer(value, out chars, out length) != 0) {
+                if (JsConvertValueToString(value, out str) != 0 || JsStringToPointer(str, out chars, out length) != 0) return "";
+            }
             return Marshal.PtrToStringUni(chars, (int)length.ToUInt32());
         }
     }

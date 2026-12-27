@@ -8,7 +8,22 @@ internal class ReferenceTable {
     internal readonly Dictionary<string,int> Notes=new Dictionary<string,int>(StringComparer.OrdinalIgnoreCase);
     internal readonly Dictionary<string,int> NoteLines=new Dictionary<string,int>(StringComparer.OrdinalIgnoreCase);
     internal readonly Dictionary<string,int> LinkLines=new Dictionary<string,int>(StringComparer.OrdinalIgnoreCase);
-    internal static string LinkId(string id){return id.Trim();}
+    internal static string LinkId(string id){
+        id=id.Trim();
+        System.Text.StringBuilder result=null;
+        int start=0;
+        for(int i=0;i<id.Length;i++){
+            if(!LabelSpace(id[i]))continue;
+            int first=i;
+            while(i+1<id.Length&&LabelSpace(id[i+1]))i++;
+            if(i==first&&id[i]==' ')continue;
+            if(result==null)result=new System.Text.StringBuilder(id.Length);
+            result.Append(id,start,first-start).Append(' ');
+            start=i+1;
+        }
+        return result==null?id:result.Append(id,start,id.Length-start).ToString();
+    }
+    static bool LabelSpace(char c){return c==' '||c=='\t'||c=='\r'||c=='\n';}
     internal int Number(string id){int number;return Notes.TryGetValue(id,out number)?number:0;}
     internal void AddNote(string id,int line){if(!Notes.ContainsKey(id)){Notes.Add(id,Notes.Count+1);NoteLines.Add(id,line);}}
     internal bool OwnsNote(string id,int line){int registered;return NoteLines.TryGetValue(id,out registered)&&registered==line;}

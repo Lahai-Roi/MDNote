@@ -13,6 +13,8 @@ using System.Windows.Input;
 using System.Windows.Threading;
 using ICSharpCode.AvalonEdit.Document;
 using ICSharpCode.AvalonEdit.Rendering;
+using RectangleSelection = ICSharpCode.AvalonEdit.Editing.RectangleSelection;
+using TextViewPosition = ICSharpCode.AvalonEdit.TextViewPosition;
 
 namespace MDNote {
 // --mode-switch-abuse-probe <dir>: seeded sequences that mix edits (typing incl. Korean, Enter,
@@ -529,6 +531,8 @@ internal static class ModeSwitchAbuseProbe {
                     ok = false;
                 }
             }
+            ok = CheckRectangleReplay(window, "```\na\n```\nend", true) && ok;
+            ok = CheckRectangleReplay(window, "a<br>b", false) && ok;
         } catch (Exception ex) {
             FailOpen("caret:txt:edge", "exception: " + OneLine(ex.ToString()));
             ok = false;
@@ -539,10 +543,42 @@ internal static class ModeSwitchAbuseProbe {
         }
         int failedHere = failureEvents - failuresBefore;
         int checksHere = TotalChecks() - checksBefore;
-        reportBuilder.Append("\n## TXT->MD caret edge cases\n");
+        reportBuilder.Append("\n## Mode switch caret and selection edge cases\n");
         reportBuilder.Append("- checks: ").Append(checksHere).Append(", failures: ").Append(failedHere).Append('\n');
         reportBuilder.Append("- run time: ").Append(timer.ElapsedMilliseconds).Append(" ms\n");
         return ok && failedHere == 0 && !dispatcherFailed;
+    }
+
+    static bool CheckRectangleReplay(MainWindow window, string markdown, bool redo) {
+        currentStep++;
+        currentAction = redo ? "rectangle:redo" : "rectangle:undo";
+        Bump(opCounts, currentAction);
+        ResetBase(window, markdown, false);
+        Invoke(window, "ToggleTextMode");
+        Pump();
+        if (redo) { Invoke(window, "Undo"); Pump(); }
+        var source = Source(window);
+        int row = redo ? 4 : 2;
+        if (source.Document.LineCount != row) {
+            FailOpen(currentAction, "Expected " + row + " lines before replay: " + OneLine(DocText(window)));
+            return false;
+        }
+        var area = source.TextArea;
+        area.Caret.Position = new TextViewPosition(row, 2);
+        area.Selection = new RectangleSelection(area, new TextViewPosition(row, 1), area.Caret.Position);
+        Invoke(window, redo ? "Redo" : "Undo");
+        Pump();
+        source = Source(window);
+        var selection = source.TextArea.Selection;
+        int last = source.Document.LineCount;
+        Bump(checkCounts, currentAction);
+        if (Prop<bool>(window, "PlainText") == redo && last < row && selection is RectangleSelection &&
+            selection.StartPosition.Line == last && selection.EndPosition.Line == last &&
+            selection.StartPosition.Column == 1 && selection.EndPosition.Column == 2 &&
+            source.Document.GetLineByNumber(last).Length >= 1) return true;
+        FailOpen(currentAction, "Expected rectangle on last line; lines=" + last +
+            " selection=" + selection.StartPosition + " to " + selection.EndPosition);
+        return false;
     }
 
     static bool RunSequence(int seed, bool liveMode, StringBuilder reportBuilder) {

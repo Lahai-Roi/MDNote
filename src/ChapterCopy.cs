@@ -11,6 +11,7 @@ using System.Windows.Documents;
 using System.Windows.Input;
 using ICSharpCode.AvalonEdit.Document;
 using ICSharpCode.AvalonEdit.Rendering;
+using ICSharpCode.AvalonEdit.Utils;
 
 namespace MDNote {
 internal enum ChapterRefusal { None, Target, Place, Links, Names, OpenEnd, Source }
@@ -18,9 +19,10 @@ internal enum ChapterRefusal { None, Target, Place, Links, Names, OpenEnd, Sourc
 internal sealed class ChapterNames {
     readonly Dictionary<string,string> defined=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
     readonly HashSet<string> mentioned=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    static readonly char[] ScanMarkers={'[','$','`','~'};
     internal static readonly ChapterNames Empty=new ChapterNames();
     internal static bool IsNote(string key){return key.StartsWith("^",StringComparison.Ordinal);}
-    internal static bool Resolves(ReferenceTable references,string key){return IsNote(key)?references.Notes.ContainsKey(key.Substring(1)):references.Links.ContainsKey(key);}
+    internal static bool Resolves(ReferenceTable references,string key){return IsNote(key)?references.Notes.ContainsKey(key.Substring(1)):references.Links.ContainsKey(ReferenceTable.LinkId(key));}
     internal void Define(string key,string content){if(!defined.ContainsKey(key))defined.Add(key,content);}
     internal void AddTo(ReferenceTable references){
         foreach(var entry in defined)if(IsNote(entry.Key))references.AddNote(entry.Key.Substring(1),-1);else references.AddLink(entry.Key,entry.Value);
@@ -35,6 +37,9 @@ internal sealed class ChapterNames {
     internal bool DefinesSame(string key,string content){string found;return defined.TryGetValue(key,out found)&&String.Equals(found,content,StringComparison.Ordinal);}
     internal bool Uses(string key){return mentioned.Contains(key)||defined.ContainsKey(key);}
     internal static ChapterNames Scan(TextDocument document){
+        return ScanSource(document.CreateSnapshot());
+    }
+    internal static ChapterNames ScanSource(ITextSource document){
         var names=new ChapterNames();
         if(document.TextLength==0)return names;
         string open=null;StringBuilder body=null;
@@ -42,8 +47,7 @@ internal sealed class ChapterNames {
             if(open!=null)names.Define(open,body.ToString());
             open=null;body=null;
         };
-        MarkdownLivePreview.WalkBlocks(document.CreateSnapshot(),CancellationToken.None,delegate(MarkdownLivePreview.StreamBlockLine row){
-            string text=row.Length>MarkdownLivePreview.ParseLimit?document.GetText(row.Offset,row.Length):row.Text??String.Empty;
+        Action<string,bool,bool,bool> visit=delegate(string text,bool mayMention,bool table,bool canDefine){
             bool continued=false;
             if(open!=null){
                 continued=ReferenceTable.FootnoteContinuationStart(text)>=0;
@@ -51,16 +55,46 @@ internal sealed class ChapterNames {
                 else close();
             }
             if(!MarkdownPlainText.BlankLine(text))names.EndsInDefinition=continued;
-            if(text.IndexOf('[')<0||!MarkdownLivePreview.ChapterMayMention(row.Block))return;
-            names.mentioned.UnionWith(Mentions(text,row.Block.InTable));
+            if(!mayMention)return;
+            int first=text.IndexOf('[');
+            if(first<0)return;
+            for(int at=first;at>=0;at=text.IndexOf('[',at+1)){
+                string found=MentionAt(text,at,table);
+                if(found!=null)names.mentioned.Add(found);
+            }
             string id,value;bool note;
-            if(!ReferenceTable.CanDefine(row.Block)||!MarkdownPlainText.TryDefinition(text,out id,out value,out note,includeLinkTitle:true))return;
+            if(!canDefine||!MarkdownPlainText.TryDefinition(text,out id,out value,out note,includeLinkTitle:true))return;
             close();
             names.EndsInDefinition=true;
             string key=note?"^"+id:ReferenceTable.LinkId(id);
             if(note){open=key;body=new StringBuilder(value.Trim());}
             else names.Define(key,value.Trim());
+        };
+        var chunks=new MarkdownChunks(document,document.TextLength);
+        bool simple=BracketRows.TryWalk(document,document.TextLength,chunks,delegate(int start,int length,bool candidate,bool blank,char[] buffer,int index){
+            if(open!=null&&(length==0||buffer[index]!=' '&&buffer[index]!='\t'))close();
+            if(open==null){
+                if(!blank)names.EndsInDefinition=false;
+                if(!candidate)return;
+                if(length>MarkdownLivePreview.ParseLimit){names.LongMentions(document,start,length,false);return;}
+                if(names.PlainMentions(buffer,index,index+length))return;
+            }
+            bool shortLine=length<=MarkdownLivePreview.ParseLimit;
+            visit(shortLine?new string(buffer,index,length):document.GetText(start,length),candidate,false,shortLine);
         });
+        if(!simple){
+            names=new ChapterNames();open=null;body=null;
+            if(document.IndexOfAny(ScanMarkers,0,document.TextLength)<0)return names;
+            MarkdownLivePreview.WalkBlocks(document,CancellationToken.None,delegate(MarkdownLivePreview.StreamBlockLine row){
+                bool mayMention=MarkdownLivePreview.ChapterMayMention(row.Block);
+                if(row.Length>MarkdownLivePreview.ParseLimit&&open==null&&!names.EndsInDefinition){
+                    if(mayMention)names.LongMentions(document,row.Offset,row.Length,row.Block.InTable);
+                    return;
+                }
+                string text=row.Length>MarkdownLivePreview.ParseLimit?document.GetText(row.Offset,row.Length):row.Text??String.Empty;
+                visit(text,mayMention,row.Block.InTable,ReferenceTable.CanDefine(row.Block));
+            });
+        }
         close();
         return names;
     }
@@ -68,13 +102,51 @@ internal sealed class ChapterNames {
         foreach(string key in mentions)if(defined.ContainsKey(key)&&!Resolves(references,key))return true;
         return false;
     }
+    const int ReferenceBudget=129;
+    bool PlainMentions(char[] buffer,int from,int stop){
+        for(int at=from;at<stop;at++){
+            if(buffer[at]!='[')continue;
+            bool note=at+1<stop&&buffer[at+1]=='^';
+            int first=at+(note?2:1),end=first;
+            while(end<stop&&end-first<ReferenceBudget){
+                char c=buffer[end];
+                if(c=='\\')return false;
+                if(c=='['||c==']')break;
+                end++;
+            }
+            if(end>=stop||end-first>=ReferenceBudget||buffer[end]!=']'||end==first)continue;
+            if(end+1<stop&&buffer[end+1]==':')return false;
+            string label=MarkdownLivePreview.ChapterLabel(new string(buffer,first,end-first),false,note);
+            mentioned.Add(note?"^"+label:label);
+            at=end;
+        }
+        return true;
+    }
+    void LongMentions(ITextSource source,int start,int length,bool table){
+        int end=start+length;
+        for(int at=start;at<end;){
+            at=source.IndexOf('[',at,end-at);
+            if(at<0)break;
+            int count=Math.Min(end-at,MarkdownLivePreview.ParseLimit);
+            string text=source.GetText(at,Math.Min(end-at,count+ReferenceBudget+1));
+            for(int i=0;i>=0&&i<count;i=text.IndexOf('[',i+1)){
+                string key=MentionAt(text,i,table);
+                if(key!=null)mentioned.Add(key);
+            }
+            at+=count;
+        }
+    }
+    static string MentionAt(string text,int at,bool table){
+        bool note=at+1<text.Length&&text[at+1]=='^';
+        int start=at+(note?2:1),budget=ReferenceBudget;
+        int end=MarkdownLivePreview.ReferenceIdEnd(text,start,ref budget);
+        return end>start?(note?"^":"")+MarkdownLivePreview.ChapterLabel(text.Substring(start,end-start),table,note):null;
+    }
     internal static List<string> Mentions(string text,bool table){
         var keys=new List<string>();
         for(int at=text.IndexOf('[');at>=0;at=text.IndexOf('[',at+1)){
-            bool note=at+1<text.Length&&text[at+1]=='^';
-            int start=at+(note?2:1),budget=129;
-            int end=MarkdownLivePreview.ReferenceIdEnd(text,start,ref budget);
-            if(end>start)keys.Add((note?"^":"")+MarkdownLivePreview.ChapterLabel(text.Substring(start,end-start),table));
+            string key=MentionAt(text,at,table);
+            if(key!=null)keys.Add(key);
         }
         return keys;
     }
@@ -222,7 +294,7 @@ internal sealed class ChapterPayload {
         }
         if((changed||needed.Count!=0)&&!MeaningHolds(value,names,references,scan,needed,own,effective))return null;
         if(exactEnd&&value.IndexOf('[')>=0){
-            var final=ChapterNames.Scan(new TextDocument(value));
+            var final=ChapterNames.ScanSource(new StringTextSource(value));
             foreach(var block in relied)final.Define(block.Key+block.Suffix,block.Content);
             if(final.DefinesAny)Relied=final;
             EndsApart=relied.Count!=0||final.EndsInDefinition;
@@ -479,7 +551,14 @@ internal sealed class ChapterInsertion {
     internal DocumentHistory.ChapterMoveDescriptor Remap(){return DocumentHistory.ChapterMoveDescriptor.Insert(Slot,Lines);}
     internal int MapOffset(int offset){var edit=Command.Edits[0];return offset>edit.Offset||offset==edit.Offset&&!append?offset+edit.Text.Length:offset;}
     static bool Blank(TextDocument document,DocumentLine line){return Blank(document,line.Offset,line.EndOffset);}
-    internal static bool Blank(TextDocument document,int start,int end){return start==end||MarkdownPlainText.BlankLine(document.GetText(start,end-start));}
+    internal static bool Blank(TextDocument document,int start,int end){
+        while(start<end){
+            int length=Math.Min(MarkdownLivePreview.ParseLimit,end-start);
+            if(!MarkdownPlainText.BlankLine(document.GetText(start,length)))return false;
+            start+=length;
+        }
+        return true;
+    }
     internal static ChapterInsertion Plan(TextDocument document,MarkdownLivePreview.Session session,int slot,string text,string documentNewline){
         if(String.IsNullOrEmpty(text)||slot<1||slot>document.LineCount+1)return null;
         if(slot==document.LineCount+1&&document.GetLineByNumber(document.LineCount).Length==0)slot--;
@@ -521,6 +600,11 @@ internal sealed class ChapterInsertion {
             id=AnchorRule.NextId(usedAfter,title);
             if(id!=null)after[id]=offset;
         },delegate(MarkdownLivePreview.StreamBlockLine row){
+            if(row.Block.InHtmlTable&&row.Block.Before.HtmlTable==0&&row.Block.After.HtmlTable>0){
+                var lines=new string[row.Block.After.HtmlTable+1];
+                for(int i=0;i<lines.Length;i++)lines[i]=document.GetText(document.GetLineByNumber(row.LineNumber+i));
+                MarkdownLivePreview.CollectTableHeadingLinks(lines,links);
+            }
             MarkdownLivePreview.CollectHeadingLinks(row.Length>MarkdownLivePreview.ParseLimit?document.GetText(row.Offset,row.Length):row.Text??String.Empty,row.Block,links);
         });
         foreach(string link in links){
@@ -605,7 +689,8 @@ internal static partial class MarkdownLivePreview {
         internal void AddMark(ChapterMarkKind kind,int index,string line,int start,int end,int at,bool table,int open=0,int close=0){
             while(start<end&&Char.IsWhiteSpace(line[start]))start++;
             while(end>start&&Char.IsWhiteSpace(line[end-1]))end--;
-            Marks.Add(new ChapterMark {Kind=kind,Line=index,LabelStart=start,LabelEnd=end,At=at<0?end:at,Open=open,Close=close,Id=ChapterLabel(line.Substring(start,end-start),table)});
+            bool note=kind==ChapterMarkKind.Note||kind==ChapterMarkKind.NoteDefinition;
+            Marks.Add(new ChapterMark {Kind=kind,Line=index,LabelStart=start,LabelEnd=end,At=at<0?end:at,Open=open,Close=close,Id=ChapterLabel(line.Substring(start,end-start),table,note)});
         }
         internal void AddReference(int index,string line,InlineToken token,bool table){
             int from=token.BodyEnd+2,to=token.End-1,open=token.BodyStart-1;
@@ -736,11 +821,21 @@ internal static partial class MarkdownLivePreview {
         }
         return found;
     }
-    internal static string ChapterLabel(string label,bool table){label=label.Trim();return table?UnescapeTablePipes(label):label;}
+    internal static string ChapterLabel(string label,bool table,bool note=false){
+        if(table)label=UnescapeTablePipes(label);
+        return note?label.Trim():ReferenceTable.LinkId(label);
+    }
     internal static bool ChapterMayMention(LineBlockInfo block){return block.Kind!=LineBlockKind.Code&&!block.InMath&&block.OneLineMath==null;}
     static int ChapterInlineStart(LineBlockInfo block,string line){
         ListPrefix list;
         return !block.InTable&&ReadList(line,ListScanStart(line),out list)&&list.Task?list.Body:0;
+    }
+    internal static void CollectTableHeadingLinks(string[] lines,HashSet<string> links){
+        string source=HtmlTableModel.JoinSource(lines,0,lines.Length-1);
+        if(source==null||source.IndexOf('#')<0)return;
+        var used=new List<InlineHtml.Tag>();
+        if(HtmlTableModel.Parse(source,true,used)==null)return;
+        foreach(var tag in used)if(tag.Name=="a")AddHeadingLink(InlineHtml.Attribute(source,tag,"href"),false,links);
     }
     internal static void CollectHeadingLinks(string line,LineBlockInfo block,HashSet<string> links){
         if(line.IndexOf('#')<0||!ChapterMayMention(block))return;
@@ -1131,7 +1226,16 @@ public partial class MainWindow {
         if(serialized==null)return markdown;
         var payload=ChapterPayload.Restore(markdown,serialized);
         var document=source.Document;int end=start+length;
-        var names=payload.NamesIn(length==0?document:new TextDocument(document.GetText(0,start)+SeamBreak(document,start,end)+RestAfter(document,end)));
+        ChapterNames names=ChapterNames.Empty;
+        if(payload.Body.IndexOf('[')>=0){
+            if(length==0)names=ChapterNames.Scan(document);
+            else{
+                var remaining=((RopeTextSource)document.CreateSnapshot()).GetRope();
+                remaining.RemoveRange(start,length);
+                remaining.InsertRange(start,CharRope.Create(SeamBreak(document,start,end)+RestPrefix(document,end)));
+                names=ChapterNames.ScanSource(new RopeTextSource(remaining));
+            }
+        }
         ChapterRefusal refusal;
         string text=payload.ForDocument(names,DocumentAssetBasePath(),true,out refusal);
         if(text==null){ShowStatusNotice(ChapterRefusalText(refusal));return null;}
@@ -1147,19 +1251,22 @@ public partial class MainWindow {
         var last=document.GetLineByOffset(end);
         for(var line=document.GetLineByOffset(start);line!=last;){
             line=line.NextLine;
-            if(ReferenceTable.FootnoteContinuationStart(document.GetText(line))<0)return "\n\n";
+            if(ReferenceTable.FootnoteContinuationStart(document.GetText(line.Offset,Math.Min(4,line.Length)))<0)return "\n\n";
         }
         return "\n";
     }
-    static string RestAfter(TextDocument document,int end){
+    static string RestPrefix(TextDocument document,int end){
         var line=document.GetLineByOffset(end);
-        string rest=document.GetText(end,document.TextLength-end);
-        if(ChapterInsertion.Blank(document,end,line.EndOffset))return rest;
+        if(end==line.Offset||ChapterInsertion.Blank(document,end,line.EndOffset))return "";
+        if(!ChapterInsertion.Blank(document,line.Offset,end))return "x";
+        string head=document.GetText(end,Math.Min(line.EndOffset-end,MarkdownLivePreview.ParseLimit));
+        int at=MarkdownPlainText.DefinitionStart(head);
+        if(at==head.Length||head[at]!='[')return "";
+        string original=document.GetText(line.Offset,Math.Min(line.Length,MarkdownLivePreview.ParseLimit));
+        if(MarkdownPlainText.DefinitionStart(original)==end-line.Offset+at)return "";
         string id,value;bool note;
-        bool starts=ChapterInsertion.Blank(document,line.Offset,end)&&
-            (MarkdownPlainText.TryDefinition(document.GetText(line),out id,out value,out note)||!MarkdownPlainText.TryDefinition(document.GetText(end,line.EndOffset-end),out id,out value,out note));
-        // A letter keeps text that was inside a line from being read as the start of one.
-        return starts?rest:"x"+rest;
+        string rest=head.Length==line.EndOffset-end?head:document.GetText(end,line.EndOffset-end);
+        return MarkdownPlainText.TryDefinition(rest,out id,out value,out note)?"x":"";
     }
     static int BreaksBefore(TextDocument document,int offset){
         var line=document.GetLineByOffset(offset);
@@ -1167,9 +1274,25 @@ public partial class MainWindow {
         line=line.NextLine;
         return line==null||ChapterInsertion.Blank(document,line.Offset,line.EndOffset)?0:1;
     }
+    static TextDocument ChapterEditOffsets(int length){
+        var offsets=new TextDocument();
+        offsets.UndoStack.SizeLimit=0;
+        if(length>0){
+            var padding=CharRope.Create("\0");
+            while(padding.Length<length)padding.InsertRange(padding.Length,padding.GetRange(0,Math.Min(padding.Length,length-padding.Length)));
+            offsets.Replace(0,0,new RopeTextSource(padding));
+        }
+        return offsets;
+    }
     bool ChapterPasteHolds(Action<TextDocument> apply){
-        var pasted=new TextDocument(source.Document.CreateSnapshot());apply(pasted);
-        var names=ChapterNames.Scan(pasted);
+        var pasted=((RopeTextSource)source.Document.CreateSnapshot()).GetRope();
+        var offsets=ChapterEditOffsets(pasted.Length);
+        offsets.Changed+=delegate(object sender,DocumentChangeEventArgs change){
+            if(change.RemovalLength!=0)pasted.RemoveRange(change.Offset,change.RemovalLength);
+            if(change.InsertionLength!=0)pasted.InsertRange(change.Offset,CharRope.Create(change.InsertedText.Text));
+        };
+        apply(offsets);
+        var names=ChapterNames.ScanSource(new RopeTextSource(pasted));
         return names.Keeps(chapterPasteNames[0])&&names.Keeps(chapterPasteNames[1]);
     }
 

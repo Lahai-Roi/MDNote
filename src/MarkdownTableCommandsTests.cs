@@ -708,6 +708,12 @@ internal static class MarkdownTableCommandsTests {
         AddCellSelection(cases, "clear c through d preserves both indented open cells",
             "H|I\n---|---\n  ‸c|d  ", 3, string.Empty,
             "H|I\n---|---\n  |‸||  ");
+        AddCellSelection(cases, "clearing literal brackets keeps an undefined reference suffix",
+            table + "| ‸[TODO][Alice] | e |", 6, string.Empty,
+            table + "| ‸[Alice] | e |");
+        AddCellSelection(cases, "clearing a defined reference label removes its markup",
+            table + "| ‸[TODO][Alice] | e |\n\n[Alice]: /target", 6, string.Empty,
+            table + "| ‸ | e |\n\n[Alice]: /target");
         AddCellSelection(cases, "paste over two cells keeps the pipes",
             table + "| ‸c | d |", 5, "Q",
             table + "| Q‸ |  |");
@@ -732,9 +738,21 @@ internal static class MarkdownTableCommandsTests {
         AddCellSelection(cases, "enter inside inline code splits the code span around the break",
             table + "| `a‸b` | e |", 0, null,
             table + "| `a`<br>`‸b` | e |");
+        AddCellSelection(cases, "enter protects visible spaces on both ends of the left code fragment",
+            table + "| ` git ‸status` | e |", 0, null,
+            table + "| `  git  `<br>`‸status` | e |");
+        AddCellSelection(cases, "selection enter decodes padding and preserves an all-space fragment",
+            table + "| ``   ‸x git  `` | e |", 1, null,
+            table + "| ``  ``<br>`` ‸ git  `` | e |");
+        AddCellSelection(cases, "multiline code paste pads each visible fragment and keeps the caret inside the last",
+            table + "| ` git‸status ` | e |", 0, " a \n b \n c ",
+            table + "| `git a `<br>`  b  `<br>` c ‸status` | e |");
         AddCellSelection(cases, "enter at the inner start of inline code breaks before the span",
             table + "| x `‸ab` | e |", 0, null,
             table + "| x <br>‸`ab` | e |");
+        AddCellSelection(cases, "enter at the visible start of padded code leaves no empty code fragment",
+            table + "| x `` ‸`ab `` | e |", 0, null,
+            table + "| x <br>‸`` `ab `` | e |");
         // 2.3.1 review finds: a reopened run must not merge with a backtick of the content (a padding space
         // separates them on both fences of the piece), and a selection or a multi-line paste inside a span splits it too.
         AddCellSelection(cases, "enter before an inner backtick pads the reopened span",
@@ -1186,6 +1204,12 @@ internal static class MarkdownTableCommandsTests {
         Add(cases, "remove column one column deletes table",
             "| a |\n|---|\n| ‸c |",
             "‸", RemoveColumnCommand());
+        Add(cases, "remove sole declared column promotes overflow and retains the delimiter",
+            "| a |\n|:---:|\n| c |\n| ‸d | keep | more |",
+            "|  |\n|:---:|\n|  |\n| ‸keep | more |", RemoveColumnCommand());
+        Add(cases, "remove sole declared column from the header preserves a later open row",
+            "intro\n\n| ‸h |\r\n|---|\nx|keep",
+            "intro\n\n| ‸ |\r\n|---|\n|keep", RemoveColumnCommand());
         Add(cases, "remove column escaped pipe stays",
             "| a \\| x | ‸b |\n|---|---|\n| d | e |",
             "| ‸a \\| x |\n|---|\n| d |", RemoveColumnCommand());
@@ -1285,6 +1309,9 @@ internal static class MarkdownTableCommandsTests {
             "| a |\n|---|\n| b |‸\n| c |", null, EnterOutside());
         Add(cases, "enter after the header row is left to the editor",
             "| a |‸\n|---|\n| b |", null, EnterOutside());
+        Add(cases, "enter at the last header cell of a bodyless table goes below the delimiter",
+            "| a | b‸ |\n|---|---|\nnext",
+            "| a | b |\n|---|---|\n‸\nnext", EnterOutside());
         Add(cases, "enter at column zero of the header goes above the table",
             "‸| a |\n|---|\n| b |",
             "‸\n| a |\n|---|\n| b |", EnterOutside());
@@ -1362,6 +1389,8 @@ internal static class MarkdownTableCommandsTests {
             "| **`a`**<br>**`‸b`** | c |", "| **`a‸b`** | c |", CellBackspace());
         Add(cases, "backspace joins padded code",
             "| ``a``<br>`` ‸`b `` | c |", "| ``a‸`b`` | c |", CellBackspace(true));
+        Add(cases, "backspace rejoins code without losing either visible space",
+            "| `  git  `<br>`‸status` | e |", "| ` git ‸status` | e |", CellBackspace(true));
         Add(cases, "backspace across an opener leaves the caret before it",
             "| x<br>**‸b** | c |", "| x‸**b** | c |", CellBackspace());
         Add(cases, "backspace joins two bold pieces",

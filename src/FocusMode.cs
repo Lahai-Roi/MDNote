@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
+using System.Runtime.CompilerServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -394,17 +396,36 @@ public partial class MainWindow {
     }
 }
 
+internal static partial class MarkdownLivePreview {
+    internal static object FocusCacheOwner(TextDocument document){return (object)AttachedSession(document)??document;}
+    [ThreadStatic] static List<int> focusPipes;
+    [ThreadStatic] static List<Cell> focusCells;
+    internal static int FocusColumnCount(string text){
+        if(text.IndexOf('|')<0)return 0;
+        if(focusPipes==null){focusPipes=new List<int>();focusCells=new List<Cell>();}
+        SplitCells(text,focusPipes,null,focusCells);
+        return focusPipes.Count==0?0:focusCells.Count;
+    }
+}
+
 internal static class FocusBlocks {
     internal const int Window=200;
     internal const int Blank=0,Plain=1,Heading=2,Rule=3,Quote=4,ListItem=5,EqualsLine=6,DashLine=7,Fence=8;
-    static string ReadLine(TextDocument document,DocumentLine line){return line.Length<=MarkdownLivePreview.CodeLineLimit?document.GetText(line):null;}
-    internal static int Kind(TextDocument document,DocumentLine line){return Kind(ReadLine(document,line));}
-    static int Kind(string text){
-        if(text==null)return Plain;
-        int i=0,indent=0;
-        while(i<text.Length&&(text[i]==' '||text[i]=='\t')){indent+=text[i]=='\t'?4-(indent%4):1;i++;}
-        if(i>=text.Length)return Blank;
-        int columns=MarkdownLivePreview.TableRowColumnCount(text),kind=Plain;char c=text[i];
+    internal static int Kind(TextDocument document,DocumentLine line){
+        int length=line.Length;
+        if(length>MarkdownLivePreview.CodeLineLimit)return Plain;
+        if(length==0)return Blank;
+        int offset=line.Offset,i=0,indent=0;
+        char c=document.GetCharAt(offset);
+        while(c==' '||c=='\t'){
+            indent+=c=='\t'?4-(indent%4):1;
+            if(++i==length)return Blank;
+            c=document.GetCharAt(offset+i);
+        }
+        if(Char.IsLetter(c)&&document.IndexOf('|',offset+i,length-i)<0)
+            return Plain|(Math.Min(indent,1023)<<4)|(1<<15);
+        string text=document.GetText(offset,length);
+        int columns=MarkdownLivePreview.FocusColumnCount(text),kind=Plain;
         int underline=MarkdownLivePreview.ReadSetextUnderlineLevel(text);
         char fc;int fl;bool ftb;
         if(c=='>'&&MarkdownLivePreview.QuoteMarkers(text).Depth>0)kind=Quote;
@@ -425,38 +446,41 @@ internal static class FocusBlocks {
     internal static bool HasPipe(int signature){return (signature>>16)!=0;}
     internal static int Find(TextDocument document,int line,bool plainText,out int start,out int end){
         var scan=new Scan(document,line);int signature=scan.Sig(line);
-        Find(scan,line,signature,plainText,out start,out end);
+        Find(ref scan,line,signature,plainText,out start,out end);
         return signature;
     }
-    static void Find(Scan scan,int line,int signature,bool plainText,out int start,out int end){
+    static void Find(ref Scan scan,int line,int signature,bool plainText,out int start,out int end){
         start=end=line;
         int kind=KindOf(signature);
-        if(!plainText&&scan.Code(line)>0){
-            var origin=scan.Block(line);
-            while(start>scan.Lo&&scan.SameVerbatim(origin,line,start-1))start--;
-            while(end<scan.Hi&&scan.SameVerbatim(origin,line,end+1))end++;
+        if(plainText){
+            if(kind==Blank)return;
+            while(start>scan.Lo&&!scan.Blank(start-1))start--;
+            while(end<scan.Hi&&!scan.Blank(end+1))end++;
             return;
         }
-        if(kind==Blank)return;
-        if(plainText){while(start>scan.Lo&&!scan.Blank(start-1))start--;while(end<scan.Hi&&!scan.Blank(end+1))end++;return;}
-        if(kind==Heading||kind==Rule)return;
+        var block=scan.Block(line);
+        if(block.Code!=Verbatim.None){
+            while(start>scan.Lo&&block.SameVerbatim(scan.Block(start-1)))start--;
+            while(end<scan.Hi&&block.SameVerbatim(scan.Block(end+1)))end++;
+            return;
+        }
+        if(kind==Blank||kind==Heading||kind==Rule)return;
         if(kind==DashLine||kind==EqualsLine){
             if(scan.SetextAt(line)){start--;while(start>scan.Lo&&scan.ParagraphLine(start-1))start--;return;}
             return;
         }
-        if(HasPipe(signature)&&scan.TableRange(line,out start,out end))return;
+        if(HasPipe(signature)&&(!block.Known||block.InTable)&&scan.TableRange(line,out start,out end))return;
         start=end=line;
-        var block=scan.Block(line);
-        if(MarkdownLivePreview.QuoteDepthAt(block)>0&&block.After.Quote>0){
-            while(start>scan.Lo&&scan.QuoteLine(start-1))start--;
-            while(end<scan.Hi&&scan.QuoteLine(end+1))end++;
+        if(block.Quote){
+            while(start>scan.Lo&&scan.Block(start-1).Quote)start--;
+            while(end<scan.Hi&&scan.Block(end+1).Quote)end++;
             return;
         }
-        var item=block.StateKnown?block.After.List:null;
-        if(item!=null&&item.Start!=null&&!block.IsVerbatim){
+        var item=block.List;
+        if(item!=null&&item.Start!=null){
             while(start>scan.Lo&&!scan.IsItemMarker(start,item)&&scan.BelongsToItem(start-1,item))start--;
             while(end<scan.Hi&&scan.BelongsToItem(end+1,item)){
-                if(KindOf(scan.Sig(end+1))==ListItem&&scan.Block(end+1).After.List.Depth<=item.Depth)break;
+                if(KindOf(scan.Sig(end+1))==ListItem&&scan.Block(end+1).List.Depth<=item.Depth)break;
                 end++;
             }
             while(end>line&&scan.Blank(end))end--;
@@ -466,75 +490,149 @@ internal static class FocusBlocks {
         while(end<scan.Hi&&scan.ParagraphLine(end+1))end++;
         if(end<scan.Hi&&scan.SetextAt(end+1))end++;
     }
-    sealed class Scan {
+    enum Verbatim : byte {None,Front,Fence,Math,Table,Html}
+    struct BlockFacts {
+        internal MarkdownLivePreview.ListState List;
+        internal int Origin;
+        internal Verbatim Code;
+        internal bool Known,Quote,Paragraph,InTable;
+        internal static BlockFacts From(MarkdownLivePreview.LineBlockInfo block){
+            var facts=new BlockFacts {Known=true,InTable=block.InTable};
+            if(!block.IsVerbatim){
+                facts.List=block.After.List;
+                bool quoted=MarkdownLivePreview.QuoteDepthAt(block)>0;
+                facts.Quote=quoted&&block.After.Quote>0;
+                facts.Paragraph=!quoted&&!block.InTable&&facts.List==null;
+            }else if(block.InFrontMatter){facts.Code=Verbatim.Front;facts.Origin=1;}
+            else if(block.InFence){
+                facts.Code=Verbatim.Fence;
+                if(block.FenceOpener!=null)facts.Origin=block.FenceOpener.LineNumber;
+            }else if(block.InMath){
+                facts.Code=Verbatim.Math;
+                var start=block.Before.MathStart??block.After.MathStart;
+                if(block.OneLineMath==null&&start!=null)facts.Origin=start.LineNumber;
+            }else if(block.InHtmlTable){
+                facts.Code=Verbatim.Table;
+                var start=block.Before.HtmlTableStart??block.After.HtmlTableStart;
+                if(start!=null)facts.Origin=start.LineNumber;
+            }else{
+                facts.Code=Verbatim.Html;
+                facts.Origin=block.After.HtmlOriginLine();
+                if(facts.Origin<=0)facts.Origin=block.Before.HtmlOriginLine();
+            }
+            return facts;
+        }
+        internal bool SameVerbatim(BlockFacts other){return Origin>0&&Code==other.Code&&Origin==other.Origin;}
+    }
+    struct Entry {
+        internal int Number,Signature;
+        internal BlockFacts Block;
+        internal int TableFirst,TableLast;
+    }
+    sealed class LinePage {
+        internal readonly Entry[] Entries=new Entry[Window];
+        internal long Generation;
+    }
+    sealed class LineWindow {
+        internal readonly LinePage[] Pages=new LinePage[1+2*MarkdownLivePreview.KeystrokeBlockScanLimit/Window];
+        internal readonly WeakReference Version=new WeakReference(null);
+        internal long Generation;
+        internal int TableFirst,TableLast;
+    }
+    static readonly ConditionalWeakTable<object,LineWindow> windows=new ConditionalWeakTable<object,LineWindow>();
+    struct Scan {
         readonly TextDocument document;
         internal readonly int Lo,Hi;
-        readonly int[] sigs,codes;
+        readonly LineWindow cache;
+        DocumentLine current;
+        Entry[] entries;
+        int number,pageFirst;
         bool blockBudgetExhausted;
         internal Scan(TextDocument document,int line){
             this.document=document;
             Lo=Math.Max(1,line-Window);Hi=Math.Min(document.LineCount,line+Window);
-            int count=Hi-Lo+1;sigs=new int[count];codes=new int[count];
-            for(int i=0;i<count;i++){sigs[i]=-1;codes[i]=-1;}
+            current=null;number=0;blockBudgetExhausted=false;entries=null;pageFirst=0;
+            object owner=MarkdownLivePreview.FocusCacheOwner(document);
+            LineWindow data;
+            if(!windows.TryGetValue(owner,out data)){
+                data=new LineWindow();windows.Add(owner,data);
+            }
+            cache=data;
+            var version=document.Version;
+            if(version==null||!Object.ReferenceEquals(version,data.Version.Target)){
+                data.Version.Target=version;data.Generation++;data.TableFirst=data.TableLast=0;
+            }
         }
-        internal int Sig(int n){int i=n-Lo;if(sigs[i]<0)sigs[i]=Kind(document,document.GetLineByNumber(n));return sigs[i];}
+        DocumentLine Line(int n){
+            if(current!=null&&n==number)return current;
+            if(current!=null&&n==number+1)current=current.NextLine;
+            else if(current!=null&&n==number-1)current=current.PreviousLine;
+            else current=document.GetLineByNumber(n);
+            number=n;return current;
+        }
+        int Index(int n){
+            int i=n-pageFirst;
+            if(entries==null||i<0||i>=Window){
+                int page=(n-1)/Window;
+                pageFirst=page*Window+1;i=n-pageFirst;
+                int slot=page%cache.Pages.Length;
+                var buffer=cache.Pages[slot];
+                if(buffer==null)cache.Pages[slot]=buffer=new LinePage {Generation=cache.Generation};
+                entries=buffer.Entries;
+                if(buffer.Generation!=cache.Generation){
+                    Array.Clear(entries,0,entries.Length);
+                    buffer.Generation=cache.Generation;
+                }
+            }
+            if(entries[i].Number!=n)entries[i]=new Entry {Number=n,Signature=-1};
+            return i;
+        }
+        internal int Sig(int n){
+            int i=Index(n);
+            int signature=entries[i].Signature;
+            if(signature<0)entries[i].Signature=signature=Kind(document,Line(n));
+            return signature;
+        }
         internal bool Blank(int n){return KindOf(Sig(n))==FocusBlocks.Blank;}
-        internal int Code(int n){
-            int i=n-Lo;if(codes[i]>=0)return codes[i];
-            var info=Block(n);
-            return codes[i]=!info.StateKnown?0:info.IsFenceLine?2:
-                info.IsVerbatim?1:0;
-        }
-        internal bool SameVerbatim(MarkdownLivePreview.LineBlockInfo origin,int originLine,int otherLine){
-            if(Code(otherLine)<=0)return false;
-            var other=Block(otherLine);
-            if(!origin.StateKnown||!other.StateKnown)return false;
-            if(origin.InFrontMatter)return other.InFrontMatter;
-            if(origin.InFence)return other.InFence&&origin.FenceOpener!=null&&Object.ReferenceEquals(origin.FenceOpener,other.FenceOpener);
-            if(origin.InMath){
-                if(origin.OneLineMath!=null)return originLine==otherLine;
-                var a=origin.Before.MathStart??origin.After.MathStart;
-                var b=other.Before.MathStart??other.After.MathStart;
-                return other.InMath&&other.OneLineMath==null&&a!=null&&Object.ReferenceEquals(a,b);
-            }
-            if(origin.InHtmlTable){
-                var a=origin.Before.HtmlTableStart??origin.After.HtmlTableStart;
-                if(a==null)return originLine==otherLine;
-                var b=other.Before.HtmlTableStart??other.After.HtmlTableStart;
-                return other.InHtmlTable&&Object.ReferenceEquals(a,b);
-            }
-            if(other.InFrontMatter||other.InFence||other.InMath||other.InHtmlTable)return false;
-            int aSince=origin.After.HtmlOriginLine()>0?origin.After.HtmlOriginLine():origin.Before.HtmlOriginLine();
-            int bSince=other.After.HtmlOriginLine()>0?other.After.HtmlOriginLine():other.Before.HtmlOriginLine();
-            return aSince>0?aSince==bSince:originLine==otherLine;
-        }
         internal bool SetextAt(int n){
-            return n>Lo&&Code(n)==0&&Code(n-1)==0&&MarkdownLivePreview.IsSetextUnderline(document,document.GetLineByNumber(n),MarkdownLivePreview.KeystrokeBlockScanLimit);
+            if(n<=Lo)return false;
+            int kind=KindOf(Sig(n));
+            return (kind==DashLine||kind==EqualsLine)&&Block(n).Code==Verbatim.None&&Block(n-1).Code==Verbatim.None&&
+                MarkdownLivePreview.IsSetextUnderline(document,Line(n),MarkdownLivePreview.KeystrokeBlockScanLimit);
         }
-        internal MarkdownLivePreview.LineBlockInfo Block(int n){
-            if(blockBudgetExhausted)return new MarkdownLivePreview.LineBlockInfo();
-            var block=MarkdownLivePreview.BlockAt(document,document.GetLineByNumber(n));
-            blockBudgetExhausted=!block.StateKnown;
-            return block;
+        internal BlockFacts Block(int n){
+            if(blockBudgetExhausted)return new BlockFacts();
+            int i=Index(n);
+            if(entries[i].Block.Known)return entries[i].Block;
+            var block=MarkdownLivePreview.BlockAt(document,Line(n));
+            if(!block.StateKnown){blockBudgetExhausted=true;return new BlockFacts();}
+            return entries[i].Block=BlockFacts.From(block);
         }
         internal bool ParagraphLine(int n){
-            if(KindOf(Sig(n))!=Plain||Code(n)!=0)return false;
+            if(KindOf(Sig(n))!=Plain)return false;
             var block=Block(n);
-            return !block.StateKnown||(!block.InTable&&block.After.List==null&&MarkdownLivePreview.QuoteDepthAt(block)==0);
+            return !block.Known||block.Paragraph;
         }
         internal bool TableRange(int n,out int start,out int end){
-            if(MarkdownLivePreview.TryTableExtent(document,document.GetLineByNumber(n),MarkdownLivePreview.KeystrokeBlockScanLimit,out start,out end)!=MarkdownLivePreview.TableExtentStatus.Found)return false;
+            int i=Index(n);
+            start=entries[i].TableFirst;end=entries[i].TableLast;
+            if(start==0){
+                if(n>=cache.TableFirst&&n<=cache.TableLast){start=cache.TableFirst;end=cache.TableLast;}
+                else{
+                    if(MarkdownLivePreview.TryTableExtent(document,Line(n),MarkdownLivePreview.KeystrokeBlockScanLimit,out start,out end)!=MarkdownLivePreview.TableExtentStatus.Found)return false;
+                    cache.TableFirst=start;cache.TableLast=end;
+                }
+                entries[i].TableFirst=start;entries[i].TableLast=end;
+            }
             start=Math.Max(start,Lo);end=Math.Min(end,Hi);return true;
         }
-        internal bool QuoteLine(int n){var block=Block(n);return block.After.Quote>0&&MarkdownLivePreview.QuoteDepthAt(block)>0;}
         internal bool IsItemMarker(int n,MarkdownLivePreview.ListState item){
             if(KindOf(Sig(n))!=ListItem)return false;
-            var list=Block(n).After.List;
+            var list=Block(n).List;
             return list!=null&&list.Start==item.Start&&list.Depth==item.Depth;
         }
         internal bool BelongsToItem(int n,MarkdownLivePreview.ListState item){
-            var block=Block(n);if(!block.StateKnown||block.IsVerbatim)return false;
-            for(var owner=block.After.List;owner!=null;owner=owner.Parent)if(owner.Start==item.Start)return true;
+            for(var owner=Block(n).List;owner!=null;owner=owner.Parent)if(owner.Start==item.Start)return true;
             return false;
         }
     }

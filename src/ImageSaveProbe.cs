@@ -257,6 +257,12 @@ internal static class ImageSaveProbe {
 
             SourceEditor editor=Source(window);
             editor.Select(editor.Document.TextLength,0);Pump();
+            string beforeFailure=editor.Document.Text;
+            using(var locked=new FileStream(extPic,FileMode.Open,FileAccess.Read,FileShare.None)){
+                Call(window,"InsertImageFilesAtCaret",new object[]{new string[]{extPic,extPic}});
+                Pump();
+            }
+            Check(name+" failed staging cancels batch",editor.Document.Text==beforeFailure,"unchanged",OneLine(editor.Document.Text));
             Call(window,"InsertImageFilesAtCaret",new object[]{new string[]{extPic}});Pump();
             string stagedPic=Path.Combine(tempDir,"source.png");
             string afterInsert=editor.Document.Text;
@@ -276,15 +282,20 @@ internal static class ImageSaveProbe {
             // Closed-window session/recovery draft protection + >7d stale cleanup.
             string draftPic=Path.Combine(tempDir,"draft-only.png");
             string orphanPic=Path.Combine(tempDir,"orphan.png");
+            string htmlPic=Path.Combine(tempDir,"a&b.png");
+            WriteImage(htmlPic);
             WriteImage(draftPic);
             WriteImage(orphanPic);
             DateTime stale=DateTime.UtcNow.AddDays(-10);
-            foreach(string p in new string[]{stagedPic,draftPic,orphanPic}){
+            foreach(string p in new string[]{stagedPic,draftPic,orphanPic,htmlPic}){
                 File.SetCreationTimeUtc(p,stale);
                 File.SetLastWriteTimeUtc(p,stale);
             }
             var draftRecord=new RecoveryRecord {Name="closed-session",OriginalPath="",PlainText=false,CodePage=65001,Newline="\n"};
-            RecoveryStore.WriteSync("session-closed-1-0-0",draftRecord,null,"![d]("+RefOf(draftPic)+")\n");
+            draftRecord.OriginalPath=Path.Combine(tempDir,"closed.md");
+            string html="<img src=\"a&amp;b.png\">";
+            Check(name+" relative HTML resolves",MainWindow.TempPicturesUsed(html,tempDir).Contains(htmlPic),"resolved",html);
+            bool written=RecoveryStore.WriteSync(RecoveryStore.NewDraftId(),draftRecord,null,"![d]("+RefOf(draftPic)+")\n"+html);
 
             var recycled=new System.Collections.Generic.List<string>();
             ImageTempCleanup.RecycleOverride=delegate(System.Collections.Generic.List<string> files){recycled.AddRange(files);};
@@ -294,9 +305,20 @@ internal static class ImageSaveProbe {
             bool sparedDraft=!recycled.Contains(draftPic);
             bool sweptOrphan=recycled.Contains(orphanPic);
             Check(name+" cleanup spares undo/draft images and sweeps unreferenced stale image",
-                sparedUndo&&sparedDraft&&sweptOrphan,
+                written&&sparedUndo&&sparedDraft&&sweptOrphan&&!recycled.Contains(htmlPic),
                 "sparedUndo=True sparedDraft=True sweptOrphan=True",
                 "sparedUndo="+sparedUndo+" sparedDraft="+sparedDraft+" sweptOrphan="+sweptOrphan+" count="+recycled.Count);
+            recycled.Clear();
+            draftRecord.Clean=true;
+            written=RecoveryStore.WriteSession(Guid.NewGuid().ToString("N").Substring(0,12),0,0,draftRecord,null,"");
+            ImageTempCleanup.RunProbeCleanup(window,tempDir);
+            Check(name+" offline clean session stops cleanup",written&&recycled.Count==0,"no recycling","count="+recycled.Count);
+            recycled.Clear();
+            RecoveryStore.TestRoot=Path.Combine(dir,"invalid");
+            Directory.CreateDirectory(RecoveryStore.Root);
+            File.WriteAllText(Path.Combine(RecoveryStore.Root,"invalid.draft"),"invalid");
+            ImageTempCleanup.RunProbeCleanup(window,tempDir);
+            Check(name+" invalid draft stops cleanup",recycled.Count==0,"no recycling","count="+recycled.Count);
         }catch(Exception ex){Check(name+" run",false,"no exception",ex.GetType().Name+": "+ex.Message);}
         finally{
             ImageTempCleanup.RecycleOverride=oldRecycle;

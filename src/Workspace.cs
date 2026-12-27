@@ -8,17 +8,45 @@ using System.Windows.Documents;
 using System.Windows.Threading;
 using ICSharpCode.AvalonEdit.Document;
 namespace MDNote {
+internal static partial class MarkdownLivePreview {
+    internal sealed partial class Session {
+        internal bool ParkForTabSwitch(){
+            if(disposed||Document.IsInUpdate||replaceBatchActive||Editor.OwnsActiveComposition||Editor.IsMouseCaptureWithin||compositionLive||frozen||scrolling||
+                tableDragAnchor>=0||wordDrag||pendingFootnoteId!=null||TocSeen||mermaid!=null||htmlTables!=null||codeCopyFlash>=0)return false;
+            if(tableWork!=null||referenceScan!=null||referenceSync!=null||footnotesScanning||refRunWork!=null||(referenceIdle!=null&&referenceIdle.IsEnabled)||
+                widthRedraw!=null||formatterRedraw!=null||layoutWork!=null||activeFlushWork!=null)return false;
+            foreach(var table in tables)if(table.HasImages)return false;
+            foreach(var visual in visible){
+                LineInfo info;
+                if(visual.IsDisposed||!lines.TryGetValue(visual.FirstDocumentLine,out info))continue;
+                foreach(var item in info.Replacements)if(item.Kind==ReplacementKind.Image)return false;
+            }
+            ClearPointerHover();CancelBlockWarmup();tableIdle.Stop();
+            if(caretGuardWork!=null){caretGuardWork.Abort();caretGuardWork=null;}
+            View.LayoutUpdated-=ViewLayoutUpdated;attachedSessions.Remove(this);
+            images.Dispose();images=new ImageCache(this);
+            HostPaste=null;HostCutCopy=null;HasArmedTypingStyle=null;
+            Options.ApplyArmedTypingStyle=null;Options.Notice=null;Options.Newline=null;Options.TocRequested=null;
+            return true;
+        }
+        internal void ResumeAfterTabSwitch(){
+            attachedSessions.Add(this);View.LayoutUpdated+=ViewLayoutUpdated;
+            ResumePendingTableRemeasures();
+        }
+    }
+}
 public partial class MainWindow {
     internal sealed class DocumentTab {internal DocumentHistory History=new DocumentHistory();internal string RecoveryId=RecoveryStore.NewDraftId(),RecoveryName,RecoveryOriginalPath;internal object RecoveryVersion,RecoveryCommittedVersion;internal bool Recovered;internal string Path="",Text="",Saved="",Fingerprint,FingerprintPath;internal SavedBaseline SavedBaseline;internal bool TextElided;internal bool? TextMode;internal bool Editing,Preview=false;internal Encoding Encoding=new UTF8Encoding(false,true);internal string Newline="\n";internal TabItem Item;internal SourceEditor Source;internal byte[] OriginalBytes;internal EventHandler SourceLayout;internal string ViewSignature;internal SearchHighlight SourceHighlight;internal OutlineState OutlineState;
         internal NavigationHistory NavHistory=new NavigationHistory();
-        internal bool Dirty,PositionPending,NeedsCaretReveal;internal string Caption;
+        internal MarkdownLivePreview.Session ParkedPreview;
+        internal bool Dirty,PositionPending,NeedsCaretReveal,CaptionDirty;internal string Caption;
         internal WeakReference ViewBaselineVersion;internal int ViewBaselineCaret;internal double ViewBaselineTop,ViewBaselineLeft;
         internal string CaptionTip;
         internal DiskStamp Stamp;
         internal int? ExplicitCodePage;
         internal string RestoredSessionFile;
         internal bool SavedTextMode;
-        internal bool PlainText {get{return TextMode??String.Equals(System.IO.Path.GetExtension(Path),".txt",StringComparison.OrdinalIgnoreCase);}}
+        internal bool PlainText {get{return IsPlainTextMode(TextMode,Path);}}
         }
     readonly TabControl documentTabs=new TabControl {Height=31,BorderThickness=new Thickness(0),Padding=new Thickness(0)};
     readonly List<DocumentTab> documents=new List<DocumentTab>();
@@ -44,7 +72,7 @@ public partial class MainWindow {
         foreach(Window candidate in app.Windows){
             var editor=candidate as MainWindow;
             if(editor==null||editor.fileOpenClosed||editor.placementClosed||editor.closeApproved)continue;
-            if(editor.documentDialogDepth==0){editor.StartFileOpenDrain();editor.ScheduleDiskCompare();}
+            if(editor.documentDialogDepth==0){editor.RefreshDiffAfterDialog();editor.StartFileOpenDrain();editor.ScheduleDiskCompare();}
         }
         app.Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background,new Action(delegate{
             DocumentActivation.FlushDeferredDispatch(app);
@@ -187,7 +215,8 @@ public partial class MainWindow {
             args.Handled=true;
         };
         SetupTabStripInput();
-        var option=openTabsOption=new MenuItem {Header="새 탭으로 보기",IsCheckable=true,IsChecked=openInTabs};option.Click+=delegate{SetOpenInTabs(option.IsChecked);};view.Items.Insert(0,option);view.Items.Insert(1,new Separator());documentTabs.Visibility=openInTabs?Visibility.Visible:Visibility.Collapsed;CreateTab();
+        var option=openTabsOption=new MenuItem {Header="새 탭으로 보기",IsCheckable=true,IsChecked=openInTabs};option.Click+=delegate{SetOpenInTabs(option.IsChecked);};view.Items.Insert(0,option);view.Items.Insert(1,new Separator());
+        activeDocument=AddBlankTab();textMode=activeDocument.TextMode;savedTextMode=activeDocument.SavedTextMode;editing=activeDocument.Editing;documentEncoding=activeDocument.Encoding;
     }
     void SetOpenInTabs(bool value){
         if(!value&&documents.Count>1&&!CanTransferTabs()){if(openTabsOption!=null)openTabsOption.IsChecked=openInTabs;return;}
@@ -201,9 +230,37 @@ public partial class MainWindow {
         openInTabs=value;if(openTabsOption!=null)openTabsOption.IsChecked=value;SyncTabStripVisibility();
     }
     void SyncTabStripVisibility(){documentTabs.Visibility=!readingImmersion&&(openInTabs||documents.Count>1)?Visibility.Visible:Visibility.Collapsed;}
-    bool CanRunTabAction(){
+    bool TabActionReady(){
         return Dispatcher.CheckAccess()&&!placementClosed&&!closeApproved&&!fileOpenClosed&&!sessionEnding&&!loading&&!pipelineBusy
-            &&!DocumentActionBlocked&&!fileOpenRunning&&!saveWaitingForIme;
+            &&!fileOpenRunning&&!saveWaitingForIme;
+    }
+    bool CanRunTabAction(){return TabActionReady()&&!DocumentActionBlocked;}
+    bool CanDeferTabSwitchForSave(){
+        return TabActionReady()&&!documentOperationBusy&&saveCommandPending&&SaveAlreadyPending&&documentDialogDepth<=1&&saveConfirmationDialog==null;
+    }
+    sealed class PostSaveTabSwitch {
+        internal DocumentTab Target;
+        internal int Intent,Series,Steps;
+    }
+    PostSaveTabSwitch pendingPostSaveTabSwitch;
+    void RunQueuedTabSwitch(DocumentTab target,int intent,int series,int steps){
+        if(intent!=tabSelectionIntent||EditorOwnsComposition())return;
+        if(target==null){
+            if(series!=cycleSeries||lastCycleIntent!=intent)return;
+        }else if(target==activeDocument||!documents.Contains(target))return;
+        if(CanRunTabAction()){
+            if(target==null)CycleTabNow(steps);else SelectTabForSwitch(target);
+        }else if(CanDeferTabSwitchForSave()){
+            var pending=pendingPostSaveTabSwitch;
+            if(target==null&&pending!=null&&pending.Target==null&&pending.Series==series)steps+=pending.Steps;
+            pendingPostSaveTabSwitch=new PostSaveTabSwitch{Target=target,Intent=intent,Series=series,Steps=steps};
+        }
+    }
+    void FinishPendingPostSaveTabSwitch(bool saveSucceeded){
+        var pending=pendingPostSaveTabSwitch;
+        pendingPostSaveTabSwitch=null;
+        if(pending==null||!saveSucceeded||diskCompareTab!=null||diskCompareQueued||pendingActivateTab!=null||fileOpenQueue.Count!=0||!CanRunTabAction())return;
+        RunQueuedTabSwitch(pending.Target,pending.Intent,pending.Series,pending.Steps);
     }
     internal bool CanTransferTabs(){return CanRunTabAction()&&!CompositionOwnsStore();}
     int tabSelectionIntent;
@@ -211,18 +268,14 @@ public partial class MainWindow {
         if(switchingTabs||!Object.ReferenceEquals(e.OriginalSource,documentTabs))return;
         var item=documentTabs.SelectedItem as TabItem;var state=item==null?null:item.Tag as DocumentTab;
         if(state==null||state==activeDocument)return;
-        int intent=++tabSelectionIntent;
-        bool composing=EditorOwnsComposition();
-        if(!composing&&CanRunTabAction()){pendingActivateTab=null;SwitchTab(state);return;}
+        bool ready=CanRunTabAction();
+        if(ready&&!MustQueueEditorAction()){tabSelectionIntent++;pendingActivateTab=null;SwitchTab(state);return;}
         switchingTabs=true;
         try{documentTabs.SelectedItem=activeDocument==null?null:activeDocument.Item;}finally{switchingTabs=false;}
-        if(composing&&CanRunTabAction()){
-            tabSwitchGeneration++;
-            pendingActivateTab=null;
-            RunAfterEditorComposition("switch tab",delegate{
-                if(intent==tabSelectionIntent&&CanRunTabAction()&&documents.Contains(state)&&!EditorOwnsComposition())SelectTabForSwitch(state);
-            });
-        }
+        if(!CanRunTabAction()&&!CanDeferTabSwitchForSave())return;
+        int intent=++tabSelectionIntent;
+        pendingActivateTab=null;
+        RunAfterEditorComposition("switch tab",delegate{RunQueuedTabSwitch(state,intent,0,0);});
     }
     internal bool CanMoveTabToNewWindow(DocumentTab state){return state!=null&&documents.Count>1&&documents.Contains(state)&&CanTransferTabs();}
     internal bool MoveTabToNewWindow(){return MoveTabToNewWindow(activeDocument);}
@@ -292,6 +345,7 @@ public partial class MainWindow {
         try{
             var item=state.Item;
             documents.Remove(state);
+            if(pendingPostSaveTabSwitch!=null&&pendingPostSaveTabSwitch.Target==state)pendingPostSaveTabSwitch=null;
             if(item!=null){
                 if(Object.ReferenceEquals(documentTabs.SelectedItem,item))documentTabs.SelectedItem=null;
                 documentTabs.Items.Remove(item);
@@ -383,47 +437,107 @@ public partial class MainWindow {
         activeDocument.Preview=preview.IsChecked==true;
     }
     void RefreshTabCaption(){foreach(var state in documents)RefreshTabCaption(state);}
-    void RefreshTabCaption(DocumentTab state){if(state==null)return;var header=state.Item.Header as StackPanel;if(header==null)return;bool active=Object.ReferenceEquals(state,activeDocument);bool dirty=active?HasUnsavedChanges:state.Dirty||IsMissingDiskStamp(state.Stamp);string target=active?path:state.Path;string name=target==""?(state.RecoveryName??T("새 문서")):target;string caption=(dirty?"• ":"")+(target==""?name:System.IO.Path.GetFileName(target));
+    void RefreshTabCaption(DocumentTab state){
+        if(state==null)return;
+        bool active=Object.ReferenceEquals(state,activeDocument);
+        SetTabCaption(state,active?HasUnsavedChanges:state.Dirty||IsMissingDiskStamp(state.Stamp),active?path:state.Path);
+    }
+    void SetTabCaption(DocumentTab state,bool dirty,string target){
+        if(state==null||state.Item==null)return;
+        string name=target==""?(state.RecoveryName??T("새 문서")):target;
+        if(state.Caption!=null&&state.CaptionDirty==dirty&&state.CaptionTip==name)return;
+        var header=state.Item.Header as StackPanel;if(header==null)return;
+        state.CaptionDirty=dirty;string caption=(dirty?"• ":"")+(target==""?name:System.IO.Path.GetFileName(target));
         if(!String.Equals(name,state.CaptionTip,StringComparison.Ordinal)){state.CaptionTip=name;state.Item.ToolTip=name;((TextBlock)header.Children[0]).ToolTip=name;}
         if(String.Equals(caption,state.Caption,StringComparison.Ordinal))return;state.Caption=caption;((TextBlock)header.Children[0]).Text=caption;}
+    DocumentTab AddBlankTab(){
+        var state=new DocumentTab {Editing=true,TextMode=newDocumentsText?(bool?)true:null,SavedTextMode=newDocumentsText};
+        CreateTabHeader(state);documents.Add(state);SyncTabStripVisibility();
+        bool previous=switchingTabs;switchingTabs=true;
+        try{documentTabs.Items.Add(state.Item);documentTabs.SelectedItem=state.Item;}finally{switchingTabs=previous;}
+        return state;
+    }
     void CreateTab(){
         CommitCompositionBeforeViewChange();
-        CaptureTab();bool initialPlain=newDocumentsText;var state=new DocumentTab {Editing=true,TextMode=initialPlain?(bool?)true:null,SavedTextMode=initialPlain};CreateTabHeader(state);documents.Add(state);SyncTabStripVisibility();switchingTabs=true;documentTabs.Items.Add(state.Item);switchingTabs=false;SelectTabForSwitch(state);
+        SwitchTab(AddBlankTab());
     }
     void CreateTabHeader(DocumentTab state){
         var item=new TabItem {Tag=state};state.Item=item;var header=new StackPanel {Orientation=Orientation.Horizontal};header.Children.Add(new TextBlock {Text=T("새 문서"),VerticalAlignment=VerticalAlignment.Center,MaxWidth=180,TextTrimming=TextTrimming.CharacterEllipsis});var close=new Button {Content="×",Padding=new Thickness(3,0,3,0),MinHeight=18,Margin=new Thickness(9,0,0,0),Focusable=false,ToolTip=T("탭 닫기 (Ctrl+W)")};close.Click+=TabCloseButtonClicked;header.Children.Add(close);item.Header=header;
     }
     void DropSearchCache(bool clearScope=true){if(clearScope)ClearSearchScope();SearchCacheReset();searchCacheSource=null;searchCacheVersion=null;searchCacheKey=new SearchProjectionKey();ClearProtectedActiveMatch();ClearRawLfCache();CancelParallelSearch();if(livePreview!=null)livePreview.ReleaseVisibleSearchCache();DisarmSearchSelectionCollapse();}
     void SwitchTab(DocumentTab state){SwitchTabCore(state,null);}
+    void ParkTabPreview(DocumentTab tab){
+        if(!LivePreviewAttached||!LongLinesAttached||tab.Dirty||tab.History.CanUndo||tab.History.CanRedo||!livePreview.ParkForTabSwitch())return;
+        livePreview.LinkActivated-=OpenLiveLink;livePreview.TocJump-=LiveTocJump;livePreview.Edited-=LivePreviewEdited;
+        source.TryApplyArmedTypingStyle=null;
+        tab.ParkedPreview=livePreview;livePreview=null;longLines=null;
+    }
+    void ResumeTabPreview(DocumentTab tab){
+        var session=tab.ParkedPreview;
+        if(session==null)return;
+        tab.ParkedPreview=null;
+        if(livePreview!=null)DetachLivePreview(false);
+        UpdateLongLines(false);
+        longLines=LongLineWindow.Find(source);
+        if(session.IsDisposed||session.Editor!=source||session.Document!=source.Document){session.Dispose();return;}
+        livePreview=session;
+        session.LinkActivated+=OpenLiveLink;session.TocJump+=LiveTocJump;session.Edited+=LivePreviewEdited;
+        HookLiveCodeMenu(source.TextArea);session.ResumeAfterTabSwitch();
+    }
     void SwitchTabCore(DocumentTab state,TextDocument transferred,bool focusSource=true){
         /* AvalonEdit cancels active IME composition when detaching the editor causes focus loss. */
         CommitCompositionBeforeViewChange();
         if(state==activeDocument)return;
+        pendingPostSaveTabSwitch=null;
         ViewHold.End(source);
         if(fileOpenCompositionSurfaceChanging!=null)fileOpenCompositionSurfaceChanging();
         CancelOutlineDrag();
         CancelLiveLinkSearch();
         CloseRibbonPopups();
         tabSwitchGeneration++;
-        FlushDocumentChanges();
-        CancelEditorRefresh();CaptureCurrentFilePosition();CaptureTab();DropSearchCache();activeDocument=state;loading=true;
+        if(activeDocument!=null){
+            FlushDocumentChanges();
+            CancelEditorRefresh();CaptureCurrentFilePosition();CaptureTab();DropSearchCache();
+            SetTabCaption(activeDocument,activeDocument.Dirty||IsMissingDiskStamp(activeDocument.Stamp),activeDocument.Path);
+            if(activeDocument.SourceLayout!=null)source.LayoutUpdated-=activeDocument.SourceLayout;
+            ParkTabPreview(activeDocument);
+        }
+        activeDocument=state;loading=true;
         /* AvalonEdit's Text setter resets the caret and selection even when reassigning the same text. */
-        bool reused=surfacesReady&&(state.Source!=null||transferred!=null);sourceHighlight=state.SourceHighlight;bool cached=state.Source!=null&&state.ViewSignature==ViewSignature;
-        if(surfacesReady){area.Children.Clear();if(state.Source!=null){source=state.Source;area.Children.Add(source);}else{source=new SourceEditor();SetupSurfaces();SetupTableKeys(source);}releasedSource=null;}
+        bool reused=state.Source!=null||transferred!=null;sourceHighlight=state.SourceHighlight;bool cached=state.Source!=null&&state.ViewSignature==ViewSignature;
+        if(source!=null)area.Children.Remove(source);
+        if(transitionMask!=null)area.Children.Remove(transitionMask);
+        if(fileOpenOverlay!=null&&!documentOperationBusy)area.Children.Remove(fileOpenOverlay);
+        if(state.Source!=null){
+            source=state.Source;area.Children.Insert(0,source);
+            if(state.SourceLayout!=null)source.LayoutUpdated+=state.SourceLayout;
+        }else{source=new SourceEditor();SetupSurfaces();SetupTableKeys(source);}
+        releasedSource=null;
         if(fileOpenOverlay!=null&&documentOperationBusy&&!area.Children.Contains(fileOpenOverlay))area.Children.Add(fileOpenOverlay);
         recoveredDocument=state.Recovered;documentFingerprint=state.Fingerprint;documentFingerprintPath=state.FingerprintPath;documentStamp=state.Stamp;documentEncoding=state.Encoding;explicitCodePage=state.ExplicitCodePage;documentNewline=state.Newline;documentOriginalBytes=state.OriginalBytes;path=state.Path;textMode=state.TextMode;savedTextMode=state.SavedTextMode;savedBaseline=state.SavedBaseline;saved=state.Saved;
         if(state.TextElided&&reused){documentText="";bufferTextElided=true;sourceMirrorOutdated=false;sourceSnapshotDirty=state.Dirty&&!state.Recovered;}
-        else if(state.TextElided&&state.Source!=null&&state.Source.Document!=null){text=state.Source.Document.Text;bufferTextElided=false;}
-        else if(reused){documentText=state.Text??"";sourceSnapshotDirty=false;sourceMirrorOutdated=false;bufferTextElided=false;}
-        else{text=state.Text;bufferTextElided=false;}
+        else{documentText=state.Text??"";sourceSnapshotDirty=false;sourceMirrorOutdated=!reused&&documentText.Length!=0;bufferTextElided=false;}
         editing=state.Editing;preview.IsChecked=state.Preview;
         if(transferred!=null){source.Document=transferred;state.History.RebindSurface(source);}
+        ResumeTabPreview(state);
         loading=false;
-        Theme();if(!cached)RenderSurface(!reused);else{ApplyWrap();UpdateTitle();}ribbonHost.Visibility=editing?Visibility.Visible:Visibility.Collapsed;editButton.Tag=editing?"Active":null;UpdateEditCaption();LayoutMode();UpdateTools();RefreshOutline();
+        Ui.ReapplyIconTheme(dark,this);
+        if(state.Source!=null){
+            ApplySourcePalette();
+            var focus=FocusSurface.Of(source);if(focus!=null)focus.RefreshTheme();
+        }
+        if(cached)ApplyWrap();else PrepareSource(false,fontSize);
+        SyncEditCaption();LayoutMode();UpdateTitle();RefreshSurfaceTools(!cached);
         SyncSearchInvalidation();
-        if(state.Item!=null){
-            state.Item.BringIntoView();
-            if(state.Item.ActualWidth<=0){var pending=state;System.Windows.Threading.Dispatcher.CurrentDispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Loaded,new Action(delegate{if(Object.ReferenceEquals(pending,activeDocument)&&pending.Item!=null)pending.Item.BringIntoView();}));}
+        if(state.Item!=null&&!tabRevealQueued){
+            if(state.Item.ActualWidth>0)state.Item.BringIntoView();
+            else{
+                tabRevealQueued=true;
+                Dispatcher.BeginInvoke(DispatcherPriority.Loaded,new Action(delegate{
+                    tabRevealQueued=false;
+                    if(!fileOpenClosed&&activeDocument!=null&&activeDocument.Item!=null)activeDocument.Item.BringIntoView();
+                }));
+            }
         }
         focusSourceOnActivation=!focusSource;if(focusSource)FocusActiveSource();
         ScheduleExternalCheck();
@@ -432,7 +546,7 @@ public partial class MainWindow {
         SyncNavigationCaret();
         if(activeDocument!=null&&activeDocument.NeedsCaretReveal){HoldRestoredCaretRow();MarkFilePositionBaseline(activeDocument);}
     }
-    bool focusSourceOnActivation;
+    bool focusSourceOnActivation,tabRevealQueued;
     /* WPF restores focus to the editor that the tab switch detached, so the first key would reach nothing. */
     void RestoreSourceFocus(){
         if(!focusSourceOnActivation)return;
@@ -453,12 +567,32 @@ public partial class MainWindow {
         for(int i=0;i<count;i++){var found=ScrollViewerIn(System.Windows.Media.VisualTreeHelper.GetChild(root,i));if(found!=null)return found;}
         return null;
     }
-    void CycleTab(int direction){if(!CanRunTabAction()||documents.Count<2)return;int index=documents.IndexOf(activeDocument);index=(index+direction+documents.Count)%documents.Count;SelectTabForSwitch(documents[index]);}
+    int lastCycleIntent,cycleSeries;
+    void CycleTab(int direction){RequestTabCycle(direction,HasQueuedEditorActions());}
+    void RequestTabCycle(int direction,bool defer){
+        if(!CanRunTabAction()||documents.Count<2||!documents.Contains(activeDocument))return;
+        if(lastCycleIntent!=tabSelectionIntent)cycleSeries++;
+        lastCycleIntent=++tabSelectionIntent;
+        pendingActivateTab=null;
+        if(!defer){CycleTabNow(direction);return;}
+        int series=cycleSeries;
+        source.RunAfterComposition(delegate{
+            RunQueuedTabSwitch(null,lastCycleIntent,series,direction);
+        });
+    }
+    void CycleTabNow(int direction){
+        int index=documents.IndexOf(activeDocument);
+        if(index<0||documents.Count<2)return;
+        int count=documents.Count;
+        var target=documents[((index+direction)%count+count)%count];
+        if(target!=activeDocument)SelectTabForSwitch(target);
+    }
     static void ReleaseHighlight(SearchHighlight highlight){if(highlight==null)return;var layer=System.Windows.Documents.AdornerLayer.GetAdornerLayer(highlight.AdornedElement);if(layer!=null){var adorners=layer.GetAdorners(highlight.AdornedElement);if(adorners!=null&&Array.IndexOf(adorners,highlight)>=0)layer.Remove(highlight);}highlight.Clear();}
     bool releasingSurface;
     SourceEditor releasedSource;
     void ReleaseTabSurfaces(DocumentTab state,bool transferring=false){
         ClearTabMenuReferences(state);
+        if(state!=null&&state.ParkedPreview!=null){state.ParkedPreview.Dispose();state.ParkedPreview=null;}
         bool isActive=state==null||Object.ReferenceEquals(state,activeDocument);
         var oldSource=state==null?source:(state.Source??(isActive?source:null));
         var oldDocument=oldSource==null?null:oldSource.Document;
@@ -651,6 +785,7 @@ public partial class MainWindow {
             if(insertAnchor!=null&&insertAnchor.IsDeleted)return;
             try{
                 string[] staged=ImageFilesForInsert(files);
+                if(staged==null)return;
                 var references=new List<string>();
                 var alts=new List<string>();
                 foreach(string file in staged){references.Add(ImageLinkReference(file));alts.Add(System.IO.Path.GetFileNameWithoutExtension(file));}
@@ -662,14 +797,9 @@ public partial class MainWindow {
         };
         try{
             if(!editing){
-                bool toggleDeferred=EditorOwnsComposition();
+                bool toggleDeferred=MustQueueEditorAction();
                 Toggle();
-                if(!editing){
-                    if(!toggleDeferred){ShowImageTxtNotice();return;}
-                    if(owner.OwnsActiveComposition)RunAfterEditorComposition("image drop",insert);
-                    else Dispatcher.BeginInvoke(DispatcherPriority.Input,insert);
-                    return;
-                }
+                if(!editing&&!toggleDeferred){ShowImageTxtNotice();return;}
             }
             if(DocumentActionBlocked){ShowImageBusyNotice();return;}
             RunAfterEditorComposition("image drop",insert);
@@ -693,6 +823,13 @@ public partial class MainWindow {
         if(observer!=null){try{observer(message);}catch(Exception){}return;}
 #endif
         try{ShowDocumentNotice(message,"MDNote");}catch(Exception){}
+    }
+    void OpenDefaultAppsSettings(){
+        if(DocumentActionBlocked||Program.IsSelfTest)return;
+        try{System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("ms-settings:defaultapps?registeredAppMachine=MDNote") {UseShellExecute=true});return;}
+        catch(Exception){}
+        try{System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("ms-settings:defaultapps") {UseShellExecute=true});}
+        catch(Exception ex){ShowDocumentNotice(T("Windows 기본 앱 설정을 열지 못했습니다.")+"\n"+ex.Message,"MDNote");}
     }
     void ShowAbout(){if(DocumentActionBlocked)return;var dialog=new Window {Owner=this,Title=T("MDNote 정보"),Width=430,SizeToContent=SizeToContent.Height,ResizeMode=ResizeMode.NoResize,WindowStartupLocation=WindowStartupLocation.CenterOwner,ShowInTaskbar=false,Background=(System.Windows.Media.Brush)Resources["Paper"],Foreground=(System.Windows.Media.Brush)Resources["Ink"],FontFamily=FontFamily,FontSize=13};dialog.Resources.MergedDictionaries.Add(Resources);var panel=new StackPanel {Margin=new Thickness(24)};dialog.Content=panel;panel.Children.Add(new TextBlock {Text="MDNote",FontSize=24,FontWeight=FontWeights.SemiBold});panel.Children.Add(new TextBlock {Text=((System.Reflection.AssemblyInformationalVersionAttribute)Attribute.GetCustomAttribute(typeof(MainWindow).Assembly,typeof(System.Reflection.AssemblyInformationalVersionAttribute))).InformationalVersion,Margin=new Thickness(0,3,0,12)});panel.Children.Add(new TextBlock {Text=T("가벼운 Markdown / TXT 편집기"),Margin=new Thickness(0,0,0,18)});panel.Children.Add(new TextBlock {Text="Copyright (c) 2026 Lahai-Roi(shs7034)\nGNU General Public License v3.0",Margin=new Thickness(0,0,0,6)});var repoLink=new System.Windows.Documents.Hyperlink(new System.Windows.Documents.Run("github.com/Lahai-Roi/MDNote")) {Foreground=(System.Windows.Media.Brush)Resources["Accent"]};repoLink.Click+=delegate{try{System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("https://github.com/Lahai-Roi/MDNote") {UseShellExecute=true});}catch(Exception){}};var repoText=new TextBlock {Margin=new Thickness(0,0,0,18)};repoText.Inlines.Add(repoLink);panel.Children.Add(repoText);var buttons=new WrapPanel {HorizontalAlignment=HorizontalAlignment.Right};panel.Children.Add(buttons);var license=new Button {Content=T("라이선스 보기")};license.Click+=delegate{ShowLicense(dialog);};buttons.Children.Add(license);var usage=new Button {Content=T("MDNote 사용법")};usage.Click+=delegate{dialog.Close();OpenAppUsage();};buttons.Children.Add(usage);var okay=new Button {Content=T("확인"),IsDefault=true,IsCancel=true,MinWidth=64,Margin=new Thickness(16,0,2,0)};okay.Click+=delegate{dialog.Close();};buttons.Children.Add(okay);dialog.Loaded+=delegate{foreach(var child in buttons.Children){var button=child as Button;if(button==null)continue;button.ApplyTemplate();var label=button.Template==null?null:button.Template.FindName("ButtonContent",button) as UIElement;if(label!=null)label.RenderTransform=System.Windows.Media.Transform.Identity;}};RunModalDialog(delegate{dialog.ShowDialog();});}
     void ShowLicense(Window owner){string file=System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"LICENSE");if(!File.Exists(file))return;string licenseText;try{licenseText=File.ReadAllText(file);}catch(IOException){return;}catch(UnauthorizedAccessException){return;}var dialog=new Window {Owner=owner,Title="GNU GPL v3 — MDNote",Width=700,Height=520,WindowStartupLocation=WindowStartupLocation.CenterOwner,FontFamily=FontFamily};dialog.Resources.MergedDictionaries.Add(Resources);dialog.SetResourceReference(BackgroundProperty,"Paper");dialog.SetResourceReference(ForegroundProperty,"Ink");dialog.PreviewKeyDown+=delegate(object sender,System.Windows.Input.KeyEventArgs e){if(e.Key==System.Windows.Input.Key.Escape){dialog.Close();e.Handled=true;}};var box=new TextBox {Style=null,Text=licenseText,IsReadOnly=true,TextWrapping=TextWrapping.Wrap,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,Padding=new Thickness(20),BorderThickness=new Thickness(0)};box.SetResourceReference(Control.BackgroundProperty,"Paper");box.SetResourceReference(Control.ForegroundProperty,"Ink");dialog.Content=box;RunModalDialog(delegate{dialog.ShowDialog();});}
@@ -738,7 +875,7 @@ public partial class MainWindow {
     void ApplySynchronousOpen(string full,OpenedFile loaded,int? codePage){
         ApplyLoadedFile(full,loaded.Text,loaded.Encoding,loaded.Fingerprint,loaded.Bytes,loaded.Buffer,loaded.Newline,codePage,loaded.Stamp);
         MarkFilePositionBaseline(activeDocument);
-        RememberRecent(full);CaptureTab();RefreshTabCaption();RefreshOutline();
+        RememberRecent(full);CaptureTab();RefreshTabCaption();
     }
 }
 }

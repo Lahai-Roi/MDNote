@@ -11,6 +11,7 @@ sealed class DiskStamp {
     internal string FullPath,Fingerprint;internal bool Exists,Unavailable;internal DateTime Utc;internal long Length;
     internal DiskFile.Target Target;
     internal DiskStamp FailedReload,Declined;
+    internal long ChangeTime;
     internal string LastContent;
     internal static DiskStamp Read(string full,string fingerprint){return DiskFile.ReadStamp(full,fingerprint);}
     internal static DiskStamp FromFingerprint(string full,string fingerprint){
@@ -81,10 +82,36 @@ public partial class MainWindow {
     bool ExternalAnswerCurrent(DiskStamp stamp,DocumentTab tab,ICSharpCode.AvalonEdit.Document.TextDocument document){
         return !placementClosed&&Object.ReferenceEquals(stamp,documentStamp)&&Object.ReferenceEquals(tab,activeDocument)&&Object.ReferenceEquals(document,source==null?null:source.Document);
     }
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    struct WatchFileInfo {
+        internal long Created,Accessed,Written,Changed;
+        internal uint Attributes;
+    }
+    [System.Runtime.InteropServices.DllImport("kernel32.dll",ExactSpelling=true)]
+    static extern bool GetFileInformationByHandleEx(Microsoft.Win32.SafeHandles.SafeFileHandle handle,int infoClass,out WatchFileInfo info,uint size);
+    static long ObservedChangeTime(FileStream stream){
+        WatchFileInfo info;
+        return GetFileInformationByHandleEx(stream.SafeFileHandle,0,out info,(uint)System.Runtime.InteropServices.Marshal.SizeOf(typeof(WatchFileInfo)))?info.Changed:0;
+    }
+    static string ReuseObservedVersion(DiskStamp asked,DiskStamp now){
+        if(asked==null||now.ChangeTime==0||asked.ChangeTime!=now.ChangeTime||now.Target==null||
+            !now.Target.SameIdentity(asked.Target)||!SameObservation(asked,now))return null;
+        return asked.Fingerprint;
+    }
+    static string ReadObservedVersion(DiskStamp stamp,DiskStamp now){
+        using(var stream=new FileStream(stamp.FullPath,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete)){
+            if(now.SameFile(DiskFile.StampFromHandle(stamp.FullPath,stream.SafeFileHandle,null)))now.ChangeTime=ObservedChangeTime(stream);
+            string known=ReuseObservedVersion(stamp.Declined,now)??ReuseObservedVersion(stamp.FailedReload,now);
+            if(known!=null)return known;
+            string disk=FileVersion.Read(stream);
+            if(now.ChangeTime!=0&&now.ChangeTime!=ObservedChangeTime(stream))now.ChangeTime=0;
+            return disk;
+        }
+    }
     static DiskStamp ObserveExternalChange(DiskStamp stamp){
         var now=DiskStamp.Read(stamp.FullPath,null);
         if(now.Exists&&!now.SameFile(stamp)){
-            try{now.Fingerprint=FileVersion.Read(stamp.FullPath);}catch(IOException){}catch(UnauthorizedAccessException){}
+            try{now.Fingerprint=ReadObservedVersion(stamp,now);}catch(IOException){}catch(UnauthorizedAccessException){}
         }
         return now;
     }
@@ -129,9 +156,13 @@ public partial class MainWindow {
         RecordDeclinedExternalChange(stamp,now,disk);
         if(answer==ExternalChangeAnswer.Compare)RequestDiskCompare(expectedTab);
     }
+    static bool SameObservation(DiskStamp asked,DiskStamp now){
+        return asked!=null&&DiskFile.Target.Matches(asked.FullPath,asked.Target,now.FullPath,now.Target)&&now.SameFile(asked);
+    }
     static bool WasAskedAbout(DiskStamp asked,DiskStamp now,string disk){
-        return asked!=null&&DiskFile.Target.Matches(asked.FullPath,asked.Target,now.FullPath,now.Target)&&now.SameFile(asked)
-            &&(asked.Fingerprint==null||String.Equals(asked.Fingerprint,disk,StringComparison.Ordinal));
+        if(!SameObservation(asked,now)||asked.Fingerprint!=null&&!String.Equals(asked.Fingerprint,disk,StringComparison.Ordinal))return false;
+        asked.ChangeTime=now.ChangeTime;
+        return true;
     }
     void RecordDeclinedExternalChange(DiskStamp stamp,DiskStamp now,string observedFingerprint){
         now.Fingerprint=observedFingerprint;
@@ -160,12 +191,19 @@ public partial class MainWindow {
             if(!current()){if(stamp!=null)stamp.FailedReload=null;return false;}
         }
         if(loaded.Error!=null)throw loaded.Error;
+        if(EditorOwnsComposition()||(editor!=null&&editor.ImeBusy)){
+            if(stamp!=null){stamp.FailedReload=null;ExternalCheckAfterComposition();return false;}
+            if(!await WaitForFileOpenCompositionAsync(cancellation)||!current()||EditorOwnsComposition()||(editor!=null&&editor.ImeBusy))return false;
+        }
+        if(!current()){if(stamp!=null)stamp.FailedReload=null;return false;}
         int line=1,column=0;double top=0;bool sourceView=editing&&preview.IsChecked==true;
         if(original!=null){
             int caret=Math.Max(0,Math.Min(editor.CaretIndex,original.TextLength));
             var row=original.GetLineByOffset(caret);line=row.LineNumber;column=caret-row.Offset;top=editor.VerticalOffset;
         }
+        bool? prevMode=textMode;bool prevPlain=PlainText;
         ApplyLoadedFile(full,loaded.Text,loaded.Encoding,loaded.Fingerprint,loaded.Bytes,loaded.Buffer,loaded.Newline,codePage,loaded.Stamp,editing,sourceView);
+        if(prevMode.HasValue&&prevPlain!=PlainText){textMode=prevPlain;savedTextMode=prevPlain;SetModeCore(editing,sourceView,false);}
         ForgetRecovery(activeDocument);
         if(source!=null&&source.Document!=null){
             var document=source.Document;int target=Math.Max(1,Math.Min(line,document.LineCount));

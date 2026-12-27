@@ -71,8 +71,10 @@ bool ObserveLocalDeletionForClose(DocumentTab state,string file){
     return true;
 }
 bool RecoveryNeedsDraft(DocumentTab state,SaveConversionSnapshot held){
+    var stamp=state==activeDocument?documentStamp:state.Stamp;
+    if(stamp!=null&&stamp.Declined!=null)return true;
     if(held==null)return TabHasUnsavedChanges(state);
-    return held.Dirty||IsMissingDiskStamp(state==activeDocument?documentStamp:state.Stamp);
+    return held.Dirty||IsMissingDiskStamp(stamp);
 }
 bool TryGetRecoveryBody(DocumentTab state,SaveConversionSnapshot held,SourceEditor editor,out ITextSource snapshot,out string body){
     snapshot=null;body=null;
@@ -116,7 +118,6 @@ SessionCloseCapture WriteSessionForClose(){
             string body="";
             if((dirty||fallback)&&!TryGetRecoveryBody(state,held,editor,out snapshot,out body)){RecoveryStore.DropOwnGroup(nextGroup);return null;}
             if(fallback)record.RecoveryOriginalPath=record.OriginalPath;
-            record.Caret=held!=null?held.Caret:editor==null?0:editor.CaretIndex;
             record.Fingerprint=(active?documentFingerprint:state.Fingerprint)??"";
             record.Clean=!dirty;record.Active=active;
             bool written=RecoveryStore.WriteSession(nextGroup,sessionOrder,i,record,snapshot,body);
@@ -155,7 +156,7 @@ async Task RestoreSession(){
     if(sessionRestoreAttempted)return;
     sessionRestoreAttempted=true;
     if(fileOpenClosed)return;
-    if(!continueSession){PurgeDisabledSessionRecords();OpenLaunchFiles(false);return;}
+    if(!continueSession){if(!preferencesLoadFailed)PurgeDisabledSessionRecords();OpenLaunchFiles(false);return;}
     int revision=sessionPreferenceRevision;
     var records=await Task.Run(delegate{
         var list=RecoveryStore.ReadSessions();
@@ -321,7 +322,7 @@ bool RestoreSessionGroup(List<RecoveryRecord> group){
                     if(record.Clean){
                         string body=record.LoadedText;byte[] bytes=record.LoadBytes;
                         string newline=NewlineConverter.RestoreChoice(body,record.LoadNewline??DetectNewline(body),record.Newline,record.LoadFingerprint,record.Fingerprint);
-                        string buffer=record.LoadAlreadyNormalized?body:NormalizeLineEndings(body,newline);
+                        string buffer=record.LoadAlreadyNormalized?body:NormalizeBufferNewlines(body,newline,System.Threading.CancellationToken.None);
                         if(buffer==body)bytes=null;
                         if(tabs.Count!=0||!CanReuseSessionStarter())CreateTab();
                         ApplyLoadedFile(full,body,record.LoadEncoding,record.LoadFingerprint,bytes,buffer,newline,tabCodePage,record.LoadStamp);
@@ -348,7 +349,10 @@ bool RestoreSessionGroup(List<RecoveryRecord> group){
             if(record.Active)activeTab=activeDocument;
             restored=true;
         }catch(Exception){}
-        if(restored){if(record.Clean)DiscardSession(record);else if(tabs.Count>0)tabs[tabs.Count-1].RestoredSessionFile=record.File;}
+        if(restored){
+            record.LoadedText=null;record.LoadBytes=null;
+            if(record.Clean)DiscardSession(record);else if(tabs.Count>0)tabs[tabs.Count-1].RestoredSessionFile=record.File;
+        }
     }
     if(tabs.Count>0){
         DocumentTab target=previous!=null&&documents.Contains(previous)?previous:activeTab??tabs[0];
@@ -397,7 +401,7 @@ bool TryCloseWithSession(){
     return true;
 }
 void DropCancelledSessionGroupIfDurable(){if(cancelledSessionGroup==null||!AllDirtyDraftsDurable())return;try{RecoveryStore.DropOwnGroup(cancelledSessionGroup);}catch(Exception){}cancelledSessionGroup=null;}
-void CaptureRecoveryDrafts(){if(!RecoveryStore.Enabled||fileOpenClosed||imeComposing)return;FlushDocumentChanges();foreach(var state in documents)CaptureRecoveryDraft(state,false);DropCancelledSessionGroupIfDurable();}
+void CaptureRecoveryDrafts(){if(!RecoveryStore.Enabled||fileOpenClosed)return;FlushDocumentChanges();foreach(var state in documents)CaptureRecoveryDraft(state,false);DropCancelledSessionGroupIfDurable();}
 sealed class RecoveryDraftVersion {
     internal readonly object TextVersion;
     internal readonly string Newline,Name,OriginalPath,RecoveryOriginalPath;
@@ -425,9 +429,10 @@ RecoveryRecord BuildRecoveryRecord(DocumentTab state,SaveConversionSnapshot held
     Encoding encoding=active?documentEncoding:state.Encoding;
     int? explicitCp=active?explicitCodePage:state.ExplicitCodePage;
     string newline=RecoveryDraftNewline(state,held);
+    SourceEditor editor=active?source:state.Source;
     return new RecoveryRecord {Name=file==""?(state.RecoveryName??(plain?T("문서.txt"):T("문서.md"))):Path.GetFileName(file),
         OriginalPath=file,RecoveryOriginalPath=file==""?state.RecoveryOriginalPath:"",PlainText=plain,CodePage=encoding.CodePage,Bom=encoding.GetPreamble().Length>0,
-        Newline=newline,ExplicitCodePage=explicitCp??0};
+        Newline=newline,ExplicitCodePage=explicitCp??0,Caret=Math.Max(0,held!=null?held.Caret:editor==null?0:editor.CaretIndex)};
 }
 bool AllDirtyDraftsDurable(){
     if(RecoveryStore.LastError!=null)return false;
@@ -566,6 +571,7 @@ void ApplyRestoredDraft(RecoveryRecord record,string body,string full,string ori
     recoveredDocument=true;
     string restoredText=NormalizeLineEndings(body,documentNewline);
     SetText(restoredText);StoreSavedBaseline(restoredText,false);
+    foreach(string file in TempPicturesUsed(restoredText,DocumentBaseFolder()))RecordStagedImageForUndo(activeDocument,file);
     SetModeCore(true,false,false);
     if(!String.IsNullOrEmpty(origin))RefreshLiveDocumentPath();
 }

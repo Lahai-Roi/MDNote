@@ -57,14 +57,12 @@ public partial class MainWindow {
         int offset;
         if(!editor.BodyOffsetAt(local,out offset))return false;
         bodyMenuPressAt=offset;
-        if(editor.OwnsActiveComposition){
+        if(MustQueueEditorAction()){
             var pressDocument=editor.Document;
             int pressCaret=Math.Max(0,Math.Min(editor.CaretIndex,pressDocument.TextLength));
             bodyMenuPressDocument=pressDocument;
             bodyMenuPressAnchor=pressDocument.CreateAnchor(Math.Max(0,Math.Min(offset,pressDocument.TextLength)));
             bodyMenuPressAnchor.MovementType=offset<pressCaret?AnchorMovementType.BeforeInsertion:AnchorMovementType.AfterInsertion;
-        }
-        if(EditorOwnsComposition()){
             bool keep=BodySelectionContains(local);
             bodyMenuPressDrawn=!keep&&BodyDrawnBlockAt(local);
             DeferBodyPress(editor,offset,keep,bodyMenuPressDrawn);
@@ -114,7 +112,7 @@ public partial class MainWindow {
             if(!Object.ReferenceEquals(source,editor)||!Object.ReferenceEquals(editor.Document,document)||anchor.IsDeleted||editor.Visibility!=Visibility.Visible)return;
             if(drawn){if(editor.SelectionLength>0)editor.Select(editor.CaretIndex,0);return;}
             editor.Select(Math.Max(0,Math.Min(anchor.Offset,document.TextLength)),0);
-        },captureCommitTarget:false);
+        },captureCommitTarget:false,onDropped:cleanup);
     }
     // AvalonEdit can map whitespace outside the painted selection to a selected offset; hit-test the painted rectangles.
     bool BodySelectionContains(Point local){
@@ -216,7 +214,7 @@ public partial class MainWindow {
         bodySepCompare=BodySeparator();
         bodyCompare=BodyItem("클립보드와 문서비교","",CompareWithClipboardFromMenu);
         bodySepLink=BodySeparator();
-        bodyLink=BodyItem("링크","format.link",delegate{RunAfterCompositionOrNow(InsertLink);});
+        bodyLink=BodyItem("링크","format.link",InsertLink);
         bodySepLines=BodySeparator();
         bodySortUp=BodyItem("줄 오름차순 정렬","edit.sortLinesAscending",delegate{SortSelectedLines(false);});
         bodySortDown=BodyItem("줄 내림차순 정렬","edit.sortLinesDescending",delegate{SortSelectedLines(true);});
@@ -295,7 +293,7 @@ public partial class MainWindow {
         var anchor=bodyTableAnchor;
         bodyTableDocument=null;bodyTableAnchor=null;
         if(owner==null||document==null||anchor==null||!Object.ReferenceEquals(owner.Document,document)||!LiveFormat||MultiRowRectangle())return;
-        try{owner.RunAfterComposition(delegate{
+        try{RunAfterEditorComposition("table move",delegate{
             if(!LiveFormat||!Object.ReferenceEquals(owner,source)||!Object.ReferenceEquals(document,source.Document)||anchor.IsDeleted||MultiRowRectangle())return;
             int target=Math.Max(0,Math.Min(anchor.Offset,document.TextLength));
             if(!LiveTableAt(target)||DocumentActionBlocked||!LiveTableCommandReady(target))return;
@@ -332,14 +330,15 @@ public partial class MainWindow {
     void CopyBodyCode(){
         var document=source==null?null:source.Document;
         var startAnchor=bodyCodeStart;var endAnchor=bodyCodeEnd;
-        if(document==null||!Object.ReferenceEquals(document,bodyCodeDocument)||startAnchor==null||endAnchor==null||startAnchor.IsDeleted||endAnchor.IsDeleted)return;
-        int from=startAnchor.Offset,to=endAnchor.Offset;
-        if(from<0||to<=from||to>document.TextLength)return;
-        if(livePreview!=null&&!livePreview.ResolveEditThrough(to,MarkdownLivePreview.CommandBlockScanLimit))return;
-        string text=MarkdownLivePreview.FenceBodyText(document,from,to);
+        if(document==null||!Object.ReferenceEquals(document,bodyCodeDocument)||startAnchor==null||endAnchor==null)return;
         bodyCodeDocument=null;bodyCodeStart=bodyCodeEnd=null;
-        if(text==null)return;
-        CopyLiveCode(text);
+        RunAfterEditorComposition("copy code",delegate{
+            if(startAnchor.IsDeleted||endAnchor.IsDeleted)return;
+            int from=startAnchor.Offset,to=endAnchor.Offset;
+            if(from<0||to<=from||to>document.TextLength)return;
+            if(livePreview!=null&&!livePreview.ResolveEditThrough(to,MarkdownLivePreview.CommandBlockScanLimit))return;
+            CopyLiveCode(MarkdownLivePreview.FenceBodyText(document,from,to));
+        });
     }
     void CopyLiveCode(string text){
         if(String.IsNullOrEmpty(text))return;

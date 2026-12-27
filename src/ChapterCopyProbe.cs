@@ -34,7 +34,7 @@ public partial class MainWindow {
     internal bool ChapterProbeRecoverable{get{return activeDocument.RecoveryId.Length!=0&&activeDocument.Dirty;}}
     internal void ChapterProbeGuard(string kind,bool on){
         if(kind=="busy")documentOperationBusy=on;
-        else if(kind=="composing")imeComposing=on;
+        else if(kind=="composing"){if(on)source.SimulateImeComposition();else source.ResetCompositionSimulation();}
         else if(kind=="immersion")readingImmersion=on;
         else documentDialogDepth+=on?1:-1;
     }

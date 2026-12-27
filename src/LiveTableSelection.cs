@@ -113,49 +113,55 @@ internal sealed class LiveTableSelectionLayer : FrameworkElement {
         if (view.Document == null || !view.VisualLinesValid) return groups;
         ReadOnlyCollection<VisualLine> lines = view.VisualLines;
         bool virtualSpace = selection.EnableVirtualSpace;
-        var plain = new List<Rect>();
+        List<Rect> plain = null;
         foreach (SelectionSegment segment in selection.Segments) {
             if (segment == null) continue;
-            CollectSegment(view, lines, segment, virtualSpace, plain, groups);
+            CollectSegment(view, lines, segment, virtualSpace, ref plain, groups);
         }
         return groups;
     }
 
-    static void CollectSegment(TextView view, ReadOnlyCollection<VisualLine> lines, SelectionSegment segment, bool virtualSpace, List<Rect> plain, List<List<Rect>> groups) {
+    static void CollectSegment(TextView view, ReadOnlyCollection<VisualLine> lines, SelectionSegment segment, bool virtualSpace, ref List<Rect> plain, List<List<Rect>> groups) {
         int documentLength = view.Document.TextLength;
         int segmentStart = Math.Max(0, Math.Min(documentLength, segment.StartOffset));
         int segmentEnd = Math.Max(0, Math.Min(documentLength, segment.EndOffset));
         if (segmentEnd < segmentStart) return;
-        var touched = new List<VisualLine>();
-        for (int i = 0; i < lines.Count; i++) {
-            VisualLine line = lines[i];
-            int lineStart = line.FirstDocumentLine.Offset;
-            int lineEnd = line.LastDocumentLine.Offset + line.LastDocumentLine.Length;
-            if (lineStart > segmentEnd) break;
-            if (lineEnd < segmentStart) continue;
-            touched.Add(line);
+        int first = 0, end = lines.Count;
+        while (first < end) {
+            int mid = first + (end - first) / 2;
+            if (lines[mid].LastDocumentLine.EndOffset < segmentStart) first = mid + 1;
+            else end = mid;
         }
-        if (touched.Count == 0) return;
-        foreach (Rect rect in BackgroundGeometryBuilder.GetRectsForSegment(view, segment, virtualSpace)) {
-            double center = rect.Top + rect.Height / 2;
-            VisualLine owner = null;
-            for (int i = 0; i < touched.Count; i++) {
-                double top = touched[i].VisualTop - view.VerticalOffset;
-                if (center >= top - .5 && center <= top + touched[i].Height + .5) { owner = touched[i]; break; }
-            }
-            if (owner == null || RenderedRow(owner) == null) {
-                if (plain.Count == 0) groups.Add(plain);
+        bool hasTable = false, hasPlain = false;
+        while (end < lines.Count && lines[end].FirstDocumentLine.Offset <= segmentEnd) {
+            if (RenderedRow(lines[end]) == null) hasPlain = true;
+            else hasTable = true;
+            end++;
+        }
+        if (first == end) return;
+        if (hasPlain || virtualSpace) {
+            int owner = first;
+            double scroll = view.VerticalOffset;
+            foreach (Rect rect in BackgroundGeometryBuilder.GetRectsForSegment(view, segment, virtualSpace)) {
+                if (hasTable) {
+                    double center = rect.Top + rect.Height / 2;
+                    if (owner >= end || center < lines[owner].VisualTop - scroll - .5) owner = first;
+                    while (owner < end && center > lines[owner].VisualTop - scroll + lines[owner].Height + .5) owner++;
+                    if (owner < end && center >= lines[owner].VisualTop - scroll - .5 && RenderedRow(lines[owner]) != null) continue;
+                }
+                if (plain == null) { plain = new List<Rect>(); groups.Add(plain); }
                 plain.Add(rect);
             }
         }
-        for (int i = 0; i < touched.Count; i++) {
-            MarkdownLivePreview.TableRowElement row = RenderedRow(touched[i]);
+        if (!hasTable) return;
+        for (int i = first; i < end; i++) {
+            MarkdownLivePreview.TableRowElement row = RenderedRow(lines[i]);
             if (row == null) continue;
-            AddRowGroups(view, touched[i], row, segmentStart, segmentEnd, groups);
+            AddRowGroups(view, lines[i], row, segmentStart, segmentEnd, groups);
         }
     }
 
-    static MarkdownLivePreview.TableRowElement RenderedRow(VisualLine line) {
+    internal static MarkdownLivePreview.TableRowElement RenderedRow(VisualLine line) {
         ReadOnlyCollection<VisualLineElement> elements = line.Elements;
         for (int i = 0; i < elements.Count; i++) {
             MarkdownLivePreview.TableRowElement row = elements[i] as MarkdownLivePreview.TableRowElement;
@@ -181,14 +187,14 @@ internal sealed class LiveTableSelectionLayer : FrameworkElement {
             if (cell.End <= cell.Start) continue;
             int from = Math.Max(start, lineOffset + cell.Start);
             int to = Math.Min(end, lineOffset + cell.End);
-            if (to < from) continue;
+            if (to <= from) continue;
             List<Rect> rects = CellRects(view, line, row, layout, c, cell.Start, from - lineOffset, to - lineOffset, scroll);
-            if (rects.Count > 0) groups.Add(rects);
+            if (rects != null) groups.Add(rects);
         }
     }
 
     static List<Rect> CellRects(TextView view, VisualLine line, MarkdownLivePreview.TableRowElement row, MarkdownLivePreview.RowLayout layout, int cell, int cellStart, int from, int to, Vector scroll) {
-        var rects = new List<Rect>();
+        List<Rect> rects = null;
         List<MarkdownLivePreview.CellSlice> slices = layout.Slices[cell];
         MarkdownLivePreview.CellText text = layout.Texts[cell];
         if (slices == null || slices.Count == 0 || text == null) return rects;
@@ -222,6 +228,7 @@ internal sealed class LiveTableSelectionLayer : FrameworkElement {
                 double x0 = piece.Left < left ? left : piece.Left;
                 double x1 = piece.Right > right ? right : piece.Right;
                 if (x1 <= x0 + .01 || piece.Height <= 0) continue;
+                if (rects == null) rects = new List<Rect>(last - first + 1);
                 rects.Add(new Rect(x0, piece.Top, x1 - x0, piece.Height));
             }
         }

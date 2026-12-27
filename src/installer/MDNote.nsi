@@ -11,7 +11,7 @@
 !ifndef OUTPUT
  !error "OUTPUT is required"
 !endif
-!define VERSION "2.9.2"
+!define VERSION "2.9.3"
 !ifdef TEST_BUILD
  !define APP_NAME "MDNote (설치 검사)"
  !define APP_KEY "MDNoteInstallerSmokeTest"
@@ -39,8 +39,8 @@ SetOverwrite on
 ShowInstDetails show
 ShowUninstDetails show
 ManifestDPIAware true
-VIProductVersion "2.9.2.0"
-VIAddVersionKey /LANG=1042 "ProductName" "$(MDNoteText16)"
+VIProductVersion "2.9.3.0"
+VIAddVersionKey /LANG=1042 "ProductName" "${APP_NAME}"
 VIAddVersionKey /LANG=1042 "FileDescription" "${APP_NAME} 설치 프로그램"
 VIAddVersionKey /LANG=1042 "FileVersion" "${VERSION}"
 VIAddVersionKey /LANG=1042 "LegalCopyright" "MDNote"
@@ -89,12 +89,158 @@ Var SettingsCheckbox
 Var RemoveDrafts
 Var DraftsCheckbox
 Var AutoUpdateCheckbox
+Var ContextMenuCheckbox
+
+!macro RegisterAssoc EXT PROGID
+ WriteRegStr ${REG_ROOT} "Software\Classes\${EXT}\OpenWithProgids" "${PROGID}" ""
+ WriteRegStr ${REG_ROOT} "Software\${APP_KEY}\Capabilities\FileAssociations" "${EXT}" "${PROGID}"
+!macroend
+!macro UnregisterAssoc EXT PROGID
+ DeleteRegValue ${REG_ROOT} "Software\Classes\${EXT}\OpenWithProgids" "${PROGID}"
+ DeleteRegKey /ifempty ${REG_ROOT} "Software\Classes\${EXT}\OpenWithProgids"
+!macroend
+!macro WriteEditVerb SUBKEY
+ WriteRegStr ${REG_ROOT} "Software\Classes\SystemFileAssociations\${SUBKEY}\shell\EditWith${APP_KEY}" "" "$(MDNoteText26)"
+ WriteRegStr ${REG_ROOT} "Software\Classes\SystemFileAssociations\${SUBKEY}\shell\EditWith${APP_KEY}" "Icon" '$\"$INSTDIR\MDNote.exe$\",0'
+ WriteRegStr ${REG_ROOT} "Software\Classes\SystemFileAssociations\${SUBKEY}\shell\EditWith${APP_KEY}\command" "" '$\"$INSTDIR\MDNote.exe$\" $\"%1$\"'
+!macroend
+!macro DeleteEditVerb SUBKEY
+ DeleteRegKey ${REG_ROOT} "Software\Classes\SystemFileAssociations\${SUBKEY}\shell\EditWith${APP_KEY}"
+ DeleteRegKey /ifempty ${REG_ROOT} "Software\Classes\SystemFileAssociations\${SUBKEY}\shell"
+ DeleteRegKey /ifempty ${REG_ROOT} "Software\Classes\SystemFileAssociations\${SUBKEY}"
+!macroend
+!macro ForEachAssocExt MACRO
+ !insertmacro ${MACRO} ".md" "${APP_ID}"
+ !insertmacro ${MACRO} ".markdown" "${APP_ID}"
+ !insertmacro ${MACRO} ".txt" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".log" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".ini" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".cfg" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".conf" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".json" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".jsonc" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".yaml" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".yml" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".toml" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".xml" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".csv" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".tsv" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".env" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".properties" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".html" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".htm" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".css" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".scss" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".less" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".js" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".mjs" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".cjs" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".ts" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".tsx" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".jsx" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".vue" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".svg" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".py" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".cs" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".c" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".h" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".cpp" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".hpp" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".java" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".kt" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".go" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".rs" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".rb" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".php" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".sql" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".sh" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".ps1" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".bat" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".cmd" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".lua" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".r" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".swift" "${APP_ID}.Text"
+ !insertmacro ${MACRO} ".dart" "${APP_ID}.Text"
+!macroend
+!macro ForEachContextVerb MACRO
+ !insertmacro ${MACRO} "text"
+ !insertmacro ${MACRO} ".md"
+ !insertmacro ${MACRO} ".markdown"
+ !insertmacro ${MACRO} ".txt"
+ !insertmacro ${MACRO} ".log"
+ !insertmacro ${MACRO} ".ini"
+ !insertmacro ${MACRO} ".cfg"
+ !insertmacro ${MACRO} ".conf"
+ !insertmacro ${MACRO} ".json"
+ !insertmacro ${MACRO} ".jsonc"
+ !insertmacro ${MACRO} ".yaml"
+ !insertmacro ${MACRO} ".yml"
+ !insertmacro ${MACRO} ".toml"
+ !insertmacro ${MACRO} ".xml"
+ !insertmacro ${MACRO} ".csv"
+ !insertmacro ${MACRO} ".tsv"
+ !insertmacro ${MACRO} ".env"
+ !insertmacro ${MACRO} ".properties"
+ !insertmacro ${MACRO} ".html"
+ !insertmacro ${MACRO} ".htm"
+ !insertmacro ${MACRO} ".css"
+ !insertmacro ${MACRO} ".scss"
+ !insertmacro ${MACRO} ".less"
+ !insertmacro ${MACRO} ".js"
+ !insertmacro ${MACRO} ".mjs"
+ !insertmacro ${MACRO} ".cjs"
+ !insertmacro ${MACRO} ".ts"
+ !insertmacro ${MACRO} ".tsx"
+ !insertmacro ${MACRO} ".jsx"
+ !insertmacro ${MACRO} ".vue"
+ !insertmacro ${MACRO} ".svg"
+ !insertmacro ${MACRO} ".py"
+ !insertmacro ${MACRO} ".cs"
+ !insertmacro ${MACRO} ".c"
+ !insertmacro ${MACRO} ".h"
+ !insertmacro ${MACRO} ".cpp"
+ !insertmacro ${MACRO} ".hpp"
+ !insertmacro ${MACRO} ".java"
+ !insertmacro ${MACRO} ".kt"
+ !insertmacro ${MACRO} ".go"
+ !insertmacro ${MACRO} ".rs"
+ !insertmacro ${MACRO} ".rb"
+ !insertmacro ${MACRO} ".php"
+ !insertmacro ${MACRO} ".sql"
+ !insertmacro ${MACRO} ".sh"
+ !insertmacro ${MACRO} ".ps1"
+ !insertmacro ${MACRO} ".bat"
+ !insertmacro ${MACRO} ".cmd"
+ !insertmacro ${MACRO} ".lua"
+ !insertmacro ${MACRO} ".r"
+ !insertmacro ${MACRO} ".swift"
+ !insertmacro ${MACRO} ".dart"
+!macroend
+
+Function InstallContextMenu
+ !insertmacro ForEachContextVerb WriteEditVerb
+FunctionEnd
+Function RemoveContextMenu
+ !insertmacro ForEachContextVerb DeleteEditVerb
+FunctionEnd
+Function un.RemoveContextMenu
+ !insertmacro ForEachContextVerb DeleteEditVerb
+FunctionEnd
 
 Function FinishPageShow
  ${NSD_CreateCheckbox} 120u 130u 195u 10u "$(MDNoteText23)"
  Pop $AutoUpdateCheckbox
  SetCtlColors $AutoUpdateCheckbox "000000" "FFFFFF"
  ; Unchecked unless the user ticks it.
+ ${NSD_CreateCheckbox} 120u 148u 195u 10u "$(MDNoteText25)"
+ Pop $ContextMenuCheckbox
+ SetCtlColors $ContextMenuCheckbox "000000" "FFFFFF"
+ ClearErrors
+ ReadRegDWORD $0 ${REG_ROOT} "Software\${APP_KEY}" "ContextMenu"
+ ${If} ${Errors}
+ ${OrIf} $0 <> 0
+  ${NSD_Check} $ContextMenuCheckbox
+ ${EndIf}
 FunctionEnd
 Function FinishPageLeave
  ${NSD_GetState} $AutoUpdateCheckbox $0
@@ -103,6 +249,15 @@ Function FinishPageLeave
  ${Else}
   WriteRegDWORD ${REG_ROOT} "Software\${APP_KEY}" "AutoUpdateCheck" 0
  ${EndIf}
+ ${NSD_GetState} $ContextMenuCheckbox $0
+ ${If} $0 == ${BST_CHECKED}
+  WriteRegDWORD ${REG_ROOT} "Software\${APP_KEY}" "ContextMenu" 1
+  Call InstallContextMenu
+ ${Else}
+  WriteRegDWORD ${REG_ROOT} "Software\${APP_KEY}" "ContextMenu" 0
+  Call RemoveContextMenu
+ ${EndIf}
+ System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 FunctionEnd
 
 Function .onInit
@@ -267,17 +422,23 @@ Section "MDNote" Main
   IfSilent 0 +2
   Call CreateStartMenuShortcuts
  !endif
- WriteRegStr ${REG_ROOT} "Software\Classes\${APP_ID}" "" "Markdown 문서 (MDNote)"
+ WriteRegStr ${REG_ROOT} "Software\Classes\${APP_ID}" "" "$(MDNoteText28)"
+ WriteRegStr ${REG_ROOT} "Software\Classes\${APP_ID}\Application" "ApplicationName" "${APP_NAME}"
  WriteRegStr ${REG_ROOT} "Software\Classes\${APP_ID}\DefaultIcon" "" '$\"$INSTDIR\MDNote.exe$\",0'
  WriteRegStr ${REG_ROOT} "Software\Classes\${APP_ID}\shell\open\command" "" '$\"$INSTDIR\MDNote.exe$\" $\"%1$\"'
- WriteRegStr ${REG_ROOT} "Software\Classes\.md\OpenWithProgids" "${APP_ID}" ""
- WriteRegStr ${REG_ROOT} "Software\Classes\.markdown\OpenWithProgids" "${APP_ID}" ""
- WriteRegStr ${REG_ROOT} "Software\Classes\.txt\OpenWithProgids" "${APP_ID}" ""
+ WriteRegStr ${REG_ROOT} "Software\Classes\${APP_ID}.Text" "" "$(MDNoteText27)"
+ WriteRegStr ${REG_ROOT} "Software\Classes\${APP_ID}.Text\Application" "ApplicationName" "${APP_NAME}"
+ WriteRegStr ${REG_ROOT} "Software\Classes\${APP_ID}.Text\DefaultIcon" "" '$\"$INSTDIR\MDNote.exe$\",0'
+ WriteRegStr ${REG_ROOT} "Software\Classes\${APP_ID}.Text\shell\open\command" "" '$\"$INSTDIR\MDNote.exe$\" $\"%1$\"'
+ DeleteRegValue ${REG_ROOT} "Software\Classes\.txt\OpenWithProgids" "${APP_ID}"
+ !ifndef TEST_BUILD
+  WriteRegStr ${REG_ROOT} "Software\Classes\Applications\MDNote.exe" "FriendlyAppName" "${APP_NAME}"
+  WriteRegStr ${REG_ROOT} "Software\Classes\Applications\MDNote.exe\DefaultIcon" "" '$\"$INSTDIR\MDNote.exe$\",0'
+  WriteRegStr ${REG_ROOT} "Software\Classes\Applications\MDNote.exe\shell\open\command" "" '$\"$INSTDIR\MDNote.exe$\" $\"%1$\"'
+ !endif
  WriteRegStr ${REG_ROOT} "Software\${APP_KEY}\Capabilities" "ApplicationName" "${APP_NAME}"
- WriteRegStr ${REG_ROOT} "Software\${APP_KEY}\Capabilities" "ApplicationDescription" "Markdown 파일 뷰어 및 편집기"
- WriteRegStr ${REG_ROOT} "Software\${APP_KEY}\Capabilities\FileAssociations" ".md" "${APP_ID}"
- WriteRegStr ${REG_ROOT} "Software\${APP_KEY}\Capabilities\FileAssociations" ".markdown" "${APP_ID}"
- WriteRegStr ${REG_ROOT} "Software\${APP_KEY}\Capabilities\FileAssociations" ".txt" "${APP_ID}"
+ WriteRegStr ${REG_ROOT} "Software\${APP_KEY}\Capabilities" "ApplicationDescription" "$(MDNoteDescription)"
+ !insertmacro ForEachAssocExt RegisterAssoc
  WriteRegStr ${REG_ROOT} "Software\RegisteredApplications" "${APP_NAME}" "Software\${APP_KEY}\Capabilities"
  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
  StrCpy $0 "en"
@@ -296,14 +457,25 @@ Section "MDNote" Main
    ${Break}
  ${EndSwitch}
  WriteRegStr ${REG_ROOT} "Software\${APP_KEY}" "DefaultLanguage" $0
- ; The finish page's "업데이트 자동 확인" box writes the real choice; a silent install has no such page: a first
- ; silent install starts unchecked, a silent upgrade (winget) keeps the choice made at the earlier install.
+ ; The finish page's checkboxes write the real choices; a silent install has no such page: a first
+ ; silent install starts with AutoUpdateCheck off and ContextMenu on, a silent upgrade keeps earlier choices.
  ${If} ${Silent}
   ClearErrors
   ReadRegDWORD $0 ${REG_ROOT} "Software\${APP_KEY}" "AutoUpdateCheck"
   ${If} ${Errors}
    WriteRegDWORD ${REG_ROOT} "Software\${APP_KEY}" "AutoUpdateCheck" 0
   ${EndIf}
+  ClearErrors
+  ReadRegDWORD $0 ${REG_ROOT} "Software\${APP_KEY}" "ContextMenu"
+  ${If} ${Errors}
+   WriteRegDWORD ${REG_ROOT} "Software\${APP_KEY}" "ContextMenu" 1
+   Call InstallContextMenu
+  ${ElseIf} $0 <> 0
+   Call InstallContextMenu
+  ${Else}
+   Call RemoveContextMenu
+  ${EndIf}
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
  ${EndIf}
 SectionEnd
 
@@ -395,19 +567,21 @@ Section "Uninstall"
   ${EndIf}
   SetShellVarContext ${SHELL_CONTEXT}
  !endif
+ Call un.RemoveContextMenu
  DeleteRegKey ${REG_ROOT} "${REG_UNINSTALL}"
  DeleteRegKey ${REG_ROOT} "${REG_APP}"
  DeleteRegKey ${REG_ROOT} "Software\${APP_KEY}\Capabilities"
  DeleteRegValue ${REG_ROOT} "Software\${APP_KEY}" "DefaultLanguage"
  DeleteRegValue ${REG_ROOT} "Software\${APP_KEY}" "AutoUpdateCheck"
+ DeleteRegValue ${REG_ROOT} "Software\${APP_KEY}" "ContextMenu"
  DeleteRegKey /ifempty ${REG_ROOT} "Software\${APP_KEY}"
  DeleteRegKey ${REG_ROOT} "Software\Classes\${APP_ID}"
- DeleteRegValue ${REG_ROOT} "Software\Classes\.md\OpenWithProgids" "${APP_ID}"
- DeleteRegValue ${REG_ROOT} "Software\Classes\.markdown\OpenWithProgids" "${APP_ID}"
+ DeleteRegKey ${REG_ROOT} "Software\Classes\${APP_ID}.Text"
  DeleteRegValue ${REG_ROOT} "Software\Classes\.txt\OpenWithProgids" "${APP_ID}"
- DeleteRegKey /ifempty ${REG_ROOT} "Software\Classes\.md\OpenWithProgids"
- DeleteRegKey /ifempty ${REG_ROOT} "Software\Classes\.markdown\OpenWithProgids"
- DeleteRegKey /ifempty ${REG_ROOT} "Software\Classes\.txt\OpenWithProgids"
+ !ifndef TEST_BUILD
+  DeleteRegKey ${REG_ROOT} "Software\Classes\Applications\MDNote.exe"
+ !endif
+ !insertmacro ForEachAssocExt UnregisterAssoc
  DeleteRegKey /ifempty ${REG_ROOT} "Software\Classes\.md"
  DeleteRegKey /ifempty ${REG_ROOT} "Software\Classes\.markdown"
  DeleteRegValue ${REG_ROOT} "Software\RegisteredApplications" "${APP_NAME}"

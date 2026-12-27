@@ -2504,7 +2504,7 @@ internal static class EditExtrasProbe {
     static void VerifyLiveSelectionDelete(ref bool all,StringBuilder report,MainWindow win){
         string[] source={"[hello](url)","<u>hello</u>","## title","<span style=\"color:red\">x</span>","**hello**","[hello](url)"};
         string[] selected={"hello","hello","#","red","hello","url"};
-        string[] expected={"","","# title","<span style=\"color:\">x</span>","","[hello]()"};
+        string[] expected={"[](url)","<u></u>","# title","<span style=\"color:\">x</span>","","[hello]()"};
         for(int i=0;i<source.Length;i++){
             ResetWindow(win,source[i],true,true,false);
             var editor=SourceOf(win);

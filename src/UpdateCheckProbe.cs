@@ -497,6 +497,24 @@ static class UpdateCheckProbe {
         Check("e9 clicking it off stores an explicit off",!MainWindow.autoUpdateCheck&&MainWindow.autoUpdateChoice==false,"");
         toggle.IsChecked=true;toggle.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
         Check("e9 clicking it on stores an explicit on",MainWindow.autoUpdateCheck&&MainWindow.autoUpdateChoice==true,"");
+        bool? oldInstalled=ViewPreferences.ProbeInstalledOverride;
+        MainWindow installedWin=null;
+        try{
+            ViewPreferences.ProbeInstalledOverride=true;
+            installedWin=new MainWindow {ShowInTaskbar=false,ShowActivated=false,Left=-20000,Top=-20000,Width=800,Height=500};
+            MenuItem iHelp=null;
+            foreach(object item in MenuBarItems(installedWin)){var top=item as MenuItem;if(top!=null&&top.Header!=null&&top.Header.ToString().IndexOf("_H")>=0)iHelp=top;}
+            var iOrder=new List<string>();
+            if(iHelp!=null)foreach(object item in iHelp.Items){var entry=item as MenuItem;if(entry!=null)iOrder.Add(entry.Header.ToString());else iOrder.Add("-");}
+            bool iNoDouble=true;for(int i=1;i<iOrder.Count;i++)if(iOrder[i]=="-"&&iOrder[i-1]=="-")iNoDouble=false;
+            Check("e9 installed build shows Set as default app above About with separators",
+                iOrder.Count>=7&&iNoDouble&&iOrder[iOrder.Count-1]=="MDNote 정보"&&iOrder[iOrder.Count-2]=="-"&&iOrder[iOrder.Count-3]=="기본 프로그램으로 설정…"&&iOrder[iOrder.Count-4]=="-"&&iOrder[iOrder.Count-5]=="업데이트 자동 확인",
+                String.Join(" | ",iOrder.ToArray()));
+            Check("e9 portable build hides Set as default app",!order.Contains("기본 프로그램으로 설정…"),String.Join(" | ",order.ToArray()));
+        }finally{
+            if(installedWin!=null)try{installedWin.Close();}catch(Exception){}
+            ViewPreferences.ProbeInstalledOverride=oldInstalled;
+        }
     }
 
     // ---- PNGs of the real UI (a fake release 2.3.0 through the release-JSON seam). They add no Check: a failed

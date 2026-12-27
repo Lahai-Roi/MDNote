@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
@@ -13,7 +14,11 @@ internal static class Ui {
     internal const string ChevronGeometry="M 2.5,3.3 L 6,8.3 L 9.5,3.3";
     internal const string CopyIconData="M10 8 H20 A2 2 0 0 1 22 10 V20 A2 2 0 0 1 20 22 H10 A2 2 0 0 1 8 20 V10 A2 2 0 0 1 10 8 Z M4 16 A2 2 0 0 1 2 14 V4 A2 2 0 0 1 4 2 H14 A2 2 0 0 1 16 4";
     internal const string CopyCheckData="M20 6 L9 17 L4 12";
+    [ThreadStatic] static ResourceDictionary styleDefinitions;
     internal static ResourceDictionary Styles() {
+        return styleDefinitions??(styleDefinitions=ParseStyles());
+    }
+    static ResourceDictionary ParseStyles(){
         string xaml=@"
 <ResourceDictionary xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml'>
  <!-- b51: every thumb radius is exactly half its painted thickness (4 on the 8 px bar, 5.5 on the 11 px hover bar, 5 on the 10 px horizontal hover bar), so both ends of the capsule are truly round. A radius larger than half the thickness is clipped by the border box, which made one end read flattened (user: one rounded end looks clipped). The bar is also thicker (axis 6 -> 8 px) and longer (min 24 -> 28 px) so it stops collapsing to a dot on a very long line. -->
@@ -183,11 +188,26 @@ internal static class Ui {
  </Style>
  <Style TargetType='ToolTip'><Setter Property='Background' Value='{DynamicResource Paper}'/><Setter Property='Foreground' Value='{DynamicResource Ink}'/><Setter Property='Padding' Value='9,6'/></Style>
 </ResourceDictionary>";
-        var resources=(ResourceDictionary)XamlReader.Parse(xaml.Replace("__CHEVRON__",ChevronGeometry).Replace("__CHEVRONSCALE__",SplitChevronScale.ToString(System.Globalization.CultureInfo.InvariantCulture)).Replace("__CHEVRONSTROKE__",SplitChevronStroke.ToString(System.Globalization.CultureInfo.InvariantCulture)).Replace("__SQUARE__",SquareSize.ToString(System.Globalization.CultureInfo.InvariantCulture)).Replace("__SPLITPAD__",SplitSurfacePadding.ToString(System.Globalization.CultureInfo.InvariantCulture)));resources["ChromeFont"]=LabelFamily;((Style)resources[typeof(TextBox)]).Setters.Add(new Setter(UIElement.RenderTransformProperty,CaptionBinding(true)));resources["SourceToggleGlyph"]=CenteredInkIcon("sourceBraceA",16,0.5);return resources;
+        var culture=System.Globalization.CultureInfo.InvariantCulture;
+        var markup=new System.Text.StringBuilder(xaml);
+        markup.Replace("__CHEVRON__",ChevronGeometry).Replace("__CHEVRONSCALE__",SplitChevronScale.ToString(culture)).Replace("__CHEVRONSTROKE__",SplitChevronStroke.ToString(culture)).Replace("__SQUARE__",SquareSize.ToString(culture)).Replace("__SPLITPAD__",SplitSurfacePadding.ToString(culture));
+        var resources=(ResourceDictionary)XamlReader.Parse(markup.ToString());
+        ((Style)resources[typeof(TextBox)]).Setters.Add(new Setter(UIElement.RenderTransformProperty,CaptionBinding(true)));
+        return resources;
     }
     // WPF cannot share formatted runs with mutable brushes, causing whole-paragraph reformatting.
-    internal static SolidColorBrush Brush(string hex) {var brush=(SolidColorBrush)new BrushConverter().ConvertFromString(hex);brush.Freeze();return brush;}
+    static readonly Dictionary<string,SolidColorBrush> paletteBrushes=new Dictionary<string,SolidColorBrush>(StringComparer.Ordinal);
+    internal static SolidColorBrush Brush(string hex) {
+        lock(paletteBrushes){
+            SolidColorBrush brush;
+            if(!paletteBrushes.TryGetValue(hex,out brush)){
+                brush=(SolidColorBrush)new BrushConverter().ConvertFromString(hex);brush.Freeze();paletteBrushes.Add(hex,brush);
+            }
+            return brush;
+        }
+    }
     internal static SolidColorBrush OutlineCurrentBrush(bool dark){return Brush(dark?"#2F4868":"#D6E6FF");}
+    internal static SolidColorBrush PrintInlineCodeBrush(){return Brush("#D9E3F0");}
     internal static void ApplyDiffBrushes(ResourceDictionary resources,bool dark){
         resources["DiffAddBg"]=Brush(dark?"#274730":"#E6F7EC");
         resources["DiffDelBg"]=Brush(dark?"#55302E":"#FDECEC");
@@ -200,6 +220,15 @@ internal static class Ui {
         resources["DiffStatAdd"]=Brush(dark?"#7CE38B":"#2B6E43");
         resources["DiffStatDel"]=Brush(dark?"#FF817A":"#B53D3D");
     }
+    internal static SolidColorBrush SolidBrush(byte a,byte r,byte g,byte b,bool freeze){var brush=new SolidColorBrush(Color.FromArgb(a,r,g,b));if(freeze)brush.Freeze();return brush;}
+    internal static void ApplyThemeChromeBrushes(ResourceDictionary Resources,bool dark){
+        Resources["PrimaryHover"]=Ui.Brush(dark?"#619ADE":"#1D4ED8");Resources["PrimaryPressed"]=Ui.Brush(dark?"#427FC5":"#1E40AF");Resources["PrimaryInk"]=Ui.Brush(dark?"#0F172A":"#FFFFFF");Resources["Danger"]=Ui.Brush(dark?"#FF6454":"#CC1111");Resources["CloseHover"]=Ui.Brush("#C42B1C");
+        Resources["CommandStroke"]=1.25;Resources["OpenIconFill"]=dark?Brushes.Transparent:Ui.Brush("#FFF4D4");Resources["MoonIconFill"]=dark?Ui.Brush("#E8E8E8"):Brushes.Transparent;
+        Resources["ActiveFill"]=Ui.Brush(dark?"#555555":"#CACCD0");Resources["ActiveHover"]=Resources["ActiveFill"];Resources["Pressed"]=Resources["ActiveFill"];
+        Resources["SearchInk"]=Resources["Ink"];Resources["SearchMuted"]=Ui.Brush(dark?"#8F8F8F":"#6B7686");Resources["ActiveInk"]=Resources["Ink"];Resources["ButtonLine"]=Ui.Brush(dark?"#717171":"#A2ACBA");Resources["SearchLine"]=Resources["ButtonLine"];
+        Resources["ScrollThumb"]=Ui.Brush(dark?"#7A8290":"#8F99A6");Resources["ScrollThumbHover"]=Resources["SearchMuted"];Resources["TableAddMark"]=Ui.Brush(dark?"#6CCB8F":"#1E8E3E");Resources["TableRemoveMark"]=Resources["Danger"];
+        Resources["CheckLine"]=Resources["SearchMuted"];Resources["CheckOn"]=Ui.Brush(dark?"#4C8DFF":"#2563EB");Resources["CheckMark"]=Brushes.White;Resources[SystemColors.MenuBrushKey]=Resources["Paper"];Resources[SystemColors.MenuTextBrushKey]=Resources["Ink"];
+    }
     internal static FrameworkElement HistoryIcon(bool redo){var canvas=new Canvas {Width=20,Height=20};var path=new Path {Data=Geometry.Parse("M6 5 L2.5 8.5 L6 12 M3 8.5 H11 Q17 8.5 17 14 V16"),StrokeThickness=1.8,StrokeLineJoin=PenLineJoin.Round,StrokeStartLineCap=PenLineCap.Round,StrokeEndLineCap=PenLineCap.Round};path.SetBinding(Shape.StrokeProperty,new Binding("Foreground"){RelativeSource=new RelativeSource(RelativeSourceMode.FindAncestor,typeof(Button),1)});canvas.Children.Add(path);if(redo){canvas.RenderTransform=new ScaleTransform(-1,1);canvas.RenderTransformOrigin=new Point(.5,.5);}return new Viewbox {Width=20,Height=20,Child=canvas};}
     internal const string GridTag="G20";
     internal const double LabelSize=13;
@@ -211,34 +240,69 @@ internal static class Ui {
     internal const double SplitSurfacePadding=2;
     internal const double RibbonIconLabelGap=3;
     internal static readonly FontFamily LabelFamily=new FontFamily("Segoe UI, Malgun Gothic");
-    internal static FontFamily ChromeFamily(string language){switch(language){case "en":return new FontFamily("Segoe UI, Malgun Gothic");case "ja":return new FontFamily("Yu Gothic UI, Meiryo UI, Segoe UI, Malgun Gothic");case "zh-CN":return new FontFamily("Microsoft YaHei UI, Segoe UI, Malgun Gothic");case "zh-TW":return new FontFamily("Microsoft JhengHei UI, Segoe UI, Malgun Gothic");default:return LabelFamily;}}
+    static readonly FontFamily japaneseFamily=new FontFamily("Yu Gothic UI, Meiryo UI, Segoe UI, Malgun Gothic"),simplifiedFamily=new FontFamily("Microsoft YaHei UI, Segoe UI, Malgun Gothic"),traditionalFamily=new FontFamily("Microsoft JhengHei UI, Segoe UI, Malgun Gothic");
+    internal static FontFamily ChromeFamily(string language){switch(language){case "ja":return japaneseFamily;case "zh-CN":return simplifiedFamily;case "zh-TW":return traditionalFamily;default:return LabelFamily;}}
     internal const string KeepFontTag="KeepFont";
     internal static void ToolbarText(DependencyObject root){var element=root as FrameworkElement;ToolbarText(root,element==null?LabelFamily:element.TryFindResource("ChromeFont") as FontFamily??LabelFamily);}
     internal static readonly DependencyProperty ChromeTextChangedProperty=DependencyProperty.RegisterAttached("ChromeTextChanged",typeof(Action),typeof(Ui),new PropertyMetadata(null));
     internal static void SetChromeTextChanged(DependencyObject element,Action callback){element.SetValue(ChromeTextChangedProperty,callback);}
-    internal static void ToolbarText(DependencyObject root,FontFamily font){
-        var scope=root as FrameworkElement;if(scope!=null&&!scope.Resources.Contains(typeof(TextBlock))){var style=new Style(typeof(TextBlock));style.Setters.Add(new Setter(UIElement.RenderTransformProperty,CaptionBinding(false)));scope.Resources[typeof(TextBlock)]=style;}
-        ToolbarTextCore(root,font);
+    internal static void ToolbarText(DependencyObject root,FontFamily font){ToolbarTextExcept(root,font,null);}
+    [ThreadStatic] static Style toolbarLabel;
+    internal static void ToolbarTextExcept(DependencyObject root,FontFamily font,DependencyObject styled){
+        var scope=root as FrameworkElement;
+        if(scope!=null&&!scope.Resources.Contains(typeof(TextBlock))){
+            if(toolbarLabel==null){toolbarLabel=new Style(typeof(TextBlock));toolbarLabel.Setters.Add(new Setter(UIElement.RenderTransformProperty,CaptionBinding(false)));}
+            scope.Resources[typeof(TextBlock)]=toolbarLabel;
+        }
+        ToolbarTextCore(root,font,styled);
         var hook=scope==null?null:scope.GetValue(ChromeTextChangedProperty) as Action;if(hook!=null)hook();
     }
-    static void ToolbarTextCore(DependencyObject root,FontFamily font){
+    [ThreadStatic] static DataTemplate menuHeaderTemplate;
+    static void ToolbarTextCore(DependencyObject root,FontFamily font,DependencyObject styled){
+        if(root is Shape||IsGrid(root))return;
         TextOptions.SetTextFormattingMode(root,TextFormattingMode.Display);TextOptions.SetTextRenderingMode(root,TextRenderingMode.ClearType);RenderOptions.SetClearTypeHint(root,ClearTypeHint.Enabled);
-        var menu=root as MenuItem;if(menu!=null&&menu.Parent is Menu&&menu.Header is string){var header=new FrameworkElementFactory(typeof(AccessText));header.SetBinding(AccessText.TextProperty,new Binding());header.SetValue(FrameworkElement.VerticalAlignmentProperty,VerticalAlignment.Center);header.SetBinding(UIElement.RenderTransformProperty,CaptionBinding(false));menu.HeaderTemplate=new DataTemplate {VisualTree=header};}
-        var block=root as TextBlock;if(block!=null)BindingOperations.SetBinding(block,UIElement.RenderTransformProperty,CaptionBinding(false));
+        var menu=root as MenuItem;
+        if(menu!=null&&menu.Parent is Menu&&menu.Header is string){
+            if(menuHeaderTemplate==null){
+                var header=new FrameworkElementFactory(typeof(AccessText));header.SetBinding(AccessText.TextProperty,new Binding());header.SetValue(FrameworkElement.VerticalAlignmentProperty,VerticalAlignment.Center);header.SetBinding(UIElement.RenderTransformProperty,CaptionBinding(false));
+                menuHeaderTemplate=new DataTemplate {VisualTree=header};
+            }
+            if(menu.HeaderTemplate!=menuHeaderTemplate)menu.HeaderTemplate=menuHeaderTemplate;
+        }
+        var block=root as TextBlock;
+        if(block!=null){
+            var caption=CaptionBinding(false);
+            if(BindingOperations.GetMultiBinding(block,UIElement.RenderTransformProperty)!=caption)BindingOperations.SetBinding(block,UIElement.RenderTransformProperty,caption);
+        }
         System.Windows.Documents.TextElement.SetFontFamily(root,font);
         System.Windows.Documents.TextElement.SetFontSize(root,LabelSize);System.Windows.Documents.TextElement.SetFontWeight(root,FontWeights.Normal);
-        foreach(object child in LogicalTreeHelper.GetChildren(root)){var node=child as DependencyObject;if(node==null)continue;var nested=node as FrameworkElement;if(nested!=null&&(Object.Equals(nested.Tag,"HeadingText")||Object.Equals(nested.Tag,KeepFontTag)))continue;ToolbarTextCore(node,font);}
+        foreach(object child in LogicalTreeHelper.GetChildren(root)){var node=child as DependencyObject;if(node==null||node==styled)continue;var nested=node as FrameworkElement;if(nested!=null&&(Object.Equals(nested.Tag,"HeadingText")||Object.Equals(nested.Tag,KeepFontTag)))continue;ToolbarTextCore(node,font,styled);}
     }
+    [ThreadStatic] static MultiBinding fieldCaptionBinding,textCaptionBinding;
     internal static MultiBinding CaptionBinding(bool field){
+        var cached=field?fieldCaptionBinding:textCaptionBinding;if(cached!=null)return cached;
         var binding=new MultiBinding {Converter=new ChromeInkConverter(),ConverterParameter=field?"field":null};
-        binding.Bindings.Add(new Binding {RelativeSource=new RelativeSource(RelativeSourceMode.Self)});
-        foreach(string property in new[]{"ActualHeight","Text","FontFamily","FontSize","FontWeight","FontStyle","FontStretch"})binding.Bindings.Add(new Binding(property){RelativeSource=new RelativeSource(RelativeSourceMode.Self)});
+        binding.Bindings.Add(new Binding {RelativeSource=RelativeSource.Self});
+        foreach(string property in new[]{"ActualHeight","Text","FontFamily","FontSize","FontWeight","FontStyle","FontStretch"})binding.Bindings.Add(new Binding(property){RelativeSource=RelativeSource.Self});
+        if(field)fieldCaptionBinding=binding;else textCaptionBinding=binding;
         return binding;
     }
     internal static bool IsGrid(object content){var element=content as FrameworkElement;return element!=null&&Object.Equals(element.Tag,GridTag);}
-    static Binding InkBinding(){return new Binding("Foreground"){RelativeSource=new RelativeSource(RelativeSourceMode.FindAncestor,typeof(ButtonBase),1)};}
+    [ThreadStatic] static Binding inkBinding;
+    static Binding InkBinding(){return inkBinding??(inkBinding=new Binding("Foreground"){RelativeSource=new RelativeSource(RelativeSourceMode.FindAncestor,typeof(ButtonBase),1)});}
+    static readonly Dictionary<string,Geometry> iconGeometries=new Dictionary<string,Geometry>(StringComparer.Ordinal);
+    static Geometry IconGeometry(string data){
+        lock(iconGeometries){
+            Geometry geometry;
+            if(iconGeometries.TryGetValue(data,out geometry))return geometry;
+            if(data.StartsWith("@24:",StringComparison.Ordinal)){
+                var group=new GeometryGroup();group.Children.Add(Geometry.Parse(data.Substring(4)));group.Transform=new ScaleTransform(20/24.0,20/24.0);geometry=group;
+            }else geometry=Geometry.Parse(data);
+            geometry.Freeze();iconGeometries.Add(data,geometry);return geometry;
+        }
+    }
     static Path GridStroke(string data,double thickness,string resource){
-        Geometry geometry;if(data.StartsWith("@24:",StringComparison.Ordinal)){var group=new GeometryGroup();group.Children.Add(Geometry.Parse(data.Substring(4)));group.Transform=new ScaleTransform(20/24.0,20/24.0);geometry=group;}else geometry=Geometry.Parse(data);
+        Geometry geometry=IconGeometry(data);
         var path=new Path {Data=geometry,StrokeLineJoin=PenLineJoin.Round,StrokeStartLineCap=PenLineCap.Round,StrokeEndLineCap=PenLineCap.Round};Weight(path,thickness);TrackInkPath(path);
         if(resource==null)path.SetBinding(Shape.StrokeProperty,InkBinding());else path.SetResourceReference(Shape.StrokeProperty,resource);return path;
     }
@@ -254,18 +318,6 @@ internal static class Ui {
     internal static readonly DependencyProperty IconThemeAppliedProperty=DependencyProperty.RegisterAttached("IconThemeApplied",typeof(bool),typeof(Ui),new PropertyMetadata(false));
     static int inkEpoch;
     internal static readonly DependencyProperty IconThemeEpochProperty=DependencyProperty.RegisterAttached("IconThemeEpoch",typeof(int),typeof(Ui),new PropertyMetadata(0));
-    static Window IconWindow(DependencyObject node){
-        while(node!=null){
-            var window=node as Window;if(window!=null)return window;
-            DependencyObject parent=null;
-            try{
-                var visual=node as Visual;parent=visual==null?null:VisualTreeHelper.GetParent(visual);
-                if(parent==null&&(node is FrameworkElement||node is FrameworkContentElement))parent=LogicalTreeHelper.GetParent(node);
-            }catch(InvalidOperationException){return null;}
-            node=parent;
-        }
-        return null;
-    }
     internal static void SetIconTheme(bool dark,Window owner){
         bool applied=owner!=null&&(bool)owner.GetValue(IconThemeAppliedProperty);
         if(owner!=null&&applied==dark&&inkDark==dark&&(int)owner.GetValue(IconThemeEpochProperty)==inkEpoch)return;
@@ -274,17 +326,26 @@ internal static class Ui {
         PruneInkPaths(GC.CollectionCount(0));
         for(int i=inkPaths.Count-1;i>=0;i--){
             var path=inkPaths[i].Target as Path;if(path==null)continue;
-            if(owner!=null){var host=IconWindow(path);if(host!=null&&!Object.ReferenceEquals(host,owner))continue;}
-            if(path.Tag is double)path.StrokeThickness=(double)path.Tag*inkWeight;
+            if(owner!=null){var host=Window.GetWindow(path);if(host!=null&&!Object.ReferenceEquals(host,owner))continue;}
+            if(path.Tag is double){double width=(double)path.Tag*inkWeight;if(path.StrokeThickness!=width)path.StrokeThickness=width;}
         }
     }
     internal static void ReapplyIconTheme(bool dark,Window owner){SetIconTheme(dark,owner);}
     internal const double IconScale=0.85,IconLine=1.25;
-    static Canvas GridCanvas(params UIElement[] parts){var canvas=new Canvas {Width=20,Height=20,Tag=GridTag,HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center,LayoutTransform=new ScaleTransform(IconScale,IconScale)};foreach(var part in parts)canvas.Children.Add(part);return canvas;}
+    static ScaleTransform FrozenScale(double scale){var result=new ScaleTransform(scale,scale);result.Freeze();return result;}
+    static readonly ScaleTransform gridScale=FrozenScale(IconScale),topScale=FrozenScale(TopIconScale),toggleScale=FrozenScale(ToggleIconScale);
+    static Canvas GridCanvas(params UIElement[] parts){var canvas=new Canvas {Width=20,Height=20,Tag=GridTag,HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center,LayoutTransform=gridScale};foreach(var part in parts)canvas.Children.Add(part);return canvas;}
     static Path GridFill(Geometry geometry){var path=new Path {Data=geometry};path.SetBinding(Shape.FillProperty,InkBinding());return path;}
     internal static FrameworkElement GridGlyph(string text,string face,FontStyle style,FontWeight weight,double size,double centerY,bool strike){
-        var typeface=new Typeface(new FontFamily(face),style,weight,FontStretches.Normal);var formatted=new FormattedText(text,System.Globalization.CultureInfo.InvariantCulture,FlowDirection.LeftToRight,typeface,size,Brushes.Black,1.0);
-        var geometry=formatted.BuildGeometry(new Point(0,0));Rect bounds=geometry.Bounds;geometry.Transform=new TranslateTransform(10-bounds.Left-bounds.Width/2,centerY-bounds.Top-bounds.Height/2);
+        string key=String.Format(System.Globalization.CultureInfo.InvariantCulture,"glyph:{0}|{1}|{2}|{3}|{4:R}|{5:R}",text,face,style,weight,size,centerY);
+        Geometry geometry;
+        lock(iconGeometries){
+            if(!iconGeometries.TryGetValue(key,out geometry)){
+                var typeface=new Typeface(new FontFamily(face),style,weight,FontStretches.Normal);var formatted=new FormattedText(text,System.Globalization.CultureInfo.InvariantCulture,FlowDirection.LeftToRight,typeface,size,Brushes.Black,1.0);
+                geometry=formatted.BuildGeometry(new Point(0,0));Rect bounds=geometry.Bounds;geometry.Transform=new TranslateTransform(10-bounds.Left-bounds.Width/2,centerY-bounds.Top-bounds.Height/2);
+                geometry.Freeze();iconGeometries.Add(key,geometry);
+            }
+        }
         var canvas=GridCanvas(GridFill(geometry));if(strike)canvas.Children.Add(GridStroke("M3.5 10 H16.5",IconLine,null));return canvas;
     }
     internal static FrameworkElement ColorGlyph(Border swatch){
@@ -386,9 +447,9 @@ internal static class Ui {
         double scale=(FitTarget(key)-1.5)/extent,cx=box.X+box.Width/2,cy=box.Y+box.Height/2;var fit=new TransformGroup();fit.Children.Add(new RotateTransform(angle,10,10));fit.Children.Add(new ScaleTransform(scale,scale,cx,cy));fit.Children.Add(new TranslateTransform(10-cx,10-cy));group.Transform=fit;path.Data=group;return path;
     }
     internal const double TopIconScale=0.75;
-    internal static FrameworkElement Icon(string name){if(name=="down")return Chevron();var icon=GridIcon(name) as Canvas;if(icon==null)return GridIcon(name);icon.LayoutTransform=new ScaleTransform(TopIconScale,TopIconScale);foreach(UIElement part in icon.Children){var path=part as Path;if(path!=null&&path.Tag is double)Weight(path,(double)path.Tag*IconScale/TopIconScale);}return icon;}
+    internal static FrameworkElement Icon(string name){if(name=="down")return Chevron();var icon=GridIcon(name) as Canvas;if(icon==null)return GridIcon(name);icon.LayoutTransform=topScale;foreach(UIElement part in icon.Children){var path=part as Path;if(path!=null&&path.Tag is double)Weight(path,(double)path.Tag*IconScale/TopIconScale);}return icon;}
     internal const double ToggleIconScale=0.65;
-    internal static FrameworkElement ToggleIcon(string name){var icon=GridIcon(name) as Canvas;if(icon==null)return GridIcon(name);icon.LayoutTransform=new ScaleTransform(ToggleIconScale,ToggleIconScale);foreach(UIElement part in icon.Children){var path=part as Path;if(path!=null&&path.Tag is double)Weight(path,(double)path.Tag*IconScale/ToggleIconScale);}return icon;}
+    internal static FrameworkElement ToggleIcon(string name){var icon=GridIcon(name) as Canvas;if(icon==null)return GridIcon(name);icon.LayoutTransform=toggleScale;foreach(UIElement part in icon.Children){var path=part as Path;if(path!=null&&path.Tag is double)Weight(path,(double)path.Tag*IconScale/ToggleIconScale);}return icon;}
     internal static FrameworkElement SizedIcon(string name,double scale){var icon=GridIcon(name) as Canvas;if(icon==null)return GridIcon(name);icon.LayoutTransform=new ScaleTransform(scale,scale);foreach(UIElement part in icon.Children){var path=part as Path;if(path!=null&&path.Tag is double)Weight(path,(double)path.Tag*IconScale/scale);}return icon;}
     internal static FrameworkElement InkSizedIcon(string name,double height){
         double scale=(height-IconLine*IconScale)/12;var icon=(Canvas)SizedIcon(name,scale);
@@ -396,7 +457,7 @@ internal static class Ui {
         var slot=new Canvas {Width=bounds.Width*scale,Height=height,VerticalAlignment=VerticalAlignment.Center};Canvas.SetLeft(icon,-bounds.Left*scale);Canvas.SetTop(icon,-bounds.Top*scale);slot.Children.Add(icon);return slot;
     }
     internal static FrameworkElement MenuSourceIcon(){
-        var geometry=Geometry.Parse(GridData("sourceBraceA")).Clone();double fit=15/10.78;
+        var geometry=IconGeometry(GridData("sourceBraceA")).Clone();double fit=15/10.78;
         var place=new TransformGroup();place.Children.Add(new ScaleTransform(fit,fit));place.Children.Add(new TranslateTransform(2.5-0.57*fit,10-6*fit));geometry.Transform=place;
         var line=GridStroke("M0 0",IconLine,null);line.Data=geometry;return GridCanvas(line);
     }
@@ -556,7 +617,7 @@ internal static class Ui {
     internal static FrameworkElement RuleIcon(){var icon=new Grid {Width=18,Height=18};var path=new Path {Data=Geometry.Parse("M 2,9 L 16,9"),StrokeThickness=1.5};path.SetResourceReference(Shape.StrokeProperty,"Ink");icon.Children.Add(path);return icon;}
     internal static FrameworkElement OutlineIcon(){
         var icon=new Canvas {Width=16,Height=16};
-        var lines=new Path {Data=Geometry.Parse("M 5.5,4.5 L 15,4.5 M 5.5,8.5 L 15,8.5 M 5.5,12.5 L 15,12.5"),StrokeThickness=1.1,StrokeStartLineCap=PenLineCap.Round,StrokeEndLineCap=PenLineCap.Round,StrokeLineJoin=PenLineJoin.Round};
+        var lines=new Path {Data=IconGeometry("M 5.5,4.5 L 15,4.5 M 5.5,8.5 L 15,8.5 M 5.5,12.5 L 15,12.5"),StrokeThickness=1.1,StrokeStartLineCap=PenLineCap.Round,StrokeEndLineCap=PenLineCap.Round,StrokeLineJoin=PenLineJoin.Round};
         lines.SetResourceReference(Shape.StrokeProperty,"Ink");icon.Children.Add(lines);
         for(int i=0;i<3;i++){
             var dot=new Ellipse {Width=2,Height=2};
@@ -571,7 +632,7 @@ internal static class Ui {
     internal static Image ListIcon(bool number,bool dark){if(number){return GlyphImage("1",600,dark,14);}var group=new DrawingGroup();group.Children.Add(new GeometryDrawing(Brushes.Transparent,null,new RectangleGeometry(new Rect(0,0,14,18))));group.Children.Add(new GeometryDrawing(MainWindow.ThemeToken("Ink",dark),null,new EllipseGeometry(new Point(7,9),2.4,2.4)));var source=new DrawingImage(group);source.Freeze();return new Image {Source=source,Width=14,Height=18,Tag="bullet"};}
     internal static FrameworkElement TxtIcon(){return ToggleIcon("type");}
     internal const double BarIconSize=16;
-    internal static void NormalizeBarIcons(DependencyObject root){foreach(object child in LogicalTreeHelper.GetChildren(root)){var node=child as DependencyObject;if(node==null)continue;var button=child as Button;if(button!=null){if(!Double.IsNaN(button.Width)&&button.Width<=14)continue;var icon=button.Content as FrameworkElement;var label=icon as StackPanel;if(label!=null&&label.Children.Count>0){var lead=label.Children[0] as FrameworkElement;var normal=lead==null?null:NormalizeIcon(lead);if(normal!=null){normal.Margin=new Thickness(0,0,4,0);label.Children.RemoveAt(0);label.Children.Insert(0,normal);}}else if(icon!=null&&!(icon is TextBlock)){var normal=NormalizeIcon(icon);if(normal!=null){button.Content=null;button.Content=normal;}}continue;}NormalizeBarIcons(node);}}
+    internal static void NormalizeBarIcons(DependencyObject root){foreach(object child in LogicalTreeHelper.GetChildren(root)){var node=child as DependencyObject;if(node==null)continue;var button=child as Button;if(button!=null){if(!Double.IsNaN(button.Width)&&button.Width<=14)continue;var icon=button.Content as FrameworkElement;var label=icon as StackPanel;if(label!=null&&label.Children.Count>0){var lead=label.Children[0] as FrameworkElement;var normal=lead==null?null:NormalizeIcon(lead);if(normal!=null){normal.Margin=new Thickness(0,0,4,0);if(normal!=lead){label.Children.RemoveAt(0);label.Children.Insert(0,normal);}}}else if(icon!=null&&!(icon is TextBlock)){var normal=NormalizeIcon(icon);if(normal!=null&&normal!=icon){button.Content=null;button.Content=normal;}}continue;}NormalizeBarIcons(node);}}
     internal static FrameworkElement NormalizeIcon(FrameworkElement icon){if(IsGrid(icon))return icon;var strokes=new GeometryGroup();var fills=new GeometryGroup();if(!CollectIconGeometry(icon,new Vector(),strokes,fills))return null;if(strokes.Children.Count>0&&fills.Children.Count>0)return null;bool fill=fills.Children.Count>0;var group=fill?fills:strokes;if(group.Children.Count==0)return null;var path=new Path {Data=group,Stretch=Stretch.Uniform,Width=BarIconSize,Height=BarIconSize,StrokeThickness=1.5,StrokeLineJoin=PenLineJoin.Round,StrokeStartLineCap=PenLineCap.Round,StrokeEndLineCap=PenLineCap.Round,HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center,SnapsToDevicePixels=false};var ink=new Binding("Foreground"){RelativeSource=new RelativeSource(RelativeSourceMode.FindAncestor,typeof(Button),1)};if(fill){path.Height=BarIconSize/2;path.SetBinding(Shape.FillProperty,ink);}else path.SetBinding(Shape.StrokeProperty,ink);return path;}
     static bool CollectIconGeometry(DependencyObject node,Vector offset,GeometryGroup strokes,GeometryGroup fills){var element=node as FrameworkElement;if(element!=null&&element.RenderTransform!=null&&!element.RenderTransform.Value.IsIdentity)return false;if(element is TextBlock||element is Image||element is Control)return false;var viewbox=node as Viewbox;if(viewbox!=null)return viewbox.Child==null||CollectIconGeometry(viewbox.Child,offset,strokes,fills);var path=node as Path;if(path!=null){if(path.Data==null)return true;var geometry=path.Data.Clone();if(offset.X!=0||offset.Y!=0){var moved=new GeometryGroup();moved.Children.Add(geometry);moved.Transform=new TranslateTransform(offset.X,offset.Y);geometry=moved;}bool hasStroke=path.ReadLocalValue(Shape.StrokeProperty)!=DependencyProperty.UnsetValue,hasFill=path.ReadLocalValue(Shape.FillProperty)!=DependencyProperty.UnsetValue&&!(path.Fill is SolidColorBrush&&((SolidColorBrush)path.Fill).Color.A==0);bool filled=hasFill&&!hasStroke;if(filled)fills.Children.Add(geometry);else strokes.Children.Add(geometry);return true;}var shape=node as Shape;if(shape!=null)return false;var panel=node as Panel;if(panel!=null){foreach(UIElement child in panel.Children){var item=child as FrameworkElement;if(item==null)continue;if(item.Visibility!=Visibility.Visible)continue;double left=panel is Canvas?Canvas.GetLeft(item):0,top=panel is Canvas?Canvas.GetTop(item):0;if(Double.IsNaN(left))left=0;if(Double.IsNaN(top))top=0;if(!CollectIconGeometry(item,offset+new Vector(left+item.Margin.Left,top+item.Margin.Top),strokes,fills))return false;}return true;}var decorator=node as Decorator;if(decorator!=null)return decorator.Child==null||CollectIconGeometry(decorator.Child,offset,strokes,fills);return false;}
     internal static FrameworkElement FitToolbarIcon(FrameworkElement icon){icon.Margin=new Thickness(0);return new Viewbox {Width=20,Height=20,Child=icon,Stretch=Stretch.Uniform,HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center};}
@@ -579,7 +640,7 @@ internal static class Ui {
     internal const double SplitChevronStroke=0.9375/SplitChevronScale;
     internal static FrameworkElement TightChevron(){var box=new Grid {Width=(10+SplitChevronStroke)*SplitChevronScale,Height=15,VerticalAlignment=VerticalAlignment.Center};var icon=Chevron(SplitChevronScale,SplitChevronStroke);icon.HorizontalAlignment=HorizontalAlignment.Center;box.Children.Add(icon);return box;}
     internal static FrameworkElement Chevron(){return Chevron(SplitChevronScale,SplitChevronStroke);}
-    internal static FrameworkElement Chevron(double scale,double stroke){var box=new Canvas {Width=12,Height=12,RenderTransformOrigin=new Point(0.5,0.5),RenderTransform=new ScaleTransform(scale,scale)};var path=new Path {Data=Geometry.Parse(ChevronGeometry),StrokeThickness=stroke,StrokeStartLineCap=PenLineCap.Round,StrokeEndLineCap=PenLineCap.Round,StrokeLineJoin=PenLineJoin.Round};path.SetResourceReference(Shape.StrokeProperty,"Ink");box.Children.Add(path);return box;}
+    internal static FrameworkElement Chevron(double scale,double stroke){var box=new Canvas {Width=12,Height=12,RenderTransformOrigin=new Point(0.5,0.5),RenderTransform=new ScaleTransform(scale,scale)};var path=new Path {Data=IconGeometry(ChevronGeometry),StrokeThickness=stroke,StrokeStartLineCap=PenLineCap.Round,StrokeEndLineCap=PenLineCap.Round,StrokeLineJoin=PenLineJoin.Round};path.SetResourceReference(Shape.StrokeProperty,"Ink");box.Children.Add(path);return box;}
     internal static void ApplyQuickCommandStyle(Button button,FrameworkElement glyph){button.Width=SquareSize;button.Height=SquareSize;button.MinWidth=SquareSize;button.MinHeight=SquareSize;button.Padding=new Thickness(4);button.Margin=new Thickness(1,0,1,0);button.Focusable=false;button.HorizontalContentAlignment=HorizontalAlignment.Center;button.VerticalContentAlignment=VerticalAlignment.Center;if(glyph!=null){glyph.Width=20;glyph.Height=20;glyph.HorizontalAlignment=HorizontalAlignment.Center;glyph.VerticalAlignment=VerticalAlignment.Center;}}
     internal static ScrollViewer SlimHorizontal(FrameworkElement content,Panel host){
         var scroll=new ScrollViewer {Content=content,HorizontalScrollBarVisibility=ScrollBarVisibility.Hidden,VerticalScrollBarVisibility=ScrollBarVisibility.Disabled,Background=Brushes.Transparent,Focusable=false};
@@ -643,18 +704,17 @@ internal static class Ui {
         var border=new Border {Child=body,Padding=new Thickness(0,4,0,4)};ribbon.Children.Add(border);return border;
     }
 internal sealed class ChromeInkConverter : IMultiValueConverter {
-    static readonly System.Collections.Generic.Dictionary<string,double> centres=new System.Collections.Generic.Dictionary<string,double>();
+    struct InkMetrics {internal double Centre,Height;}
+    static readonly Dictionary<string,InkMetrics> centres=new Dictionary<string,InkMetrics>();
     internal static bool CanMeasureCaption(string text){return !String.IsNullOrEmpty(text)&&text.Length<=256;}
     internal static double InkCentre(FormattedText formatted,string key){
-        double centre;if(centres.TryGetValue(key,out centre))return centre;
+        InkMetrics metrics;if(centres.TryGetValue(key,out metrics))return metrics.Centre;
         double w=Math.Ceiling(formatted.WidthIncludingTrailingWhitespace)+8,h=Math.Ceiling(formatted.Height)+8;
         if(!(w>=1&&w<=2048&&h>=1&&h<=256))return Double.NaN;
-        int width=(int)w,height=(int)h;
-        var visual=new DrawingVisual();using(var dc=visual.RenderOpen())dc.DrawText(formatted,new Point(4,4));
-        var bitmap=new System.Windows.Media.Imaging.RenderTargetBitmap(width,height,96,96,PixelFormats.Pbgra32);bitmap.Render(visual);var pixels=new byte[width*height*4];bitmap.CopyPixels(pixels,width*4,0);int top=height,bottom=-1;
-        for(int y=0;y<height;y++)for(int x=0;x<width;x++)if(pixels[(y*width+x)*4+3]>=64){top=Math.Min(top,y);bottom=Math.Max(bottom,y);}
-        if(bottom<top){Rect ink=formatted.BuildGeometry(new Point()).Bounds;if(ink.IsEmpty)return Double.NaN;centre=ink.Top+ink.Height/2;}else centre=(top+bottom+1)/2.0-4;
-        if(centres.Count>=256)centres.Clear();centres[key]=centre;return centre;
+        double extent=formatted.Extent,bottom=formatted.Height+formatted.OverhangAfter;
+        if(!(extent>0)||Double.IsInfinity(extent)||Double.IsInfinity(bottom))return Double.NaN;
+        metrics.Height=formatted.Height;metrics.Centre=(Math.Round(bottom-extent)+Math.Round(bottom))/2;
+        if(centres.Count>=256)centres.Clear();centres[key]=metrics;return metrics.Centre;
     }
     public object Convert(object[] values,Type targetType,object parameter,System.Globalization.CultureInfo culture){
         if(values.Length<2||!(values[1] is double))return Transform.Identity;
@@ -666,13 +726,19 @@ internal sealed class ChromeInkConverter : IMultiValueConverter {
         if(access!=null){text=text.Replace("_","");if(text.Length==0)return Transform.Identity;}
         FontFamily family=System.Windows.Documents.TextElement.GetFontFamily(element);double size=System.Windows.Documents.TextElement.GetFontSize(element);if(family==null||size<=0)return Transform.Identity;
         var face=new Typeface(family,System.Windows.Documents.TextElement.GetFontStyle(element),System.Windows.Documents.TextElement.GetFontWeight(element),System.Windows.Documents.TextElement.GetFontStretch(element));
-        var formatted=new FormattedText(text,System.Globalization.CultureInfo.InvariantCulture,FlowDirection.LeftToRight,face,size,Brushes.Black,null,TextFormattingMode.Display,1.0);
         string key=family.Source+"|"+size+"|"+face.Style+"|"+face.Weight+"|"+face.Stretch+"|"+text;
-        if(block!=null){int at=0;foreach(var inline in block.Inlines){var run=inline as System.Windows.Documents.Run;if(run==null||run.Text.Length==0)continue;if(at+run.Text.Length<=text.Length)formatted.SetFontWeight(run.FontWeight,at,run.Text.Length);key+="|"+run.Text.Length+":"+run.FontWeight;at+=run.Text.Length;}}
-        double centre=InkCentre(formatted,key);if(Double.IsNaN(centre))return Transform.Identity;
-        double height=field==null?(double)values[1]:formatted.Height;
+        if(block!=null)foreach(var inline in block.Inlines){var run=inline as System.Windows.Documents.Run;if(run!=null&&run.Text.Length>0)key+="|"+run.Text.Length+":"+run.FontWeight;}
+        double centre,height=(double)values[1];InkMetrics metrics;
+        if(centres.TryGetValue(key,out metrics)){
+            centre=metrics.Centre;if(field!=null)height=metrics.Height;
+        }else{
+            var formatted=new FormattedText(text,System.Globalization.CultureInfo.InvariantCulture,FlowDirection.LeftToRight,face,size,Brushes.Black,null,TextFormattingMode.Display,1.0);
+            if(block!=null){int at=0;foreach(var inline in block.Inlines){var run=inline as System.Windows.Documents.Run;if(run==null||run.Text.Length==0)continue;if(at+run.Text.Length<=text.Length)formatted.SetFontWeight(run.FontWeight,at,run.Text.Length);at+=run.Text.Length;}}
+            centre=InkCentre(formatted,key);if(Double.IsNaN(centre))return Transform.Identity;
+            if(field!=null)height=formatted.Height;
+        }
         double offset=height/2-centre;if(field!=null)offset+=(field.Padding.Bottom-field.Padding.Top)/2;
-        return new TranslateTransform(0,offset);
+        var transform=new TranslateTransform(0,offset);transform.Freeze();return transform;
     }
     public object[] ConvertBack(object value,Type[] targetTypes,object parameter,System.Globalization.CultureInfo culture){throw new NotSupportedException();}
 }

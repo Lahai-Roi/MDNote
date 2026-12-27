@@ -433,6 +433,32 @@ internal static class InputRuleProbe {
             if (Hybrid && place[3].Contains("breaks") && (text[0] == "hangul" || text[0] == "dash" || text[0] == "pipe"))
                 foreach (string newline in new[] { "CRLF", "CR" }) Typed(place, text, newline);
         }
+        if (!Hybrid) return;
+        if (view == "basic") {
+            expected = "a*foo*";
+            expectedCaret = 1;
+            singleUndo = true;
+            Marked("typing-run.repair", "LF", "redo", "^_foo_", 0, delegate(SourceEditor source) {
+                source.TextArea.PerformTextInput("a");
+                if (source.CaretOffset != 1) throw new InvalidOperationException("typed caret " + source.CaretOffset);
+                window.ProbeUndo();
+                if (source.Document.Text != "_foo_" || source.CaretOffset != 0) throw new InvalidOperationException("undo caret " + source.CaretOffset);
+                window.ProbeRedo();
+            });
+        }
+        foreach (string[] place in new[] { TypedPlaces[0], TypedPlaces[1] })
+            foreach (string[] text in new[] { new[] { "wide-space", "\u3000" }, new[] { "line-separator", "\u2028" }, new[] { "cjk", "漢字" } })
+                Typed(place, text, "LF");
+        foreach (string method in new[] { "type", "commit" }) {
+            EditRow("typing-run", new[] { "literal", "==a =^===", method+":가", view=="basic" ? "==a ==가^==" : "==a =가^===" }, "LF", "", "", 0);
+            EditRow("typing-run", new[] { "escaped", "a \\=^===", method+":가", "a \\=가^===" }, "LF", "", "", 0);
+            EditRow("typing-run", new[] { "spaced-tag", "<ins>**a**</ins >^", method+":가", "<ins>**a가^**</ins >" }, "LF", "", "", 0);
+            EditRow("typing-run", new[] { "quoted-tag", "<ins title=\">**\">**a**</ins >^", method+":가", "<ins title=\">**\">**a가^**</ins >" }, "LF", "", "", 0);
+        }
+        if (view == "live") {
+            EditRow("typing-run", new[] { "inner-space", "aa **xy^** bb", "type: ", "aa **xy** ^ bb" }, "LF", "", "", 0);
+            EditRow("typing-run", new[] { "inner-space", "aa **xy^** bb", "commit: ", "aa **xy ^** bb" }, "LF", "", "", 0);
+        }
     }
 
     static readonly string[] Payloads = { "html", "own", "plain", "url", "lines" };
@@ -717,7 +743,8 @@ internal static class InputRuleProbe {
         new[] { "mid-end", "| a $p+q$^ b | r |", "bs", "| a ^ b | r |" }, new[] { "mid-start", "| a ^$p+q$ b | r |", "del", "| a ^ b | r |" },
         new[] { "mid-end", "| a $p+q$^ b | r |", "wordbs", "| a ^ b | r |" }, new[] { "mid-start", "| a ^$p+q$ b | r |", "worddel", "| a ^ b | r |" },
         new[] { "escape", "| $\\|x\\|$^ | r |", "bs", "| ^ | r |" }, new[] { "open-row", "$p+q$^ | r", "bs", "| | r" }, new[] { "open-row", "$p+q$^ | r", "wordbs", "| | r" },
-        new[] { "after-bold", "| **$x$**^ | r |", "bs", "| ^$x$ | r |" }, new[] { "bold-end", "| **$x$^** | r |", "bs", "| ^ | r |" },
+        new[] { "after-bold", "| **$x$**^ | r |", "bs", "| ^ | r |" }, new[] { "bold-end", "| **$x$^** | r |", "bs", "| ^ | r |" },
+        new[] { "before-bold", "| ^**$x$** | r |", "del", "| ^ | r |" },
         new[] { "bold-end", "| **$p + q$^** | r |", "wordbs", "| ^ | r |" },
         new[] { "sel-start", "| ^$^p+q$ | r |", "bs", "| ^ | r |" }, new[] { "sel-start", "| ^$^p+q$ | r |", "del", "| ^ | r |" }, new[] { "sel-start", "| ^$^p+q$ | r |", "cut", "| ^ | r |" },
         new[] { "sel-inside", "| $p^+^q$ | r |", "bs", "| ^ | r |" }, new[] { "sel-escape", "| $x\\^|^$ | r |", "bs", "| ^ | r |" },
@@ -820,8 +847,13 @@ internal static class InputRuleProbe {
             }
         }
         if (view == "basic") {
-            EditRow("body-formula", new[] { "after-bold", "**$x$**^", "bs", "^$x$" }, "LF", "aa ", " bb", 0);
+            EditRow("body-formula", new[] { "after-bold", "**$x$**^", "bs", "^" }, "LF", "aa ", " bb", 0);
             EditRow("body-formula", new[] { "bold-end", "**$x$^**", "bs", "^" }, "LF", "aa ", " bb", 0);
+            EditRow("body-formula", new[] { "before-bold", "^**$x$**", "del", "^" }, "LF", "", "", 0);
+            EditRow("body-formula", new[] { "nested", "^<ins>**$x$**</ins >", "del", "^" }, "LF", "aa ", " bb", 0);
+            EditRow("body-formula", new[] { "bold-more", "^**$x$ab**", "del", "**ab**" }, "LF", "aa ", " bb", 0);
+        } else {
+            EditRow("body-formula", new[] { "before-bold", "^**$x$**", "del", "^*$x$**" }, "LF", "", "", 0);
         }
         foreach (string[] item in new[] {
             new[] { "slash-break", "| foo | x |", "p\\\nq", "| p\\\\<br>q | x |" }, new[] { "slash-break-code", "| `a\\foo` | x |", "\nq", "| `a\\foo` | x |" }
@@ -1081,12 +1113,39 @@ internal static class InputRuleProbe {
             string value = item[2], ended = item[3], result = view == "basic" ? item[4] : item[5];
             bool refused = result == null;
             expected = Head + (result ?? item[1].Replace("^", ""));
+            expectedNotice = refused;
+            singleUndo = !refused;
             Marked("span." + item[0], "LF", "commit", Head + item[1], 3, delegate(SourceEditor source) {
                 if (ended.Length > 0) window.HtmlProbeSession.NoteStyleEnded(source.CaretOffset, ended);
                 Commit(source, value);
                 if (refused != (outcome == "refused")) throw new InvalidOperationException("outcome " + (outcome ?? "applied"));
             });
         }
+        foreach (string method in new[] { "input", "commit" }) {
+            ClosingInput("end-bold", method, "***a***^", "**", "가", "***a**가^*", false);
+            ClosingInput("end-italic", method, "***a***^", "*", "가", "***a*가^**", false);
+            ClosingInput("repair", method, "_a_^", "*", "x", "*a*x^", false);
+            if (view == "live") ClosingInput("end-italic-pipe", method, Head + "| [_a_^] | z |\n\n[_a_]: /u", "*", "|",
+                Head + "| [_a_\\|^][_a_] | z |\n\n[_a_]: /u", false);
+            ClosingInput("end-underline", method, "<ins>**a**</ins >^", "</ins>", "가", "<ins>**a**</ins >**가^**", false);
+            foreach (string value in new[] { "|", "\\" }) {
+                string kind = value == "|" ? "pipe" : "slash", escaped = "\\" + value;
+                ClosingInput("partial-" + kind, method, Head + "| **`a`**^ | z |", "`", value, Head + "| **`a`" + escaped + "^** | z |", false);
+                ClosingInput("pending-" + kind, method, Head + "| **a^** b | z |", "", value,
+                    Head + "| **a " + escaped + (view == "basic" ? "**^" : "^**") + " b | z |", true);
+            }
+        }
+    }
+    static void ClosingInput(string name, string method, string marked, string ended, string value, string result, bool pending) {
+        expected = result.Replace("^", "");
+        expectedCaret = result.IndexOf('^');
+        singleUndo = !pending;
+        Marked("closing." + name, "LF", method, marked, marked.StartsWith(Head, StringComparison.Ordinal) ? 3 : 0, delegate(SourceEditor source) {
+            if (ended.Length > 0) window.HtmlProbeSession.NoteStyleEnded(source.CaretOffset, ended);
+            if (pending) source.TextArea.PerformTextInput(" ");
+            if (method == "commit") Commit(source, value);
+            else source.TextArea.PerformTextInput(value);
+        });
     }
 
     static readonly string[][] ArmedStyles = {
@@ -1110,6 +1169,20 @@ internal static class InputRuleProbe {
         });
     }
     static void ArmedAboveRule() {
+        foreach (string newline in new[] { "LF", "CRLF", "CR" }) {
+            EditRow("gap-shape", new[] { "rule", "aa\n^\n" + Grid, "commit:---", "aa\n\n---^\n\n" + Grid }, newline, "", "", 0);
+            EditRow("gap-shape", new[] { "heading", "aa\n^\n" + Grid, "commit:# h", "aa\n# h^\n\n" + Grid }, newline, "", "", 0);
+            EditRow("gap-shape", new[] { "list", "aa\n^\n" + Grid, "commit:- item", "aa\n- item^\n\n" + Grid }, newline, "", "", 0);
+        }
+        EditRow("gap-shape", new[] { "table", "aa\n\n^\n" + Grid, "commit:" + Grid, "aa\n\n" + Grid + "\n\n" + Grid }, "LF", "", "", 0);
+        foreach (string method in new[] { "input", "commit" }) {
+            expected = "aa\r\n가\n\n" + Grid;
+            expectedCaret = "aa\r\n가".Length;
+            singleUndo = true;
+            Marked("gap-shape.mixed", "mixed", method, "aa\r\n^\n" + Grid, 0, delegate(SourceEditor source) {
+                if (method == "commit") Commit(source, "가"); else source.TextArea.PerformTextInput("가");
+            });
+        }
         foreach (string[] rule in RuleRows) foreach (string method in new[] { "input", "commit" }) {
             foreach (string newline in new[] { "LF", "CRLF" }) { RuleCase(Unarmed, rule, newline, method); RuleCase(ArmedStyles[0], rule, newline, method); }
             for (int i = 1; i < ArmedStyles.Length; i++) RuleCase(ArmedStyles[i], rule, "LF", method);

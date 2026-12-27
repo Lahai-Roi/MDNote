@@ -2119,6 +2119,37 @@ internal static class UiFixProbe {
             }
             Check(ref all,report,"h4 all 11 table tool buttons stay inside a 360 px window",rowShown&&inside>=11&&outside==0,
                 "shown="+rowShown+" inside="+inside+" outside="+outside+" width="+limit.ToString("0.#"));
+            foreach(bool searchFirst in new[]{false,true}){
+                var orderWin=NewWindow();
+                try{
+                    orderWin.Width=760;orderWin.Height=520;orderWin.Show();Pump();
+                    orderWin.SetText("intro\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n");orderWin.SetMode(true);Pump();
+                    var orderSource=(SourceEditor)FieldOf(orderWin,"source");
+                    var orderRoot=FieldOf(orderWin,"root") as Panel;
+                    var orderRibbon=FieldOf(orderWin,"ribbonHost") as Border;
+                    var orderSearch=FieldOf(orderWin,"searchHost") as Border;
+                    var orderTable=FieldOf(orderWin,"tableToolsHost") as Border;
+                    bool orderMatched;
+                    if(searchFirst){
+                        orderMatched=!(bool)FieldOf(orderWin,"tableToolsBuilt");
+                        Call(orderWin,"ShowSearch");Pump();
+                        orderSource.Select(orderSource.Text.IndexOf("| 1",StringComparison.Ordinal)+2,0);
+                        Call(orderWin,"UpdateTableTools");Pump();
+                    }else{
+                        orderSource.Select(orderSource.Text.IndexOf("| 1",StringComparison.Ordinal)+2,0);
+                        Call(orderWin,"UpdateTableTools");Pump();
+                        orderMatched=!(bool)FieldOf(orderWin,"searchBuilt");
+                        Call(orderWin,"ShowSearch");Pump();
+                    }
+                    orderWin.UpdateLayout();
+                    double ry=orderRibbon!=null&&orderRoot!=null?orderRibbon.TranslatePoint(new Point(0,0),orderRoot).Y:-1;
+                    double sy=orderSearch!=null&&orderRoot!=null?orderSearch.TranslatePoint(new Point(0,0),orderRoot).Y:-1;
+                    double ty=orderTable!=null&&orderRoot!=null?orderTable.TranslatePoint(new Point(0,0),orderRoot).Y:-1;
+                    bool stacked=orderMatched&&orderSearch!=null&&orderTable!=null&&orderSearch.Visibility==Visibility.Visible&&orderTable.Visibility==Visibility.Visible&&ry>=0&&sy>ry+10&&ty>sy+10;
+                    Check(ref all,report,"h4b search bar sits above table toolbar ("+(searchFirst?"search-first":"table-first")+")",stacked,
+                        "orderMatched="+orderMatched+" ribbonY="+ry.ToString("0.#")+" searchY="+sy.ToString("0.#")+" tableY="+ty.ToString("0.#"));
+                }finally{Discard(orderWin);orderWin.Close();Pump();}
+            }
             /* h5: line spacing keeps the reading place when the caret line is off screen. */
             window.Width=700;window.Height=520;window.UpdateLayout();
             WaitUntil(delegate{window.UpdateLayout();return Math.Abs(window.ActualWidth-700)<=5;},300,"h5 700px layout",ref all,report);
@@ -2431,11 +2462,11 @@ internal static class UiFixProbe {
         var editor=FieldValue<SourceEditor>(window,"source");
         try{
             window.SetText("view settings\n");window.SetMode(true);Pump();
-            FieldSet(window,"imeComposing",true);
+            editor.SimulateImeComposition();
             Call(window,"SetLinePercent",200.0);Call(window,"SetWrapNow",false);Call(window,"SetBaseFont",editor.FontFamily.Source,18.0);
             bool queued=(bool)FieldOf(window,"linePercentQueued")&&(bool)FieldOf(window,"wrapQueued")&&FieldOf(window,"pendingViewSettings")!=null;
-            FieldSet(window,"imeComposing",false);Pump();
-            Check(ref all,report,"R8-02 idle editor defers view changes without recursion",queued&&!(bool)FieldOf(window,"linePercentQueued")&&!(bool)FieldOf(window,"wrapQueued")&&FieldOf(window,"pendingViewSettings")==null&&Math.Abs((double)FieldOf(window,"linePercent")-200)<.01&&!(bool)FieldOf(window,"wordWrap")&&Math.Abs(editor.FontSize-18)<.01,"queued="+queued);
+            editor.AbandonComposition("view probe");Pump();
+            Check(ref all,report,"R8-02 composition defers view changes until settlement",queued&&!(bool)FieldOf(window,"linePercentQueued")&&!(bool)FieldOf(window,"wrapQueued")&&FieldOf(window,"pendingViewSettings")==null&&Math.Abs((double)FieldOf(window,"linePercent")-200)<.01&&!(bool)FieldOf(window,"wordWrap")&&Math.Abs(editor.FontSize-18)<.01,"queued="+queued);
             editor.SimulateImeCommit(1);
             Call(window,"SetLinePercent",125.0);Call(window,"SetWrapNow",true);Call(window,"SetBaseFont",editor.FontFamily.Source,20.0);
             bool parked=(bool)FieldOf(window,"linePercentQueued")&&(bool)FieldOf(window,"wrapQueued")&&FieldOf(window,"pendingViewSettings")!=null;
@@ -2461,7 +2492,7 @@ internal static class UiFixProbe {
             bool folderKept=(int)FieldOf(window,"folderRootRequest")==123&&(int)FieldOf(window,"pendingFolderPick")==123;
             Check(ref all,report,"R8-24 automatic refresh cannot supersede pending manual folder pick",folderKept,"pending="+FieldOf(window,"pendingFolderPick")+" request="+FieldOf(window,"folderRootRequest"));
         }catch(Exception error){all=false;report.Append("FAIL R8 view fixes exception: ").Append(OneLine(error.ToString())).Append('\n');}
-        finally{FieldSet(window,"imeComposing",false);FieldSet(window,"pendingFolderPick",0);if(editor!=null)editor.ResetCompositionSimulation();Discard(window);window.Close();}
+        finally{FieldSet(window,"pendingFolderPick",0);if(editor!=null)editor.ResetCompositionSimulation();Discard(window);window.Close();}
     }
     static void VerifyInkRegistryPruning(ref bool all,StringBuilder report){
         var paths=(IList)typeof(Ui).GetField("inkPaths",Members).GetValue(null);
@@ -2845,7 +2876,8 @@ internal static class UiFixProbe {
             WaitUntil(delegate{return scrollHost==null||scrollHost.VerticalOffset>0;},400,"p2-4 outline scroll 90",ref all,report);
             double scrollBefore=scrollHost==null?0:scrollHost.VerticalOffset;
             object beforeScrollRefresh=outline.Items.Count>0?outline.Items[0]:null;
-            int expectedScrollCount=outline.Items.Count;
+            int expectedScrollCount=outline.Items.Count+1;
+            source.Document.Insert(source.Document.TextLength,"\n# 스크롤 확인");
             Call(window,"RefreshOutline");
             WaitUntil(delegate{var t=FieldOf(window,"sourceOutlineTask") as System.Threading.Tasks.Task;return (t==null||t.IsCompleted)&&outline.Items.Count==expectedScrollCount&&outline.Items.Count>=2&&outline.Items[0]!=null&&!Object.ReferenceEquals(outline.Items[0],beforeScrollRefresh);},500,"p2-4 RefreshOutline after scroll",ref all,report);
             double scrollAfter=scrollHost==null?0:scrollHost.VerticalOffset;

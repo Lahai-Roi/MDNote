@@ -850,6 +850,10 @@ internal static class HtmlPasteProbeRunner {
             "<div style=\"color:#d4d4d4;background-color:#1e1e1e;font-family:Consolas,monospace;white-space:pre;\"><div><span style=\"color:#569cd6;\">const</span> x = 1;</div><div><br></div><div>    <span style=\"color:#c586c0;\">return</span> x;</div></div>",
             "```\nconst x = 1;\n\n    return x;\n```");
         Exact("R42-03 pre with child line divs preserves line breaks", "<pre><div>line1</div><div>line2</div></pre>", "```\nline1\nline2\n```");
+        Exact("pre standalone br between line divs keeps one blank line",
+            "<pre><div>a</div><br><div>b</div></pre>", "```\na\n\nb\n```");
+        Exact("white-space:pre consecutive standalone breaks each keep one blank line",
+            "<div style=\"white-space:pre\"><div>a</div><br><br><div>b</div></div>", "```\na\n\n\nb\n```");
         Exact("R42-04 Chrome font-weight heading omits duplicate bold", "<h2 style=\"font-weight:700\">Section Title</h2>", "## Section Title");
         Exact("R42-04 Chrome wrapped span font-weight heading omits duplicate bold", "<h3><span style=\"font-weight:700\">Wrapped Title</span></h3>", "### Wrapped Title");
         Exact("R42-04 Chrome role=heading font-weight omits duplicate bold", "<div role=\"heading\" aria-level=\"2\" style=\"font-weight:bold\">Role Title</div>", "## Role Title");

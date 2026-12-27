@@ -17,13 +17,22 @@ internal static class DetailsFold {
     }
 
     sealed class Overrides : ILineTracker {
+        readonly TextDocument document;
         internal readonly Dictionary<DocumentLine, bool> Expanded = new Dictionary<DocumentLine, bool>();
-        internal Overrides(TextDocument document) { document.LineTrackers.Add(this); }
+        internal Overrides(TextDocument document) { this.document = document; document.LineTrackers.Add(this); }
         public void BeforeRemoveLine(DocumentLine line) { Expanded.Remove(line); }
         public void RebuildDocument() { Expanded.Clear(); }
         public void SetLineLength(DocumentLine line, int newTotalLength) { }
         public void LineInserted(DocumentLine insertionPos, DocumentLine newLine) { }
-        public void ChangeComplete(DocumentChangeEventArgs e) { }
+        public void ChangeComplete(DocumentChangeEventArgs e) {
+            if (Expanded.Count == 0) return;
+            DocumentLine prefix;
+            var shifted = HeadingFold.ShiftedHost(document, e, out prefix);
+            bool value;
+            if (shifted == null || !Expanded.TryGetValue(prefix, out value)) return;
+            Expanded.Remove(prefix);
+            Expanded[shifted] = value;
+        }
     }
     static readonly ConditionalWeakTable<TextDocument, Overrides> overrides = new ConditionalWeakTable<TextDocument, Overrides>();
 
@@ -68,7 +77,14 @@ internal static class DetailsFold {
 
     static InlineHtml.Tag ReadTag(TextDocument document, DocumentLine line, Func<DocumentLine, bool> literal,
         bool summary, out string text) {
+        bool combined;
+        return ReadTag(document, line, literal, summary, out text, out combined);
+    }
+
+    static InlineHtml.Tag ReadTag(TextDocument document, DocumentLine line, Func<DocumentLine, bool> literal,
+        bool summary, out string text, out bool combined) {
         text = null;
+        combined = false;
         if (line.Length < 9 || line.Length > MarkdownLivePreview.ParseLimit) return null;
         int head = Math.Min(5, line.Length), p = 0;
         while (p < head) {
@@ -89,6 +105,7 @@ internal static class DetailsFold {
         if (InlineHtml.DetailsSummaryLine(value, out detTag, out sumTag)) {
             if (literal(line)) return null;
             text = value;
+            combined = true;
             return detTag;
         }
         if (!summary) return null;
@@ -143,25 +160,149 @@ internal static class DetailsFold {
         return false;
     }
 
-    internal static List<Block> EnclosingBlocks(TextDocument document, DocumentLine target, Func<DocumentLine, bool> literal, bool headingBoundary = false) {
-        var found = new List<Block>();
-        if (document == null || target == null || target.IsDeleted) return found;
-        int depth = 0, floor = target.LineNumber - MarkdownLivePreview.HtmlLineLimit;
-        for (DocumentLine line = target; line != null && line.LineNumber >= floor; line = line.PreviousLine) {
-            string ignored;
-            InlineHtml.Tag tag = ReadTag(document, line, literal, false, out ignored);
-            if (tag == null) continue;
-            if (tag.Closing) { if (line != target) depth++; continue; }
-            if (depth > 0) { depth--; continue; }
-            Block block;
-            if (TryFindBlockFromOpener(document, line, literal, out block) &&
-                (headingBoundary ? target.LineNumber < block.Closer.LineNumber :
-                block.Summary.LineNumber < target.LineNumber && target.LineNumber <= block.Closer.LineNumber)) {
-                found.Add(block);
-                if (found.Count >= MarkdownLivePreview.HtmlMaxLevels) break;
+    const int PageSize = MarkdownLivePreview.HtmlLineLimit;
+    struct TagRow {
+        internal int Number;
+        internal DocumentLine Line;
+        internal bool Summary, Closing, Combined, Open;
+    }
+    sealed class Enclosure {
+        internal Block Block;
+        internal int Opener, Summary, Closer;
+        internal Enclosure Child;
+    }
+    sealed class EnclosurePage {
+        readonly int first;
+        readonly List<TagRow> rows = new List<TagRow>();
+        readonly bool[] hidden;
+        Enclosure[] cover;
+        WeakReference owner;
+        internal EnclosurePage(int first, List<TagRow> previous, List<TagRow> current, List<TagRow> next) {
+            this.first = first;
+            if (previous != null) rows.AddRange(previous);
+            rows.AddRange(current);
+            if (next != null) rows.AddRange(next);
+            hidden = new bool[rows.Count];
+        }
+        internal Enclosure At(int number, Func<DocumentLine, bool> literal, object stableOwner) {
+            if (rows.Count == 0) return null;
+            if (stableOwner != null && owner != null && Object.ReferenceEquals(owner.Target, stableOwner))
+                return cover[number - first];
+            owner = null;
+            for (int i = 0; i < rows.Count; i++) {
+                TagRow row = rows[i];
+                if (stableOwner == null && Math.Abs(row.Number - number) > PageSize) continue;
+                bool skip = literal(row.Line);
+                if (hidden[i] == skip) continue;
+                hidden[i] = skip;
+                cover = null;
+            }
+            if (cover == null) Build();
+            if (stableOwner != null) owner = new WeakReference(stableOwner);
+            return cover[number - first];
+        }
+        void Build() {
+            var stack = new int[MarkdownLivePreview.HtmlMaxLevels];
+            var summaries = new int[stack.Length];
+            cover = new Enclosure[PageSize];
+            int depth = 0;
+            for (int i = 0; i < rows.Count; i++) {
+                if (hidden[i]) continue;
+                TagRow row = rows[i];
+                if (row.Summary) {
+                    if (depth > 0 && summaries[depth - 1] < 0) summaries[depth - 1] = i;
+                } else if (!row.Closing) {
+                    if (depth == stack.Length) {
+                        depth--;
+                        Array.Copy(stack, 1, stack, 0, depth);
+                        Array.Copy(summaries, 1, summaries, 0, depth);
+                    }
+                    stack[depth] = i;
+                    summaries[depth++] = row.Combined ? i : -1;
+                } else if (depth > 0) {
+                    TagRow open = rows[stack[--depth]];
+                    if (summaries[depth] < 0 || row.Number - open.Number > PageSize) continue;
+                    TagRow summary = rows[summaries[depth]];
+                    var block = new Block { Opener = open.Line, Summary = summary.Line, Closer = row.Line, HasOpenAttribute = open.Open };
+                    Enclosure chain = null;
+                    int last = Math.Min(PageSize - 1, row.Number - first);
+                    for (int p = Math.Max(0, open.Number - first); p <= last; p++) {
+                        if (chain == null || chain.Child != cover[p])
+                            chain = new Enclosure { Block = block, Child = cover[p], Opener = open.Number, Summary = summary.Number, Closer = row.Number };
+                        cover[p] = chain;
+                    }
+                }
             }
         }
-        found.Reverse();
+    }
+    sealed class EnclosureIndex {
+        ITextSourceVersion version;
+        Dictionary<int, List<TagRow>> tags;
+        Dictionary<int, EnclosurePage> pages;
+        static bool NotLiteral(DocumentLine line) { return false; }
+        static readonly Func<DocumentLine, bool> raw = NotLiteral;
+        List<TagRow> Tags(TextDocument document, int first) {
+            if (first < 1 || first > document.LineCount) return null;
+            List<TagRow> result;
+            if (tags.TryGetValue(first, out result)) return result;
+            result = new List<TagRow>();
+            DocumentLine line = document.GetLineByNumber(first);
+            for (int i = 0; i < PageSize && line != null; i++, line = line.NextLine) {
+                string text;
+                bool combined;
+                var tag = ReadTag(document, line, raw, true, out text, out combined);
+                if (tag == null) continue;
+                result.Add(new TagRow { Number = first + i, Line = line, Summary = tag.Name == "summary",
+                    Closing = tag.Closing, Combined = combined, Open = !tag.Closing && tag.Name == "details" && HasOpenAttribute(text, tag) });
+            }
+            tags.Add(first, result);
+            return result;
+        }
+        internal Enclosure At(TextDocument document, int number, Func<DocumentLine, bool> literal, object stableOwner) {
+            if (pages == null || !Object.ReferenceEquals(version, document.Version)) {
+                version = document.Version;
+                tags = new Dictionary<int, List<TagRow>>();
+                pages = new Dictionary<int, EnclosurePage>();
+            }
+            int first = PageStart(number);
+            EnclosurePage page;
+            if (!pages.TryGetValue(first, out page)) {
+                page = new EnclosurePage(first, Tags(document, first - PageSize), Tags(document, first), Tags(document, first + PageSize));
+                pages.Add(first, page);
+            }
+            return page.At(number, literal, stableOwner);
+        }
+    }
+    static readonly ConditionalWeakTable<TextDocument, EnclosureIndex> indexes = new ConditionalWeakTable<TextDocument, EnclosureIndex>();
+    static int PageStart(int number) { return number - (number - 1) % PageSize; }
+    internal static int PageThrough(TextDocument document, int number) {
+        return Math.Min(document.LineCount, PageStart(number) + 2 * PageSize - 1);
+    }
+    internal static bool SameBoundary(TextDocument document, int from, int to, int depth, Func<DocumentLine, bool> literal, object stableOwner) {
+        var index = indexes.GetValue(document, d => new EnclosureIndex());
+        Enclosure start = index.At(document, from, literal, stableOwner);
+        Enclosure end = index.At(document, to, literal, stableOwner);
+        while (start != null && start.Opener < from && start.Closer > from && end != null && end.Closer > to) {
+            if (start.Block.Opener != end.Block.Opener) return false;
+            start = start.Child;
+            end = end.Child;
+            depth--;
+        }
+        return depth == 0 && (start == null || start.Opener == from || start.Closer == from) &&
+            (end == null || end.Closer == to);
+    }
+    internal static List<Block> EnclosingBlocks(TextDocument document, DocumentLine target, Func<DocumentLine, bool> literal, bool headingBoundary = false) {
+        return IndexedEnclosures(document, target, literal, headingBoundary, null);
+    }
+    internal static List<Block> IndexedEnclosures(TextDocument document, DocumentLine target, Func<DocumentLine, bool> literal,
+        bool headingBoundary, object stableOwner) {
+        var found = new List<Block>();
+        if (document == null || target == null || target.IsDeleted) return found;
+        int number = target.LineNumber;
+        var index = indexes.GetValue(document, d => new EnclosureIndex());
+        for (Enclosure item = index.At(document, number, literal, stableOwner); item != null; item = item.Child) {
+            if (headingBoundary ? number < item.Closer : item.Summary < number) found.Add(item.Block);
+        }
         return found;
     }
 
@@ -328,6 +469,24 @@ internal static partial class MarkdownLivePreview {
                 else node.Right = Insert(node.Right, fold);
                 return node.Balance();
             }
+            internal static void Collect(FoldInterval node, List<FoldInterval> ordered) {
+                if (node == null) return;
+                Collect(node.Left, ordered);
+                ordered.Add(node);
+                Collect(node.Right, ordered);
+            }
+            internal static FoldInterval Build(List<FoldInterval> ordered, int first, int count, bool disjoint) {
+                if (count == 0) return null;
+                int mid = first + count / 2;
+                FoldInterval node = ordered[mid];
+                node.Left = Build(ordered, first, mid - first, disjoint);
+                node.Right = Build(ordered, mid + 1, first + count - mid - 1, disjoint);
+                if (disjoint) {
+                    node.Height = Math.Max(Depth(node.Left), Depth(node.Right)) + 1;
+                    node.MaxCloser = node.Right == null ? node.CloserAnchor : node.Right.MaxCloser;
+                } else node.Update();
+                return node;
+            }
             internal static FoldInterval Remove(FoldInterval node, FoldInterval fold) {
                 if (node == fold) {
                     if (node.Left == null) return node.Right;
@@ -378,6 +537,11 @@ internal static partial class MarkdownLivePreview {
             BlockState before = blocks.Before(number);
             return before.Fence != '\0' || before.Math > 0 || before.HtmlTable > 0 ||
                 HtmlHas(before, HtmlPre) || number <= blocks.FrontMatter.EndLine;
+        }
+        List<DetailsFold.Block> DetailsEnclosing(DocumentLine line, bool headingBoundary = false) {
+            object owner = line != null && !line.IsDeleted && blocks.HasResolvedBefore(DetailsFold.PageThrough(Document, line.LineNumber) + 1)
+                ? blocks : null;
+            return DetailsFold.IndexedEnclosures(Document, line, DetailsLiteralLine, headingBoundary, owner);
         }
         bool DetailsResolved(DocumentLine line) {
             return blocks.TryEnsure(Math.Min(Document.LineCount, line.LineNumber + HtmlLineLimit), HtmlLineLimit + 1);
@@ -492,7 +656,7 @@ internal static partial class MarkdownLivePreview {
             DocumentLine top;
             if (!DetailsVisibleCandidate(out top)) return;
             if (!DetailsResolved(top)) return;
-            List<DetailsFold.Block> enclosing = DetailsFold.EnclosingBlocks(Document, top, DetailsLiteralLine);
+            List<DetailsFold.Block> enclosing = DetailsEnclosing(top);
             if (enclosing.Count == 0) return;
             int caret, start, end;
             ReadActive(out caret, out start, out end);
@@ -575,7 +739,7 @@ internal static partial class MarkdownLivePreview {
             }
             if (!blocks.TryEnsure(Math.Min(Document.LineCount, line.LineNumber + HtmlLineLimit), int.MaxValue)) return false;
             if (!HtmlHas(blocks.Before(line.LineNumber), HtmlDetails)) return false;
-            foreach (DetailsFold.Block block in DetailsFold.EnclosingBlocks(Document, line, DetailsLiteralLine)) {
+            foreach (DetailsFold.Block block in DetailsEnclosing(line)) {
                 if (!DetailsDepthAllowed(block) || DetailsHeadingConflict(block)) continue;
                 if (!DetailsIsExpanded(block)) return true;
             }
@@ -584,7 +748,7 @@ internal static partial class MarkdownLivePreview {
         bool IsLineInUnrenderedHeadingFold(DocumentLine line) {
             if (!HeadingFold.HasAny(Document)) return false;
             int target = line.LineNumber;
-            foreach (DocumentLine host in HeadingFold.OrderedHosts(Document)) {
+            foreach (DocumentLine host in HeadingFold.OrderedSnapshot(Document)) {
                 if (host.LineNumber >= target) break;
                 if (headingSections.ContainsKey(host)) continue;
                 int level = HeadingLevelForCommand(host);

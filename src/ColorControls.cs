@@ -96,14 +96,7 @@ public partial class MainWindow {
     void ChooseTextColor(Color color){if(!CanRunFormatCommand){colorPopup.IsOpen=false;return;}RecordTextColorChoice(color);SetTextColor(color);}
     void ChooseNoColor(){if(!CanRunFormatCommand){colorPopup.IsOpen=false;return;}lastColorNone=true;lastTextColor=Colors.Black;colorSwatch.SetResourceReference(Border.BackgroundProperty,"Ink");colorPopup.IsOpen=false;ClearTextColor();}
     internal void ChooseCustomTextColor(){
-        if(DocumentActionBlocked)return;
-        CommitCompositionForKeyboardCommand();
-        if(!CanRunFormatCommand)return;
-        LivePromptTarget initial=CaptureLivePromptTarget();
-        RunAfterCompositionOrNow(delegate{
-            if(!IsLivePromptTargetCurrent(initial,false))return;
-            LivePromptTarget target=CaptureLivePromptTarget();
-            if(target==null)return;
+        RunLivePrompt(delegate(LivePromptTarget target){
             using(var dialog=new Forms.ColorDialog()){
                 dialog.Color=System.Drawing.Color.FromArgb(lastTextColor.R,lastTextColor.G,lastTextColor.B);
                 Forms.DialogResult picked=RunModalDialog(delegate{return dialog.ShowDialog(new FormsDialogOwner(this));});

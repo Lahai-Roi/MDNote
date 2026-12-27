@@ -463,6 +463,13 @@ static class SvgToWpfProbe {
         Check("N120 smooth quadratic path t/T bounds", qDraw != null && !qBounds.IsEmpty && qBounds.Width > 50 && SvgToWpf.DiagLastSkipped == 0,
             qDraw == null ? error : Bounds(qDraw));
 
+        string negArcSvg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"60\" height=\"30\">" +
+            "<path d=\"M 0,10 A -10,10 0 0 1 20,10 T 40,10\" fill=\"none\" stroke=\"black\" stroke-width=\"2\"/></svg>";
+        Drawing negArcDraw = SvgToWpf.Convert(negArcSvg, new SvgTheme(), out width, out height, out error);
+        Rect negArcBounds = negArcDraw == null ? Rect.Empty : negArcDraw.Bounds;
+        Check("T13 smooth quadratic path with negative arc radii", negArcDraw != null && !negArcBounds.IsEmpty && negArcBounds.Width > 30 && SvgToWpf.DiagLastSkipped == 0,
+            negArcDraw == null ? error : Bounds(negArcDraw));
+
         string colorSvg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"10\">" +
             "<rect x=\"0\" y=\"0\" width=\"10\" height=\"10\" fill=\"hsl(210, 50%, 40%)\"/>" +
             "<rect x=\"10\" y=\"0\" width=\"10\" height=\"10\" fill=\"hsla(120 100% 25% / 50%)\"/>" +

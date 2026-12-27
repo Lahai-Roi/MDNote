@@ -13,15 +13,8 @@ namespace MDNote {public partial class MainWindow {
     void ToggleTaskList(){LiveList(ListKind.Task);}
     void ToggleCurrentCheck(){LiveCheck();}
     void ShowCustomTable(){
-        if(DocumentActionBlocked)return;
-        CommitCompositionForKeyboardCommand();
-        if(!CanRunFormatCommand)return;
-        LivePromptTarget initial=CaptureLivePromptTarget();
-        RunAfterCompositionOrNow(delegate{
-            if(!IsLivePromptTargetCurrent(initial,false))return;
+        RunLivePrompt(delegate(LivePromptTarget target){
             var window=new Window {Title=T("표 삽입"),Owner=this,Width=290,Height=255,ResizeMode=ResizeMode.NoResize,WindowStartupLocation=WindowStartupLocation.CenterOwner,Background=Background,Foreground=Foreground,ShowInTaskbar=false};window.PreviewKeyDown+=delegate(object sender,KeyEventArgs e){if(e.Key==Key.Escape){window.Close();e.Handled=true;}};var panel=new StackPanel {Margin=new Thickness(18)};window.Resources.MergedDictionaries.Add(Resources);window.Content=panel;panel.Children.Add(new TextBlock {Text=T("열")+" (1–50)"});var columns=new TextBox {Text="3",Margin=new Thickness(0,4,0,10)};InputMethod.SetIsInputMethodEnabled(columns,false);panel.Children.Add(columns);panel.Children.Add(new TextBlock {Text=T("행")+" (1–200)"});var rows=new TextBox {Text="3",Margin=new Thickness(0,4,0,12)};InputMethod.SetIsInputMethodEnabled(rows,false);panel.Children.Add(rows);var actions=new StackPanel {Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Right};var cancel=new Button {Content=T("취소"),IsCancel=true,Padding=new Thickness(10,4,10,4),Margin=new Thickness(4,0,4,0)};cancel.Click+=delegate{window.Close();};actions.Children.Add(cancel);var button=new Button {Content=T("삽입"),IsDefault=true,Padding=new Thickness(10,4,10,4),Margin=new Thickness(4,0,4,0)};actions.Children.Add(button);panel.Children.Add(actions);int c=0,r=0;button.Click+=delegate{if(!Int32.TryParse(columns.Text,out c)||!Int32.TryParse(rows.Text,out r)||c<1||c>50||r<1||r>200){MessageBox.Show(window,T("열은 1~50, 행은 1~200 사이로 입력해 주세요."),"MDNote");return;}window.DialogResult=true;};window.Loaded+=delegate{columns.Focus();columns.SelectAll();};
-            LivePromptTarget target=CaptureLivePromptTarget();
-            if(target==null)return;
             bool picked=RunModalDialog(delegate{return window.ShowDialog()==true;});
             if(!picked){if(IsLivePromptTargetCurrent(target,false))source.Focus();return;}
             if(c<1||c>50||r<1||r>200)return;
@@ -64,6 +57,6 @@ namespace MDNote {public partial class MainWindow {
         }finally{ShortcutModifiersProbe=previous;}
     }
 #endif
-    bool StoreGuardLive(){return RichCompositionLive||CompositionOwnsStore();}
+    bool StoreGuardLive(){return EditorOwnsComposition();}
     static string ParagraphBody(InlineCollection inlines){var value=new System.Text.StringBuilder();foreach(Inline inline in inlines){var run=inline as Run;if(run!=null)value.Append(run.Text);else if(inline is Span)value.Append(ParagraphBody(((Span)inline).Inlines));else if(inline is LineBreak)value.Append("\n");}return value.ToString();}
 }}

@@ -16,7 +16,7 @@ namespace MDNote {public partial class MainWindow {
         if(savedBaseline!=null){if(source!=null&&source.Document!=null)return !savedBaseline.MatchesDocument(source.Document);return !savedBaseline.MatchesString(documentText);}
         return bufferTextElided?(source!=null&&source.Document!=null&&source.Document.TextLength>0):documentText.Length>0;
     }}
-    string documentText="";bool sourceMirrorOutdated,pipelineBusy,imeComposing;DispatcherOperation refreshOperation;
+    string documentText="";bool sourceMirrorOutdated,pipelineBusy;DispatcherOperation refreshOperation;
     string text {
         get{
             if(sourceSnapshotDirty){
@@ -108,12 +108,11 @@ namespace MDNote {public partial class MainWindow {
             // Korean IME can send END before the final result; END alone is not proof that the commit has landed.
             source.ClearEndedComposition();
         }
-        imeComposing=false;
         FlushDocumentChanges();
     }
     // AvalonEdit cancels IMM on focus loss, so request commit before switching or detaching the editor.
     void CommitCompositionBeforeViewChange(){
-        if(imeComposing||(source!=null&&source.OwnsActiveComposition))FinishComposition();
+        if(source!=null&&source.OwnsActiveComposition)FinishComposition();
     }
     // WPF can raise LostKeyboardFocus before StateChanged or Deactivated, letting AvalonEdit cancel and release the IMM context first.
     System.Windows.Interop.HwndSource compositionDeactivationSource;

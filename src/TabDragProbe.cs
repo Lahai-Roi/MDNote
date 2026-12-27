@@ -88,7 +88,10 @@ public partial class MainWindow {
     }
     internal void ProbeClearDocumentsOnly(){documents.Clear();activeDocument=null;}
     internal bool ProbeWindowClosed {get{return placementClosed;}}
-    internal void ProbeTransferGuards(bool busy,bool saving,bool opening,bool composing){documentOperationBusy=busy;saveInProgress=saving;fileOpenRunning=opening;imeComposing=composing;}
+    internal void ProbeTransferGuards(bool busy,bool saving,bool opening,bool composing){
+        documentOperationBusy=busy;saveInProgress=saving;fileOpenRunning=opening;
+        if(composing)source.SimulateImeComposition();else if(source.ImeComposing)source.ResetCompositionSimulation();
+    }
     internal void ProbeSplitTabs(){SetOpenInTabs(false);}
     internal void ProbeTransferUndo(bool redo){RestoreEditorHistory(redo);}
     internal void ProbePrepareTransfer(string mode,string originalPath){

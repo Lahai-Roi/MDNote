@@ -2293,9 +2293,8 @@ internal static class WindowAbuseProbe {
                 Call(window,"CloseSearch"); Pump();
             });
             // A live composition must be committed into the tab that owns it before a tab change
-            // detaches that editor: AvalonEdit cancels the IMM composition from the focus loss that
-            // follows, and the tab paths used to read MainWindow.imeComposing, which no product path
-            // ever sets, so the syllable was lost. A headless run has no IMM composition string, so
+            // detaches that editor: AvalonEdit cancels the IMM composition from focus loss.
+            // A headless run has no IMM composition string, so
             // the counted result stands in: the change must ask for the commit while the old editor
             // still owns the tab, and the result delivered afterwards must stay in that tab and
             // never reach the new one.
@@ -2391,6 +2390,178 @@ internal static class WindowAbuseProbe {
                         "asked="+asked+" (requests "+requests+"->"+editor.CompositionRequests+"), fresh="+fresh
                         +", kept=["+OneLine(TabBufferFor(window,first))+"]");
                 } finally { editor.ResetCompositionSimulation(); }
+            });
+            RunStep("tabs:ime-cut-undo",delegate {
+                window.SetText("cut here"); Select(window,0,3);
+                SourceEditor editor=Source(window);
+                var oldWriter=MainWindow.CutClipboardWriterHook;
+                var oldMods=MainWindow.ShortcutModifiersProbe;
+                var oldFocus=MainWindow.FunctionKeyFocus;
+                int writes=0;
+                try {
+                    MainWindow.CutClipboardWriterHook=delegate { writes++; return true; };
+                    MainWindow.ShortcutModifiersProbe=ModifierKeys.Control;
+                    MainWindow.FunctionKeyFocus=delegate { return editor.TextArea; };
+                    editor.SimulateImeCommit(1);
+                    editor.Cut();
+                    editor.SimulateImeTimeout();
+                    bool queued=editor.HasQueuedCompositionActions&&writes==0;
+                    bool handled=RaiseKey(window,Key.Z);
+                    Pump();
+                    bool restored=Buffer(window)=="cut here";
+                    Call(window,"Redo");
+                    Check("tabs:ime","tabs:ime-cut-undo",queued&&handled&&writes==1&&restored&&Buffer(window)==" here",
+                        "Ctrl+Z reverses the queued cut even after IME settlement but before dispatch",
+                        "queued="+queued+", handled="+handled+", writes="+writes+", restored="+restored+", redo=["+Buffer(window)+"]");
+                } finally {
+                    editor.ResetCompositionSimulation();
+                    MainWindow.CutClipboardWriterHook=oldWriter;
+                    MainWindow.ShortcutModifiersProbe=oldMods;
+                    MainWindow.FunctionKeyFocus=oldFocus;
+                }
+            });
+            RunStep("tabs:ime-menu-undo",delegate {
+                window.SetText("base");
+                SourceEditor editor=Source(window);
+                editor.Document.Insert(4,"!");editor.BreakTypingRun();
+                try {
+                    editor.SimulateImeCommit(1);
+                    foreach(var pair in Field<Dictionary<MenuItem,string>>(window,"shortcutMenus"))
+                        if(pair.Value=="edit.undo"){ClickItem(pair.Key);break;}
+                    bool held=Buffer(window)=="base!";
+                    editor.SimulateImeTimeout();Pump();
+                    Check("tabs:ime","tabs:ime-menu-undo",held&&Buffer(window)=="base",
+                        "menu Undo waits for the pending commit and runs once",
+                        "held="+held+", text=["+Buffer(window)+"]");
+                } finally { editor.ResetCompositionSimulation(); }
+            });
+            RunStep("tabs:ime-edit-live-mode",delegate {
+                window.SetText("base"); PlaceCaret(window,4);
+                SourceEditor editor=Source(window);
+                bool before=StaticField<bool>("hideMarkers"),editFirst=false;
+                var data=new DataObject();data.SetText("X");
+                try {
+                    editor.SimulateImeCommit(1);
+                    Call(window,"PasteData",data,true);
+                    editor.RunAfterComposition(delegate { editFirst=Buffer(window)=="baseX"&&StaticField<bool>("hideMarkers")==before; });
+                    Call(window,"SetLiveMode",before);
+                    bool held=Buffer(window)=="base"&&StaticField<bool>("hideMarkers")==before;
+                    editor.SimulateImeTimeout(); Pump();
+                    Check("tabs:ime","tabs:ime-edit-live-mode",held&&editFirst&&StaticField<bool>("hideMarkers")!=before,
+                        "queued paste runs before a live-mode change during composition","held="+held+", editFirst="+editFirst+", text=["+Buffer(window)+"]");
+                } finally { editor.ResetCompositionSimulation(); Call(window,"SetLiveMode",!before); Pump(); }
+            });
+            RunStep("tabs:ime-edit-save",delegate {
+                window.SetText("base"); PlaceCaret(window,4);
+                SourceEditor editor=Source(window);
+                var data=new DataObject();data.SetText("X");
+                string target=SaveTarget("ime-edit-"+Guid.NewGuid().ToString("N"));
+                var oldPicker=MainWindow.SaveTargetPicker;
+                try {
+                    MainWindow.SaveTargetPicker=delegate { return target; };
+                    editor.SimulateImeCommit(1);
+                    Call(window,"PasteData",data,true);
+                    editor.SimulateImeTimeout();
+                    Call(window,"SaveFromUi",true);
+                    bool held=editor.HasQueuedCompositionActions&&!Prop<bool>(window,"SaveAlreadyPending")&&Buffer(window)=="base";
+                    Pump();
+                    long start=watch.ElapsedMilliseconds;
+                    while(Prop<bool>(window,"SaveAlreadyPending")&&watch.ElapsedMilliseconds-start<StepLimitMilliseconds)PumpMs(15);
+                    string disk=File.Exists(target)?ReadUtf8(target):null;
+                    Check("tabs:ime","tabs:ime-edit-save",held&&Buffer(window)=="baseX"&&disk=="baseX"&&!Prop<bool>(window,"HasUnsavedChanges"),
+                        "the save button writes the queued paste before marking the document clean","held="+held+", disk=["+disk+"], text=["+Buffer(window)+"]");
+                } finally { editor.ResetCompositionSimulation(); MainWindow.SaveTargetPicker=oldPicker; }
+            });
+            RunStep("tabs:ime-paste-switch",delegate {
+                foreach(bool posted in new[]{false,true}){
+                    SelectTab(window,0); Pump();
+                    window.SetText("first");PlaceCaret(window,5);
+                    object first=ActiveDocument(window),second=Documents(window)[1];
+                    string otherBefore=TabBufferFor(window,second);
+                    SourceEditor editor=Source(window);
+                    var data=new DataObject();data.SetText("X");
+                    try {
+                        editor.SimulateImeCommit(1);
+                        Call(window,"PasteData",data,true);
+                        data.SetText("Y");
+                        if(posted)editor.SimulateImeTimeout();
+                        SelectTab(window,1);
+                        bool held=Object.ReferenceEquals(ActiveDocument(window),first)&&Buffer(window)=="first";
+                        if(!posted)editor.SimulateImeTimeout();
+                        Pump();
+                        Check("tabs:ime","tabs:ime-paste-switch",held&&Object.ReferenceEquals(ActiveDocument(window),second)&&
+                            TabBufferFor(window,first)=="firstX"&&Buffer(window)==otherBefore,
+                            "paste uses its snapshot in the original tab before a requested switch",
+                            "posted="+posted+", held="+held+", first=["+TabBufferFor(window,first)+"], second=["+Buffer(window)+"]");
+                    } finally { editor.ResetCompositionSimulation(); }
+                }
+            });
+            RunStep("tabs:ime-save-switch",delegate {
+                if(Documents(window).Count==2)Call(window,"CreateTab");
+                SelectTab(window,0); Pump();
+                string target=SaveTarget("ime-switch");
+                var picker=MainWindow.SaveTargetPicker;
+                var change=MainWindow.ExternalChangeDialog;
+                bool asyncCheck=MainWindow.AsyncSaveDiskCheckForProbe;
+                try {
+                    MainWindow.SaveTargetPicker=delegate { return target; };
+                    window.SetText("original");
+                    if(!(bool)Call(window,"Save",true))throw new InvalidOperationException("IME switch setup save failed");
+                    MainWindow.SaveTargetPicker=null;
+                    MainWindow.AsyncSaveDiskCheckForProbe=true;
+                    foreach(string request in new[]{"cycle","double","click","repeat","redirect","active","cancel"}){
+                        SelectTab(window,0); Pump();
+                        object first=ActiveDocument(window),expected=Documents(window)[request=="active"?0:request=="double"||request=="redirect"?2:1];
+                        SourceEditor editor=Source(window);
+                        PlaceCaret(window,Buffer(window).Length);
+                        editor.Document.Insert(editor.CaretIndex,request);
+                        string updated=Buffer(window);
+                        bool cancel=request=="cancel";
+                        if(cancel){
+                            MainWindow.ExternalChangeDialog=delegate { return false; };
+                            File.WriteAllText(target,"external");
+                        }
+                        try {
+                            bool direct=request=="repeat"||request=="redirect"||request=="active";
+                            if(!direct)editor.SimulateImeCommit(1);
+                            Call(window,"SaveFromUi",false);
+                            if(direct||request=="click")SelectTab(window,1);
+                            else {
+                                Call(window,"CycleTab",1);
+                                if(request=="double")Call(window,"CycleTab",1);
+                            }
+                            bool held;
+                            if(direct){
+                                held=Prop<bool>(window,"SaveAlreadyPending")&&Tabs(window).SelectedIndex==0;
+                                if(request=="active"){
+                                    var down=new System.Windows.Input.MouseButtonEventArgs(System.Windows.Input.Mouse.PrimaryDevice,0,System.Windows.Input.MouseButton.Left);
+                                    down.RoutedEvent=System.Windows.UIElement.PreviewMouseLeftButtonDownEvent;
+                                    down.Source=Tabs(window).Items[0];
+                                    Call(window,"TabStripButtonDown",down);
+                                }else SelectTab(window,request=="redirect"?2:1);
+                                held=held&&ActiveDocument(window)==first&&Tabs(window).SelectedIndex==0;
+                            }else{
+                                held=editor.HasQueuedCompositionActions&&!Prop<bool>(window,"SaveAlreadyPending")&&ActiveDocument(window)==first;
+                                editor.SimulateImeTimeout();
+                            }
+                            Pump();
+                            long start=watch.ElapsedMilliseconds;
+                            while(Prop<bool>(window,"SaveAlreadyPending")&&watch.ElapsedMilliseconds-start<StepLimitMilliseconds)PumpMs(15);
+                            string disk=ReadUtf8(target);
+                            bool ok=held&&!Prop<bool>(window,"SaveAlreadyPending")&&ActiveDocument(window)==(cancel?first:expected)&&disk==(cancel?"external":updated);
+                            if(cancel&&ok){
+                                MainWindow.ExternalChangeDialog=delegate { return true; };
+                                ok=window.LastSaveCancelled&&(bool)Call(window,"Save",false)&&ActiveDocument(window)==first&&ReadUtf8(target)==updated;
+                            }
+                            Check("tabs:ime","tabs:ime-save-switch-"+request,ok,
+                                "a queued switch follows only its successful save","held="+held+", disk=["+disk+"], updated=["+updated+"]");
+                        } finally { editor.ResetCompositionSimulation(); }
+                    }
+                } finally {
+                    MainWindow.AsyncSaveDiskCheckForProbe=asyncCheck;
+                    MainWindow.SaveTargetPicker=picker;
+                    MainWindow.ExternalChangeDialog=change;
+                }
             });
             CheckTabIntegrity(window,"tabs:end");
         } catch (Exception ex) {
@@ -3562,7 +3733,7 @@ internal static class WindowAbuseProbe {
                         Object.ReferenceEquals(ActiveDocument(promptWin),otherTab)&&
                         String.Equals(TabBufferFor(promptWin,otherTab),otherBefore,StringComparison.Ordinal)&&
                         String.Equals(TabBufferFor(promptWin,originTab),originBefore,StringComparison.Ordinal);
-                    // The image and colour prompts always capture a target first (LiveImage, DocumentColor); a null
+                    // The image and colour prompts always capture a target first; a null
                     // target is the drop path's own "current tab" call, so the capture must come from an editable tab B.
                     Call(promptWin,"SetMode",new object[] {true}); Pump();
                     object capturedB=Call(promptWin,"CaptureLivePromptTarget");
@@ -3578,14 +3749,13 @@ internal static class WindowAbuseProbe {
                         ", origin=["+OneLine(Buffer(promptWin))+"], other=["+OneLine(TabBufferFor(promptWin,otherTab))+"]");
                 });
 
-                // Finding A: Ctrl+K with a pending IME commit in Tab A parks RunAfterCompositionOrNow.
-                // If the user switches to Tab B before it fires (or switches away and returns before
-                // the 500 ms timer), the stale shortcut never opens on Tab B or later on Tab A.
                 RunStep("windows:ime-parked-shortcut",delegate {
                     Func<bool> oldKeyFocus=MainWindow.KeyboardCommandFocus;
+                    var oldFocus=MainWindow.FunctionKeyFocus;
                     ModifierKeys? oldMods=MainWindow.ShortcutModifiersProbe;
                     SourceEditor ed0=Source(promptWin);
-                    bool sawStrayModal=false;
+                    bool sawStrayModal=false,posted=false,pending=false,returned=false;
+                    int dialogs=0;
                     DispatcherTimer strayGuard=new DispatcherTimer(DispatcherPriority.Background);
                     strayGuard.Interval=TimeSpan.FromMilliseconds(25);
                     strayGuard.Tick+=delegate {
@@ -3593,42 +3763,77 @@ internal static class WindowAbuseProbe {
                         foreach (Window candidate in Application.Current.Windows) {
                             if (Object.ReferenceEquals(candidate,promptWin)||candidate is MainWindow) continue;
                             if (!candidate.IsLoaded) continue;
-                            sawStrayModal=true;
+                            dialogs++;
                             try { candidate.Close(); } catch (Exception) { }
+                            break;
                         }
                     };
                     string originBefore,otherBefore;
                     strayGuard.Start();
                     try {
                         MainWindow.KeyboardCommandFocus=delegate { return true; };
+                        MainWindow.FunctionKeyFocus=delegate { return ed0.TextArea; };
                         MainWindow.ShortcutModifiersProbe=ModifierKeys.Control;
                         originBefore=TabBufferFor(promptWin,originTab);
                         otherBefore=TabBufferFor(promptWin,otherTab);
                         ed0.SimulateImeCommit(1);
-                        RaiseKey(promptWin,Key.K);
-                        MethodInfo runParked=typeof(SourceEditor).GetMethod("RunParked",Members);
-                        if (runParked!=null) runParked.Invoke(ed0,null);
+                        posted=RaiseKey(promptWin,Key.K)&&ed0.HasParkedCommand;
+                        ed0.SimulateImeTimeout();
                         SelectTab(promptWin,1);
-                        PumpMs(120);
+                        posted=posted&&Object.ReferenceEquals(ActiveDocument(promptWin),originTab);
+                        Pump();
+                        posted=posted&&Object.ReferenceEquals(ActiveDocument(promptWin),otherTab);
 
                         SelectTab(promptWin,0); Pump();
                         ed0.ResetCompositionSimulation();
                         ed0.SimulateImeCommit(1);
-                        RaiseKey(promptWin,Key.K);
-                        SelectTab(promptWin,1); Pump();
-                        SelectTab(promptWin,0); PumpMs(560);
+                        pending=RaiseKey(promptWin,Key.K)&&ed0.HasParkedCommand;
+                        SelectTab(promptWin,1);
+                        ed0.SimulateImeTimeout(); Pump();
+                        pending=pending&&Object.ReferenceEquals(ActiveDocument(promptWin),otherTab);
+                        SelectTab(promptWin,0); Pump();
+                        ed0.SimulateImeCommit(1);
+                        returned=RaiseKey(promptWin,Key.K)&&ed0.HasParkedCommand;
+                        ForceSwitchTab(promptWin,1);
+                        ForceSwitchTab(promptWin,0);
+                        ed0.SimulateImeTimeout(); Pump();
+                        sawStrayModal=dialogs!=0;
+                        foreach(Key key in new[]{Key.G,Key.K}){
+                            ed0.SimulateImeCommit(1);
+                            bool held=RaiseKey(promptWin,key)&&ed0.HasParkedCommand;
+                            if(key==Key.G)SelectTab(promptWin,1);
+                            else held=RaiseKey(promptWin,Key.Tab)&&held;
+                            held=held&&Object.ReferenceEquals(ActiveDocument(promptWin),originTab);
+                            ed0.SimulateImeTimeout(); Pump();
+                            Check("window:ime-tab-intent","windows:ime-parked-shortcut",held&&dialogs==0&&Object.ReferenceEquals(ActiveDocument(promptWin),otherTab),
+                                "a tab request cancels the pending Ctrl+"+key+" dialog","held="+held+", dialogs="+dialogs);
+                            SelectTab(promptWin,0); Pump();
+                        }
+                        ed0.SimulateImeCommit(1);
+                        int generation=Field<int>(promptWin,"tabSwitchGeneration");
+                        bool twice=RaiseKey(promptWin,Key.Tab)&&RaiseKey(promptWin,Key.Tab)&&ed0.HasParkedCommand;
+                        ed0.SimulateImeTimeout(); Pump();
+                        Check("window:ime-tab-cycle","windows:ime-parked-shortcut",twice&&Object.ReferenceEquals(ActiveDocument(promptWin),originTab)&&
+                            Field<int>(promptWin,"tabSwitchGeneration")==generation+2,"two queued Ctrl+Tab presses switch twice","queued="+twice);
+                        int previous=dialogs;
+                        ed0.SimulateImeCommit(1);
+                        bool queued=RaiseKey(promptWin,Key.K)&&RaiseKey(promptWin,Key.K)&&ed0.HasParkedCommand;
+                        ed0.SimulateImeTimeout(); Pump();
+                        Check("window:ime-single-prompt","windows:ime-parked-shortcut",queued&&dialogs==previous+1,
+                            "two pending Ctrl+K presses open just one link dialog","queued="+queued+", opened="+(dialogs-previous));
                     } finally {
                         strayGuard.Stop();
                         if (ed0!=null) ed0.ResetCompositionSimulation();
                         MainWindow.KeyboardCommandFocus=oldKeyFocus;
+                        MainWindow.FunctionKeyFocus=oldFocus;
                         MainWindow.ShortcutModifiersProbe=oldMods;
                     }
                     Check("window:ime-parked-shortcut","windows:ime-parked-shortcut",
-                        !sawStrayModal&&
+                        posted&&pending&&returned&&!sawStrayModal&&Object.ReferenceEquals(ActiveDocument(promptWin),originTab)&&
                         String.Equals(TabBufferFor(promptWin,originTab),originBefore,StringComparison.Ordinal)&&
                         String.Equals(TabBufferFor(promptWin,otherTab),otherBefore,StringComparison.Ordinal),
                         "a pending-IME Ctrl+K shortcut parked on Tab A drops after a tab switch (immediate and after A->B->A)",
-                        "strayModal="+sawStrayModal+", origin=["+OneLine(TabBufferFor(promptWin,originTab))+"]");
+                        "posted="+posted+", pending="+pending+", returned="+returned+", strayModal="+sawStrayModal+", origin=["+OneLine(TabBufferFor(promptWin,originTab))+"]");
                 });
 
                 // Finding B: custom table prompt binds target before dialog, drops on tab switch, and

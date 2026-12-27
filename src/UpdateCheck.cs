@@ -178,6 +178,7 @@ static class UpdateChecker {
 #else
         if(AppDataPaths.Portable)return false;
 #endif
+        if(!ViewPreferences.IsInstalledBuild())return false;
         if(!installerRead){
             installerRead=true;
             try{

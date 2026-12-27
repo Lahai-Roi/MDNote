@@ -13,7 +13,7 @@ public partial class MainWindow {
     void BuildLineMenu(MenuItem view){
         var menu=new MenuItem {Header="줄 간격"};view.Items.Add(menu);
         foreach(int value in new[]{100,125,150,200}){int percent=value;var item=new MenuItem {Header=percent+"%",IsCheckable=true};item.Click+=delegate{SetLinePercent(percent);};linePresets.Add(percent,item);menu.Items.Add(item);}
-        menu.Items.Add(new Separator());customLine=new MenuItem {IsCheckable=true};customLine.Click+=delegate{RunAfterCompositionOrNow(PromptCustomLinePercent);};menu.Items.Add(customLine);UpdateLineMenu();
+        menu.Items.Add(new Separator());customLine=new MenuItem {IsCheckable=true};customLine.Click+=delegate{RunAfterModalComposition(PromptCustomLinePercent,UpdateLineMenu);};menu.Items.Add(customLine);UpdateLineMenu();
     }
     void PromptCustomLinePercent(){
         if(fileOpenClosed||placementClosed||DocumentActionBlocked){if(!fileOpenClosed&&!placementClosed)UpdateLineMenu();return;}

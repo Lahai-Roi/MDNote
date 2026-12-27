@@ -153,7 +153,7 @@ internal static class InputFormatProbeRunner {
             VerifyDirectClosers(window,check);
             FieldSet(window,"saved",Property<string>(window,"text"));FieldSet(window,"savedTextMode",Property<bool>(window,"PlainText"));window.Close();window=null;
         }catch(Exception ex){check("exception",false,ex.ToString());}
-        finally{if(window!=null){FieldSet(window,"imeComposing",false);FieldSet(window,"saved",Property<string>(window,"text"));FieldSet(window,"savedTextMode",Property<bool>(window,"PlainText"));window.Close();}ProbeDefaults.Live=old;}
+        finally{if(window!=null){FieldSet(window,"saved",Property<string>(window,"text"));FieldSet(window,"savedTextMode",Property<bool>(window,"PlainText"));window.Close();}ProbeDefaults.Live=old;}
         foreach(string state in new[]{"PASS","FAIL"}){string file=Path.Combine(outDir,"inputformat-probe-"+state+".txt");if(File.Exists(file))File.Delete(file);}
         File.WriteAllText(Path.Combine(outDir,"inputformat-probe-"+(all?"PASS":"FAIL")+".txt"),report.ToString(),new UTF8Encoding(false));return all?0:1;
     }

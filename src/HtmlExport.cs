@@ -33,8 +33,7 @@ public partial class MainWindow {
             try{
                 await System.Threading.Tasks.Task.Run(delegate{
                     try{
-                        exported=HtmlExporter.ConvertWithReport(markdown,documentPath,target.Path,lang,label,plain,embedImages,pictures);
-                        HtmlExporter.WriteResolvedFile(target,exported.Html,expectedVersion);
+                        exported=HtmlExporter.ExportDocument(target,expectedVersion,markdown,documentPath,lang,label,plain,embedImages,pictures);
                     }catch(Exception error){
                         var conflict=error as SaveConflictException;
                         if(conflict==null||!conflict.Published)pictures.Discard();
@@ -84,6 +83,62 @@ public partial class MainWindow {
             return copy;
         }
         internal void Discard(){DiscardPastedImageCopies(move);}
+    }
+    internal sealed class HtmlOutput {
+        readonly DecodedBuffer target;
+        readonly char[] block;
+        readonly Action<char[],int> write;
+        int used;
+        internal HtmlOutput(int length){
+            target=new DecodedBuffer(length);
+            block=new char[Math.Min(length,65536/sizeof(char))];
+        }
+        internal HtmlOutput(Action<char[],int> write){
+            this.write=write;
+            block=new char[FileVersion.BlockBytes/sizeof(char)];
+        }
+        void Flush(){
+            if(write==null)target.Append(block,used);else write(block,used);
+            used=0;
+        }
+        internal void AppendPlain(string text,string[] escapes){
+            int count=used;
+            char[] chars=block;
+            for(int i=0;i<text.Length;i++){
+                char c=text[i];
+                string replacement=c<escapes.Length?escapes[c]:null;
+                if(replacement==null){
+                    if(count==chars.Length){target.Append(chars,count);count=0;}
+                    chars[count++]=c;
+                }else{
+                    if(c=='\r'&&i+1<text.Length&&text[i+1]=='\n')i++;
+                    if(replacement.Length>chars.Length-count){target.Append(chars,count);count=0;}
+                    for(int k=0;k<replacement.Length;k++)chars[count++]=replacement[k];
+                }
+            }
+            used=count;
+        }
+        internal void Append(string value){Append(value,0,value.Length);}
+        internal void Append(string value,int start,int length){
+            if(length<=block.Length-used){
+                value.CopyTo(start,block,used,length);used+=length;return;
+            }
+            for(int at=start,end=start+length;at<end;){
+                if(used==block.Length)Flush();
+                int count=Math.Min(end-at,block.Length-used);
+                value.CopyTo(at,block,used,count);
+                used+=count;at+=count;
+            }
+        }
+        internal void AppendBase64(byte[] data,int offset,int length){
+            for(int at=offset,end=offset+length;at<end;){
+                if(block.Length-used<4)Flush();
+                int count=Math.Min(end-at,((block.Length-used)/4)*3);
+                used+=System.Convert.ToBase64CharArray(data,at,count,block,used);
+                at+=count;
+            }
+        }
+        internal string Finish(){if(used>0)Flush();return write==null?target.Finish():null;}
     }
 }
 internal static class HtmlExporter {
@@ -144,58 +199,92 @@ internal static class HtmlExporter {
         internal int SkippedCount;
     }
     sealed class EmbeddedAsset {
-        internal string DataUri;
-        internal int RawBytes;
-        internal bool Failed;
+        internal string Prefix;
+        internal int Offset,RawBytes;
     }
     internal static string Convert(string markdown,string documentPath,string htmlPath,string language="ko",string imageLabel=null,bool plainText=false){
         return ConvertWithReport(markdown,documentPath,htmlPath,language,imageLabel,plainText,false).Html;
     }
     internal static ExportResult ConvertWithReport(string markdown,string documentPath,string htmlPath,string language="ko",string imageLabel=null,bool plainText=false,bool embedImages=false,MainWindow.ExportPictures pictures=null){
+        return BuildReport(markdown,documentPath,htmlPath,language,imageLabel,plainText,embedImages,pictures,null);
+    }
+    static ExportResult BuildReport(string markdown,string documentPath,string htmlPath,string language,string imageLabel,bool plainText,bool embedImages,MainWindow.ExportPictures pictures,MainWindow.HtmlOutput stream){
         if(markdown==null)markdown="";
+        string lang=String.IsNullOrEmpty(language)?"ko":language;
+        if(plainText)return new ExportResult {Html=PlainPage(markdown,documentPath,lang)};
+        bool prose=MarkdownPlainText.IsProse(markdown);
+        if(!prose){
+            string flat=BlockWriter.RenderFlat(markdown,documentPath,lang);
+            if(flat!=null)return new ExportResult {Html=flat};
+        }
         var context=new Context(documentPath,htmlPath,imageLabel??DefaultImageLabel,embedImages) {Pictures=pictures};
-        var body=new StringBuilder(markdown.Length+512);
-        if(plainText){
-            body.Append("<pre class=\"plain\">");
-            if(markdown.Length>0&&(markdown[0]=='\n'||markdown[0]=='\r'))body.Append("\r\n");
-            for(int start=0;start<markdown.Length;){
-                int next,end=ModeLines.End(markdown,start,out next);
-                AppendEscaped(body,markdown,start,end-start,false);
-                if(next>end)body.Append("\r\n");
-                start=next;
-            }
-            body.Append("</pre>\r\n");
-        }else{
-            MermaidOutput.BeginDocument();try{
-            var writer=new BlockWriter(context,body,reuse:markdown.IndexOf('\n')>=0||markdown.IndexOf('\r')>=0);
-            if(MarkdownPlainText.IsProse(markdown))writer.RenderProse(markdown);
+        try{return RenderDocument(markdown,documentPath,lang,context,prose,stream);}
+        finally{if(context.Images!=null)context.Images.Release();}
+    }
+    static ExportResult RenderDocument(string markdown,string documentPath,string lang,Context context,bool prose,MainWindow.HtmlOutput stream){
+        var body=new StringBuilder(markdown.Length+PageStyle.Length+512);
+        AppendHead(body,lang);
+        int titleAt=body.Length;
+        body.Append(PageStyle);
+        var writer=new BlockWriter(context,body,reuse:markdown.IndexOf('\n')>=0||markdown.IndexOf('\r')>=0);
+        MermaidOutput.BeginDocument();try{
+            if(prose)writer.RenderProse(markdown);
             else{
                 string[] lines=MarkdownPlainText.ExportLines(markdown,markdown.Length);
                 int frontMatter=MarkdownLivePreview.FrontMatterEnd(lines);
                 for(int i=0;i<frontMatter;i++)lines[i]="";
-                ScanDocument(context,lines,frontMatter);
+                if(markdown.IndexOf('[')>=0)ScanDocument(context,lines,frontMatter);
                 writer.Render(lines,0);
-                writer.InsertToc();
             }
-            }finally{MermaidOutput.EndDocument();}
+        }finally{MermaidOutput.EndDocument();}
+        body.Append(PageEnd);
+        string title=String.IsNullOrEmpty(context.Title)?DefaultTitle(documentPath):context.Title;
+        if(!MarkdownPlainText.LiteralSpan(title,0,title.Length)){
+            var escaped=new StringBuilder(title.Length);
+            AppendEscaped(escaped,title,0,title.Length,false);
+            title=escaped.ToString();
         }
-        string title=context.Title;
-        if(String.IsNullOrEmpty(title)){
-            title=null;
-            try{if(!String.IsNullOrEmpty(documentPath))title=Path.GetFileNameWithoutExtension(documentPath);}catch(ArgumentException){}
-            if(String.IsNullOrEmpty(title))title="MDNote";
-        }
-        string lang=String.IsNullOrEmpty(language)?"ko":language;
-        var page=new StringBuilder(Css.Length+512);
+        return new ExportResult {Html=writer.Finish(titleAt,title,stream),EmbeddedCount=context.EmbeddedCount,SkippedCount=context.SkippedCount};
+    }
+    const string PageEnd="</article>\r\n</body>\r\n</html>\r\n";
+    static readonly string PageStyle="</title>\r\n<style>\r\n"+Css.Replace("\n","\r\n")+"</style>\r\n</head>\r\n<body>\r\n<article>\r\n";
+    static string DefaultTitle(string documentPath){
+        string title=null;
+        try{if(!String.IsNullOrEmpty(documentPath))title=Path.GetFileNameWithoutExtension(documentPath);}catch(ArgumentException){}
+        return String.IsNullOrEmpty(title)?"MDNote":title;
+    }
+    static void AppendHead(StringBuilder page,string lang){
         page.Append("<!DOCTYPE html>\r\n<html lang=\"");AppendEscaped(page,lang,0,lang.Length,true);
         page.Append("\">\r\n<head>\r\n<meta charset=\"utf-8\">\r\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\r\n<title>");
-        AppendEscaped(page,title,0,title.Length,false);
-        page.Append("</title>\r\n<style>\r\n").Append(PageCss).Append("</style>\r\n</head>\r\n<body>\r\n<article>\r\n");
-        body.Insert(0,page.ToString()).Append("</article>\r\n</body>\r\n</html>\r\n");
-        return new ExportResult {Html=body.ToString(),EmbeddedCount=context.EmbeddedCount,SkippedCount=context.SkippedCount};
     }
-    static readonly string PageCss=Css.Replace("\n","\r\n");
-    internal static byte[] Encode(string html){return new UTF8Encoding(false).GetBytes(html);}
+    static string PlainPage(string text,string documentPath,string lang){
+        const string end="</pre>\r\n"+PageEnd;
+        string title=DefaultTitle(documentPath);
+        var page=new StringBuilder(PageStyle.Length+512);
+        AppendHead(page,lang);
+        AppendEscaped(page,title,0,title.Length,false);
+        page.Append(PageStyle).Append("<pre class=\"plain\">");
+        if(text.Length>0&&(text[0]=='\n'||text[0]=='\r'))page.Append("\r\n");
+        string[] escapes=PlainEscapes;
+        long length=(long)page.Length+text.Length+end.Length;
+        bool changed=false;
+        for(int i=0;i<text.Length;i++){
+            char c=text[i];
+            if(c>=escapes.Length)continue;
+            string replacement=escapes[c];
+            if(replacement==null)continue;
+            if(c=='\r'&&i+1<text.Length&&text[i+1]=='\n'){i++;continue;}
+            changed=true;length+=replacement.Length-1;
+        }
+        if(!changed)return String.Concat(page.ToString(),text,end);
+        var output=new MainWindow.HtmlOutput(checked((int)length));
+        output.Append(page.ToString());
+        output.AppendPlain(text,escapes);
+        output.Append(end);
+        return output.Finish();
+    }
+    static readonly Encoding Utf8=new UTF8Encoding(false);
+    internal static byte[] Encode(string html){return Utf8.GetBytes(html);}
 #if PROBES
     internal static Action<string> WriteObserver=null;
 #endif
@@ -205,11 +294,48 @@ internal static class HtmlExporter {
         WriteResolvedFile(target,html,expectedVersion??target.ReadVersion());
     }
     internal static void WriteResolvedFile(DiskFile.Target target,string html,string expectedVersion,Action beforeCommit=null){
+        WriteOutput(target,expectedVersion,output=>output.Append(html),beforeCommit);
+    }
+    internal static ExportResult ExportDocument(DiskFile.Target target,string expectedVersion,string markdown,string documentPath,string lang,string label,bool plain,bool embedImages,MainWindow.ExportPictures pictures){
+        ExportResult result=null;
+        WriteOutput(target,expectedVersion,delegate(MainWindow.HtmlOutput output){
+            result=BuildReport(markdown,documentPath,target.Path,lang,label,plain,embedImages,pictures,output);
+            if(result.Html!=null)output.Append(result.Html);
+            result.Html=null;
+        },null);
+        return result;
+    }
+    static void WriteOutput(DiskFile.Target target,string expectedVersion,Action<MainWindow.HtmlOutput> render,Action beforeCommit){
+        Action<string> observer=null;
 #if PROBES
-        DiskFile.Write(target,Encode(html),expectedVersion,Program.IsSelfTest?WriteObserver:null,beforeCommit);
-#else
-        DiskFile.Write(target,Encode(html),expectedVersion,null,beforeCommit);
+        if(Program.IsSelfTest)observer=WriteObserver;
 #endif
+        DiskFile.Write(target,delegate(Stream stream){
+            using(var hash=FileVersion.CreateHash()){
+                byte[] bytes=FileVersion.RentBlock();
+                try{
+                    var encoder=Utf8.GetEncoder();
+                    Action<char[],int> write=delegate(char[] block,int count){
+                        int start=0;
+                        bool complete;
+                        do{
+                            int read,written;
+                            encoder.Convert(block,start,count-start,bytes,0,bytes.Length,count==0,out read,out written,out complete);
+                            start+=read;
+                            if(written!=0){
+                                stream.Write(bytes,0,written);
+                                hash.TransformBlock(bytes,0,written,null,0);
+                            }
+                        }while(!complete);
+                    };
+                    var output=new MainWindow.HtmlOutput(write);
+                    render(output);
+                    output.Finish();
+                    write(new char[0],0);
+                    return FileVersion.FinishHash(hash,bytes);
+                }finally{FileVersion.ReleaseBlock(bytes);}
+            }
+        },expectedVersion,observer,beforeCommit);
     }
 
     sealed class TocHeading {
@@ -221,6 +347,7 @@ internal static class HtmlExporter {
         internal readonly string DocDir,HtmlDir,ImageLabel;
         internal readonly bool EmbedImages;
         internal readonly Dictionary<string,EmbeddedAsset> EmbeddedCache=new Dictionary<string,EmbeddedAsset>(StringComparer.OrdinalIgnoreCase);
+        internal ImageBuffers Images;
         internal MainWindow.ExportPictures Pictures;
         internal long EmbeddedTotalBytes;
         internal int EmbeddedCount,SkippedCount;
@@ -239,19 +366,22 @@ internal static class HtmlExporter {
         }
     }
 
+    static readonly string[] PlainEscapes=CreateEscapes();
+    static string[] CreateEscapes(){
+        var escapes=new string['>'+1];
+        escapes['&']="&amp;";escapes['<']="&lt;";escapes['>']="&gt;";
+        escapes['\0']="�";escapes['\n']=escapes['\r']="\r\n";
+        return escapes;
+    }
     static void AppendEscaped(StringBuilder sb,string value,int start,int length,bool attribute,bool breaks=false){
         int run=start,end=start+length;
         for(int i=start;i<end;i++){
-            string replacement=null;
-            switch(value[i]){
-                case '&':replacement="&amp;";break;
-                case '<':replacement="&lt;";break;
-                case '>':replacement="&gt;";break;
-                case '"':if(attribute)replacement="&quot;";break;
-                case '\'':if(attribute)replacement="&#39;";break;
-                case '\0':replacement="�";break;
-                case '\n':replacement=breaks?"<br>\r\n":"\r\n";break;
-            }
+            char c=value[i];
+            if(c>=PlainEscapes.Length||c=='\r')continue;
+            string replacement=PlainEscapes[c];
+            if(c=='\n'&&breaks)replacement="<br>\r\n";
+            else if(attribute&&c=='"')replacement="&quot;";
+            else if(attribute&&c=='\'')replacement="&#39;";
             if(replacement==null)continue;
             if(i>run)sb.Append(value,run,i-run);
             sb.Append(replacement);run=i+1;
@@ -266,8 +396,12 @@ internal static class HtmlExporter {
         AppendTextValue(sb,value);
     }
     static void AppendText(StringBuilder sb,string raw,int start,int end,bool code){
-        if(MarkdownPlainText.LiteralSpan(raw,start,end))sb.Append(raw,start,end-start);
-        else AppendText(sb,raw.Substring(start,end-start),code);
+        int length=end-start;
+        if(MarkdownPlainText.LiteralSpan(raw,start,end))sb.Append(raw,start,length);
+        else if(raw.IndexOf(MarkdownPlainText.EscapeLead,start,length)<0&&
+                (code||raw.IndexOf('&',start,length)<0&&raw.IndexOf(':',start,length)<0))
+            AppendEscaped(sb,raw,start,length,false,true);
+        else AppendText(sb,raw.Substring(start,length),code);
     }
     static void AppendTextValue(StringBuilder sb,string value){
         AppendEscaped(sb,value,0,value.Length,false,true);
@@ -411,9 +545,42 @@ internal static class HtmlExporter {
     }
     static string LocalImageFullPath(Context context,string location,bool absolute){
         string full=ImageFullPath(context,location,absolute);
-        return String.IsNullOrEmpty(full)||full.StartsWith(@"\\",StringComparison.Ordinal)?null:full;
+        return String.IsNullOrEmpty(full)||FolderTree.MayUseNetwork(full)?null:full;
     }
-    static string TryEmbedImage(Context context,string location,bool absolute){
+    sealed class ImageBuffers {
+        const int PageBytes=FileVersion.BlockBytes/4*3;
+        static byte[] spare;
+        readonly List<byte[]> pages=new List<byte[]>();
+        int used;
+        internal int Read(Stream stream,int limit,out int offset){
+            offset=used;
+            int total=0;
+            while(total<limit){
+                int index=(offset+total)/PageBytes,at=(offset+total)%PageBytes;
+                if(index==pages.Count)pages.Add(System.Threading.Interlocked.Exchange(ref spare,null)??new byte[PageBytes]);
+                int read=stream.Read(pages[index],at,Math.Min(PageBytes-at,limit-total));
+                if(read==0)break;
+                total+=read;
+            }
+            if(total==limit&&stream.ReadByte()>=0)return 0;
+            used+=((total+2)/3)*3;
+            return total;
+        }
+        internal void Append(MainWindow.HtmlOutput output,EmbeddedAsset asset){
+            for(int i=0;i<asset.RawBytes;){
+                int start=asset.Offset+i,at=start%PageBytes;
+                int length=Math.Min(asset.RawBytes-i,PageBytes-at);
+                output.AppendBase64(pages[start/PageBytes],at,length);
+                i+=length;
+            }
+        }
+        internal void Release(){
+            if(pages.Count==0)return;
+            Array.Clear(pages[0],0,PageBytes);
+            System.Threading.Interlocked.CompareExchange(ref spare,pages[0],null);
+        }
+    }
+    static EmbeddedAsset TryEmbedImage(Context context,string location,bool absolute){
         string full=LocalImageFullPath(context,location,absolute);
         if(full==null)return null;
         string mime=ImageMimeType(full);
@@ -428,29 +595,20 @@ internal static class HtmlExporter {
         long remaining=maxTotal-context.EmbeddedTotalBytes;
         EmbeddedAsset asset;
         if(!context.EmbeddedCache.TryGetValue(full,out asset)){
-            asset=new EmbeddedAsset {Failed=true};
+            asset=new EmbeddedAsset();
             try{
                 if(!HasReparsePoint(full,context.DocDir)&&File.Exists(full)){
                     long diskLength=new FileInfo(full).Length;
                     if(diskLength>0&&diskLength<=maxFile&&diskLength<=remaining){
                         using(var stream=new FileStream(full,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete)){
-                            var ms=new MemoryStream((int)Math.Min(diskLength,maxFile));
-                            byte[] chunk=new byte[8192];
-                            int total=0;bool tooBig=false;
-                            while(true){
-                                int read=stream.Read(chunk,0,chunk.Length);
-                                if(read<=0)break;
-                                if(total+read>maxFile||total+read>remaining){tooBig=true;break;}
-                                ms.Write(chunk,0,read);
-                                total+=read;
-                            }
-                            if(!tooBig&&total>0){
+                            if(context.Images==null)context.Images=new ImageBuffers();
+                            int total=context.Images.Read(stream,(int)Math.Min(maxFile,remaining),out asset.Offset);
+                            if(total>0){
 #if PROBES
                                 ProbeEncodeCount++;
 #endif
-                                asset.DataUri="data:"+mime+";base64,"+System.Convert.ToBase64String(ms.GetBuffer(),0,total);
+                                asset.Prefix="data:"+mime+";base64,";
                                 asset.RawBytes=total;
-                                asset.Failed=false;
                             }
                         }
                     }
@@ -458,13 +616,14 @@ internal static class HtmlExporter {
             }catch(Exception){}
             context.EmbeddedCache[full]=asset;
         }
-        if(asset.Failed||asset.DataUri==null)return null;
-        if(asset.RawBytes>remaining)return null;
+        if(asset.RawBytes==0||asset.RawBytes>remaining)return null;
         context.EmbeddedTotalBytes+=asset.RawBytes;
         context.EmbeddedCount++;
-        return asset.DataUri;
+        return asset;
     }
-    static string ResolveImage(Context context,string address,bool quiet){
+    static string ResolveImage(Context context,string address,bool quiet,out EmbeddedAsset embedded,out string fragment){
+        fragment="";
+        embedded=null;
         string source=address.Trim();
         if(source.Length==0)return null;
         if(source.StartsWith("data:image/",StringComparison.OrdinalIgnoreCase))return address;
@@ -481,8 +640,12 @@ internal static class HtmlExporter {
         }
         if(String.IsNullOrEmpty(location))return null;
         if(context.EmbedImages&&!quiet){
-            string embedded=TryEmbedImage(context,location,absolute);
-            if(embedded!=null)return embedded;
+            embedded=TryEmbedImage(context,location,absolute);
+            if(embedded!=null){
+                int hash=suffix.IndexOf('#');
+                if(hash>=0)fragment=suffix.Substring(hash);
+                return embedded.Prefix;
+            }
             context.SkippedCount++;
         }
         if(context.Pictures!=null&&!quiet){
@@ -587,12 +750,14 @@ internal static class HtmlExporter {
         static readonly Regex ParagraphCloseText=new Regex(@"</p\s*>",RegexOptions.IgnoreCase|RegexOptions.CultureInvariant);
         readonly Context context;readonly StringBuilder sb;readonly bool quiet;
         readonly MarkdownPlainText.InlineRuns runs;
-        List<int> tocPositions;
+        struct Insertion {internal int At;internal EmbeddedAsset Image;}
+        List<Insertion> insertions;
         MarkdownPlainText.InlineKey lastHeading;
         string lastLabel;
         StringBuilder labelBuffer;
         string lastHeader,lastDelimiter;
         MarkdownLivePreview.TableShape lastShape;
+        string lastSpanTag,lastSpanStyle;
         internal BlockWriter(Context context,StringBuilder sb,bool quiet=false,bool reuse=false){
             this.context=context;this.sb=sb;this.quiet=quiet;
             runs=new MarkdownPlainText.InlineRuns(sb,RenderInline,reuse,true);
@@ -662,6 +827,238 @@ internal static class HtmlExporter {
             return -1;
         }
 
+        sealed class FlatWriter {
+            readonly string text;
+            readonly HashSet<string> used=new HashSet<string>(StringComparer.Ordinal);
+            readonly List<string> ids=new List<string>();
+            MainWindow.HtmlOutput output;
+            long length;
+            string title,header,delimiter,opener,language;
+            int headingIndex,columns;
+            static readonly string[] Open={"","<h1","<h2","<h3","<h4","<h5","<h6"};
+            static readonly string[] Close={"","</h1>\r\n","</h2>\r\n","</h3>\r\n","</h4>\r\n","</h5>\r\n","</h6>\r\n"};
+            static readonly bool[] InlineMarks=CreateMarks();
+            static bool[] CreateMarks(){
+                var marks=new bool[128];
+                foreach(char c in "\0&<>\\$:^_=|[*~`")marks[c]=true;
+                return marks;
+            }
+            internal FlatWriter(string source){text=source;}
+            internal string TryPage(string documentPath,string lang){
+                if(!Pass())return null;
+                var head=new StringBuilder(PageStyle.Length+512);
+                AppendHead(head,lang);
+                string name=title??DefaultTitle(documentPath);
+                AppendEscaped(head,name,0,name.Length,false);
+                head.Append(PageStyle);
+                output=new MainWindow.HtmlOutput(checked((int)(head.Length+length+PageEnd.Length)));
+                output.Append(head.ToString());
+                if(!Pass())return null;
+                output.Append(PageEnd);
+                return output.Finish();
+            }
+            void Put(string value){
+                if(output==null)length+=value.Length;
+                else output.Append(value);
+            }
+            void Slice(int start,int end){
+                if(output==null)length+=end-start;
+                else output.Append(text,start,end-start);
+            }
+            bool Match(int start,int end,string value){
+                return value!=null&&value.Length==end-start&&String.CompareOrdinal(text,start,value,0,end-start)==0;
+            }
+            bool Heading(int start,int end){
+                int p=start+1;
+                while(p<end&&text[p]=='#')p++;
+                int level=p-start;
+                if(level>6||p+1>=end||text[p]!=' '||!Char.IsLetterOrDigit(text[p+1])||
+                   !Char.IsLetterOrDigit(text[end-1]))return false;
+                p++;
+                string id;
+                if(output==null){
+                    if(!MarkdownPlainText.LiteralSpan(text,p,end))return false;
+                    string body=text.Substring(p,end-p);
+                    if(title==null){
+                        for(int i=p;i<end;i++)if(Char.IsSurrogate(text[i])||Char.IsWhiteSpace(text[i])&&(text[i]!=' '||text[i-1]==' '))return false;
+                        title=body;
+                    }
+                    id=AnchorRule.NextId(used,body);
+                    ids.Add(id);
+                }else id=ids[headingIndex++];
+                Put(Open[level]);
+                if(id!=null){Put(" id=\"");Put(id);Put("\"");}
+                Put(">");Slice(p,end);Put(Close[level]);
+                return true;
+            }
+            bool Pass(){
+                bool paragraph=false,tasks=false,gap=true;
+                for(int start=0;start<text.Length;){
+                    int next,end=ModeLines.End(text,start,out next);
+                    if(end-start>MarkdownLivePreview.ParseLimit)return false;
+                    if(end==start){
+                        if(paragraph){Put("</p>\r\n");paragraph=false;}
+                        gap=true;start=next;continue;
+                    }
+                    char lead=text[start];
+                    if(Char.IsLetter(lead)){
+                        if(tasks){Put("</li>\r\n</ul>\r\n");tasks=false;}
+                        Put(paragraph?"<br>\r\n":"<p>");
+                        paragraph=true;
+                        if(!InlineRange(start,end))return false;
+                    }else{
+                        if(paragraph){Put("</p>\r\n");paragraph=false;}
+                        if(lead=='-'){
+                            if(end-start<7||text[start+1]!=' '||text[start+2]!='['||text[start+4]!=']'||
+                               text[start+5]!=' '||!Char.IsLetterOrDigit(text[start+6]))return false;
+                            char check=text[start+3];
+                            if(check!='x'&&check!='X'&&check!=' ')return false;
+                            Put(tasks?"</li>\r\n":"<ul class=\"task\">\r\n");
+                            tasks=true;
+                            Put("<li class=\"task\">");
+                            Put(check==' '?"<input type=\"checkbox\" disabled> ":"<input type=\"checkbox\" disabled checked> ");
+                            if(!InlineRange(start+6,end))return false;
+                        }else{
+                            if(tasks){Put("</li>\r\n</ul>\r\n");tasks=false;}
+                            if(lead=='#'){
+                                if(!Heading(start,end))return false;
+                            }else if(lead=='|'){
+                                if(!gap||!Table(start,end,ref next))return false;
+                            }else if(lead=='`'){
+                                if(!Fence(start,end,ref next))return false;
+                            }else return false;
+                        }
+                    }
+                    gap=false;start=next;
+                }
+                if(paragraph)Put("</p>\r\n");
+                if(tasks)Put("</li>\r\n</ul>\r\n");
+                return true;
+            }
+            bool InlineRange(int start,int end){
+                int run=start;
+                bool[] marks=InlineMarks;
+                for(int i=start;i<end;){
+                    char c=text[i];
+                    if(c<marks.Length?!marks[c]:c!=MarkdownPlainText.EscapeLead){i++;continue;}
+                    if(c=='['){
+                        int budget=end-i,label,close,stop;bool image;
+                        if(i>start&&text[i-1]=='!'||
+                           !MarkdownPlainText.InlineLinkAt(text,i,ref budget,out image,out label,out close,out stop)||
+                           stop>end||!MarkdownPlainText.LiteralSpan(text,label,close))return false;
+                        int target=close+2,tail=stop-1;
+                        if(!(tail-target>=8&&String.CompareOrdinal(text,target,"https://",0,8)==0||
+                             tail-target>=7&&String.CompareOrdinal(text,target,"http://",0,7)==0))return false;
+                        if(output==null)for(int k=target;k<tail;k++){
+                            char u=text[k];
+                            if(Char.IsWhiteSpace(u)||u=='&'||u=='"'||u=='\''||u=='<'||u=='>'||u=='\0'||
+                               u=='\\'||u=='`'||u=='('||u==')'||u==MarkdownPlainText.EscapeLead)return false;
+                        }
+                        Slice(run,i);Put("<a href=\"");Slice(target,tail);Put("\">");Slice(label,close);Put("</a>");
+                        i=run=stop;continue;
+                    }
+                    if(c=='*'||c=='~'||c=='`'){
+                        if(i>start&&!Space(text[i-1]))return false;
+                        int width=i+1<end&&text[i+1]==c?2:1;
+                        if(c=='~'&&width!=2||c=='`'&&width!=1)return false;
+                        int a=i+width,b=text.IndexOf(c,a,end-a);
+                        if(b<=a||b+width>end||width==2&&text[b+1]!=c||
+                           !Char.IsLetterOrDigit(text[a])||!Char.IsLetterOrDigit(text[b-1])||
+                           !MarkdownPlainText.LiteralSpan(text,a,b))return false;
+                        int after=b+width;
+                        if(after<end&&!Space(text[after])&&".,;!?".IndexOf(text[after])<0)return false;
+                        Slice(run,i);
+                        Put(c=='`'?"<code>":c=='~'?"<del>":width==2?"<strong>":"<em>");
+                        Slice(a,b);
+                        Put(c=='`'?"</code>":c=='~'?"</del>":width==2?"</strong>":"</em>");
+                        run=i=after;continue;
+                    }
+                    return false;
+                }
+                if(end>run)Slice(run,end);
+                return true;
+            }
+            bool Table(int start,int end,ref int next){
+                int after,bottom=ModeLines.End(text,next,out after);
+                if(bottom-next>MarkdownLivePreview.ParseLimit||end-start<2||bottom-next<2||
+                   text[end-1]!='|'||text[next]!='|'||text[bottom-1]!='|')return false;
+                if(!Match(start,end,header)||!Match(next,bottom,delimiter)){
+                    header=text.Substring(start,end-start);delimiter=text.Substring(next,bottom-next);
+                    MarkdownLivePreview.TableShape shape;
+                    if(!MarkdownLivePreview.TryTableShape(header,delimiter,out shape))return false;
+                    foreach(var align in shape.Alignments)if(align!=MarkdownLivePreview.TableAlignment.Default)return false;
+                    columns=shape.HeaderCells.Count;
+                }
+                Put("<div class=\"table-wrap\"><table>\r\n<thead>\r\n");
+                if(!RowRange(start,end,true))return false;
+                Put("</thead>\r\n");
+                next=after;
+                bool body=false;
+                while(next<text.Length&&text[next]=='|'){
+                    int row=ModeLines.End(text,next,out after);
+                    if(row-next>MarkdownLivePreview.ParseLimit||text[row-1]!='|')return false;
+                    if(!body){Put("<tbody>\r\n");body=true;}
+                    if(!RowRange(next,row,false))return false;
+                    next=after;
+                }
+                if(next<text.Length&&text[next]!='\r'&&text[next]!='\n')return false;
+                if(body)Put("</tbody>\r\n");
+                Put("</table></div>\r\n");
+                return true;
+            }
+            bool RowRange(int start,int end,bool head){
+                Put("<tr>");
+                int count=0;
+                for(int p=start+1;p<end;){
+                    int stop=text.IndexOf('|',p,end-p);
+                    if(stop<0)return false;
+                    int a=p,b=stop;
+                    while(a<b&&Char.IsWhiteSpace(text[a]))a++;
+                    while(b>a&&Char.IsWhiteSpace(text[b-1]))b--;
+                    if(a==b)return false;
+                    Put(head?"<th>":"<td>");
+                    if(!InlineRange(a,b))return false;
+                    Put(head?"</th>":"</td>");
+                    count++;p=stop+1;
+                }
+                Put("</tr>\r\n");
+                return count==columns;
+            }
+            bool Fence(int start,int end,ref int next){
+                if(end-start<3||text[start+1]!='`'||text[start+2]!='`'||end-start>3&&text[start+3]=='`')return false;
+                if(!Match(start,end,opener)){
+                    opener=text.Substring(start,end-start);
+                    char marker;int width;bool blank;
+                    if(!MarkdownLivePreview.TryReadFence(opener,out marker,out width,out blank)||
+                        MathRender.IsMathFence(opener,out marker,out width))return false;
+                    string info=MarkdownLivePreview.FenceInfo(opener)??"";
+                    if(MermaidOutput.IsMermaidInfo(info))return false;
+                    language=CodeLanguage(info);
+                }
+                Put("<pre><code");
+                if(language.Length!=0){Put(" class=\"language-");Put(language);Put("\"");}
+                Put(">");
+                bool first=true;
+                while(next<text.Length){
+                    int at=next,stop=ModeLines.End(text,at,out next);
+                    if(Match(at,stop,"```")){Put("</code></pre>\r\n");return true;}
+                    if(!first)Put("\r\n");
+                    first=false;
+                    int from=at;
+                    for(int i=at;i<stop;i++){
+                        char c=text[i];
+                        if(c=='`')return false;
+                        if(c>=PlainEscapes.Length||PlainEscapes[c]==null)continue;
+                        Slice(from,i);Put(PlainEscapes[c]);from=i+1;
+                    }
+                    Slice(from,stop);
+                }
+                return false;
+            }
+        }
+        internal static string RenderFlat(string text,string documentPath,string language){
+            return new FlatWriter(text).TryPage(documentPath,language);
+        }
         internal void RenderProse(string text){
             bool paragraph=false;
             for(int start=0;start<text.Length;){
@@ -671,7 +1068,7 @@ internal static class HtmlExporter {
                     if(paragraph){sb.Append("</p>\r\n");paragraph=false;}
                 }else if(text[start]=='#'&&MarkdownPlainText.AtxHeading(text.Substring(start,end-start),out level,out body)){
                     if(paragraph){sb.Append("</p>\r\n");paragraph=false;}
-                    WriteHeading(level,body);
+                    WriteHeading(level,body,strip:end>start&&text[end-1]=='\\');
                 }else{
                     sb.Append(paragraph?"<br>\r\n":"<p>");paragraph=true;
                     runs.Append(text,start,end);
@@ -700,13 +1097,15 @@ internal static class HtmlExporter {
                 MarkdownLivePreview.BlockState afterCode;
                 if(MarkdownLivePreview.TryOutputCodeRange(lines,i,0,blockInfo,out code,out afterCode)){
                     Flush(s);KeepList(s,code.Start.Fence?blockInfo.After.List:null);
-                    string body=code.Body(lines);
-                    if(code.Start.Fence)WriteCode(body,code.Info);
+                    if(code.Start.Fence)WriteCode(lines,code.BodyFirst,code.BodyEnd,code.Info);
                     else{
                         WriteHtmlOpen(line,code.Start.Pre);
-                        if(!code.Start.Single)sb.Append("\r\n");
-                        AppendEscaped(sb,body,0,body.Length,false);
-                        if(!code.Start.Single&&code.BodyEnd>code.BodyFirst)sb.Append("\r\n");
+                        if(code.Start.Single)AppendEscaped(sb,line,code.Start.Pre.End,code.Start.Pre.CloseStart-code.Start.Pre.End,false);
+                        else{
+                            sb.Append("\r\n");
+                            CodeLines(lines,code.BodyFirst,code.BodyEnd);
+                            if(code.BodyEnd>code.BodyFirst)sb.Append("\r\n");
+                        }
                         sb.Append("</pre>\r\n");
                     }
                     blockState=afterCode;i=code.Last;
@@ -723,7 +1122,7 @@ internal static class HtmlExporter {
                 if(blockInfo.Before.Math==0&&blockInfo.After.Math>0){
                     Flush(s);KeepList(s,blockInfo.After.List);
                     int end=i+blockInfo.After.Math;
-                    WriteCode(String.Join("\n",lines,i+1,end-i-1),MarkdownLivePreview.FenceInfo(line)??"math");
+                    WriteCode(lines,i+1,end,MarkdownLivePreview.FenceInfo(line)??"math");
                     blockState=MarkdownLivePreview.AdvanceBlocks(lines,i+1,end,0,blockState);
                     i=end;
                     continue;
@@ -825,8 +1224,7 @@ internal static class HtmlExporter {
                 if(WhiteOnly(line,0)){Flush(s);continue;}
                 if(depth==0&&MarkdownLivePreview.IsTocAt(blockInfo)){
                     Flush(s);CloseLists(s);
-                    if(tocPositions==null)tocPositions=new List<int>();
-                    tocPositions.Add(sb.Length);
+                    Defer(null);
                     continue;
                 }
                 string definitionId,definitionBody;bool note;
@@ -889,7 +1287,7 @@ internal static class HtmlExporter {
                 if(hasHeading&&!isItem){
                     Flush(s);KeepList(s,MarkdownLivePreview.OutputHeadingOwner(blockInfo,underline));
                     if(s.Levels.Count>0&&sb[sb.Length-1]!='\n')sb.Append("\r\n");
-                    WriteHeading(heading.Level,heading.Body(line));
+                    WriteHeading(heading.Level,heading.Body(line),strip:heading.BodyEnd==line.Length);
                     if(underline.StateKnown){KeepList(s,underline.After.List);blockState=underline.After;i++;}
                     continue;
                 }
@@ -931,7 +1329,7 @@ internal static class HtmlExporter {
                         string itemQuote=s.CloseLiAfter?firstQuote:MarkdownLivePreview.CollectQuoteRun(lines,0,depth,itemOwner,firstQuote,true,ref i,ref blockState,htmlListTop!=null&&htmlListTop.OpenLi,out quoteClosedLi);
                         if(quoteClosedLi)s.CloseLiAfter=true;
                         WriteQuote(itemQuote,depth,true);
-                    }else if(hasHeading)WriteHeading(heading.Level,heading.Body(line));
+                    }else if(hasHeading)WriteHeading(heading.Level,heading.Body(line),strip:heading.BodyEnd==line.Length);
                     else{s.Soft=true;runs.Append(line,list.Body,line.Length);}
                     continue;
                 }
@@ -950,10 +1348,17 @@ internal static class HtmlExporter {
             }
             Flush(s);CloseLists(s);while(s.Html.Count>0)PopHtml(s,s.Html[s.Html.Count-1].Division);
         }
-        void WriteCode(string body,string info){
+        void CodeLines(string[] lines,int first,int end){
+            for(int i=first;i<end;i++){
+                if(i>first)sb.Append("\r\n");
+                AppendEscaped(sb,lines[i],0,lines[i].Length,false);
+            }
+        }
+        void WriteCode(string[] lines,int first,int end,string info){
             info=info??"";
             if(MermaidOutput.IsMermaidInfo(info)){
                 double width,height;
+                string body=String.Join("\n",lines,first,end-first);
                 string svg=MermaidOutput.RenderSvg(body,"Segoe UI",16,out width,out height);
                 if(svg!=null)svg=MermaidOutput.SanitizeSvg(svg);
                 if(svg!=null){sb.Append("<figure class=\"mermaid\">").Append(svg.Replace("\n","\r\n")).Append("</figure>\r\n");return;}
@@ -961,7 +1366,7 @@ internal static class HtmlExporter {
             string language=CodeLanguage(info);
             sb.Append("<pre><code");
             if(language.Length>0)sb.Append(" class=\"language-").Append(language).Append('"');
-            sb.Append('>');AppendEscaped(sb,body,0,body.Length,false);sb.Append("</code></pre>\r\n");
+            sb.Append('>');CodeLines(lines,first,end);sb.Append("</code></pre>\r\n");
         }
         void WriteQuote(string text,int depth,bool inItem){
             int newline=text.IndexOf('\n');
@@ -980,7 +1385,7 @@ internal static class HtmlExporter {
             string dots=AlertArt.Dots(kind);
             if(dots.Length>0)sb.Append("<path d=\"").Append(dots).Append("\" fill=\"currentColor\" stroke=\"none\"/>");
             sb.Append("</svg>");
-            if(titleStart<first.Length)runs.Append(first.Substring(titleStart).TrimEnd(' ','\t'));
+            if(titleStart<first.Length)runs.Append(first.Substring(titleStart).TrimEnd(' ','\t'),first.EndsWith("\\",StringComparison.Ordinal));
             else{
                 string title=MarkdownPlainText.AlertDefaultTitle(kind,word);
                 AppendEscaped(sb,title,0,title.Length,false);
@@ -1001,9 +1406,9 @@ internal static class HtmlExporter {
             if(labelBuffer==null)labelBuffer=new StringBuilder(lastLabel.Length);
             return labelBuffer.Clear().Append(body,0,key.Prefix).Append(lastLabel,key.Prefix,lastLabel.Length-key.Prefix).ToString();
         }
-        void WriteHeading(int level,string body,string htmlLine=null,InlineHtml.Tag htmlTag=null){
+        void WriteHeading(int level,string body,string htmlLine=null,InlineHtml.Tag htmlTag=null,bool strip=false){
             bool collect=context.TocHeadings!=null&&context.TocHeadings.Count<200;
-            string title=context.Title==null||collect?TitleText(body):null;
+            string title=context.Title==null||collect?TitleText(body,strip):null;
             if(context.Title==null)context.Title=title;
             string id=context.HeadingId(AnchorText(body));
             if(collect&&title!=null)context.TocHeadings.Add(new TocHeading {Level=level,Id=id,Title=title});
@@ -1013,23 +1418,37 @@ internal static class HtmlExporter {
                 if(id!=null)AppendAttribute(sb,"id",id);
                 sb.Append('>');
             }
-            runs.Append(body);
+            runs.Append(body,strip);
             sb.Append("</h").Append((char)('0'+level)).Append(">\r\n");
         }
-        internal void InsertToc(){
-            if(tocPositions==null)return;
-            var nav=new StringBuilder();
-            new BlockWriter(context,nav,true).WriteToc();
-            string toc=nav.ToString();
-            if(tocPositions.Count==1){sb.Insert(tocPositions[0],toc);return;}
-            string content=sb.ToString();
-            sb.Clear();
-            int at=0;
-            foreach(int position in tocPositions){
-                sb.Append(content,at,position-at).Append(toc);
-                at=position;
+        void Defer(EmbeddedAsset image){
+            if(insertions==null)insertions=new List<Insertion>();
+            insertions.Add(new Insertion {At=sb.Length,Image=image});
+        }
+        internal string Finish(int titleAt,string title,MainWindow.HtmlOutput stream){
+            if(insertions==null)return sb.Insert(titleAt,title).ToString();
+            string toc=null;
+            if(insertions.Exists(item=>item.Image==null)){
+                var nav=new StringBuilder();
+                new BlockWriter(context,nav,true).WriteToc();
+                toc=nav.ToString();
+                if(insertions.Count==1)return sb.Insert(insertions[0].At,toc).Insert(titleAt,title).ToString();
             }
-            sb.Append(content,at,content.Length-at);
+            long length=(long)sb.Length+title.Length;
+            foreach(var item in insertions)length+=item.Image==null?toc.Length:4*((item.Image.RawBytes+2L)/3);
+            var output=stream??new MainWindow.HtmlOutput(checked((int)length));
+            string content=sb.ToString();
+            output.Append(content,0,titleAt);
+            output.Append(title);
+            int at=titleAt;
+            foreach(var item in insertions){
+                output.Append(content,at,item.At-at);
+                if(item.Image==null)output.Append(toc);
+                else context.Images.Append(output,item.Image);
+                at=item.At;
+            }
+            output.Append(content,at,content.Length-at);
+            return stream==null?output.Finish():null;
         }
         void WriteToc(){
             sb.Append("<nav class=\"toc\"><ul>\r\n");
@@ -1049,9 +1468,18 @@ internal static class HtmlExporter {
             }
             sb.Append("</ul></nav>\r\n");
         }
-        string TitleText(string body){
+        string TitleText(string body,bool strip){
+            if(MarkdownPlainText.LiteralSpan(body,0,body.Length)){
+                bool normalized=true;
+                for(int i=0;i<body.Length;i++){
+                    if(Char.IsSurrogate(body[i])){normalized=false;break;}
+                    if(!Char.IsWhiteSpace(body[i]))continue;
+                    if(body[i]!=' '||i==0||i==body.Length-1||body[i-1]==' '){normalized=false;break;}
+                }
+                if(normalized)return body.Length==0?null:body;
+            }
             var trial=new StringBuilder();
-            new BlockWriter(context,trial,true).runs.Append(body);
+            new BlockWriter(context,trial,true).runs.Append(body,strip);
             string text=trial.ToString();
             int open=text.IndexOf('<');
             if(open>=0){
@@ -1187,11 +1615,13 @@ internal static class HtmlExporter {
                 if(run.Strike)sb.Append("<s>");
                 if(run.Underline)sb.Append("<u>");
                 if(run.Code)sb.Append("<code>");
+                if(run.Pre)sb.Append("<span style=\"white-space:pre-wrap\">");
                 if(isImage){
                     string alt=run.ImageAlt??"";
                     if(!AppendHtmlImage(run.ImageSrc,alt,run.ImageWidth,run.ImageHeight))
                         AppendMissingImageFallback(alt);
                 }else AppendEscaped(sb,run.Text,0,run.Text.Length,false);
+                if(run.Pre)sb.Append("</span>");
                 if(run.Code)sb.Append("</code>");
                 if(run.Underline)sb.Append("</u>");
                 if(run.Strike)sb.Append("</s>");
@@ -1204,10 +1634,24 @@ internal static class HtmlExporter {
             string fallback=context.ImageLabel+alt+"]";
             AppendEscaped(sb,fallback,0,fallback.Length,false);
         }
-        bool AppendHtmlImage(string src,string alt,double w,double h){
-            string source=ResolveImage(context,src,quiet);
+        bool BeginImage(string src){
+            EmbeddedAsset embedded;
+            string fragment;
+            string source=ResolveImage(context,src,quiet,out embedded,out fragment);
             if(source==null)return false;
-            sb.Append("<img");AppendAttribute(sb,"src",source);AppendAttribute(sb,"alt",alt);
+            sb.Append("<img");
+            if(embedded==null)AppendAttribute(sb,"src",source);
+            else{
+                sb.Append(" src=\"").Append(source);
+                Defer(embedded);
+                AppendEscaped(sb,fragment,0,fragment.Length,true);
+                sb.Append('"');
+            }
+            return true;
+        }
+        bool AppendHtmlImage(string src,string alt,double w,double h){
+            if(!BeginImage(src))return false;
+            AppendAttribute(sb,"alt",alt);
             if(w>0&&h>0)InlineHtml.ImageSize(w,h,w,h,700,out w,out h);
             if(w>0)AppendAttribute(sb,"width",Math.Min(700,w).ToString("0.###",CultureInfo.InvariantCulture));
             if(h>0)AppendAttribute(sb,"height",Math.Min(700,h).ToString("0.###",CultureInfo.InvariantCulture));
@@ -1325,7 +1769,12 @@ internal static class HtmlExporter {
                 return;
             }
             if(name=="span"||name=="font"){
-                string style=SpanStyle(InlineHtml.StyleSource(value,tag));
+                int length=tag.End-tag.Start;
+                if(lastSpanTag==null||lastSpanTag.Length!=length||String.CompareOrdinal(value,tag.Start,lastSpanTag,0,length)!=0){
+                    lastSpanTag=value.Substring(tag.Start,length);
+                    lastSpanStyle=SpanStyle(InlineHtml.StyleSource(value,tag));
+                }
+                string style=lastSpanStyle;
                 if(style!=null)sb.Append("<span style=\"").Append(style).Append("\">");
                 Nested(value,tag.End,tag.CloseStart,depth,insideLink,limit);if(style!=null)sb.Append("</span>");return;
             }
@@ -1347,22 +1796,29 @@ internal static class HtmlExporter {
             Nested(value,start,stop,depth,insideLink,limit);
             sb.Append("</").Append(tag).Append('>');
         }
+        static string RestoreDestination(string address){
+            string raw=RestoreCodeEscapes(address);
+            if(raw.IndexOf('\\')<0)return raw;
+            int colon=raw.IndexOf(':');
+            if(raw.StartsWith("//",StringComparison.Ordinal)||colon>1&&Uri.CheckSchemeName(raw.Substring(0,colon))&&!raw.StartsWith("file:",StringComparison.OrdinalIgnoreCase))
+                return RestoreEscapes(address);
+            return raw.Replace(@"\(","(").Replace(@"\)",")");
+        }
         void AppendImage(string value,int altStart,int altEnd,int targetStart,int targetEnd){
             string alt=value.Substring(altStart,altEnd-altStart),address,title;
             MarkdownPlainText.TargetParts(value,targetStart,targetEnd,out address,out title);
-            address=RestoreCodeEscapes(address);
+            address=RestoreDestination(address);
             runs.Dynamic(delegate{WriteImage(alt,address,title);});
         }
         void WriteImage(string alt,string address,string title){
-            string source=ResolveImage(context,address,quiet);
-            if(source==null){
+            if(!BeginImage(address)){
                 sb.Append("<span class=\"missing-image\">");
                 AppendEscaped(sb,context.ImageLabel,0,context.ImageLabel.Length,false);
                 AppendText(sb,alt,false);
                 sb.Append("]</span>");
                 return;
             }
-            sb.Append("<img");AppendAttribute(sb,"src",source);AppendAttribute(sb,"alt",RestoreEscapes(alt));
+            AppendAttribute(sb,"alt",RestoreEscapes(alt));
             if(title.Length>0)AppendAttribute(sb,"title",RestoreEscapes(title));
             sb.Append('>');
         }
@@ -1381,7 +1837,7 @@ internal static class HtmlExporter {
             if(insideLink){Nested(value,labelStart,labelEnd,depth,true,limit);return;}
             string address,title;
             MarkdownPlainText.TargetParts(value,targetStart,targetEnd,out address,out title);
-            address=RestoreCodeEscapes(address);
+            address=RestoreDestination(address);
             string href=LinkTarget(context,address);
             if(href!=null)href=AnchorHref(href);
             if(href!=null){

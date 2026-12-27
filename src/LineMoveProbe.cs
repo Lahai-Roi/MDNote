@@ -80,6 +80,10 @@ internal static class LineMoveProbe {
         Case("R39-01 paragraph down onto dash divider preserves divider", "down", "^para\n\n---", "\n^para\n***");
         Case("R39-01 dash divider up under paragraph preserves divider", "up", "para\n\n^---", "para\n^***\n");
         Case("R39-01 paragraph up across dash divider preserves divider", "up", "para\n\n---\n^other", "para\n\n^other\n***");
+        Case("duplicating a dash divider preserves the Unicode break and selected text", "dup-down",
+            "\n{---\u2028body}\nend", "\n---\u2028body\n{***\u2028body}\nend");
+        Case("moving a dash divider preserves the paragraph separator and suffix", "up",
+            "para\n\n{---\u2029body}", "para\n{***\u2029body}\n");
         Case("R39-01 atx heading down onto dash divider keeps dashes", "down", "^# Heading\n\n---", "\n^# Heading\n---");
         Case("R52 moving dash divider to line 1 creating front matter is blocked", "up", "key: val\n^---\n---", null);
         Case("R52 moving line down over dash divider creating front matter is blocked", "down", "^key: val\n---\n---", null);
@@ -195,6 +199,15 @@ internal static class LineMoveProbe {
         Case("move up across numbered table header leaves it unchanged", "up",
             "1. Topic | Value\n--- | ---\nx | y\n2. ^Parent",
             "2. ^Parent\n1. Topic | Value\n--- | ---\nx | y");
+        Case("moving down across a gap never takes a numbered table header as a sibling", "down",
+            "1. ^Parent\n\n2. Topic | Value\n--- | ---\nx | y",
+            "\n1. ^Parent\n2. Topic | Value\n--- | ---\nx | y");
+        Case("moving up across a gap skips indented table rows but never takes the header as a sibling", "up",
+            "- H | B\n  ---|---\n  x | y\n\n- ^item",
+            "- H | B\n  ---|---\n  x | y\n- ^item\n");
+        Case("a list item with a pipe ends the table and remains a sibling across a gap", "up",
+            "- H | B\n---|---\n- x | y\n\n- ^item",
+            "- H | B\n---|---\n- ^item\n\n- x | y");
         Case("duplicate still renumbers list text containing a pipe", "dup-down",
             "1. ^Parent\n2. Topic | Value\n3. Last",
             "1. Parent\n2. ^Parent\n3. Topic | Value\n4. Last");

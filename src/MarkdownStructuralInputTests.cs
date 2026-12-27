@@ -1933,6 +1933,8 @@ internal static class MarkdownStructuralInputProbe {
         Add(cases, "enter ordered multi digit", "9. a‸", "9. a\n10. ‸", EnterKey());
         Add(cases, "enter ordered renumbers following", "1. a‸\n1. b\n1. c", "1. a\n2. ‸\n3. b\n4. c", EnterKey());
         Add(cases, "enter ordered continues across one blank line", "1. a‸\n1. b\n\n1. c", "1. a\n2. ‸\n3. b\n\n4. c", EnterKey());
+        Add(cases, "enter ordered stops renumbering at ideographic space text",
+            "1. a‸\n1. b\n\u3000\n1. c", "1. a\n2. ‸\n3. b\n\u3000\n1. c", EnterKey());
         Add(cases, "enter ordered stops at other indent", "1. a‸\n  1. b", "1. a\n2. ‸\n  1. b", EnterKey());
         Add(cases, "enter ordered fixes following numbers", "1. a‸\n2. b\n3. c", "1. a\n2. ‸\n3. b\n4. c", EnterKey());
         Add(cases, "enter ordered keeps paren separator", "1) a‸", "1) a\n2) ‸", EnterKey());
@@ -1991,6 +1993,8 @@ internal static class MarkdownStructuralInputProbe {
 
         // Enter: plain lines and the column zero escape.
         Add(cases, "enter plain line", "abc‸", null, EnterKey());
+        Add(cases, "enter treats ideographic space after a dash as text", "-\u3000item‸", null, EnterKey());
+        Add(cases, "enter treats ideographic space after a number as text", "1.\u3000item‸", null, EnterKey());
         Add(cases, "enter empty document", "‸", null, EnterKey());
         Add(cases, "enter indented plain line", "  abc‸", null, EnterKey());
         Add(cases, "enter heading line", "# t‸", null, EnterKey());
@@ -2262,7 +2266,7 @@ internal static class MarkdownStructuralInputProbe {
         Add(cases, "backspace before list marker", "‸- item", null, BackspaceKey());
         Add(cases, "backspace at list body end", "- a‸", null, BackspaceKey());
         Add(cases, "table Enter splits padded double-backtick code at the shared raw ranges",
-            "| h |\n| --- |\n| `` ab‸cd `` |", "| h |\n| --- |\n| `` ab``<br>``‸cd `` |",
+            "| h |\n| --- |\n| `` ab‸cd `` |", "| h |\n| --- |\n| ``ab``<br>``‸cd`` |",
             delegate(TextDocument document, int start, int length) {
                 DocumentLine row = document.GetLineByOffset(start);
                 return MarkdownTableCommands.EnterInCell(document, start, length, MarkdownLivePreview.SplitCells(document.GetText(row)));

@@ -34,6 +34,9 @@ internal sealed class IdleEviction {
         var dispatcher = app.Dispatcher;
         if (dispatcher.CheckAccess()) { Arm(dispatcher); return; }
         if (Interlocked.CompareExchange(ref armPending, 1, 0) != 0) return;
+        QueueArm(dispatcher);
+    }
+    void QueueArm(System.Windows.Threading.Dispatcher dispatcher) {
         dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, new Action(delegate {
             try { Arm(dispatcher); }
             finally { Interlocked.Exchange(ref armPending, 0); }
@@ -105,22 +108,46 @@ static class MathRender {
         latex = inner;
         return true;
     }
+    internal struct InlineMathScan {
+        internal int From, Next, EventAt;
+        internal byte Kind;
+    }
     internal static int InlineEnd(string text, int open, ref int budget) {
+        var scan = new InlineMathScan();
+        return InlineEnd(text, open, ref budget, ref scan);
+    }
+    internal static int InlineEnd(string text, int open, ref int budget, ref InlineMathScan scan) {
         if (open + 1 >= text.Length) return -1;
         char next = text[open + 1];
         if (next == ' ' || next == '\t' || next == '$') return -1;
+        int j = open + 1;
+        if (scan.Kind != 0 && open > scan.From) {
+            if (scan.Kind == 1 && open < scan.EventAt) return scan.EventAt;
+            if (scan.Kind == 2 && open < scan.EventAt) return -1;
+            if (scan.Kind == 3 && open < scan.Next) j = Math.Max(j, scan.Next);
+        }
+        scan.From = open;
         int stop = Math.Min(text.Length, open + 1 + InlineLimit);
-        for (int j = open + 1; j < stop; j++) {
+        for (; j < stop; j++) {
             budget--;
             char c = text[j];
             if (c == '\\') { j++; continue; }
             if (c != '$') continue;
-            if (j + 1 < text.Length && text[j + 1] == '$') return -1;
+            if (j + 1 < text.Length && text[j + 1] == '$') {
+                scan.Kind = 2;
+                scan.EventAt = scan.Next = j;
+                return -1;
+            }
             char before = text[j - 1];
             if (before == ' ' || before == '\t') continue;
             if (j + 1 < text.Length && text[j + 1] >= '0' && text[j + 1] <= '9') continue;
+            scan.Kind = 1;
+            scan.EventAt = scan.Next = j;
             return j;
         }
+        scan.Kind = 3;
+        scan.Next = j;
+        scan.EventAt = -1;
         return -1;
     }
     internal static bool LooksSafe(string latex) {
@@ -136,21 +163,65 @@ static class MathRender {
     }
 
 
-    static readonly Dictionary<string, object> parsed = new Dictionary<string, object>(StringComparer.Ordinal);
-    sealed class Entry { internal string Key; internal MathVisual Visual; }
-    static readonly Dictionary<string, LinkedListNode<Entry>> visuals = new Dictionary<string, LinkedListNode<Entry>>(StringComparer.Ordinal);
-    static readonly LinkedList<Entry> lru = new LinkedList<Entry>();
-    const int VisualCapacity = 300;
+    sealed class FormulaCache<TKey, T> where T : class {
+        struct Entry { internal TKey Key; internal T Value; }
+        readonly Dictionary<TKey, LinkedListNode<Entry>> index = new Dictionary<TKey, LinkedListNode<Entry>>();
+        readonly LinkedList<Entry> order = new LinkedList<Entry>();
+        readonly int capacity;
+        internal FormulaCache(int capacity) { this.capacity = capacity; }
+        internal int Count { get { return index.Count; } }
+        internal void Clear() { index.Clear(); order.Clear(); }
+        internal bool TryGet(TKey key, out T value) {
+            LinkedListNode<Entry> node;
+            if (!index.TryGetValue(key, out node)) { value = null; return false; }
+            if (node != order.First) { order.Remove(node); order.AddFirst(node); }
+            value = node.Value.Value;
+            return true;
+        }
+        internal void Add(TKey key, T value) {
+            var entry = new Entry { Key = key, Value = value };
+            if (index.Count == capacity) {
+                var node = order.Last;
+                index.Remove(node.Value.Key);
+                order.RemoveLast();
+                node.Value = entry;
+                order.AddFirst(node);
+            } else order.AddFirst(entry);
+            index.Add(key, order.First);
+        }
+    }
+    struct VisualKey : IEquatable<VisualKey> {
+        internal string Source, Family, Size;
+        internal Color Ink;
+        internal bool Display;
+        public bool Equals(VisualKey other) {
+            return Display == other.Display && Ink == other.Ink && Source == other.Source && Family == other.Family && Size == other.Size;
+        }
+        public override bool Equals(object other) { return other is VisualKey && Equals((VisualKey)other); }
+        public override int GetHashCode() {
+            unchecked {
+                int rgba = Ink.A << 24 | Ink.R << 16 | Ink.G << 8 | Ink.B;
+                int hash = (Source.GetHashCode() * 31 + Family.GetHashCode()) * 31 + Size.GetHashCode();
+                return (hash * 31 + rgba) * 2 + (Display ? 1 : 0);
+            }
+        }
+    }
+    const int VisualCapacity = 600;
+    static readonly FormulaCache<string, object> parsed = new FormulaCache<string, object>(1024);
+    static readonly FormulaCache<double, string> sizes = new FormulaCache<double, string>(VisualCapacity);
+    static readonly FormulaCache<VisualKey, MathVisual> visuals = new FormulaCache<VisualKey, MathVisual>(VisualCapacity);
     internal static int CachedVisuals { get { return visuals.Count; } }
-    internal static void ClearCaches() { parsed.Clear(); visuals.Clear(); lru.Clear(); }
+    internal static void ClearCaches() { parsed.Clear(); sizes.Clear(); visuals.Clear(); }
     internal static readonly IdleEviction Idle = new IdleEviction(ClearCaches, 300);
 
     internal static bool Check(string latex) {
         Idle.Touch();
-        if (!LooksSafe(latex)) return false;
+        return Formula(latex) != null;
+    }
+    static object Formula(string latex) {
+        if (!LooksSafe(latex)) return null;
         object entry;
-        if (parsed.TryGetValue(latex, out entry)) return entry != null;
-        if (parsed.Count >= 512) parsed.Clear();
+        if (parsed.TryGet(latex, out entry)) return entry;
         try {
 #if PROBES
             DiagParses++;
@@ -160,8 +231,8 @@ static class MathRender {
             entry = null;
             LastError = ex.GetType().Name + ": " + ex.Message;
         }
-        parsed[latex] = entry;
-        return entry != null;
+        parsed.Add(latex, entry);
+        return entry;
     }
     static Color ColorOf(Brush brush) {
         SolidColorBrush solid = brush as SolidColorBrush;
@@ -172,33 +243,33 @@ static class MathRender {
         if (size < 4) size = 4;
         if (size > 200) size = 200;
         Color color = ColorOf(foreground);
-        string key = latex + "\u0001" + (display ? "D" : "T") + size.ToString("0.##", CultureInfo.InvariantCulture) + "\u0001" + color.ToString() + "\u0001" + family;
-        LinkedListNode<Entry> node;
-        if (visuals.TryGetValue(key, out node)) {
-            lru.Remove(node); lru.AddFirst(node);
+        string sizeText;
+        if (!sizes.TryGet(size, out sizeText)) {
+            sizeText = size.ToString("0.##", CultureInfo.InvariantCulture);
+            sizes.Add(size, sizeText);
+        }
+        var key = new VisualKey { Source = latex ?? String.Empty, Family = family ?? String.Empty, Size = sizeText, Ink = color, Display = display };
+        MathVisual visual;
+        if (visuals.TryGet(key, out visual)) {
 #if PROBES
             DiagCacheHits++;
 #endif
-            return node.Value.Visual;
+            return visual;
         }
-        MathVisual visual;
-        if (!Check(latex)) visual = new MathVisual { Error = true, Source = latex, Message = LastError };
+        object formula = Formula(latex);
+        if (formula == null) visual = new MathVisual { Error = true, Source = latex, Message = LastError };
         else {
             try {
 #if PROBES
                 DiagRenders++;
 #endif
-                visual = MathEngine.Build(parsed[latex], latex, display, size, color, family);
+                visual = MathEngine.Build(formula, latex, display, size, color, family);
             } catch (Exception ex) {
                 visual = new MathVisual { Error = true, Source = latex, Message = ex.GetType().Name + ": " + ex.Message };
                 LastError = visual.Message;
             }
         }
-        while (visuals.Count >= VisualCapacity && lru.Last != null) {
-            visuals.Remove(lru.Last.Value.Key);
-            lru.RemoveLast();
-        }
-        visuals[key] = lru.AddFirst(new Entry { Key = key, Visual = visual });
+        visuals.Add(key, visual);
         return visual;
     }
 

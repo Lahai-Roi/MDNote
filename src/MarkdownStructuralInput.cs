@@ -273,9 +273,9 @@ internal static class MarkdownStructuralInput {
         int shallowestChild = int.MaxValue;
         string original = LineText(document, anchor);
         LineSlots originalSlots = ParseSlots(original);
-        int originalWidth = originalSlots.HasList && originalSlots.Kind == ListKind.Number && SameListKind(prefixSlots, originalSlots) &&
-            originalSlots.ListStart == prefixLength && original.StartsWith(head, StringComparison.Ordinal)
-            ? MarkerContentWidth(original, originalSlots) : 0;
+        bool originalAtLevel = originalSlots.HasList && originalSlots.Kind == ListKind.Number && SameListKind(prefixSlots, originalSlots) &&
+            ListIndentDelta(original.Substring(0, originalSlots.ListStart), head) == 0;
+        int originalWidth = originalAtLevel ? MarkerContentWidth(original, originalSlots) : 0;
         for (int i = pastedLines.Count - 1; i >= 0; i--) {
             PastedLine pasted = pastedLines[i];
             if (pasted.InVerbatim) continue;
@@ -287,12 +287,10 @@ internal static class MarkdownStructuralInput {
             int insertedStart = pasted.InsertedStart;
             int insertedEnd = pasted.InsertedEnd;
             if (!IsListBlankLine(line, prefixSlots.Quote.Depth) && (blankHead.Length == 0 || line.TrimEnd(' ', '\t') != blankHead)) {
-                if (!line.StartsWith(head, StringComparison.Ordinal)) return;
-                if (!IsBlankText(line.Substring(prefixLength))) {
-                    LineSlots slots = ParseSlots(line);
-                    int indentEnd;
-                    if (!ListChildIndentEnd(line, head, slots, out indentEnd)) return;
-                    int indent = IndentColumns(line, prefixLength, indentEnd);
+                LineSlots slots = ParseSlots(line);
+                int indentEnd, indent;
+                if (!ListChildIndentEnd(line, head, slots, out indentEnd, out indent)) return;
+                if (indentEnd < line.Length) {
                     if (indent == 0) {
                         if (!slots.HasList || slots.Kind != ListKind.Number || !SameListKind(prefixSlots, slots) ||
                             shallowestChild < MarkerContentWidth(line, slots)) return;
@@ -301,9 +299,7 @@ internal static class MarkdownStructuralInput {
                             if (!includeAnchor || edit.Length != 0 || edit.Offset != anchor.Offset || i == 0) return;
                         } else {
                             int delta = originalWidth == 0 ? 0 : MarkerContentWidth(line, slots) - originalWidth;
-                            if (includeAnchor && edit.Length == 0 && edit.Offset == anchor.Offset &&
-                                originalSlots.HasList && originalSlots.Kind == ListKind.Number && SameListKind(prefixSlots, originalSlots) &&
-                                originalSlots.ListStart == prefixLength && original.StartsWith(head, StringComparison.Ordinal)) {
+                            if (includeAnchor && edit.Length == 0 && edit.Offset == anchor.Offset && originalAtLevel) {
                                 if (!RenumberIncludingAnchor(document, result, anchor, head, ListNumber(line, slots) + 1, slots.OrderedSeparator)) {
                                     result.Edits[0] = pastedEdit;
                                     result.SelectionStart = pastedCaret;
@@ -331,7 +327,7 @@ internal static class MarkdownStructuralInput {
         if (!target.HasList || target.Kind != ListKind.Number || !SameListKind(prefixSlots, target) ||
             IsListRunBoundary(anchorBlock)) return edit;
         string head = original.Substring(0, target.ListStart);
-        if (prefixSlots.ListStart != head.Length || !prefix.StartsWith(head, StringComparison.Ordinal)) return edit;
+        if (ListIndentDelta(prefix.Substring(0, prefixSlots.ListStart), head) != 0) return edit;
         int remaining = MarkdownLivePreview.CommandBlockScanLimit + 1;
         bool complete;
         var previous = new List<DocumentLine>();
@@ -370,9 +366,8 @@ internal static class MarkdownStructuralInput {
                     state = nextState;
                 } else {
                     LineSlots slots = ParseSlots(line);
-                    int indentEnd;
-                    if (!ListChildIndentEnd(line, head, slots, out indentEnd)) return edit;
-                    int indent = IndentColumns(line, head.Length, indentEnd);
+                    int indentEnd, indent;
+                    if (!ListChildIndentEnd(line, head, slots, out indentEnd, out indent)) return edit;
                     if (indent == 0) {
                         if (!slots.HasList || slots.Kind != ListKind.Number || !SameListKind(target, slots) || expected >= MaxListNumber) return edit;
                         string digits = expected.ToString(CultureInfo.InvariantCulture);
@@ -423,9 +418,8 @@ internal static class MarkdownStructuralInput {
                 continue;
             }
             LineSlots slots = ParseSlots(line);
-            int indentEnd;
-            if (!ListChildIndentEnd(line, head, slots, out indentEnd)) return false;
-            int indent = IndentColumns(line, head.Length, indentEnd);
+            int indentEnd, indent;
+            if (!ListChildIndentEnd(line, head, slots, out indentEnd, out indent)) return false;
             if (indent < childWidth) return false;
             int origin = indentEnd < slots.QuoteEnd ? 0 : ListIndentOrigin(slots);
             if (ChildShiftCrosses(line, origin, indentEnd, childDelta)) return true;
@@ -444,9 +438,9 @@ internal static class MarkdownStructuralInput {
             string text = LineText(document, line);
             LineSlots slots = ParseSlots(text);
             if (IsListBlankLine(text, slots, prefixSlots.Quote.Depth)) continue;
-            int indentEnd;
-            if (!ListChildIndentEnd(text, head, slots, out indentEnd)) break;
-            if (indentEnd != head.Length) continue;
+            int indentEnd, indent;
+            if (!ListChildIndentEnd(text, head, slots, out indentEnd, out indent)) break;
+            if (indent != 0) continue;
             if (MarkdownLivePreview.IsVerbatimLine(document, line, MarkdownLivePreview.CommandBlockScanLimit)) break;
             if (!slots.HasList || !SameListKind(prefixSlots, slots)) continue;
             return true;
@@ -582,8 +576,8 @@ internal static class MarkdownStructuralInput {
             string tail = remainder == line ? text : LineText(document, remainder);
             LineSlots tailSlots = remainder == line ? slots : ParseSlots(tail);
             int width = 0, delta = 0;
-            if (tailSlots.HasList && tailSlots.Kind == ListKind.Number && tailSlots.ListStart == prefix.Length
-                && tail.StartsWith(prefix, StringComparison.Ordinal)) {
+            if (tailSlots.HasList && tailSlots.Kind == ListKind.Number &&
+                ListIndentDelta(tail.Substring(0, tailSlots.ListStart), prefix) == 0) {
                 width = MarkerContentWidth(tail, tailSlots);
                 int splitAt = selected ? selectionEnd : selectionStart;
                 if (!selected && tailOffset > splitAt && tailOffset <= remainder.EndOffset) splitAt = tailOffset;
@@ -605,9 +599,10 @@ internal static class MarkdownStructuralInput {
         string prefix, int number, char separator) {
         var result = new CommandResult();
         result.Add(start, end - start, newline + text.Substring(0, end - line.Offset));
-        if (number > 0 && slots.HasList && InListRun(text.Substring(0, slots.ListStart), prefix)) {
+        int indent = number > 0 && slots.HasList ? ListIndentDelta(text.Substring(0, slots.ListStart), prefix) : -1;
+        if (indent >= 0) {
             int count = result.Edits.Count;
-            if (slots.ListStart > prefix.Length) RenumberAfter(document, result, line, prefix, number, 0, 0, separator);
+            if (indent > 0) RenumberAfter(document, result, line, prefix, number, 0, 0, separator);
             else if (slots.Kind == ListKind.Number && slots.OrderedSeparator == separator
                 && !RenumberIncludingAnchor(document, result, line, prefix, number, separator))
                 result.Edits.RemoveRange(count, result.Edits.Count - count);
@@ -699,6 +694,10 @@ internal static class MarkdownStructuralInput {
         }
         if (IsVerbatim(document, line)) return null;
         if (TableAtCaret(document, selectionStart)) return null;
+        if (first == '*' && line.Length > column && line.Length <= MarkdownLivePreview.ParseLimit &&
+            MarkdownLivePreview.RawInlineTokens(LineText(document, line), false).Exists(
+                token => token.Start == 0 && (token.Kind == MarkdownLivePreview.InlineTokenKind.Emphasis ||
+                    token.Kind == MarkdownLivePreview.InlineTokenKind.Strong))) return null;
 
         CommandResult result = new CommandResult();
         result.Add(line.Offset, replaced, canonical);
@@ -891,12 +890,68 @@ internal static class MarkdownStructuralInput {
         return Tab(document, selectionStart, selectionLength, shift, out swallowed);
     }
 
+    static CommandResult FlatTabRows(TextDocument document, int start, int end, bool shift) {
+        DocumentLine first = document.GetLineByOffset(start), last = document.GetLineByOffset(end - 1);
+        if (first == last || (end > last.EndOffset && end != document.TextLength)) return null;
+        bool top = first.PreviousLine == null;
+        if (!top && MarkdownLivePreview.StructuralBlockAt(document, first,
+            MarkdownLivePreview.CommandBlockScanLimit).BlocksStructuralEditing) return null;
+        int origin = first.Offset, count = last.LineNumber - first.LineNumber + 1;
+        string text = LineText(document, first);
+        LineSlots slots = ParseSlots(text);
+        if (!slots.HasList || slots.Quote.Depth != 0) return null;
+        bool ordered = slots.Kind == ListKind.Number;
+        if (ordered && (count <= TabRunLimit || !top || (last.NextLine != null && last.NextLine.Offset < document.TextLength))) return null;
+        int indent = slots.ListStart;
+        int remove = !shift ? 0 : top ? IndentRemoveLength(text, indent) : TabRemoveLength(document, first, text, slots);
+        string insert = shift ? "" : top ? "  " : ScanTabIndentUnit(document, first, text, slots, new Dictionary<int, string>(), null);
+        bool isolated = top && last.Offset + last.TotalLength == document.TextLength;
+        string source = document.GetText(origin, isolated ? document.TextLength : last.EndOffset - origin);
+        var splice = shift && remove == 0 ? null : new RowSplice(count, remove, insert.Length);
+        int relative = shift ? 0 : indent;
+        int row = 0;
+        for (DocumentLine line = first; ; line = line.NextLine) {
+            int limit = row + line.Length, p = row;
+            if (line.Length > MarkdownLivePreview.ParseLimit) return null;
+            while (p < limit && source[p] == ' ') p++;
+            if (p - row != indent || p == limit) return null;
+            if (ordered) {
+                int number = p;
+                while (p < limit && source[p] >= '0' && source[p] <= '9') p++;
+                if (p == number || p - number > 9 || p == limit || source[p] != slots.OrderedSeparator) return null;
+            } else if (source[p] != '-' && source[p] != '*' && source[p] != '+') return null;
+            if (++p == limit || !IsSpaceOrTab(source[p])) return null;
+            while (p < limit && IsSpaceOrTab(source[p])) p++;
+            if (p == limit || (!char.IsLetterOrDigit(source[p]) && source[p] != '[')) return null;
+            for (; p < limit; p++) {
+                char c = source[p];
+                if (c == '|' || c == '<' || c == '$' || c == '\\' || c == '`' || c == '~') return null;
+            }
+            if (splice != null) splice.Append(source, row + relative, remove, insert);
+            if (line == last) break;
+            row += line.TotalLength;
+        }
+        if (splice == null) return KeepSelection(start, end - start);
+        int firstAt = origin + relative, lastAt = firstAt + row;
+        int delta = insert.Length - remove;
+        if (start >= firstAt + remove) start += delta;
+        else if (start > firstAt) start = firstAt;
+        if (end > lastAt) end = end >= lastAt + remove ? end + delta : lastAt;
+        end += (count - 1) * delta;
+        return splice.Finish(document, source, start, Math.Max(0, end - start), isolated, origin);
+    }
+
     internal static CommandResult Tab(TextDocument document, int selectionStart, int selectionLength, bool shift, out bool swallowed,
         Func<DocumentLine, int> navigableCells = null, Func<DocumentLine, bool> isTableHeader = null) {
         swallowed = false;
         if (!Validate(document, selectionStart, selectionLength)) return null;
         int scanLimit = selectionLength == 0 ? MarkdownLivePreview.KeystrokeBlockScanLimit : MarkdownLivePreview.CommandBlockScanLimit;
-        if (!MarkdownLivePreview.StructuralBlockAt(document, document.GetLineByOffset(selectionStart + selectionLength), scanLimit).StateKnown)
+        DocumentLine endLine = document.GetLineByOffset(selectionStart + selectionLength);
+        if (selectionLength > 0 && endLine.LineNumber <= scanLimit) {
+            CommandResult flat = FlatTabRows(document, selectionStart, selectionStart + selectionLength, shift);
+            if (flat != null) return flat;
+        }
+        if (!MarkdownLivePreview.StructuralBlockAt(document, endLine, scanLimit).StateKnown)
             return SwallowSelection(selectionStart, selectionLength, out swallowed);
         if (selectionLength == 0) {
             CommandResult cell = TableTab(document, selectionStart, shift, navigableCells);
@@ -915,11 +970,6 @@ internal static class MarkdownStructuralInput {
             }
             return null;
         }
-        for (int i = 0; i < lines.Count; i++) {
-            LineSlots slots = ParseSlots(LineText(document, lines[i]));
-            if (!slots.HasList) return null;
-        }
-
         CommandResult result = new CommandResult();
         var units = new Dictionary<int, string>();
         var moved = new Dictionary<int, ListMove>();
@@ -927,12 +977,14 @@ internal static class MarkdownStructuralInput {
         for (int i = 0; i < lines.Count; i++) {
             DocumentLine line = lines[i];
             string text = LineText(document, line);
-            string prefix = AddTabIndentEdit(document, result, line, text, ParseSlots(text), shift, units, moved, owners);
+            LineSlots slots = ParseSlots(text);
+            if (!slots.HasList) return null;
+            string prefix = AddTabIndentEdit(document, result, line, text, slots, shift, units, moved, owners);
             if (prefix != null) moved.Add(line.LineNumber, new ListMove { Prefix = prefix, EditIndex = result.Edits.Count - 1 });
         }
         RenumberTabRuns(document, result, lines, moved, owners);
         MapSelection(result, selectionStart, selectionStart + selectionLength);
-        return result;
+        return lines.Count > 1 ? result.CompactRows(document) : result;
     }
     const int TabRunLimit = 2 * NeighbourLimit + 1;
 
@@ -944,12 +996,15 @@ internal static class MarkdownStructuralInput {
     struct TabRunKey : IComparable<TabRunKey> {
         internal readonly string Prefix;
         internal readonly char Delimiter;
+        readonly ListIndent indent;
         internal TabRunKey(string prefix, char delimiter) {
             Prefix = prefix;
             Delimiter = delimiter;
+            indent = new ListIndent(prefix);
         }
         public int CompareTo(TabRunKey other) {
-            int cmp = StringComparer.Ordinal.Compare(Prefix, other.Prefix);
+            int cmp = StringComparer.Ordinal.Compare(indent.Quote, other.indent.Quote);
+            if (cmp == 0) cmp = indent.Columns.CompareTo(other.indent.Columns);
             return cmp != 0 ? cmp : Delimiter.CompareTo(other.Delimiter);
         }
     }
@@ -984,8 +1039,8 @@ internal static class MarkdownStructuralInput {
             for (int i = 0; i < at.Count && remaining > 0;) {
                 DocumentLine anchor = at[i];
                 int number = anchor.LineNumber;
-                string own = moved[number].Prefix;
-                bool inRun = InListRun(own, prefix);
+                int indent = ListIndentDelta(moved[number].Prefix, prefix);
+                bool inRun = indent >= 0;
                 run.Clear();
                 bool upperComplete = true, lowerComplete;
                 int first = number;
@@ -1001,9 +1056,9 @@ internal static class MarkdownStructuralInput {
                     run.Clear();
                     first = number + 1;
                     upperComplete = true;
-                } else if (own.Length == prefix.Length && run.Count < TabRunLimit) {
+                } else if (indent == 0 && run.Count < TabRunLimit) {
                     run.Add(anchor);
-                } else if (upperComplete && run.Count == 0 && own.Length != prefix.Length) {
+                } else if (upperComplete && run.Count == 0 && indent > 0) {
                     string anchorText = LineText(document, anchor);
                     if (ListNumber(anchorText, ParseSlots(anchorText)) == 1) expected = 1;
                 }
@@ -1028,6 +1083,9 @@ internal static class MarkdownStructuralInput {
     static void LimitInheritedGrowth(TextDocument document, CommandResult result, List<DocumentLine> touched,
         Dictionary<int, int> owners, Dictionary<ChildIndentKey, int> childIndents) {
         if (owners == null || owners.Count == 0 || childIndents.Count == 0) return;
+        var replacements = new Dictionary<int, SourceEdit>();
+        foreach (SourceEdit edit in result.Edits)
+            if (edit.Length > 0 && !replacements.ContainsKey(edit.Offset)) replacements.Add(edit.Offset, edit);
         for (int i = 0; i < touched.Count; i++) {
             DocumentLine line = touched[i];
             int ownerNumber, staged;
@@ -1042,12 +1100,9 @@ internal static class MarkdownStructuralInput {
             int parentStaged, growth = 0;
             childIndents.TryGetValue(new ChildIndentKey { Line = parent, End = parentSlots.ListStart }, out parentStaged);
             int numberAt = parent.Offset + parentSlots.ListStart;
-            if (parentSlots.Kind == ListKind.Number)
-                foreach (SourceEdit edit in result.Edits)
-                    if (edit.Offset == numberAt && edit.Length > 0 && edit.Length == parentSlots.NumberLength) {
-                        growth = edit.Text.Length - edit.Length;
-                        break;
-                    }
+            SourceEdit number;
+            if (parentSlots.Kind == ListKind.Number && replacements.TryGetValue(numberAt, out number) &&
+                number.Length == parentSlots.NumberLength) growth = number.Text.Length - number.Length;
             int slack = IndentColumns(text, ListIndentOrigin(slots), slots.ListStart)
                 - IndentColumns(parentText, ListIndentOrigin(parentSlots), parentSlots.ListStart) - MarkerContentWidth(parentText, parentSlots);
             int wanted = parentStaged + Math.Max(0, growth - slack);
@@ -1075,18 +1130,30 @@ internal static class MarkdownStructuralInput {
         return text.Substring(0, slots.ListStart);
     }
 
-    static bool InListRun(string own, string prefix) {
-        if (!own.StartsWith(prefix, StringComparison.Ordinal)) return false;
-        for (int i = prefix.Length; i < own.Length; i++) if (!IsSpaceOrTab(own[i])) return false;
-        return true;
+    struct ListIndent {
+        internal readonly string Quote;
+        internal readonly int Columns;
+        internal ListIndent(string prefix) {
+            var quote = MarkdownLivePreview.QuoteMarkers(prefix);
+            int origin = quote.Depth == 0 ? 0 : quote.BodyStart;
+            Quote = prefix.Substring(0, origin);
+            Columns = IndentColumns(prefix, origin, prefix.Length);
+        }
     }
 
-    static bool ListChildIndentEnd(string line, string head, LineSlots slots, out int end) {
-        if (slots.ListStart >= head.Length && InListRun(line.Substring(0, slots.ListStart), head)) {
+    static int ListIndentDelta(string own, string prefix) {
+        var current = new ListIndent(own);
+        var parent = new ListIndent(prefix);
+        return current.Quote == parent.Quote ? current.Columns - parent.Columns : -1;
+    }
+
+    static bool ListChildIndentEnd(string line, string head, LineSlots slots, out int end, out int indent) {
+        indent = ListIndentDelta(line.Substring(0, slots.ListStart), head);
+        if (indent >= 0) {
             end = slots.ListStart;
             return true;
         }
-        if (slots.Quote.Depth > 0 && slots.IndentEnd > head.Length && InListRun(line.Substring(0, slots.IndentEnd), head)) {
+        if (slots.Quote.Depth > 0 && (indent = ListIndentDelta(line.Substring(0, slots.IndentEnd), head)) > 0) {
             end = slots.IndentEnd;
             return true;
         }
@@ -1160,13 +1227,14 @@ internal static class MarkdownStructuralInput {
     }
 
     static bool ResolveChildIndentEnd(DocumentLine line, string text, LineSlots slots, string prefix,
-        Dictionary<int, ListMove> moved, out string own, out int end) {
+        Dictionary<int, ListMove> moved, out string own, out int end, out int indent) {
         own = ListPrefixAt(line, text, slots, moved);
-        if (InListRun(own, prefix)) {
+        indent = ListIndentDelta(own, prefix);
+        if (indent >= 0) {
             end = slots.ListStart;
             return true;
         }
-        if (ListChildIndentEnd(text, prefix, slots, out end)) {
+        if (ListChildIndentEnd(text, prefix, slots, out end, out indent)) {
             own = text.Substring(0, end);
             return true;
         }
@@ -1216,7 +1284,7 @@ internal static class MarkdownStructuralInput {
                 nextExpected = startNumber + run.Count;
             }
             ListMove anchorMove;
-            if (moved.TryGetValue(anchor.LineNumber, out anchorMove) && String.Equals(anchorMove.Prefix, prefix, StringComparison.Ordinal)) {
+            if (moved.TryGetValue(anchor.LineNumber, out anchorMove) && ListIndentDelta(anchorMove.Prefix, prefix) == 0) {
                 int anchorExpected = run.Count > 0 && ReferenceEquals(run[run.Count - 1], anchor)
                     ? nextExpected - 1 : (nextExpected > 0 ? nextExpected : 1);
                 activePreContent = indent + MarkerContentWidth(anchorText, anchorSlots);
@@ -1245,10 +1313,12 @@ internal static class MarkdownStructuralInput {
             bool continuation = !slots.HasList && !gap;
             bool sameLevel = false;
             string own = null;
+            int relativeIndent = 0;
             if (!gap && !continuation) {
                 own = ListPrefixAt(line, text, slots, moved);
-                if (!InListRun(own, prefix)) break;
-                sameLevel = own.Length == prefix.Length;
+                relativeIndent = ListIndentDelta(own, prefix);
+                if (relativeIndent < 0) break;
+                sameLevel = relativeIndent == 0;
                 if (sameLevel && !MarkdownLivePreview.SameListKind(true, false, delimiter,
                     slots.Kind == ListKind.Number, slots.Kind == ListKind.Task, ListMarker(slots))) break;
             }
@@ -1274,9 +1344,9 @@ internal static class MarkdownStructuralInput {
                 }
                 if (!up && activeDelta > 0 && activePreContent > 0) {
                     string childOwn;
-                    int childEnd;
-                    bool inChild = ResolveChildIndentEnd(line, text, slots, prefix, moved, out childOwn, out childEnd) &&
-                        IndentColumns(childOwn, prefix.Length, childOwn.Length) >= activePreContent - indent;
+                    int childEnd, childIndent;
+                    bool inChild = ResolveChildIndentEnd(line, text, slots, prefix, moved, out childOwn, out childEnd, out childIndent) &&
+                        childIndent >= activePreContent - indent;
                     int origin = inChild && childEnd < slots.QuoteEnd ? 0 : ListIndentOrigin(slots);
                     int cols = IndentColumns(text, origin, inChild ? childEnd : slots.ListStart);
                     if (!activeShiftStopped && inChild) {
@@ -1300,7 +1370,7 @@ internal static class MarkdownStructuralInput {
                 } else if (!sameLevel && !up) {
                     if (block.After.List != null) adoptedContinuation = false;
                     if (activeDelta > 0 && activePreContent > 0 && !activeShiftStopped) {
-                        if (IndentColumns(own, prefix.Length, own.Length) < activePreContent - indent) activeShiftStopped = true;
+                        if (relativeIndent < activePreContent - indent) activeShiftStopped = true;
                         else if (ChildLineCrossesShift(line, text, slots, own, slots.ListStart, moved, activeDelta)) break;
                     }
                 }
@@ -1427,14 +1497,14 @@ internal static class MarkdownStructuralInput {
                 continue;
             }
             string own;
-            int end;
-            bool inRun = ResolveChildIndentEnd(line, text, slots, prefix, moved, out own, out end);
+            int end, relativeIndent;
+            bool inRun = ResolveChildIndentEnd(line, text, slots, prefix, moved, out own, out end, out relativeIndent);
             if (!inRun) {
                 int indent = IndentColumns(text, 0, slots.IndentEnd) + IndentColumns(text, slots.QuoteEnd, slots.ListStart);
                 if (strict && indent >= parentIndent + width) return false;
                 break;
             }
-            if (IndentColumns(own, prefix.Length, own.Length) < width || end == text.Length) break;
+            if (relativeIndent < width || end == text.Length) break;
             MarkdownLivePreview.LineBlockInfo block = MarkdownLivePreview.BlockAt(document, line, false, blockLimit);
             if (IsListRunBoundary(block)) { if (strict || !block.StateKnown) return false; break; }
             if (!slots.HasList && block.After.List == null) {
@@ -1782,7 +1852,8 @@ internal static class MarkdownStructuralInput {
         if (lineInfo.IsVerbatim) return null;
         LineSlots slots = ParseSlots(text);
 
-        if (slots.HasList && column == slots.ListEnd) {
+        if (slots.HasList && column == slots.ListEnd &&
+            (!lineInfo.InTable || lineInfo.After.TableHeader && column < text.Length && text[column] == '|')) {
             CommandResult result = new CommandResult();
             result.Add(line.Offset + slots.ListStart, slots.ListEnd - slots.ListStart, string.Empty);
             result.SelectionStart = line.Offset + slots.ListStart;
@@ -1868,13 +1939,15 @@ internal static class MarkdownStructuralInput {
         if (IsVerbatim(document, upper)) return null;
         if (lowerBlock.IsFenceLine) return null;
         if (lowerBlock.IsVerbatim) return protectVerbatim ? StayAt(caretOffset) : null;
-        LineSlots lowerSlots = ParseSlots(LineText(document, lower));
-        if (lowerSlots.HasList && lowerSlots.ListStart == slots.ListStart &&
-            !SameListKind(slots, lowerSlots)) return null;
+        string lowerText = LineText(document, lower);
+        LineSlots lowerSlots = ParseSlots(lowerText);
+        string prefix = upperText.Substring(0, slots.ListStart);
+        if (lowerSlots.HasList && lowerSlots.Quote.Depth == slots.Quote.Depth &&
+            ListIndentDelta(lowerText.Substring(0, lowerSlots.ListStart), prefix) == 0 && !SameListKind(slots, lowerSlots)) return null;
         int number = ListNumber(upperText, slots);
         CommandResult result = new CommandResult();
         result.Add(upper.EndOffset, upper.DelimiterLength, string.Empty);
-        RenumberAfter(document, result, lower, upperText.Substring(0, slots.ListStart), number + 1, 0, 0, slots.OrderedSeparator);
+        RenumberAfter(document, result, lower, prefix, number + 1, 0, 0, slots.OrderedSeparator);
         if (result.Edits.Count < 2) return null;
         result.SortEdits();
         result.SelectionStart = back ? caretOffset - upper.DelimiterLength : caretOffset;

@@ -721,11 +721,28 @@ internal static class LiveTableReviewProbe {
             // RoutedEvent is null; these handlers are registered on PreviewExecuted.
             cutArgs.RoutedEvent=CommandManager.PreviewExecutedEvent;
             cut.Invoke(session,new object[]{editor.TextArea,cutArgs});
-            int widened=editor.SelectionLength;
-            editor.SelectedText="";Pump();
-            string after=editor.Document.GetText(editor.Document.GetLineByNumber(4));
-            Check("cut of link label text takes the emptied link whole",after=="- ##### 셋째 줄",
-                "widened="+widened+", line=["+after+"]");
+            if (!cutArgs.Handled) editor.SelectedText="";
+            Pump();
+            string afterLive=editor.Document.GetText(editor.Document.GetLineByNumber(4));
+            Check("live cut of link label text keeps raw tag and url",
+                afterLive=="- ##### [<span style=\"font-size:28px\"></span>](https://example.com/linked)셋째 줄",
+                "handled="+cutArgs.Handled+", line=["+afterLive+"]");
+
+            session.Dispose();
+            session=Attach(editor,true);
+            editor.Text="앞\n\n"+plainLine+"\n"+nestedLine+"\n뒤\n";editor.CaretIndex=0;Pump();
+            target=editor.Document.GetLineByNumber(4);
+            info=session.Info(target);
+            at=info.Text.IndexOf("링크",StringComparison.Ordinal);
+            editor.Select(target.Offset+at,2);Pump();
+            var basicArgs=(ExecutedRoutedEventArgs)ctor.Invoke(new object[]{ApplicationCommands.Cut,null});
+            basicArgs.RoutedEvent=CommandManager.PreviewExecutedEvent;
+            cut.Invoke(session,new object[]{editor.TextArea,basicArgs});
+            if (!basicArgs.Handled) editor.SelectedText="";
+            Pump();
+            string afterBasic=editor.Document.GetText(editor.Document.GetLineByNumber(4));
+            Check("basic cut of link label text takes the emptied link whole",afterBasic=="- ##### 셋째 줄",
+                "handled="+basicArgs.Handled+", line=["+afterBasic+"]");
         } finally {
             if (session!=null) session.Dispose();
             if (window!=null) window.Close();

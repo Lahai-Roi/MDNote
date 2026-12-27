@@ -169,7 +169,15 @@ namespace MDNote {public partial class MainWindow {
     double HeadingCaptionWidth(){double widest=HeadingCaptionInk(T("본문"),0).Width;for(int i=1;i<=6;i++)widest=Math.Max(widest,HeadingCaptionInk(HeadingName(i),i).Width);return Math.Ceiling(widest)+2;}
     FrameworkElement HeadingCaptionBlock(int level){string text=level<1?T("본문"):HeadingName(level);level=Math.Max(0,level);var caption=HeadingText(text,level,HeadingCaptionSize,0);Rect ink=HeadingCaptionInk(text,level);if(!ink.IsEmpty)caption.Margin=new Thickness(-ink.Left,0,ink.Right-HeadingTextWidth(text,level,HeadingCaptionSize),0);return caption;}
     Grid headingSlot;ContentControl headingHover,listHover,saveHover,colorHover;Button headingChevron,listChevron,saveMain,saveChevron;
-    void SizeHeadingSlot(){if(headingSlot!=null)headingSlot.Width=HeadingCaptionWidth()+headingButton.Padding.Left+headingButton.Padding.Right+Ui.SplitArrowWidth+5;}
+    readonly FrameworkElement[] headingCaptions=new FrameworkElement[HeadingMenuSizes.Length+1];
+    string headingCaptionLanguage;
+    FontFamily headingCaptionFamily;
+    double headingSlotTextWidth;
+    void SizeHeadingSlot(){
+        if(headingSlot==null)return;
+        double width=headingSlotTextWidth+headingButton.Padding.Left+headingButton.Padding.Right+Ui.SplitArrowWidth+5;
+        if(headingSlot.Width!=width)headingSlot.Width=width;
+    }
     void EnsureHeadingMenuBuilt(){
         if(headingMenu!=null)return;
         headingMenu=new ContextMenu();
@@ -186,7 +194,17 @@ namespace MDNote {public partial class MainWindow {
         if(headingBodyItem!=null)headingBodyItem.Header=HeadingText(T("본문"),0,HeadingBodyMenuSize,0);
         for(int i=0;i<headingButtons.Count;i++)headingButtons[i].Header=HeadingText(HeadingName(i+1),i+1,HeadingMenuSizes[i],0);
     }
-    void UpdateHeadingCaption(){headingButton.Content=HeadingCaptionBlock(HeadingCaptionLevel());SizeHeadingSlot();UpdateHeadingMenuHeaders();RefreshMenuBarSkin();}
+    void UpdateHeadingCaption(){
+        if(headingCaptionLanguage!=language||headingCaptionFamily!=FontFamily){
+            Array.Clear(headingCaptions,0,headingCaptions.Length);
+            headingCaptionLanguage=language;headingCaptionFamily=FontFamily;
+            headingSlotTextWidth=HeadingCaptionWidth();
+        }
+        int level=HeadingCaptionLevel();
+        var caption=headingCaptions[level]??(headingCaptions[level]=HeadingCaptionBlock(level));
+        if(!Object.ReferenceEquals(headingButton.Content,caption))headingButton.Content=caption;
+        SizeHeadingSlot();UpdateHeadingMenuHeaders();RefreshMenuBarSkin();
+    }
     void UpdateListCaption(){
         string text=T("목록");
         var face=new Typeface(FontFamily,FontStyles.Normal,FontWeights.Normal,FontStretches.Normal);
@@ -245,11 +263,7 @@ namespace MDNote {public partial class MainWindow {
         ToolTipService.SetInitialShowDelay(this,250);ToolTipService.SetBetweenShowDelay(this,0);
         if(!tooltipDelayDefaults){tooltipDelayDefaults=true;ToolTipService.InitialShowDelayProperty.OverrideMetadata(typeof(FrameworkElement),new FrameworkPropertyMetadata(250));ToolTipService.BetweenShowDelayProperty.OverrideMetadata(typeof(FrameworkElement),new FrameworkPropertyMetadata(0));}
         LabelButton(taskButton,"check","체크");LabelButton(quoteButton,"quote","인용");LabelButton(ruleButton,"rule","구분");LabelButton(blockButton,"code","코드");markButton.Content=null;markButton.Content=Ui.GridIcon("highlight");markButton.Width=Double.NaN;StyleBarButton(markButton,true);markButton.Padding=new Thickness(0);BindShortcutTip(markButton,"mark","형광펜","Ctrl+Shift+H");codeButton.Content=null;codeButton.Content=Ui.InlineCodeIcon();codeButton.Width=Double.NaN;StyleBarButton(codeButton,true);codeButton.Padding=new Thickness(0);BindShortcutTip(codeButton,"inline","인라인 코드",null);
-        EventHandler captionWatch=delegate{UpdateHeadingCaption();};
-        var tagWatch=System.ComponentModel.DependencyPropertyDescriptor.FromProperty(FrameworkElement.TagProperty,typeof(Button));tagWatch.AddValueChanged(headingButton,captionWatch);
-        var checkWatch=System.ComponentModel.DependencyPropertyDescriptor.FromProperty(MenuItem.IsCheckedProperty,typeof(MenuItem));
-        for(int i=0;i<headingButtons.Count;i++){checkWatch.AddValueChanged(headingButtons[i],captionWatch);BindShortcutTip(headingButtons[i],"h"+(i+1),"제목 "+(i+1),null);}
-        Closed+=delegate{tagWatch.RemoveValueChanged(headingButton,captionWatch);for(int i=0;i<headingButtons.Count;i++)checkWatch.RemoveValueChanged(headingButtons[i],captionWatch);};
+        for(int i=0;i<headingButtons.Count;i++)BindShortcutTip(headingButtons[i],"h"+(i+1),"제목 "+(i+1),null);
         if(headingBodyItem!=null)BindShortcutTip(headingBodyItem,"paragraph","본문",null);
         headingButton.BorderThickness=new Thickness(0);headingButton.Padding=new Thickness(0,0,4,0);headingButton.Margin=new Thickness(0);headingChevron.BorderThickness=new Thickness(0);headingChevron.Padding=new Thickness(0);headingChevron.Margin=new Thickness(0);listButton.Padding=new Thickness(0,0,4,0);UpdateHeadingCaption();UpdateListCaption();RefreshSizeBox();
         var sizeTexts=new System.Collections.Generic.List<string>();foreach(object entry in sizes.Items)sizeTexts.Add(Convert.ToString(entry));sizes.Width=CaptionWidth(sizes,sizes.FontWeight,sizeTexts.ToArray())+20;
@@ -307,9 +321,10 @@ namespace MDNote {public partial class MainWindow {
     ContextMenu ribbonOverflowMenu,topOverflowMenu;
     FrameworkElement topBarHost;
     DockPanel topBarPanel;
-    ScrollViewer topBarScroll;
     bool toolbarOverflowQueued,toolbarOverflowClosed;
+    bool ribbonWidthsDirty=true,topWidthsDirty=true;
     int ribbonOverflowVisibleCount,topOverflowVisibleCount;
+    double topMenuInset;
 #if PROBES
     internal int overflowPassCount;
 #endif
@@ -337,14 +352,12 @@ namespace MDNote {public partial class MainWindow {
         topBarPanel=topMenu.Parent as DockPanel;
         if(topBarPanel!=null){DockPanel.SetDock(topOverflow,Dock.Right);topBarPanel.Children.Insert(outlineButton==null?0:1,topOverflow);}
         topBarHost=root.Children.Count>0?root.Children[0] as FrameworkElement:null;
-        var topBorder=topBarHost as Border;
-        var topGrid=topBorder==null?null:topBorder.Child as Panel;
-        if(topGrid!=null&&topGrid.Children.Count>0)topBarScroll=topGrid.Children[0] as ScrollViewer;
         RegisterOverflowCommands();
         ribbonHost.SizeChanged+=delegate{ScheduleToolbarOverflow();};
         if(topBarHost!=null)topBarHost.SizeChanged+=delegate{ScheduleToolbarOverflow();};
-        Ui.SetChromeTextChanged(ribbonHost,new Action(ScheduleToolbarOverflow));
-        if(topBarHost!=null)Ui.SetChromeTextChanged(topBarHost,new Action(ScheduleToolbarOverflow));
+        Ui.SetChromeTextChanged(ribbonHost,InvalidateToolbarWidths);
+        if(topBarHost!=null)Ui.SetChromeTextChanged(topBarHost,InvalidateToolbarWidths);
+        DpiChanged+=delegate{InvalidateToolbarWidths();};
         Closed+=delegate{toolbarOverflowClosed=true;};
         ScheduleToolbarOverflow();
     }
@@ -433,10 +446,14 @@ namespace MDNote {public partial class MainWindow {
     }
     FrameworkElement OverflowListIcon(){return Ui.GridIcon(numberedList?"listNumber":"listBullet");}
     void OpenTableFromOverflow(){tablePickerAnchor=ribbonOverflow;OpenTablePicker();}
+    void InvalidateToolbarWidths(){
+        ribbonWidthsDirty=topWidthsDirty=true;
+        SyncViewButtonWidths();
+    }
     void ScheduleToolbarOverflow(){
         if(toolbarOverflowClosed||toolbarOverflowQueued)return;
         toolbarOverflowQueued=true;
-        Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background,new Action(delegate{toolbarOverflowQueued=false;UpdateToolbarOverflow();}));
+        Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background,new Action(delegate{if(toolbarOverflowQueued){toolbarOverflowQueued=false;UpdateToolbarOverflow();}}));
     }
 #if PROBES
     internal void ToolbarRefreshOverflow(){toolbarOverflowQueued=false;UpdateToolbarOverflow();}
@@ -448,9 +465,10 @@ namespace MDNote {public partial class MainWindow {
 #endif
         if(ribbonOverflowUnits.Count==0)BuildRibbonOverflowUnits();
         if(topOverflowUnits.Count==0&&topBarHost!=null&&topBarHost.ActualWidth>0)BuildTopOverflowUnits();
+        RefreshMenuBarSkin();
+        ApplyViewButtonWidths();
         UpdateRibbonOverflow();
         UpdateTopOverflow();
-        RefreshMenuBarSkin();
     }
     void BuildRibbonOverflowUnits(){
         int group=-1;
@@ -489,119 +507,114 @@ namespace MDNote {public partial class MainWindow {
         overflowCommands[element]=command;
         return command;
     }
-    static void ShowOverflowUnits(List<OverflowUnit> units){foreach(var unit in units)if(unit.Menu==null)unit.Element.Visibility=Visibility.Visible;}
-    static void MeasureOverflowUnits(List<OverflowUnit> units){foreach(var unit in units){var element=unit.Element;element.Measure(new Size(Double.PositiveInfinity,Double.PositiveInfinity));unit.Width=element.DesiredSize.Width;}}
-    static double SumOverflowWidth(List<OverflowUnit> units){double sum=0;foreach(var unit in units)sum+=unit.Width;return sum;}
+    static void SetOverflowVisible(FrameworkElement element,bool visible){
+        var value=visible?Visibility.Visible:Visibility.Collapsed;
+        if(element.Visibility!=value)element.Visibility=value;
+    }
+    static void MeasureOverflowUnits(List<OverflowUnit> units){
+        foreach(var unit in units){
+            SetOverflowVisible(unit.Element,true);
+            unit.Element.Measure(new Size(Double.PositiveInfinity,Double.PositiveInfinity));
+            unit.Width=unit.Element.DesiredSize.Width;
+        }
+    }
+    static double SumOverflowWidth(List<OverflowUnit> units,int count){
+        double sum=0;
+        for(int i=0;i<count;i++){
+            var unit=units[i];
+            if(unit.Divider){
+                var element=unit.Element;
+                unit.Width=element.Width+element.Margin.Left+element.Margin.Right;
+            }
+            sum+=unit.Width;
+        }
+        return sum;
+    }
     static int FitOverflowUnits(List<OverflowUnit> units,double budget){
         double sum=0;int count=0;
         for(int i=0;i<units.Count;i++){if(sum+units[i].Width>budget+0.01)break;sum+=units[i].Width;count++;}
         while(count>0&&units[count-1].Divider)count--;
         return count;
     }
-    static void ResetOverflowOffset(Button button){if(button==null)return;Thickness margin=button.Margin;if(margin.Right!=0)button.Margin=new Thickness(margin.Left,margin.Top,0,margin.Bottom);}
     void UpdateRibbonOverflow(){
-        if(ribbonHost.Visibility!=Visibility.Visible||ribbonHost.ActualWidth<=0){ResetOverflowOffset(ribbonOverflow);ribbonOverflow.Visibility=Visibility.Collapsed;return;}
-        ResetOverflowOffset(ribbonOverflow);
-        ShowOverflowUnits(ribbonOverflowUnits);
-        for(int i=0;i<ribbonOverflowGroups.Count;i++)ribbonOverflowGroups[i].Visibility=Visibility.Visible;
-        ribbonOverflow.Visibility=Visibility.Collapsed;
-        Ui.CompactToggleLabel(preview,ribbonHost.ActualWidth<Ui.CompactToggleHostWidth);SyncViewButtonWidths();
-        ribbonPreviewHost.Visibility=Visibility.Visible;
-        ribbonPreviewHost.Measure(new Size(Double.PositiveInfinity,Double.PositiveInfinity));
-        double previewWidth=ribbonPreviewHost.DesiredSize.Width;
-        double margins=formatBar.Margin.Left+formatBar.Margin.Right;
-        MeasureOverflowUnits(ribbonOverflowUnits);
-        double width=ribbonHost.ActualWidth,total=margins+previewWidth+SumOverflowWidth(ribbonOverflowUnits);
-        int visible=ribbonOverflowUnits.Count;
-        bool over=total>width+0.01;
-        if(!over&&width-total<2){ribbonScroll.UpdateLayout();over=ribbonScroll.ScrollableWidth>0.5;}
-        if(over)visible=OverflowRibbonTo(visible,width-margins-previewWidth);
-        ribbonOverflowVisibleCount=visible;
-        BuildRibbonOverflowMenu(visible);
-        PlaceOverflowNearLastUnit(ribbonOverflow,ribbonHost,ribbonOverflowUnits,visible);
-    }
-    int OverflowRibbonTo(int visible,double budget){
-        ribbonOverflow.Visibility=Visibility.Visible;
-        visible=FitOverflowUnits(ribbonOverflowUnits,budget-ribbonOverflow.Width);
-        ApplyRibbonOverflowVisibility(visible);
-        ribbonScroll.UpdateLayout();
-        int guard=0;
-        while(visible>0&&ribbonScroll.ScrollableWidth>0.5&&guard++<ribbonOverflowUnits.Count+2){visible--;ApplyRibbonOverflowVisibility(visible);ribbonScroll.UpdateLayout();}
-        if(ribbonScroll.ScrollableWidth>0.5){visible=0;ApplyRibbonOverflowVisibility(0);ribbonScroll.UpdateLayout();}
-        return visible;
+        if(ribbonHost.Visibility!=Visibility.Visible||ribbonHost.ActualWidth<=0){SetOverflowVisible(ribbonOverflow,false);return;}
+        if(ribbonWidthsDirty){
+            foreach(var group in ribbonOverflowGroups)SetOverflowVisible(group,true);
+            MeasureOverflowUnits(ribbonOverflowUnits);
+        }
+        double budget=ribbonHost.ActualWidth-ribbonPreviewHost.DesiredSize.Width-formatBar.Margin.Left-formatBar.Margin.Right;
+        int count=ribbonOverflowUnits.Count;
+        bool over=SumOverflowWidth(ribbonOverflowUnits,count)>budget+0.01;
+        int visible=over?FitOverflowUnits(ribbonOverflowUnits,budget-ribbonOverflow.Width):count;
+        if(ribbonWidthsDirty||visible!=ribbonOverflowVisibleCount){
+            if(ribbonOverflowMenu.IsOpen)ribbonOverflowMenu.IsOpen=false;
+            ribbonOverflowMenu.Items.Clear();
+            ApplyRibbonOverflowVisibility(visible);
+            ribbonOverflowVisibleCount=visible;ribbonWidthsDirty=false;
+        }
+        PlaceOverflowButton(ribbonOverflow,over,budget-ribbonOverflow.Width-SumOverflowWidth(ribbonOverflowUnits,visible),formatBar.Margin.Right);
     }
     void ApplyRibbonOverflowVisibility(int visibleCount){
-        for(int i=0;i<ribbonOverflowUnits.Count;i++)ribbonOverflowUnits[i].Element.Visibility=i<visibleCount?Visibility.Visible:Visibility.Collapsed;
-        for(int group=0;group<ribbonOverflowGroups.Count;group++){
-            bool any=false;
-            for(int i=0;i<visibleCount&&!any;i++)if(ribbonOverflowUnits[i].Group==group)any=true;
-            ribbonOverflowGroups[group].Visibility=any?Visibility.Visible:Visibility.Collapsed;
+        int lastGroup=-1;
+        for(int i=0;i<ribbonOverflowUnits.Count;i++){
+            var unit=ribbonOverflowUnits[i];
+            SetOverflowVisible(unit.Element,i<visibleCount);
+            if(i<visibleCount&&!unit.Divider)lastGroup=unit.Group;
         }
+        for(int i=0;i<ribbonOverflowGroups.Count;i++)SetOverflowVisible(ribbonOverflowGroups[i],i<=lastGroup);
     }
     void UpdateTopOverflow(){
         if(topOverflow==null)return;
-        if(topBarHost==null||topBarHost.ActualWidth<=0){ResetOverflowOffset(topOverflow);topOverflow.Visibility=Visibility.Collapsed;return;}
-        ResetOverflowOffset(topOverflow);
-        RestoreTopOverflowMenus();
-        ShowOverflowUnits(topOverflowUnits);
-        topOverflow.Visibility=Visibility.Collapsed;
-        double width=topBarHost.ActualWidth;
-        double margins=topBarPanel==null?0:topBarPanel.Margin.Left+topBarPanel.Margin.Right;
-        Ui.CompactToggleLabel(outlineButton,width<Ui.CompactToggleHostWidth);SyncViewButtonWidths();
-        MeasureOverflowUnits(topOverflowUnits);
-        double total=margins+SumOverflowWidth(topOverflowUnits);
-        int visible=topOverflowUnits.Count;
-        if(total>width+0.01){visible=OverflowTopTo(visible,width,margins);}
-        else if(width-total<2&&topBarScroll!=null){topBarScroll.UpdateLayout();if(topBarScroll.ScrollableWidth>0.5)visible=OverflowTopTo(visible,width,margins);}
-        topOverflowVisibleCount=visible;
-        BuildTopOverflowMenu(visible);
-        PlaceOverflowNearLastUnit(topOverflow,topBarHost,topOverflowUnits,visible);
-    }
-    void PlaceOverflowNearLastUnit(Button button,FrameworkElement host,List<OverflowUnit> units,int visible){
-        if(button==null)return;
-        double margin=0;
-        int at=Math.Min(visible,units.Count)-1;
-        while(at>=0&&units[at].Divider)at--;
-        if(host!=null&&at>=0&&button.Visibility==Visibility.Visible){
-            var last=units[at].Element;
-            if(last!=null&&last.Visibility==Visibility.Visible&&last.ActualWidth>0&&button.ActualWidth>0){
-                try{
-                    Rect box=button.TransformToAncestor(host).TransformBounds(new Rect(0,0,button.ActualWidth,button.ActualHeight));
-                    Rect edge=last.TransformToAncestor(host).TransformBounds(new Rect(0,0,last.ActualWidth,last.ActualHeight));
-                    margin=box.Left+button.Margin.Right-(edge.Right+last.Margin.Right+OverflowUnitGap);
-                }catch(InvalidOperationException){margin=0;}catch(ArgumentException){margin=0;}
-            }
+        if(topBarHost==null||topBarHost.ActualWidth<=0){SetOverflowVisible(topOverflow,false);return;}
+        if(topWidthsDirty){
+            RestoreTopOverflowMenus();
+            topMenu.Measure(new Size(Double.PositiveInfinity,Double.PositiveInfinity));
+            MeasureOverflowUnits(topOverflowUnits);
+            double menuWidth=0;
+            foreach(var unit in topOverflowUnits)if(unit.Menu!=null)menuWidth+=unit.Width;
+            topMenuInset=Math.Max(0,topMenu.DesiredSize.Width-menuWidth);
         }
-        if(margin<0.5)margin=0;
+        int count=topOverflowUnits.Count;
+        if(outlineButton!=null)topOverflowUnits[count-1].Width=outlineButton.DesiredSize.Width;
+        double margins=topBarPanel==null?0:topBarPanel.Margin.Left+topBarPanel.Margin.Right;
+        double budget=topBarHost.ActualWidth-margins-topMenuInset;
+        bool over=SumOverflowWidth(topOverflowUnits,count)>budget+0.01;
+        budget-=topOverflow.Width+topOverflow.Margin.Left+(outlineButton==null?0:outlineButton.DesiredSize.Width);
+        int visible=over?FitOverflowUnits(topOverflowUnits,budget):count;
+        if(topWidthsDirty||visible!=topOverflowVisibleCount){
+            if(topOverflowMenu.IsOpen)topOverflowMenu.IsOpen=false;
+            ApplyTopOverflowVisibility(visible);
+            topOverflowVisibleCount=visible;topWidthsDirty=false;
+        }
+        PlaceOverflowButton(topOverflow,over,budget-SumOverflowWidth(topOverflowUnits,visible),topOverflow.Margin.Left);
+    }
+    static void PlaceOverflowButton(Button button,bool over,double slack,double gap){
+        SetOverflowVisible(button,over);
+        double margin=over?Math.Max(0,slack-Math.Max(0,OverflowUnitGap-gap)):0;
         Thickness current=button.Margin;
-        if(Math.Abs(current.Right-margin)>0.5)button.Margin=new Thickness(current.Left,current.Top,margin,current.Bottom);
+        if(current.Right!=margin)button.Margin=new Thickness(current.Left,current.Top,margin,current.Bottom);
     }
     const double OverflowUnitGap=2;
-    int OverflowTopTo(int visible,double width,double margins){
-        topOverflow.Visibility=Visibility.Visible;
-        double outline=0;int outlineIndex=-1;
-        for(int i=0;i<topOverflowUnits.Count;i++)if(Object.ReferenceEquals(topOverflowUnits[i].Element,outlineButton)){outline=topOverflowUnits[i].Width;outlineIndex=i;}
-        double budget=width-margins-topOverflow.Width;
-        visible=FitOverflowUnits(topOverflowUnits,budget-outline);
-        if(outlineIndex>=0&&visible>outlineIndex)visible=outlineIndex;
-        ApplyTopOverflowVisibility(visible);
-        if(topBarScroll!=null){
-            topBarScroll.UpdateLayout();
-            int guard=0;
-            while(visible>0&&topBarScroll.ScrollableWidth>0.5&&guard++<topOverflowUnits.Count+2){visible--;ApplyTopOverflowVisibility(visible);topBarScroll.UpdateLayout();}
-            if(topBarScroll.ScrollableWidth>0.5){visible=0;ApplyTopOverflowVisibility(0);topBarScroll.UpdateLayout();}
-        }
-        return visible;
-    }
     void ApplyTopOverflowVisibility(int visibleCount){
+        var parked=topOverflowMenu.Items;
+        while(parked.Count>0){
+            var item=parked[0] as MenuItem;
+            if(item!=null&&!(item.Tag is OverflowCommand))break;
+            parked.RemoveAt(0);
+        }
+        int at=0;
         for(int i=0;i<topOverflowUnits.Count;i++){
             var unit=topOverflowUnits[i];bool visible=i<visibleCount;
-            if(Object.ReferenceEquals(unit.Element,outlineButton)){unit.Element.Visibility=Visibility.Visible;continue;}
+            if(Object.ReferenceEquals(unit.Element,outlineButton))continue;
             if(unit.Menu!=null){
                 bool inMenu=topMenu.Items.IndexOf(unit.Menu)>=0;
-                if(visible){if(!inMenu)InsertTopMenuItem(unit);}
-                else if(inMenu)topMenu.Items.Remove(unit.Menu);
-            }else unit.Element.Visibility=visible?Visibility.Visible:Visibility.Collapsed;
+                if(visible){
+                    if(!inMenu){parked.Remove(unit.Menu);InsertTopMenuItem(unit);}
+                }else{
+                    if(inMenu){topMenu.Items.Remove(unit.Menu);parked.Insert(at,unit.Menu);}
+                    at++;
+                }
+            }else SetOverflowVisible(unit.Element,visible);
         }
     }
     void RestoreTopOverflowMenus(){
@@ -646,10 +659,13 @@ namespace MDNote {public partial class MainWindow {
         }
         Ui.ToolbarText(menu,FontFamily);TranslateTree(menu);
     }
+    void PrepareOverflowMenu(bool ribbon){
+        if(ribbon)BuildRibbonOverflowMenu(ribbonOverflowVisibleCount);
+        else BuildTopOverflowMenu(topOverflowVisibleCount);
+    }
     void OpenOverflowMenu(Button button,ContextMenu menu){
         CommitCompositionForMenu("toolbar overflow");
-        if(Object.ReferenceEquals(button,ribbonOverflow))BuildRibbonOverflowMenu(ribbonOverflowVisibleCount);
-        else BuildTopOverflowMenu(topOverflowVisibleCount);
+        PrepareOverflowMenu(Object.ReferenceEquals(button,ribbonOverflow));
         RefreshOverflowStates(menu);
         menu.PlacementTarget=button;menu.Placement=PlacementMode.Custom;
         ApplyMenuSkin(menu);
@@ -811,8 +827,36 @@ namespace MDNote {public partial class MainWindow {
         items.Add(new Separator());
         var none=new MenuItem {Header=T("색 없음 (기본색)")};none.Click+=delegate{ChooseNoColor();CloseOverflowMenus();};items.Add(none);
         var colors=new UniformGrid {Columns=8,Margin=new Thickness(6)};
-        foreach(string value in TextColorValues)colors.Children.Add(TextColorSwatchButton(value,CloseOverflowMenus));
-        items.Add(new MenuItem {Header=colors,StaysOpenOnClick=true});
+        foreach(string value in TextColorValues){
+            var button=TextColorSwatchButton(value,CloseOverflowMenus);
+            button.Focusable=true;
+            System.Windows.Automation.AutomationProperties.SetName(button,value);
+            button.IsKeyboardFocusedChanged+=delegate{SetTextColorSwatchBorder((Border)button.Content,button.IsKeyboardFocused);};
+            colors.Children.Add(button);
+        }
+        var palette=new MenuItem {Header=colors,StaysOpenOnClick=true};
+        palette.GotKeyboardFocus+=delegate{if(palette.IsKeyboardFocused)colors.Children[TextColorIndex(lastTextColor)].Focus();};
+        palette.PreviewKeyDown+=delegate(object sender,KeyEventArgs e){
+            int index=colors.Children.IndexOf(Keyboard.FocusedElement as UIElement);
+            if(index<0)return;
+            int next=index;
+            switch(e.Key){
+                case Key.Left:next--;break;
+                case Key.Right:next++;break;
+                case Key.Up:next-=colors.Columns;break;
+                case Key.Down:next+=colors.Columns;break;
+                case Key.Home:next=0;break;
+                case Key.End:next=colors.Children.Count-1;break;
+                case Key.Enter:case Key.Space:
+                    e.Handled=true;
+                    colors.Children[index].RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    return;
+                default:return;
+            }
+            if(next<0||next>=colors.Children.Count)return;
+            e.Handled=true;colors.Children[next].Focus();
+        };
+        items.Add(palette);
         var custom=new MenuItem {Header=T("다른 색…")};custom.Click+=delegate{CloseOverflowMenus();ChooseCustomTextColor();};items.Add(custom);
         return items.ToArray();
     }
@@ -921,12 +965,14 @@ namespace MDNote {public partial class MainWindow {
     }
     internal bool ToolbarOverflowMenuHas(bool ribbon,FrameworkElement source){
         var menu=ribbon?ribbonOverflowMenu:topOverflowMenu;if(menu==null||source==null)return false;
+        if(!menu.IsOpen&&ToolbarOverflowShown(ribbon))PrepareOverflowMenu(ribbon);
         foreach(object entry in menu.Items){var item=entry as MenuItem;if(item==null)continue;var command=item.Tag as OverflowCommand;if(command!=null&&Object.ReferenceEquals(command.Holder,source))return true;if(Object.ReferenceEquals(item,source))return true;}
         return false;
     }
     internal string[] ToolbarOverflowCaptions(bool ribbon){
         var menu=ribbon?ribbonOverflowMenu:topOverflowMenu;var captions=new List<string>();
         if(menu==null)return captions.ToArray();
+        if(!menu.IsOpen&&ToolbarOverflowShown(ribbon))PrepareOverflowMenu(ribbon);
         foreach(object entry in menu.Items){
             var item=entry as MenuItem;if(item==null)continue;
             var block=item.Header as TextBlock;

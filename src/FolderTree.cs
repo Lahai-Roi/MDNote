@@ -1,5 +1,7 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -8,6 +10,7 @@ using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Data;
+using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
@@ -24,6 +27,10 @@ public partial class MainWindow {
     int folderGeneration,folderFollowGeneration,folderRootRequest,pendingFolderPick;
     HashSet<string> folderExpandOnLoad;
     FontFamily folderItemFont;
+    Style folderNodeStyle;
+    HierarchicalDataTemplate folderNodeTemplate;
+    FolderTreeEntry selectedFolderEntry;
+    Action<FolderTreeEntry> openFolderNode;
     void EnsureFolderTabContent(){
         if(folderPanel!=null)return;
         var panel=new DockPanel {LastChildFill=true};
@@ -38,10 +45,34 @@ public partial class MainWindow {
         folderNewButton=FolderIconButton(FolderTreeIcon.NewFile,FolderNewDocumentText,delegate{CreateNewFileInFolder(folderRootPath);});
         folderNewButton.IsEnabled=false;buttons.Children.Add(folderNewButton);
         buttons.Children.Add(FolderIconButton(FolderTreeIcon.Refresh,"새로 고침",delegate{RefreshFolderTab();}));
-        buttons.Children.Add(FolderIconButton(FolderTreeIcon.Folder,"다른 폴더 열기",delegate{RunAfterCompositionOrNow(OpenFolderPicker);}));
+        buttons.Children.Add(FolderIconButton(FolderTreeIcon.Folder,"다른 폴더 열기",delegate{RunAfterModalComposition(OpenFolderPicker);}));
         DockPanel.SetDock(nameRow,Dock.Top);panel.Children.Add(nameRow);
         folderTree=new TreeView {BorderThickness=new Thickness(0),Padding=new Thickness(5,2,5,7)};
         folderTree.SetResourceReference(Control.BackgroundProperty,"Ribbon");folderTree.SetResourceReference(Control.ForegroundProperty,"Ink");
+        VirtualizingStackPanel.SetIsVirtualizing(folderTree,true);
+        VirtualizingStackPanel.SetVirtualizationMode(folderTree,VirtualizationMode.Recycling);
+        VirtualizingPanel.SetScrollUnit(folderTree,ScrollUnit.Pixel);
+        ScrollViewer.SetCanContentScroll(folderTree,true);
+        folderNodeStyle=new Style(typeof(TreeViewItem),OutlineRowStyle());
+        folderNodeStyle.Setters.Add(new Setter(FrameworkElement.TagProperty,new Binding()));
+        folderNodeStyle.Setters.Add(new Setter(FrameworkElement.ToolTipProperty,new Binding("PathText")));
+        folderNodeStyle.Setters.Add(new Setter(System.Windows.Automation.AutomationProperties.NameProperty,new Binding("EntryName")));
+        folderNodeStyle.Setters.Add(new Setter(Control.PaddingProperty,new Thickness(0)));
+        folderNodeStyle.Setters.Add(new Setter(TreeViewItem.IsExpandedProperty,new Binding("Expanded"){Mode=BindingMode.TwoWay}));
+        folderNodeStyle.Setters.Add(new Setter(TreeViewItem.IsSelectedProperty,new Binding("Selected"){Mode=BindingMode.TwoWay}));
+        folderNodeStyle.Setters.Add(new Setter(UIElement.FocusableProperty,new Binding("Interactive")));
+        folderNodeStyle.Setters.Add(new Setter(UIElement.IsHitTestVisibleProperty,new Binding("Interactive")));
+        folderNodeStyle.Setters.Add(new Setter(VirtualizingPanel.IsVirtualizingProperty,true));
+        folderNodeStyle.Setters.Add(new Setter(VirtualizingPanel.VirtualizationModeProperty,VirtualizationMode.Recycling));
+        folderNodeTemplate=new HierarchicalDataTemplate(typeof(FolderTreeEntry)){
+            ItemsSource=new Binding("Children"),VisualTree=new FrameworkElementFactory(typeof(FolderHeader))
+        };
+        folderTree.ItemTemplate=folderNodeTemplate;
+        folderTree.ItemContainerStyle=folderNodeStyle;
+        openFolderNode=OpenFolderNode;
+        folderTree.SelectedItemChanged+=delegate(object sender,RoutedPropertyChangedEventArgs<object> args){
+            if(args.NewValue!=null)SetSelectedFolderEntry(FolderTreeEntry.FromRow(args.NewValue));
+        };
         ScrollViewer.SetHorizontalScrollBarVisibility(folderTree,ScrollBarVisibility.Disabled);
         folderTree.PreviewMouseLeftButtonDown+=delegate(object sender,MouseButtonEventArgs args){FolderTreeClicked(args);};
         folderTree.PreviewKeyDown+=delegate(object sender,KeyEventArgs args){FolderTreeKey(args);};
@@ -104,8 +135,9 @@ public partial class MainWindow {
         var cancellation=folderSearchCancellation;folderSearchCancellation=null;
         if(cancellation!=null)cancellation.Cancel();
     }
-    void ClearFolderSearchResult(){
+    void ClearFolderSearchResult(bool keepRows=false){
         folderSearchResult=null;CloseFolderSearchMenu();
+        if(keepRows)return;
         if(folderSearchList!=null)folderSearchList.ItemsSource=null;
         UpdateFolderSearchView();
     }
@@ -120,9 +152,8 @@ public partial class MainWindow {
     }
     void SetFolderSearchQuery(string query){
         query=query??String.Empty;
-        if(folderSearchQuery!=query){folderSearchQuery=query;folderSearchResult=null;CloseFolderSearchMenu();}
+        if(folderSearchQuery!=query){folderSearchQuery=query;ClearFolderSearchResult(keepRows:true);}
         CancelFolderSearchRun();ResetFolderSearchLimits();
-        if(folderSearchQuery.Length==0)ClearFolderSearchResult();
         SyncFolderSearch();
     }
     void SyncFolderSearch(){
@@ -245,7 +276,7 @@ public partial class MainWindow {
         folderSearchEmpty=new TextBlock {Text=T("일치하는 항목이 없습니다"),TextWrapping=TextWrapping.Wrap,TextAlignment=TextAlignment.Center,Margin=new Thickness(12,16,12,0),VerticalAlignment=VerticalAlignment.Top,Visibility=Visibility.Collapsed,IsHitTestVisible=false};
         folderSearchEmpty.SetResourceReference(TextBlock.ForegroundProperty,"Muted");
         folderSearchNoticeText=new FileSystemLabel {FontSize=12,TextWrapping=TextWrapping.Wrap,VerticalAlignment=VerticalAlignment.Center};folderSearchNoticeText.SetResourceReference(TextBlock.ForegroundProperty,"Muted");
-        folderSearchMoreButton=new Button {Content=T(FolderSearchMoreText),Margin=new Thickness(8,0,0,0),MinHeight=22,Focusable=false,Template=FolderTree.TextButtonTemplate(),Visibility=Visibility.Collapsed};
+        folderSearchMoreButton=new Button {Content=T(FolderSearchMoreText),Margin=new Thickness(8,0,0,0),MinHeight=22,Template=FolderTree.TextButtonTemplate(),Visibility=Visibility.Collapsed};
         folderSearchMoreButton.SetResourceReference(Control.ForegroundProperty,"Ink");folderSearchMoreButton.Click+=delegate{FolderSearchMore();};
         System.Windows.Automation.AutomationProperties.SetName(folderSearchMoreButton,T(FolderSearchMoreText));
         var noticeRow=new DockPanel {LastChildFill=true};DockPanel.SetDock(folderSearchMoreButton,Dock.Right);noticeRow.Children.Add(folderSearchMoreButton);noticeRow.Children.Add(folderSearchNoticeText);
@@ -340,7 +371,7 @@ public partial class MainWindow {
             if(!exists){
                 if(explicitRefresh&&!manual&&SameFolderPath(full,folderRootPath)){
                     folderGeneration++;folderExpandOnLoad=null;
-                    ResetFolderSearch(true);tree.Items.Clear();newButton.IsEnabled=false;
+                    ResetFolderSearch(true);SetSelectedFolderEntry(null);tree.Items.Clear();newButton.IsEnabled=false;
                 }
                 return;
             }
@@ -370,6 +401,7 @@ public partial class MainWindow {
         if(previousExpand!=null&&folderExpandOnLoad!=null)FolderTree.MergeUnmaterializedExpanded(folderExpandOnLoad,previousExpand,tree.Items);
         if(expandTo!=null&&folderExpandOnLoad!=null)FolderTree.AddExpansionBranch(folderExpandOnLoad,full,expandTo);
         int generation=folderGeneration;
+        SetSelectedFolderEntry(null);
         tree.Items.Clear();tree.Items.Add(FolderPlaceholder());
         Task.Run<FolderTreeReadResult>(delegate{return FolderTree.ReadFolder(full);}).ContinueWith(delegate(Task<FolderTreeReadResult> task){
             FolderTreeReadResult result;
@@ -379,36 +411,72 @@ public partial class MainWindow {
     }
     void ApplyFolderRoot(int generation,FolderTreeReadResult result){
         if(fileOpenClosed||generation!=folderGeneration||folderTree==null)return;
+        SetSelectedFolderEntry(null);
         folderTree.Items.Clear();
         FolderTreeFill(folderTree.Items,result);
         ApplyFolderExpansion(folderTree.Items);
         SelectCurrentFolderFile();
     }
-    void ApplyFolderExpansion(ItemCollection items){
+    void ApplyFolderExpansion(IList items){
         if(folderExpandOnLoad==null||folderExpandOnLoad.Count==0)return;
         foreach(object child in items){
-            var node=child as TreeViewItem;if(node==null)continue;
-            var folder=node.Tag as FolderTreeEntry;
-            if(folder!=null&&folder.IsFolder&&folderExpandOnLoad.Contains(folder.FullPath))node.IsExpanded=true;
+            var folder=FolderTreeEntry.FromRow(child);
+            if(folder==null||!folder.IsFolder||!folderExpandOnLoad.Contains(folder.FullPath))continue;
+            var node=child as TreeViewItem;
+            if(node!=null)node.IsExpanded=true;else folder.Expanded=true;
         }
     }
     void FolderTreeFill(ItemCollection target,FolderTreeReadResult result){
-        foreach(FolderTreeEntry entry in result.Entries)target.Add(FolderItem(entry));
+        folderTree.FontFamily=FolderItemFont();
+        folderTree.FontSize=FolderTree.RowFontSize(fontSize);
+        AddFolderRows(target,result);
+    }
+    void AddFolderRows(IList target,FolderTreeReadResult result){
+        bool direct=target is ItemCollection;
+        bool onePage=result.Entries.Count*FolderTree.RowFontSize(fontSize)<=Math.Max(ActualHeight,MinHeight);
+        foreach(FolderTreeEntry entry in result.Entries){
+            if(direct&&(onePage||target.Count==0||!String.IsNullOrEmpty(path)&&String.Equals(entry.FullPath,path,StringComparison.OrdinalIgnoreCase))){
+                target.Add(FolderItem(entry));
+            }else{
+                if(entry.IsFolder)entry.Open=openFolderNode;
+                target.Add(entry);
+            }
+        }
         if(result.Capped)target.Add(FolderMoreItem());
     }
+    sealed class FolderHeader : Grid {
+        readonly Canvas icon;
+        readonly FileSystemLabel label;
+        public FolderHeader(){
+            ColumnDefinitions.Add(new ColumnDefinition {Width=GridLength.Auto});
+            ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(1,GridUnitType.Star)});
+            icon=(Canvas)FolderTree.Icon(FolderTreeIcon.Folder);icon.Margin=new Thickness(0,0,5,0);Children.Add(icon);
+            label=new FileSystemLabel {VerticalAlignment=VerticalAlignment.Center,TextTrimming=TextTrimming.CharacterEllipsis};
+            SetColumn(label,1);Children.Add(label);
+            DataContextChanged+=delegate(object sender,DependencyPropertyChangedEventArgs args){
+                var entry=args.NewValue as FolderTreeEntry;
+                if(entry!=null)ShowEntry(entry);
+            };
+        }
+        internal void ShowEntry(FolderTreeEntry entry){
+            label.Text=entry.Name;
+            icon.Visibility=entry.Interactive?Visibility.Visible:Visibility.Collapsed;
+            label.SetResourceReference(TextBlock.ForegroundProperty,entry.Interactive?"Ink":"Muted");
+            var kind=entry.IsFolder?FolderTreeIcon.Folder:FolderTree.IsMarkdown(entry.Name)?FolderTreeIcon.Markdown:FolderTreeIcon.Text;
+            ((System.Windows.Shapes.Path)icon.Children[0]).Data=FolderTree.IconGeometry(kind);
+        }
+    }
     TreeViewItem FolderItem(FolderTreeEntry entry){
-        var row=new Grid();
-        row.ColumnDefinitions.Add(new ColumnDefinition {Width=GridLength.Auto});
-        row.ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(1,GridUnitType.Star)});
-        FolderTreeIcon kind=entry.IsFolder?FolderTreeIcon.Folder:(FolderTree.IsMarkdown(entry.Name)?FolderTreeIcon.Markdown:FolderTreeIcon.Text);
-        var icon=FolderTree.Icon(kind);icon.Margin=new Thickness(0,0,5,0);icon.VerticalAlignment=VerticalAlignment.Center;row.Children.Add(icon);
-        var label=new FileSystemLabel {Text=entry.Name,FontFamily=FolderItemFont(),FontSize=FolderTree.RowFontSize(fontSize),VerticalAlignment=VerticalAlignment.Center,TextTrimming=TextTrimming.CharacterEllipsis};
-        label.SetResourceReference(TextBlock.ForegroundProperty,"Ink");Grid.SetColumn(label,1);row.Children.Add(label);
-        var item=new TreeViewItem {Header=row,ToolTip=entry.FullPath,Style=OutlineRowStyle(),Padding=new Thickness(0)};
-        item.Tag=entry;
+        var row=new FolderHeader {DataContext=entry};
+        TextElement.SetFontFamily(row,FolderItemFont());
+        TextElement.SetFontSize(row,FolderTree.RowFontSize(fontSize));
+        var item=new TreeViewItem {Tag=entry,Header=row,ToolTip=entry.FullPath,Style=OutlineRowStyle(),Padding=new Thickness(0)};
+        VirtualizingPanel.SetIsContainerVirtualizable(item,false);
         if(entry.IsFolder){
+            item.ItemContainerStyle=folderNodeStyle;
+            item.ItemTemplate=folderNodeTemplate;
             item.Items.Add(FolderPlaceholder());
-            item.Expanded+=delegate{LoadFolderChildren(item,entry);};
+            item.Expanded+=delegate(object sender,RoutedEventArgs args){if(args.OriginalSource==item)LoadFolderChildren(item,entry);};
         }
         return item;
     }
@@ -418,16 +486,36 @@ public partial class MainWindow {
         return new TreeViewItem {Header=text,Style=OutlineRowStyle(),Padding=new Thickness(0),Focusable=false,IsHitTestVisible=false};
     }
     static readonly object FolderMoreTag=new object();
-    static bool FolderListCut(ItemCollection rows){
+    static bool FolderListCut(IList rows){
         var last=rows.Count==0?null:rows[rows.Count-1] as TreeViewItem;
         return last!=null&&Object.ReferenceEquals(last.Tag,FolderMoreTag);
     }
     TreeViewItem FolderMoreItem(){
         var text=new TextBlock {Text=T("더 있음"),FontSize=12,VerticalAlignment=VerticalAlignment.Center};text.SetResourceReference(TextBlock.ForegroundProperty,"Muted");
-        return new TreeViewItem {Header=text,Tag=FolderMoreTag,Style=OutlineRowStyle(),Padding=new Thickness(0),Focusable=false,IsHitTestVisible=false};
+        var item=new TreeViewItem {Header=text,Tag=FolderMoreTag,Style=OutlineRowStyle(),Padding=new Thickness(0),Focusable=false,IsHitTestVisible=false};
+        VirtualizingPanel.SetIsContainerVirtualizable(item,false);
+        return item;
     }
+    void RefreshFolderMoreLabels(){
+        if(folderTree==null)return;
+        RefreshFolderMoreLabelsIn(folderTree.Items,T("더 있음"));
+    }
+    static void RefreshFolderMoreLabelsIn(IList rows,string label){
+        if(rows==null)return;
+        foreach(object row in rows){
+            var item=row as TreeViewItem;
+            if(item!=null&&Object.ReferenceEquals(item.Tag,FolderMoreTag)){
+                var tb=item.Header as TextBlock;
+                if(tb!=null&&tb.Text!=label)tb.Text=label;
+                continue;
+            }
+            var folder=FolderTreeEntry.FromRow(row);
+            if(folder!=null&&folder.IsFolder&&folder.Loaded)RefreshFolderMoreLabelsIn(FolderTreeEntry.ChildRows(row),label);
+        }
+    }
+    void OpenFolderNode(FolderTreeEntry entry){LoadFolderChildren(null,entry);}
     void LoadFolderChildren(TreeViewItem item,FolderTreeEntry entry){
-        if(item==null||entry==null||!entry.IsFolder||entry.Loading||entry.Loaded)return;
+        if(entry==null||!entry.IsFolder||entry.Loading||entry.Loaded)return;
         entry.Loading=true;
         int generation=folderGeneration;
         string folder=entry.FullPath;
@@ -438,10 +526,19 @@ public partial class MainWindow {
         });
     }
     void ApplyFolderChildren(TreeViewItem item,FolderTreeEntry entry,int generation,FolderTreeReadResult result){
-        if(fileOpenClosed||generation!=folderGeneration||item==null)return;
-        entry.Loading=false;entry.Loaded=true;
-        item.Items.Clear();FolderTreeFill(item.Items,result);
-        ApplyFolderExpansion(item.Items);
+        if(fileOpenClosed||generation!=folderGeneration)return;
+        entry.Loading=false;
+        if(!result.Completed)return;
+        entry.Loaded=true;
+        if(item!=null){
+            item.Items.Clear();FolderTreeFill(item.Items,result);
+            ApplyFolderExpansion(item.Items);
+        }else{
+            var rows=new List<object>(result.Entries.Count);
+            AddFolderRows(rows,result);
+            entry.SetRows(rows);
+            ApplyFolderExpansion(rows);
+        }
         if(folderTree!=null&&folderTree.SelectedItem==null)SelectCurrentFolderFile();
     }
     void RefreshFolderTab(){
@@ -457,29 +554,31 @@ public partial class MainWindow {
         if(args.ChangedButton!=System.Windows.Input.MouseButton.Left)return;
         var item=FolderTreeRowUnder(args.OriginalSource as DependencyObject);
         if(item==null||folderTree==null)return;
-        var entry=item.Tag as FolderTreeEntry;
+        var entry=FolderTreeEntry.FromRow(item);
         if(entry==null)return;
         if(entry.IsFolder){
-            if(args.ClickCount>1&&!FolderTreeOnExpander(args.OriginalSource as DependencyObject,item)){item.IsExpanded=!item.IsExpanded;args.Handled=true;}
+            if(args.ClickCount>1&&!FolderTreeOnExpander(args.OriginalSource as DependencyObject,item)){item.SetCurrentValue(TreeViewItem.IsExpandedProperty,!item.IsExpanded);args.Handled=true;}
             return;
         }
         if(args.ClickCount>1){args.Handled=true;return;}
-        args.Handled=true;item.IsSelected=true;LoadFile(entry.FullPath);
+        args.Handled=true;SetSelectedFolderEntry(item.DataContext as FolderTreeEntry);item.SetCurrentValue(TreeViewItem.IsSelectedProperty,true);LoadFile(entry.FullPath);
     }
     void FolderTreeKey(KeyEventArgs args){
         if(args.Key!=Key.Enter||folderTree==null)return;
-        var item=folderTree.SelectedItem as TreeViewItem;
-        if(item==null)return;
-        var entry=item.Tag as FolderTreeEntry;
+        object row=folderTree.SelectedItem;
+        var entry=FolderTreeEntry.FromRow(row);
         if(entry==null)return;
         args.Handled=true;
-        if(entry.IsFolder)item.IsExpanded=!item.IsExpanded;
+        if(entry.IsFolder){
+            var item=row as TreeViewItem;
+            if(item!=null)item.IsExpanded=!item.IsExpanded;else entry.Expanded=!entry.Expanded;
+        }
         else LoadFile(entry.FullPath);
     }
     void FolderTreeMenuOpening(ContextMenuEventArgs args){
-        var item=FolderTreeRowUnder(args.OriginalSource as DependencyObject);
-        if(item==null&&args.CursorLeft==-1&&args.CursorTop==-1)item=folderTree.SelectedItem as TreeViewItem;
-        if(!PrepareFolderTreeMenu(item==null?null:item.Tag as FolderTreeEntry))args.Handled=true;
+        object item=FolderTreeRowUnder(args.OriginalSource as DependencyObject);
+        if(item==null&&args.CursorLeft==-1&&args.CursorTop==-1)item=folderTree.SelectedItem;
+        if(!PrepareFolderTreeMenu(FolderTreeEntry.FromRow(item)))args.Handled=true;
     }
     bool PrepareFolderTreeMenu(FolderTreeEntry entry){
         folderMenuPath=entry==null?null:entry.FullPath;
@@ -495,7 +594,7 @@ public partial class MainWindow {
     void CreateNewFileInFolder(string targetDir){
         if(DocumentActionBlocked)return;
         string root=folderRootPath;
-        if(!String.IsNullOrEmpty(targetDir))RunAfterCompositionOrNow(delegate{PromptForFolderFile(root,targetDir);});
+        if(!String.IsNullOrEmpty(targetDir))RunAfterModalComposition(delegate{PromptForFolderFile(root,targetDir);});
     }
     async void PromptForFolderFile(string root,string targetDir){
         if(folderCreatingFile||fileOpenClosed||DocumentActionBlocked)return;
@@ -564,24 +663,33 @@ public partial class MainWindow {
         string directory;
         try{directory=System.IO.Path.GetDirectoryName(current);if(!FolderTree.IsShownFile(System.IO.Path.GetFileName(current)))return;}catch(ArgumentException){return;}catch(PathTooLongException){return;}
         if(String.IsNullOrEmpty(directory))return;
-        ItemCollection rows=null;
+        IList rows=null;
         if(SameFolderPath(directory,folderRootPath))rows=folderTree.Items;
-        else{var folder=FindExpandedFolderItem(folderTree.Items,directory);if(folder!=null)rows=folder.Items;}
+        else rows=FindExpandedFolderRows(folderTree.Items,directory);
         if(rows!=null&&!(resave&&FolderListCut(rows)))RebuildFolderRoot(folderRootPath,true,current,autoRefresh:true);
     }
     void ClearStaleFolderSelection(string current){
-        var selected=folderTree.SelectedItem as TreeViewItem;if(selected==null)return;
-        var entry=selected.Tag as FolderTreeEntry;
+        if(selectedFolderEntry!=null&&(selectedFolderEntry.IsFolder||String.IsNullOrEmpty(current)||!String.Equals(selectedFolderEntry.FullPath,current,StringComparison.OrdinalIgnoreCase)))
+            SetSelectedFolderEntry(null);
+        var selected=folderTree.SelectedItem;if(selected==null)return;
+        var entry=FolderTreeEntry.FromRow(selected);
         if(entry!=null&&!entry.IsFolder&&!String.IsNullOrEmpty(current)&&String.Equals(entry.FullPath,current,StringComparison.OrdinalIgnoreCase))return;
-        selected.IsSelected=false;
+        var item=selected as TreeViewItem;
+        if(item!=null)item.IsSelected=false;else if(entry!=null)entry.Selected=false;
+    }
+    void SetSelectedFolderEntry(FolderTreeEntry next){
+        var previous=selectedFolderEntry;
+        selectedFolderEntry=next;
+        if(previous!=null&&!Object.ReferenceEquals(previous,next))previous.Selected=false;
     }
     static bool SameFolderPath(string a,string b){return String.Equals(a.TrimEnd(System.IO.Path.DirectorySeparatorChar),b.TrimEnd(System.IO.Path.DirectorySeparatorChar),StringComparison.OrdinalIgnoreCase);}
-    static TreeViewItem FindExpandedFolderItem(ItemCollection items,string full){
-        foreach(object entry in items){
-            var item=entry as TreeViewItem;if(item==null||!item.IsExpanded)continue;
-            var folder=item.Tag as FolderTreeEntry;if(folder==null||!folder.IsFolder)continue;
-            if(SameFolderPath(folder.FullPath,full))return item;
-            var found=FindExpandedFolderItem(item.Items,full);if(found!=null)return found;
+    static IList FindExpandedFolderRows(IList items,string full){
+        foreach(object row in items){
+            var folder=FolderTreeEntry.FromRow(row);
+            if(folder==null||!folder.IsFolder||!FolderTreeEntry.RowExpanded(row))continue;
+            var children=FolderTreeEntry.ChildRows(row);
+            if(SameFolderPath(folder.FullPath,full))return children;
+            var found=FindExpandedFolderRows(children,full);if(found!=null)return found;
         }
         return null;
     }
@@ -589,15 +697,21 @@ public partial class MainWindow {
         if(folderTree==null)return;
         string current=path;
         if(String.IsNullOrEmpty(current))return;
-        var item=FindVisibleFolderItem(folderTree.Items,current);
-        if(item!=null)item.IsSelected=true;
+        var row=FindVisibleFolderItem(folderTree.Items,current);
+        if(row==null)return;
+        var item=row as TreeViewItem;
+        if(item!=null){SetSelectedFolderEntry(null);item.IsSelected=true;}
+        else{
+            var entry=(FolderTreeEntry)row;
+            SetSelectedFolderEntry(entry);
+            entry.Selected=true;
+        }
     }
-    static TreeViewItem FindVisibleFolderItem(ItemCollection items,string full){
-        foreach(object entry in items){
-            var item=entry as TreeViewItem;if(item==null)continue;
-            var folder=item.Tag as FolderTreeEntry;if(folder==null)continue;
-            if(!folder.IsFolder&&String.Equals(folder.FullPath,full,StringComparison.OrdinalIgnoreCase))return item;
-            if(folder.IsFolder&&item.IsExpanded){var found=FindVisibleFolderItem(item.Items,full);if(found!=null)return found;}
+    static object FindVisibleFolderItem(IList items,string full){
+        foreach(object row in items){
+            var folder=FolderTreeEntry.FromRow(row);if(folder==null)continue;
+            if(!folder.IsFolder&&String.Equals(folder.FullPath,full,StringComparison.OrdinalIgnoreCase))return row;
+            if(folder.IsFolder&&FolderTreeEntry.RowExpanded(row)){var found=FindVisibleFolderItem(FolderTreeEntry.ChildRows(row),full);if(found!=null)return found;}
         }
         return null;
     }
@@ -646,17 +760,58 @@ internal static class FolderFileCreator {
     }
 }
 
-internal sealed class FolderTreeEntry {
+internal sealed class FolderTreeEntry : INotifyPropertyChanged {
     internal string FullPath="";
     internal string Name="";
     internal bool IsFolder;
     internal bool Loaded;
     internal bool Loading;
+    internal Action<FolderTreeEntry> Open;
+    static readonly FolderTreeEntry waiting=new FolderTreeEntry {Name="…"};
+    static readonly object[] pending={waiting};
+    IList rows;
+    bool expanded,selected;
+    public event PropertyChangedEventHandler PropertyChanged;
+    public string PathText {get{return FullPath;}}
+    public string EntryName {get{return Name;}}
+    public override string ToString(){return Name;}
+    public bool Interactive {get{return this!=waiting;}}
+    public IList Children {get{return IsFolder?rows??pending:null;}}
+    public bool Expanded {
+        get{return expanded;}
+        set{
+            if(expanded==value)return;
+            expanded=value;Changed("Expanded");
+            if(value&&Open!=null)Open(this);
+        }
+    }
+    public bool Selected {
+        get{return selected;}
+        set{if(selected!=value){selected=value;Changed("Selected");}}
+    }
+    void Changed(string name){
+        var changed=PropertyChanged;
+        if(changed!=null)changed(this,new PropertyChangedEventArgs(name));
+    }
+    internal void SetRows(IList value){rows=value;Open=null;Changed("Children");}
+    internal static FolderTreeEntry FromRow(object row){
+        var item=row as TreeViewItem;
+        var entry=item==null?row as FolderTreeEntry:item.Tag as FolderTreeEntry;
+        return entry==waiting?null:entry;
+    }
+    internal static bool RowExpanded(object row){
+        var item=row as TreeViewItem;
+        return item!=null?item.IsExpanded:((FolderTreeEntry)row).Expanded;
+    }
+    internal static IList ChildRows(object row){
+        var item=row as TreeViewItem;
+        return item!=null?item.Items:((FolderTreeEntry)row).Children;
+    }
 }
 
 internal sealed class FolderTreeReadResult {
     internal List<FolderTreeEntry> Entries=new List<FolderTreeEntry>();
-    internal bool Capped;
+    internal bool Capped,Completed;
 }
 
 internal sealed class FolderSearchHit {
@@ -844,6 +999,17 @@ internal static class FolderTree {
     [DllImport("kernel32.dll",ExactSpelling=true)]
     static extern bool FindClose(IntPtr hFindFile);
 
+    static IntPtr OpenDirectorySearch(string prefix,IntPtr buffer,out int error){
+        string pattern=prefix+"*";
+        IntPtr handle=FindFirstFileExW(pattern,FindExInfoBasic,buffer,FindExSearchNameMatch,IntPtr.Zero,FindFirstExLargeFetch);
+        error=handle==InvalidHandleValue?Marshal.GetLastWin32Error():0;
+        if(error==87||error==50){
+            handle=FindFirstFileExW(pattern,0,buffer,FindExSearchNameMatch,IntPtr.Zero,0);
+            error=handle==InvalidHandleValue?Marshal.GetLastWin32Error():0;
+        }
+        return handle;
+    }
+
     internal static bool IsMarkdown(string name){
         if(name==null)return false;
         int len=name.Length;
@@ -1013,19 +1179,12 @@ internal static class FolderTree {
                     return false;
                 }
                 FolderSearchDirectory dir=pending.Dequeue();
-                string pattern=dir.FullPathPrefix+"*";
-                IntPtr handle=FindFirstFileExW(pattern,FindExInfoBasic,findPtr,FindExSearchNameMatch,IntPtr.Zero,FindFirstExLargeFetch);
+                int err;
+                IntPtr handle=OpenDirectorySearch(dir.FullPathPrefix,findPtr,out err);
                 if(handle==InvalidHandleValue){
-                    int err=Marshal.GetLastWin32Error();
-                    if(err==87||err==50){
-                        handle=FindFirstFileExW(pattern,0,findPtr,FindExSearchNameMatch,IntPtr.Zero,0);
-                        if(handle==InvalidHandleValue)err=Marshal.GetLastWin32Error();
-                    }
-                    if(handle==InvalidHandleValue){
-                        bool expectedSkip=dir.Depth==0?err==2:(err==2||err==3||err==5||err==123||err==206);
-                        if(!expectedSkip){cacheRootValid=false;result.Incomplete=true;}
-                        continue;
-                    }
+                    bool expectedSkip=dir.Depth==0?err==2:(err==2||err==3||err==5||err==123||err==206);
+                    if(!expectedSkip){cacheRootValid=false;result.Incomplete=true;}
+                    continue;
                 }
                 int dirIndex=dirs.Count;
                 dirs.Add(dir);
@@ -1107,27 +1266,43 @@ internal static class FolderTree {
     }
     internal static FolderTreeReadResult ReadFolder(string folder){
         var result=new FolderTreeReadResult();
-        var folders=new List<FolderTreeEntry>();
+        var folders=result.Entries;
         var files=new List<FolderTreeEntry>();
         try{
-            var info=new DirectoryInfo(folder);
-            int shown=0;
-            foreach(FileSystemInfo child in info.EnumerateFileSystemInfos()){
-                FileAttributes attributes;
-                try{attributes=child.Attributes;}catch(IOException){continue;}catch(UnauthorizedAccessException){continue;}
-                if((attributes&(FileAttributes.Hidden|FileAttributes.System))!=0)continue;
-                bool isFolder=(attributes&FileAttributes.Directory)!=0;
-                if(!isFolder&&!IsShownFile(child.Name))continue;
-                if(shown>=MaxEntries){result.Capped=true;break;}
-                var entry=new FolderTreeEntry {FullPath=child.FullName,Name=child.Name,IsFolder=isFolder};
-                if(isFolder)folders.Add(entry);else files.Add(entry);
-                shown++;
-            }
+            string prefix=FolderSearchDirectory.CreateRoot(new DirectoryInfo(folder).FullName).FullPathPrefix;
+            char[] data=new char[304];
+            GCHandle pin=GCHandle.Alloc(data,GCHandleType.Pinned);
+            try{
+                IntPtr buffer=pin.AddrOfPinnedObject();
+                int error;
+                IntPtr handle=OpenDirectorySearch(prefix,buffer,out error);
+                if(handle==InvalidHandleValue){result.Completed=error==2||error==18;return result;}
+                try{
+                    do{
+                        if((data[0]&FileAttrHiddenOrSystem)!=0)continue;
+                        if(data[22]=='.'&&(data[23]=='\0'||data[23]=='.'&&data[24]=='\0'))continue;
+                        bool isFolder=(data[0]&FileAttrDirectory)!=0;
+                        int end=22;
+                        while(end<282&&data[end]!='\0')end++;
+                        if(!isFolder&&!IsShownFile(data,22,end-22))continue;
+                        if(folders.Count+files.Count>=MaxEntries){result.Capped=true;break;}
+                        string name=new string(data,22,end-22);
+                        (isFolder?folders:files).Add(new FolderTreeEntry {FullPath=prefix+name,Name=name,IsFolder=isFolder});
+                    }while(FindNextFileW(handle,buffer));
+                    result.Completed=result.Capped||Marshal.GetLastWin32Error()==18;
+                }finally{FindClose(handle);}
+            }finally{pin.Free();}
         }catch(UnauthorizedAccessException){}catch(IOException){}catch(System.Security.SecurityException){}catch(ArgumentException){}catch(NotSupportedException){}
-        Comparison<FolderTreeEntry> byName=delegate(FolderTreeEntry left,FolderTreeEntry right){return NameComparer.Compare(left.Name,right.Name);};
-        folders.Sort(byName);files.Sort(byName);
-        result.Entries.AddRange(folders);result.Entries.AddRange(files);
+        SortFolderEntries(folders);SortFolderEntries(files);
+        folders.AddRange(files);
         return result;
+    }
+    static void SortFolderEntries(List<FolderTreeEntry> entries){
+        for(int i=1;i<entries.Count;i++){
+            if(NameComparer.Compare(entries[i-1].Name,entries[i].Name)<=0)continue;
+            entries.Sort(delegate(FolderTreeEntry left,FolderTreeEntry right){return NameComparer.Compare(left.Name,right.Name);});
+            return;
+        }
     }
     internal static string DisplayName(string folder){
         try{var info=new DirectoryInfo(folder);string name=info.Name;return String.IsNullOrEmpty(name)?folder:name;}catch(ArgumentException){return folder;}catch(IOException){return folder;}catch(System.Security.SecurityException){return folder;}
@@ -1164,12 +1339,16 @@ internal static class FolderTree {
     }
     internal static string CreateTargetDirectory(string root,FolderTreeEntry entry){
         if(entry==null)return root;
-        return entry.IsFolder?entry.FullPath:System.IO.Path.GetDirectoryName(entry.FullPath);
+        return entry.IsFolder?entry.FullPath:ParentDirectoryOrNull(entry.FullPath);
+    }
+    static string ParentDirectoryOrNull(string path){
+        try{return System.IO.Path.GetDirectoryName(path);}
+        catch(PathTooLongException){return null;}catch(ArgumentException){return null;}catch(NotSupportedException){return null;}
     }
     internal static void AddExpansionBranch(HashSet<string> paths,string root,string target){
         char slash=System.IO.Path.DirectorySeparatorChar,alt=System.IO.Path.AltDirectorySeparatorChar;
         string rootPrefix=root.TrimEnd(slash,alt)+slash;
-        for(string dir=target.TrimEnd(slash,alt);dir!=null&&dir.Length>rootPrefix.Length&&dir.StartsWith(rootPrefix,StringComparison.OrdinalIgnoreCase);dir=System.IO.Path.GetDirectoryName(dir))
+        for(string dir=target.TrimEnd(slash,alt);dir!=null&&dir.Length>rootPrefix.Length&&dir.StartsWith(rootPrefix,StringComparison.OrdinalIgnoreCase);dir=ParentDirectoryOrNull(dir))
             paths.Add(dir);
     }
     internal static HashSet<string> ExpandedPaths(ItemCollection items){
@@ -1182,25 +1361,22 @@ internal static class FolderTree {
         AddMaterializedFolders(items,materialized);
         foreach(string path in previous)if(!materialized.Contains(path))target.Add(path);
     }
-    static void AddMaterializedFolders(ItemCollection items,HashSet<string> paths){
+    static void AddMaterializedFolders(IList items,HashSet<string> paths){
         if(items==null)return;
-        foreach(object entry in items){
-            var item=entry as TreeViewItem;if(item==null)continue;
-            var folder=item.Tag as FolderTreeEntry;
+        foreach(object row in items){
+            var folder=FolderTreeEntry.FromRow(row);
             if(folder==null||!folder.IsFolder)continue;
             paths.Add(folder.FullPath);
-            AddMaterializedFolders(item.Items,paths);
+            if(folder.Loaded)AddMaterializedFolders(FolderTreeEntry.ChildRows(row),paths);
         }
     }
-    static void AddExpandedPaths(ItemCollection items,HashSet<string> paths){
+    static void AddExpandedPaths(IList items,HashSet<string> paths){
         if(items==null)return;
-        foreach(object entry in items){
-            var item=entry as TreeViewItem;if(item==null)continue;
-            var folder=item.Tag as FolderTreeEntry;
-            if(folder==null||!folder.IsFolder)continue;
-            if(!item.IsExpanded)continue;
+        foreach(object row in items){
+            var folder=FolderTreeEntry.FromRow(row);
+            if(folder==null||!folder.IsFolder||!FolderTreeEntry.RowExpanded(row))continue;
             paths.Add(folder.FullPath);
-            AddExpandedPaths(item.Items,paths);
+            AddExpandedPaths(FolderTreeEntry.ChildRows(row),paths);
         }
     }
     static string IconData(FolderTreeIcon kind){
@@ -1224,7 +1400,7 @@ internal static class FolderTree {
         return textButtonTemplate;
     }
     internal static FrameworkElement Icon(FolderTreeIcon kind){
-        var shape=new System.Windows.Shapes.Path {Data=Geometry.Parse(IconData(kind)),StrokeThickness=1.1,StrokeStartLineCap=PenLineCap.Round,StrokeEndLineCap=PenLineCap.Round,StrokeLineJoin=PenLineJoin.Round};
+        var shape=new System.Windows.Shapes.Path {Data=IconGeometry(kind),StrokeThickness=1.1,StrokeStartLineCap=PenLineCap.Round,StrokeEndLineCap=PenLineCap.Round,StrokeLineJoin=PenLineJoin.Round};
         shape.SetResourceReference(System.Windows.Shapes.Shape.StrokeProperty,"Muted");
         var canvas=new Canvas {Width=14,Height=14,HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center};
         canvas.Children.Add(shape);

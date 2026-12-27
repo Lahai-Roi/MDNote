@@ -43,41 +43,65 @@ public partial class MainWindow : Window {
     double fontSize=16;
     string family=ViewPreferences.DefaultFamily(null);
     Color? customColor;
-    internal static bool IsPlainTextMode(bool? mode,string filePath){return mode.HasValue?mode.Value:String.Equals(System.IO.Path.GetExtension(filePath),".txt",StringComparison.OrdinalIgnoreCase);}
+    internal static bool IsMarkdownPath(string filePath){if(String.IsNullOrEmpty(filePath))return false;string ext=System.IO.Path.GetExtension(filePath);return String.Equals(ext,".md",StringComparison.OrdinalIgnoreCase)||String.Equals(ext,".markdown",StringComparison.OrdinalIgnoreCase);}
+    internal static bool IsPlainTextPath(string filePath){return !String.IsNullOrEmpty(filePath)&&!IsMarkdownPath(filePath);}
+    internal static bool IsPlainTextMode(bool? mode,string filePath){return mode.HasValue?mode.Value:IsPlainTextPath(filePath);}
     bool PlainText {get{return IsPlainTextMode(textMode,path);}}
     bool CodeMode {get{return true;}}
 
+    static BitmapFrame windowIcon;
+    [ThreadStatic] static Style menuBarStyle;
+    Style MenuBarStyle(){
+        if(menuBarStyle!=null)return menuBarStyle;
+        var style=new Style(typeof(MenuItem),(Style)Resources[typeof(MenuItem)]);
+        style.Setters.Add(new Setter(Control.ForegroundProperty,new DynamicResourceExtension("Ink")));
+        var highlighted=new Trigger {Property=MenuItem.IsHighlightedProperty,Value=true};
+        highlighted.Setters.Add(new Setter(Control.ForegroundProperty,new DynamicResourceExtension("Ink")));
+        style.Triggers.Add(highlighted);style.Setters.Add(new Setter(HeightProperty,28.0));
+        style.Setters.Add(new Setter(Control.PaddingProperty,new Thickness(8,0,8,0)));
+        style.Setters.Add(new Setter(Control.VerticalContentAlignmentProperty,VerticalAlignment.Center));
+        style.Setters.Add(new Setter(Control.FontWeightProperty,FontWeights.Normal));
+        return menuBarStyle=style;
+    }
     public MainWindow(){
         Title="새 문서 — MDNote";Width=1080;Height=800;MinWidth=360;MinHeight=420;
-        FontFamily=new FontFamily("Segoe UI, Malgun Gothic");FontSize=12;WindowStartupLocation=WindowStartupLocation.CenterScreen;if(Program.IsSelfTest){ShowInTaskbar=false;ShowActivated=false;WindowStartupLocation=WindowStartupLocation.Manual;Left=-20000;Top=-20000;}
-        LoadPreferences();RestoreWindowPlacement();SetupWindowPlacement();Resources.MergedDictionaries.Add(Ui.Styles());Theme();
+        FontSize=12;WindowStartupLocation=WindowStartupLocation.CenterScreen;if(Program.IsSelfTest){ShowInTaskbar=false;ShowActivated=false;WindowStartupLocation=WindowStartupLocation.Manual;Left=-20000;Top=-20000;}
+        LoadPreferences();FontFamily=Ui.ChromeFamily(language);Resources["ChromeFont"]=FontFamily;
+        RestoreWindowPlacement();SetupWindowPlacement();Resources.MergedDictionaries.Add(Ui.Styles());ApplyWindowPalette();
+        Resources["SourceToggleGlyph"]=Ui.CenteredInkIcon("sourceBraceA",16,0.5);
+        if(savedPreferences!=null&&(shortcutSavePending||savedPreferences.ShortcutsMigrated||!File.Exists(PreferencesPath)))SavePreferences();
         // A Windows image without working imaging codecs opens without the window icon rather than not at all.
-        try{using(var stream=typeof(MainWindow).Assembly.GetManifestResourceStream("MDNote.ico")){if(stream!=null){var decoder=new IconBitmapDecoder(stream,BitmapCreateOptions.PreservePixelFormat,BitmapCacheOption.OnLoad);BitmapFrame largest=null;foreach(var frame in decoder.Frames)if(largest==null||frame.PixelWidth>largest.PixelWidth)largest=frame;Icon=largest;}}}catch(Exception){}
+        try{
+            if(windowIcon==null)using(var stream=typeof(MainWindow).Assembly.GetManifestResourceStream("MDNote.ico")){
+                if(stream!=null){
+                    var decoder=new IconBitmapDecoder(stream,BitmapCreateOptions.PreservePixelFormat,BitmapCacheOption.OnLoad);
+                    BitmapFrame largest=null;foreach(var frame in decoder.Frames)if(largest==null||frame.PixelWidth>largest.PixelWidth)largest=frame;
+                    if(largest!=null){Icon=largest;if(largest.IsFrozen)windowIcon=largest;}
+                }
+            }else Icon=windowIcon;
+        }catch(Exception){}
         Content=root;Activated+=delegate{DocumentActivation.ActiveWindow=this;UpdateUndoRedoTools();Ui.ReapplyIconTheme(dark,this);CheckExternalChanges();RestoreSourceFocus();};Closed+=delegate{CloseRibbonPopups();if(DocumentActivation.ActiveWindow==this)DocumentActivation.ActiveWindow=null;frontMatterCacheDoc=null;frontMatterCacheWatchEnd=-1;};
         IsKeyboardFocusWithinChanged+=delegate{if(!loading)UpdateUndoRedoTools();};
         var top=new DockPanel {LastChildFill=true,Margin=new Thickness(7,0,7,0)};
         var topGrid=new Grid();Ui.SlimHorizontal(top,topGrid);var topHost=new Border {Child=topGrid,MinHeight=36,BorderThickness=new Thickness(0,0,0,1)};topHost.SetResourceReference(Border.BackgroundProperty,"Ribbon");topHost.SetResourceReference(Border.BorderBrushProperty,"Line");DockPanel.SetDock(topHost,Dock.Top);root.Children.Add(topHost);
         var commands=new StackPanel {Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center};DockPanel.SetDock(commands,Dock.Left);top.Children.Add(commands);
-        quickNew=CommandIcon("new","새 문서 만들기 (Ctrl+N)",NewFile);quickOpen=CommandIcon("open","파일 열기 (Ctrl+O)",delegate{RunAfterCompositionOrNow(OpenDialog);});commands.Children.Add(quickNew);commands.Children.Add(quickOpen);
+        quickNew=CommandIcon("new","새 문서 만들기 (Ctrl+N)",NewFile);quickOpen=CommandIcon("open","파일 열기 (Ctrl+O)",delegate{RunAfterModalComposition(OpenDialog);});commands.Children.Add(quickNew);commands.Children.Add(quickOpen);
         var saveIcon=saveMain=CommandIcon("save","저장 (Ctrl+S)",delegate{SaveFromUi(false);});
-        var saveArrow=saveChevron=CommandIcon("down","다른 이름으로 저장 (Ctrl+Shift+S)",delegate{});
+        var saveArrow=saveChevron=new Button();SetupCommandButton(saveArrow,"다른 이름으로 저장 (Ctrl+Shift+S)",delegate{ApplySaveMenuTheme();saveMenu.IsOpen=true;});
         var saveSplit=saveHover=Ui.SplitButton(saveIcon,saveArrow,22);saveIcon.Width=15+4;saveSplit.Margin=new Thickness(1,0,7,0);
         var saveAs=new MenuItem {Header="다른 이름으로 저장…"};BindShortcutMenu(saveAs,"file.saveAs");saveAs.Click+=delegate{SaveFromUi(true);};saveMenu.Items.Add(saveAs);
-        ApplySaveMenuTheme();
-        saveArrow.Click+=delegate{ApplySaveMenuTheme();saveMenu.IsOpen=true;};commands.Children.Add(saveSplit);
+        saveMenu.Resources.MergedDictionaries.Add(Resources);commands.Children.Add(saveSplit);
         var divider=Ui.Divider();commands.Children.Add(divider);quickFind=CommandIcon("find","찾기 열기/닫기 (Ctrl+F)",delegate{ToggleSearch(false);});quickReplace=CommandIcon("replace","바꾸기 열기/닫기 (Ctrl+H)",delegate{ToggleSearch(true);});commands.Children.Add(quickFind);commands.Children.Add(quickReplace);var toggleDivider=Ui.Divider();commands.Children.Add(toggleDivider);
-        SetupCommandIcon(editButton,"edit","수정 시작/종료 · Ctrl+E",Toggle);commands.Children.Add(editButton);
-        Ui.ToggleChrome(editButton,false);editButton.MinWidth=78;editButton.Padding=new Thickness(6,0,10,0);editButton.Margin=new Thickness(0,0,4,0);quickDark=CommandIcon("dark","다크 모드 켜기/끄기",delegate{SetDark(!dark);});commands.Children.Add(quickDark);Ui.ToggleChrome(quickDark,true);quickDark.Margin=new Thickness(0,0,4,0);quickDark.Content=Ui.ToggleIcon("dark");
+        SetupCommandButton(editButton,"수정 시작/종료 · Ctrl+E",Toggle);commands.Children.Add(editButton);
+        Ui.ToggleChrome(editButton,false);editButton.MinWidth=78;editButton.Padding=new Thickness(6,0,10,0);editButton.Margin=new Thickness(0,0,4,0);quickDark=new Button();SetupCommandButton(quickDark,"다크 모드 켜기/끄기",delegate{SetDark(!dark);});commands.Children.Add(quickDark);Ui.ToggleChrome(quickDark,true);quickDark.Margin=new Thickness(0,0,4,0);quickDark.Content=Ui.ToggleIcon("dark");quickDark.Tag=dark?"Active":null;
         quickPin=new Button();SetupButton(quickPin,"",delegate{SetAlwaysOnTop(!Topmost);});Ui.TopSquare(quickPin);Ui.ToggleChrome(quickPin,true);quickPin.Margin=new Thickness(0);quickPin.Content=Ui.PinIcon(Ui.ToggleIconScale,out quickPinBody);quickPin.ToolTip="항상 위";System.Windows.Automation.AutomationProperties.SetName(quickPin,T("항상 위"));commands.Children.Add(quickPin);var menuDivider=Ui.Divider();commands.Children.Add(menuDivider);
-        var menu=topMenu=new Menu {Background=Brushes.Transparent,VerticalAlignment=VerticalAlignment.Center,Height=28,Padding=new Thickness(0),FontSize=13};menu.SetResourceReference(Menu.ForegroundProperty,"Ink");DockPanel.SetDock(menu,Dock.Left);var menuStyle=new Style(typeof(MenuItem),(Style)Resources[typeof(MenuItem)]);menuStyle.Setters.Add(new Setter(Control.ForegroundProperty,new System.Windows.DynamicResourceExtension("Ink")));var highlighted=new Trigger {Property=MenuItem.IsHighlightedProperty,Value=true};highlighted.Setters.Add(new Setter(Control.ForegroundProperty,new System.Windows.DynamicResourceExtension("Ink")));menuStyle.Triggers.Add(highlighted);menuStyle.Setters.Add(new Setter(HeightProperty,28.0));menuStyle.Setters.Add(new Setter(Control.PaddingProperty,new Thickness(8,0,8,0)));menuStyle.Setters.Add(new Setter(Control.VerticalContentAlignmentProperty,VerticalAlignment.Center));menuStyle.Setters.Add(new Setter(Control.FontWeightProperty,FontWeights.Normal));menu.ItemContainerStyle=menuStyle;top.Children.Add(menu);
+        var menu=topMenu=new Menu {Background=Brushes.Transparent,VerticalAlignment=VerticalAlignment.Center,Height=28,Padding=new Thickness(0),FontSize=13};menu.SetResourceReference(Menu.ForegroundProperty,"Ink");DockPanel.SetDock(menu,Dock.Left);menu.ItemContainerStyle=MenuBarStyle();top.Children.Add(menu);
         menu.PreviewMouseDown+=delegate(object sender,System.Windows.Input.MouseButtonEventArgs args){
             if(ImeTrace.Enabled)ImeTrace.Write("menu PreviewMouseDown source="+(args.OriginalSource==null?"-":args.OriginalSource.GetType().Name)+" button="+args.ChangedButton+" focus="+FocusName());
             if(args.ChangedButton==System.Windows.Input.MouseButton.Left)CommitCompositionForMenu("menu mouse");
         };
-        // WPF can complete a basic-view TSF composition while opening the menu, sending the first item click to the document.
-        menu.PreviewMouseMove+=delegate(object sender,System.Windows.Input.MouseEventArgs args){CommitCompositionForMenu("menu hover");};
-        var file=AddMenu(menu,"파일(_F)");var continueItem=continueSessionToggle=new MenuItem {Header="이전 세션 계속하기",IsCheckable=true,IsChecked=continueSession};continueItem.Click+=delegate{SetContinueSession(continueItem.IsChecked);};file.Items.Add(continueItem);var positionItem=rememberFilePositionToggle=new MenuItem {Header="파일별 마지막 위치 이어하기",IsCheckable=true,IsChecked=rememberFilePosition};positionItem.Click+=delegate{SetRememberFilePosition(positionItem.IsChecked);};file.Items.Add(positionItem);file.Items.Add(new Separator());Item(file,"새로 만들기","file.new",NewFile);Item(file,"열기…","file.open",delegate{RunAfterCompositionOrNow(OpenDialog);});Item(file,T("저장"),"file.save",delegate{SaveFromUi(false);});Item(file,"다른 이름으로 저장…","file.saveAs",delegate{SaveFromUi(true);});file.Items.Add(new Separator());Item(file,"문서 비교…","file.compare",delegate{RunAfterCompositionOrNow(delegate{ShowDocumentDiff();});});file.Items.Add(new Separator());Item(file,"인쇄…","file.print",Print);file.Items.Add(new Separator());Item(file,"끝내기","file.exit",Close);
-        var edit=AddMenu(menu,"편집(_E)");Item(edit,"수정 시작/종료","edit.toggleEdit",Toggle);edit.Items.Add(new Separator());Item(edit,"실행 취소","edit.undo",Undo);Item(edit,"다시 실행","edit.redo",Redo);edit.Items.Add(new Separator());Item(edit,"모두 선택","edit.selectAll",SelectAllFromMenu);Item(edit,"복사","edit.copy",CopyFromMenu);Item(edit,"서식 없이 복사","edit.copyPlain",CopyPlainFromMenu);Item(edit,"잘라내기","edit.cut",CutFromMenu);Item(edit,"붙여넣기","edit.paste",delegate{PasteClipboard(false);});Item(edit,"서식 없이 붙여넣기","edit.pastePlain",delegate{PasteClipboard(true);});Item(edit,"이미지 삽입…","format.image",delegate{RunAfterCompositionOrNow(InsertImage);});edit.Items.Add(new Separator());Item(edit,"찾기…","edit.find",delegate{ToggleSearch(false);});Item(edit,"바꾸기…","edit.replace",delegate{ToggleSearch(true);});edit.Items.Add(new Separator());Item(edit,"줄 번호로 이동…","edit.goToLine",delegate{RunAfterCompositionOrNow(ShowGoToLine);});AddLineMarkMenu(edit);edit.Items.Add(new Separator());Item(edit,"이전 위치로 이동","edit.navigateBack",delegate{NavigateBack();});Item(edit,"다음 위치로 이동","edit.navigateForward",delegate{NavigateForward();});AddLineCommands(edit);
+        var file=AddMenu(menu,"파일(_F)");var continueItem=continueSessionToggle=new MenuItem {Header="이전 세션 계속하기",IsCheckable=true,IsChecked=continueSession};continueItem.Click+=delegate{SetContinueSession(continueItem.IsChecked);};file.Items.Add(continueItem);var positionItem=rememberFilePositionToggle=new MenuItem {Header="파일별 마지막 위치 이어하기",IsCheckable=true,IsChecked=rememberFilePosition};positionItem.Click+=delegate{SetRememberFilePosition(positionItem.IsChecked);};file.Items.Add(positionItem);file.Items.Add(new Separator());Item(file,"새로 만들기","file.new",NewFile);Item(file,"열기…","file.open",delegate{RunAfterModalComposition(OpenDialog);});Item(file,T("저장"),"file.save",delegate{SaveFromUi(false);});Item(file,"다른 이름으로 저장…","file.saveAs",delegate{SaveFromUi(true);});file.Items.Add(new Separator());Item(file,"문서 비교…","file.compare",delegate{RunAfterModalComposition(delegate{ShowDocumentDiff();});});file.Items.Add(new Separator());Item(file,"인쇄…","file.print",Print);file.Items.Add(new Separator());Item(file,"끝내기","file.exit",Close);
+        var edit=AddMenu(menu,"편집(_E)");Item(edit,"수정 시작/종료","edit.toggleEdit",Toggle);edit.Items.Add(new Separator());Item(edit,"실행 취소","edit.undo",Undo);Item(edit,"다시 실행","edit.redo",Redo);edit.Items.Add(new Separator());Item(edit,"모두 선택","edit.selectAll",SelectAllFromMenu);Item(edit,"복사","edit.copy",CopyFromMenu);Item(edit,"서식 없이 복사","edit.copyPlain",CopyPlainFromMenu);Item(edit,"잘라내기","edit.cut",CutFromMenu);Item(edit,"붙여넣기","edit.paste",delegate{PasteClipboard(false);});Item(edit,"서식 없이 붙여넣기","edit.pastePlain",delegate{PasteClipboard(true);});Item(edit,"이미지 삽입…","format.image",InsertImage);edit.Items.Add(new Separator());Item(edit,"찾기…","edit.find",delegate{ToggleSearch(false);});Item(edit,"바꾸기…","edit.replace",delegate{ToggleSearch(true);});edit.Items.Add(new Separator());Item(edit,"줄 번호로 이동…","edit.goToLine",delegate{RunAfterModalComposition(ShowGoToLine);});AddLineMarkMenu(edit);edit.Items.Add(new Separator());Item(edit,"이전 위치로 이동","edit.navigateBack",delegate{NavigateBack();});Item(edit,"다음 위치로 이동","edit.navigateForward",delegate{NavigateForward();});AddLineCommands(edit);
         var view=AddMenu(menu,"보기(_V)");
         var wrap=wrapToggle=new MenuItem {Header="자동 줄바꿈",IsCheckable=true,IsChecked=true};wrap.Click+=delegate{SetWrap(wrap.IsChecked);};view.Items.Add(wrap);
         BuildHeadingMarksMenu(view);
@@ -86,18 +110,18 @@ public partial class MainWindow : Window {
         var headingFoldMenu=new MenuItem {Header="제목 접기"};Item(headingFoldMenu,"현재 제목 접기/펼치기","view.toggleHeadingFold",ToggleCurrentHeadingFold);Item(headingFoldMenu,"모든 제목 접기","view.foldAllHeadings",FoldAllDocumentHeadings);Item(headingFoldMenu,"모든 제목 펼치기","view.unfoldAllHeadings",UnfoldAllDocumentHeadings);view.Items.Add(headingFoldMenu);
         view.Items.Add(new Separator());
         Item(view,"글자 확대","view.zoomIn",delegate{Zoom(2);});Item(view,"글자 축소","view.zoomOut",delegate{Zoom(-2);});Item(view,"기본 글자 크기","view.zoomReset",delegate{SetBaseFont(family,16);});BuildLineMenu(view);view.Items.Add(new Separator());
-        Item(view,"글꼴 및 크기…","view.chooseFont",delegate{RunAfterCompositionOrNow(ChooseFont);});Item(view,"기본 글자색…","view.chooseDefaultColor",delegate{RunAfterCompositionOrNow(ChooseColor);});Item(view,"기본 글자색 초기화","view.resetDefaultColor",delegate{customColor=null;RenderPreservingView();});view.Items.Add(new Separator());
+        Item(view,"글꼴 및 크기…","view.chooseFont",delegate{RunAfterModalComposition(ChooseFont);});Item(view,"기본 글자색…","view.chooseDefaultColor",delegate{RunAfterModalComposition(ChooseColor);});Item(view,"기본 글자색 초기화","view.resetDefaultColor",delegate{customColor=null;RenderPreservingView();});view.Items.Add(new Separator());
         BuildLiveViewItem(view);darkToggle=new MenuItem {Header="다크 모드",IsCheckable=true,IsChecked=dark};darkToggle.Click+=delegate{SetDark(darkToggle.IsChecked);};view.Items.Add(darkToggle);BuildFocusMenu(view);BuildReadingImmersionItem(view);view.Items.Add(new Separator());
         gpuToggle=new MenuItem {Header="GPU 가속 사용",IsCheckable=true,IsChecked=gpuAcceleration,ToolTip="끄면 메모리를 덜 씁니다. 화면이 끊기면 켜세요."};gpuToggle.Click+=delegate{SetGpuAcceleration(gpuToggle.IsChecked);};view.Items.Add(gpuToggle);
         SetAlwaysOnTop(Topmost);
-        var help=AddMenu(menu,"도움말(_H)");Item(help,"MD파일 작성방법","",OpenUsage);Item(help,"MDNote 사용법","",OpenAppUsage);help.Items.Add(new Separator());Item(help,"업데이트 확인","",CheckForUpdates);autoUpdateToggle=new MenuItem {Header="업데이트 자동 확인",IsCheckable=true,IsChecked=autoUpdateCheck};autoUpdateToggle.Click+=delegate{SetAutoUpdateCheck(autoUpdateToggle.IsChecked);};help.Items.Add(autoUpdateToggle);help.Items.Add(new Separator());Item(help,"MDNote 정보","",ShowAbout);
+        var help=AddMenu(menu,"도움말(_H)");Item(help,"MD파일 작성방법","",OpenUsage);Item(help,"MDNote 사용법","",OpenAppUsage);help.Items.Add(new Separator());Item(help,"업데이트 확인","",CheckForUpdates);autoUpdateToggle=new MenuItem {Header="업데이트 자동 확인",IsCheckable=true,IsChecked=autoUpdateCheck};autoUpdateToggle.Click+=delegate{SetAutoUpdateCheck(autoUpdateToggle.IsChecked);};help.Items.Add(autoUpdateToggle);help.Items.Add(new Separator());if(ViewPreferences.IsInstalledBuild()){Item(help,"기본 프로그램으로 설정…","",OpenDefaultAppsSettings);help.Items.Add(new Separator());}Item(help,"MDNote 정보","",ShowAbout);
         var searchCommands=new StackPanel {Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center,HorizontalAlignment=HorizontalAlignment.Left};top.Children.Add(searchCommands);
         Ui.BalanceDivider(divider,saveArrow,quickFind,top);Ui.BalanceDivider(toggleDivider,quickReplace,editButton,top);Ui.BalanceDivider(menuDivider,quickPin,(FrameworkElement)menu.Items[0],top);Ui.NormalizeBarIcons(commands);BuildRibbon();BuildTabs(view);BuildRecent(file);BuildOpenEncodingMenu(file);BuildOutline(top);
         var statusRow=new DockPanel {LastChildFill=true};textBadge=new Border {Child=new TextBlock {Text="TXT",FontSize=10.5,FontWeight=FontWeights.Bold,VerticalAlignment=VerticalAlignment.Center},Padding=new Thickness(6,0,6,0),CornerRadius=new CornerRadius(3),Margin=new Thickness(0,0,10,0),Visibility=Visibility.Collapsed,VerticalAlignment=VerticalAlignment.Center};textBadge.SetResourceReference(Border.BackgroundProperty,"Accent");((TextBlock)textBadge.Child).SetResourceReference(TextBlock.ForegroundProperty,"Paper");DockPanel.SetDock(textBadge,Dock.Left);statusRow.Children.Add(textBadge);statusRow.Children.Add(status);var bar=statusBar=new Border {Child=statusRow,Padding=new Thickness(14,4,Ui.RightEdge,4),BorderThickness=new Thickness(0,1,0,0)};bar.SetResourceReference(Border.BorderBrushProperty,"Line");DockPanel.SetDock(bar,Dock.Bottom);root.Children.Add(bar);
         BuildSearchBar();BuildTableTools();
         area.SetResourceReference(Grid.BackgroundProperty,"Canvas");root.Children.Add(new AdornerDecorator {Child=area,UseLayoutRounding=true,SnapsToDevicePixels=true});
-        SetupSurfaces();surfacesReady=true;SetupInteractionLayout();SetupRecovery(file);SetupAutoUpdateCheck();
-        ExecutedRoutedEventHandler previewExecuted=EditorPreviewExecuted;CanExecuteRoutedEventHandler previewCanExecute=delegate(object sender,CanExecuteRoutedEventArgs args){if(source!=null&&source.IsKeyboardFocusWithin&&(args.Command==ApplicationCommands.Undo||args.Command==ApplicationCommands.Redo)){args.CanExecute=editing&&(args.Command==ApplicationCommands.Undo?History.CanUndo:History.CanRedo);args.Handled=true;}};CommandManager.AddPreviewExecutedHandler(this,previewExecuted);CommandManager.AddPreviewCanExecuteHandler(this,previewCanExecute);Closed+=delegate{CommandManager.RemovePreviewExecutedHandler(this,previewExecuted);CommandManager.RemovePreviewCanExecuteHandler(this,previewCanExecute);};PreviewMouseDown+=PreviewCommitComposition;PreviewKeyDown+=Keys;PreviewKeyDown+=MenuKeyCommitComposition;PreviewMouseWheel+=delegate(object s,MouseWheelEventArgs e){if((Keyboard.Modifiers&ModifierKeys.Control)!=0){Zoom(e.Delta>0?1:-1);e.Handled=true;}};
+        SetupSurfaces(false);surfacesReady=true;SetupInteractionLayout();SetupRecovery(file);SetupAutoUpdateCheck();
+        ExecutedRoutedEventHandler previewExecuted=EditorPreviewExecuted;CanExecuteRoutedEventHandler previewCanExecute=delegate(object sender,CanExecuteRoutedEventArgs args){if(source!=null&&source.IsKeyboardFocusWithin&&(args.Command==ApplicationCommands.Undo||args.Command==ApplicationCommands.Redo)){args.CanExecute=editing&&(args.Command==ApplicationCommands.Undo?History.CanUndo||MustQueueEditorAction():History.CanRedo);args.Handled=true;}};CommandManager.AddPreviewExecutedHandler(this,previewExecuted);CommandManager.AddPreviewCanExecuteHandler(this,previewCanExecute);Closed+=delegate{CommandManager.RemovePreviewExecutedHandler(this,previewExecuted);CommandManager.RemovePreviewCanExecuteHandler(this,previewCanExecute);};PreviewMouseDown+=PreviewCommitComposition;PreviewKeyDown+=Keys;PreviewKeyDown+=MenuKeyCommitComposition;PreviewMouseWheel+=delegate(object s,MouseWheelEventArgs e){if((Keyboard.Modifiers&ModifierKeys.Control)!=0){Zoom(e.Delta>0?1:-1);e.Handled=true;}};
         SetupCompositionDeactivation();StateChanged+=delegate{if(WindowState!=WindowState.Minimized){if(!readingImmersion&&!changingImmersionBounds)lastRestorableState=WindowState;}else CommitCompositionBeforeDeactivation();};Deactivated+=delegate{CommitCompositionBeforeDeactivation();CloseRibbonPopups();};SizeChanged+=delegate{CloseRibbonPopups();ApplyPageInsets();ApplyOutlinePanelWidth();};LocationChanged+=delegate{CloseRibbonPopups();};ribbonHost.IsVisibleChanged+=delegate(object ribbonSender,System.Windows.DependencyPropertyChangedEventArgs ribbonArgs){if(!(bool)ribbonArgs.NewValue)CloseRibbonPopups();};Closing+=OnWindowClosing;Closing+=OnFilePositionClosing;SetupSaveDialogActivation();SetupMinimizedClosePriority();AllowDrop=true;
         PreviewDragOver+=delegate(object s,DragEventArgs e){bool fileDrop;try{fileDrop=e.Data.GetDataPresent(DataFormats.FileDrop);}catch(Exception){fileDrop=false;}if(fileDrop){e.Effects=DragDropEffects.Copy;e.Handled=true;}};
         Drop+=delegate(object s,DragEventArgs e){
@@ -109,7 +133,9 @@ public partial class MainWindow : Window {
             if(MarkdownCommands.AllImageFiles(files))return;
             Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background,new Action(delegate{foreach(string dropped in files){if(MarkdownCommands.IsImageFile(dropped))continue;LoadFile(dropped);}if(source!=null)source.NoteInactiveImeFocus();}));
         };
-        SetupSourceOutline();Theme();SetMode(true);SetupShortcutMenu();BuildTextModeMenu(edit);BuildTextQuickButton();BuildStatusControls();BuildLanguages(menu,help);SetupShortcutPresentation();Ui.ToolbarText(topHost);if(ImeTrace.Enabled){AttachImeMenuTrace(menu,"menu");PreviewTextInput+=delegate(object traceSender,System.Windows.Input.TextCompositionEventArgs traceArgs){ImeTrace.Write("window TextInput text="+SourceEditor.TraceText(traceArgs.Text)+" handled="+traceArgs.Handled+" focus="+FocusName());};}
+        SetupSourceOutline();PrepareSource(false,fontSize);editButton.Tag="Active";LayoutMode();HookSourceInputEvents();LiveUpdateTools();
+        activeDocument.NavHistory.BindDocument(source.Document);SyncNavigationCaret();FocusActiveSource();
+        SetupShortcutMenu();BuildTextModeMenu(edit);BuildLanguages(menu,help);BuildTextQuickButton();BuildStatusControls();ApplyLanguage();SetupShortcutPresentation();if(ImeTrace.Enabled){AttachImeMenuTrace(menu,"menu");PreviewTextInput+=delegate(object traceSender,System.Windows.Input.TextCompositionEventArgs traceArgs){ImeTrace.Write("window TextInput text="+SourceEditor.TraceText(traceArgs.Text)+" handled="+traceArgs.Handled+" focus="+FocusName());};}
         // WPF routes late IME TextInput to the focused menu item instead of the composing TextArea.
         PreviewTextInput+=delegate(object lateSender,System.Windows.Input.TextCompositionEventArgs lateArgs){if(!lateArgs.Handled&&source!=null&&source.Visibility==Visibility.Visible&&!SourceEditor.IsInOtherTextInput(lateArgs.OriginalSource as DependencyObject,source.TextArea)&&source.AcceptLateImeCommit(lateArgs.Text))lateArgs.Handled=true;};
     }
@@ -121,20 +147,56 @@ public partial class MainWindow : Window {
         var visualOrigin=origin is Visual||origin is System.Windows.Media.Media3D.Visual3D;
         if(!copyingForCut&&(cmd==ApplicationCommands.SelectAll||cmd==ApplicationCommands.Cut||cmd==ApplicationCommands.Copy)&&
            (Object.ReferenceEquals(sender,source.TextArea)||Object.ReferenceEquals(origin,source.TextArea)||(visualOrigin&&source.TextArea.IsAncestorOf(origin)))&&
-           EditorOwnsComposition()){
+           MustQueueEditorAction()){
             e.Handled=true;
             RunAfterEditorComposition("clipboard command",delegate{if(source!=null&&!EditorOwnsComposition())((RoutedCommand)cmd).Execute(null,source.TextArea);});
             return;
         }
         if(source.IsKeyboardFocusWithin&&(cmd==ApplicationCommands.Undo||cmd==ApplicationCommands.Redo)){
-            RestoreEditorHistory(cmd==ApplicationCommands.Redo);e.Handled=true;
+            e.Handled=true;
+            if(cmd==ApplicationCommands.Redo)Redo();else Undo();
         }else if((Object.ReferenceEquals(e.Source,source.TextArea)||source.IsKeyboardFocusWithin)&&(cmd==EditingCommands.MoveDownByPage||cmd==EditingCommands.MoveUpByPage))QueueCaretRowVisible();
     }
-    void SetupSurfaces(){
+    void HookSourceInputEvents(){
+        source.TextArea.PreviewKeyDown+=SourceStructuralKeys;source.TextArea.PreviewKeyDown+=SourceFixedShortcutKeys;
+        source.TextArea.TextEntering+=SourceTextEntering;HookSourceNewlineEntering(source.TextArea);
+    }
+    void SetupSurfaces(bool hookInput=true){
         /* WPF Auto hinting can switch to Animated during motion and change glyph weight. */TextOptions.SetTextFormattingMode(source,TextFormattingMode.Display);TextOptions.SetTextRenderingMode(source,TextRenderingMode.ClearType);TextOptions.SetTextHintingMode(source,TextHintingMode.Fixed);RenderOptions.SetClearTypeHint(source,ClearTypeHint.Enabled);area.UseLayoutRounding=true;area.SnapsToDevicePixels=true;
-        source.AcceptsReturn=true;source.AcceptsTab=true;source.FontFamily=new FontFamily("Consolas, Malgun Gothic");source.FontSize=15;source.BorderThickness=new Thickness(0,EditorScrollInset,0,EditorScrollInset);source.Padding=new Thickness(8,0,16,0);source.Loaded+=delegate(object sender,RoutedEventArgs args){ApplySourceInset((SourceEditor)sender);};source.TextArea.PreviewKeyDown+=SourceStructuralKeys;source.TextArea.PreviewKeyDown+=SourceFixedShortcutKeys;HookBodyMenu(source.TextArea);HookSourceCut(source.TextArea);DataObject.AddCopyingHandler(source.TextArea,SourceCopyToClipboard);DataObject.AddSettingDataHandler(source.TextArea,SourceSettingData);source.TextArea.PreviewDrop+=SourcePreviewDrop;source.TextArea.TextEntering+=SourceTextEntering;source.TextArea.TextEntering+=SourceNewlineEntering;source.AddHandler(ScrollViewer.ScrollChangedEvent,new ScrollChangedEventHandler(delegate(object sender,ScrollChangedEventArgs args){var editor=(SourceEditor)sender;if(!SourceInsetGeometryReady(editor)){insetRecheckSpent=false;QueueSourceInsetRecheck(editor);return;}if(args.VerticalChange!=0&&Math.Abs(args.VerticalChange+args.ViewportHeightChange)<=0.5&&Math.Abs(args.ViewportHeightChange)<=24.5){QueueSourceInsetRecheck(editor);return;}insetRecheckSpent=false;ApplySourceInset(editor);FollowDocumentEnd(editor,args);}));source.VerticalScrollBarVisibility=ScrollBarVisibility.Auto;
-        area.Children.Add(source);source.IsVisibleChanged+=delegate(object shownSender,System.Windows.DependencyPropertyChangedEventArgs shownArgs){if(shownArgs.NewValue is bool&&(bool)shownArgs.NewValue&&Object.ReferenceEquals(shownSender,source))SurfaceShown();};source.PreviewMouseWheel+=FastScroll;
-        var sourceSurface=source;source.TextArea.Caret.PositionChanged+=delegate{if(!loading&&Object.ReferenceEquals(sourceSurface,source)){caretClearanceTries=0;QueueCaretClearance();}};source.ContentDelta+=delegate(object sender,ICSharpCode.AvalonEdit.Document.DocumentChangeEventArgs change){if(Object.ReferenceEquals(sourceSurface,source)&&frontMatterCacheWatchEnd>=0&&change.Offset<=frontMatterCacheWatchEnd)frontMatterCacheWatchEnd=-1;if(LineStructureChanged(change,sourceSurface.Document.TextLength))QueueCaretRowVisible();if(!loading&&CodeMode&&Object.ReferenceEquals(sourceSurface,source)){History.RecordDelta(change.Offset,change.RemovedText.Text,change.InsertedText.Text);sourceSnapshotDirty=true;if(!sourceOutlineDirty&&!PlainText)sourceOutlineDirty=OutlineMayChange(source.Document,change);}};source.TextChanged+=delegate{if(!loading&&CodeMode&&Object.ReferenceEquals(sourceSurface,source)){UpdateTitle();if(sourceOutlineDirty)RefreshOutlineAfterEdit(true);}};source.SelectionChanged+=delegate{if(!loading){RefreshSearch();RefreshCaretStatusSoon();if(LiveFormat)UpdateTools();}};EventHandler sourceLayout=delegate{if(Object.ReferenceEquals(sourceSurface,source)){if(!Object.ReferenceEquals(insetSurface,source)||!Object.ReferenceEquals(insetDocument,source.Document)){insetSurface=source;insetDocument=source.Document;insetBucket=-1;insetRecheckPending=false;insetRecheckSpent=false;}textGutter.InvalidateIfChanged();double dpiKey=VisualTreeHelper.GetDpi(this).PixelsPerDip;int bucket=(source.Document.LineCount>99999?2:0)+(textGutter.Visibility==Visibility.Visible?1:0);if(bucket!=insetBucket||dpiKey!=insetDpi){insetBucket=bucket;insetDpi=dpiKey;ApplyPageInsets();}}};source.LayoutUpdated+=sourceLayout;if(activeDocument!=null)activeDocument.SourceLayout=sourceLayout;source.DocumentChanged+=delegate{if(Object.ReferenceEquals(sourceSurface,source)){pendingViewSettings=null;frontMatterCacheWatchEnd=-1;if(!Object.ReferenceEquals(insetDocument,source.Document)){insetDocument=source.Document;insetBucket=-1;}}};
+        source.AcceptsReturn=true;source.AcceptsTab=true;source.CaretBrush=Foreground;source.Background=Background;source.BorderThickness=new Thickness(0,EditorScrollInset,0,EditorScrollInset);source.Padding=new Thickness(8,0,16,0);source.Loaded+=delegate(object sender,RoutedEventArgs args){ApplySourceInset((SourceEditor)sender);};HookBodyMenu(source.TextArea);HookSourceCut(source.TextArea);DataObject.AddCopyingHandler(source.TextArea,SourceCopyToClipboard);DataObject.AddSettingDataHandler(source.TextArea,SourceSettingData);source.TextArea.PreviewDrop+=SourcePreviewDrop;if(hookInput)HookSourceInputEvents();source.AddHandler(ScrollViewer.ScrollChangedEvent,new ScrollChangedEventHandler(delegate(object sender,ScrollChangedEventArgs args){var editor=(SourceEditor)sender;if(!SourceInsetGeometryReady(editor)){insetRecheckSpent=false;QueueSourceInsetRecheck(editor);return;}if(args.VerticalChange!=0&&Math.Abs(args.VerticalChange+args.ViewportHeightChange)<=0.5&&Math.Abs(args.ViewportHeightChange)<=24.5){QueueSourceInsetRecheck(editor);return;}insetRecheckSpent=false;ApplySourceInset(editor);FollowDocumentEnd(editor,args);}));source.VerticalScrollBarVisibility=ScrollBarVisibility.Auto;
+        area.Children.Insert(0,source);source.IsVisibleChanged+=delegate(object shownSender,System.Windows.DependencyPropertyChangedEventArgs shownArgs){if(shownArgs.NewValue is bool&&(bool)shownArgs.NewValue&&Object.ReferenceEquals(shownSender,source))SurfaceShown();};source.PreviewMouseWheel+=FastScroll;
+        var sourceSurface=source;source.TextArea.Caret.PositionChanged+=delegate{if(!loading&&Object.ReferenceEquals(sourceSurface,source)){caretClearanceTries=0;QueueCaretClearance();}};
+        source.ContentDelta+=delegate(object sender,ICSharpCode.AvalonEdit.Document.DocumentChangeEventArgs change){
+            if(!Object.ReferenceEquals(sourceSurface,source))return;
+            if(frontMatterCacheWatchEnd>=0&&change.Offset<=frontMatterCacheWatchEnd)frontMatterCacheWatchEnd=-1;
+            if(LineStructureChanged(change,sourceSurface.Document.TextLength))QueueCaretRowVisible();
+            if(!loading&&CodeMode){History.RecordDelta(change.Offset,change.RemovedText.Text,change.InsertedText.Text);sourceSnapshotDirty=true;if(!sourceOutlineDirty&&!PlainText)sourceOutlineDirty=OutlineMayChange(source.Document,change);}
+        };
+        source.TextChanged+=delegate{if(!loading&&CodeMode&&Object.ReferenceEquals(sourceSurface,source)){UpdateTitle();if(sourceOutlineDirty)RefreshOutlineAfterEdit(true);}};
+        source.SelectionChanged+=delegate{if(!loading&&Object.ReferenceEquals(sourceSurface,source)){RefreshSearch();RefreshCaretStatusSoon();if(LiveFormat)UpdateTools();}};
+        EventHandler sourceLayout=delegate{
+            if(!Object.ReferenceEquals(sourceSurface,source))return;
+            if(openingLayoutVersion!=null&&source.TextArea.TextView.VisualLinesValid)openingLayoutVersion=null;
+            if(!Object.ReferenceEquals(insetSurface,source)||!Object.ReferenceEquals(insetDocument,source.Document)){insetSurface=source;insetDocument=source.Document;insetBucket=-1;insetRecheckPending=false;insetRecheckSpent=false;}
+            bool showGutter=textGutter.Visibility==Visibility.Visible;
+            if(showGutter)textGutter.InvalidateIfChanged();
+            double dpiKey=VisualTreeHelper.GetDpi(this).PixelsPerDip;int bucket=(source.Document.LineCount>99999?2:0)+(showGutter?1:0);
+            if(bucket!=insetBucket||dpiKey!=insetDpi){insetBucket=bucket;insetDpi=dpiKey;ApplyPageInsets();}
+        };
+        source.LayoutUpdated+=sourceLayout;if(activeDocument!=null)activeDocument.SourceLayout=sourceLayout;
+        var tracked=sourceSurface.Document;
+        EventHandler beforeLoad=delegate{
+            if(!applyingLoadedFile||!loading||!bufferTextElided||!Object.ReferenceEquals(sourceSurface,source))return;
+            if(LivePreviewAttached)DetachLivePreview(false);
+            if(textGutter!=null)textGutter.ReleaseColumns(tracked);
+        };
+        if(tracked!=null)tracked.UpdateStarted+=beforeLoad;
+        source.DocumentChanged+=delegate{
+            if(tracked!=null)tracked.UpdateStarted-=beforeLoad;
+            tracked=sourceSurface.Document;
+            if(tracked!=null)tracked.UpdateStarted+=beforeLoad;
+            if(Object.ReferenceEquals(sourceSurface,source)){pendingViewSettings=null;frontMatterCacheWatchEnd=-1;if(!Object.ReferenceEquals(insetDocument,source.Document)){insetDocument=source.Document;insetBucket=-1;}}
+        };
         source.TextArea.Caret.PositionChanged+=delegate{if(!loading&&Object.ReferenceEquals(sourceSurface,source))QueueSourceBlockWarmup();};
         source.TextArea.Caret.PositionChanged+=delegate{if(Object.ReferenceEquals(sourceSurface,source))NoteManualCaretMoved();};
         DataObject.AddPastingHandler(source,delegate(object sender,DataObjectPastingEventArgs e){bool present=false;ClipboardRetry.Try(delegate{present=e.SourceDataObject.GetDataPresent(DataFormats.UnicodeText);});if(present)e.FormatToApply=DataFormats.UnicodeText;else e.CancelCommand();});
@@ -192,15 +254,17 @@ public partial class MainWindow : Window {
         SetupButton(markButton,"H",delegate{ToggleFormat("highlight");});markButton.Content=Ui.GridIcon("highlight");markButton.ToolTip=T("형광펜");textGroup.Children.Add(markButton);
         SetupButton(codeButton,"〈 〉",delegate{ToggleFormat("code");});codeButton.Content=Ui.InlineCodeIcon();codeButton.ToolTip=T("인라인 코드");textGroup.Children.Add(codeButton);
         BuildColorControl(textGroup);
+        sizes.FontFamily=Ui.LabelFamily;
         InputMethod.SetIsInputMethodEnabled(sizes,false);sizes.Items.Add("크기");foreach(int n in new int[]{12,14,16,18,20,24,28,32,40,48})sizes.Items.Add(n+" px");sizes.SelectedIndex=0;sizeText=sizes.Text;sizes.PreviewKeyDown+=FontSizeKeyDown;sizes.AddHandler(UIElement.PreviewMouseUpEvent,new MouseButtonEventHandler(FontSizeItemMouseUp),true);sizes.IsKeyboardFocusWithinChanged+=delegate{if(!sizes.IsKeyboardFocusWithin&&!sizes.IsDropDownOpen)CommitFontSize(false);};System.ComponentModel.DependencyPropertyDescriptor.FromProperty(ComboBox.IsDropDownOpenProperty,typeof(ComboBox)).AddValueChanged(sizes,FontSizeDropStateChanged);Closed+=delegate{System.ComponentModel.DependencyPropertyDescriptor.FromProperty(ComboBox.IsDropDownOpenProperty,typeof(ComboBox)).RemoveValueChanged(sizes,FontSizeDropStateChanged);};sizes.DropDownClosed+=delegate{RefreshSizeBox();};sizes.GotKeyboardFocus+=delegate(object sender,KeyboardFocusChangedEventArgs args){var box=args.OriginalSource as TextBox;if(box!=null)Dispatcher.BeginInvoke(new Action(delegate{box.SelectAll();}));};sizes.ToolTip="선택한 글자 크기 설정";styleGroup.Children.Add(sizes);
         sizes.Loaded+=delegate{RefreshSizeBox();};sizes.IsEnabledChanged+=delegate{RefreshSizeBox();};sizes.AddHandler(TextBox.TextChangedEvent,new TextChangedEventHandler(delegate{FitSizeCaption();}),true);sizes.SizeChanged+=delegate{FitSizeCaption();};
         foreach(UIElement child in styleGroup.Children)formatControls.Add(child);foreach(UIElement child in textGroup.Children)formatControls.Add(child);
-        SetupButton(linkButton,"링크",delegate{RunAfterCompositionOrNow(InsertLink);});linkButton.Content=Ui.GridIcon("link");linkButton.ToolTip="링크(URL) 삽입";System.Windows.Automation.AutomationProperties.SetName(linkButton,T("링크(URL) 삽입"));insertGroup.Children.Add(linkButton);insertGroup.Children.Add(new Border {Width=3});foreach(var compact in new Button[]{quoteButton,linkButton,codeButton}){compact.Padding=new Thickness(5,1,5,1);compact.Margin=new Thickness(1,0,1,0);}linkButton.Width=Ui.SquareSize;codeButton.Width=Ui.SquareSize;linkButton.Padding=new Thickness(4,0,4,0);codeButton.Padding=new Thickness(4,0,4,0);BuildImageControl(insertGroup);BuildTableControl(insertGroup);foreach(UIElement child in insertGroup.Children)formatControls.Add(child);
+        SetupButton(linkButton,"링크",InsertLink);linkButton.Content=Ui.GridIcon("link");linkButton.ToolTip="링크(URL) 삽입";System.Windows.Automation.AutomationProperties.SetName(linkButton,T("링크(URL) 삽입"));insertGroup.Children.Add(linkButton);insertGroup.Children.Add(new Border {Width=3});foreach(var compact in new Button[]{quoteButton,linkButton,codeButton}){compact.Padding=new Thickness(5,1,5,1);compact.Margin=new Thickness(1,0,1,0);}linkButton.Width=Ui.SquareSize;codeButton.Width=Ui.SquareSize;linkButton.Padding=new Thickness(4,0,4,0);codeButton.Padding=new Thickness(4,0,4,0);BuildImageControl(insertGroup);BuildTableControl(insertGroup);foreach(UIElement child in insertGroup.Children)formatControls.Add(child);
         preview.Style=(Style)Resources["FormatViewToggle"];preview.Margin=new Thickness(0);preview.Checked+=delegate{SwitchSurface();};preview.Unchecked+=delegate{SwitchSurface();};preview.ToolTip=SourceToggleTip();CompactRibbon(formatBar);Ui.NormalizeBarIcons(formatBar);formatBar.Margin=new Thickness(7,0,7,0);preview.MinHeight=22;preview.Height=22;preview.FontSize=Ui.LabelSize;sizes.FontSize=Ui.LabelSize;sizes.MinHeight=28;sizes.Height=28;sizes.Width=60;sizes.Margin=new Thickness(-4,0,1,0);sizes.BorderBrush=Brushes.Transparent;sizes.Background=Brushes.Transparent;
     }
     readonly List<UIElement> formatControls=new List<UIElement>();
     void SetupButton(Button b,string name,Action action){b.Content=name;b.ToolTip=name;b.MinHeight=26;b.Focusable=false;b.Click+=delegate{action();};}
-    void SetupCommandIcon(Button button,string icon,string description,Action action){SetupButton(button,"",action);button.Content=Ui.Icon(icon);Ui.TopSquare(button);button.ToolTip=description;System.Windows.Automation.AutomationProperties.SetName(button,T(description));}
+    void SetupCommandButton(Button button,string description,Action action){SetupButton(button,"",action);Ui.TopSquare(button);button.ToolTip=description;System.Windows.Automation.AutomationProperties.SetName(button,T(description));}
+    void SetupCommandIcon(Button button,string icon,string description,Action action){SetupCommandButton(button,description,action);button.Content=Ui.Icon(icon);}
     Button CommandIcon(string icon,string description,Action action){var button=new Button();SetupCommandIcon(button,icon,description,action);return button;}
     Button ActionButton(Panel panel,string name,Action action){var b=new Button();SetupButton(b,name,action);panel.Children.Add(b);return b;}
     MenuItem AddMenu(Menu menu,string name){var m=new MenuItem {Header=name,Padding=new Thickness(5,0,5,0)};menu.Items.Add(m);return m;}
@@ -229,20 +293,57 @@ public partial class MainWindow : Window {
         if(value&&diffWindow!=null)diffWindow.SetAlwaysOnTop(true);
     }
     void SetDark(bool value){if(DeferViewSettings){QueueViewSettings(delegate(PendingViewSettings pending){pending.Dark=value;});return;}SetDarkNow(value);}
-    void SetDarkNow(bool value){FinishComposition();if(dark==value)return;var bookmark=CaptureView();BeginViewTransition();dark=value;loading=true;try{Theme();ClearTransitionMask();}finally{loading=false;}LayoutMode();UpdateTools();RefreshOutline();SavePreferences();RestoreView(bookmark);}
+    void SetDarkNow(bool value){
+        FinishComposition();if(dark==value)return;
+        var bookmark=CaptureView();ViewHold.End(source);viewTransition=true;viewTransitionVersion++;ClearTransitionMask();
+        dark=value;loading=true;try{Theme();}finally{loading=false;}
+        LayoutMode();LiveUpdateTools();RefreshOutline();SavePreferences();RestoreView(bookmark);
+    }
     static readonly string[] ThemeKeys={"Ink","Muted","Paper","Ribbon","Canvas","Line","Hover","Accent","AccentSoft"};
     static readonly string[] LightTheme={"#263242","#3E4A5C","#FFFFFF","#ECEEF1","#FFFFFF","#C7CED9","#DADCE0","#2563EB","#E8F0FF"};
     static readonly string[] DarkTheme={"#E8E8E8","#C6C6C6","#272727","#383838","#272727","#515151","#474747","#90BFFF","#344454"};
     internal static Brush ThemeToken(string key,bool darkMode){for(int i=0;i<ThemeKeys.Length;i++)if(ThemeKeys[i]==key)return Ui.Brush((darkMode?DarkTheme:LightTheme)[i]);return null;}
     void ApplySaveMenuTheme(){if(saveMenu==null)return;ApplyMenuSkin(saveMenu);if(!dark){saveMenu.SetResourceReference(Control.BackgroundProperty,"Paper");saveMenu.SetResourceReference(Control.ForegroundProperty,"Ink");}}
     void Theme(){
-        Resources["OutlineCurrent"]=Ui.OutlineCurrentBrush(dark);
-        Ui.ApplyDiffBrushes(Resources,dark);
-        if(darkToggle!=null)darkToggle.IsChecked=dark;if(quickDark!=null)quickDark.Tag=dark?"Active":null;
-        for(int i=0;i<ThemeKeys.Length;i++)Resources[ThemeKeys[i]]=Ui.Brush((dark?DarkTheme:LightTheme)[i]);
-        Resources["PrimaryHover"]=Ui.Brush(dark?"#619ADE":"#1D4ED8");Resources["PrimaryPressed"]=Ui.Brush(dark?"#427FC5":"#1E40AF");Resources["PrimaryInk"]=Ui.Brush(dark?"#0F172A":"#FFFFFF");Resources["Danger"]=Ui.Brush(dark?"#FF6454":"#CC1111");Resources["CloseHover"]=Ui.Brush("#C42B1C");
-        Resources["CommandStroke"]=1.25;Resources["OpenIconFill"]=dark?Brushes.Transparent:Ui.Brush("#FFF4D4");Resources["MoonIconFill"]=dark?Ui.Brush("#E8E8E8"):Brushes.Transparent;Ui.SetIconTheme(dark,this);Resources["ActiveFill"]=Ui.Brush(dark?"#555555":"#CACCD0");Resources["ActiveHover"]=Resources["ActiveFill"];Resources["Pressed"]=Resources["ActiveFill"];Resources["SearchInk"]=Resources["Ink"];Resources["SearchMuted"]=Ui.Brush(dark?"#8F8F8F":"#6B7686");Resources["ActiveInk"]=Resources["Ink"];Resources["ButtonLine"]=Ui.Brush(dark?"#717171":"#A2ACBA");Resources["SearchLine"]=Resources["ButtonLine"];Resources["ScrollThumb"]=Ui.Brush(dark?"#7A8290":"#8F99A6");Resources["ScrollThumbHover"]=Resources["SearchMuted"];Resources["TableAddMark"]=Ui.Brush(dark?"#6CCB8F":"#1E8E3E");Resources["TableRemoveMark"]=Resources["Danger"];Resources["CheckLine"]=Resources["SearchMuted"];Resources["CheckOn"]=Ui.Brush(dark?"#4C8DFF":"#2563EB");Resources["CheckMark"]=Brushes.White;Resources[SystemColors.MenuBrushKey]=Resources["Paper"];Resources[SystemColors.MenuTextBrushKey]=Resources["Ink"];Background=(Brush)Resources["Paper"];root.Background=Background;Foreground=(Brush)Resources["Ink"];source.CaretBrush=Foreground;source.Background=Background;source.Foreground=customColor.HasValue?FrozenBrush(customColor.Value):Foreground;status.Foreground=Foreground;ApplyTitleTheme();UpdateHeadingCaption();UpdateListCaption();ApplySaveMenuTheme();
+        ApplyWindowPalette();ApplySourcePalette();
+        darkToggle.IsChecked=dark;quickDark.Tag=dark?"Active":null;
+        ApplyTitleTheme();RefreshMenuBarSkin();if(saveMenu.IsOpen)ApplySaveMenuTheme();
         RefreshSupplementalChrome(true);
+    }
+    [ThreadStatic] static ResourceDictionary lightPalette,darkPalette;
+    ResourceDictionary windowPalette;
+    static ResourceDictionary WindowPalette(bool dark){
+        var palette=dark?darkPalette:lightPalette;
+        if(palette!=null)return palette;
+        palette=new ResourceDictionary();
+        palette["OutlineCurrent"]=Ui.OutlineCurrentBrush(dark);
+        Ui.ApplyDiffBrushes(palette,dark);
+        for(int i=0;i<ThemeKeys.Length;i++)palette[ThemeKeys[i]]=Ui.Brush((dark?DarkTheme:LightTheme)[i]);
+        Ui.ApplyThemeChromeBrushes(palette,dark);
+        if(dark)darkPalette=palette;else lightPalette=palette;
+        return palette;
+    }
+    void ApplyWindowPalette(){
+        var palette=WindowPalette(dark);
+        if(windowPalette!=palette){
+            var merged=Resources.MergedDictionaries;
+            if(windowPalette==null)merged.Add(palette);else merged[merged.IndexOf(windowPalette)]=palette;
+            windowPalette=palette;
+        }
+        Ui.SetIconTheme(dark,this);
+        Background=(Brush)Resources["Paper"];root.Background=Background;Foreground=(Brush)Resources["Ink"];status.Foreground=Foreground;
+    }
+    SolidColorBrush customSourceBrush;
+    Brush SourceInk(){
+        if(!customColor.HasValue)return Foreground;
+        if(customSourceBrush==null||customSourceBrush.Color!=customColor.Value)customSourceBrush=FrozenBrush(customColor.Value);
+        return customSourceBrush;
+    }
+    void ApplySourcePalette(){
+        var ink=SourceInk();
+        if(source.CaretBrush!=Foreground)source.CaretBrush=Foreground;
+        if(source.Background!=Background)source.Background=Background;
+        if(source.Foreground!=ink)source.Foreground=ink;
     }
     void SetGpuAcceleration(bool value){if(gpuAcceleration==value)return;gpuAcceleration=value;ApplyGpuAcceleration();SavePreferences();SyncOtherWindowBaselines(delegate(ViewPreferences baseline){baseline.GpuAcceleration=value;});}
     static void ApplyGpuAcceleration(){
@@ -259,14 +360,66 @@ public partial class MainWindow : Window {
     public void SetText(string value){viewTransition=false;viewTransitionVersion++;ClearTransitionMask();CancelEditorRefresh();DropReloadedSelection();History.Clear();if(source!=null)LineMarks.Clear(source.Document);savedTextMode=PlainText;text=value;Render();if(activeDocument!=null&&source!=null)ResetTabNavigationHistory(activeDocument,source.Document);}
     internal static SolidColorBrush FrozenBrush(Color value){var brush=new SolidColorBrush(value);brush.Freeze();return brush;}
     void Render(){RenderSurface(true);}
-    // AvalonEdit's Text setter resets the caret and selection even when the text is unchanged.
-    void RenderSurface(bool replaceText){
-        if(applyingLoadedFile)MeasureFileOpen("render-start");FlushDocumentChanges();loading=true;try{
-            source.TableRectangleGuard=!PlainText;source.FontSize=fontSize;source.Foreground=customColor.HasValue?FrozenBrush(customColor.Value):Foreground;source.FontFamily=new FontFamily(family);ApplySourceLines();if(replaceText||sourceMirrorOutdated||source.Document==null||(!sourceSnapshotDirty&&!bufferTextElided&&source.Document.TextLength!=text.Length))source.Text=text;sourceMirrorOutdated=false;if(applyingLoadedFile)MeasureFileOpen("render-source-done");
-            ApplySourceLines();ApplyWrapSurfaceFlags();ApplyPageInsets();
-        }finally{loading=false;}UpdateLivePreview();UpdateTitle();UpdateTools();RefreshOutline();if(outlinePanelOpen){SyncOutlineTabFont();SyncSidebarSearchSlot();}SavePreferences();if(applyingLoadedFile)MeasureFileOpen("render-done");
+    FontFamily sourceFamily;
+    FontFamily EditorFamily(){
+        if(sourceFamily==null||sourceFamily.Source!=family)sourceFamily=new FontFamily(family);
+        return sourceFamily;
     }
-    void UpdateTitle(){UpdateUndoRedoTools();Title=(HasUnsavedChanges?"* ":"")+(path==""?(activeDocument!=null&&activeDocument.RecoveryName!=null?activeDocument.RecoveryName:T("새 문서")):System.IO.Path.GetFileName(path))+" — MDNote";UpdateStatusText();RefreshSearch();RefreshTabCaption();FolderTabPathChanged();NotifyDiffSourcesChanged();}
+    bool CanPatchLiteral(){
+        return activeDocument!=null&&!activeDocument.NavHistory.CanGoBack&&!activeDocument.NavHistory.CanGoForward&&
+            livePreview==null&&searchScopeDocument==null&&(!searchBuilt||searchHost.Visibility!=Visibility.Visible)&&
+            !LineMarks.HasAny(source.Document)&&!HeadingFold.HasAny(source.Document);
+    }
+    // AvalonEdit's Text setter resets the caret and selection even when the text is unchanged.
+    void PrepareSource(bool replaceText,double editorSize,bool applyInsets=false,LiteralOutput prepared=null){
+        bool previous=loading;loading=true;
+        try{
+            if(replaceText&&PlainText&&LivePreviewAttached&&source.Document.TextLength>=SavedBaseline.LargeThresholdChars)DetachLivePreview(false);
+            source.TableRectangleGuard=!PlainText;source.FontSize=editorSize;source.Foreground=SourceInk();source.FontFamily=EditorFamily();
+            if(replaceText||sourceMirrorOutdated||source.Document==null||(!sourceSnapshotDirty&&!bufferTextElided&&source.Document.TextLength!=documentText.Length)){
+                bool patch=prepared!=null&&prepared.Replacement==null&&Object.ReferenceEquals(prepared.Version,source.Document.Version)&&CanPatchLiteral();
+                if(!patch&&textGutter!=null&&source.Document!=null&&source.Document.TextLength>=SavedBaseline.LargeThresholdChars)
+                    textGutter.ReleaseColumns(source.Document);
+                if(patch||prepared!=null&&prepared.Replacement!=null){
+                    if(patch){
+                        DetailsFold.CaptureRemap(source.Document)(delegate(int line){return 0;});
+                        prepared.Apply(source);
+                    }else source.Document.Replace(0,source.Document.TextLength,prepared.Replacement);
+                    source.CaretIndex=0;source.TextArea.ClearSelection();source.Document.UndoStack.ClearAll();
+                }else source.Text=text;
+            }
+            sourceMirrorOutdated=false;if(applyingLoadedFile)MeasureFileOpen("render-source-done");
+            ApplySourceLines();ApplyWrapSurfaceFlags();if(applyInsets)ApplyPageInsets();
+        }finally{loading=previous;}
+    }
+    void RefreshSurfaceTools(bool syncSidebar=true){
+        LiveUpdateTools();RefreshOutline();
+        if(syncSidebar&&outlinePanelOpen){if(outlineFilesTab||outline.Visibility!=Visibility.Visible)SyncOutlineTabFont();SyncSidebarSearchSlot();}
+    }
+    WeakReference openingLayoutVersion;
+    void RenderSurface(bool replaceText,LiteralOutput prepared=null){
+        if(applyingLoadedFile)MeasureFileOpen("render-start");else FlushDocumentChanges();
+        PrepareSource(replaceText,fontSize,!applyingLoadedFile,prepared);
+        if(applyingLoadedFile){openingLayoutVersion=new WeakReference(source.Document.Version);return;}
+        UpdateLivePreview();UpdateTitle();RefreshSurfaceTools();
+        if(savedPreferences!=null){
+            if(savedPreferences.Family!=family||savedPreferences.Color!=customColor||savedPreferences.Dark!=dark||shortcutSavePending||savedPreferences.ShortcutsMigrated)SavePreferences();
+            else if(zooming)QueueZoomPreferences();
+            else if(savedPreferences.Size!=fontSize)SavePreferences();
+        }
+    }
+    string titlePath,titleUntitled,windowCaption;
+    bool titleDirty;
+    void UpdateTitle(){
+        UpdateUndoRedoTools();bool dirty=HasUnsavedChanges;
+        string untitled=path==""?(activeDocument!=null&&activeDocument.RecoveryName!=null?activeDocument.RecoveryName:T("새 문서")):null;
+        if(windowCaption==null||titleDirty!=dirty||titlePath!=path||titleUntitled!=untitled){
+            windowCaption=(dirty?"* ":"")+(untitled??System.IO.Path.GetFileName(path))+" — MDNote";
+            titleDirty=dirty;titlePath=path;titleUntitled=untitled;
+        }
+        if(Title!=windowCaption)Title=windowCaption;
+        UpdateStatusText();RefreshSearch();SetTabCaption(activeDocument,dirty,path);FolderTabPathChanged();NotifyDiffSourcesChanged();
+    }
     WeakReference frontMatterCacheDoc;int frontMatterCacheOffset,frontMatterCacheWatchEnd=-1;
     int StatusFrontMatterLength(int documentLength){
         var doc=source==null?null:source.Document;
@@ -302,7 +455,6 @@ public partial class MainWindow : Window {
         status.Inlines.Add(statusLead);status.Inlines.Add(statusStats);status.Inlines.Add(statusEncoding);
         statusStats.ToolTip=new ToolTip();statusStats.ToolTipOpening+=OpenDocumentStats;
         ToolTipService.SetInitialShowDelay(statusStats,250);ToolTipService.SetBetweenShowDelay(statusStats,0);
-        UpdateStatusText();
     }
     void OpenDocumentStats(object sender,ToolTipEventArgs e){
         var doc=source==null?null:source.Document;if(doc==null){e.Handled=true;return;}
@@ -316,17 +468,48 @@ public partial class MainWindow : Window {
         if(stats.Truncated)content+="\n"+T(hasChecklist?"글자 수·단어 수·체크리스트는 본문 앞 200만 자 기준":"글자 수와 단어 수는 본문 앞 200만 자 기준");
         ((ToolTip)statusStats.ToolTip).Content=content;
     }
+    string statusMode,statusMessage,statusUnit;
+    double statusZoom;
+    int statusCharacters=-1;
+    Encoding statusEncodingKey;
+    CultureInfo statusCulture;
+    static void SetLocalEnabled(UIElement control,bool enabled){
+        object local=control.ReadLocalValue(IsEnabledProperty);
+        if(!(local is bool)||(bool)local!=enabled)control.IsEnabled=enabled;
+    }
     void UpdateStatusText(){
         int documentLength=source!=null&&source.Document!=null?source.Document.TextLength:text.Length;
         int frontMatterLength=PlainText?0:StatusFrontMatterLength(documentLength);
         if(frontMatterLength>documentLength)frontMatterLength=documentLength;
         statusFrontMatterLength=frontMatterLength;
-        newlineToggle.Content=DocumentNewlineCaption;newlineToggle.IsEnabled=NewlineToggleAvailable;
+        string newline=DocumentNewlineCaption;
+        if(!Object.Equals(newlineToggle.Content,newline))newlineToggle.Content=newline;
+        SetLocalEnabled(newlineToggle,NewlineToggleAvailable);
         if(historyResetNoticeTimer!=null&&historyResetNoticeTimer.IsEnabled){
-            statusLead.Text=T("실행 취소 기록이 문서와 맞지 않아 초기화했습니다");statusCaret.Text=statusCount.Text=statusEncoding.Text="";return;
+            string reset=T("실행 취소 기록이 문서와 맞지 않아 초기화했습니다");
+            if(statusLead.Text!=reset)statusLead.Text=reset;
+            if(statusCaret.Text.Length!=0)statusCaret.Text=statusCount.Text=statusEncoding.Text="";
+            statusMode=null;statusCharacters=-1;statusEncodingKey=null;return;
         }
-        statusLead.Text=(statusNotice==null?"":statusNotice+"   ·   ")+(editing?(PlainText?T("TXT 편집"):!LivePreviewWanted?T("원문 편집"):T("수정")):T("읽기"))+"   ·   "+Math.Round(fontSize/16*100)+"%   ·   ";
-        statusCaret.Text="["+CaretStatus()+"]   ";statusCount.Text=(source!=null&&source.Document!=null?textGutter.DocumentCharacters(source.Document,frontMatterLength):TextCount.Characters(text.Substring(frontMatterLength))).ToString("N0")+T("자");statusEncoding.Text="   ·   "+EncodingCaption(documentEncoding);
+        string mode=editing?(PlainText?T("TXT 편집"):!LivePreviewWanted?T("원문 편집"):T("수정")):T("읽기");
+        double zoom=Math.Round(fontSize/16*100);
+        var culture=CultureInfo.CurrentCulture;
+        if(statusMode!=mode||statusMessage!=statusNotice||statusZoom!=zoom||statusCulture!=culture){
+            statusLead.Text=(statusNotice==null?"":statusNotice+"   ·   ")+mode+"   ·   "+zoom+"%   ·   ";
+            statusMode=mode;statusMessage=statusNotice;statusZoom=zoom;
+        }
+        WriteCaretStatus();
+        int count=source!=null&&source.Document!=null?textGutter.DocumentCharacters(source.Document,frontMatterLength):TextCount.Characters(text.Substring(frontMatterLength));
+        string unit=T("자");
+        if(statusCharacters!=count||statusUnit!=unit||statusCulture!=culture){
+            statusCount.Text=count.ToString("N0",culture)+unit;
+            statusCharacters=count;statusUnit=unit;
+        }
+        statusCulture=culture;
+        if(!Object.ReferenceEquals(statusEncodingKey,documentEncoding)){
+            statusEncoding.Text="   ·   "+EncodingCaption(documentEncoding);
+            statusEncodingKey=documentEncoding;
+        }
     }
     string statusNotice;
     System.Windows.Threading.DispatcherTimer statusNoticeTimer;
@@ -342,7 +525,15 @@ public partial class MainWindow : Window {
         UpdateTitle();
     }
     void ClearStatusNotice(){if(statusNotice==null)return;statusNotice=null;if(statusNoticeTimer!=null)statusNoticeTimer.Stop();UpdateStatusText();}
-    void SwitchSurface(){if(loading)return;FinishComposition();FlushDocumentChanges();var anchor=BeginSurfaceChange();LayoutMode();UpdateTitle();UpdateTools();if(anchor!=null)RestoreSurfaceAnchor(anchor);QueueSourceBlockWarmup();}
+    void SwitchSurface(){
+        if(loading)return;
+        if(HasQueuedEditorActions()){
+            SetPreviewSilently(preview.IsChecked!=true);
+            RunAfterEditorComposition("switch surface",delegate{if(editing&&!PlainText)preview.IsChecked=preview.IsChecked!=true;});
+            return;
+        }
+        FinishComposition();var anchor=BeginSurfaceChange();LayoutMode();UpdateTitle();LiveUpdateTools();if(anchor!=null)RestoreSurfaceAnchor(anchor);QueueSourceBlockWarmup();
+    }
     bool sourceBlockWarmupQueued;
     void QueueSourceBlockWarmup(){
         if(sourceBlockWarmupQueued||!editing||PlainText||preview.IsChecked!=true||source==null)return;
@@ -375,9 +566,11 @@ public partial class MainWindow : Window {
     }
     System.Windows.Threading.DispatcherOperation caretClearanceCheck;int caretClearanceTries;
     void QueueCaretClearance(){
-        var editor=source;
-        if(editor==null||editor.Document==null)return;
+        if(source==null||source.Document==null)return;
         if(caretClearanceCheck!=null&&caretClearanceCheck.Status==System.Windows.Threading.DispatcherOperationStatus.Pending)return;
+        BeginCaretClearance(source);
+    }
+    void BeginCaretClearance(SourceEditor editor){
         caretClearanceCheck=Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Loaded,new Action(delegate{
             caretClearanceCheck=null;
             if(loading||applyingLoadedFile||!Object.ReferenceEquals(editor,source)||editor.Document==null)return;
@@ -430,17 +623,43 @@ public partial class MainWindow : Window {
     }
     internal void SetMode(bool value){SetModeRestoring(value,false);}
     internal void SetModeRestoring(bool value,bool restoreSourceView){SetModeCore(value,restoreSourceView,!applyingLoadedFile);}
+    void SyncEditCaption(){
+        if(Object.Equals(editButton.Tag,"Active")==editing)return;
+        editButton.Tag=editing?"Active":null;
+        var row=editButton.Content as StackPanel;
+        var label=row==null||row.Children.Count!=2?null:row.Children[1] as TextBlock;
+        if(label==null){UpdateEditCaption();return;}
+        label.Text=T(editing?"수정 중":"수정");
+        System.Windows.Automation.AutomationProperties.SetName(editButton,T(editing?"수정 종료":"수정 시작"));
+    }
     void SetModeCore(bool value,bool restoreSourceView,bool keepPlace){
-        FinishComposition();FlushDocumentChanges();
+        FinishComposition();
         if(!value&&!applyingLoadedFile)SyncCleanFromSource();
+        if(keepPlace&&openingLayoutVersion!=null&&!viewTransition&&source!=null&&source.Document!=null&&
+            Object.ReferenceEquals(openingLayoutVersion.Target,source.Document.Version)&&source.CaretIndex==0&&source.SelectionLength==0&&
+            source.VerticalOffset==0&&source.HorizontalOffset==0&&!source.TextArea.TextView.VisualLinesValid)keepPlace=false;
         var anchor=keepPlace?BeginSurfaceChange():null;
         var bookmark=!keepPlace||anchor!=null?null:CaptureView();if(bookmark!=null)BeginViewTransition();
         editing=value;if(value){SetPreviewSilently(restoreSourceView&&!PlainText);}else{sizes.IsDropDownOpen=false;colorPopup.IsOpen=false;}
-        editButton.Tag=editing?"Active":null;UpdateEditCaption();SyncImmersionEditToggle();editButton.ToolTip=EditToggleTip();
-        LayoutMode();if(editing)source.Focus();UpdateTitle();
+        if(applyingLoadedFile)ResetImmersionEditForLoadedFile();
+        SyncEditCaption();SyncImmersionEditToggle();
+        LayoutMode();if(editing)source.Focus();
+        if(applyingLoadedFile){RefreshSurfaceTools();MeasureFileOpen("render-done");}else UpdateTitle();
         if(anchor!=null)RestoreSurfaceAnchor(anchor);else if(bookmark!=null)RestoreView(bookmark);else if(applyingLoadedFile)MeasureFileOpen("set-mode-done");
     }
-    void LayoutMode(){if(fileOpenClosed||source==null){UpdateGutter();UpdateLivePreview();return;}editButton.ToolTip=EditToggleTip();preview.ToolTip=SourceToggleTip();UpdateTextModeMenu();UpdateGutter();UpdateOutlineMode();source.IsReadOnly=!editing||documentOperationBusy;source.TableRectangleGuard=!PlainText;preview.IsEnabled=!PlainText;source.Visibility=Visibility.Visible;foreach(UIElement c in formatControls)c.IsEnabled=LiveFormat;UpdateCodeAvailability();UpdateTableTools();UpdateTableCommandAvailability(true);ribbonHost.Visibility=editing&&!PlainText?Visibility.Visible:Visibility.Collapsed;if(!LiveFormat||ribbonHost.Visibility!=Visibility.Visible)CloseRibbonPopups();HideImmersionChrome();UpdateLivePreview();ApplyPageInsets();RefreshReplaceButtonState();newlineToggle.IsEnabled=NewlineToggleAvailable;UpdateUnderlineTool();UpdateUndoRedoTools();}
+    void LayoutMode(){
+        if(fileOpenClosed||source==null){UpdateGutter();UpdateLivePreview();return;}
+        editButton.ToolTip=EditToggleTip();preview.ToolTip=SourceToggleTip();UpdateTextModeMenu();UpdateGutter();UpdateOutlineMode();
+        source.IsReadOnly=!editing||documentOperationBusy;source.TableRectangleGuard=!PlainText;SetLocalEnabled(preview,!PlainText);
+        if(source.Visibility!=Visibility.Visible)source.Visibility=Visibility.Visible;
+        bool editable=LiveFormat;foreach(UIElement c in formatControls)SetLocalEnabled(c,editable);
+        UpdateCodeAvailability();UpdateTableTools();
+        var ribbon=editing&&!PlainText?Visibility.Visible:Visibility.Collapsed;
+        if(ribbonHost.Visibility!=ribbon)ribbonHost.Visibility=ribbon;
+        if(!LiveFormat||ribbonHost.Visibility!=Visibility.Visible)CloseRibbonPopups();
+        HideImmersionChrome();UpdateLivePreview();ApplyPageInsets();RefreshReplaceButtonState();
+        SetLocalEnabled(newlineToggle,NewlineToggleAvailable);UpdateUnderlineTool();UpdateUndoRedoTools();
+    }
     void Toggle(){
         if(DocumentActionBlocked)return;
         RunAfterEditorComposition("toggle editing",ToggleAfterComposition);
@@ -504,8 +723,8 @@ public partial class MainWindow : Window {
             return false;
         });
     }
-    void Undo(){RestoreEditorHistory(false);UpdateTools();}
-    void Redo(){RestoreEditorHistory(true);UpdateTools();}
+    void Undo(){RunAfterEditorComposition("undo",delegate{RestoreEditorHistory(false);});}
+    void Redo(){RunAfterEditorComposition("redo",delegate{RestoreEditorHistory(true);});}
     void ToggleFormat(string kind){if(LiveInline(kind))return;}
     bool committingSize;
     void FontSizeItemMouseUp(object sender,MouseButtonEventArgs args){if(!sizes.IsDropDownOpen||args.ChangedButton!=MouseButton.Left)return;var item=ItemsControl.ContainerFromElement(sizes,args.OriginalSource as DependencyObject) as ComboBoxItem;string choice=item==null?null:item.Content as string;if(choice!=null&&sizes.Items.IndexOf(choice)>0){args.Handled=true;FinishFontSize(choice,true,false,true);}}
@@ -549,7 +768,7 @@ public partial class MainWindow : Window {
     void ShowSizeCaption(string caption){
         int index=sizes.Items.IndexOf(caption);
         if(sizes.SelectedIndex!=index)sizes.SelectedIndex=index;
-        sizes.Text=caption;
+        if(sizes.Text!=caption)sizes.Text=caption;
     }
 #if PROBES
     internal void SetFontSizeForProbe(double value){SetFontSize(value);}
@@ -564,36 +783,81 @@ public partial class MainWindow : Window {
         });
     }
     void SetTextColor(Color value){LiveColor(value);}
-    void UpdateTools(){UpdateUndoRedoTools();LiveUpdateTools();UpdateUnderlineTool();}
+    void UpdateTools(){UpdateUndoRedoTools();LiveUpdateTools();}
     void UpdateUnderlineTool(){
         bool enabled=LiveFormat,active=enabled&&LiveUnderlineArmed();
         if(enabled&&!active&&LivePreviewAttached&&livePreview!=null){
             bool bold,italic,strike,code,highlight;int heading;
             livePreview.FormatAt(source.CaretIndex,out bold,out italic,out strike,out code,out highlight,out active,out heading);
         }
-        underlineButton.Tag=active?"Active":null;
+        Active(underlineButton,active);
     }
+    sealed class SizeChoice {
+        internal double Pixels,Width,Dpi;
+        internal int Index;
+        internal string Caption;
+        internal Typeface Face;
+    }
+    readonly SizeChoice[] sizeChoices=new SizeChoice[HeadingMenuSizes.Length+1];
+    SizeChoice displayedSize;
+    bool changingSizeCaption;
+    TextBox captionField;
+    ControlTemplate captionTemplate;
+    Typeface captionFace;
+    string measuredCaption;
+    double measuredCaptionDpi,measuredCaptionWidth;
     void RefreshSizeBox(){
         if(updatingTools||committingSize||sizes.IsDropDownOpen||sizes.IsKeyboardFocusWithin)return;
         double pending=PendingTypingSize();
-        double pixels=pending>0?pending:LiveDrawnSize();
-        string size=pixels.ToString("0.##",CultureInfo.InvariantCulture)+" px";
-        updatingTools=true;try{ShowSizeCaption(size);sizeText=size;}finally{updatingTools=false;}
+        DisplaySizeCaption(pending>0?pending:LiveDrawnSize(),liveHeadingLevel);
+    }
+    void DisplaySizeCaption(double pixels,int level){
+        var choice=sizeChoices[level];
+        if(choice==null)sizeChoices[level]=choice=new SizeChoice();
+        if(choice.Caption==null||pixels!=choice.Pixels){
+            choice.Pixels=pixels;
+            choice.Caption=pixels.ToString("0.##",CultureInfo.InvariantCulture)+" px";
+            choice.Index=sizes.Items.IndexOf(choice.Caption);
+            choice.Face=null;
+        }
+        displayedSize=choice;
+        if(sizes.SelectedIndex!=choice.Index||sizes.Text!=choice.Caption){
+            changingSizeCaption=updatingTools=true;
+            try{
+                if(sizes.SelectedIndex!=choice.Index)sizes.SelectedIndex=choice.Index;
+                if(sizes.Text!=choice.Caption)sizes.Text=choice.Caption;
+            }finally{changingSizeCaption=updatingTools=false;}
+        }
+        sizeText=choice.Caption;
         FitSizeCaption();
     }
     TextBox SizeCaptionField(){
+        if(captionField!=null&&captionTemplate==sizes.Template&&captionField.TemplatedParent==sizes)return captionField;
         if(sizes.Template==null){if(sizes.IsLoaded)sizes.ApplyTemplate();if(sizes.Template==null)return null;}
-        return sizes.Template.FindName("PART_EditableTextBox",sizes) as TextBox;
+        captionTemplate=sizes.Template;
+        return captionField=captionTemplate.FindName("PART_EditableTextBox",sizes) as TextBox;
     }
     double MeasureSizeCaption(TextBox field,string text){
+        double dpi=VisualTreeHelper.GetDpi(this).PixelsPerDip;
+        if(captionFace==null||captionFace.FontFamily!=field.FontFamily||captionFace.Style!=field.FontStyle||
+           captionFace.Weight!=field.FontWeight||captionFace.Stretch!=field.FontStretch){
+            captionFace=new Typeface(field.FontFamily,field.FontStyle,field.FontWeight,field.FontStretch);
+            measuredCaption=null;
+        }
+        if(measuredCaption==text&&measuredCaptionDpi==dpi)return measuredCaptionWidth;
+        var choice=displayedSize;
+        if(choice!=null&&choice.Caption==text&&choice.Face==captionFace&&choice.Dpi==dpi)return choice.Width;
         if(!Ui.ChromeInkConverter.CanMeasureCaption(text))return 0;
-        var face=new Typeface(field.FontFamily,field.FontStyle,field.FontWeight,field.FontStretch);
-        var formatted=new FormattedText(text,CultureInfo.InvariantCulture,FlowDirection.LeftToRight,face,Ui.LabelSize,Brushes.Black,null,TextFormattingMode.Display,VisualTreeHelper.GetDpi(this).PixelsPerDip);
-        return formatted.WidthIncludingTrailingWhitespace;
+        var formatted=new FormattedText(text,CultureInfo.InvariantCulture,FlowDirection.LeftToRight,captionFace,Ui.LabelSize,Brushes.Black,null,TextFormattingMode.Display,dpi);
+        measuredCaptionWidth=formatted.WidthIncludingTrailingWhitespace;
+        measuredCaption=text;measuredCaptionDpi=dpi;
+        if(choice!=null&&choice.Caption==text){choice.Face=captionFace;choice.Dpi=dpi;choice.Width=measuredCaptionWidth;}
+        return measuredCaptionWidth;
     }
     void FitSizeCaption(){
+        if(changingSizeCaption||sizes.ActualWidth<=0)return;
         var field=SizeCaptionField();
-        if(field==null||sizes.ActualWidth<=0)return;
+        if(field==null)return;
         double available=field.ActualWidth-field.Padding.Left-field.Padding.Right;
         if(available<=1)return;
         double width=MeasureSizeCaption(field,sizes.Text??"");
@@ -609,8 +873,10 @@ public partial class MainWindow : Window {
         var line=source.Document.GetLineByOffset(offset);
         var info=livePreview.Info(line);
         if(info==null)return fontSize;
+        return DrawnSizeOnLine(offset,info,livePreview.TypingStyleRelative(line,info,offset));
+    }
+    double DrawnSizeOnLine(int offset,MarkdownLivePreview.LineInfo info,int relative){
         double baseSize=livePreview.Options==null||livePreview.Options.FontSize<=0?fontSize:livePreview.Options.FontSize;
-        int relative=livePreview.TypingStyleRelative(line,info,offset);
         double drawn=info.Heading>0&&relative>=(info.List!=null?info.ListBody:0)?baseSize*Markdown.HeadingScale(info.Heading):baseSize;
         bool sizeEnded=livePreview.IsStyleEndedAt(offset,"font-size");
         foreach(MarkdownLivePreview.StyledPart part in info.Styles){
@@ -632,31 +898,14 @@ public partial class MainWindow : Window {
         internal FormsDialogOwner(Window window){handle=new WindowInteropHelper(window).Handle;}
         public IntPtr Handle {get{return handle;}}
     }
-    void DocumentColor(){
-        if(!CanRunFormatCommand)return;
-        LivePromptTarget initial=CaptureLivePromptTarget();
-        RunAfterCompositionOrNow(delegate{
-            if(DocumentActionBlocked||!IsLivePromptTargetCurrent(initial,false))return;
-            LivePromptTarget target=CaptureLivePromptTarget();
-            if(target==null)return;
-            using(var d=new Forms.ColorDialog()){
-                Forms.DialogResult picked=RunModalDialog(delegate{return d.ShowDialog(new FormsDialogOwner(this));});
-                if(fileOpenClosed||placementClosed)return;
-                if(picked!=Forms.DialogResult.OK){
-                    if(IsLivePromptTargetCurrent(target,false))source.Focus();
-                    return;
-                }
-                LiveColorOnTarget(target,Color.FromRgb(d.Color.R,d.Color.G,d.Color.B));
-            }
-        });
-    }
     void InsertLink(){if(!DocumentActionBlocked)LiveLink();}
     string Input(string title,string initial){var dialog=new Window {Owner=this,Title=title,Width=400,SizeToContent=SizeToContent.Height,ResizeMode=ResizeMode.NoResize,WindowStartupLocation=WindowStartupLocation.CenterOwner,Background=(Brush)Resources["Paper"],Foreground=(Brush)Resources["Ink"]};dialog.PreviewKeyDown+=delegate(object sender,KeyEventArgs e){if(e.Key==Key.Escape){dialog.Close();e.Handled=true;}};dialog.Resources.MergedDictionaries.Add(Resources);var panel=new StackPanel {Margin=new Thickness(20)};dialog.Content=panel;var box=new TextBox {Text=initial,Padding=new Thickness(8),Margin=new Thickness(0,0,0,16)};panel.Children.Add(box);var okay=new Button {Content=T("확인"),IsDefault=true,HorizontalAlignment=HorizontalAlignment.Right};okay.Click+=delegate{dialog.DialogResult=true;};panel.Children.Add(okay);dialog.Loaded+=delegate{box.Focus();box.SelectAll();};TranslateTree(dialog);return RunModalDialog(delegate{return dialog.ShowDialog()==true?box.Text:null;});}
     void SetWrap(bool value){SetWrapNow(value);}
     void ApplyWrap(){ApplyWrapSurfaceFlags();}
     void ApplyWrapSurfaceFlags(){
-        source.TextWrapping=wordWrap?TextWrapping.Wrap:TextWrapping.NoWrap;
-        source.HorizontalScrollBarVisibility=wordWrap?ScrollBarVisibility.Disabled:ScrollBarVisibility.Auto;
+        if(source.WordWrap!=wordWrap)source.TextWrapping=wordWrap?TextWrapping.Wrap:TextWrapping.NoWrap;
+        var bar=wordWrap?ScrollBarVisibility.Disabled:ScrollBarVisibility.Auto;
+        if(source.HorizontalScrollBarVisibility!=bar)source.HorizontalScrollBarVisibility=bar;
     }
     void SurfaceShown(){
         if(loading||documentOperationBusy||fileOpenClosed)return;
@@ -692,7 +941,13 @@ public partial class MainWindow : Window {
         if(editor.Document==null||editor.TextArea.Caret.Line!=editor.Document.LineCount)return;
         editor.Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Loaded,new Action(delegate{if(editor.Document!=null&&!ViewHeld(editor))MarkdownLivePreview.Session.SafeBringCaretToView(editor.TextArea);}));
     }
-    void Zoom(double delta){if(DeferViewSettings){QueueViewSettings(delegate(PendingViewSettings pending){pending.Size=Math.Max(8,Math.Min(48,pending.Size+delta));pending.Font=true;});return;}SetBaseFontNow(family,fontSize+delta,false);}
+    static readonly TimeSpan EditorIdleDelay=TimeSpan.FromMilliseconds(200);
+    bool zooming;
+    void Zoom(double delta){
+        if(DeferViewSettings){QueueViewSettings(delegate(PendingViewSettings pending){pending.Size=Math.Max(8,Math.Min(48,pending.Size+delta));pending.Font=true;});return;}
+        bool previous=zooming;zooming=true;
+        try{SetBaseFontNow(family,fontSize+delta,false);}finally{zooming=previous;}
+    }
     SaveChoice AskSave(){return AskSaveCore(null,false);}
     string DocumentPromptName(DocumentTab state){
         string file=state==null?path:state.Path;
@@ -803,7 +1058,17 @@ public partial class MainWindow : Window {
     }
     async System.Threading.Tasks.Task<bool> ConfirmTabsAsync(){if(TryCloseWithSession())return true;return await RunModalDialogAsync(async delegate{CaptureTab();var previous=activeDocument;try{foreach(var state in new List<DocumentTab>(documents)){if(!documents.Contains(state))continue;if(!PrepareTabForDestructiveClose(state))return false;bool current=Object.ReferenceEquals(state,activeDocument);if(!current&&!TabHasUnsavedChanges(state))continue;if(!current){switchingTabs=true;documentTabs.SelectedItem=state.Item;switchingTabs=false;SwitchTab(state);}if(!Object.ReferenceEquals(state,activeDocument)||!(await ConfirmAsync()))return false;}return true;}finally{if(previous!=null&&documents.Contains(previous)&&!Object.ReferenceEquals(activeDocument,previous)){switchingTabs=true;documentTabs.SelectedItem=previous.Item;switchingTabs=false;SwitchTab(previous);}}});}
     void NewFile(){if(CanRunTabAction())RunAfterEditorComposition("new tab",NewFileAfterComposition);}
-    void NewFileAfterComposition(){if(!CanRunTabAction())return;if(!openInTabs){if(CanReuseUntouchedBlankTab()){documentText="";sourceSnapshotDirty=false;bufferTextElided=false;ClearSavedState();bool initialPlain=newDocumentsText;textMode=initialPlain?(bool?)true:null;savedTextMode=initialPlain;UpdateTextModeMenu();LayoutMode();SetMode(true);UpdateTitle();CaptureTab();return;}var window=new MainWindow();window.SetOpenInTabs(false);window.Show();window.EnsureVisibleForeground();window.SetMode(true);return;}CreateTab();SetMode(true);}
+    void NewFileAfterComposition(){
+        if(!CanRunTabAction())return;
+        if(!openInTabs){
+            if(CanReuseUntouchedBlankTab()){
+                documentText="";sourceSnapshotDirty=false;bufferTextElided=false;ClearSavedState();
+                textMode=newDocumentsText?(bool?)true:null;savedTextMode=newDocumentsText;SetMode(true);CaptureTab();return;
+            }
+            var window=new MainWindow();window.SetOpenInTabs(false);window.Show();window.EnsureVisibleForeground();window.source.Focus();return;
+        }
+        CreateTab();if(!source.IsKeyboardFocusWithin)source.Focus();
+    }
     void SelectAllFromMenu(){RunAfterEditorComposition("select all",delegate{if(source!=null)source.SelectAll();});}
     void CopyFromMenu(){RunAfterEditorComposition("copy",delegate{if(source!=null)source.Copy();});}
     void CopyPlainFromMenu(){RunAfterEditorComposition("copy plain",delegate{CopyReadable();});}
@@ -825,13 +1090,23 @@ public partial class MainWindow : Window {
     internal static Action<string> SaveTargetInUseNotice;
     internal static bool ConflictRetrySawBusy;
     internal static int ConflictPrompts;
+    internal static bool AsyncSaveDiskCheckForProbe;
 #endif
     internal string LastSaveFailure;
     internal bool LastSaveCancelled,LastSaveReported;
     bool saveWaitingForIme,saveCommandPending,saveAttemptCancelled;
     static System.Threading.Tasks.Task<T> RunSaveDiskCheckAsync<T>(Func<T> check){
+#if PROBES
+        if(AsyncSaveDiskCheckForProbe)return YieldSaveDiskCheckForProbe(check);
+#endif
         return Program.IsSelfTest?System.Threading.Tasks.Task.FromResult(check()):System.Threading.Tasks.Task.Run(check);
     }
+#if PROBES
+    static async System.Threading.Tasks.Task<T> YieldSaveDiskCheckForProbe<T>(Func<T> check){
+        await System.Threading.Tasks.Task.Yield();
+        return await System.Threading.Tasks.Task.Run(check);
+    }
+#endif
     static System.Threading.Tasks.Task<DiskFile.Target> ResolveSaveTargetAsync(string target,DiskFile.Target approved){
         return RunSaveDiskCheckAsync(delegate{return DiskFile.Resolve(target,approved);});
     }
@@ -897,19 +1172,29 @@ public partial class MainWindow : Window {
     }
     async System.Threading.Tasks.Task<bool> SaveAsync(bool saveAs,string approvedPath=null,string approvedVersion=null,DiskFile.Target approvedTarget=null){
         if(SaveAlreadyPending){LastSaveCancelled=true;return false;}
+        if(HasQueuedEditorActions()){
+            var pending=new System.Threading.Tasks.TaskCompletionSource<System.Threading.Tasks.Task<bool>>();
+            RunAfterEditorComposition("save",delegate{pending.SetResult(SaveAsync(saveAs,approvedPath,approvedVersion,approvedTarget));},
+                onDropped:delegate{pending.SetResult(System.Threading.Tasks.Task.FromResult(false));});
+            return await System.Threading.Tasks.TaskExtensions.Unwrap(pending.Task);
+        }
         LastSaveFailure=null;LastSaveCancelled=false;LastSaveReported=false;saveAttemptCancelled=false;
         if(documentOperationBusy||(fileOpenRunning&&!confirmedReopenSaveCancellation.HasValue)){LastSaveFailure=SaveInterruptedMessage();return false;}
+        bool saveSucceeded=false;
         saveCommandPending=true;
         try{
             newlineToggle.IsEnabled=NewlineToggleAvailable;
-            return await RunModalDialogAsync(delegate{return SaveAttemptAsync(saveAs,approvedPath,approvedVersion,approvedTarget);});
+            saveSucceeded=await RunModalDialogAsync(delegate{return SaveAttemptAsync(saveAs,approvedPath,approvedVersion,approvedTarget);});
+            return saveSucceeded;
         }finally{
             LastSaveCancelled=saveAttemptCancelled;
             saveCommandPending=false;
+            RefreshDiffAfterDialog();
             RefreshReplaceButtonState();
             newlineToggle.IsEnabled=NewlineToggleAvailable;
             StartFileOpenDrain();
             ScheduleDiskCompare();
+            FinishPendingPostSaveTabSwitch(saveSucceeded);
         }
     }
     async System.Threading.Tasks.Task<bool> SaveAttemptAsync(bool saveAs,string approvedPath,string approvedVersion,DiskFile.Target approvedTarget){
@@ -919,14 +1204,15 @@ public partial class MainWindow : Window {
         var saveDoc=saveEditor==null?null:saveEditor.Document;
         bool saveEditing=editing,savePlain=PlainText;string savePath=path,saveNewline=documentNewline;
         Func<bool> sameDocument=delegate{return !fileOpenClosed&&!placementClosed&&Object.ReferenceEquals(saveTab,activeDocument)&&Object.ReferenceEquals(saveEditor,source)&&Object.ReferenceEquals(saveDoc,source==null?null:source.Document);};
-        if(CompositionOwnsStore()){
+        if(MustQueueEditorAction()){
             saveWaitingForIme=true;
             try{
                 var ready=new System.Threading.Tasks.TaskCompletionSource<bool>();
                 var fallback=new System.Windows.Threading.DispatcherTimer(System.Windows.Threading.DispatcherPriority.Input,Dispatcher){Interval=TimeSpan.FromMilliseconds(700)};
-                fallback.Tick+=delegate{fallback.Stop();ready.TrySetResult(!CompositionOwnsStore());};
+                fallback.Tick+=delegate{fallback.Stop();ready.TrySetResult(!MustQueueEditorAction());};
                 fallback.Start();
-                RunAfterEditorComposition("save",delegate{if(!CompositionOwnsStore()){fallback.Stop();ready.TrySetResult(true);}});
+                RunAfterEditorComposition("save",delegate{fallback.Stop();ready.TrySetResult(!CompositionOwnsStore());},
+                    onDropped:delegate{fallback.Stop();ready.TrySetResult(false);});
                 if(!await ready.Task)return InterruptSaveAttempt();
             }finally{saveWaitingForIme=false;}
         }
@@ -1004,7 +1290,8 @@ public partial class MainWindow : Window {
                     throw DiskFile.Changed(overwriteObserved.Fingerprint,resolvedTarget);
                 string observedPath,observedVersion;
                 if(!ConfirmObservedOverwrite(resolvedTarget,overwriteObserved,out observedPath,out observedVersion,approved,approvedVer))return CancelSaveAttempt();
-                if(!destinationConsent){destPath=observedPath;destVersion=observedVersion;}
+                bool verifiedRetry=overwriteObserved==null&&resolvedTarget.MatchesVersion(approvedPath,approvedTarget,approvedVersion,destVersion);
+                if(!destinationConsent&&!verifiedRetry){destPath=observedPath;destVersion=observedVersion;}
                 if(!saveCurrent())return InterruptSaveAttempt();
             }
             await RunSaveDiskCheckAsync(delegate{resolvedTarget.VerifyCurrent();return true;});
@@ -1060,6 +1347,11 @@ public partial class MainWindow : Window {
     async void SaveFromUi(bool saveAs){
         if(SaveAlreadyPending)return;
         try{
+            if(MustQueueEditorAction()){
+                bool choose=saveAs||path==""||FormatMismatch(DocumentBasePath(),PlainText);
+                RunAfterEditorComposition("save",delegate{SaveFromUi(saveAs);},expectedTabIntent:choose?(int?)tabSelectionIntent:null);
+                return;
+            }
             bool saved=await SaveTaskOnDispatcher(saveAs);
             if(!saved)ReportUnreportedSaveFailure();
         }catch(Exception error){
@@ -1086,11 +1378,13 @@ public partial class MainWindow : Window {
         return Keyboard.Modifiers;
     }
     void CommitCompositionForKeyboardCommand(){
+        if(EditorOwnsKeyboard())BeginEditorCommit("keyboard command");
+    }
+    void BeginEditorCommit(string reason){
         if(source==null||source.Visibility!=Visibility.Visible)return;
-        bool focused=EditorOwnsKeyboard();
-        if(!focused)return;
-        source.RefreshCompositionState("keyboard command");
+        source.RefreshCompositionState(reason);
         if(!source.OwnsActiveComposition)return;
+        if(ImeTrace.Enabled)ImeTrace.Write("editor commit reason="+reason+" "+source.CompositionState()+" focus="+FocusName());
         source.BeginCompositionCommit();
     }
     Action GuardActiveSurface(Action action,Action onDropped=null){
@@ -1108,14 +1402,20 @@ public partial class MainWindow : Window {
             action();
         };
     }
-    // A modal dialog owns the TextInput route, so the editor window cannot intercept a late IME commit once it opens.
     void RunAfterCompositionOrNow(Action action){
         RunAfterEditorComposition("editor command",action);
     }
-    internal void RunAfterEditorComposition(string reason,Action action,bool captureCommitTarget=true,Action onDropped=null){
+    // A modal dialog owns the TextInput route, so the editor window cannot intercept a late IME commit once it opens.
+    void RunAfterModalComposition(Action action,Action onDropped=null){
+        RunAfterEditorComposition("editor dialog",action,onDropped:onDropped,expectedTabIntent:tabSelectionIntent);
+    }
+    internal void RunAfterEditorComposition(string reason,Action action,bool captureCommitTarget=true,Action onDropped=null,int? expectedTabIntent=null){
+        if(expectedTabIntent.HasValue){
+            var run=action;
+            action=delegate{if(expectedTabIntent.Value==tabSelectionIntent)run();else if(onDropped!=null)onDropped();};
+        }
+        if(!MustQueueEditorAction()){action();return;}
         var owner=source;
-        bool queued=owner!=null&&owner.Visibility==Visibility.Visible&&owner.HasQueuedCompositionActions;
-        if(!EditorOwnsComposition()&&!queued){action();return;}
         Action drop=null;
         if(onDropped!=null){
             bool dropped=false;
@@ -1123,12 +1423,7 @@ public partial class MainWindow : Window {
         }
         var guarded=GuardActiveSurface(action,drop);
         if(ImeTrace.Enabled)ImeTrace.Write("defer editor command: "+reason);
-        if(owner!=null&&owner.Visibility==Visibility.Visible&&(owner.OwnsActiveComposition||queued)){
-            owner.RunAfterComposition(guarded,captureCommitTarget,drop);
-        }else{
-            if(owner!=null)SourceEditor.CompleteWindowComposition(owner.TextArea);
-            Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input,guarded);
-        }
+        owner.RunAfterComposition(guarded,captureCommitTarget,drop);
     }
     void Keys(object sender,KeyEventArgs e){
         long probe=BenchProbeStart();try{

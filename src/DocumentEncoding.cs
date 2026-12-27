@@ -14,9 +14,10 @@ internal static class DocumentEncoding {
 internal static class NewlineConverter {
     internal static string Caption(string newline){return newline=="\r\n"?"CRLF":newline=="\r"?"CR":"LF";}
     internal const string DefaultNewline="\n";
-    internal static string RestoreChoice(string value,string detected,string stored,string loadedFingerprint,string storedFingerprint){
+    internal static string RestoreChoice(string value,string detected,string stored,string loadedFingerprint,string storedFingerprint,bool? hasBreaks=null){
         if(detected==DefaultNewline&&(stored=="\r\n"||stored=="\r")&&!String.IsNullOrEmpty(storedFingerprint)
-            &&String.Equals(loadedFingerprint,storedFingerprint,StringComparison.Ordinal)&&value.IndexOf('\n')<0&&value.IndexOf('\r')<0)return stored;
+            &&String.Equals(loadedFingerprint,storedFingerprint,StringComparison.Ordinal)&&
+            (hasBreaks.HasValue?!hasBreaks.Value:value.IndexOf('\n')<0&&value.IndexOf('\r')<0))return stored;
         return detected;
     }
     internal static string ForLine(TextDocument document,DocumentLine line,string selectedNewline=DefaultNewline){
@@ -49,7 +50,7 @@ internal static class NewlineConverter {
         internal static char Insertion(byte from,byte to){return from==3?'\0':to==3?(from==1?'\r':'\n'):to==1?'\n':'\r';}
     }
     static char[] spareRopeBlock;
-    static void ReplaceUntracked(TextDocument document,DelimiterEdits edits){
+    static void ReplaceBreaks(TextDocument document,DelimiterEdits edits){
         var map=new OffsetChangeMap();
         int count=edits.Count;
         for(int i=count-1;i>=0;i--){
@@ -141,8 +142,9 @@ internal static class NewlineConverter {
             edits.AfterMixed=targetMixed;
             object marks=LineMarks.Capture(document);
             Action apply=delegate{
-                if(changed>1&&editor==null&&marks==null&&document.LineTrackers.Count==0){
-                    ReplaceUntracked(document,edits);
+                if(changed>1&&(document.LineTrackers.Count==0||
+                    editor!=null&&!HeadingFold.HasAny(document)&&((ITextSource)document).IndexOf('<',0,document.TextLength)<0)){
+                    ReplaceBreaks(document,edits);
                     return;
                 }
                 for(int i=edits.Count-1;i>=0;i--){
@@ -161,12 +163,39 @@ internal static class NewlineConverter {
         }
         return true;
     }
+    internal struct ViewAnchor {
+        internal double Top,Left,OffsetInLine;
+        internal int LineNumber;
+        internal bool HasLine;
+        internal static ViewAnchor Capture(SourceEditor editor){
+            var anchor=new ViewAnchor {Top=editor.VerticalOffset,Left=editor.HorizontalOffset};
+            var view=editor.TextArea.TextView;
+            if(editor.Document!=null&&view.VisualLinesValid){
+                foreach(var line in view.VisualLines){
+                    if(line.IsDisposed)continue;
+                    bool visible=line.VisualTop+line.Height>anchor.Top;
+                    if(anchor.HasLine&&!visible)continue;
+                    anchor.LineNumber=line.FirstDocumentLine.LineNumber;
+                    anchor.OffsetInLine=Math.Max(0,anchor.Top-line.VisualTop);
+                    anchor.HasLine=true;
+                    if(visible)break;
+                }
+            }
+            return anchor;
+        }
+    }
     internal struct SelectionState {
         TextViewPosition start,end,caret;bool empty,rectangle;
+        bool? capturedMode;int lineCount;
+        static bool? SelectionMode(SourceEditor editor){
+            var window=Window.GetWindow(editor) as MainWindow;
+            return window==null?(bool?)null:window.SelectionPlainTextMode;
+        }
         internal static SelectionState Capture(SourceEditor editor){
             var area=editor.TextArea;var selection=area.Selection;var box=selection as RectangleSelection;
             bool rows=RectangleSelectionHelper.HasMultipleRows(box);
-            return new SelectionState {start=selection.StartPosition,end=selection.EndPosition,caret=area.Caret.Position,empty=rows||selection.IsEmpty,rectangle=box!=null&&!rows};
+            return new SelectionState {start=selection.StartPosition,end=selection.EndPosition,caret=area.Caret.Position,empty=rows||selection.IsEmpty,rectangle=box!=null&&!rows,
+                capturedMode=SelectionMode(editor),lineCount=editor.Document.LineCount};
         }
         static int Offset(TextDocument document,TextViewPosition position){
             var line=document.GetLineByNumber(Math.Max(1,Math.Min(position.Line,document.LineCount)));
@@ -174,14 +203,21 @@ internal static class NewlineConverter {
         }
         internal void Restore(SourceEditor editor){
             var area=editor.TextArea;var document=editor.Document;
-            area.Caret.Position=caret;
-            if(rectangle)area.Selection=new RectangleSelection(area,start,end);
+            bool same=lineCount==document.LineCount&&capturedMode.HasValue&&capturedMode==SelectionMode(editor);
+            var caretLocation=document.GetLocation(Offset(document,caret));
+            area.Caret.Position=same&&caretLocation.Equals(caret.Location)?caret:new TextViewPosition(caretLocation);
+            if(rectangle){
+                var a=document.GetLocation(Offset(document,start));var b=document.GetLocation(Offset(document,end));
+                bool keep=same&&a.Equals(start.Location)&&b.Equals(end.Location);
+                area.Selection=new RectangleSelection(area,keep?start:new TextViewPosition(a),keep?end:new TextViewPosition(b));
+            }
             else if(empty)area.ClearSelection();
             else area.Selection=Selection.Create(area,Offset(document,start),Offset(document,end));
         }
     }
 }
 public partial class MainWindow {
+internal bool SelectionPlainTextMode {get{return PlainText;}}
 string savedNewline {get{return History.SavedNewline;}set{History.SavedNewline=value;}}
 internal string DocumentNewlineCaption {get{return NewlineConverter.Caption(documentNewline);}}
 internal bool CanToggleDocumentNewline {get{return NewlineToggleAvailable&&!documentOperationBusy&&source.Document!=null&&!source.Document.IsInUpdate;}}
@@ -194,7 +230,7 @@ internal void ToggleDocumentNewline(){
         string before=documentNewline,after=before=="\r\n"?"\n":"\r\n",beforeBuffer;
         byte[] beforeMixed;
         var selection=NewlineConverter.SelectionState.Capture(source);
-        double top=source.VerticalOffset,left=source.HorizontalOffset;
+        var anchor=NewlineConverter.ViewAnchor.Capture(source);
         bool applying=DocumentHistory.Applying;
         loading=true;DocumentHistory.Applying=true;
         try{
@@ -202,15 +238,30 @@ internal void ToggleDocumentNewline(){
             documentNewline=after;selection.Restore(source);
         }finally{DocumentHistory.Applying=applying;loading=false;}
         History.RecordNewlineToggle(before,after,beforeBuffer,beforeMixed,selection);
-        SyncSourceHistorySnapshot();RefreshAfterNewlineChange(top,left);UpdateTools();
+        SyncSourceHistorySnapshot();RefreshAfterNewlineChange(anchor);UpdateTools();
     });
 }
-void RefreshAfterNewlineChange(double top,double left){
+void RefreshAfterNewlineChange(NewlineConverter.ViewAnchor anchor){
     sourceOutlineDirty=true;UpdateTitle();if(searchTextPending)RefreshSearchNow();RefreshOutline();
     if(tocData!=null&&livePreview!=null&&LivePreviewAttached&&livePreview.TocSeen)EnsureTocHeadingsSoon();
     source.Focus();
     if(caretRowCheck!=null&&caretRowCheck.Status==System.Windows.Threading.DispatcherOperationStatus.Pending){caretRowCheck.Abort();caretRowCheck=null;}
-    source.UpdateLayout();source.ScrollToVerticalOffset(top);source.ScrollToHorizontalOffset(left);
+    source.UpdateLayout();
+    double top=anchor.Top;
+    if(anchor.HasLine&&source.Document!=null&&source.Document.LineCount>=1){
+        int line=Math.Max(1,Math.Min(anchor.LineNumber,source.Document.LineCount));
+        var view=source.TextArea.TextView;
+        var docLine=source.Document.GetLineByNumber(line);
+        double need=anchor.OffsetInLine+Math.Max(view.ActualHeight,1),covered=0;
+        while(docLine!=null&&covered<need){
+            var visual=view.GetOrConstructVisualLine(docLine);
+            covered+=Math.Max(visual.Height,1);
+            docLine=visual.LastDocumentLine.NextLine;
+        }
+        source.UpdateLayout();
+        top=Math.Max(0,view.GetVisualTopByDocumentLine(line)+anchor.OffsetInLine);
+    }
+    source.ScrollToVerticalOffset(top);source.ScrollToHorizontalOffset(anchor.Left);
 }
 static bool FormatMismatch(string filename,bool textMode){string extension=Path.GetExtension(filename).ToLowerInvariant();return (extension==".txt"&&!textMode)||((extension==".md"||extension==".markdown")&&textMode);}
 internal static int AnsiCodePage(){int page;try{page=Encoding.Default.CodePage;if(page==65001||page<=0)page=System.Globalization.CultureInfo.CurrentUICulture.TextInfo.ANSICodePage;}catch(Exception){page=1252;}return page==65001||page<=0?1252:page;}
@@ -275,15 +326,18 @@ static string ReadTextFile(string name,out Encoding encoding){string version;ret
 static string ReadTextFileVersion(string name,out Encoding encoding,out string version){byte[] bytes;string newline;bool alreadyNormalized;return ReadTextStreamVersion(name,null,false,out encoding,out version,out bytes,out newline,out alreadyNormalized);}
 static string ReadTextFileVersion(string name,out Encoding encoding,out string version,out byte[] bytes){string newline;bool alreadyNormalized;return ReadTextStreamVersion(name,null,true,out encoding,out version,out bytes,out newline,out alreadyNormalized);}
 static string ReadTextFileForOpen(string name,int? codePage,out Encoding encoding,out string version,out byte[] bytes,out string newline,out bool alreadyNormalized){return ReadTextStreamVersion(name,codePage,true,out encoding,out version,out bytes,out newline,out alreadyNormalized);}
-const int ReadChunkBytes=16384;
+const int ReadChunkBytes=FileVersion.BlockBytes;
+const int TranscodeChars=16384,DecodeChars=2*TranscodeChars;
 const int MaxBufferedChars=8*1024*1024;
-static string ReadTextStreamVersion(string name,int? codePage,bool needMixedBytes,out Encoding encoding,out string version,out byte[] bytes,out string newline,out bool alreadyNormalized,Action<DiskStamp> takeStamp=null,CancellationToken cancellation=default(CancellationToken),int? inferredCodePage=null,string expectedFingerprint=null){
+static bool MixedNewlines(int crlf,int lf,int cr){return crlf!=0&&lf!=0||cr!=0&&(crlf!=0||lf!=0);}
+static string ReadTextStreamVersion(string name,int? codePage,bool needMixedBytes,out Encoding encoding,out string version,out byte[] bytes,out string newline,out bool alreadyNormalized,Action<DiskStamp> takeStamp=null,CancellationToken cancellation=default(CancellationToken),int? inferredCodePage=null,string expectedFingerprint=null,OpenedFile opening=null){
     cancellation.ThrowIfCancellationRequested();
-    using(var stream=new FileStream(name,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete,1,FileOptions.SequentialScan)){
+    byte[] rented=null;
+    try{using(var stream=new FileStream(name,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete,1,FileOptions.SequentialScan)){
         cancellation.ThrowIfCancellationRequested();
         if(takeStamp!=null)takeStamp(DiskFile.StampFromHandle(name,stream.SafeFileHandle,null));
         long limit=stream.Length;
-        byte[] byteBuf=new byte[(int)Math.Min(limit,ReadChunkBytes)];
+        byte[] byteBuf=limit<ReadChunkBytes?new byte[(int)limit]:(rented=FileVersion.RentBlock());
         int firstCount=ReadStreamChunk(stream,byteBuf,byteBuf.Length,cancellation);
         int offset=0,detected=0;
         if(codePage!=1200&&firstCount>=4&&byteBuf[0]==0xFF&&byteBuf[1]==0xFE&&byteBuf[2]==0&&byteBuf[3]==0){offset=4;detected=12000;}
@@ -308,8 +362,8 @@ static string ReadTextStreamVersion(string name,int? codePage,bool needMixedByte
         bool automatic=!bom&&!codePage.HasValue;
         for(;;){
             try{
-                text=DecodeStreamText(stream,byteBuf,firstCount,offset,limit,encoding,inferredLegacy.HasValue?expectedFingerprint:null,out version,out crlf,out lf,out cr,cancellation);
-                if(text!=null)break;
+                text=DecodeStreamText(stream,byteBuf,firstCount,offset,limit,encoding,inferredLegacy.HasValue?expectedFingerprint:null,out version,out crlf,out lf,out cr,cancellation,needMixedBytes?opening:null);
+                if(text!=null||(opening!=null&&!Object.ReferenceEquals(opening.Buffer,null)))break;
             }catch(DecoderFallbackException){
                 if(!automatic)throw;
             }
@@ -322,7 +376,8 @@ static string ReadTextStreamVersion(string name,int? codePage,bool needMixedByte
         }
         cancellation.ThrowIfCancellationRequested();
         newline=ChooseNewline(crlf,lf,cr);
-        alreadyNormalized=newline=="\r"||(newline=="\r\n"?(lf==0&&cr==0):(crlf==0&&cr==0));
+        alreadyNormalized=!MixedNewlines(crlf,lf,cr);
+        if(opening!=null)opening.HasBreaks=crlf!=0||lf!=0||cr!=0;
         bytes=null;
         if(!alreadyNormalized&&needMixedBytes){
             long len=stream.Position;
@@ -335,7 +390,7 @@ static string ReadTextStreamVersion(string name,int? codePage,bool needMixedByte
             }
         }
         return text;
-    }
+    }}finally{if(rented!=null)FileVersion.ReleaseBlock(rented);}
 }
 static int ReadStreamChunk(FileStream stream,byte[] buffer,int count,CancellationToken cancellation){
     int total=0;
@@ -365,7 +420,7 @@ sealed class DecodedBuffer {
     }
 }
 sealed class DecodePages {
-    const int PageChars=2*ReadChunkBytes;
+    const int PageChars=DecodeChars;
     static DecodePages spare;
     readonly char[][] blocks=new char[MaxBufferedChars/PageChars][];
     readonly int[] used=new int[MaxBufferedChars/PageChars];
@@ -404,14 +459,30 @@ sealed class DecodePages {
         Interlocked.CompareExchange(ref spare,this,null);
     }
 }
-static string DecodeStreamText(FileStream stream,byte[] byteBuf,int firstCount,int firstOffset,long limit,Encoding encoding,string requiredVersion,out string version,out int crlf,out int lf,out int cr,CancellationToken cancellation){
+static char[] spareDecodedChars;
+static char[] RentChars(int length){
+    if(length<DecodeChars)return new char[length];
+    return Interlocked.Exchange(ref spareDecodedChars,null)??new char[DecodeChars];
+}
+static void ReleaseChars(char[] chars){
+    if(chars==null||chars.Length!=DecodeChars)return;
+    Array.Clear(chars,0,chars.Length);
+    Interlocked.CompareExchange(ref spareDecodedChars,chars,null);
+}
+static string DecodeStreamText(FileStream stream,byte[] byteBuf,int firstCount,int firstOffset,long limit,Encoding encoding,string requiredVersion,out string version,out int crlf,out int lf,out int cr,CancellationToken cancellation,OpenedFile opening){
     Decoder decoder=encoding.GetDecoder();
-    bool single=firstCount==limit;
-    bool wide=!single&&(encoding.CodePage==1200||encoding.CodePage==1201)&&limit<=Int32.MaxValue;
-    bool paged=!single&&!wide&&limit<=MaxBufferedChars&&encoding.GetMaxCharCount((int)limit)<=MaxBufferedChars;
+    int maxChars=encoding.GetMaxCharCount(byteBuf.Length);
+    bool single=firstCount==limit&&maxChars<=DecodeChars;
+    bool utf16=encoding.CodePage==1200||encoding.CodePage==1201;
+    int minBytes=utf16||encoding.CodePage==12000||encoding.CodePage==12001?2:1;
+    var rope=opening!=null&&limit-firstOffset>=SavedBaseline.LargeThresholdChars*minBytes&&limit<=Int32.MaxValue
+        ?new ICSharpCode.AvalonEdit.Utils.Rope<char>():null;
+    string prefixNewline=null;
+    bool wide=rope==null&&!single&&utf16&&limit<=Int32.MaxValue;
+    bool paged=rope==null&&!single&&!wide&&limit<=MaxBufferedChars&&encoding.GetMaxCharCount((int)limit)<=MaxBufferedChars;
     var result=wide?new DecodedBuffer((int)((limit-firstOffset)/sizeof(char))):null;
-    var builder=single||wide||paged?null:new StringBuilder();
-    char[] charBuf=paged?null:new char[encoding.GetMaxCharCount(byteBuf.Length)];
+    var builder=single||wide||paged||rope!=null?null:new StringBuilder();
+    char[] charBuf=paged?null:RentChars(maxChars);
     var pages=paged?DecodePages.Rent():null;
     int used=0;
     crlf=0;lf=0;cr=0;
@@ -427,12 +498,20 @@ static string DecodeStreamText(FileStream stream,byte[] byteBuf,int firstCount,i
                 bool last=chunkCount==0||remaining==0;
                 if(paged)pages.Decode(decoder,byteBuf,byteStart,chunkCount,last,ref crlf,ref lf,ref cr,ref pendingCr);
                 else{
-                    used=decoder.GetChars(byteBuf,byteStart,chunkCount-byteStart,charBuf,0,last);
-                    if(used>0){
+                    bool complete;
+                    do{
+                        int read;
+                        decoder.Convert(byteBuf,byteStart,chunkCount-byteStart,charBuf,0,charBuf.Length,last,out read,out used,out complete);
+                        byteStart+=read;
+                        if(used==0)continue;
                         CountStreamNewlines(charBuf,0,used,ref crlf,ref lf,ref cr,ref pendingCr);
-                        if(wide)result.Append(charBuf,used);
+                        if(rope!=null){
+                            if(MixedNewlines(crlf,lf,cr))continue;
+                            if(crlf!=0||lf!=0||cr!=0)prefixNewline=ChooseNewline(crlf,lf,cr);
+                            rope.InsertRange(rope.Length,charBuf,0,used);
+                        }else if(wide)result.Append(charBuf,used);
                         else if(!single)builder.Append(charBuf,0,used);
-                    }
+                    }while(!complete);
                 }
                 if(last)break;
                 cancellation.ThrowIfCancellationRequested();
@@ -440,16 +519,32 @@ static string DecodeStreamText(FileStream stream,byte[] byteBuf,int firstCount,i
                 chunkCount=stream.Read(byteBuf,0,(int)Math.Min(byteBuf.Length,remaining));
             }
             if(pendingCr)cr++;
-            hash.TransformFinalBlock(byteBuf,0,0);
-            version=Convert.ToBase64String(hash.Hash);
+            version=FileVersion.FinishHash(hash,byteBuf);
         }
         cancellation.ThrowIfCancellationRequested();
         if(requiredVersion!=null&&!String.Equals(version,requiredVersion,StringComparison.Ordinal))return null;
+        if(rope!=null){
+            if(MixedNewlines(crlf,lf,cr)){
+                if(prefixNewline!=null&&prefixNewline!=ChooseNewline(crlf,lf,cr))rope=new ICSharpCode.AvalonEdit.Utils.Rope<char>();
+                else if(rope.Length!=0&&rope[rope.Length-1]=='\r')rope.RemoveRange(rope.Length-1,1);
+                opening.Buffer=new OpenBuffer {Prefix=rope,BodyOffset=firstOffset};
+                return null;
+            }
+            var snapshot=new RopeTextSource(rope);
+            if(rope.Length>=SavedBaseline.LargeThresholdChars){
+                opening.Buffer=new OpenBuffer {Snapshot=snapshot};
+                return null;
+            }
+            var decoded=new ExactTextBuffer(rope.Length);
+            decoded.Append(snapshot,0,rope.Length);
+            return decoded.Finish();
+        }
         if(single)return new string(charBuf,0,used);
         if(wide)return result.Finish();
         return paged?pages.Finish(cancellation):builder.ToString();
     }finally{
         if(pages!=null)pages.Release();
+        ReleaseChars(charBuf);
     }
 }
 static void CountStreamNewlines(char[] chars,int i,int end,ref int crlf,ref int lf,ref int cr,ref bool pendingCr){
@@ -552,19 +647,26 @@ sealed class SaveCapture {
     internal SourceEditor Editor;
     internal TextDocument Document;
     internal ITextSourceVersion Version;
-    internal string Text,Newline;
+    internal string Flat,Newline;
+    internal string Text {get{return Flat??(Flat=Baseline.Snapshot.Text);}}
     internal bool Plain;
     internal SavedBaseline Baseline;
     internal byte[] OriginalBytes;
 }
 SaveCapture CaptureForSave(){
     var document=source==null?null:source.Document;
-    var capture=new SaveCapture {Tab=activeDocument,Editor=source,Document=document,Version=document==null?null:document.Version,Text=text,Newline=documentNewline,Plain=PlainText};
-    if(capture.Text.Length>=SavedBaseline.LargeThresholdChars){
-        if(document!=null&&!sourceMirrorOutdated&&document.TextLength==capture.Text.Length)capture.Baseline=SavedBaseline.Capture(document);
-        else capture.Baseline=new SavedBaseline(new StringTextSource(capture.Text),null);
+    var capture=new SaveCapture {Tab=activeDocument,Editor=source,Document=document,Version=document==null?null:document.Version,Newline=documentNewline,Plain=PlainText};
+    if(document!=null&&(sourceSnapshotDirty||bufferTextElided)&&document.TextLength>=SavedBaseline.LargeThresholdChars){
+        capture.Baseline=SavedBaseline.Capture(document);
+        documentText="";sourceSnapshotDirty=false;bufferTextElided=true;
+    }else{
+        capture.Flat=text;
+        if(capture.Flat.Length>=SavedBaseline.LargeThresholdChars){
+            if(document!=null&&!sourceMirrorOutdated&&document.TextLength==capture.Flat.Length)capture.Baseline=SavedBaseline.Capture(document);
+            else capture.Baseline=new SavedBaseline(new StringTextSource(capture.Flat),null);
+        }
     }
-    if(!HasUnsavedEdits)capture.OriginalBytes=documentOriginalBytes;
+    if(documentOriginalBytes!=null&&!HasUnsavedEdits)capture.OriginalBytes=documentOriginalBytes;
     if(source!=null)source.BreakTypingRun();
     History.SealTypingRun();
     return capture;
@@ -575,8 +677,81 @@ bool SaveCaptureCurrent(SaveCapture capture){
         &&(capture.Document==null||Object.ReferenceEquals(capture.Version,capture.Document.Version));
 }
 bool CanPreserveSaveBytes(SaveCapture capture,Encoding encoding,bool switched){
-    return !switched&&capture.OriginalBytes!=null&&!diskFileMissing&&documentFingerprint!=null&&documentFingerprint!="missing"
+    return !switched&&capture.OriginalBytes!=null&&documentFingerprint!=null
         &&encoding.CodePage==documentEncoding.CodePage&&encoding.GetPreamble().Length==documentEncoding.GetPreamble().Length;
+}
+static int NormalizeBlock(char[] input,int count,string newline,ref char[] output){
+    bool two=newline.Length==2;
+    int i=0;
+    if(two){
+        for(;i<count;i++){
+            char c=input[i];
+            if(c!='\r'&&c!='\n')continue;
+            if(c!='\r'||i+1==count||input[i+1]!='\n')break;
+            i++;
+        }
+        if(i==count)return -1;
+        if(output==null)output=new char[Math.Min(DecodeChars,input.Length*2)];
+        if(i>0)Array.Copy(input,0,output,0,i);
+    }else{
+        if(newline[0]=='\n'||newline[0]=='\r'){
+            char other=newline[0]=='\n'?'\r':'\n';
+            while(i<count&&input[i]!=other)i++;
+        }else while(i<count&&input[i]!='\r'&&input[i]!='\n')i++;
+        if(i==count)return -1;
+        if(i>0&&input[i-1]=='\r')i--;
+        output=input;
+    }
+    int used=i;
+    for(;i<count;i++){
+        char c=input[i];
+        if(c!='\r'&&c!='\n'){output[used++]=c;continue;}
+        if(c=='\r'&&i+1<count&&input[i+1]=='\n')i++;
+        output[used++]=newline[0];
+        if(two)output[used++]=newline[1];
+    }
+    return used;
+}
+static string WriteEncodedSnapshot(Stream stream,ITextSource snapshot,string newline,Encoding encoding){
+    var tree=snapshot as RopeTextSource;
+    var rope=tree==null?null:tree.GetRope();
+    string literal=rope==null?snapshot.Text:null;
+    int length=snapshot.TextLength;
+    int block=newline.Length==2?TranscodeChars:DecodeChars;
+    var encoder=encoding.GetEncoder();
+    using(var hash=FileVersion.CreateHash()){
+        var bytes=FileVersion.RentBlock();
+        char[] input=RentChars(length),output=null;
+        try{
+            byte[] preamble=encoding.GetPreamble();
+            if(preamble.Length!=0){
+                stream.Write(preamble,0,preamble.Length);
+                hash.TransformBlock(preamble,0,preamble.Length,null,0);
+            }
+            for(int at=0;at<length;){
+                int n=Math.Min(length-at,block);
+                if(rope!=null)rope.CopyTo(at,input,0,n);
+                else literal.CopyTo(at,input,0,n);
+                if(at+n<length&&input[n-1]=='\r')n--;
+                at+=n;
+                int used=NormalizeBlock(input,n,newline,ref output);
+                char[] chars=used<0?input:output;
+                if(used<0)used=n;
+                int start=0;
+                bool complete;
+                do{
+                    int read,written;
+                    encoder.Convert(chars,start,used-start,bytes,0,bytes.Length,at==length,out read,out written,out complete);
+                    start+=read;
+                    if(written>0){
+                        stream.Write(bytes,0,written);
+                        hash.TransformBlock(bytes,0,written,null,0);
+                    }
+                }while(!complete);
+            }
+            return FileVersion.FinishHash(hash,bytes);
+        }finally{ReleaseChars(input);FileVersion.ReleaseBlock(bytes);}
+    }
 }
 bool saveRewriteLocked,saveUnlockMeasurementPending;
 void SetSaveRewriteLock(bool value){
@@ -591,22 +766,20 @@ async System.Threading.Tasks.Task WriteConvertedToPathAsync(SaveCapture capture,
     var editor=capture.Editor;
     var document=capture.Document;
     var version=capture.Version;
-    string original=capture.Text;
+    string original=capture.Flat;
     string previousAssetBase=DocumentAssetBasePath(resolvedTarget);
     string baseline=SaveConflictBaseline(resolvedTarget,approvedPath,approvedVersion,expectedPath,expectedVersion);
     byte[] content=CanPreserveSaveBytes(capture,encoding,switched)?capture.OriginalBytes:null;
     bool keepCachedBytes=content!=null;
-    if(content==null){
-        string output=NormalizeLineEndings(original,newline);
-        byte[] preamble=encoding.GetPreamble();byte[] body=encoding.GetBytes(output);
-        if(preamble.Length==0)content=body;else{content=new byte[preamble.Length+body.Length];Array.Copy(preamble,0,content,0,preamble.Length);Array.Copy(body,0,content,preamble.Length,body.Length);}
-    }
+    ITextSource snapshot=original==null?capture.Baseline.Snapshot:new StringTextSource(original);
     Action<string> observe=null;
 #if PROBES
     if(Program.IsSelfTest&&AtomicWriteObserver!=null){var observer=AtomicWriteObserver;observe=delegate(string phase){if(phase!="writing-temp")observer(phase);};}
 #endif
     Func<DiskStamp> commit=delegate{
         string commitVersion=CheckSaveConflict(resolvedTarget,baseline,approvedPath,approvedVersion);
+        if(!keepCachedBytes)return DiskFile.Write(resolvedTarget,delegate(Stream stream){return WriteEncodedSnapshot(stream,snapshot,newline,encoding);},
+            commitVersion,observe,beforeCommit,captureStamp:true);
         var stamp=DiskFile.Write(resolvedTarget,content,commitVersion,observe,beforeCommit,captureStamp:true);
         if(stamp.Fingerprint==null)stamp.Fingerprint=FileVersion.Of(content);
         return stamp;

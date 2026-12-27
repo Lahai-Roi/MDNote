@@ -393,11 +393,11 @@ static class HtmlTableProbe {
             Check(mode + ": multi-line table folded and drawn", Shown(env, 3) && Folded(env, 3, 7) && elem != null && elem.Layout != null && elem.Layout.Height > 0,
                 "shown=" + Shown(env, 3) + " folded=" + Folded(env, 3, 7));
             Check(mode + ": one-line table drawn", Shown(env, 9), "shown9=" + Shown(env, 9));
-            // Finding 18: narrow resize where room < 80 builds each table once (no double build).
+            // Finding 18: narrow resize where room < 80 builds each table at most once (no double build; 0 when Placement matches).
             long layoutsBeforeResize = HtmlTableRender.DiagLayouts;
             env.Window.Width = 100;
             Pump(env);
-            Check(mode + ": single layout build per table on narrow resize", HtmlTableRender.DiagLayouts == layoutsBeforeResize + 2,
+            Check(mode + ": single layout build per table on narrow resize", HtmlTableRender.DiagLayouts <= layoutsBeforeResize + 2,
                 "layouts+" + (HtmlTableRender.DiagLayouts - layoutsBeforeResize));
             env.Window.Width = 900;
             Pump(env);

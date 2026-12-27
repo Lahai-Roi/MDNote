@@ -91,6 +91,7 @@ internal static class RecoveryProbe {
             VerifyRevertedTextRecovery(check);
             VerifyDirtySessionDiskChanges(check);
             VerifyRecreatedFileSession(check);
+            VerifyRecreatedFileSession(check,false);
             VerifyFailedOpenKeepsDocument(outDir,check);
             VerifyPublishStagedFile(outDir,check);
         }catch(Exception ex){all=false;report.Append("EXCEPTION ").Append(ex).Append('\n');}
@@ -810,16 +811,17 @@ internal static class RecoveryProbe {
             }finally{MainWindow.ExternalChangeDialog=null;CloseSessionProbeWindow(window);}
         }
     }
-    static void VerifyRecreatedFileSession(Action<string,bool,string> check){
+    static void VerifyRecreatedFileSession(Action<string,bool,string> check,bool removed=true){
         string file=Path.Combine(RecoveryStore.Root,"session-recreated-"+Guid.NewGuid().ToString("N")+".txt");
         const string body="text kept only in the editor",replacement="written by another program";
         File.WriteAllText(file,body,new UTF8Encoding(false));
+        string original=FileVersion.Read(file);
         var asked=new List<string>();
         MainWindow window=NewSessionProbeWindow();List<RecoveryRecord> group;
         try{
             Call(window,"LoadFileCore",file);window.SetMode(true);
             MainWindow.ExternalChangeDialog=delegate(string kind,string name){asked.Add(kind);return false;};
-            File.Delete(file);window.RunExternalCheck();
+            if(removed){File.Delete(file);window.RunExternalCheck();}
             File.WriteAllText(file,replacement,new UTF8Encoding(false));window.RunExternalCheck();
             group=ReadCapturedGroup(window);
         }finally{MainWindow.ExternalChangeDialog=null;CloseSessionProbeWindow(window);}
@@ -829,7 +831,9 @@ internal static class RecoveryProbe {
         try{
             Call(window,"RestoreSessionGroup",group);
             string notices=String.Join(",",asked.ToArray());
-            check("declining a recreated file keeps the text through a session close",notices=="removed,changed-dirty"&&held&&Unsaved(window)&&SourceText(window)==body&&File.ReadAllText(file)==replacement,
+            check("declining a "+(removed?"recreated":"changed")+" file keeps the text through a session close",
+                notices==(removed?"removed,changed-dirty":"changed")&&held&&Unsaved(window)&&SourceText(window)==body&&File.ReadAllText(file)==replacement
+                    &&(removed||Field<string>(window,"documentFingerprint")==original&&Field<DiskStamp>(window,"documentStamp").Fingerprint==original),
                 "asked=["+notices+"] held="+held+" text="+SourceText(window));
         }finally{CloseSessionProbeWindow(window);}
     }

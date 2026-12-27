@@ -38,6 +38,12 @@ public partial class MainWindow {
     internal void NotifyDiffSourcesChanged() {
         if (diffHostBridge != null) diffHostBridge.RaiseSourcesChanged();
     }
+    bool diffBlockedByDialog;
+    void RefreshDiffAfterDialog() {
+        if (!diffBlockedByDialog || DocumentActionBlocked) return;
+        diffBlockedByDialog = false;
+        NotifyDiffSourcesChanged();
+    }
     void DropReloadedSelection() {
         if (diffHostBridge != null && source != null) diffHostBridge.DocumentReloaded(source.Document);
     }
@@ -262,22 +268,139 @@ public partial class MainWindow {
             return converted[slot];
         }
         string Markdown() {
-            IDataObject data = CapturedPasteData(snapshot, false);
-            string own = MarkdownClipboard.Get(data);
-            if (own != null) return own;
-            string rich = owner.ResolveRichPaste(data, snapshot.Value);
-            return rich == null || AddsNoFormatting(rich, MarkdownClipboard.NormalizeExternal(snapshot.Value)) ? snapshot.Value : rich;
+            if (!String.IsNullOrEmpty(snapshot.Markdown)) return snapshot.Markdown;
+            if (!snapshot.HasHtml && !snapshot.HasRtf && !snapshot.Spreadsheet) return snapshot.Value;
+            if (snapshot.HasHtml && SameHtmlText(snapshot.Html, snapshot.Value)) return snapshot.Value;
+            string rich = owner.ResolveRichPaste(CapturedPasteData(snapshot, false), snapshot.Value);
+            if (rich == null) return snapshot.Value;
+            bool plain = MarkdownClipboard.FirstExternalSpace(snapshot.Value) < 0
+                ? AddsNoFormatting(rich, snapshot.Value) : SamePlainText(rich, snapshot.Value, true);
+            return plain ? snapshot.Value : rich;
+        }
+        static bool UnwrapHtml(string html, ref int from, ref int end, string open, string close, bool trim = true) {
+            if (trim) {
+                while (from < end && PasteSpace(html[from])) from++;
+                while (end > from && PasteSpace(html[end - 1])) end--;
+            }
+            if (end - from < open.Length + close.Length || !PasteEquals(html, from, from + open.Length, open) ||
+                !PasteEquals(html, end - close.Length, end, close)) return false;
+            from += open.Length;
+            end -= close.Length;
+            return true;
+        }
+        static bool SameHtmlText(string html, string plain) {
+            if (String.IsNullOrEmpty(plain) || pasteInTableCell) return false;
+            int a = 0, end = html.Length, b = 0, stop = plain.Length;
+            bool header = html.StartsWith("Version:", StringComparison.OrdinalIgnoreCase);
+            if (header) {
+                a = html.IndexOf('<');
+                if (a < 0) return false;
+            }
+            UnwrapHtml(html, ref a, ref end, "<html>", "</html>");
+            UnwrapHtml(html, ref a, ref end, "<body>", "</body>");
+            bool fragment = UnwrapHtml(html, ref a, ref end, "<!--StartFragment-->", "<!--EndFragment-->");
+            if (header && !fragment) return false;
+            bool pre = UnwrapHtml(html, ref a, ref end, "<pre>", "</pre>");
+            if (pre) {
+                UnwrapHtml(html, ref a, ref end, "<code>", "</code>", false);
+                TrimBreaks(html, ref a, ref end);
+            } else {
+                if (!UnwrapHtml(html, ref a, ref end, "<p>", "</p>") &&
+                    !UnwrapHtml(html, ref a, ref end, "<div>", "</div>")) return false;
+                if (a == end || Char.IsWhiteSpace(html[a]) || Char.IsWhiteSpace(html[end - 1]) ||
+                    !MarkdownPlainText.BareLine(html, a, end)) return false;
+            }
+            TrimBreaks(plain, ref b, ref stop);
+            Dictionary<PasteSlice, char> entities = null;
+            while (a < end && b < stop) {
+                char x = html[a++], y = plain[b++];
+                if (x == '<' || x == '\u200B' || x == '\uFEFF') return false;
+                if (x == '&') {
+                    int semi = MarkdownPlainText.FindEntityEnd(html, a - 1, end);
+                    if (semi < a) return false;
+                    var entity = new PasteSlice(html, a - 1, semi + 2 - a);
+                    if (entities == null) entities = new Dictionary<PasteSlice, char>();
+                    if (!entities.TryGetValue(entity, out x)) {
+                        string decoded = System.Net.WebUtility.HtmlDecode(entity.ToString());
+                        if (decoded.Length != 1 || IsBreak(decoded[0]) || decoded[0] == '\u200B' || decoded[0] == '\uFEFF') return false;
+                        entities.Add(entity, x = decoded[0]);
+                    }
+                    a = semi + 1;
+                }
+                if (!pre && PasteSpace(x) && (x != ' ' || html[a - 2] == ' ')) return false;
+                if (x == '\r') {
+                    if (a < end && html[a] == '\n') a++;
+                    x = '\n';
+                }
+                if (y == '\r') {
+                    if (b < stop && plain[b] == '\n') b++;
+                    y = '\n';
+                }
+                if (x != y && (x == '\u00A0' ? ' ' : x) != (y == '\u00A0' ? ' ' : y)) return false;
+            }
+            return a == end && b == stop;
         }
         static bool AddsNoFormatting(string markdown, string text) {
-            if (String.IsNullOrEmpty(text)) return false;
-            string rich = MarkdownClipboard.CanonicalNewlines(markdown).Trim('\n'), plain = MarkdownClipboard.CanonicalNewlines(text).Trim('\n');
-            int first = rich.IndexOf('\n'), last = rich.LastIndexOf('\n');
-            if (first >= 3 && last > first) {
-                string fence = rich.Substring(0, first);
-                if (fence.Trim('`').Length == 0 && String.Equals(rich.Substring(last + 1), fence, StringComparison.Ordinal))
-                    return String.Equals(rich.Substring(first + 1, last - first - 1).Trim('\n'), plain, StringComparison.Ordinal);
+            return !String.IsNullOrEmpty(text) && SamePlainText(markdown, text, false);
+        }
+        static bool IsBreak(char c) { return c == '\r' || c == '\n'; }
+        static void TrimBreaks(string value, ref int from, ref int end) {
+            while (from < end && IsBreak(value[from])) from++;
+            while (end > from && IsBreak(value[end - 1])) end--;
+        }
+        static bool UnwrapFence(string rich, ref int from, ref int end) {
+            int first = from;
+            while (first < end && rich[first] == '`') first++;
+            int width = first - from;
+            if (width < 3 || first == end || !IsBreak(rich[first])) return false;
+            int body = first + (rich[first] == '\r' && first + 1 < end && rich[first + 1] == '\n' ? 2 : 1);
+            int last = end - width;
+            if (last <= body || !IsBreak(rich[last - 1]) || String.CompareOrdinal(rich, from, rich, last, width) != 0) return false;
+            from = body;
+            end = last;
+            TrimBreaks(rich, ref from, ref end);
+            return true;
+        }
+        static bool SamePlainText(string rich, string plain, bool external) {
+            int a = 0, b = 0, end = rich.Length, stop = plain.Length;
+            TrimBreaks(rich, ref a, ref end);
+            TrimBreaks(plain, ref b, ref stop);
+            bool decoded = false, escapes = false;
+            if (!UnwrapFence(rich, ref a, ref end)) {
+                int amp = rich.IndexOf('&', a, end - a);
+                escapes = rich.IndexOf('\\', a, end - a) >= 0;
+                if (amp >= 0 && rich.IndexOf(';', amp, end - amp) >= 0 ||
+                    rich.IndexOf(MarkdownPlainText.EscapeLead, a, end - a) >= 0 ||
+                    escapes && (rich.IndexOf('`', a, end - a) >= 0 || rich.IndexOf('<', a, end - a) >= 0)) {
+                    rich = MarkdownPlainText.DecodeLiteral(MarkdownClipboard.CanonicalNewlines(rich.Substring(a, end - a)));
+                    a = 0;
+                    end = rich.Length;
+                    decoded = true;
+                    escapes = false;
+                }
             }
-            return String.Equals(MarkdownPlainText.DecodeLiteral(rich), plain, StringComparison.Ordinal);
+            if (!external && !decoded && !escapes && end - a == stop - b &&
+                String.CompareOrdinal(rich, a, plain, b, end - a) == 0) return true;
+            while (b < stop) {
+                char y = plain[b++];
+                if (external && y >= '\u00A0') {
+                    if (y == '\u00A0') y = ' ';
+                    else if (MarkdownClipboard.RemoveExternalSpace(plain, b - 1)) continue;
+                }
+                if (a >= end) return false;
+                char x = rich[a++];
+                if (escapes && x == '\\' && a < end && MarkdownPlainText.EscapablePunctuation.IndexOf(rich[a]) >= 0) x = rich[a++];
+                if (y == '\r') {
+                    if (b < stop && plain[b] == '\n') b++;
+                    y = '\n';
+                }
+                if (x == '\r' && !decoded) {
+                    if (a < end && rich[a] == '\n') a++;
+                    x = '\n';
+                }
+                if (x != y) return false;
+            }
+            return a == end;
         }
     }
 
@@ -333,7 +456,7 @@ public partial class MainWindow {
             if (option == null) return false;
             DocumentTab tab = option.IsTab ? option.TabToken as DocumentTab : null;
             if (tab != null) return Object.ReferenceEquals(tab, owner.activeDocument) ? owner.PlainText : tab.PlainText;
-            return String.Equals(Path.GetExtension(option.FullPath), ".txt", StringComparison.OrdinalIgnoreCase);
+            return MainWindow.IsPlainTextPath(option.FullPath);
         }
         DiffSnapshotData FailedSnapshot(string key, DiffSourceOption option) {
             return new DiffSnapshotData { ErrorKey = key, ErrorMessage = owner.T(key), DisplayTitle = option.Label };
@@ -401,17 +524,14 @@ public partial class MainWindow {
                 DocumentTab tab = option.TabToken as DocumentTab;
                 if (tab == null || !owner.documents.Contains(tab))
                     return new DiffSnapshotData { ErrorKey = "선택한 탭이 닫혔습니다.", ErrorMessage = owner.T("선택한 탭이 닫혔습니다."), DisplayTitle = option.Label };
-                if (Object.ReferenceEquals(tab, owner.activeDocument) && owner.source != null && owner.source.Document != null) {
+                TextDocument document = Object.ReferenceEquals(tab, owner.activeDocument) && owner.source != null ? owner.source.Document : null;
+                if (document == null && tab.Source != null) document = tab.Source.Document;
+                if (document != null) {
+                    ITextSourceVersion version = document.Version;
+                    ITextSource retained = owner.diffWindow == null ? null : owner.diffWindow.PublishedTabText(version);
                     return new DiffSnapshotData {
-                        Text = owner.source.Document.CreateSnapshot(),
-                        Version = owner.source.Document.Version, CodePage = explicitCp, InferredCodePage = inferredCp, ExpectedFingerprint = expectedFp,
-                        DisplayTitle = option.Label
-                    };
-                }
-                if (tab.Source != null && tab.Source.Document != null) {
-                    return new DiffSnapshotData {
-                        Text = tab.Source.Document.CreateSnapshot(),
-                        Version = tab.Source.Document.Version, CodePage = explicitCp, InferredCodePage = inferredCp, ExpectedFingerprint = expectedFp,
+                        Text = retained ?? document.CreateSnapshot(),
+                        Version = version, CodePage = explicitCp, InferredCodePage = inferredCp, ExpectedFingerprint = expectedFp,
                         DisplayTitle = option.Label
                     };
                 }
@@ -441,7 +561,9 @@ public partial class MainWindow {
             if (loaded.Error is FileNotFoundException || loaded.Error is DirectoryNotFoundException)
                 throw new FileNotFoundException(owner.T("파일을 찾을 수 없습니다."), loaded.Error);
             if (loaded.Error != null) throw loaded.Error;
-            descriptor.Text = new StringTextSource(loaded.Buffer ?? loaded.Text ?? "");
+            OpenBuffer buffer = loaded.Buffer;
+            if (!Object.ReferenceEquals(buffer, null) && buffer.Snapshot != null) descriptor.Text = buffer.Snapshot;
+            else descriptor.Text = new StringTextSource(Object.ReferenceEquals(buffer, null) ? loaded.Text ?? "" : buffer.Text);
             descriptor.LastWriteTimeUtc = loaded.Stamp.Utc;
             descriptor.FileLength = loaded.Stamp.Length;
             descriptor.NeedsDiskRead = false;
@@ -474,6 +596,7 @@ public partial class MainWindow {
             return a != null && b != null && (a.IsSelection || b.IsSelection) && a.IsTab && b.IsTab && Object.ReferenceEquals(a.TabToken, b.TabToken);
         }
         public bool CanApplyHunkTo(DiffSourceOption target, DiffSourceOption sourceOption) {
+            if (owner.IsDocumentDialogOpen) owner.diffBlockedByDialog = true;
             if (target == null || !target.IsTab || owner.fileOpenClosed || owner.DocumentActionBlocked || IsPartAndWhole(target, sourceOption)) return false;
             DocumentTab tab = target.TabToken as DocumentTab;
             if (tab == null || !owner.documents.Contains(tab)) return false;

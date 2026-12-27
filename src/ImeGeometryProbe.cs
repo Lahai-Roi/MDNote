@@ -60,6 +60,7 @@ internal static class ImeGeometryProbe {
             RunRectangleCommit(3);
             RunRectangleUnselectedForeground();
             RunKoreanPersistentPark();
+            RunCompositionLifecycle();
         }catch(Exception ex){Check("exception",false,ex.ToString().Replace('\r',' ').Replace('\n',' '));}
         finally{Program.IsSelfTest=oldSelfTest;ProbeDefaults.Live=oldLive;SourceEditor.KoreanLayoutOverride=null;}
         File.WriteAllText(Path.Combine(outFolder,"ime-geometry-probe.txt"),report.ToString(),new UTF8Encoding(false));
@@ -72,6 +73,44 @@ internal static class ImeGeometryProbe {
     static string N(double value){return Double.IsNaN(value)?"NaN":value.ToString("0.##",System.Globalization.CultureInfo.InvariantCulture);}
     static void Pump(){Dispatcher.CurrentDispatcher.Invoke(DispatcherPriority.ApplicationIdle,new Action(delegate{}));}
     static void PumpAll(){Pump();Pump();}
+
+    static void RunCompositionLifecycle(){
+        var editor=new SourceEditor {Text="abc"};
+        var window=new Window {Content=editor,Width=400,Height=200,ShowActivated=false,ShowInTaskbar=false,Left=-20000,Top=-20000};
+        var mouse=typeof(SourceEditor).GetField("imeBtnWindow",Members);
+        var hook=typeof(SourceEditor).GetField("imeSource",Members);
+        var capture=typeof(SourceEditor).GetField("imeCapturing",Members);
+        try{
+            window.Show();PumpAll();
+            int released=0;
+            editor.NativeCompositionOverride=delegate{return true;};
+            editor.SimulateImeComposition();
+            editor.RunAfterComposition(delegate{released++;},false);
+            Call(editor,"ArmPressCaret",2,editor.Document);
+            var press=(DispatcherTimer)typeof(SourceEditor).GetField("imeBtnTimer",Members).GetValue(editor);
+            var timeout=(DispatcherTimer)typeof(SourceEditor).GetField("imeTimer",Members).GetValue(editor);
+            var hwnd=PresentationSource.FromVisual(window) as HwndSource;
+            bool armed=hwnd!=null&&hook.GetValue(editor)==hwnd&&mouse.GetValue(editor)==window&&press.IsEnabled&&timeout.IsEnabled;
+            window.Content=null;PumpAll();
+            Check("unload releases mouse and IME hooks and timers",armed&&!editor.IsLoaded&&mouse.GetValue(editor)==null&&hook.GetValue(editor)==null&&!press.IsEnabled&&!timeout.IsEnabled,
+                "armed="+armed+" press="+press.IsEnabled+" timeout="+timeout.IsEnabled);
+            window.Content=editor;PumpAll();
+            Check("tab reload rehooks IME and restarts pending timeout",editor.IsLoaded&&hwnd!=null&&hook.GetValue(editor)==hwnd&&timeout.IsEnabled&&editor.HasParkedCommand&&released==0,
+                "timeout="+timeout.IsEnabled+" released="+released);
+            editor.NativeCompositionOverride=delegate{return false;};
+            editor.SimulateImeTimeout();PumpAll();
+            Check("reloaded timeout releases command once",released==1&&!timeout.IsEnabled&&!editor.HasQueuedCompositionActions,"released="+released);
+
+            editor.SimulateImeCommit(1);
+            capture.SetValue(editor,true);
+            try{
+                bool handled=editor.CommitCompositionText("reentrant CPS_CANCEL");
+                editor.CompleteCompositionForViewSwitch();
+                Check("reentrant cancellation consumes completion without recapture",handled&&editor.IsImeCommitInput&&editor.PendingCommitOnly&&editor.Text=="abc",
+                    "handled="+handled+" capturing="+editor.IsImeCommitInput+" pending="+editor.PendingCommitOnly);
+            }finally{capture.SetValue(editor,false);}
+        }finally{editor.NativeCompositionOverride=null;editor.ResetCompositionSimulation();window.Close();PumpAll();}
+    }
 
     // What one build of the caret's visual line holds.
     sealed class Snap {
@@ -561,7 +600,6 @@ internal static class ImeGeometryProbe {
         Form drawn;bool readDrawn=ReadForm(hwnd,out drawn);
         Check(name+" form stays parked while the string is drawn",readDrawn&&drawn.X<=-10000,
             "form="+FormText(hwnd)+", start="+N(wantStart.X)+","+N(wantStart.Y)+", line bottom y="+N(wantBottom.Y));
-        // AvalonEdit's caret placement writes the form at the caret, after the string; the IMN_SETCOMPOSITIONWINDOW it causes (sent here by hand) puts the start back.
         IntPtr context=ImmGetContext(hwnd);
         if(context!=IntPtr.Zero){
             try{Form atCaret=drawn;atCaret.X=(int)wantStart.X+40;atCaret.Y=(int)wantStart.Y;ImmSetCompositionWindow(context,ref atCaret);}finally{ImmReleaseContext(hwnd,context);}
@@ -667,6 +705,104 @@ internal static class ImeGeometryProbe {
             window.SetText("");window.Close();PumpAll();
         }
     }
+    static void CheckKoreanScroll(SourceEditor editor,IntPtr hwnd,bool composing){
+        string name=composing?"korean composing":"korean between syllables";
+        var source=HwndSource.FromHwnd(hwnd);
+        var view=editor.TextArea.TextView;
+        var type=typeof(SourceEditor);
+        var boxes=type.GetField("imeKoreanBoxes",Members);
+        var parked=type.GetField("imeParkedWindow",Members);
+        var queued=type.GetField("imeCandidateQueued",Members);
+        var known=type.GetField("imeStartKnown",Members);
+        var scrollTick=type.GetField("imeLastScrollTick",Members);
+        var release=type.GetMethod("ReleaseImeUiState",Members,null,new Type[]{typeof(IntPtr),typeof(bool),typeof(bool)},null);
+        editor.CaretOffset=editor.Document.GetLineByNumber(5).Offset;
+        editor.ScrollToVerticalOffset(0);PumpAll();
+        SendMessage(hwnd,WM_IME_STARTCOMPOSITION,IntPtr.Zero,IntPtr.Zero);
+        if(!composing)SendMessage(hwnd,WM_IME_ENDCOMPOSITION,IntPtr.Zero,IntPtr.Zero);
+        PumpAll();
+        Form form;
+        Check(name+" initial park",(bool)type.GetField("imeComposing",Members).GetValue(editor)==composing&&(bool)boxes.GetValue(null)&&
+            (IntPtr)parked.GetValue(null)==hwnd&&ReadForm(hwnd,out form)&&form.X==-32000,FormText(hwnd));
+        LiveCompositionGeometry.Apply(editor,source);
+        double offscreen=Math.Max(view.ActualHeight,view.DefaultLineHeight*12);
+        foreach(double offset in new[]{view.DefaultLineHeight,offscreen,0.0}){
+            bool above=offset==offscreen;
+            double previous=view.VerticalOffset;
+            known.SetValue(editor,true);
+            ((System.Windows.Controls.Primitives.IScrollInfo)view).SetVerticalOffset(offset);
+            Check(name+" displacement clears start",previous!=view.VerticalOffset&&!(bool)known.GetValue(editor),"offset="+view.VerticalOffset);
+            view.InvalidateMeasure();editor.UpdateLayout();
+            var v5=view.GetVisualLine(5);
+            Check(name+" caret viewport",above?v5==null:v5!=null,"offset="+view.VerticalOffset);
+            long before=LiveCompositionGeometry.NativeWrites;
+            LiveCompositionGeometry.Apply(editor,source);
+            long writes=LiveCompositionGeometry.NativeWrites-before;
+            Check(name+" scroll preserves form",writes==0&&ReadForm(hwnd,out form)&&form.X==-32000,"writes="+writes+" "+FormText(hwnd));
+            Check(name+" skips AvalonEdit without candidate",(bool)Call(editor,"KeepCjkCompositionWindow")&&!(bool)queued.GetValue(editor),FormText(hwnd));
+        }
+        if(!composing){
+            boxes.SetValue(null,false);
+            IntPtr context=ImmGetContext(hwnd);
+            try{
+                Form moved=new Form{Style=0x0020,X=40,Y=40,Right=300,Bottom=300};
+                ImmSetCompositionWindow(context,ref moved);
+            }finally{ImmReleaseContext(hwnd,context);boxes.SetValue(null,true);}
+            Check(name+" external form displaced",ReadForm(hwnd,out form)&&form.X==40,FormText(hwnd));
+            SendMessage(hwnd,0x0282,new IntPtr(0x000B),IntPtr.Zero);
+            Check(name+" notify re-parks",ReadForm(hwnd,out form)&&form.X==-32000,FormText(hwnd));
+            int old=unchecked(Environment.TickCount-200);
+            type.GetField("imeLastCompositionTick",Members).SetValue(editor,old);
+            scrollTick.SetValue(editor,old);
+            ((System.Windows.Controls.Primitives.IScrollInfo)view).SetVerticalOffset(view.DefaultLineHeight);
+            Call(editor,"ImeProc",hwnd,0x0288,new IntPtr(6),IntPtr.Zero,false);
+            Check(name+" scroll request keeps park",(bool)boxes.GetValue(null)&&ReadForm(hwnd,out form)&&form.X==-32000,FormText(hwnd));
+            editor.UpdateLayout();
+            scrollTick.SetValue(editor,old);
+            Call(editor,"ImeProc",hwnd,0x0288,new IntPtr(6),IntPtr.Zero,false);
+            SendMessage(hwnd,0x0282,new IntPtr(0x000B),IntPtr.Zero);
+            Check(name+" stationary Hanja handback",!(bool)boxes.GetValue(null)&&(IntPtr)parked.GetValue(null)==IntPtr.Zero&&ReadForm(hwnd,out form)&&form.X!=-32000,FormText(hwnd));
+            type.GetMethod("ParkImeForm",Members).Invoke(null,new object[]{hwnd});
+            boxes.SetValue(null,true);
+        }
+        release.Invoke(editor,new object[]{hwnd,true,true});
+        SendMessage(hwnd,0x0282,new IntPtr(0x000B),IntPtr.Zero);
+        Check(name+" forced handback",!(bool)boxes.GetValue(null)&&(IntPtr)parked.GetValue(null)==IntPtr.Zero&&ReadForm(hwnd,out form)&&form.X!=-32000,FormText(hwnd));
+        if(composing)SendMessage(hwnd,WM_IME_ENDCOMPOSITION,IntPtr.Zero,IntPtr.Zero);
+    }
+    static void CheckKoreanOffscreenFallback(SourceEditor editor,IntPtr hwnd){
+        var view=editor.TextArea.TextView;
+        var type=typeof(SourceEditor);
+        var release=type.GetMethod("ReleaseImeUiState",Members,null,new Type[]{typeof(IntPtr),typeof(bool),typeof(bool)},null);
+        var restoreParked=type.GetMethod("RestoreParkedForm",Members);
+        editor.CaretOffset=0;editor.ScrollToVerticalOffset(0);PumpAll();
+        IntPtr context=ImmGetContext(hwnd);
+        try{
+            Form line1=new Form{Style=0x0020,X=51,Y=104,Left=40,Top=100,Right=740,Bottom=470};
+            ImmSetCompositionWindow(context,ref line1);
+        }finally{ImmReleaseContext(hwnd,context);}
+        SendMessage(hwnd,WM_IME_STARTCOMPOSITION,IntPtr.Zero,IntPtr.Zero);
+        SendMessage(hwnd,WM_IME_ENDCOMPOSITION,IntPtr.Zero,IntPtr.Zero);PumpAll();
+        editor.CaretOffset=editor.Document.GetLineByNumber(50).Offset;
+        editor.ScrollToLine(49);PumpAll();
+        SendMessage(hwnd,WM_IME_STARTCOMPOSITION,IntPtr.Zero,IntPtr.Zero);PumpAll();
+        ((System.Windows.Controls.Primitives.IScrollInfo)view).SetVerticalOffset(0);
+        view.InvalidateMeasure();editor.UpdateLayout();
+        ImeScreenPoint line1Screen=new ImeScreenPoint{X=51,Y=104};ClientToScreen(hwnd,ref line1Screen);
+        IntPtr buffer=Marshal.AllocHGlobal(36);
+        try{
+            for(int i=0;i<36;i+=4)Marshal.WriteInt32(buffer,i,0);
+            Marshal.WriteInt32(buffer,0,36);
+            IntPtr answer=SendMessage(hwnd,0x0288,new IntPtr(6),buffer);
+            int py=Marshal.ReadInt32(buffer,12);
+            Check("korean offscreen IMR_QUERYCHARPOSITION skips stale line-1 form",answer.ToInt64()==1&&py>line1Screen.Y+300,"result="+answer+" py="+py+" line1ScreenY="+line1Screen.Y);
+        }finally{Marshal.FreeHGlobal(buffer);}
+        restoreParked.Invoke(editor,null);
+        Form restored;
+        Check("korean offscreen Hanja restore skips stale line-1 form",ReadForm(hwnd,out restored)&&restored.X!=-32000&&restored.Y>104+300,FormText(hwnd));
+        release.Invoke(editor,new object[]{hwnd,true,true});
+        SendMessage(hwnd,WM_IME_ENDCOMPOSITION,IntPtr.Zero,IntPtr.Zero);PumpAll();
+    }
     static void RunKoreanPersistentPark(){
         var window=new MainWindow {ShowInTaskbar=false,ShowActivated=true,Width=760,Height=540,Left=-20000,Top=-20000};
         try{
@@ -692,6 +828,10 @@ internal static class ImeGeometryProbe {
             var restoreParked=typeof(SourceEditor).GetMethod("RestoreParkedForm",Members);
             var manyLines=new StringBuilder();for(int i=0;i<120;i++)manyLines.Append("줄 ").Append(i).Append('\n');
             window.SetText(manyLines.ToString());window.SetMode(true);PumpAll();
+            editor.TextArea.Focus();PumpAll();
+            CheckKoreanScroll(editor,hwnd,true);
+            CheckKoreanScroll(editor,hwnd,false);
+            CheckKoreanOffscreenFallback(editor,hwnd);
             editor.CaretOffset=0;editor.ScrollToLine(110);PumpAll();
             park.Invoke(null,new object[]{hwnd});
             koreanBoxesField.SetValue(null,true);

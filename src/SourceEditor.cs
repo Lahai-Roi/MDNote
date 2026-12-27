@@ -36,6 +36,8 @@ internal double MeasureMilliseconds;internal int MeasureCalls;protected override
 #endif
 internal event EventHandler SelectionChanged;internal event EventHandler<DocumentChangeEventArgs> ContentDelta;TextDocument trackedDocument;
 bool documentUpdating,selectionChangedDuringUpdate;
+ITextSourceVersion updateStartVersion;
+int updateStartSel,updateStartLen,updateStartCaret;
 void TrackDocument(){
     EndAltBoxDrag();selectionChangedDuringUpdate=false;imeRectangleRefused=false;
     ClearCapturedImeResult();ClearDeferredImeSelection();ClearCommitPending();
@@ -56,12 +58,18 @@ void DocumentChanging(object sender,DocumentChangeEventArgs args){
     LineMarks.BeforeChange((TextDocument)sender,args.Offset,args.RemovalLength,args.InsertionLength);
     LargeHeapTrim.NoteActivity();
 }
-void DocumentUpdateStarted(object sender,EventArgs e){documentUpdating=true;DocumentHistory.BeginEditGroup((TextDocument)sender,SelectionStart,HistorySelectionLength(),InputArea.Typing||typedKeyArmed,typingBroken,typedBackspaceArmed,HasSelectedText());}
+void DocumentUpdateStarted(object sender,EventArgs e){var doc=(TextDocument)sender;documentUpdating=true;selectionChangedDuringUpdate=false;updateStartVersion=doc.Version;updateStartSel=lastSelectionStart;updateStartLen=lastSelectionLength;updateStartCaret=lastCaret;DocumentHistory.BeginEditGroup(doc,SelectionStart,HistorySelectionLength(),InputArea.Typing||typedKeyArmed,typingBroken,typedBackspaceArmed,HasSelectedText());}
 void DocumentUpdateFinished(object sender,EventArgs e){
+    var doc=(TextDocument)sender;
     bool committed=false;
     try{committed=DocumentHistory.EndEditGroup(SelectionStart,HistorySelectionLength());}finally{documentUpdating=false;EndTypingRun();}
     if(committed&&!DocumentHistory.Applying)typingBroken=false;
-    if(selectionChangedDuringUpdate){selectionChangedDuringUpdate=false;if(SelectionChanged!=null)SelectionChanged(this,EventArgs.Empty);}
+    if(selectionChangedDuringUpdate){
+        selectionChangedDuringUpdate=false;
+        bool moved=lastSelectionStart!=updateStartSel||lastSelectionLength!=updateStartLen||lastCaret!=updateStartCaret;
+        if((committed||moved||!Object.ReferenceEquals(updateStartVersion,doc.Version))&&SelectionChanged!=null)SelectionChanged(this,EventArgs.Empty);
+    }
+    updateStartVersion=null;
 }
 internal void RunBulkUpdate(Action apply){var document=Document;if(document==null){apply();return;}document.BeginUpdate();try{TextArea.ClearSelection();apply();}finally{document.EndUpdate();}}
 int HistorySelectionLength(){var rectangle=TextArea.Selection as ICSharpCode.AvalonEdit.Editing.RectangleSelection;if(rectangle!=null&&RectangleSelectionHelper.HasMultipleRows(rectangle))return 0;return SelectionLength;}
@@ -201,6 +209,7 @@ void NotifySelectionChanged(){
 }
 internal void NotifyToolsChanged(){if(SelectionChanged!=null)SelectionChanged(this,EventArgs.Empty);}
 internal SourceEditor():base(new SafeAutomationTextArea()){TextArea.CommandBindings.Insert(0,new System.Windows.Input.CommandBinding(System.Windows.Input.ApplicationCommands.SelectAll,SelectAllExecuted));TextArea.KeepImeCompositionWindow=KeepCjkCompositionWindow;DocumentChanged+=delegate{TrackDocument();};TrackDocument();Options.EnableHyperlinks=false;Options.EnableEmailHyperlinks=false;Options.AllowScrollBelowDocument=false;Options.ConvertTabsToSpaces=false;TextArea.SelectionChanged+=delegate{NotifySelectionChanged();};TextArea.Caret.PositionChanged+=delegate{NotifySelectionChanged();ScheduleCompositionFont();CaretPositionChangedForCommit(null,EventArgs.Empty);};TextArea.TextView.VisualLinesChanged+=delegate{ScheduleCompositionFont();};TextArea.TextEntering+=ImeResultEntering;TextArea.TextEntering+=TypingEntering;TextArea.TextEntered+=TypingEntered;TextArea.TextEntering+=CompositionCommitEntering;TextArea.TextEntering+=RectangleTextEntering;TextArea.AddHandler(System.Windows.Input.TextCompositionManager.TextInputEvent,new System.Windows.Input.TextCompositionEventHandler(TypingInputEnded),true);
+TextArea.TextView.ScrollOffsetChanged+=OnViewScrollOffsetChanged;
 TextArea.AddHandler(System.Windows.Input.CommandManager.PreviewExecutedEvent,new System.Windows.Input.ExecutedRoutedEventHandler(TypingCommandExecuting),true);
 AddHandler(System.Windows.Controls.Primitives.ScrollBar.ScrollEvent,new System.Windows.Controls.Primitives.ScrollEventHandler(delegate{ExternalScrollVersion++;}),true);
 AddHandler(System.Windows.Input.Mouse.PreviewMouseWheelEvent,new System.Windows.Input.MouseWheelEventHandler(delegate{ExternalScrollVersion++;}),true);
@@ -324,7 +333,7 @@ internal bool AcceptLateImeCommit(string text){
     int at=imeCommitTarget,landed,consumedPending;
     bool duplicate=ConsumeCapturedImeResult(text,out consumedPending);
     imeCommitPending=Math.Max(0,imeCommitPending-consumedPending);
-    bool deferred=imeSelectionRejected||imeCommitDeferredSelection is RectangleSelection||imeJapaneseSelection;
+    bool deferred=imeSelectionRejected||imeCommitDeferredSelection is RectangleSelection||imeDeferredTextSelection;
     if(!duplicate&&TryInsertImeResult(at,text,out landed))imeCommitTarget=landed;
     if(imeCommitPending<=0){ClearCommitPending();if(deferred)CancelCompositionSession();NotifyCompositionSettledIfIdle();}
     if(ImeTrace.Enabled)ImeTrace.Write("late commit adopted text="+TraceText(text)+" at="+at+" pending="+imeCommitPending+" focus="+MainWindow.FocusName());
@@ -374,7 +383,7 @@ void ExpireComposition(string reason,bool deferUiRelease){
         if(deferUiRelease)Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input,new Action(delegate{if(!imeComposing)ReleaseImeUiState();}));
         if(ImeTrace.Enabled)ImeTrace.Write("composing cleared reason="+reason+" active=False pending=0");
     }
-    if(!imeComposing&&imeCommitPending<=0&&imeJapaneseSelection&&!imeCapturing){ClearCommitPending();CancelCompositionSession();}
+    if(!imeComposing&&imeCommitPending<=0&&imeDeferredTextSelection&&!imeCapturing){ClearCommitPending();CancelCompositionSession();}
     if(imeCommitPending<=0)NotifyCompositionSettledIfIdle();
 }
 // The Korean IME can send WM_IME_ENDCOMPOSITION before delivering the final result.
@@ -433,16 +442,16 @@ ICSharpCode.AvalonEdit.Editing.Selection imeDeferredSelection,imeCommitDeferredS
 ITextSourceVersion imeDeferredVersion,imeCommitSelectionVersion;
 ISegment imeCommitSelection;
 System.Text.StringBuilder imeSelectionResult;
-bool imeSelectionRejected,imeJapaneseSelection;
+bool imeSelectionRejected,imeDeferredTextSelection;
 int imeDeferredCaret;
 internal void DeferImeSelection(){imeDeferredSelection=TextArea.Selection;imeDeferredVersion=Document.Version;}
-void ClearDeferredImeSelection(){imeDeferredSelection=null;imeDeferredVersion=null;imeJapaneseSelection=false;}
+void ClearDeferredImeSelection(){imeDeferredSelection=null;imeDeferredVersion=null;imeDeferredTextSelection=false;}
 void RememberCommitTypingState(){
     imeCommitTypingRemembered=true;imeCommitTypingBroken=typingBroken;
     if(imeDeferredSelection==null&&RectangleSelectionHelper.HasMultipleRows(TextArea.Selection as RectangleSelection)&&Document!=null)DeferImeSelection();
     bool validDeferred=imeDeferredSelection!=null&&(imeDeferredSelection is RectangleSelection||Object.ReferenceEquals(imeDeferredSelection,TextArea.Selection))&&
-        Document!=null&&Object.ReferenceEquals(imeDeferredVersion,Document.Version)&&(!imeJapaneseSelection||imeDeferredCaret==CaretOffset);
-    imeSelectionRejected=(imeDeferredSelection is RectangleSelection||imeJapaneseSelection)&&!validDeferred;
+        Document!=null&&Object.ReferenceEquals(imeDeferredVersion,Document.Version)&&(!imeDeferredTextSelection||imeDeferredCaret==CaretOffset);
+    imeSelectionRejected=(imeDeferredSelection is RectangleSelection||imeDeferredTextSelection)&&!validDeferred;
     imeCommitSelection=validDeferred?imeDeferredSelection.SurroundingSegment:null;
     imeCommitDeferredSelection=validDeferred?imeDeferredSelection:null;
     imeCommitSelectionVersion=imeCommitSelection==null?null:imeDeferredVersion;
@@ -480,7 +489,7 @@ bool ShouldBatchImeGap(int at,string text){
 }
 bool TryInsertImeResult(int at,string text,out int landed){
     var selection=imeCommitSelection;var deferred=imeCommitDeferredSelection;var version=imeCommitSelectionVersion;
-    if(imeSelectionRejected||deferred is RectangleSelection||imeJapaneseSelection||imeSelectionResult!=null){
+    if(imeSelectionRejected||deferred is RectangleSelection||imeDeferredTextSelection||imeSelectionResult!=null){
         landed=at;
         if(imeSelectionRejected||selection==null||Document==null||!Object.ReferenceEquals(Document.Version,version)){
             imeSelectionRejected=imeCommitPending>0;imeSelectionResult=null;return false;
@@ -947,9 +956,9 @@ if(imeCommitTarget<0)RememberCommitTypingState();imeCommitTarget=CaretOffset;ime
 void CompositionCommitEntering(object sender,System.Windows.Input.TextCompositionEventArgs e){
 if(e.Handled||String.IsNullOrEmpty(e.Text))return;
 if(imeCommitTarget>=0&&(!Object.ReferenceEquals(Document,imeCommitTargetDocument)||(!imeResultEntering&&!ImeBusy&&unchecked(Environment.TickCount-imeCommitTargetTick)>250)))ClearCommitPending();
-if(imeCommitTarget<0&&(imeJapaneseSelection||DeferredRectangleIme())&&(imeResultEntering||imeCapturing||imeComposing)){
+if(imeCommitTarget<0&&(imeDeferredTextSelection||DeferredRectangleIme())&&(imeResultEntering||imeCapturing||imeComposing)){
     RememberCommitTypingState();
-    imeCommitTarget=imeJapaneseSelection?imeDeferredCaret:CaretOffset;imeCommitTargetDocument=Document;
+    imeCommitTarget=imeDeferredTextSelection?imeDeferredCaret:CaretOffset;imeCommitTargetDocument=Document;
 }
 int landed;
 if(imeCommitTarget<0){
@@ -998,16 +1007,16 @@ internal MarkdownLivePreview.Session RectangleEditSession{
 internal bool RefusesRectangleEdit(){
     return (RectangleEditSession!=null||TableRectangleGuard)&&MarkdownLivePreview.Session.RectangleRowsProtected(TextArea,RectangleEditSession);
 }
-MarkdownLivePreview.GuardOutcome PrepareImeSelection(bool japanese){
+MarkdownLivePreview.GuardOutcome PrepareImeSelection(bool deferTextSelection){
     var selection=TextArea.Selection;
-    if(!japanese||Document==null||selection.IsEmpty||RectangleSelectionHelper.HasMultipleRows(selection as RectangleSelection))return ClearSelectionForImeComposition();
+    if(!deferTextSelection||Document==null||selection.IsEmpty||RectangleSelectionHelper.HasMultipleRows(selection as RectangleSelection))return ClearSelectionForImeComposition();
     ClearDeferredImeSelection();
     var segment=selection.SurroundingSegment;
     var session=RectangleEditSession;
     if(segment==null||segment.Length<=0||session!=null&&!session.CanReplaceSelectionForIme(segment.Offset,segment.Length))
         return MarkdownLivePreview.GuardOutcome.Refused;
     DeferImeSelection();
-    imeDeferredCaret=CaretOffset;imeJapaneseSelection=true;
+    imeDeferredCaret=CaretOffset;imeDeferredTextSelection=true;
     return MarkdownLivePreview.GuardOutcome.Applied;
 }
 internal MarkdownLivePreview.GuardOutcome ClearSelectionForImeComposition(){
@@ -1058,15 +1067,16 @@ internal bool RefuseRectangleImeStart(IntPtr hwnd){
 }
 IntPtr ImeProc(IntPtr hwnd,int msg,IntPtr wParam,IntPtr lParam,ref bool handled){
     if(msg==0x010D)ClearCapturedImeResult();
-    IntPtr response=ProcessImeMessage(hwnd,msg,wParam,lParam,ref handled,msg==0x010D&&JapaneseLayout());
+    bool deferSelectionStart=msg==0x010D&&!KoreanLayout()&&CjkLayout();
+    IntPtr response=ProcessImeMessage(hwnd,msg,wParam,lParam,ref handled,deferSelectionStart);
     if(msg==0x010D||msg==0x010F||msg==0x010E)NotifyCompositionState();
     return response;
 }
-IntPtr ProcessImeMessage(IntPtr hwnd,int msg,IntPtr wParam,IntPtr lParam,ref bool handled,bool japaneseStart){
+IntPtr ProcessImeMessage(IntPtr hwnd,int msg,IntPtr wParam,IntPtr lParam,ref bool handled,bool deferSelectionStart){
 if(msg==0x010D&&!imeRectangleCancelling){imeRectangleRefused=false;if(TextArea.IsKeyboardFocused&&!IsReadOnly){
 if(RefuseRectangleImeStart(hwnd)){EndCompositionInline(false,IntPtr.Zero,false);handled=true;return IntPtr.Zero;}
-if((japaneseStart||CjkLayout())&&!(imeDeferredSelection!=null&&Object.ReferenceEquals(imeDeferredSelection,TextArea.Selection)&&Document!=null&&Object.ReferenceEquals(imeDeferredVersion,Document.Version))){
-if(PrepareImeSelection(japaneseStart)==MarkdownLivePreview.GuardOutcome.Refused){
+if((deferSelectionStart||CjkLayout())&&!(imeDeferredSelection!=null&&Object.ReferenceEquals(imeDeferredSelection,TextArea.Selection)&&Document!=null&&Object.ReferenceEquals(imeDeferredVersion,Document.Version))){
+if(PrepareImeSelection(deferSelectionStart)==MarkdownLivePreview.GuardOutcome.Refused){
 EndRectangleIme();
 imeRectangleRefused=true;
 IntPtr refusedContext=hwnd==IntPtr.Zero?IntPtr.Zero:ImmGetContext(hwnd);
@@ -1107,11 +1117,11 @@ else if(msg==0x0281&&wParam!=IntPtr.Zero){QueueCompositionFont(hwnd);
 long contextFlags=lParam.ToInt64();if((contextFlags&0x80000000L)!=0&&TextArea.IsKeyboardFocused&&CjkLayout()){handled=true;return DefWindowProcW(hwnd,msg,wParam,new IntPtr(unchecked((int)(contextFlags&0x7FFFFFFFL))));}}
 else if(msg==0x0051){ScheduleImeUi();if(!KoreanLayout())ReleaseImeUiState(true);}
 else if(msg==0x0282){long notify=wParam.ToInt64()&0xFFFF;if(notify==0x000A||notify==0x000B)ScheduleCompositionFont();
-if(notify==0x000B&&imeComposing&&TextArea.IsKeyboardFocused&&KoreanLayout()&&!imeHanjaAtCaret&&!NativeCompositionHere()&&ParkImeForm(hwnd)){handled=true;return IntPtr.Zero;}
+if(notify==0x000B&&imeKoreanBoxes&&SuppressCompositionFormWrite()&&ParkImeForm(hwnd)){handled=true;return IntPtr.Zero;}
 if(notify==0x000B&&imeComposing&&!imeCandidateQueued&&TextArea.IsKeyboardFocused&&CjkLayout()&&(!KoreanLayout()||imeHanjaAtCaret||NativeCompositionHere())&&imeInline!=null&&imeInline.Text!=null){imeCandidateQueued=true;Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background,new Action(PlaceImeCandidate));}}
 if(msg==0x0288){long request=wParam.ToInt64();if(ImeTrace.Enabled)ImeTrace.Write("ime request 0x"+request.ToString("X")+" composing="+imeComposing+" focused="+TextArea.IsKeyboardFocused);
 // Window moves and resizes can also issue IMR_QUERYCHARPOSITION without a preceding composition update.
-if(request==0x0006&&TextArea.IsKeyboardFocused&&KoreanLayout()&&unchecked(Environment.TickCount-imeLastCompositionTick)>100&&!imeWindowSizing&&!ImeWindowMovedSinceComposition(hwnd)&&((imeComposing&&!imeHanjaAtCaret)||(!imeComposing&&imeParkedWindow==hwnd))){if(imeComposing)imeHanjaAtCaret=true;RestoreParkedForm();if(ImeTrace.Enabled)ImeTrace.Write("ime hanja (lone request)");}
+if(request==0x0006&&TextArea.IsKeyboardFocused&&KoreanLayout()&&unchecked(Environment.TickCount-imeLastCompositionTick)>100&&!imeWindowSizing&&!ImeWindowMovedSinceComposition(hwnd)&&!RecentTick(imeHasScroll,imeLastScrollTick,Environment.TickCount,100)&&((imeComposing&&!imeHanjaAtCaret)||(!imeComposing&&imeParkedWindow==hwnd))){if(imeComposing)imeHanjaAtCaret=true;RestoreParkedForm();if(ImeTrace.Enabled)ImeTrace.Write("ime hanja (lone request)");}
 if(request==0x0006&&lParam!=IntPtr.Zero&&TextArea.IsKeyboardFocused&&(KoreanLayout()||AnswersCharPositionForCjk())&&AnswerCharPosition(hwnd,lParam)){handled=true;return new IntPtr(1);}}
 return IntPtr.Zero;}
 bool AnswersCharPositionForCjk(){
@@ -1119,6 +1129,7 @@ bool AnswersCharPositionForCjk(){
     return true;
 }
 bool KeepCjkCompositionWindow(){
+    if(SuppressCompositionFormWrite())return true;
     bool keep=imeComposing&&imeInline!=null&&imeInline.Text!=null&&TextArea.IsKeyboardFocused&&!KoreanLayout()&&CjkLayout();
     if(keep&&!imeCandidateQueued){imeCandidateQueued=true;Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background,new Action(PlaceImeCandidate));}
     return keep;
@@ -1221,17 +1232,19 @@ bool ImeCharPositionClientCore(System.Windows.Interop.HwndSource source,int char
     }
     else if(legacyPath&&ImeStartRecent()){at.X=(int)(imeStartClient.X+ImeCharOffset(imeStartDrawn,imeStartLength,charPos,toDevice.M11));at.Y=(int)imeStartClient.Y;height=Math.Max(1,(int)Math.Round(imeStartHeight));path="remembered";}
     else if(!caret.IsEmpty){Point top=toDevice.Transform(toRoot.Transform(caret.TopLeft));Point bottom=toDevice.Transform(toRoot.Transform(caret.BottomLeft));at.X=(int)top.X;at.Y=(int)top.Y;height=Math.Max(1,(int)Math.Round(bottom.Y-top.Y));path="caret";}
-    else if(!legacyPath){
+    else{
         Rect constructed;ImeInlineElement constructedDrawn;
-        if(!ConstructCaretCharRect(out constructed,out constructedDrawn))return false;
-        Point top=toDevice.Transform(toRoot.Transform(constructed.TopLeft));Point bottom=toDevice.Transform(toRoot.Transform(constructed.BottomLeft));
-        height=Math.Max(1,(int)Math.Round(bottom.Y-top.Y));
-        double charOffset=constructedDrawn!=null?ImeCharOffset(constructedDrawn.DrawnLine,constructedDrawn.Text==null?0:constructedDrawn.Text.Length,charPos,toDevice.M11):0;
-        at.X=(int)(top.X+charOffset);at.Y=(int)top.Y;
-        path="constructed";
+        if(ConstructCaretCharRect(out constructed,out constructedDrawn)){
+            Point top=toDevice.Transform(toRoot.Transform(constructed.TopLeft));Point bottom=toDevice.Transform(toRoot.Transform(constructed.BottomLeft));
+            height=Math.Max(1,(int)Math.Round(bottom.Y-top.Y));
+            double charOffset=constructedDrawn!=null?ImeCharOffset(constructedDrawn.DrawnLine,constructedDrawn.Text==null?0:constructedDrawn.Text.Length,charPos,toDevice.M11):0;
+            at.X=(int)(top.X+charOffset);at.Y=(int)top.Y;
+            if(legacyPath&&at.X==-32000)at.X=-31999;
+            path="constructed";
+        }
+        else if(legacyPath&&imeCaretFormSaved){saved=true;at=imeCaretForm.ptCurrentPos;height=Math.Max(1,(int)Math.Round(TextArea.TextView.DefaultLineHeight*toDevice.M22));path="saved";}
+        else return false;
     }
-    else if(imeCaretFormSaved){saved=true;at=imeCaretForm.ptCurrentPos;height=Math.Max(1,(int)Math.Round(TextArea.TextView.DefaultLineHeight*toDevice.M22));path="saved";}
-    else return false;
     Point a=toDevice.Transform(toRoot.Transform(new Point(0,0))),b=toDevice.Transform(toRoot.Transform(new Point(ActualWidth,ActualHeight)));
     docTop.X=(int)a.X;docTop.Y=(int)a.Y;docBottom.X=(int)b.X;docBottom.Y=(int)b.Y;
     return true;
@@ -1285,7 +1298,7 @@ void NoteImeComposition(long flags,string resultText,int compositionLength){
     if(resultLength>0){imeCommitPending+=resultLength;imeCommitPendingTick=Environment.TickCount;imeResultDelivered=false;ArmImeTimeout();}
     if(compositionLength>0){imeComposing=true;imeCompositionEnded=false;imeResultDelivered=false;if(!imeSessionOpen)BeginImeSession();StartPressWatch();return;}
     if(compositionLength==0){
-        if(!imeJapaneseSelection||imeCommitPending>0||imeResultDelivered)FinishImeComposition();
+        if(!imeDeferredTextSelection||imeCommitPending>0||imeResultDelivered)FinishImeComposition();
         return;
     }
     imeComposing=true;if(!imeSessionOpen)BeginImeSession();
@@ -1293,7 +1306,7 @@ void NoteImeComposition(long flags,string resultText,int compositionLength){
 void FinishImeComposition(){
     EndCompositionInline(false,IntPtr.Zero,false);imeCompositionEnded=true;imeCompositionFreeTick=Environment.TickCount;imeHasCompositionFree=true;
     if(imeCommitPending==0){
-        if(imeJapaneseSelection){if(imeCapturing)return;ClearCommitPending();}
+        if(imeDeferredTextSelection){if(imeCapturing)return;ClearCommitPending();}
         CancelCompositionSession();NotifyCompositionSettledIfIdle();
     }
 }
@@ -1360,8 +1373,8 @@ internal static bool KoreanLayout(){
 #endif
     return (GetKeyboardLayout(0).ToInt64()&0x3FF)==0x12;
 }
-static bool JapaneseLayout(){return (GetKeyboardLayout(0).ToInt64()&0x3FF)==0x11;}
-static bool CjkLayout(){if(KoreanLayout())return true;long lang=GetKeyboardLayout(0).ToInt64()&0x3FF;return lang==0x12||lang==0x11||lang==0x04;}
+static bool NonKoreanCjkLayout(IntPtr layout){long lang=layout.ToInt64()&0x3FF;return lang==0x11||lang==0x04;}
+static bool CjkLayout(){return KoreanLayout()||NonKoreanCjkLayout(GetKeyboardLayout(0));}
 byte[] imeAttrs;int imeCursor=-1;bool imeCandidateQueued;
 [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]struct ImeRect{public int Left;public int Top;public int Right;public int Bottom;}
 [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]struct ImeCandForm{public int dwIndex;public int dwStyle;public ImeScreenPoint ptCurrentPos;public ImeRect rcArea;}
@@ -1414,6 +1427,7 @@ static void RestoreHiddenImeBoxes(){
 }
 bool IsParkedOnThisWindow(){return imeParkedWindow!=IntPtr.Zero&&imeSource!=null&&imeParkedWindow==imeSource.Handle;}
 bool KeepKoreanImeParked(){return TextArea.IsKeyboardFocused&&KoreanLayout()&&!NativeCompositionHere()&&!imeHanjaAtCaret&&!IsReadOnly&&!FocusInOtherTextInput(TextArea);}
+internal bool SuppressCompositionFormWrite(){return KeepKoreanImeParked()&&(imeComposing||(imeKoreanBoxes&&IsParkedOnThisWindow()));}
 void ReleaseImeUiState(bool force=false){ReleaseImeUiState(imeParkedWindow,TextArea.IsKeyboardFocusWithin,force);}
 void ReleaseImeUiState(IntPtr hwnd,bool editorStillFocused,bool force=false){
     if(!force&&KeepKoreanImeParked())return;
@@ -1738,6 +1752,13 @@ internal ImeInlineElement ImeDrawnElement(){
     if(visual==null||visual.IsDisposed||visual.Elements==null)return null;
     foreach(var element in visual.Elements){var ime=element as ImeInlineElement;if(ime!=null&&ime.BuiltOffset==offset)return ime;}
     return null;
+}
+bool imeHasScroll;int imeLastScrollTick;double imeLastScrollX,imeLastScrollY;
+void OnViewScrollOffsetChanged(object sender,EventArgs e){
+    var view=TextArea.TextView;
+    double x=view.HorizontalOffset,y=view.VerticalOffset;
+    if(x==imeLastScrollX&&y==imeLastScrollY)return;
+    imeLastScrollX=x;imeLastScrollY=y;imeLastScrollTick=Environment.TickCount;imeHasScroll=true;imeStartKnown=false;
 }
 Point imeStartClient;double imeStartHeight;bool imeStartKnown;int imeStartTick,imeStartLine,imeStartLength;System.Windows.Media.TextFormatting.TextLine imeStartDrawn;
 void RememberImeStart(Point start,double height,ImeInlineElement element){

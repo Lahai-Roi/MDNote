@@ -100,6 +100,8 @@ internal static class CompareProbe {
         RunCase("selection apply", SelectionApply);
         RunCase("selection lost", SelectionLost);
         RunCase("clipboard reads", ClipboardReads);
+        RunCase("refresh width", RefreshWidth);
+        RunCase("refresh replaced width", RefreshReplacedWidth);
         RunCase("clipboard conversion", ClipboardConversion);
         RunCase("clipboard source text", ClipboardSourceText);
         RunCase("clipboard empty", ClipboardEmpty);
@@ -418,7 +420,13 @@ internal static class CompareProbe {
         const string text = "o1\rs1\n\no2";
         var document = new TextDocument(text);
         var frame = new DiffFrame(document, 2, 3);
-        bool refused = FrameArrow(frame, 2, 0, new[] { "" }, "\n") == null && FrameArrow(frame, 2, 1, new[] { "", "x" }, "\n") == null && FrameArrow(frame, 2, 1, new string[0], "\n") == null;
+        int offset, length;
+        string value;
+        Check("reject blank insertion across protected CR",
+            !DocumentDiff.TryBuildHunkEdit(document, 2, 3, 2, 0, new[] { "" }, 1, 1, "\n", out offset, out length, out value), document.Text);
+        Check("reject replacement across protected CR",
+            !DocumentDiff.TryBuildHunkEdit(document, 2, 3, 2, 1, new[] { "", "x" }, 1, 2, "\n", out offset, out length, out value), document.Text);
+        bool refused = FrameArrow(frame, 2, 1, new string[0], "\n") == null;
         Check("frame refuses to rewrite a lone CR above", refused && document.Text == text && Slice(frame) == "s1\n", document.Text);
         FrameStep step = FrameArrow(frame, 2, 1, new[] { "x" }, "\n");
         Check("frame below a lone CR takes other lines", step != null && document.Text == "o1\rx\n\no2" && Slice(frame) == "x\n", document.Text);
@@ -715,6 +723,49 @@ internal static class CompareProbe {
         } finally { CloseWindow(window); }
     }
 
+    static void RefreshWidth() {
+        MainWindow window = NewWindow();
+        try {
+            string lines = new string('한', 300) + "\n" + new string('i', 301) + "\n";
+            window.CompareProbeDocument(lines + "mine", "\n", false);
+            DiffWindow win = OpenSelection(window, 1, 3, lines + "old");
+            if ((bool)Get(win, "wordWrap")) Call(win, "ToggleWordWrap");
+            foreach (bool unified in new[] { false, true }) {
+                win.ToggleUnified(unified);
+                Settle(win);
+                var bar = (System.Windows.Controls.Primitives.ScrollBar)Get(win, "hScrollBar");
+                double before = bar.Maximum;
+                bar.Value = before;
+                Clip(lines + (unified ? "other" : "new"));
+                Call(win, "RefreshAll");
+                bool ready = Settle(win);
+                Check("refresh keeps horizontal range unified=" + unified, ready && before > 0 &&
+                    bar.Visibility == Visibility.Visible && bar.Maximum >= before - 1 && bar.Value >= before - 1,
+                    before + " -> " + bar.Maximum + ", offset " + bar.Value);
+            }
+        } finally { CloseWindow(window); }
+    }
+    static void RefreshReplacedWidth() {
+        MainWindow window = NewWindow();
+        try {
+            string tail = "\n" + new string('i', 301);
+            window.CompareProbeDocument("mine" + tail, "\n", false);
+            DiffWindow win = OpenSelection(window, 1, 2, new string('한', 300) + tail);
+            if ((bool)Get(win, "wordWrap")) Call(win, "ToggleWordWrap");
+            foreach (bool unified in new[] { false, true }) {
+                win.ToggleUnified(unified);
+                Settle(win);
+                var bar = (System.Windows.Controls.Primitives.ScrollBar)Get(win, "hScrollBar");
+                double before = bar.Maximum;
+                string replacement = new string(unified ? '한' : '글', 300) + tail;
+                Clip(replacement);
+                Call(win, "RefreshAll");
+                Check("same-width replacement unified=" + unified, Settle(win) && LeftText(win) == replacement &&
+                    before > 0 && bar.Visibility == Visibility.Visible && bar.Maximum >= before - 1,
+                    before + " -> " + bar.Maximum);
+            }
+        } finally { CloseWindow(window); }
+    }
     static void ClipboardReads() {
         MainWindow window = NewWindow();
         try {

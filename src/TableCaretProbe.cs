@@ -1987,8 +1987,78 @@ internal static class TableCaretProbe {
             RunSelectionBoundaries(window);
             RunJoinAndHistoryCases(window);
             RunFenceBudgetCase();
+            RunPendingImage(window.livePreview);
+            RunGridContracts(window);
         }catch(Exception ex){Check("table boundary suite "+width,false,ex.ToString());}
         finally{hideMarkers=hide;ProbeDefaults.Live=live;if(window!=null)CloseWindow(window);}
+    }
+    static void RunPendingImage(MarkdownLivePreview.Session session){
+        using(var cache=new MarkdownLivePreview.ImageCache(session)){
+            const System.Reflection.BindingFlags flags=System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Instance;
+            var entries=(LinkedList<MarkdownLivePreview.ImageEntry>)typeof(MarkdownLivePreview.ImageCache).GetField("lru",flags).GetValue(cache);
+            var files=typeof(MarkdownLivePreview.ImageCache).GetField("files",flags);
+            string prefix="file:///C:/mdnote-missing-"+Guid.NewGuid().ToString("N")+"-";
+            double w,h;
+            cache.CellBitmap(prefix+"0.png",out w,out h);
+            var first=entries.First.Value;
+            cache.CellBitmap(prefix+"0.png",out w,out h);
+            Check("same pending file starts one load",first.Loading&&first.Started&&entries.Count==1&&(int)files.GetValue(cache)==1,
+                "entries="+entries.Count+" files="+files.GetValue(cache));
+            cache.RefreshVisible();
+            for(int i=1;i<=48;i++)cache.CellBitmap(prefix+i+".png",out w,out h);
+            cache.CellBitmap(prefix+"0.png",out w,out h);
+            Check("pending image survives cache pressure outside visible set",
+                first.Loading&&entries.Count==48&&Object.ReferenceEquals(entries.First.Value,first),"entries="+entries.Count);
+        }
+    }
+    static void RunGridContracts(MainWindow window){
+        var table=new MarkdownLivePreview.TableLayout(window.source.Document.GetLineByNumber(1));
+        table.EnsureColumns(2);
+        foreach(int count in new[]{3,2}){
+            table.PublishedCount=count==3?2:3;
+            table.Grow[0]=315;table.SampledMinima[0]=190;
+            table.ResetColumns(table.PublishedCount);
+            bool held=table.Grow[0]==315&&table.SampledMinima[0]==190;
+            table.ResetColumns(count);
+            Check("grid change to "+count+" columns drops prior growth and minima",
+                held&&table.Grow[0]==0&&table.SampledMinima[0]==0,"grow="+table.Grow[0]+" minimum="+table.SampledMinima[0]);
+        }
+        var empty=new double[3];
+        var wide=MarkdownLivePreview.TableWidths(empty,empty,3,904,true);
+        var narrow=MarkdownLivePreview.TableWidths(empty,empty,3,304,true);
+        Check("base widths shrink to fit three columns",wide[0]>100&&MarkdownLivePreview.ColumnFloor(304,3)==100&&Math.Abs(narrow[0]-100)<.01&&
+            Math.Abs(narrow[1]-100)<.01&&Math.Abs(narrow[2]-100)<.01,Join(wide)+" -> "+Join(narrow));
+
+        window.SetText("| A | B |\n|---|---|\n|   | <br> |\n| "+new string('가',120)+" | x |\n");LongLineBench.Idle();
+        var session=window.livePreview;
+        var info=session.Info(window.source.Document.GetLineByNumber(3));
+        var row=info.Row;
+        var projection=new MarkdownLivePreview.TableProjection(info,row);
+        for(int c=0;c<2;c++)for(int r=0;r<=c;r++){
+            int at=projection.SliceAt(c,r),offset=info.Cells[c].Start+4*r;
+            Check("empty caret cell "+c+" slice "+r,at>=0&&row.Slices[c][r].Length==0&&projection.IsStop(at)&&
+                projection.Map[at]==offset&&projection.Reverse[offset]==at,"column="+at+" offset="+offset);
+        }
+        var source=session.Info(window.source.Document.GetLineByNumber(4));
+        table.Count=2;table.Dirty=true;
+        var original=new MarkdownLivePreview.RowLayout(source,table,session,false);
+        projection=new MarkdownLivePreview.TableProjection(source,original);
+        int length=original.Slices[0][0].Length;
+        int end=projection.SliceAt(0,0)+length,next=projection.SliceAt(0,1),boundary=source.Cells[0].Start+length;
+        Check("wrap maps forward and retains previous end",length>0&&next>end&&projection.Reverse[boundary]==next&&
+            projection.IsStop(next)&&projection.Map[next]==boundary&&projection.IsStop(end)&&projection.Map[end]==boundary,
+            "end="+end+" next="+next+" canonical="+projection.Reverse[boundary]);
+        string text=source.Text.Insert(source.Cells[0].End,"나");
+        var edited=new MarkdownLivePreview.LineInfo{Text=text,Table=true,PlainTable=true,Cells=MarkdownLivePreview.SplitCells(text),Row=original};
+        var same=new MarkdownLivePreview.RowLayout(edited,table,session,false);
+        table.Widths[0]=340;table.Grid=null;
+        var wider=new MarkdownLivePreview.RowLayout(edited,table,session,false);
+        edited.Row=null;
+        var fresh=new MarkdownLivePreview.RowLayout(edited,table,session,false);
+        Check("appended wrapped cell reflows only at changed width",same.Slices[0][0].Length==length&&
+            wider.Widths[0]>original.Widths[0]&&fresh.Slices[0][0].Length>length&&
+            wider.Slices[0][0].Length==fresh.Slices[0][0].Length&&wider.Slices[0].Count==fresh.Slices[0].Count,
+            "first lengths="+length+"/"+same.Slices[0][0].Length+"/"+wider.Slices[0][0].Length+"/"+fresh.Slices[0][0].Length);
     }
     static void SelectRange(MainWindow window,int anchor,int active){
         var area=window.source.TextArea;
@@ -2279,6 +2349,9 @@ internal static class TableCaretProbe {
         Check(tag+" Enter below a table makes a paragraph line, never a row",
             document.Text==enterTable+"\n\n문단"&&enterLine==4,
             "caret line="+enterLine+", text=["+FlatText(document.Text)+"]");
+        window.Undo();LongLineBench.Idle();
+        Check(tag+" one Undo removes separator and text but keeps Enter",document.Text==enterTable+"\n",
+            "text=["+FlatText(document.Text)+"]");
         // B4: the no-reveal delete at a cell edge. Backspace on the last visible character
         // before a hidden closing marker deletes that character; the next typed character
         // must stay in the SAME cell, never the previous one.
@@ -2847,6 +2920,31 @@ internal static class TableCaretProbe {
                 Check("r56 extra table cell caret does not throw and clamps to rendered column",
                     r56Elem!=null&&r56Cols==2&&r56Cells==3&&r56Idx==-1&&r56BoxOk&&r56Right>r56Left,
                     "elem="+(r56Elem!=null)+" cols="+r56Cols+" cells="+r56Cells+" idx="+r56Idx+" boxOk="+r56BoxOk+" left="+r56Left+" right="+r56Right);
+
+                r56Win.SetText("| Method | Note |\n| --- | --- |\n| `GET` | first |\n| `GET` | second |\n| ==hi== | third |\n| ==hi== | fourth |\n");
+                LongLineBench.Idle();
+                r56View.EnsureVisualLines();
+                bool adjShadesOk=true;string adjDetail="";
+                for(int ln=3;ln<=6;ln++){
+                    var vl=r56View.GetVisualLine(ln);
+                    MarkdownLivePreview.TableRowElement el=vl!=null?LiveTableSelectionLayer.RenderedRow(vl):null;
+                    bool ok=el!=null&&el.Row!=null&&el.Row.HasShades&&el.Info!=null&&Object.ReferenceEquals(el.Info.Row,el.Row);
+                    if(!ok){adjShadesOk=false;adjDetail+="L"+ln+"(has="+(el!=null&&el.Row!=null&&el.Row.HasShades)+",sync="+(el!=null&&el.Info!=null&&Object.ReferenceEquals(el.Info.Row,el.Row))+") ";}
+                }
+                Check("T14 adjacent shaded table rows preserve RowLayout.HasShades",adjShadesOk,adjDetail);
+                r56Win.SetOutlinePanel(true);LongLineBench.Idle();
+                r56Win.ApplyOutlineDragWidthNow(220);r56Win.UpdateLayout();LongLineBench.Idle();
+                r56Win.ApplyOutlineDragWidthNow(280);r56Win.UpdateLayout();LongLineBench.Idle();
+                r56View.EnsureVisualLines();
+                bool resizeShadesOk=true;string resizeDetail="";
+                for(int ln=3;ln<=6;ln++){
+                    var vl=r56View.GetVisualLine(ln);
+                    MarkdownLivePreview.TableRowElement el=vl!=null?LiveTableSelectionLayer.RenderedRow(vl):null;
+                    bool ok=el!=null&&el.Row!=null&&el.Row.HasShades&&el.Info!=null&&Object.ReferenceEquals(el.Info.Row,el.Row);
+                    if(!ok){resizeShadesOk=false;resizeDetail+="L"+ln+"(has="+(el!=null&&el.Row!=null&&el.Row.HasShades)+",sync="+(el!=null&&el.Info!=null&&Object.ReferenceEquals(el.Info.Row,el.Row))+") ";}
+                }
+                r56Win.SetOutlinePanel(false);LongLineBench.Idle();
+                Check("T14 table width resize preserves RowLayout.HasShades and row sync",resizeShadesOk,resizeDetail);
             }finally{CloseWindow(r56Win);hideMarkers=prevHide;}
         }catch(Exception ex){Check("r48 table regressions",false,ex.ToString());}
         finally{CloseWindow(window);}

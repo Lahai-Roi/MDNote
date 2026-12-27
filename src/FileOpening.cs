@@ -350,7 +350,118 @@ bool ActivateOpenFile(string full,DiskFile.Target target=null,bool ownedByRunnin
     if(!ownedByRunningOperation)pendingActivateTab=null;
     SelectTabForSwitch(tab);return true;
 }
-sealed class OpenedFile {internal string Text,Buffer,Newline,Fingerprint;internal Encoding Encoding;internal byte[] Bytes;internal DiskStamp Stamp;internal Exception Error;internal DiskFile.Target Target {get{return Stamp==null?null:Stamp.Target;}}}
+sealed class OpenBuffer {
+    internal string Text;
+    internal ICSharpCode.AvalonEdit.Document.RopeTextSource Snapshot;
+    internal ICSharpCode.AvalonEdit.Utils.Rope<char> Prefix;
+    internal int BodyOffset;
+    public static implicit operator OpenBuffer(string value){return value==null?null:new OpenBuffer {Text=value};}
+    public static implicit operator string(OpenBuffer buffer){
+        if(Object.ReferenceEquals(buffer,null))return null;
+        if(buffer.Text==null){
+            var text=new ExactTextBuffer(buffer.Snapshot.TextLength);
+            text.Append(buffer.Snapshot,0,buffer.Snapshot.TextLength);
+            buffer.Text=text.Finish();
+        }
+        return buffer.Text;
+    }
+}
+sealed class OpenedFile {internal string Text,Newline,Fingerprint;internal OpenBuffer Buffer;internal bool HasBreaks;internal Encoding Encoding;internal byte[] Bytes;internal DiskStamp Stamp;internal Exception Error;internal DiskFile.Target Target {get{return Stamp==null?null:Stamp.Target;}}}
+internal sealed class ExactTextBuffer {
+    readonly DecodedBuffer result;
+    readonly char[] block;
+    int used;
+    internal ExactTextBuffer(int length){
+        result=new DecodedBuffer(length);
+        block=new char[Math.Min(TranscodeChars,Math.Max(1,length))];
+    }
+    void Flush(){result.Append(block,used);used=0;}
+    internal void Append(string value,int start,int count){
+        while(count>0){
+            int n=Math.Min(count,block.Length-used);
+            value.CopyTo(start,block,used,n);
+            used+=n;start+=n;count-=n;
+            if(used==block.Length)Flush();
+        }
+    }
+    internal void Append(ICSharpCode.AvalonEdit.Document.ITextSource source,int start,int count){
+        if(count==0)return;
+        var tree=source as ICSharpCode.AvalonEdit.Document.RopeTextSource;
+        var rope=tree==null?null:tree.GetRope();
+        using(var reader=rope==null?source.CreateReader(start,count):null){
+            while(count>0){
+                int n=Math.Min(count,block.Length-used);
+                if(rope!=null)rope.CopyTo(start,block,used,n);
+                else if(reader.ReadBlock(block,used,n)!=n)throw new EndOfStreamException();
+                used+=n;start+=n;count-=n;
+                if(used==block.Length)Flush();
+            }
+        }
+    }
+    internal string Finish(){if(used>0)Flush();return result.Finish();}
+}
+static string NormalizeBufferNewlines(string value,string newline,CancellationToken cancellation){
+    if(value.Length<SavedBaseline.LargeThresholdChars||(newline!="\n"&&newline!="\r"&&newline!="\r\n"))
+        return NormalizeLineEndings(value,newline);
+    int first=newline=="\n"?value.IndexOf('\r'):0;
+    if(first<0||newline=="\r"&&value.IndexOf('\n')<0)return value;
+    int length=value.Length,changed=-1,run=0;
+    ExactTextBuffer result=null;
+    for(;;){
+        cancellation.ThrowIfCancellationRequested();
+        for(int i=first;i<value.Length;i++){
+            char c=value[i];
+            if(c!='\r'&&c!='\n')continue;
+            int width=c=='\r'&&i+1<value.Length&&value[i+1]=='\n'?2:1;
+            if(width!=newline.Length||c!=newline[0]){
+                if(result==null){
+                    if(changed<0)changed=i;
+                    length=checked(length+(newline.Length-width));
+                }else{
+                    result.Append(value,run,i-run);result.Append(newline,0,newline.Length);
+                    run=i+width;
+                }
+            }
+            i+=width-1;
+        }
+        if(result!=null){result.Append(value,run,value.Length-run);return result.Finish();}
+        if(changed<0)return value;
+        result=new ExactTextBuffer(length);
+        first=changed;
+    }
+}
+static void NormalizeOpenSnapshot(OpenBuffer buffer,byte[] bytes,Encoding encoding,string newline,CancellationToken cancellation){
+    var rope=buffer.Prefix;
+    var decoder=encoding.GetDecoder();
+    char[] input=new char[TranscodeChars],output=null;
+    int offset=buffer.BodyOffset,skip=rope.Length,carry=0;
+    for(;;){
+        cancellation.ThrowIfCancellationRequested();
+        int take=Math.Min(bytes.Length-offset,ReadChunkBytes),read,decoded;
+        bool complete;
+        decoder.Convert(bytes,offset,take,input,carry,input.Length-carry,offset+take==bytes.Length,out read,out decoded,out complete);
+        offset+=read;
+        bool last=complete&&offset==bytes.Length;
+        int count=carry+decoded;
+        if(skip>0){
+            int trim=Math.Min(count,skip);
+            count-=trim;skip-=trim;
+            if(count>0)Array.Copy(input,trim,input,0,count);
+        }
+        carry=!last&&count!=0&&input[count-1]=='\r'?1:0;
+        count-=carry;
+        if(count>0){
+            int used=NormalizeBlock(input,count,newline,ref output);
+            if(used<0)rope.InsertRange(rope.Length,input,0,count);
+            else rope.InsertRange(rope.Length,output,0,used);
+        }
+        if(last)break;
+        if(carry!=0)input[0]='\r';
+    }
+    if(skip!=0)throw new EndOfStreamException();
+    buffer.Snapshot=new ICSharpCode.AvalonEdit.Document.RopeTextSource(rope);
+    buffer.Prefix=null;
+}
 static string ReadStampedFileForOpen(string full,int? codePage,out DiskStamp stamp,out Encoding encoding,out string fingerprint,out byte[] bytes,out string newline,out bool alreadyNormalized,int? inferredCodePage=null,string expectedFingerprint=null){
     var result=new OpenedFile();
     string value=ReadTextStreamVersion(full,codePage,true,out encoding,out fingerprint,out bytes,out newline,out alreadyNormalized,delegate(DiskStamp captured){result.Stamp=captured;},default(CancellationToken),inferredCodePage,expectedFingerprint);
@@ -363,12 +474,13 @@ static OpenedFile ReadOpenCandidate(string full,int? codePage,string folderError
     try{
         if(Directory.Exists(full))throw new IOException(folderError);
         bool normalized;
-        result.Text=ReadTextStreamVersion(full,codePage,true,out result.Encoding,out result.Fingerprint,out result.Bytes,out result.Newline,out normalized,delegate(DiskStamp stamp){result.Stamp=stamp;},cancellation,inferredCodePage,expectedFingerprint);
+        result.Text=ReadTextStreamVersion(full,codePage,true,out result.Encoding,out result.Fingerprint,out result.Bytes,out result.Newline,out normalized,delegate(DiskStamp stamp){result.Stamp=stamp;},cancellation,inferredCodePage,expectedFingerprint,result);
         cancellation.ThrowIfCancellationRequested();
         if(measure!=null)measure("read-done");
         cancellation.ThrowIfCancellationRequested();
-        result.Newline=NewlineConverter.RestoreChoice(result.Text,result.Newline,savedNewline,result.Fingerprint,expectedFingerprint);
-        result.Buffer=normalized?result.Text:NormalizeLineEndings(result.Text,result.Newline);
+        result.Newline=NewlineConverter.RestoreChoice(result.Text,result.Newline,savedNewline,result.Fingerprint,expectedFingerprint,result.HasBreaks);
+        if(Object.ReferenceEquals(result.Buffer,null))result.Buffer=normalized?result.Text:NormalizeBufferNewlines(result.Text,result.Newline,cancellation);
+        else if(!normalized)NormalizeOpenSnapshot(result.Buffer,result.Bytes,result.Encoding,result.Newline,cancellation);
         if(!normalized)result.Text=null;
         cancellation.ThrowIfCancellationRequested();
         if(measure!=null)measure("normalize-done");
@@ -414,9 +526,9 @@ async Task<bool> ReopenFileWithEncoding(string full,DiskFile.Target target,int? 
     }
     if(!await WaitForFileOpenCompositionAsync(cancellation))throw new OperationCanceledException();
     if(cancellation.IsCancellationRequested||activeDocument!=tab||generation!=tabSwitchGeneration||fileOpenClosed||placementClosed||closeApproved||SaveAlreadyPending)return true;
+    fileOpenUnlocked=false;fileOpenLayoutReady=false;
     if(!SameFullPath(reopenPath,path)){if(operation!=null)operation.Document=null;return false;}
     var stamp=documentStamp;
-    fileOpenUnlocked=false;fileOpenLayoutReady=false;
     EnsureFileOpenOverlay();fileOpenLabel.Text=T("파일을 읽는 중…")+"\n"+Path.GetFileName(reopenPath);
     await ReloadDiskCore(reopenPath,codePage,delegate{return !fileOpenClosed&&!placementClosed&&!closeApproved&&!SaveAlreadyPending&&generation==tabSwitchGeneration&&activeDocument==tab&&Object.ReferenceEquals(stamp,documentStamp);},cancellation:cancellation);
     return true;
@@ -475,7 +587,48 @@ async Task OpenPreparedFileCoreAsync(string name,int? codePage,CancellationToken
     }finally{if(restoreTab!=null)restoreTab.PositionPending=false;}
 }
 void OpenFileInNewWindow(string full,int? codePage,OpenedFile prepared,bool reopen,bool forceEditing,FileOperation handoff=null){var other=new MainWindow();other.SetOpenInTabs(false);other.Show();other.EnsureVisibleForeground();var next=new FileOperation {Name=full,CodePage=codePage,Prepared=prepared,Reopen=reopen,ForceEditing=forceEditing};if(handoff!=null){next.SuppressPositionRestore=handoff.SuppressPositionRestore;next.InferredCodePage=handoff.InferredCodePage;next.Fingerprint=handoff.Fingerprint;next.SavedNewline=handoff.SavedNewline;if(handoff.Completion!=null){handoff.HandoffWindow=other;next.Completion=handoff.Completion;handoff.Completion=null;}}other.EnqueueFileOperation(next);}
-void ApplyLoadedFile(string name,string value,Encoding encoding,string fingerprint,byte[] originalBytes,string normalizedBuffer=null,string newline=null,int? explicitCodePage=null,DiskStamp stamp=null,bool? openEditing=null,bool restoreSourceView=false){recoveredDocument=false;documentEncoding=encoding;this.explicitCodePage=explicitCodePage;documentFingerprint=fingerprint;documentFingerprintPath=Path.GetFullPath(name);TakeLoadedFileStamp(documentFingerprintPath,stamp);documentNewline=newline??DetectNewline(value);string buffer=normalizedBuffer??NormalizeLineEndings(value,documentNewline);documentOriginalBytes=normalizedBuffer!=null?originalBytes:buffer==value?null:originalBytes;textMode=String.Equals(Path.GetExtension(name),".txt",StringComparison.OrdinalIgnoreCase);path=Path.GetFullPath(name);ClearSavedState();SetPreviewSilently(false);bool previous=applyingLoadedFile;applyingLoadedFile=true;bool targetEditing=openEditing??alwaysEditing;try{loading=true;editing=targetEditing;loading=false;SetText(buffer);SetModeRestoring(targetEditing,restoreSourceView);source.ScrollToHome();}finally{applyingLoadedFile=previous;}StoreSavedBaseline(buffer,true);UpdateTitle();RefreshSearch();}
+void SetLoadedSource(ICSharpCode.AvalonEdit.Document.RopeTextSource snapshot,string buffer,bool fresh){
+    viewTransition=false;viewTransitionVersion++;ClearTransitionMask();CancelEditorRefresh();DropReloadedSelection();
+    History.Clear();LineMarks.Clear(source.Document);savedTextMode=PlainText;
+    if(!fresh)FlushDocumentChanges();
+    loading=true;
+    try{
+        source.TableRectangleGuard=!PlainText;
+        documentText=buffer??"";bufferTextElided=snapshot!=null;sourceSnapshotDirty=false;sourceMirrorOutdated=false;
+        if(fresh){
+            LargeHeapTrim.NoteActivity();
+            var model=snapshot==null?new ICSharpCode.AvalonEdit.Document.TextDocument(buffer):new ICSharpCode.AvalonEdit.Document.TextDocument(snapshot.GetRope());
+            if(livePreview!=null)DetachLivePreview(false);
+            source.Document=model;
+        }else source.Document.Replace(0,source.Document.TextLength,snapshot);
+        source.CaretIndex=0;source.TextArea.ClearSelection();source.Document.UndoStack.ClearAll();
+    }finally{loading=false;}
+    RenderSurface(false);
+    if(activeDocument!=null)ResetTabNavigationHistory(activeDocument,source.Document);
+}
+void ApplyLoadedFile(string name,string value,Encoding encoding,string fingerprint,byte[] originalBytes,OpenBuffer normalizedBuffer=null,string newline=null,int? explicitCodePage=null,DiskStamp stamp=null,bool? openEditing=null,bool restoreSourceView=false){
+    bool fresh=source!=null&&source.Document!=null&&!source.Document.IsInUpdate&&CanReuseUntouchedBlankTab()&&!source.OwnsActiveComposition;
+    recoveredDocument=false;documentEncoding=encoding;this.explicitCodePage=explicitCodePage;
+    documentFingerprint=fingerprint;documentFingerprintPath=Path.GetFullPath(name);TakeLoadedFileStamp(documentFingerprintPath,stamp);
+    documentNewline=newline??DetectNewline(value);
+    bool prepared=!Object.ReferenceEquals(normalizedBuffer,null);
+    var snapshot=prepared&&source!=null&&source.Document!=null?normalizedBuffer.Snapshot:null;
+    if(snapshot!=null&&snapshot.TextLength<SavedBaseline.LargeThresholdChars)snapshot=null;
+    string buffer=snapshot!=null?null:prepared?(string)normalizedBuffer:NormalizeBufferNewlines(value,documentNewline,CancellationToken.None);
+    documentOriginalBytes=prepared?originalBytes:buffer==value?null:originalBytes;
+    textMode=IsPlainTextPath(name);path=documentFingerprintPath;
+    ClearSavedState();SetPreviewSilently(false);
+    bool previous=applyingLoadedFile;applyingLoadedFile=true;bool targetEditing=openEditing??alwaysEditing;
+    try{
+        loading=true;editing=targetEditing;loading=false;
+        if(snapshot!=null||fresh)SetLoadedSource(snapshot,buffer,fresh);else SetText(buffer);
+        SetModeRestoring(targetEditing,restoreSourceView);source.ScrollToHome();
+    }finally{applyingLoadedFile=previous;}
+    if(snapshot!=null&&!recoveredDocument&&source.Document.TextLength==snapshot.TextLength)
+        StoreCommittedBaseline(null,SavedBaseline.Capture(source.Document),documentNewline,PlainText,true,false);
+    else StoreSavedBaseline(snapshot==null?buffer:(string)normalizedBuffer,true);
+    UpdateTitle();
+}
 Window fileOpenBarStand;
 System.Threading.Thread fileOpenBarStandThread;
 System.Windows.Threading.Dispatcher fileOpenBarStandDispatcher;

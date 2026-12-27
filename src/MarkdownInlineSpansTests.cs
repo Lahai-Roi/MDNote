@@ -277,8 +277,9 @@ internal static class MarkdownInlineSpansTests {
         CommandResult rev280bs = MarkdownInlineSpans.PlanDelimiterEdit(Build("**C:\\a**"), "**C:\\a**", 5, 6, "", false);
         Check(failures, ref cases, "rev280 backspace leaving backslash before bold closer does not emit strong tag",
             rev280bs != null && Apply("**C:\\a**", rev280bs) == "**C:\\\\**", rev280bs == null ? "null" : Apply("**C:\\a**", rev280bs));
+        CommandResult rev280open = MarkdownInlineSpans.PlanDelimiterEdit(Build("C:\\old **folder**"), "C:\\old **folder**", 3, 7, "", false);
         Check(failures, ref cases, "rev280 delete exposing backslash before bold opener does not emit strong tag",
-            MarkdownInlineSpans.PlanDelimiterEdit(Build("C:\\old **folder**"), "C:\\old **folder**", 3, 7, "", false) == null, null);
+            rev280open != null && Apply("C:\\old **folder**", rev280open) == "C:\\\\**folder**", rev280open == null ? "null" : Apply("C:\\old **folder**", rev280open));
         Check(failures, ref cases, "rev280 escaped nested closer does not partially rewrite outer star run",
             MarkdownInlineSpans.PlanDelimiterEdit(Build("*a **b***"), "*a **b***", 6, 6, "\\", false) == null, null);
         Check(failures, ref cases, "rev280 escaped triple-star closer does not partially rewrite outer pair",
@@ -640,6 +641,22 @@ internal static class MarkdownInlineSpansTests {
     }
 
     static void RunEscapeEditCases(List<string> failures, ref int cases) {
+        var mixed = new SourceEditor { Text = "**hello world**\r\n```\r\ncode\r\n```" };
+        using (var session = MarkdownLivePreview.Attach(mixed, new MarkdownLivePreview.Settings { HideMarkers = true })) {
+            const string expected = "**hello** \r\n# Title";
+            var placement = MarkdownLivePreview.Session.PlanBlockPlacement(mixed.Document, session, 8, mixed.Text.Length - 8,
+                "# Title", "\r\n", false, false, false);
+            string placed = placement == null ? null : Apply(mixed.Text, placement);
+            Check(failures, ref cases, "block paste through closing fence balances first line",
+                placed == expected && placement.SelectionStart == expected.Length, placed);
+        }
+        foreach (string source in new[] { "**[x] foo**", "**[x][] foo**" }) {
+            var doc = new ICSharpCode.AvalonEdit.Document.TextDocument(source + "\n\n[x]: https://example.com");
+            var resolved = MarkdownLivePreview.ParseCommandInlineText(doc, source);
+            var projected = MainWindow.PlanSpanBalancedPaste(resolved, 0, 3, source.Length - 5, "a\nb", "\n", true, false, null);
+            string got = projected == null ? null : Apply(source, projected);
+            Check(failures, ref cases, "projected paste preserves reference " + source, got == "**[a][x]**\n**[b][x]**", got);
+        }
         foreach (bool hidden in new[] { true, false }) {
             var editor = new SourceEditor { Text = @"a\*b" };
             using (var session = MarkdownLivePreview.Attach(editor, new MarkdownLivePreview.Settings { HideMarkers = hidden })) {

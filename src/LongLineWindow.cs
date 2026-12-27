@@ -100,6 +100,7 @@ internal static class LongLineWindow {
         internal int Start { get { return Range.Start; } }
         internal int End { get { return Range.End; } }
         internal double CharsPerRow, RowHeight, Width, FontSize, CharWidth, LocalCharWidth;
+        internal double FoldCharsPerRow, FoldRowHeight;
         internal int Extra, MeasuredStart, MeasuredEnd;
         internal Typeface Typeface, MeasuredRunTypeface;
         internal double MeasuredRunSize;
@@ -190,6 +191,7 @@ internal static class LongLineWindow {
     internal sealed class WindowGenerator : VisualLineElementGenerator {
         readonly Session session;
         LineWindow current;
+        internal LineWindow Current { get { return current; } }
         internal WindowGenerator(Session session) { this.session = session; }
         public override void StartGeneration(ITextRunConstructionContext context) {
             base.StartGeneration(context);
@@ -211,7 +213,7 @@ internal static class LongLineWindow {
             bool prefix = offset == current.Line.Offset && current.Start > 0;
             int length = prefix ? current.Start : current.Line.Length - current.End;
             if (length <= 0) return null;
-            double size = current.Horizontal ? length * current.CharWidth : Math.Ceiling(length / current.CharsPerRow) * current.RowHeight;
+            double size = current.Horizontal ? length * current.CharWidth : Math.Ceiling(length / current.FoldCharsPerRow) * current.FoldRowHeight;
             double limit = current.Horizontal ? MaxFoldWidth : MaxFoldHeight;
             size = Session.IsFinite(size) ? Math.Max(1, Math.Min(limit, size)) : limit;
             if (current.Horizontal) return new HFoldElement(length, prefix, size, session.HorizontalLineHeight, session.HorizontalDescent);
@@ -219,10 +221,51 @@ internal static class LongLineWindow {
         }
     }
 
+    sealed class WindowCharacters : VisualLineElementGenerator {
+        internal readonly VisualLineElementGenerator Original;
+        readonly WindowGenerator window;
+        int next, end;
+        DocumentLine bounded;
+
+        internal WindowCharacters(VisualLineElementGenerator original, WindowGenerator window) {
+            Original = original;
+            this.window = window;
+        }
+        public override void StartGeneration(ITextRunConstructionContext context) {
+            base.StartGeneration(context);
+            Original.StartGeneration(context);
+            LineWindow state = window.Current;
+            bounded = state == null ? null : state.Line;
+            if (bounded == null) return;
+            next = state.Line.Offset + state.Start;
+            end = state.Line.Offset + state.End;
+        }
+        public override int GetFirstInterestedOffset(int startOffset) {
+            if (bounded == null || CurrentContext.VisualLine.LastDocumentLine != bounded)
+                return Original.GetFirstInterestedOffset(startOffset);
+            int start = Math.Max(startOffset, next);
+            if (start >= end) return -1;
+            var options = CurrentContext.TextView.Options;
+            bool spaces = options.ShowSpaces, tabs = options.ShowTabs, controls = options.ShowBoxForControlCharacters;
+            var text = CurrentContext.GetText(start, end - start);
+            int stop = text.Offset + end - start;
+            for (int i = text.Offset; i < stop; i++) {
+                char c = text.Text[i];
+                if (c == ' ' ? spaces : c == '\t' ? tabs : controls && char.IsControl(c))
+                    return next = start + (i - text.Offset);
+            }
+            next = end;
+            return -1;
+        }
+        public override VisualLineElement ConstructElement(int offset) { return Original.ConstructElement(offset); }
+        public override void FinishGeneration() { bounded = null; Original.FinishGeneration(); base.FinishGeneration(); }
+    }
+
     internal sealed class Session : IDisposable, IVisualLineTransformer {
         readonly SourceEditor editor;
         readonly WindowGenerator generator;
         readonly StrutGenerator struts;
+        WindowCharacters characters;
         readonly DependencyPropertyDescriptor lineHeightDescriptor;
         readonly Action layoutCallback;
         readonly Dictionary<DocumentLine, LineWindow> windows = new Dictionary<DocumentLine, LineWindow>();
@@ -260,6 +303,7 @@ internal static class LongLineWindow {
             generator = new WindowGenerator(this);
             struts = new StrutGenerator(this);
             BringToFront();
+            View.OptionChanged += CharacterOptionsChanged;
             View.LineTransformers.Add(this);
             lineHeightDescriptor = DependencyPropertyDescriptor.FromProperty(TextView.LineHeightProperty, typeof(TextView));
             if (lineHeightDescriptor != null) lineHeightDescriptor.AddValueChanged(View, LineHeightChanged);
@@ -288,10 +332,49 @@ internal static class LongLineWindow {
 
         internal void BringToFront() {
             if (disposed) return;
-            View.ElementGenerators.Remove(generator);
-            View.ElementGenerators.Remove(struts);
-            View.ElementGenerators.Insert(0, generator);
-            View.ElementGenerators.Insert(1, struts);
+            var items = View.ElementGenerators;
+            if (items.Count < 2 || items[0] != generator || items[1] != struts) {
+                items.Remove(generator);
+                items.Remove(struts);
+                items.Insert(0, generator);
+                items.Insert(1, struts);
+            }
+            BindCharacters();
+        }
+
+        void CharacterOptionsChanged(object sender, PropertyChangedEventArgs e) {
+            string name = e.PropertyName;
+            if (!string.IsNullOrEmpty(name) && name != "ShowSpaces" && name != "ShowTabs" && name != "ShowBoxForControlCharacters") return;
+            var options = View.Options;
+            if (!options.ShowSpaces && !options.ShowTabs && !options.ShowBoxForControlCharacters) UnbindCharacters();
+            else BindCharacters();
+        }
+
+        void BindCharacters() {
+            var items = View.ElementGenerators;
+            for (int i = 0; i < items.Count; i++) {
+                if (items[i].GetType().FullName != "ICSharpCode.AvalonEdit.Rendering.SingleCharacterElementGenerator") continue;
+                var original = items[i];
+                if (characters != null) items.Remove(characters);
+                characters = new WindowCharacters(original, generator);
+                int index = items.IndexOf(original);
+                items.RemoveAt(index);
+                items.Insert(index, characters);
+                return;
+            }
+        }
+
+        void UnbindCharacters() {
+            if (characters == null) return;
+            var items = View.ElementGenerators;
+            int index = items.IndexOf(characters);
+            if (index >= 0) {
+                var options = View.Options;
+                items.RemoveAt(index);
+                if (options.ShowSpaces || options.ShowTabs || options.ShowBoxForControlCharacters)
+                    items.Insert(index, characters.Original);
+            }
+            characters = null;
         }
 
         void IVisualLineTransformer.Transform(ITextRunConstructionContext context, IList<VisualLineElement> elements) {
@@ -300,8 +383,9 @@ internal static class LongLineWindow {
             LineWindow state = Cached(line);
             if (state == null || state.Horizontal || !(state.CharsPerRow > 0 && state.CharsPerRow < line.Length)) return;
             int stride = (int)Math.Ceiling(state.CharsPerRow);
-            int origin = line.Offset;
-            ITextSource source = document;
+            if (stride >= state.End - state.Start) return;
+            var text = context.GetText(line.Offset + state.Start, state.End - state.Start);
+            int origin = text.Offset - state.Start;
             for (int i = 0; i < elements.Count; i++) {
                 VisualLineElement element = elements[i];
                 if (element.DocumentLength <= stride || element.GetType() != typeof(VisualLineText)) continue;
@@ -309,9 +393,9 @@ internal static class LongLineWindow {
                 int start = origin + element.RelativeTextOffset, end = start + element.DocumentLength;
                 int at = start + stride;
                 while (at < end) {
-                    int space = source.IndexOf(' ', at - 1, end - at);
+                    int space = text.Text.IndexOf(' ', at - 1, end - at);
                     if (space < 0) break;
-                    if (char.IsLetterOrDigit(document.GetCharAt(space + 1))) {
+                    if (char.IsLetterOrDigit(text.Text[space + 1])) {
                         element.Split(element.VisualColumn + (space + 1 - start), elements, i);
                         break;
                     }
@@ -468,6 +552,8 @@ internal static class LongLineWindow {
                 double space = Math.Max(1, View.WideSpaceWidth);
                 state = new LineWindow { Line = line, Horizontal = !lastWrap, RowHeight = View.DefaultLineHeight,
                     CharsPerRow = Math.Max(8, width / space), CharWidth = space, LocalCharWidth = space };
+                state.FoldCharsPerRow = state.CharsPerRow;
+                state.FoldRowHeight = state.RowHeight;
                 SetRange(state, Centered(state, line, target));
                 windows.Add(line, state);
                 state.CacheNode = cacheOrder.AddLast(line);
@@ -721,14 +807,16 @@ internal static class LongLineWindow {
             if (state == null || state.Range.Contains(relative)) lastCaretY = Position(visual, relative) - Origin;
         }
 
+        void UpdateExtra(LineWindow state, WindowRange range) {
+            int basis = BaseVerticalCapacity(state, range.Start == 0 || range.End == state.Line.Length);
+            state.Extra = (int)Math.Min(4L * basis, Math.Max(0, range.End - range.Start - basis));
+        }
+
         void Install(LineWindow state, WindowRange range) {
 #if PROBES
             if (state.Horizontal) HorizontalRebuilds++; else VerticalRebuilds++;
 #endif
-            if (!state.Horizontal) {
-                int basis = BaseVerticalCapacity(state, range.Start == 0 || range.End == state.Line.Length);
-                state.Extra = (int)Math.Min(4L * basis, Math.Max(0, range.End - range.Start - basis));
-            }
+            if (!state.Horizontal) UpdateExtra(state, range);
             SetRange(state, range);
             View.Redraw(state.Line.Offset, state.Line.Length);
         }
@@ -916,7 +1004,13 @@ internal static class LongLineWindow {
             } else {
                 double oldChars = state.CharsPerRow, oldHeight = state.RowHeight;
                 if (!MeasureRows(visual, first, end, ref state.CharsPerRow, ref state.RowHeight)) return false;
-                redraw = Math.Abs(oldChars - state.CharsPerRow) > 0.01 || Math.Abs(oldHeight - state.RowHeight) > 0.01;
+                redraw = scaleChanged && (Math.Abs(state.FoldCharsPerRow - state.CharsPerRow) > 0.01 ||
+                    Math.Abs(state.FoldRowHeight - state.RowHeight) > 0.01);
+                if (scaleChanged) {
+                    state.FoldCharsPerRow = state.CharsPerRow;
+                    state.FoldRowHeight = state.RowHeight;
+                } else if (Math.Abs(oldChars - state.CharsPerRow) > 0.01 || Math.Abs(oldHeight - state.RowHeight) > 0.01)
+                    UpdateExtra(state, state.Range);
             }
             if (!sameEditor) {
                 state.Extra = 0;
@@ -983,6 +1077,8 @@ internal static class LongLineWindow {
             pending = null;
             if (busy || !DocumentCurrent()) return;
             if (document.IsInUpdate) { deferredLayout = true; return; }
+            if (characters == null && (View.Options.ShowSpaces || View.Options.ShowTabs || View.Options.ShowBoxForControlCharacters))
+                BindCharacters();
             if (lastWrap != editor.WordWrap) ResetWindows();
             PruneWindows();
             bool flat = lastWrap && !previewOwnsHeight && windows.Count != 0 && document.TextLength > Threshold && !double.IsNaN(restoreLineHeight);
@@ -1244,7 +1340,9 @@ internal static class LongLineWindow {
             CommandManager.RemovePreviewExecutedHandler(editor, PreviewExecuted);
             View.VisualLinesChanged -= LayoutChanged;
             View.ScrollOffsetChanged -= ScrollChanged;
+            View.OptionChanged -= CharacterOptionsChanged;
             View.LineTransformers.Remove(this);
+            UnbindCharacters();
             View.ElementGenerators.Remove(generator);
             View.ElementGenerators.Remove(struts);
             if (lineHeightDescriptor != null) lineHeightDescriptor.RemoveValueChanged(View, LineHeightChanged);

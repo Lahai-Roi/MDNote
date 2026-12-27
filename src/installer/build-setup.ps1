@@ -5,7 +5,7 @@ if(-not $NsisDirectory){$found=Get-Command makensis.exe -ErrorAction SilentlyCon
 if(-not $NsisDirectory){throw 'NSIS 3.13 폴더를 -NsisDirectory로 지정하세요.'}
 $compiler=Join-Path $NsisDirectory 'makensis.exe'
 if(-not(Test-Path -LiteralPath $compiler)){throw 'makensis.exe가 없습니다.'}
-if(-not $OutputFile){$OutputFile=Join-Path (Split-Path $sourceRoot) 'MDNote-Setup-2.9.2.exe'}
+if(-not $OutputFile){$OutputFile=Join-Path (Split-Path $sourceRoot) 'MDNote-Setup-2.9.3.exe'}
 $OutputFile=[IO.Path]::GetFullPath($OutputFile)
 if($OutputFile.StartsWith($sourceRoot+'\',[StringComparison]::OrdinalIgnoreCase)){throw '설치 EXE는 소스 폴더 밖에 저장하세요.'}
 $utf8=New-Object Text.UTF8Encoding($true)
@@ -34,7 +34,7 @@ Copy-Item -LiteralPath (Join-Path $sourceRoot 'lib\XamlMath.Shared.dll') -Destin
  foreach($name in $help){Copy-Item -LiteralPath (Join-Path $sourceRoot $name) -Destination (Join-Path (Join-Path $app 'help') $name)}
  # The installer icon is read at compile time only; it stays outside app\ so it is not installed.
  Copy-Item -LiteralPath (Join-Path $sourceRoot 'MDNote.ico') -Destination (Join-Path $packageRoot 'MDNote.ico')
- foreach($name in @('MDNote.nsi','NSIS-LICENSE.txt','languages.nsh','build-setup.ps1','test-setup.ps1','README.md','install-notice.txt','install-notice.en.txt','install-notice.ja.txt','install-notice.zh-CN.txt','install-notice.zh-TW.txt','legacy-files.txt','legacy-cleanup.nsh','uninstall-files.nsh')){Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination (Join-Path (Join-Path $packageRoot 'installer') $name)}
+ foreach($name in @('MDNote.nsi','NSIS-LICENSE.txt','languages.nsh','build-setup.ps1','README.md','install-notice.txt','install-notice.en.txt','install-notice.ja.txt','install-notice.zh-CN.txt','install-notice.zh-TW.txt','legacy-files.txt','legacy-cleanup.nsh','uninstall-files.nsh')){Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination (Join-Path (Join-Path $packageRoot 'installer') $name)}
  $lines=[Collections.Generic.List[string]]::new()
  $lines.Add('; Installed whitelist files only. Never recursively remove install root.')
  foreach($file in Get-ChildItem -LiteralPath $app -File -Recurse | Sort-Object FullName){$relative=$file.FullName.Substring($app.Length+1);$lines.Add('Delete "$INSTDIR\'+$relative+'"')}

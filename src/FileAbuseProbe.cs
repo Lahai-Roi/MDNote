@@ -641,6 +641,7 @@ internal static class FileAbuseProbe {
 
         OpenWhileWritingCase(mixedText);
         LinkedSaveCase();
+        LinkedRestoreFailureCase();
         LongFolderSaveCase();
         MixedNewlineToggleCase(mixedText);
         foreach (Sample sample in samples) CleanCase(sample);
@@ -677,6 +678,40 @@ internal static class FileAbuseProbe {
 
     [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
     internal static extern bool CreateHardLinkW(string link, string target, IntPtr reserved);
+    sealed class InterruptedLinkedWrite : MemoryStream {
+        int calls;
+        public InterruptedLinkedWrite(byte[] partial) : base(partial) { }
+        public override int Read(byte[] buffer, int offset, int count) {
+            calls++;
+            if (calls == 1) return base.Read(buffer, offset, Math.Min(count, 4));
+            throw new IOException("simulated linked write failure");
+        }
+    }
+    static void LinkedRestoreFailureCase() {
+        string dir = CaseDir("save-hardlink-restore-" + Guid.NewGuid().ToString("N"));
+        string alias = Path.Combine(dir, "alias.md"), backup = Path.Combine(dir, "original.bak");
+        BeginCase("save-hardlink-restore", "fail mid-write on a hardlink and verify original bytes are restored and backup cleaned");
+        try {
+            byte[] original = Utf8NoBom("original\r\n한글\n");
+            string primary = WriteFile(dir, "original.md", original);
+            if (!CreateHardLinkW(alias, primary, IntPtr.Zero)) throw new System.ComponentModel.Win32Exception(System.Runtime.InteropServices.Marshal.GetLastWin32Error());
+            IOException failure = null;
+            using (var staged = new InterruptedLinkedWrite(Utf8NoBom("CORRUPT_PARTIAL_PAYLOAD"))) {
+                try {
+                    typeof(DiskFile).GetMethod("WriteLinked", Members).Invoke(null, new object[] { DiskFile.Resolve(alias), staged, null, false, backup });
+                } catch (TargetInvocationException error) { failure = error.InnerException as IOException; if (failure == null) throw; }
+            }
+            Check("write-failed", failure != null && failure.Message.Contains("simulated linked write failure"),
+                "IOException from staged write", failure == null ? "no failure" : OneLine(failure.ToString()));
+            byte[] after = File.ReadAllBytes(primary);
+            Check("original-restored", BytesEqual(after, original), BytesState(original), ByteDiff(original, after));
+            Check("backup-cleaned-after-restore", !File.Exists(backup) && !File.Exists(backup + ".meta"), "backup and meta removed", "backup=" + File.Exists(backup) + " meta=" + File.Exists(backup + ".meta"));
+        } catch (Exception error) {
+            Check("no-exception", false, "no exception", OneLine(error.ToString()));
+        } finally {
+            try { Directory.Delete(dir, true); } finally { EndCase(); }
+        }
+    }
     static void LinkedSaveCase() {
         string dir = CaseDir("save-hardlink");
         const string original = "original longer than its replacement";

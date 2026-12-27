@@ -640,20 +640,20 @@ public partial class MainWindow {
     }
     static void VerifyDeferredToggle(Action<string,bool,string> check){
         var window=new MainWindow {ShowInTaskbar=false,ShowActivated=false,Left=-20000};
+        SourceEditor editor=null;
         try{
             window.Show();window.SetMode(false);var reader=window.activeDocument;
-            window.CreateTab();var editor=window.source;
-            editor.SimulateImeComposition();window.imeComposing=true;
+            window.CreateTab();editor=window.source;
+            editor.SimulateImeComposition();
             window.Toggle();
             bool released=false;
             editor.RunAfterComposition(delegate{released=true;});
-            window.imeComposing=false;
             editor.SimulateCapturedImeResult("가");editor.SimulateImeCommit(1);editor.TextArea.PerformTextInput("가");
             window.SelectTabForSwitch(reader);
             window.Dispatcher.Invoke(System.Windows.Threading.DispatcherPriority.Background,new Action(delegate{}));
             check("P2-16 delayed IME toggle leaves reader unchanged",released&&window.activeDocument==reader&&!window.editing,"released="+released+", editing="+window.editing);
         }catch(Exception ex){check("P2-16 deferred toggle exception",false,ex.ToString());}
-        finally{window.imeComposing=false;window.Close();}
+        finally{if(editor!=null)editor.ResetCompositionSimulation();window.Close();}
     }
     // W1: a close that lands while a save prompt opened outside a close batch (Ctrl+W asks the same
     // way) is up must wait for that prompt. Running the batch underneath it stacked a second prompt

@@ -21,7 +21,7 @@ public partial class MainWindow {
     sealed class ImmersionState {
         internal WindowState State;internal Rect Bounds;internal WindowStyle Style;internal ResizeMode Resize;
         internal Visibility TopBar,Status,OutlineHost;internal bool UpdateStripShown;
-        internal DocumentTab EditTab;internal bool EditSourceView;internal bool? ChosenSourceView;
+        internal DocumentTab EditTab;internal bool EditSourceView,EditBlank;internal bool? ChosenSourceView;
     }
     internal bool ReadingImmersed {get{return readingImmersion;}}
 
@@ -59,13 +59,36 @@ public partial class MainWindow {
 
     async System.Threading.Tasks.Task EnterImmersionFromEditing(){
         var tab=activeDocument;
+        var editor=source;
+        var document=editor==null?null:editor.Document;
         bool editSourceView=preview!=null&&preview.IsChecked==true;
-        if(!(await ConfirmAndExitEditingAsync()))return;
+        ReadingAnchor anchor=null;
+        if(!HasUnsavedChanges&&ReadingSurfaceReady()){
+            if(fileOpenClosed||DocumentActionBlocked||!editing||!Object.ReferenceEquals(tab,activeDocument)||
+                !Object.ReferenceEquals(editor,source)||!Object.ReferenceEquals(document,editor.Document)||EditorOwnsComposition())return;
+            anchor=CaptureReadingAnchor();
+            bool clean=await RunModalDialogAsync(delegate{
+                if(fileOpenClosed||documentOperationBusy||SaveAlreadyPending||!editing||!Object.ReferenceEquals(tab,activeDocument)||
+                    !Object.ReferenceEquals(editor,source)||!Object.ReferenceEquals(document,editor.Document)||EditorOwnsComposition()||
+                    HasConfirmedUnsavedChanges())return System.Threading.Tasks.Task.FromResult(false);
+                ViewHold.End(editor);
+                SetModeCore(false,false,false);
+                return System.Threading.Tasks.Task.FromResult(true);
+            });
+            if(!clean)anchor=null;
+        }
+        if(anchor==null){
+            if(fileOpenClosed||DocumentActionBlocked||!editing||!Object.ReferenceEquals(tab,activeDocument)||
+                !Object.ReferenceEquals(editor,source)||editor!=null&&!Object.ReferenceEquals(document,editor.Document)||EditorOwnsComposition())return;
+            if(!(await ConfirmAndExitEditingAsync()))return;
+        }
         if(fileOpenClosed||DocumentActionBlocked||editing||readingImmersion||!IsLoaded||!Object.ReferenceEquals(tab,activeDocument))return;
-        EnterReadingImmersion();
+        if(anchor!=null&&(!Object.ReferenceEquals(editor,source)||!Object.ReferenceEquals(document,source.Document)))anchor=null;
+        EnterReadingImmersion(anchor);
         if(fileOpenClosed)return;
         if(readingImmersion&&immersionSaved!=null){
             immersionSaved.EditTab=tab;immersionSaved.EditSourceView=editSourceView;
+            immersionSaved.EditBlank=CanReuseUntouchedBlankTab();
             preview.Checked+=NoteImmersionSourceView;preview.Unchecked+=NoteImmersionSourceView;
         }else SetModeRestoring(true,editSourceView);
     }
@@ -74,10 +97,11 @@ public partial class MainWindow {
         if(!loading&&readingImmersion&&editing&&!PlainText&&saved!=null&&Object.ReferenceEquals(saved.EditTab,activeDocument))
             saved.ChosenSourceView=preview.IsChecked==true;
     }
-    void EnterReadingImmersion(){
+    void EnterReadingImmersion(ReadingAnchor prepared=null){
         CommitCompositionBeforeViewChange();
         Rect monitor;if(!TryImmersionMonitor(out monitor))return;
-        bool keepCaret=editing&&CaretLineOnScreen();var anchor=keepCaret?null:CaptureReadingAnchor();
+        if(LivePreviewAttached)livePreview.ReleaseTableWidthScroll();
+        bool keepCaret=editing&&CaretLineOnScreen();var anchor=keepCaret?null:(prepared??CaptureReadingAnchor());
         var saved=new ImmersionState();
         saved.State=WindowState==WindowState.Minimized?lastRestorableState:WindowState;
         Rect bounds=WindowState==WindowState.Normal?new Rect(Left,Top,ActualWidth,ActualHeight):RestoreBounds;
@@ -98,7 +122,11 @@ public partial class MainWindow {
             lastRestorableState=WindowState.Normal;
         }finally{changingImmersionBounds=false;}
         HideImmersionChrome();HookImmersionHover();
-        UpdateLayout();ApplyPageInsets();KeepReadingPlace(keepCaret,anchor);
+        SetImmersionInsets(monitor.Width);
+        if(prepared!=null&&LivePreviewAttached&&HeadingFold.HasAny(source.Document))livePreview.ReapplyHeadingFolds();
+        UpdateLayout();
+        if(area.ActualWidth!=monitor.Width)ApplyPageInsets();
+        KeepReadingPlace(keepCaret,anchor);
         if(IsActive&&source!=null)source.Focus();
         if(immersionBarPinned)ShowImmersionBar();
         ShowContentAfterImmersionSwitch();
@@ -122,7 +150,14 @@ public partial class MainWindow {
             if(fileOpenClosed||fadeVersion!=immersionFadeVersion)return;
             if(viewTransition){viewTransition=false;viewTransitionVersion++;}
             ClearTransitionMask();
-            if(readingImmersion){UpdateLayout();var anchor=editing?null:CaptureReadingAnchor();ApplyPageInsets();UpdateLayout();if(anchor!=null)RestoreReadingAnchor(anchor);}
+            if(readingImmersion){
+                UpdateLayout();
+                Thickness inner,margin;
+                GetReadingColumn(ReadingAreaWidth(),readingWidth,out inner,out margin);
+                var anchor=editing||!ReadingColumnReflows(inner)?null:CaptureReadingAnchor();
+                ApplyPageInsets();
+                if(anchor!=null)RestoreReadingAnchor(anchor);
+            }
             root.BeginAnimation(UIElement.OpacityProperty,new DoubleAnimation(0,1,new Duration(TimeSpan.FromMilliseconds(120))));
         }));
     }
@@ -144,7 +179,7 @@ public partial class MainWindow {
         HideImmersionBar();
         var saved=immersionSaved;
         if(saved==null){readingImmersion=false;return;}
-        if(saved.EditTab!=null){preview.Checked-=NoteImmersionSourceView;preview.Unchecked-=NoteImmersionSourceView;}
+        StopTrackingImmersionEdit(saved);
         CommitCompositionBeforeViewChange();
         immersionFadeVersion++;
         root.BeginAnimation(UIElement.OpacityProperty,null);root.Opacity=1;
@@ -162,12 +197,15 @@ public partial class MainWindow {
             if(saved.State==WindowState.Maximized)WindowState=WindowState.Maximized;
         }finally{changingImmersionBounds=false;readingImmersion=false;immersionSaved=null;}
         CloseRibbonPopups();
-        ShowImmersionChrome(saved);
+        var editTab=saved.EditTab;
+        bool? resume=editTab!=null&&Object.ReferenceEquals(editTab,activeDocument)&&!editing&&anchor!=null
+            ?(bool?)((saved.ChosenSourceView??saved.EditSourceView)&&!PlainText):null;
+        ShowImmersionChrome(saved,resume);
         ApplyTitleTheme();
         if(WindowState==WindowState.Normal)RefreshReservedPlacement();
-        UpdateLayout();ApplyPageInsets();KeepReadingPlace(keepCaret,anchor);
-        var editTab=saved.EditTab;
-        if(editTab!=null){
+        if(resume.HasValue)RestoreSurfaceAnchor(anchor);
+        else{UpdateLayout();ApplyPageInsets();KeepReadingPlace(keepCaret,anchor);}
+        if(editTab!=null&&!resume.HasValue){
             bool requestedSourceView=saved.ChosenSourceView??saved.EditSourceView;
             if(Object.ReferenceEquals(editTab,activeDocument)){
                 bool sourceView=requestedSourceView&&!PlainText;
@@ -209,7 +247,7 @@ public partial class MainWindow {
         SyncFolderSearch();
     }
     static void CollapseChrome(UIElement element){if(element!=null&&element.Visibility!=Visibility.Collapsed)element.Visibility=Visibility.Collapsed;}
-    void ShowImmersionChrome(ImmersionState saved){
+    void ShowImmersionChrome(ImmersionState saved,bool? resume){
         if(topBarHost!=null)topBarHost.Visibility=saved.TopBar;
         statusBar.Visibility=saved.Status;
         outlineHost.Visibility=saved.OutlineHost;
@@ -217,7 +255,8 @@ public partial class MainWindow {
         documentTabs.Visibility=openInTabs||documents.Count>1?Visibility.Visible:Visibility.Collapsed;
         if(updateStrip!=null)updateStrip.Visibility=saved.UpdateStripShown?Visibility.Visible:Visibility.Collapsed;
         textGutter.ClearValue(FrameworkElement.MarginProperty);area.ClearValue(FrameworkElement.MarginProperty);searchHost.ClearValue(FrameworkElement.MarginProperty);
-        LayoutMode();
+        if(resume.HasValue)SetModeCore(true,resume.Value,false);
+        else LayoutMode();
         if(tableToolsBuilt)ApplyTableToolsVisibility();
         SyncFolderSearch();
     }
@@ -226,27 +265,42 @@ public partial class MainWindow {
         immersionSaved.UpdateStripShown=shown;CollapseChrome(updateStrip);
     }
 
-    void ApplyImmersionInsets(){
-        double available=area.ActualWidth>0?area.ActualWidth:ActualWidth;
-        double numbers=textGutter.WidthForLines(source.Document.LineCount,VisualTreeHelper.GetDpi(this).PixelsPerDip);
+    double ReadingAreaWidth(){return area.ActualWidth>0?area.ActualWidth:ActualWidth;}
+    void GetReadingColumn(double available,int value,out Thickness inner,out Thickness margin){
         bool gutter=textGutter.Visibility==Visibility.Visible;
-        double column=ImmersionColumnWidth(fontSize,available,readingWidth);
+        double numbers=gutter?textGutter.WidthForLines(source.Document.LineCount,VisualTreeHelper.GetDpi(this).PixelsPerDip):0;
+        double column=ImmersionColumnWidth(fontSize,available,value);
         double start=WholePixels(source,Math.Max(Math.Floor((available-column)/2),gutter?numbers+8:20));
         double right=WholePixels(source,Math.Max(16,Math.Floor(available-start-column)));
-        var inner=new Thickness(gutter?start-numbers:start,0,right,0);
-        if(source.Padding!=inner)source.Padding=inner;
-        var margin=new Thickness(gutter?Math.Max(0,start-8-numbers):0,0,0,0);
+        inner=new Thickness(start-numbers,0,right,0);
+        margin=new Thickness(gutter?Math.Max(0,start-8-numbers):0,0,0,0);
+    }
+    bool ReadingColumnReflows(Thickness inner){
+        var old=source.Padding;
+        return old.Left+old.Right!=inner.Left+inner.Right;
+    }
+    void SetReadingColumn(Thickness inner,Thickness margin){
+        if(source.Padding!=inner){
+            if(LivePreviewAttached&&ReadingColumnReflows(inner))livePreview.PrepareTableWidthChange();
+            source.Padding=inner;
+        }
         if(textGutter.Margin!=margin)textGutter.Margin=margin;
+        if(immersionBar!=null&&immersionBar.IsOpen){
+            if(immersionBarBack.Width!=ActualWidth)immersionBarBack.Width=ActualWidth;
+            if(immersionBarWidth!=null&&!immersionBarWidth.IsMouseCaptureWithin)SyncImmersionWidthSlider();
+        }
+    }
+    void ApplyImmersionInsets(){SetImmersionInsets(ReadingAreaWidth());}
+    void SetImmersionInsets(double available){
+        Thickness inner,margin;
+        GetReadingColumn(available,readingWidth,out inner,out margin);
+        SetReadingColumn(inner,margin);
         bool searchOpen=searchHost.Visibility==Visibility.Visible;
         var areaTop=new Thickness(0,immersionBarPinned&&!searchOpen?ImmersionBarHeight:0,0,0);
         var searchTop=new Thickness(0,searchOpen?ImmersionBarHeight:0,0,0);
         if(area.Margin!=areaTop)area.Margin=areaTop;
         if(searchHost.Margin!=searchTop)searchHost.Margin=searchTop;
         SetSourceScrollBarTop(immersionBarPinned||searchOpen?0:ImmersionBarHeight);
-        if(immersionBar!=null&&immersionBar.IsOpen){
-            immersionBarBack.Width=ActualWidth;
-            if(immersionBarWidth!=null&&!immersionBarWidth.IsMouseCaptureWithin)SyncImmersionWidthSlider();
-        }
     }
     void SetSourceScrollBarTop(double top){
         var viewer=source==null||source.Template==null?null:source.Template.FindName("PART_ScrollViewer",source) as ScrollViewer;
@@ -321,7 +375,8 @@ public partial class MainWindow {
 
     Popup immersionBar;Border immersionBarBack;Button immersionBarPin,immersionBarEdit;TextBlock immersionBarTitle,immersionBarWidthLabel;Slider immersionBarWidth;
     Border[] immersionBarButtons;bool immersionHoverHooked,readingWidthDirty,immersionBarPinned,immersionBarSyncing,immersionBarFading;
-    bool readingWidthPending,readingWidthFrameHooked,readingWidthMoved;
+    bool readingWidthPending,readingWidthFrameHooked,readingWidthMoved,readingWidthLayoutHooked;
+    int readingWidthLayoutTransition;
     int readingWidth=ViewPreferences.ReadingWidthDefault,pendingReadingWidth,readingWidthSettleVersion;
     DispatcherOperation readingWidthFrameOp;
     ReadingAnchor readingWidthAnchor;
@@ -396,15 +451,21 @@ public partial class MainWindow {
     }
     void FlushReadingWidth(){if(readingWidthDirty){readingWidthDirty=false;SavePreferences();}}
     void SyncImmersionWidthSlider(){
-        double available=area.ActualWidth>0?area.ActualWidth:ActualWidth;
-        int limit=ImmersionWidthLimit(fontSize,available);
+        int limit=ImmersionWidthLimit(fontSize,ReadingAreaWidth()),value=Math.Min(readingWidth,limit);
         immersionBarSyncing=true;
-        try{immersionBarWidth.Maximum=limit;immersionBarWidth.Value=Math.Min(readingWidth,limit);}finally{immersionBarSyncing=false;}
+        try{
+            if(immersionBarWidth.Maximum!=limit)immersionBarWidth.Maximum=limit;
+            if(immersionBarWidth.Value!=value)immersionBarWidth.Value=value;
+        }finally{immersionBarSyncing=false;}
     }
     internal static int ImmersionWidthLimit(double baseFont,double available){
-        int em=ViewPreferences.ReadingWidthMin;
-        while(em<ViewPreferences.ReadingWidthMax&&ImmersionColumnWidth(baseFont,available,em)<available-64-.5)em+=2;
-        return em;
+        int low=ViewPreferences.ReadingWidthMin,high=ViewPreferences.ReadingWidthMax;
+        while(low<high){
+            int em=low+((high-low)/4)*2;
+            if(ImmersionColumnWidth(baseFont,available,em)<available-64-.5)low=em+2;
+            else high=em;
+        }
+        return low;
     }
     void SyncImmersionPin(){
         if(immersionBarPin==null)return;
@@ -524,6 +585,8 @@ public partial class MainWindow {
     }
     void CancelPendingReadingWidth(){
         UnhookReadingWidthFrame();
+        UnhookReadingWidthLayout();
+        if(readingImmersion&&LivePreviewAttached)livePreview.ReleaseTableWidthScroll();
         readingWidthPending=false;readingWidthMoved=false;
         readingWidthAnchor=null;readingWidthAnchorDocument=null;
         readingWidthSettleVersion++;
@@ -545,7 +608,9 @@ public partial class MainWindow {
     }
     void CommitReadingWidth(bool apply){
         UnhookReadingWidthFrame();
+        if(readingImmersion&&LivePreviewAttached)livePreview.ReleaseTableWidthScroll();
         if(!apply||fileOpenClosed||!readingImmersion){
+            UnhookReadingWidthLayout();
             readingWidthSettleVersion++;
             if(readingWidthPending){
                 int value=ViewPreferences.ClampReadingWidth(pendingReadingWidth);readingWidthPending=false;
@@ -575,43 +640,71 @@ public partial class MainWindow {
         value=ViewPreferences.ClampReadingWidth(value);
         bool changed=value!=readingWidth;
         bool needSettle=settle&&readingWidthMoved;
+        bool pendingLayout=readingWidthLayoutHooked;
+        if(settle){
+            UnhookReadingWidthLayout();
+            if(readingImmersion&&LivePreviewAttached)livePreview.ReleaseTableWidthScroll();
+        }
         if(!changed&&!needSettle){
             if(settle){readingWidthAnchor=null;readingWidthAnchorDocument=null;readingWidthMoved=false;}
             return;
         }
         readingWidthSettleVersion++;
+        Thickness inner=new Thickness(),margin=new Thickness();
+        bool resize=false;
+        if(changed&&readingImmersion){
+            GetReadingColumn(ReadingAreaWidth(),value,out inner,out margin);
+            resize=ReadingColumnReflows(inner);
+        }
         ReadingAnchor anchor=null;
-        if(readingImmersion&&source!=null&&source.Document!=null&&source.Document.LineCount>0){
+        if((resize||needSettle)&&readingImmersion&&source!=null&&source.Document!=null&&source.Document.LineCount>0){
             if(readingWidthAnchor!=null&&Object.ReferenceEquals(readingWidthAnchorDocument,source.Document))anchor=readingWidthAnchor;
             else{anchor=CaptureReadingAnchor();if(!settle){readingWidthAnchor=anchor;readingWidthAnchorDocument=source.Document;}}
         }
         if(changed){
             readingWidth=value;readingWidthDirty=true;
             if(readingImmersion){
-                ApplyPageInsets();
-                readingWidthMoved=true;
+                if(resize&&!settle&&LivePreviewAttached)livePreview.HoldTableWidthScroll();
+                SetReadingColumn(inner,margin);
+                if(resize)readingWidthMoved=true;
 #if PROBES
                 readingWidthApplies++;
 #endif
             }
         }
         if(readingImmersion&&anchor!=null){
-            bool scrolled=AdjustReadingAnchorNow(anchor);
-            if(settle){
-                readingWidthAnchor=null;readingWidthAnchorDocument=null;readingWidthMoved=false;
-                if(changed||scrolled)QueueReadingWidthAnchorSettle(anchor);
+            if(!settle){
+                ViewHold.End(source);
+                readingWidthLayoutTransition=viewTransitionVersion;
+                if(!readingWidthLayoutHooked){readingWidthLayoutHooked=true;LayoutUpdated+=ReadingWidthLayout;}
+                return;
             }
+            bool scrolled=AdjustReadingAnchorNow(anchor,resize||pendingLayout);
+            readingWidthAnchor=null;readingWidthAnchorDocument=null;readingWidthMoved=false;
+            if(scrolled||resize&&(anchor.Offset!=0||source.VerticalOffset!=0))QueueReadingWidthAnchorSettle(anchor);
         }else if(settle){readingWidthAnchor=null;readingWidthAnchorDocument=null;readingWidthMoved=false;}
     }
-    bool AdjustReadingAnchorNow(ReadingAnchor anchor){
+    void UnhookReadingWidthLayout(){
+        if(!readingWidthLayoutHooked)return;
+        readingWidthLayoutHooked=false;LayoutUpdated-=ReadingWidthLayout;
+    }
+    void ReadingWidthLayout(object sender,EventArgs args){
+        if(fileOpenClosed||!readingImmersion||source==null||readingWidthLayoutTransition!=viewTransitionVersion||
+            !Object.ReferenceEquals(source.Document,readingWidthAnchorDocument)){UnhookReadingWidthLayout();return;}
+        var view=source.TextArea.TextView;
+        if(!source.IsMeasureValid||!source.IsArrangeValid||!view.IsMeasureValid||!view.IsArrangeValid||!view.VisualLinesValid)return;
+        UnhookReadingWidthLayout();
+        AdjustReadingAnchorNow(readingWidthAnchor);
+    }
+    bool AdjustReadingAnchorNow(ReadingAnchor anchor,bool layout=false){
         if(anchor==null||source==null||source.Document==null||source.Document.LineCount==0)return false;
         ViewHold.End(source);
-        UpdateLayout();
         var view=source.TextArea.TextView;
         if(view==null)return false;
+        if(layout||!source.IsArrangeValid||!source.IsMeasureValid||!view.IsMeasureValid||!view.IsArrangeValid||!view.VisualLinesValid)UpdateLayout();
         double target;
         try{
-            view.EnsureVisualLines();
+            if(!view.VisualLinesValid)view.EnsureVisualLines();
             target=ReadingAnchorTarget(anchor,false);
         }catch(InvalidOperationException){return false;}
         catch(ICSharpCode.AvalonEdit.Rendering.VisualLinesInvalidException){return false;}
@@ -648,6 +741,17 @@ public partial class MainWindow {
         return button;
     }
     void SyncImmersionForTabSwitch(){SyncImmersionEditToggle();}
+    void StopTrackingImmersionEdit(ImmersionState saved){
+        if(saved.EditTab==null)return;
+        preview.Checked-=NoteImmersionSourceView;preview.Unchecked-=NoteImmersionSourceView;
+    }
+    void ResetImmersionEditForLoadedFile(){
+        if(!alwaysEditing&&immersionSaved!=null&&immersionSaved.EditBlank&&
+            immersionSaved.EditTab==activeDocument&&!String.IsNullOrEmpty(path)){
+            StopTrackingImmersionEdit(immersionSaved);
+            immersionSaved.EditTab=null;
+        }
+    }
     void SyncImmersionEditToggle(){
         if(immersionBarEdit==null)return;
         immersionBarEdit.Tag=editing?"Active":null;UpdateEditCaption(immersionBarEdit);immersionBarEdit.ToolTip=ShortcutTip(WithoutShortcutSuffix(EditToggleTip()),"edit.toggleEdit");

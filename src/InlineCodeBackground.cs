@@ -1,12 +1,34 @@
 using System;
+using System.Collections.Generic;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Documents;
 namespace MDNote {
 internal static class InlineCodeBackground {
-    internal static void RestorePrintBackground(FlowDocument document){RestorePrintBackground(document.Blocks,document);}
+    static readonly DependencyProperty printTargets=DependencyProperty.RegisterAttached("PrintTargets",typeof(List<TextElement>),typeof(InlineCodeBackground));
+    static readonly System.Windows.Media.Brush codeBrush=Ui.PrintInlineCodeBrush();
+    internal static void TrackPrintTargets(FlowDocument document,List<TextElement> targets){document.SetValue(printTargets,targets);}
+    internal static void RestorePrintBackground(FlowDocument document){
+        var targets=(List<TextElement>)document.GetValue(printTargets);
+        if(targets==null){RestorePrintBackground(document.Blocks,document);return;}
+        document.ClearValue(printTargets);
+        foreach(var target in targets){
+            var parent=target.Parent;
+            if(target is Inline){
+                while(parent is Span)parent=((Span)parent).Parent;
+                var paragraph=parent as Paragraph;
+                if(paragraph==null||Markdown.IsInlineCodeFont(paragraph.FontFamily))continue;
+            }
+            while(parent is TextElement)parent=((TextElement)parent).Parent;
+            if(parent!=document)continue;
+            var run=target as Run;
+            if(run!=null){if(Markdown.IsInlineCodeFont(run.FontFamily))run.Background=codeBrush;}
+            else if(target is InlineUIContainer)ConstrainPrintWidth(((InlineUIContainer)target).Child as Image,document);
+            else ConstrainPrintWidth(((BlockUIContainer)target).Child as Image,document);
+        }
+    }
     static void RestorePrintBackground(BlockCollection blocks,FlowDocument document){foreach(Block block in blocks){var paragraph=block as Paragraph;if(paragraph!=null){if(!Markdown.IsInlineCodeFont(paragraph.FontFamily))RestoreInline(paragraph.Inlines,document);}else if(block is BlockUIContainer)ConstrainPrintWidth(((BlockUIContainer)block).Child as Image,document);else if(block is Section)RestorePrintBackground(((Section)block).Blocks,document);else if(block is System.Windows.Documents.List)foreach(ListItem item in ((System.Windows.Documents.List)block).ListItems)RestorePrintBackground(item.Blocks,document);else if(block is Table)foreach(TableRowGroup group in ((Table)block).RowGroups)foreach(TableRow row in group.Rows)foreach(TableCell cell in row.Cells)RestorePrintBackground(cell.Blocks,document);}}
-    static void RestoreInline(InlineCollection items,FlowDocument document){foreach(Inline inline in items){if(inline is Run&&Markdown.IsInlineCodeFont(inline.FontFamily))inline.Background=Ui.Brush("#D9E3F0");else if(inline is Span)RestoreInline(((Span)inline).Inlines,document);else{var container=inline as InlineUIContainer;if(container!=null)ConstrainPrintWidth(container.Child as Image,document);}}}
+    static void RestoreInline(InlineCollection items,FlowDocument document){foreach(Inline inline in items){if(inline is Run&&Markdown.IsInlineCodeFont(inline.FontFamily))inline.Background=codeBrush;else if(inline is Span)RestoreInline(((Span)inline).Inlines,document);else{var container=inline as InlineUIContainer;if(container!=null)ConstrainPrintWidth(container.Child as Image,document);}}}
     static void ConstrainPrintWidth(Image image,FlowDocument document){
         if(image==null)return;
         image.SetBinding(FrameworkElement.MaxWidthProperty,PageExtentBinding(document,"PageWidth",PrintPageExtentConverter.Width));

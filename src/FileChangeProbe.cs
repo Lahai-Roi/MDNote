@@ -47,6 +47,7 @@ static class FileChangeProbe {
             RunCase("q-reopen-auto-detect",delegate{CaseReopenAutoDetect(root);});
             RunCase("r-reload-preserves-always-editing",delegate{CaseReloadPreservesAlwaysEditing(root);});
             RunCase("n28-06-reload-keeps-source-view",delegate{CaseReloadKeepsSourceView(root);});
+            RunCase("reload-txt-keeps-source-view",delegate{CaseReloadKeepsSourceView(root,true);});
             RunCase("r22-15-encoding-overlay",delegate{CaseEncodingOverlay(root);});
             RunCase("s23-05-same-path-folder",delegate{CaseSamePathFolder(root);});
             RunCase("r16-09-session-launch-focus",delegate{CaseSessionLaunchFocus(root);});
@@ -275,16 +276,17 @@ static class FileChangeProbe {
             Check("e no question after own save",RunCheck(window,true)=="","after save");
         }finally{CloseWindow(window);}
     }
-    static void CaseReloadKeepsSourceView(string root){
-        string file=Path.Combine(root,"sv.md");File.WriteAllText(file,Original,new UTF8Encoding(false));
+    static void CaseReloadKeepsSourceView(string root,bool txt=false){
+        string file=Path.Combine(root,txt?"sv.txt":"sv.md");File.WriteAllText(file,Original,new UTF8Encoding(false));
         MainWindow window=OpenFile(file);
         try{
+            if(txt)Call(window,"ToggleTextModeNow");
             window.SetModeRestoring(true,true);Pump();
             var toggle=Field<System.Windows.Controls.Primitives.ToggleButton>(window,"preview");
             Check("n28-06 source view before reload",toggle.IsChecked==true,"preview="+toggle.IsChecked);
             ExternalWrite(file,Changed);
             string kinds=RunCheck(window,true);
-            Check("n28-06 reload keeps source view",kinds=="changed"&&Text(window)==Changed&&Field<bool>(window,"editing")&&toggle.IsChecked==true,kinds+" preview="+toggle.IsChecked);
+            Check("n28-06 reload keeps source view "+file,(kinds=="changed"||txt&&kinds=="changed-dirty")&&Text(window)==Changed&&Field<bool>(window,"editing")&&toggle.IsChecked==true,kinds+" preview="+toggle.IsChecked);
         }finally{CloseWindow(window);}
     }
     static void CaseReloadPreservesAlwaysEditing(string root){

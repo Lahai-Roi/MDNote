@@ -527,6 +527,7 @@ static class SearchRegexProbe {
         RunG2aCases(window);
         LongMatchHighlight(window);
         IndexedNewlineHighlight(window);
+        WideLineHighlight(window);
         RoundThreeSearch(window);
         RoundFourSearch(window);
         ScopeSearch(window);
@@ -1021,6 +1022,32 @@ static class SearchRegexProbe {
         CheckLongMatchHighlight(window,editor,highlight,true,settled);
         Query(window,"",false,true);
     }
+    static void WideLineHighlight(MainWindow window){
+        Open(window," "+new string('x',3000),false);
+        var editor=Source(window);
+        bool wordWrap=editor.WordWrap;
+        var bar=editor.HorizontalScrollBarVisibility;
+        try{
+            editor.WordWrap=false;
+            editor.HorizontalScrollBarVisibility=ScrollBarVisibility.Auto;
+            Query(window,"x",false,true);
+            bool settled=WaitForCount(window);
+            window.UpdateLayout();Pump();
+            bool scrollable=editor.ExtentWidth>editor.ViewportWidth;
+            editor.ScrollToHorizontalOffset(editor.ExtentWidth/2);window.UpdateLayout();Pump();
+            editor.TextArea.TextView.EnsureVisualLines();
+            var highlight=Field<SearchHighlight>(window,"sourceHighlight");
+            if(highlight!=null)highlight.Reposition();
+            Check("wide-line-highlight-no-wrap",settled&&Count(window)==3000&&scrollable&&editor.HorizontalOffset>0&&
+                highlight!=null&&highlight.GeometryCount>0&&highlight.MeasuredCharacters<2000,
+                "settled="+settled+" count="+Count(window)+" offset="+editor.HorizontalOffset+" extent="+editor.ExtentWidth+" viewport="+editor.ViewportWidth+
+                " geom="+(highlight==null?-1:highlight.GeometryCount)+" measured="+(highlight==null?-1:highlight.MeasuredCharacters));
+        }finally{
+            editor.WordWrap=wordWrap;
+            editor.HorizontalScrollBarVisibility=bar;
+            Query(window,"",false,true);
+        }
+    }
     static void IndexedNewlineHighlight(MainWindow window){
         const int rows=4200;
         var body=new StringBuilder();
@@ -1307,6 +1334,11 @@ static class SearchRegexProbe {
             bool returned=shown==1&&DocText(window)=="b b";
             Invoke(window,"OnActivated",EventArgs.Empty);Pump(50);
             Check("preview-waits-until-its-window-is-active",away&&returned&&shown==1,"away="+away+" returned="+returned+" shown="+shown+" got=["+DocText(window)+"]");
+            Open(window,"a a",true);Query(window,"a",false,true);Replacement(window,"b");shown=0;
+            Invoke(window,"ReplaceAll");
+            RequireField("tabSelectionIntent").SetValue(window,Field<int>(window,"tabSelectionIntent")+1);
+            Pump(50);
+            Check("preview-dropped-after-tab-intent",shown==0&&DocText(window)=="a a","shown="+shown);
             var confirm=window.ReplacePreviewDialog;
             window.ReplacePreviewDialog=delegate(ReplacePreviewWindow dialog){shown++;return false;};
             Open(window,"a a",true);Query(window,"a",false,true);Replacement(window,"b");shown=0;
@@ -1478,7 +1510,9 @@ static class SearchRegexProbe {
     static T FieldValue<T>(object target,string name){
         if(target==null)return default(T);
         FieldInfo field=target.GetType().GetField(name,Members);
-        return field==null?default(T):(T)field.GetValue(target);
+        if(field!=null)return (T)field.GetValue(target);
+        PropertyInfo prop=target.GetType().GetProperty(name,Members);
+        return prop==null?default(T):(T)prop.GetValue(target,null);
     }
     static void RunG2aCases(MainWindow window){
         SourceEditor ed=Source(window);

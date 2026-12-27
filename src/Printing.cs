@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Text;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Documents;
@@ -14,13 +15,18 @@ public partial class MainWindow {
     internal FlowDocument CreatePrintDocument(double width,double height,string snapshotText,bool snapshotPlain,string snapshotBase){
         return BuildPrintDocument(width,height,snapshotText,snapshotPlain,snapshotBase,family,null,null);
     }
-    FlowDocument BuildPrintDocument(double width,double height,string snapshotText,bool snapshotPlain,string snapshotBase,string snapshotFamily,Action checkpoint,Markdown.PrintImageBatch images){
-        var document=snapshotPlain?PlainPrintDocument(snapshotText,snapshotFamily,checkpoint):checkpoint==null&&images==null
-            ?Markdown.Parse(snapshotText,16,snapshotFamily,Brushes.Black,false,snapshotBase,T("[이미지: "))
-            :Markdown.ParseForPrint(snapshotText,16,snapshotFamily,Brushes.Black,snapshotBase,T("[이미지: "),checkpoint,images);
-        if(checkpoint!=null)checkpoint();
-        if(images==null)InlineCodeBackground.RestorePrintBackground(document);document.Background=Brushes.White;document.PagePadding=new Thickness(32);document.ColumnGap=0;
-        SetPrintPageSize(document,width,height);
+    internal static void SetPrintDefaults(FlowDocument document){
+        document.Background=Brushes.White;document.PagePadding=new Thickness(32);document.ColumnGap=0;
+    }
+    FlowDocument BuildPrintDocument(double width,double height,string snapshotText,bool snapshotPlain,string snapshotBase,string snapshotFamily,Action checkpoint,Markdown.PrintImageBatch images,Func<bool> shouldYield=null){
+        bool restore=false;
+        var document=snapshotPlain?PlainPrintDocument(snapshotText,snapshotFamily,checkpoint,shouldYield)
+            :Markdown.ParsePrintPage(snapshotText,16,snapshotFamily,Brushes.Black,snapshotBase,T("[이미지: "),checkpoint,images,shouldYield,out restore);
+        if(checkpoint!=null&&(shouldYield==null||shouldYield()))checkpoint();
+        if(images==null){
+            if(restore)InlineCodeBackground.RestorePrintBackground(document);
+            SetPrintPageSize(document,width,height);
+        }else images.NeedsRestore=restore;
         return document;
     }
     static DocumentPaginator SetPrintPageSize(FlowDocument document,double width,double height){
@@ -33,20 +39,41 @@ public partial class MainWindow {
         }
         return paginator;
     }
-    static FlowDocument PlainPrintDocument(string value,string printFamily,Action checkpoint){
-        var document=new FlowDocument {FontFamily=new FontFamily(printFamily),FontSize=16,Foreground=Brushes.Black};
-        string normalized=value.Replace("\r\n","\n").Replace('\r','\n');
-        string[] lines=normalized.Split('\n');
-        bool split=false;
-        foreach(string line in lines){
-            if(checkpoint!=null)checkpoint();
-            if(line.Length>0&&line[0]!=' '&&Char.GetUnicodeCategory(line[0])==System.Globalization.UnicodeCategory.SpaceSeparator){split=true;break;}
+    static bool PrintSpaceAt(string value,int start){
+        return start<value.Length&&value[start]!=' '&&Char.GetUnicodeCategory(value[start])==System.Globalization.UnicodeCategory.SpaceSeparator;
+    }
+    static void AddPlainPrintChunk(BlockCollection blocks,string value,int first,int end,StringBuilder normalized){
+        string text;
+        if(normalized!=null&&normalized.Length!=0){
+            normalized.Append(value,first,end-first);
+            text=normalized.ToString();
+            normalized.Clear();
+        }else{
+            text=value.Substring(first,end-first);
+            if(first==0&&text.IndexOf('\r')>=0)text=text.Replace("\r\n","\n").Replace('\r','\n');
         }
-        if(!split){document.Blocks.Add(new Paragraph(new Run(value)));return document;}
-        foreach(string line in lines){
-            if(checkpoint!=null)checkpoint();
-            document.Blocks.Add(new Paragraph(new Run(line)){Margin=new Thickness(0),LineHeight=Double.NaN});
+        var paragraph=new PrintParagraph();
+        blocks.Add(paragraph);new Run(text,paragraph.ContentEnd);
+    }
+    static FlowDocument PlainPrintDocument(string value,string printFamily,Action checkpoint,Func<bool> shouldYield){
+        var document=new FlowDocument {FontFamily=new FontFamily(printFamily),FontSize=16,Foreground=Brushes.Black,LineHeight=Double.NaN};
+        SetPrintDefaults(document);
+        var blocks=document.Blocks;
+        StringBuilder normalized=null;
+        int first=0,previousEnd=0,next;
+        for(int start=0;start<=value.Length;start=next){
+            if(checkpoint!=null&&(shouldYield==null||shouldYield()))checkpoint();
+            if(start>0&&PrintSpaceAt(value,start)){
+                AddPlainPrintChunk(blocks,value,first,previousEnd,normalized);
+                first=start;
+            }else if(first!=0&&value[previousEnd]=='\r'){
+                if(normalized==null)normalized=new StringBuilder();
+                normalized.Append(value,first,previousEnd-first).Append('\n');
+                first=start;
+            }
+            previousEnd=Markdown.PrintLineEnd(value,start,out next);
         }
+        AddPlainPrintChunk(blocks,value,first,value.Length,normalized);
         return document;
     }
     static Size DefaultPrintPageSize(){
@@ -82,6 +109,8 @@ public partial class MainWindow {
         return false;
     }
     const int PrintProgressTextLength=64*1024;
+    const int PrintSliceMilliseconds=12;
+    static readonly Action PrintDispatcherTurn=delegate{};
     bool PrintInterrupted(CancellationTokenSource cancel){
         return fileOpenClosed||(cancel==null?documentOperationBusy:cancel.IsCancellationRequested||!Object.ReferenceEquals(fileOpenCancellation,cancel));
     }
@@ -90,26 +119,28 @@ public partial class MainWindow {
         CancellationTokenSource cancel=null;
         var images=new Markdown.PrintImageBatch();
         try{
-            Action checkpoint=null;
+            Action checkpoint=null;Func<bool> shouldYield=null;
             if(snapshotText.Length>=PrintProgressTextLength){
                 cancel=new CancellationTokenSource();fileOpenCancellation=cancel;
                 EnsureFileOpenOverlay();fileOpenLabel.Text=T("인쇄 준비 중…");SetFileOpenProgress(5);
                 fileOpenOverlay.Visibility=Visibility.Visible;
-                await Dispatcher.InvokeAsync(new Action(delegate{}),DispatcherPriority.Background);
+                await Dispatcher.InvokeAsync(PrintDispatcherTurn,DispatcherPriority.Background);
                 if(PrintInterrupted(cancel))return false;
                 var slice=Stopwatch.StartNew();int units=0;
-                checkpoint=delegate{
+                shouldYield=delegate{
                     if(PrintInterrupted(cancel))throw new OperationCanceledException();
-                    if(++units<128&&slice.ElapsedMilliseconds<12)return;
-                    Dispatcher.Invoke(new Action(delegate{}),DispatcherPriority.Background);
+                    return ++units>=128||slice.ElapsedMilliseconds>=PrintSliceMilliseconds;
+                };
+                checkpoint=delegate{
+                    Dispatcher.Invoke(PrintDispatcherTurn,DispatcherPriority.Background);
                     if(PrintInterrupted(cancel))throw new OperationCanceledException();
                     units=0;slice.Restart();
                 };
             }
             FlowDocument document;
             if(cancel!=null){
-                document=BuildPrintDocument(previewSize.Width,previewSize.Height,snapshotText,snapshotPlain,snapshotBase,snapshotFamily,checkpoint,images);
-                await Dispatcher.InvokeAsync(new Action(delegate{}),DispatcherPriority.Background);
+                document=BuildPrintDocument(previewSize.Width,previewSize.Height,snapshotText,snapshotPlain,snapshotBase,snapshotFamily,checkpoint,images,shouldYield);
+                await Dispatcher.InvokeAsync(PrintDispatcherTurn,DispatcherPriority.Background);
             }else{
                 var waitCursor=WaitCursorScope.Enter();
                 try{document=BuildPrintDocument(previewSize.Width,previewSize.Height,snapshotText,snapshotPlain,snapshotBase,snapshotFamily,null,images);}
@@ -127,29 +158,35 @@ public partial class MainWindow {
             }
             images.Finish(true);
             if(PrintInterrupted(cancel))return false;
-            InlineCodeBackground.RestorePrintBackground(document);
+            SetPrintPageSize(document,previewSize.Width,previewSize.Height);
+            if(images.NeedsRestore)InlineCodeBackground.RestorePrintBackground(document);
             if(cancel!=null&&fileOpenOverlay!=null){if(fileOpenOverlayDelay!=null)fileOpenOverlayDelay.Stop();fileOpenOverlay.Visibility=Visibility.Collapsed;}
             if(!preview(document)||PrintInterrupted(cancel))return false;
             Size? printerSize=selectPrinter();
             if(!printerSize.HasValue||PrintInterrupted(cancel))return false;
             if(cancel!=null){
                 fileOpenLabel.Text=T("페이지 계산 중…");SetFileOpenProgress(70);fileOpenOverlay.Visibility=Visibility.Visible;
-                await Dispatcher.InvokeAsync(new Action(delegate{}),DispatcherPriority.Background);
+                await Dispatcher.InvokeAsync(PrintDispatcherTurn,DispatcherPriority.Background);
                 if(PrintInterrupted(cancel))return false;
             }
             var paginator=SetPrintPageSize(document,printerSize.Value.Width,printerSize.Value.Height);
             if(PrintInterrupted(cancel))return false;
             if(cancel!=null){
-                for(int pageNumber=0;;pageNumber++){
+                var pageSlice=Stopwatch.StartNew();
+                while(!paginator.IsPageCountValid){
                     if(PrintInterrupted(cancel))return false;
-                    var page=paginator.GetPage(pageNumber);
-                    if(PrintInterrupted(cancel))return false;
-                    await Dispatcher.InvokeAsync(new Action(delegate{}),DispatcherPriority.Background);
+                    var page=paginator.GetPage(paginator.PageCount);
                     if(PrintInterrupted(cancel))return false;
                     if(Object.ReferenceEquals(page,DocumentPage.Missing))break;
+                    if(pageSlice.ElapsedMilliseconds<PrintSliceMilliseconds)continue;
+                    await Dispatcher.InvokeAsync(PrintDispatcherTurn,DispatcherPriority.Background);
+                    if(PrintInterrupted(cancel))return false;
+                    pageSlice.Restart();
                 }
+                await Dispatcher.InvokeAsync(PrintDispatcherTurn,DispatcherPriority.Background);
+                if(PrintInterrupted(cancel))return false;
                 fileOpenCancel.IsEnabled=false;
-                await Dispatcher.InvokeAsync(new Action(delegate{}),DispatcherPriority.Background);
+                await Dispatcher.InvokeAsync(PrintDispatcherTurn,DispatcherPriority.Background);
             }
             if(PrintInterrupted(cancel))return false;
             print(paginator);
@@ -175,7 +212,7 @@ public partial class MainWindow {
     }
     void Print(){
         if(DocumentActionBlocked||!PrintReady())return;
-        RunAfterEditorComposition("print",delegate{PrintAfterCompositionAsync();});
+        RunAfterModalComposition(PrintAfterCompositionAsync);
     }
     async void PrintAfterCompositionAsync(){
         try{

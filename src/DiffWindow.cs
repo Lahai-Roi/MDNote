@@ -1,11 +1,13 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Collections.Specialized;
 using System.Globalization;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Automation;
+using System.Windows.Automation.Peers;
 using System.Windows.Controls;
 using System.Windows.Data;
 using System.Windows.Documents;
@@ -66,8 +68,7 @@ namespace MDNote {
     internal sealed class DiffWindow : Window {
         const double RowHeight=22, FoldRowHeight=24, NumberWidth=46, GutterWidth=34, UnifiedNumberWidth=42, DetailNumberWidth=36, PrefixWidth=18, OverviewWidth=14,
             TextSize=13, CaptionSize=12, ControlHeight=28, ToggleHeight=22, BarHeight=38, StatusHeight=24, ItemGap=4, SegmentInset=2, NavGap=12, DebounceMs=250, BusyDelayMs=150;
-        const int DefaultContextLines=3, ReserveCount=999;
-        const byte MarkAdd=0, MarkDel=1, MarkMod=2;
+        const int DefaultContextLines=3, ReserveCount=999, IntraCacheSize=512, DisplayLimit=4096;
         const string DefaultCodeFont="Consolas, Malgun Gothic";
         internal const string SurroundingsKey="선택한 부분 바깥이 바뀌어 화살표를 껐습니다. 되돌리거나 다시 비교하세요.";
         const string UpGlyph="M 3.5,10.25 L 8,5.75 L 12.5,10.25";
@@ -79,10 +80,12 @@ namespace MDNote {
 
         readonly IDiffHost host;
         FontFamily codeFont;
+        RowFaces rowFaces;
         readonly DispatcherTimer sourcesTimer, busyTimer;
         readonly HashSet<int> expandedFoldIds=new HashSet<int>();
         readonly List<DiffSourceOption> extraOptions=new List<DiffSourceOption>();
         readonly ControlTemplate quietTemplate, segmentTemplate, foldTemplate, rowItemTemplate, toRightTemplate, toLeftTemplate;
+        [ThreadStatic] static Dictionary<string,ControlTemplate> templates;
         string foldFormat;
         int chromeVersion;
         string emptyKey, noticeKey;
@@ -98,10 +101,15 @@ namespace MDNote {
         CheckBox mineLeftBox;
         ColumnDefinition paneSpacer, emptySpacer, dropSpacer, emptyGutter, dropGutter, leftRoleCol, rightRoleCol, detailNoCol;
         ScrollViewer detailScroll, listScroll;
+        System.Windows.Controls.Primitives.ScrollBar listVerticalBar;
+        VirtualizingStackPanel rowsPanel;
         System.Windows.Controls.Primitives.ScrollBar hScrollBar;
         readonly TranslateTransform hTransform=new TranslateTransform();
         double hOffset, maxLineWidth, sideNumberWidth=NumberWidth, unifiedNumberWidth=UnifiedNumberWidth, detailNumberWidth=DetailNumberWidth, viewTop, keepTop=-1;
         DiffListBox list;
+        int navigationVersion, placementRow=-1, placementPass, pendingRestoreHunk=-1;
+        double placementPart, placementY, lastOffset, lastTarget;
+        bool placementQueued, placementHunk, placementFocus, placementBrought;
         DiffOverview overview;
         DiffSourceOption leftOption, rightOption;
         sealed class PublishedComparison {
@@ -115,11 +123,10 @@ namespace MDNote {
         int applyGeneration;
         DiffResult result;
         DiffOptions resultOptions;
+        DiffRow[] intraCache;
         IList<DiffRow> displayRows, previewRows;
         bool previewTruncated;
         IList<DiffHunk> hunks;
-        int[] hunkStartRow, hunkEndRow;
-        Dictionary<int,int> hunkPosition=new Dictionary<int,int>();
         CancellationTokenSource diffCts;
         int currentHunk=-1, diffGeneration;
         bool unified, diffOnly, ignoreWhitespace, ignoreCase, wordWrap=true, updatingCombos, closed, canApplyLeft, canApplyRight, dragLeaving, statsVisible;
@@ -159,6 +166,13 @@ namespace MDNote {
             toRightTemplate=BuildGutterTemplate(ToRightGlyph);
             toLeftTemplate=BuildGutterTemplate(ToLeftGlyph);
             Content=BuildLayout();
+            DpiChanged+=delegate{
+                if(closed)return;
+                rowFaces=null;
+                RefreshChromeMetrics();UpdateNumberWidths();
+                RefreshRowDrawings();
+                if(!wordWrap)RecalcHorizontalExtent();
+            };
             sourcesTimer=new DispatcherTimer(DispatcherPriority.Background,Dispatcher) {Interval=TimeSpan.FromMilliseconds(DebounceMs)};
             sourcesTimer.Tick+=SourcesTimerTick;
             busyTimer=new DispatcherTimer(DispatcherPriority.Normal,Dispatcher) {Interval=TimeSpan.FromMilliseconds(BusyDelayMs)};
@@ -174,10 +188,27 @@ namespace MDNote {
 
         internal DiffResult CurrentResult {get{return result;}}
         internal int CurrentHunkIndex {get{return currentHunk;}}
+        internal ITextSource PublishedTabText(ITextSourceVersion version){
+            if(published==null||version==null)return null;
+            var left=published.LeftSnapshot;var right=published.RightSnapshot;
+            if(left!=null&&ReferenceEquals(left.Version,version)&&!published.LeftOption.IsSelection)return left.Text;
+            if(right!=null&&ReferenceEquals(right.Version,version)&&!published.RightOption.IsSelection)return right.Text;
+            return null;
+        }
         internal void RefreshTheme(bool dark){
             if(closed)return;
             MainWindow.ApplyDiffTitleTheme(this,dark);
             Ui.SetIconTheme(dark,this);
+            RefreshChromeMetrics();
+            RefreshRowDrawings();
+        }
+        void RefreshRowDrawings(){
+            chromeVersion++;
+            var panel=RowsPanel();
+            if(panel!=null)foreach(UIElement child in panel.Children){
+                var item=child as DiffRowItem;
+                if(item!=null)item.RefreshDrawing();
+            }
         }
         internal void ReloadWithSelection(DiffSourceOption left,DiffSourceOption right){
             if(closed)return;
@@ -255,7 +286,7 @@ namespace MDNote {
                 string sideCap=T("좌우"),uniCap=T("통합");
                 sideModeButton.Content=sideCap;sideModeButton.ToolTip=T("두 문서를 나란히 비교합니다.");MeasureSegment(sideModeButton,sideCap);
                 unifiedModeButton.Content=uniCap;unifiedModeButton.ToolTip=T("두 문서의 차이를 한 화면에 위아래로 모아 봅니다.");MeasureSegment(unifiedModeButton,uniCap);
-                RefreshSourceLists();UpdateSummary();UpdateNavState();UpdateTitle();UpdateNavWrap();
+                RefreshSourceLists();UpdateSummary();UpdateNavState();UpdateTitle();
                 if(emptyText.Visibility==Visibility.Visible&&!string.IsNullOrEmpty(emptyKey))emptyText.Text=T(emptyKey);
                 if(emptySplit.Visibility==Visibility.Visible)RefreshDropZones();
                 if(!string.IsNullOrEmpty(noticeKey))noticeText.Text=T(noticeKey);
@@ -263,19 +294,20 @@ namespace MDNote {
             if(fontChanged){
                 KeepTop();
                 codeFont=ResolveCodeFont(host.EditorFontFamily);
+                rowFaces=null;
                 detailLeftNo.FontFamily=codeFont;detailRightNo.FontFamily=codeFont;
                 detailLeftText.FontFamily=codeFont;detailRightText.FontFamily=codeFont;
                 UpdateNumberWidths();
-                if(!wordWrap)RecalcHorizontalExtent();
             }
             if(languageChanged||fontChanged){
                 chromeVersion++;
-                var panel=FindDescendant<VirtualizingStackPanel>(list);
+                var panel=RowsPanel();
                 if(panel!=null)foreach(UIElement child in panel.Children){
                     var item=child as DiffRowItem;
                     if(item!=null)item.SyncChrome();
                 }
             }
+            if(fontChanged&&!wordWrap)RecalcHorizontalExtent();
         }
         static void SetTipAndName(FrameworkElement element,string text){
             element.ToolTip=text;AutomationProperties.SetName(element,text);
@@ -336,7 +368,9 @@ namespace MDNote {
         void AlignPaneHeader(){
             var view=EnsureScroll();
             if(view==null||view.Template==null)return;
-            var bar=view.Template.FindName("PART_VerticalScrollBar",view) as System.Windows.Controls.Primitives.ScrollBar;
+            var bar=listVerticalBar;
+            if(bar==null||bar.TemplatedParent!=view)
+                listVerticalBar=bar=view.Template.FindName("PART_VerticalScrollBar",view) as System.Windows.Controls.Primitives.ScrollBar;
             if(bar==null||bar.ActualWidth<=0)return;
             double width=bar.ActualWidth;
             if(paneSpacer.Width.Value!=OverviewWidth+width)paneSpacer.Width=new GridLength(OverviewWidth+width);
@@ -386,8 +420,8 @@ namespace MDNote {
             navGrid.RowDefinitions.Add(new RowDefinition {Height=GridLength.Auto});
             navGrid.RowDefinitions.Add(new RowDefinition {Height=GridLength.Auto});
             Place(navGrid,left,0);Place(navGrid,navRight,1);
-            navGrid.SizeChanged+=delegate{UpdateNavWrap();};
-            navRight.SizeChanged+=delegate{UpdateNavWrap();};
+            navGrid.SizeChanged+=NavWidthChanged;
+            navRight.SizeChanged+=NavWidthChanged;
 
             noticeText=new TextBlock {FontSize=CaptionSize,Margin=new Thickness(0,4,0,0),VerticalAlignment=VerticalAlignment.Center,TextWrapping=TextWrapping.Wrap,Visibility=Visibility.Collapsed};
             noticeText.SetResourceReference(TextBlock.ForegroundProperty,"Muted");
@@ -403,26 +437,30 @@ namespace MDNote {
             UpdateMineBox();
             mineLeftBox.Checked+=delegate{host.MineOnLeft=true;};
             mineLeftBox.Unchecked+=delegate{host.MineOnLeft=false;};
-            mineLeftBox.SizeChanged+=delegate{UpdateStatusHint();};
+            mineLeftBox.SizeChanged+=StatusWidthChanged;
             Place(statusGrid,mineLeftBox,0);
             statusText=Caption(CaptionSize,"Muted",new Thickness(0));statusText.TextTrimming=TextTrimming.CharacterEllipsis;Place(statusGrid,statusText,1);
             statusHint=Caption(CaptionSize,"Muted",new Thickness(NavGap,0,0,0));statusHint.Text=T("F7 다음 · Shift+F7 이전");statusHint.Visibility=Visibility.Collapsed;Place(statusGrid,statusHint,2);
-            statusGrid.SizeChanged+=delegate{UpdateStatusHint();};
+            statusGrid.SizeChanged+=StatusWidthChanged;
             return Bar(statusGrid,StatusHeight,new Thickness(12,2,12,2),"Ribbon",new Thickness(0,1,0,0));
         }
+        void NavWidthChanged(object sender,SizeChangedEventArgs e){if(e.WidthChanged)UpdateNavWrap();}
+        void StatusWidthChanged(object sender,SizeChangedEventArgs e){
+            if(!e.WidthChanged||closed)return;
+            EnsureChromeMetrics();UpdateStatusHint();
+        }
         void UpdateStatusHint(){
-            if(closed||statusGrid==null)return;
             double width=statusGrid.ActualWidth-mineLeftBox.DesiredSize.Width;
-            bool show=hunks!=null&&hunks.Count>0&&width>0&&
-                TextWidth(statusText.Text,CaptionSize,FontWeights.Normal)+NavGap+TextWidth(statusHint.Text,CaptionSize,FontWeights.Normal)<=width;
-            statusHint.Visibility=show?Visibility.Visible:Visibility.Collapsed;
+            bool show=hunks!=null&&hunks.Count>0&&width>0&&(statsVisible?0:summaryWidth)+NavGap+hintWidth<=width;
+            ShowElement(statusHint,show);
         }
         void UpdateNavWrap(){
             if(closed||navGrid==null)return;
+            EnsureChromeMetrics();
             double width=navGrid.ActualWidth;
-            if(width<=0)return;
+            if(width<=0){UpdateStats();return;}
             double right=navRight.DesiredSize.Width-navRight.Margin.Left-navRight.Margin.Right;
-            bool wrap=width<NavLeftReserve()+NavGap+right;
+            bool wrap=width<navReserve+NavGap+right;
             if(wrap!=(Grid.GetRow(navRight)==1)){
                 Grid.SetRow(navRight,wrap?1:0);Grid.SetColumn(navRight,wrap?0:1);
                 navRight.HorizontalAlignment=wrap?HorizontalAlignment.Left:HorizontalAlignment.Right;
@@ -431,11 +469,11 @@ namespace MDNote {
             UpdateStats();
         }
         double NavLeftReserve(){
-            double counter=Math.Max(
+            reservedCounter=Math.Max(
                 TextWidth(string.Format(CultureInfo.InvariantCulture,"{0} / {1}",ReserveCount,ReserveCount),Ui.LabelSize,FontWeights.Normal),
                 Math.Max(TextWidth(T("차이 없음"),Ui.LabelSize,FontWeights.Normal),
                     TextWidth(string.Format(CultureInfo.CurrentCulture,T("차이 {0}개"),ReserveCount),Ui.LabelSize,FontWeights.Normal)));
-            double total=Outer(prevButton,prevButton.Width)+Outer(nextButton,nextButton.Width)+Outer(counterText,counter);
+            double total=Outer(prevButton,prevButton.Width)+Outer(nextButton,nextButton.Width)+Outer(counterText,reservedCounter);
             if(approxBadge!=null&&approxBadge.Visibility==Visibility.Visible)total+=Outer(approxBadge,TextWidth(approxBadgeText.Text,CaptionSize,FontWeights.Normal)+14);
             if(truncatedBadge!=null&&truncatedBadge.Visibility==Visibility.Visible)total+=Outer(truncatedBadge,TextWidth(truncatedBadgeText.Text,CaptionSize,FontWeights.Normal)+14);
             return total;
@@ -478,9 +516,12 @@ namespace MDNote {
             VirtualizingPanel.SetIsVirtualizing(list,true);
             VirtualizingPanel.SetVirtualizationMode(list,VirtualizationMode.Recycling);
             VirtualizingPanel.SetScrollUnit(list,ScrollUnit.Pixel);
+            VirtualizingPanel.SetCacheLength(list,new VirtualizationCacheLength(0));
             AutomationProperties.SetName(list,T("문서 비교"));
             list.SelectionChanged+=ListSelectionChanged;
             list.PreviewMouseWheel+=ListPreviewMouseWheel;
+            list.PreviewMouseDown+=ListPreviewMouseDown;
+            list.PreviewKeyDown+=ListPreviewKeyDown;
             list.AddHandler(ScrollViewer.ScrollChangedEvent,new ScrollChangedEventHandler(ListScrollChanged));
             list.Loaded+=delegate{EnsureScroll();AlignPaneHeader();UpdateHorizontalScrollBar();};
             list.SizeChanged+=delegate(object sender,SizeChangedEventArgs e){if(e.WidthChanged&&wordWrap)KeepTop();};
@@ -503,7 +544,7 @@ namespace MDNote {
             hScrollBar.ValueChanged+=delegate{if(!closed)SetHorizontalOffset(hScrollBar.Value,false);};
             Grid.SetRow(hScrollBar,1);
             outer.Children.Add(hScrollBar);
-            bodyGrid.SizeChanged+=delegate{UpdateHorizontalScrollBar();};
+            bodyGrid.SizeChanged+=delegate(object sender,SizeChangedEventArgs e){if(e.WidthChanged&&!wordWrap)UpdateHorizontalScrollBar();};
             return outer;
         }
         void UpdateSplitBackdrop(){
@@ -526,7 +567,7 @@ namespace MDNote {
             if(emptyGutter.Width.Value!=width){emptyGutter.Width=new GridLength(width);dropGutter.Width=new GridLength(width);if(wordWrap)KeepTop();}
             emptyDivider.BorderThickness=show?new Thickness(1,0,1,0):new Thickness(1,0,0,0);
             if(rightRoleCol!=null)rightRoleCol.MinWidth=show?sideNumberWidth:Math.Max(0,sideNumberWidth-16);
-            var panel=FindDescendant<VirtualizingStackPanel>(list);
+            var panel=RowsPanel();
             if(panel!=null)foreach(UIElement child in panel.Children){
                 var item=child as DiffRowItem;
                 if(item!=null)item.SyncGutter();
@@ -559,7 +600,7 @@ namespace MDNote {
             if(rightRoleCol!=null)rightRoleCol.MinWidth=ShowGutter?sideNumberWidth:Math.Max(0,sideNumberWidth-16);
             if(detailNoCol!=null&&detailNoCol.Width.Value!=detailNumberWidth)detailNoCol.Width=new GridLength(detailNumberWidth);
             if(!changed)return;
-            var panel=FindDescendant<VirtualizingStackPanel>(list);
+            var panel=RowsPanel();
             if(panel!=null)foreach(UIElement child in panel.Children){
                 var item=child as DiffRowItem;
                 if(item!=null)item.SyncNumberWidths();
@@ -599,50 +640,75 @@ namespace MDNote {
             pill.SetResourceReference(Border.BorderBrushProperty,"Line");
             return pill;
         }
-        void UpdateStats(){
+        bool metricsValid,statsApplied,hasAddStat,hasDelStat;
+        FontFamily metricsFont;
+        CultureInfo metricsCulture,metricsUiCulture;
+        double metricsDpi,navReserve,reservedCounter,statWidth,summaryWidth,hintWidth,counterWidth;
+        string summaryCaption,measuredCounter;
+        static void ShowElement(UIElement element,bool show){
+            var wanted=show?Visibility.Visible:Visibility.Collapsed;
+            if(element.Visibility!=wanted)element.Visibility=wanted;
+        }
+        void RefreshChromeMetrics(){
+            if(closed||statusGrid==null)return;
+            metricsValid=false;
+            MeasureSegment(sideModeButton,(string)sideModeButton.Content);
+            MeasureSegment(unifiedModeButton,(string)unifiedModeButton.Content);
+            UpdateNavWrap();
+        }
+        void EnsureChromeMetrics(){
+            double dpi=VisualTreeHelper.GetDpi(this).PixelsPerDip;
+            if(metricsValid&&metricsDpi==dpi&&metricsFont==FontFamily&&metricsCulture==CultureInfo.CurrentCulture&&
+               metricsUiCulture==CultureInfo.CurrentUICulture)return;
+            metricsDpi=dpi;metricsFont=FontFamily;
+            metricsCulture=CultureInfo.CurrentCulture;metricsUiCulture=CultureInfo.CurrentUICulture;
+            navReserve=NavLeftReserve();
+            measuredCounter=null;
+            summaryCaption=LineSummary();
+            counterText.ToolTip=String.IsNullOrEmpty(summaryCaption)?null:summaryCaption;
+            summaryWidth=TextWidth(summaryCaption,CaptionSize,FontWeights.Normal);
+            hintWidth=TextWidth(statusHint.Text,CaptionSize,FontWeights.Normal);
             bool any=result!=null&&hunks!=null&&hunks.Count>0;
             int add=any?result.AddedLines+result.ModifiedLines:0,del=any?result.DeletedLines+result.ModifiedLines:0;
-            double needed=0;
-            Border first=null,last=null;
-            SetStat(delStat,del,T("삭제 {0}"),T("삭제 1줄"),T("삭제 {0}줄"),ref first,ref last,ref needed);
-            SetStat(addStat,add,T("추가 {0}"),T("추가 1줄"),T("추가 {0}줄"),ref first,ref last,ref needed);
-            bool show=first!=null;
-            if(show){
-                foreach(var pill in new[]{delStat,addStat}){
-                    if(pill.Visibility!=Visibility.Visible)continue;
-                    double l=pill==first?6:0,r=pill==last?6:0;
-                    pill.CornerRadius=new CornerRadius(l,r,r,l);
-                    pill.BorderThickness=new Thickness(pill==first?1:0,1,1,1);
-                }
-                if(navGrid!=null&&navGrid.ActualWidth>0){
-                    bool wrapped=Grid.GetRow(navRight)==1;
-                    double right=navRight.DesiredSize.Width-navRight.Margin.Left-navRight.Margin.Right;
-                    double avail=wrapped?navGrid.ActualWidth:navGrid.ActualWidth-right-NavGap;
-                    double used=Outer(prevButton,prevButton.Width)+Outer(nextButton,nextButton.Width)+Outer(counterText,TextWidth(counterText.Text??"",Ui.LabelSize,FontWeights.Normal));
-                    if(approxBadge.Visibility==Visibility.Visible)used+=Outer(approxBadge,TextWidth(approxBadgeText.Text,CaptionSize,FontWeights.Normal)+14);
-                    if(truncatedBadge.Visibility==Visibility.Visible)used+=Outer(truncatedBadge,TextWidth(truncatedBadgeText.Text,CaptionSize,FontWeights.Normal)+14);
-                    used=Math.Max(used,NavLeftReserve());
-                    if(used+Outer(statRule,statRule.Width)+needed+4>avail){
-                        show=false;
-                        addStat.Visibility=Visibility.Collapsed;delStat.Visibility=Visibility.Collapsed;
-                    }
-                }
-            }
-            statRule.Visibility=show?Visibility.Visible:Visibility.Collapsed;
-            statsVisible=show;
-            if(statusText!=null){statusText.Text=StatusSummary();UpdateStatusHint();}
+            hasAddStat=add>0;hasDelStat=del>0;
+            statWidth=Outer(statRule,statRule.Width)+4;
+            if(hasDelStat)statWidth+=SetStat(delStat,del,T("삭제 {0}"),T("삭제 1줄"),T("삭제 {0}줄"),true,!hasAddStat);
+            if(hasAddStat)statWidth+=SetStat(addStat,add,T("추가 {0}"),T("추가 1줄"),T("추가 {0}줄"),!hasDelStat,true);
+            metricsValid=true;statsApplied=false;
         }
-        void SetStat(Border pill,int lines,string format,string one,string many,ref Border first,ref Border last,ref double needed){
-            if(lines<=0){pill.Visibility=Visibility.Collapsed;return;}
+        void UpdateStats(){
+            bool show=hasDelStat||hasAddStat;
+            if(show&&navGrid.ActualWidth>0){
+                double avail=navGrid.ActualWidth;
+                if(Grid.GetRow(navRight)!=1)avail-=navRight.DesiredSize.Width-navRight.Margin.Left-navRight.Margin.Right+NavGap;
+                if(measuredCounter!=counterText.Text){
+                    measuredCounter=counterText.Text;
+                    counterWidth=TextWidth(measuredCounter??"",Ui.LabelSize,FontWeights.Normal);
+                }
+                show=navReserve+Math.Max(0,counterWidth-reservedCounter)+statWidth<=avail;
+            }
+            if(statsApplied&&statsVisible==show)return;
+            statsApplied=true;
+            ShowElement(addStat,show&&hasAddStat);
+            ShowElement(delStat,show&&hasDelStat);
+            ShowElement(statRule,show);
+            statsVisible=show;
+            string summary=StatusSummary();
+            if(statusText.Text!=summary)statusText.Text=summary;
+            UpdateStatusHint();
+        }
+        double SetStat(Border pill,int lines,string format,string one,string many,bool first,bool last){
             var text=(TextBlock)pill.Child;
             string caption=string.Format(CultureInfo.CurrentCulture,format,lines);
-            text.Text=caption;
-            pill.ToolTip=lines==1?one:string.Format(CultureInfo.CurrentCulture,many,lines);
-            pill.Margin=new Thickness(0);
-            pill.Visibility=Visibility.Visible;
-            if(first==null)first=pill;
-            last=pill;
-            needed+=TextWidth(caption,Ui.LabelSize,FontWeights.Bold)+pill.Padding.Left+pill.Padding.Right;
+            if(text.Text!=caption)text.Text=caption;
+            string tip=lines==1?one:string.Format(CultureInfo.CurrentCulture,many,lines);
+            if(!Object.Equals(pill.ToolTip,tip))pill.ToolTip=tip;
+            double l=first?6:0,r=last?6:0;
+            var corners=new CornerRadius(l,r,r,l);
+            var border=new Thickness(first?1:0,1,1,1);
+            if(!pill.CornerRadius.Equals(corners))pill.CornerRadius=corners;
+            if(pill.BorderThickness!=border)pill.BorderThickness=border;
+            return TextWidth(caption,Ui.LabelSize,FontWeights.Bold)+pill.Padding.Left+pill.Padding.Right;
         }
 
         Border BuildDetailPanel(){
@@ -668,8 +734,7 @@ namespace MDNote {
             detailLeftText=DetailText(out detailLeftLine,"Paper",new Thickness(0));
             detailRightText=DetailText(out detailRightLine,"Paper",new Thickness(0,4,0,0));
             lines.Children.Add(detailLeftLine);lines.Children.Add(detailRightLine);
-            detailScroll=new ScrollViewer {Content=lines,Height=68,VerticalScrollBarVisibility=ScrollBarVisibility.Disabled,HorizontalScrollBarVisibility=ScrollBarVisibility.Auto,Focusable=false};
-            lines.SetBinding(FrameworkElement.MinWidthProperty,new Binding("ViewportWidth") {Source=detailScroll});
+            detailScroll=new ScrollViewer {Content=lines,Height=68,HorizontalContentAlignment=HorizontalAlignment.Stretch,VerticalScrollBarVisibility=ScrollBarVisibility.Disabled,HorizontalScrollBarVisibility=ScrollBarVisibility.Auto,Focusable=false};
             Place(outer,detailScroll,2);
             var panel=new Border {Child=outer,BorderThickness=new Thickness(0,1,0,0),Padding=new Thickness(12,8,12,2)};
             panel.SetResourceReference(Border.BorderBrushProperty,"Line");
@@ -677,7 +742,7 @@ namespace MDNote {
             return panel;
         }
         TextBlock DetailText(out Border line,string background,Thickness margin){
-            var text=new TextBlock {FontFamily=codeFont,FontSize=TextSize,TextWrapping=TextWrapping.NoWrap,VerticalAlignment=VerticalAlignment.Center};
+            var text=new TextBlock {FontFamily=codeFont,FontSize=TextSize,TextWrapping=TextWrapping.NoWrap,VerticalAlignment=VerticalAlignment.Center,HorizontalAlignment=HorizontalAlignment.Left};
             line=new Border {Child=text,Height=24,CornerRadius=new CornerRadius(4),BorderThickness=new Thickness(1),Padding=new Thickness(6,0,6,0),Margin=margin,HorizontalAlignment=HorizontalAlignment.Stretch};
             line.SetResourceReference(Border.BorderBrushProperty,"Line");
             line.SetResourceReference(Border.BackgroundProperty,background);
@@ -685,7 +750,12 @@ namespace MDNote {
         }
 
         const string XamlNs=" xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml'";
-        static ControlTemplate ParseTemplate(string xaml){return (ControlTemplate)XamlReader.Parse(xaml);}
+        static ControlTemplate ParseTemplate(string xaml){
+            if(templates==null)templates=new Dictionary<string,ControlTemplate>(StringComparer.Ordinal);
+            ControlTemplate template;
+            if(!templates.TryGetValue(xaml,out template))templates.Add(xaml,template=(ControlTemplate)XamlReader.Parse(xaml));
+            return template;
+        }
         static string Invariant(double value){return value.ToString("0.###",CultureInfo.InvariantCulture);}
         static ControlTemplate BuildSurfaceTemplate(double radius){
             return ParseTemplate(@"<ControlTemplate"+XamlNs+@" TargetType='Button'>
@@ -759,13 +829,20 @@ namespace MDNote {
             return button;
         }
         void MeasureSegment(Button button,string caption){
-            button.Width=TextWidth(caption,Ui.LabelSize,FontWeights.Bold)+button.Padding.Left+button.Padding.Right+2;
+            double width=TextWidth(caption,Ui.LabelSize,FontWeights.Bold)+button.Padding.Left+button.Padding.Right+2;
+            if(button.Width!=width)button.Width=width;
         }
+        Typeface chromeRegular,chromeBold;
         double TextWidth(string text,double size,FontWeight weight){
             var font=TryFindResource("ChromeFont") as FontFamily??Ui.LabelFamily;
             double dpi=1.0;
             try{var scale=VisualTreeHelper.GetDpi(this);if(scale.PixelsPerDip>0)dpi=scale.PixelsPerDip;}catch(InvalidOperationException){}
-            var formatted=new FormattedText(text,CultureInfo.CurrentUICulture,FlowDirection.LeftToRight,new Typeface(font,FontStyles.Normal,weight,FontStretches.Normal),
+            var face=weight==FontWeights.Bold?chromeBold:chromeRegular;
+            if(face==null||face.FontFamily!=font||face.Weight!=weight){
+                face=new Typeface(font,FontStyles.Normal,weight,FontStretches.Normal);
+                if(weight==FontWeights.Bold)chromeBold=face;else chromeRegular=face;
+            }
+            var formatted=new FormattedText(text,CultureInfo.CurrentUICulture,FlowDirection.LeftToRight,face,
                 size,Foreground??Brushes.Transparent,null,TextFormattingMode.Display,dpi);
             return Math.Ceiling(formatted.WidthIncludingTrailingWhitespace);
         }
@@ -789,10 +866,13 @@ namespace MDNote {
             return text;
         }
         Border NumberCell(out TextBlock text){text=NumberText();return new Border {Child=text};}
-        Border TextCell(out TextBlock text,out DiffTextHost host){
-            text=new TextBlock {FontFamily=codeFont,FontSize=TextSize,TextWrapping=wordWrap?TextWrapping.Wrap:TextWrapping.NoWrap,TextTrimming=TextTrimming.None,VerticalAlignment=VerticalAlignment.Top,Margin=new Thickness(6,2,6,2)};
+        TextBlock RowText(){
+            var text=new TextBlock {FontFamily=codeFont,FontSize=TextSize,TextWrapping=wordWrap?TextWrapping.Wrap:TextWrapping.NoWrap,TextTrimming=TextTrimming.None,VerticalAlignment=VerticalAlignment.Top,Margin=new Thickness(6,2,6,2)};
             if(!wordWrap)text.RenderTransform=hTransform;
-            host=new DiffTextHost(this) {Child=text};
+            return text;
+        }
+        Border TextCell(out DiffTextHost host){
+            host=new DiffTextHost(this);
             return new Border {Child=host,ClipToBounds=true};
         }
         Button GutterButton(bool toRight){
@@ -808,29 +888,95 @@ namespace MDNote {
             if(key==null)border.Background=null;else border.SetResourceReference(Border.BackgroundProperty,key);
         }
         static string LineNumber(int number){return number>0?number.ToString(CultureInfo.InvariantCulture):"";}
+        static string DisplayLine(string value){
+            if(value==null||value.Length<=DisplayLimit)return value;
+            int end=DisplayLimit;
+            if(char.IsHighSurrogate(value[end-1])&&char.IsLowSurrogate(value[end]))end--;
+            return value.Substring(0,end)+"…";
+        }
         static bool IsChange(DiffRowKind kind){return kind==DiffRowKind.Added||kind==DiffRowKind.Deleted||kind==DiffRowKind.Modified;}
 
-        void FillRuns(TextBlock block,string text,DiffSpan[] spans,string wordBrush){
-            if(string.IsNullOrEmpty(text)){block.Text="";return;}
-            if(spans==null||spans.Length==0){block.Text=text;return;}
-            block.Inlines.Clear();
+        sealed class LineRuns {
+            struct Part {
+                internal Run Inline;
+                internal string Text,BrushKey;
+            }
+            readonly InlineCollection inlines;
+            readonly List<Part> parts=new List<Part>();
+            Run spare;
+            internal LineRuns(TextBlock block){
+                block.Text="";
+                inlines=block.Inlines;
+            }
+            static bool SameSlice(string piece,string text,int start,int length){
+                return piece!=null&&piece.Length==length&&string.CompareOrdinal(text,start,piece,0,length)==0;
+            }
+            internal void Put(int index,string text,int start,int length,string brushKey,LineRuns peer=null){
+                bool append=index==parts.Count;
+                var part=append?new Part {Inline=spare??new Run()}:parts[index];
+                if(!SameSlice(part.Text,text,start,length)){
+                    string other=peer!=null&&index<peer.parts.Count?peer.parts[index].Text:null;
+                    part.Text=length==text.Length?text:SameSlice(other,text,start,length)?other:text.Substring(start,length);
+                    part.Inline.Text=part.Text;
+                }
+                if(part.BrushKey!=brushKey){
+                    if(brushKey==null)part.Inline.ClearValue(TextElement.BackgroundProperty);
+                    else part.Inline.SetResourceReference(TextElement.BackgroundProperty,brushKey);
+                    part.BrushKey=brushKey;
+                }
+                if(append){
+                    spare=null;
+                    inlines.Add(part.Inline);
+                    parts.Add(part);
+                }else parts[index]=part;
+            }
+            internal void Trim(int count){
+                for(int i=parts.Count-1;i>=count;i--){
+                    var run=parts[i].Inline;
+                    inlines.Remove(run);parts.RemoveAt(i);
+                    if(i==0){
+                        run.Text="";run.ClearValue(TextElement.BackgroundProperty);
+                        spare=run;
+                    }
+                }
+            }
+        }
+        void FillRuns(TextBlock block,string text,DiffSpan[] spans,string wordBrush,TextBlock peer=null){
+            var runs=block.Tag as LineRuns;
+            bool plain=string.IsNullOrEmpty(text)||spans==null||spans.Length==0;
+            if(plain){
+                if(runs==null)block.Text=text??"";
+                else if(string.IsNullOrEmpty(text))runs.Trim(0);
+                else{runs.Put(0,text,0,text.Length,null);runs.Trim(1);}
+                return;
+            }
+            if(runs==null)block.Tag=runs=new LineRuns(block);
+            var other=peer==null?null:peer.Tag as LineRuns;
+            int count=0;
             int pos=0;
             foreach(var span in spans){
                 int start=Math.Max(pos,Math.Min(text.Length,span.Start)),end=Math.Min(text.Length,span.Start+span.Length);
                 if(end<=start)continue;
-                if(start>pos)block.Inlines.Add(new Run(text.Substring(pos,start-pos)));
-                var run=new Run(text.Substring(start,end-start));
-                run.SetResourceReference(TextElement.BackgroundProperty,wordBrush);
-                block.Inlines.Add(run);
+                if(start>pos)runs.Put(count++,text,pos,start-pos,null,other);
+                runs.Put(count++,text,start,end-start,wordBrush);
                 pos=end;
             }
-            if(pos<text.Length)block.Inlines.Add(new Run(text.Substring(pos)));
+            if(pos<text.Length)runs.Put(count++,text,pos,text.Length-pos,null,other);
+            runs.Trim(count);
         }
         void GetIntraSpans(DiffRow row,out DiffSpan[] left,out DiffSpan[] right){
             var target=row.SourceRow??row;
             if(!target.IntraComputed&&target.Kind==DiffRowKind.Modified&&result!=null){
-                DocumentDiff.ComputeIntraLine(target.LeftText??"",target.RightText??"",resultOptions,out target.LeftSpans,out target.RightSpans);
-                target.IntraComputed=true;
+                if(intraCache==null)intraCache=new DiffRow[IntraCacheSize];
+                int slot=target.ViewIndex%intraCache.Length;
+                var entry=intraCache[slot];
+                if(entry==null)intraCache[slot]=entry=new DiffRow();
+                if(!entry.IntraComputed||!entry.Equals(target)){
+                    DocumentDiff.FillIntraLine(target.LeftText??"",target.RightText??"",resultOptions,ref entry.LeftSpans,ref entry.RightSpans);
+                    entry.ViewKey=target.ViewKey;entry.ViewIndex=target.ViewIndex;
+                    entry.IntraComputed=target.ViewKey!=null;
+                }
+                target=entry;
             }
             left=target.LeftSpans;right=target.RightSpans;
         }
@@ -983,15 +1129,24 @@ namespace MDNote {
                 SetHorizontalOffset(hOffset+(key==Key.Right?48:-48),true);e.Handled=true;
             }
         }
+        void CancelPlacement(){if(placementRow>=0||pendingRestoreHunk>=0){placementRow=-1;pendingRestoreHunk=-1;}}
+        void ListPreviewMouseDown(object sender,MouseButtonEventArgs e){CancelPlacement();}
+        void ListPreviewKeyDown(object sender,KeyEventArgs e){
+            Key key=e.Key==Key.System?e.SystemKey:e.Key;
+            if(key==Key.Up||key==Key.Down||key==Key.PageUp||key==Key.PageDown||key==Key.Home||key==Key.End||key==Key.Space)CancelPlacement();
+        }
         void ListPreviewMouseWheel(object sender,MouseWheelEventArgs e){
+            CancelPlacement();
             if(wordWrap||Keyboard.Modifiers!=ModifierKeys.Shift||hScrollBar==null||hScrollBar.Visibility!=Visibility.Visible)return;
             SetHorizontalOffset(hOffset-e.Delta*0.6,true);
             e.Handled=true;
         }
         void ToggleWordWrap(){
             wordWrap=!wordWrap;SetActive(wordWrapButton,wordWrap);KeepTop();
+            if(wordWrap)VirtualizingPanel.SetCacheLength(list,new VirtualizationCacheLength(0));
+            else list.ClearValue(VirtualizingPanel.CacheLengthProperty);
             SetHorizontalOffset(0,true);
-            var panel=FindDescendant<VirtualizingStackPanel>(list);
+            var panel=RowsPanel();
             if(panel!=null)foreach(UIElement child in panel.Children){
                 var item=child as DiffRowItem;
                 if(item!=null)item.SyncWrap();
@@ -1011,15 +1166,13 @@ namespace MDNote {
         void RecalcHorizontalExtent(){
             maxLineWidth=0;
             if(wordWrap||displayRows==null||displayRows.Count==0){UpdateHorizontalScrollBar();return;}
-            string longest="";
-            int limit=Math.Min(displayRows.Count,10000);
-            for(int i=0;i<limit;i++){
-                var r=displayRows[i];
-                if(r==null||r.Kind==DiffRowKind.FoldedContext)continue;
-                if(r.LeftText!=null&&r.LeftText.Length>longest.Length)longest=r.LeftText;
-                if(r.RightText!=null&&r.RightText.Length>longest.Length)longest=r.RightText;
+            string longest=DocumentDiff.LongestText(displayRows,10000);
+            if(longest.Length>0)maxLineWidth=MeasureCodeWidth(DisplayLine(longest))+16;
+            var panel=RowsPanel();
+            if(panel!=null)foreach(UIElement child in panel.Children){
+                var item=child as DiffRowItem;
+                if(item!=null&&item.RealizedIndex>=0)maxLineWidth=Math.Max(maxLineWidth,item.MeasuredWidth+16);
             }
-            if(longest.Length>0)maxLineWidth=MeasureCodeWidth(longest)+16;
             UpdateHorizontalScrollBar();
         }
         double MeasureCodeWidth(string text){
@@ -1032,28 +1185,29 @@ namespace MDNote {
         void UpdateHorizontalScrollBar(){
             if(hScrollBar==null)return;
             if(wordWrap||displayRows==null||displayRows.Count==0){
-                hScrollBar.Visibility=Visibility.Collapsed;
+                ShowElement(hScrollBar,false);
                 SetHorizontalOffset(0,true);
                 return;
             }
             double viewport=TextViewportWidth();
             double max=Math.Max(0,maxLineWidth-viewport);
             if(max<=1){
-                hScrollBar.Visibility=Visibility.Collapsed;
+                ShowElement(hScrollBar,false);
                 SetHorizontalOffset(0,true);
                 return;
             }
             hScrollBar.Maximum=max;
             hScrollBar.ViewportSize=Math.Max(24,viewport);
             hScrollBar.LargeChange=Math.Max(48,viewport*0.8);
-            hScrollBar.Visibility=Visibility.Visible;
+            ShowElement(hScrollBar,true);
             if(hOffset>max)SetHorizontalOffset(max,true);
         }
         void SetHorizontalOffset(double value,bool syncBar){
             double max=hScrollBar!=null&&hScrollBar.Visibility==Visibility.Visible?hScrollBar.Maximum:0;
             double clamped=Math.Max(0,Math.Min(max,value));
             hOffset=clamped;
-            hTransform.X=wordWrap?0:-clamped;
+            double x=wordWrap?0:-clamped;
+            if(hTransform.X!=x)hTransform.X=x;
             if(syncBar&&hScrollBar!=null&&Math.Abs(hScrollBar.Value-clamped)>0.1)hScrollBar.Value=clamped;
         }
         internal void NoteLineWidth(double width){
@@ -1075,6 +1229,8 @@ namespace MDNote {
         }
         protected override void OnClosed(EventArgs e){
             closed=true;
+            placementRow=-1;pendingRestoreHunk=-1;
+            intraCache=null;
             InvalidateApply();
             host.SourcesChanged-=HostSourcesChanged;
             sourcesTimer.Stop();sourcesTimer.Tick-=SourcesTimerTick;
@@ -1105,7 +1261,7 @@ namespace MDNote {
                 return;
             }
             var leftData=host.CaptureSnapshot(leftOption,rightOption);
-            var rightData=host.CaptureSnapshot(rightOption,leftOption);
+            var rightData=ReferenceEquals(leftOption,rightOption)?leftData:host.CaptureSnapshot(rightOption,leftOption);
             string errKey=leftData==null||rightData==null?"문서를 읽지 못했습니다":leftData.ErrorKey??rightData.ErrorKey;
             string error=leftData==null||rightData==null?T("문서를 읽지 못했습니다"):leftData.ErrorMessage??rightData.ErrorMessage;
             NoteSurroundings(error==null&&(leftData.SurroundingsChanged||rightData.SurroundingsChanged));
@@ -1133,7 +1289,7 @@ namespace MDNote {
             PublishedComparison diskCache=(force||!onlyIfChanged)?null:prior;
             Task.Run(delegate{
                 next.LeftSnapshot=ResolveSnapshot(leftData,diskCache,token);
-                next.RightSnapshot=ResolveSnapshot(rightData,diskCache,token);
+                next.RightSnapshot=ReferenceEquals(leftData,rightData)?next.LeftSnapshot:ResolveSnapshot(rightData,diskCache,token);
                 if(next.LeftOption.IsClipboard!=next.RightOption.IsClipboard){
                     if(next.LeftOption.IsClipboard)next.LeftSnapshot=AlignLastNewline(next.LeftSnapshot,next.RightSnapshot.Text);
                     else next.RightSnapshot=AlignLastNewline(next.RightSnapshot,next.LeftSnapshot.Text);
@@ -1177,10 +1333,7 @@ namespace MDNote {
                 var snap=ResolveSnapshot(data,diskCache,token);
                 if(isLeft)next.LeftSnapshot=snap;else next.RightSnapshot=snap;
                 if(sameSide&&SameContent(snap,priorSnap)){unchanged=true;return;}
-                int total;
-                string[] lines=DocumentDiff.SplitLines(snap.Text,token,out total);
-                truncated=total>lines.Length;
-                built=new SingleSideRowList(lines,isLeft);
+                built=DocumentDiff.PreviewRows(snap.Text,isLeft,token,out truncated);
             },token).ContinueWith(delegate(Task task){
                 Exception failure=task.IsFaulted?task.Exception.GetBaseException():null;
                 Dispatcher.BeginInvoke(new Action(delegate{FinishSinglePreview(task,failure,next,built,truncated,unchanged,keepView);}));
@@ -1199,7 +1352,7 @@ namespace MDNote {
             if(unchanged){UpdateTitle();return;}
             double offset=keepView?CurrentTopPosition():-1;
             int keepRow=keepView?list.SelectedIndex:-1;
-            result=null;resultOptions=default(DiffOptions);hunks=null;currentHunk=-1;
+            result=null;resultOptions=default(DiffOptions);intraCache=null;hunks=null;currentHunk=-1;
             canApplyLeft=false;canApplyRight=false;
             previewRows=built;previewTruncated=truncated;
             UpdateGutterWidth();UpdateNumberWidths();
@@ -1220,20 +1373,105 @@ namespace MDNote {
             return host.ResolveDiskSnapshot(data,token);
         }
         internal static DiffSnapshotData AlignLastNewline(DiffSnapshotData clip,ITextSource other){
-            int have=TrailingNewlines(clip.Text),want=TrailingNewlines(other);
-            if(have==want)return clip;
-            string text=clip.Text.Text;
-            text=have>want?text.Substring(0,text.Length-(text.EndsWith("\r\n",StringComparison.Ordinal)?2:1)):text+(text.EndsWith("\r",StringComparison.Ordinal)?"\r":"\n");
-            return new DiffSnapshotData {Text=new StringTextSource(text),DisplayTitle=clip.DisplayTitle};
-        }
-        static int TrailingNewlines(ITextSource text){
-            int count=0;
-            for(int i=text.TextLength;i>0;count++){
-                char c=text.GetCharAt(i-1);
-                if(c!='\n'&&c!='\r'&&c!='\u2028'&&c!='\u2029')break;
-                i-=c=='\n'&&i>1&&text.GetCharAt(i-2)=='\r'?2:1;
+            ITextSource text=clip.Text;
+            int length=text.TextLength,a=length,b=other.TextLength;
+            int last=EndingWidth(text,a),have=last,want=EndingWidth(other,b);
+            while(have!=0&&want!=0){
+                a-=have;b-=want;
+                have=EndingWidth(text,a);want=EndingWidth(other,b);
             }
-            return count;
+            if(have==want)return clip;
+            string append=have!=0?"":length>0&&text.GetCharAt(length-1)=='\r'?"\r":"\n";
+            var adjusted=new AlignedText(text.CreateSnapshot(),0,have!=0?length-last:length,append);
+            return new DiffSnapshotData {Text=adjusted,DisplayTitle=clip.DisplayTitle};
+        }
+        static int EndingWidth(ITextSource text,int end){
+            if(end==0)return 0;
+            char c=text.GetCharAt(end-1);
+            if(c=='\n')return end>1&&text.GetCharAt(end-2)=='\r'?2:1;
+            return c=='\r'||c=='\u2028'||c=='\u2029'?1:0;
+        }
+        sealed class AlignedText:ITextSource {
+            readonly ITextSource basis;
+            readonly int start,body;
+            readonly string append;
+            internal AlignedText(ITextSource basis,int start,int body,string append){
+                this.basis=basis;this.start=start;this.body=body;this.append=append;
+            }
+            public ITextSourceVersion Version {get{return null;}}
+            public int TextLength {get{return body+append.Length;}}
+            public string Text {get{return GetText(0,TextLength);}}
+            public char GetCharAt(int offset){
+                if((uint)offset>=(uint)TextLength)throw new ArgumentOutOfRangeException("offset");
+                return offset<body?basis.GetCharAt(start+offset):append[0];
+            }
+            int BodyCount(int offset,int length){
+                if((uint)offset>(uint)TextLength)throw new ArgumentOutOfRangeException("offset");
+                if((uint)length>(uint)(TextLength-offset))throw new ArgumentOutOfRangeException("length");
+                return Math.Min(length,Math.Max(0,body-offset));
+            }
+            public string GetText(int offset,int length){
+                int count=BodyCount(offset,length);
+                if(count==0)return length==0?"":append;
+                string value=basis.GetText(start+offset,count);
+                return length==count?value:value+append;
+            }
+            public string GetText(ISegment segment){return GetText(segment.Offset,segment.Length);}
+            public ITextSource CreateSnapshot(){return this;}
+            public ITextSource CreateSnapshot(int offset,int length){
+                int count=BodyCount(offset,length);
+                if(length==0)return StringTextSource.Empty;
+                return length==TextLength?this:new AlignedText(basis,start+offset,count,count==length?"":append);
+            }
+            public System.IO.TextReader CreateReader(){return CreateReader(0,TextLength);}
+            public System.IO.TextReader CreateReader(int offset,int length){
+                int count=BodyCount(offset,length);
+                return new Reader(basis,start+Math.Min(offset,body),count,count==length?"":append);
+            }
+            public void WriteTextTo(System.IO.TextWriter writer){WriteTextTo(writer,0,TextLength);}
+            public void WriteTextTo(System.IO.TextWriter writer,int offset,int length){
+                int count=BodyCount(offset,length);
+                if(count!=0)basis.WriteTextTo(writer,start+offset,count);
+                if(count!=length)writer.Write(append);
+            }
+            ITextSource Search {get{return new StringTextSource(Text);}}
+            public int IndexOf(char c,int offset,int count){return Search.IndexOf(c,offset,count);}
+            public int IndexOfAny(char[] chars,int offset,int count){return Search.IndexOfAny(chars,offset,count);}
+            public int IndexOf(string value,int offset,int count,StringComparison comparison){return Search.IndexOf(value,offset,count,comparison);}
+            public int LastIndexOf(char c,int offset,int count){return Search.LastIndexOf(c,offset,count);}
+            public int LastIndexOf(string value,int offset,int count,StringComparison comparison){return Search.LastIndexOf(value,offset,count,comparison);}
+            sealed class Reader:System.IO.TextReader {
+                readonly string text;
+                readonly System.IO.TextReader reader;
+                int at,left,tail;
+                internal Reader(ITextSource basis,int offset,int count,string append){
+                    at=offset;left=count;tail=append.Length==0?-1:append[0];
+                    if(basis is StringTextSource)text=basis.Text;
+                    else reader=basis.CreateReader(offset,count);
+                }
+                public override int Peek(){return left==0?tail:text==null?reader.Peek():text[at];}
+                public override int Read(){
+                    if(left==0){int c=tail;tail=-1;return c;}
+                    left--;
+                    return text==null?reader.Read():text[at++];
+                }
+                public override int Read(char[] buffer,int index,int count){
+                    if(buffer==null)throw new ArgumentNullException("buffer");
+                    if(index<0||count<0||index>buffer.Length-count)throw new ArgumentOutOfRangeException();
+                    int n=Math.Min(count,left);
+                    if(n>0){
+                        if(text!=null){text.CopyTo(at,buffer,index,n);at+=n;}
+                        else n=reader.Read(buffer,index,n);
+                        left-=n;
+                    }
+                    if(left==0&&n<count&&tail>=0){buffer[index+n++]=(char)tail;tail=-1;}
+                    return n;
+                }
+                protected override void Dispose(bool disposing){
+                    if(disposing&&reader!=null)reader.Dispose();
+                    base.Dispose(disposing);
+                }
+            }
         }
         void FinishDiff(Task task,Exception failure,PublishedComparison next,DiffOptions options,HashSet<int> folds,bool keepView){
             if(closed||next.Generation!=diffGeneration)return;
@@ -1256,14 +1494,14 @@ namespace MDNote {
         void ApplyResult(DiffResult computed,DiffOptions options,bool keepView){
             double offset=keepView?CurrentTopPosition():-1;
             int keepHunk=keepView?currentHunk:-1,keepRow=keepView?list.SelectedIndex:-1;
-            result=computed;resultOptions=options;previewRows=null;previewTruncated=false;
+            result=computed;resultOptions=options;intraCache=null;previewRows=null;previewTruncated=false;
             canApplyLeft=CanApply(leftOption,rightOption);canApplyRight=CanApply(rightOption,leftOption);
             hunks=AsList(computed.Hunks);
             UpdateGutterWidth();UpdateNumberWidths();
             RebindRows(offset,keepRow);
             UpdateSummary();UpdateNavState();UpdateTitle();
             if(!keepView)RestoreHunk(hunks.Count>0?0:-1);
-            else if(keepRow<0||keepRow>=displayRows.Count)RestoreHunk(keepHunk);
+            else if(keepRow<0||keepRow>=displayRows.Count){if(offset>=0&&displayRows!=null&&displayRows.Count>0)pendingRestoreHunk=keepHunk;else RestoreHunk(keepHunk);}
         }
         bool CanApply(DiffSourceOption target,DiffSourceOption source){return !publishedCopyLocked&&!applyPending&&!surroundingsChanged&&result!=null&&!result.IsApproximate&&target!=null&&target.IsEditable&&host.CanApplyHunkTo(target,source);}
         void RefreshArrows(){
@@ -1271,7 +1509,7 @@ namespace MDNote {
             if(left==canApplyLeft&&right==canApplyRight)return;
             canApplyLeft=left;canApplyRight=right;
             UpdateGutterWidth();
-            var panel=FindDescendant<VirtualizingStackPanel>(list);
+            var panel=RowsPanel();
             if(panel!=null)foreach(UIElement child in panel.Children){
                 var item=child as DiffRowItem;
                 if(item!=null)item.UpdateArrows();
@@ -1283,43 +1521,46 @@ namespace MDNote {
         }
 
         void RebindRows(double offset,int selectIndex){
-            keepTop=-1;
+            int version=++navigationVersion;
+            placementRow=-1;keepTop=-1;pendingRestoreHunk=-1;
             displayRows=result!=null?(unified?AsList(result.UnifiedRows):AsList(result.SideBySideRows)):previewRows;
-            BuildHunkMap();
+            overview.SetData(displayRows==null?0:displayRows.Count,hunks,unified);
             if(selectIndex<0)currentHunk=-1;
-            list.ItemsSource=null;
-            list.ItemsSource=displayRows;
+            var items=list.ItemsSource as DiffItems;
+            bool reuse=offset>=0&&items!=null&&displayRows!=null;
+            if(reuse){
+                bool resized=items.Count!=displayRows.Count;
+                if(resized)list.SelectedIndex=-1;
+                items.Publish(displayRows);
+                if(!resized){
+                    var panel=RowsPanel();
+                    if(panel!=null)foreach(UIElement child in panel.Children){
+                        var item=child as DiffRowItem;
+                        if(item!=null&&item.RealizedIndex>=0)item.Bind((RowKey)items[item.RealizedIndex]);
+                    }
+                }
+            }else list.ItemsSource=displayRows==null?null:new DiffItems(displayRows);
             emptyText.Visibility=Visibility.Collapsed;
             UpdateSplitBackdrop();
-            UpdateDetail(null);
+            if(reuse&&list.SelectedIndex>=0)RefreshSelection();
+            else UpdateDetail(null);
             bool keep=offset>=0;
             double left=keep?hOffset:0;
             if(!keep)SetHorizontalOffset(0,true);
             if(!wordWrap)RecalcHorizontalExtent();else UpdateHorizontalScrollBar();
             if(!keep){var top=EnsureScroll();if(top!=null)top.ScrollToVerticalOffset(0);}
             if(!keep&&selectIndex<0)return;
-            var rows=displayRows;
             Dispatcher.BeginInvoke(DispatcherPriority.Loaded,new Action(delegate{
-                if(closed||rows==null||rows!=displayRows)return;
+                if(closed||version!=navigationVersion||displayRows==null)return;
                 if(keep){PlaceRow(offset,0);SetHorizontalOffset(left,true);}
-                if(selectIndex>=0&&selectIndex<rows.Count)list.SelectedIndex=selectIndex;
+                if(selectIndex>=0&&selectIndex<displayRows.Count)list.SelectedIndex=selectIndex;
             }));
         }
-        void BuildHunkMap(){
-            hunkPosition.Clear();
-            int count=hunks==null?0:hunks.Count,rows=displayRows==null?0:displayRows.Count;
-            hunkStartRow=new int[count];hunkEndRow=new int[count];
-            var kinds=new byte[count];
-            for(int i=0;i<count;i++){
-                var hunk=hunks[i];
-                hunkPosition[hunk.Index]=i;
-                int first=unified?hunk.FirstUnifiedRowIndex:hunk.FirstRowIndex;
-                int span=unified?(hunk.LeftLineCount+hunk.RightLineCount):hunk.SideRowCount;
-                if(first>=0&&first<rows&&span>0){hunkStartRow[i]=first;hunkEndRow[i]=Math.Min(rows-1,first+span-1);}
-                else{hunkStartRow[i]=-1;hunkEndRow[i]=-1;}
-                kinds[i]=hunk.LeftLineCount==0?MarkAdd:hunk.RightLineCount==0?MarkDel:MarkMod;
-            }
-            overview.SetData(rows,hunkStartRow,hunkEndRow,kinds);
+        bool HasHunk(int index){
+            return hunks!=null&&index>=0&&index<hunks.Count&&hunks[index].Index==index;
+        }
+        static int HunkStart(DiffHunk hunk,bool single){
+            return single?hunk.FirstUnifiedRowIndex:hunk.FirstRowIndex;
         }
         void ShowEmptyKey(string key,bool error){
             emptyKey=key;emptyIsError=error;
@@ -1330,10 +1571,11 @@ namespace MDNote {
             ShowEmptyCore(message,error);
         }
         void ShowEmptyCore(string message,bool error){
-            result=null;resultOptions=default(DiffOptions);displayRows=null;previewRows=null;previewTruncated=false;hunks=null;currentHunk=-1;
+            navigationVersion++;placementRow=-1;keepTop=-1;pendingRestoreHunk=-1;
+            result=null;resultOptions=default(DiffOptions);intraCache=null;displayRows=null;previewRows=null;previewTruncated=false;hunks=null;currentHunk=-1;
             published=null;canApplyLeft=false;canApplyRight=false;NoteSurroundings(false);
             UpdateGutterWidth();UpdateNumberWidths();
-            list.ItemsSource=null;BuildHunkMap();
+            list.ItemsSource=null;overview.SetData(0,null,unified);
             emptyText.Text=error?(message??""):"";
             emptyText.FontSize=Ui.LabelSize;
             emptyText.SetResourceReference(TextBlock.ForegroundProperty,"Danger");
@@ -1370,11 +1612,9 @@ namespace MDNote {
             noticeText.SetResourceReference(TextBlock.ForegroundProperty,error?"Danger":"Muted");
         }
         void UpdateSummary(){
-            approxBadge.Visibility=result!=null&&result.IsApproximate?Visibility.Visible:Visibility.Collapsed;
-            truncatedBadge.Visibility=(result!=null&&result.Truncated)||previewTruncated?Visibility.Visible:Visibility.Collapsed;
-            string lineSummary=LineSummary();
-            counterText.ToolTip=string.IsNullOrEmpty(lineSummary)?null:lineSummary;
-            UpdateStats();
+            ShowElement(approxBadge,result!=null&&result.IsApproximate);
+            ShowElement(truncatedBadge,(result!=null&&result.Truncated)||previewTruncated);
+            metricsValid=false;
             UpdateNavWrap();
         }
         string LineSummary(){
@@ -1389,7 +1629,7 @@ namespace MDNote {
             if(result==null||statsVisible)return "";
             int count=hunks==null?0:hunks.Count;
             if(count==0)return "";
-            return LineSummary();
+            return summaryCaption;
         }
         static void AddLineCount(List<string> parts,int lines,string one,string many){
             if(lines>0)parts.Add(lines==1?one:string.Format(CultureInfo.CurrentCulture,many,lines));
@@ -1405,7 +1645,7 @@ namespace MDNote {
                     :count==1?T("차이 1개"):string.Format(CultureInfo.CurrentCulture,T("차이 {0}개"),count);
             }
             prevButton.IsEnabled=count>0;nextButton.IsEnabled=count>0;
-            UpdateStats();
+            if(metricsValid&&measuredCounter!=counterText.Text&&(hasAddStat||hasDelStat))UpdateStats();
         }
         void UpdateTitle(){
             string left=leftOption==null?null:leftOption.Label,right=rightOption==null?null:rightOption.Label;
@@ -1416,28 +1656,16 @@ namespace MDNote {
 
         internal void SelectHunk(int position){
             if(hunks==null||position<0||position>=hunks.Count)return;
-            int row=hunkStartRow[position];
-            if(row>=0){
+            int row=HunkStart(hunks[position],unified);
+            if(row>=0&&displayRows!=null&&row<displayRows.Count){
+                navigationVersion++;
+                pendingRestoreHunk=-1;
                 list.SelectedIndex=row;
-                ScrollRowIntoView(row);
-                if(list.IsKeyboardFocusWithin)Dispatcher.BeginInvoke(DispatcherPriority.Loaded,new Action(delegate{
-                    var container=list.ItemContainerGenerator.ContainerFromIndex(row) as ListBoxItem;
-                    if(container!=null&&list.SelectedIndex==row)container.Focus();
-                }));
+                PlaceRow(row,0);
+                placementHunk=true;
+                placementFocus=list.IsKeyboardFocusWithin;
             }
-            currentHunk=position;
-            UpdateNavState();
-        }
-        void ScrollRowIntoView(int row){
-            var view=EnsureScroll();
-            if(view==null||view.ViewportHeight<=0){if(displayRows!=null&&row<displayRows.Count)list.ScrollIntoView(displayRows[row]);return;}
-            double height=view.ViewportHeight;
-            var item=list.ItemContainerGenerator.ContainerFromIndex(row) as FrameworkElement;
-            if(item!=null&&item.ActualHeight>0){
-                double top=item.TranslatePoint(new Point(),view).Y;
-                if(top>-0.5&&top+Math.Min(item.ActualHeight,height)<=height+0.5)return;
-            }
-            PlaceRow(row,Math.Floor(height/3));
+            if(currentHunk!=position){currentHunk=position;UpdateNavState();}
         }
         void MoveHunk(int delta){
             int count=hunks==null?0:hunks.Count;
@@ -1446,16 +1674,21 @@ namespace MDNote {
             if(currentHunk>=0)target=currentHunk+delta;
             else{
                 int selected=list.SelectedIndex,anchor=selected>=0?selected:(int)Math.Ceiling(TopPosition());
-                if(delta>0){for(int i=0;i<count;i++)if(hunkStartRow[i]>anchor||selected<0&&hunkStartRow[i]>=anchor){target=i;break;}}
-                else{for(int i=count-1;i>=0;i--)if(hunkStartRow[i]>=0&&hunkStartRow[i]<anchor){target=i;break;}}
+                if(delta>0&&selected>=0)anchor++;
+                int lo=0,hi=count;
+                while(lo<hi){
+                    int mid=(lo+hi)/2;
+                    if(HunkStart(hunks[mid],unified)<anchor)lo=mid+1;else hi=mid;
+                }
+                target=delta>0?lo:lo-1;
             }
             if(target>=0&&target<count)SelectHunk(target);
         }
         void RestoreHunk(int position){
             if(position<0)return;
-            var current=result;
+            int version=navigationVersion;
             Dispatcher.BeginInvoke(DispatcherPriority.Loaded,new Action(delegate{
-                if(!closed&&result==current&&hunks!=null&&position<hunks.Count)SelectHunk(position);
+                if(!closed&&version==navigationVersion&&hunks!=null&&position<hunks.Count)SelectHunk(position);
             }));
         }
 
@@ -1481,9 +1714,9 @@ namespace MDNote {
             RebindRows(offset,-1);UpdateNavState();
         }
         void CopyHunk(int hunkIndex,bool toRight){
-            int position;
             if(publishedCopyLocked||applyPending||published==null||published.Generation!=diffGeneration||
-                published.Result.IsApproximate||!hunkPosition.TryGetValue(hunkIndex,out position))return;
+                published.Result.IsApproximate||!HasHunk(hunkIndex))return;
+            int position=hunkIndex;
             var target=toRight?published.RightOption:published.LeftOption;var source=toRight?published.LeftOption:published.RightOption;
             var targetData=toRight?published.RightSnapshot:published.LeftSnapshot;var sourceData=toRight?published.LeftSnapshot:published.RightSnapshot;
             if(target==null||source==null||targetData==null||sourceData==null||!(toRight?canApplyRight:canApplyLeft))return;
@@ -1504,9 +1737,11 @@ namespace MDNote {
         }
 
         void ListSelectionChanged(object sender,SelectionChangedEventArgs e){
-            var row=list.SelectedItem as DiffRow;
-            int position;
-            currentHunk=row!=null&&IsChange(row.Kind)&&hunkPosition.TryGetValue(row.HunkIndex,out position)?position:-1;
+            RefreshSelection();
+        }
+        void RefreshSelection(){
+            var row=list.RowFor(list.SelectedItem);
+            currentHunk=row!=null&&IsChange(row.Kind)&&HasHunk(row.HunkIndex)?row.HunkIndex:-1;
             UpdateNavState();UpdateDetail(row);
         }
         void UpdateDetail(DiffRow row){
@@ -1530,7 +1765,7 @@ namespace MDNote {
             detailLeftNo.Text=hasLeft?LineNumber(target.LeftLineNumber):"";
             detailRightNo.Text=hasRight?LineNumber(target.RightLineNumber):"";
             FillRuns(detailLeftText,hasLeft?target.LeftText:null,left,"DiffDelWordBg");
-            FillRuns(detailRightText,hasRight?target.RightText:null,right,"DiffAddWordBg");
+            FillRuns(detailRightText,hasRight?target.RightText:null,right,"DiffAddWordBg",detailLeftText);
             detailScroll.ScrollToHorizontalOffset(0);
         }
         void ListScrollChanged(object sender,ScrollChangedEventArgs e){
@@ -1543,21 +1778,26 @@ namespace MDNote {
         void JumpToFraction(double fraction){
             var view=EnsureScroll();
             if(view==null||displayRows==null||displayRows.Count==0)return;
+            navigationVersion++;pendingRestoreHunk=-1;
             PlaceRow(fraction*displayRows.Count,view.ViewportHeight/2);
         }
         /* Pixel scrolling estimates the height of rows it has not built, so a place is kept as row number + part of that row. */
         bool VisibleRows(out double top,out double bottom){
             top=bottom=0;
-            var panel=list==null?null:FindDescendant<VirtualizingStackPanel>(list);
+            var panel=RowsPanel();
             if(panel==null)return false;
             bool found=false;
-            foreach(UIElement child in panel.Children){
-                var item=child as DiffRowItem;
-                int index=item==null||item.ActualHeight<=0?-1:list.ItemContainerGenerator.IndexFromContainer(item);
-                if(index<0)continue;
-                double y=item.TranslatePoint(new Point(),panel).Y,height=item.ActualHeight;
-                if(y+height<=0.5||y>=panel.ActualHeight-0.5)continue;
-                double from=y<-0.5?index-y/height:index,to=index+Math.Min(1,(panel.ActualHeight-y)/height);
+            var children=panel.Children;
+            double viewport=panel.ActualHeight;
+            for(int i=0;i<children.Count;i++){
+                var item=children[i] as DiffRowItem;
+                if(item==null||item.RealizedIndex<0)continue;
+                double height=item.ActualHeight;
+                if(height<=0)continue;
+                double y=VisualTreeHelper.GetOffset(item).Y;
+                if(y+height<=0.5||y>=viewport-0.5)continue;
+                int index=item.RealizedIndex;
+                double from=y<-0.5?index-y/height:index,to=index+Math.Min(1,(viewport-y)/height);
                 if(!found||from<top)top=from;
                 if(!found||to>bottom)bottom=to;
                 found=true;
@@ -1565,56 +1805,98 @@ namespace MDNote {
             return found;
         }
         double TopPosition(){double top,bottom;VisibleRows(out top,out bottom);return top;}
-        double CurrentTopPosition(){return keepTop>=0?keepTop:TopPosition();}
+        double CurrentTopPosition(){
+            if(placementRow>=0&&!placementHunk&&placementY==0)return placementRow+placementPart;
+            return keepTop>=0?keepTop:TopPosition();
+        }
         void PlaceRow(double position,double y){
-            var view=EnsureScroll();
-            var panel=list==null?null:FindDescendant<VirtualizingStackPanel>(list);
             int count=displayRows==null?0:displayRows.Count;
-            if(view==null||panel==null||count==0||view.ViewportHeight<=0)return;
-            int row=Math.Max(0,Math.Min(count-1,(int)position));
-            double part=Math.Max(0,Math.Min(1,position-row));
-            list.UpdateLayout();
-            panel.BringIndexIntoViewPublic(row);
-            bool settled=false;
-            for(int pass=0;pass<6;pass++){
-                list.UpdateLayout();
-                var item=list.ItemContainerGenerator.ContainerFromIndex(row) as FrameworkElement;
-                if(item==null){
-                    panel.BringIndexIntoViewPublic(row);
-                    list.UpdateLayout();
-                    item=list.ItemContainerGenerator.ContainerFromIndex(row) as FrameworkElement;
-                    if(item==null)break;
-                }
-                double gap=item.TranslatePoint(new Point(),panel).Y+part*item.ActualHeight-y;
-                if(Math.Abs(gap)<1){settled=true;break;}
-                double maxOffset=Math.Max(0,view.ScrollableHeight);
-                double target=Math.Max(0,Math.Min(maxOffset,panel.VerticalOffset+gap));
-                if(Math.Abs(target-panel.VerticalOffset)<0.5){settled=true;break;}
-                view.ScrollToVerticalOffset(target);
+            if(closed||count==0)return;
+            keepTop=-1;
+            placementRow=Math.Max(0,Math.Min(count-1,(int)position));
+            placementPart=Math.Max(0,Math.Min(1,position-placementRow));
+            placementY=y;
+            placementPass=0;
+            lastOffset=lastTarget=double.NaN;
+            placementHunk=placementFocus=placementBrought=false;
+            QueuePlacement();
+        }
+        void QueuePlacement(){
+            if(placementQueued)return;
+            placementQueued=true;
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded,new Action(ContinuePlacement));
+        }
+        void ContinuePlacement(){
+            placementQueued=false;
+            int row=placementRow;
+            if(closed||row<0)return;
+            if(placementHunk&&list.SelectedIndex!=row){placementRow=-1;return;}
+            var view=EnsureScroll();
+            var panel=RowsPanel();
+            if(view==null||panel==null||view.ViewportHeight<=0){
+                placementRow=-1;
+                if(placementHunk)list.ScrollIntoView(list.Items[row]);
+                return;
             }
-            if(!settled){
-                var item=list.ItemContainerGenerator.ContainerFromIndex(row) as FrameworkElement;
-                double point=item==null?double.NaN:item.TranslatePoint(new Point(),panel).Y+part*item.ActualHeight;
-                if(item==null||point<-1||point>view.ViewportHeight+1){
-                    panel.BringIndexIntoViewPublic(row);
-                    list.UpdateLayout();
-                }
+            double height=view.ViewportHeight,y=placementHunk?Math.Floor(height/3):placementY;
+            var item=list.ItemContainerGenerator.ContainerFromIndex(row) as DiffRowItem;
+            bool realized=item!=null&&item.IsArrangeValid&&item.ActualHeight>0;
+            double offset=panel.VerticalOffset,point=double.NaN;
+            double gap;
+            if(realized){
+                double top=VisualTreeHelper.GetOffset(item).Y;
+                point=top+placementPart*item.ActualHeight;
+                gap=point-y;
+                if(placementHunk&&placementPass==0&&!placementBrought&&top>-0.5&&top+Math.Min(item.ActualHeight,height)<=height+0.5)gap=0;
+            }else{
+                gap=(row+placementPart)*panel.ExtentHeight/displayRows.Count-y-offset;
             }
-            if(keepTop>=0)keepTop=TopPosition();
+            double target=Math.Max(0,Math.Min(view.ScrollableHeight,offset+gap));
+            if((realized||placementPass==0)&&placementPass<6&&Math.Abs(gap)>=1&&Math.Abs(target-offset)>=0.5&&
+                (offset!=lastOffset||target!=lastTarget)){
+                lastOffset=offset;lastTarget=target;placementPass++;
+                panel.SetVerticalOffset(target);
+                QueuePlacement();
+                return;
+            }
+            if((!realized||point<-1||point>height+1)&&!placementBrought){
+                placementBrought=true;
+                list.ScrollIntoView(list.Items[row]);
+                QueuePlacement();
+                return;
+            }
+            placementRow=-1;
+            if(realized&&placementFocus&&list.IsKeyboardFocusWithin&&list.SelectedIndex==row)item.Focus();
+            int nextHunk=pendingRestoreHunk;pendingRestoreHunk=-1;
+            if(nextHunk>=0&&hunks!=null&&nextHunk<hunks.Count)SelectHunk(nextHunk);
         }
         void KeepTop(){
-            if(keepTop>=0)return;
+            if(keepTop>=0||placementRow>=0||displayRows==null||displayRows.Count==0)return;
             keepTop=viewTop;
-            var rows=displayRows;
+            QueueKeepTop();
+        }
+        void QueueKeepTop(){
+            int version=navigationVersion;
             Dispatcher.BeginInvoke(DispatcherPriority.Loaded,new Action(delegate{
-                if(closed||rows!=displayRows)return;
+                if(closed||version!=navigationVersion)return;
                 double top=keepTop;keepTop=-1;
+                if(top>=0&&displayRows!=null&&top<displayRows.Count&&pendingRestoreHunk<0&&placementRow<0&&list.IsArrangeValid){
+                    int index=(int)top;
+                    var item=list.ItemContainerGenerator.ContainerFromIndex(index) as DiffRowItem;
+                    if(item!=null&&item.RealizedIndex==index&&item.IsArrangeValid&&item.ActualHeight>0&&
+                       Math.Abs(VisualTreeHelper.GetOffset(item).Y+(top-index)*item.ActualHeight)<1)return;
+                }
                 if(top>=0)PlaceRow(top,0);
             }));
         }
         ScrollViewer EnsureScroll(){
-            if(listScroll==null&&list!=null)listScroll=FindDescendant<ScrollViewer>(list);
+            if(list!=null&&(listScroll==null||!list.IsAncestorOf(listScroll)))listScroll=FindDescendant<ScrollViewer>(list);
             return listScroll;
+        }
+        VirtualizingStackPanel RowsPanel(){
+            if(list==null)return null;
+            if(rowsPanel==null||!list.IsAncestorOf(rowsPanel))rowsPanel=FindDescendant<VirtualizingStackPanel>(list);
+            return rowsPanel;
         }
         static T FindDescendant<T>(DependencyObject root) where T:DependencyObject{
             int count=VisualTreeHelper.GetChildrenCount(root);
@@ -1635,48 +1917,49 @@ namespace MDNote {
             if(a.Version!=null||b.Version!=null)
                 return a.Version!=null&&b.Version!=null&&a.Version.BelongsToSameDocumentAs(b.Version)&&a.Version.CompareAge(b.Version)==0;
             if(a.Text==null||b.Text==null)return a.Text==b.Text;
-            return ReferenceEquals(a.Text,b.Text)||a.Text.TextLength==b.Text.TextLength&&string.Equals(a.Text.Text,b.Text.Text,StringComparison.Ordinal);
+            return SavedBaseline.SourcesEqual(a.Text,b.Text);
         }
 
-        sealed class SingleSideRowList : IList<DiffRow>, IList {
-            readonly string[] lines;
-            readonly bool isLeft;
-            internal SingleSideRowList(string[] lines,bool isLeft){this.lines=lines??new string[0];this.isLeft=isLeft;}
-            public int Count{get{return lines.Length;}}
+        sealed class RowKey {
+            internal readonly int Index;
+            internal RowKey(int index){Index=index;}
+        }
+        sealed class DiffItems : IList,INotifyCollectionChanged {
+            internal IList<DiffRow> Rows;
+            internal int Revision;
+            readonly Dictionary<int,RowKey> keys=new Dictionary<int,RowKey>();
+            public event NotifyCollectionChangedEventHandler CollectionChanged;
+            internal DiffItems(IList<DiffRow> rows){Rows=rows;}
+            internal void Publish(IList<DiffRow> rows){
+                bool resized=rows.Count!=Count;
+                Rows=rows;Revision++;
+                if(resized&&CollectionChanged!=null)CollectionChanged(this,new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Reset));
+            }
+            public int Count{get{return Rows.Count;}}
             public bool IsReadOnly{get{return true;}}
             public bool IsFixedSize{get{return true;}}
             public bool IsSynchronized{get{return false;}}
             public object SyncRoot{get{return this;}}
-            public DiffRow this[int index]{
+            public object this[int index]{
                 get{
-                    string text=lines[index];
-                    return new DiffRow{
-                        Kind=DiffRowKind.Equal,
-                        LeftLineNumber=isLeft?index+1:0,
-                        RightLineNumber=isLeft?0:index+1,
-                        LeftText=isLeft?text:"",
-                        RightText=isLeft?"":text,
-                        ViewKey=this,
-                        ViewIndex=index
-                    };
+                    if(index<0||index>=Count)throw new ArgumentOutOfRangeException("index");
+                    RowKey key;
+                    if(!keys.TryGetValue(index,out key))keys.Add(index,key=new RowKey(index));
+                    return key;
                 }
                 set{throw new NotSupportedException();}
             }
-            object IList.this[int index]{get{return this[index];}set{throw new NotSupportedException();}}
-            public int IndexOf(DiffRow item){return item!=null&&ReferenceEquals(item.ViewKey,this)&&item.ViewIndex>=0&&item.ViewIndex<lines.Length?item.ViewIndex:-1;}
-            int IList.IndexOf(object value){return IndexOf(value as DiffRow);}
-            public bool Contains(DiffRow item){return IndexOf(item)>=0;}
-            bool IList.Contains(object value){return Contains(value as DiffRow);}
-            public void CopyTo(DiffRow[] array,int arrayIndex){for(int i=0;i<lines.Length;i++)array[arrayIndex+i]=this[i];}
-            void ICollection.CopyTo(Array array,int index){for(int i=0;i<lines.Length;i++)array.SetValue(this[i],index+i);}
-            public IEnumerator<DiffRow> GetEnumerator(){for(int i=0;i<lines.Length;i++)yield return this[i];}
-            IEnumerator IEnumerable.GetEnumerator(){return GetEnumerator();}
-            public void Add(DiffRow item){throw new NotSupportedException();}
-            int IList.Add(object value){throw new NotSupportedException();}
-            public void Insert(int index,DiffRow item){throw new NotSupportedException();}
-            void IList.Insert(int index,object value){throw new NotSupportedException();}
-            public bool Remove(DiffRow item){throw new NotSupportedException();}
-            void IList.Remove(object value){throw new NotSupportedException();}
+            public int IndexOf(object value){
+                var key=value as RowKey;
+                RowKey current;
+                return key!=null&&key.Index<Count&&keys.TryGetValue(key.Index,out current)&&current==key?key.Index:-1;
+            }
+            public bool Contains(object value){return IndexOf(value)>=0;}
+            public void CopyTo(Array array,int index){for(int i=0;i<Count;i++)array.SetValue(this[i],index+i);}
+            public IEnumerator GetEnumerator(){for(int i=0;i<Count;i++)yield return this[i];}
+            public int Add(object value){throw new NotSupportedException();}
+            public void Insert(int index,object value){throw new NotSupportedException();}
+            public void Remove(object value){throw new NotSupportedException();}
             public void RemoveAt(int index){throw new NotSupportedException();}
             public void Clear(){throw new NotSupportedException();}
         }
@@ -1684,103 +1967,276 @@ namespace MDNote {
         sealed class DiffListBox : ListBox {
             readonly DiffWindow window;
             internal DiffListBox(DiffWindow window){this.window=window;}
+            internal DiffRow RowFor(object item){
+                var source=ItemsSource as DiffItems;
+                int index=source==null?-1:source.IndexOf(item);
+                return index<0?null:source.Rows[index];
+            }
             protected override DependencyObject GetContainerForItemOverride(){return new DiffRowItem(window);}
             protected override bool IsItemItsOwnContainerOverride(object item){return item is DiffRowItem;}
             protected override void PrepareContainerForItemOverride(DependencyObject element,object item){
                 base.PrepareContainerForItemOverride(element,item);
                 var container=element as DiffRowItem;
-                if(container!=null)container.Bind(item as DiffRow);
+                if(container!=null)container.Bind(item as RowKey);
+            }
+            protected override void ClearContainerForItemOverride(DependencyObject element,object item){
+                var container=element as DiffRowItem;
+                if(container!=null)container.RealizedIndex=-1;
+                base.ClearContainerForItemOverride(element,item);
             }
         }
 
-        sealed class DiffTextHost : Decorator {
+        sealed class DiffTextHost : Panel {
             readonly DiffWindow window;
-            internal DiffTextHost(DiffWindow window){this.window=window;}
+            readonly TextBlock plain;
+            TextBlock rich,active;
+            double naturalWidth,measuredSlot;
+            bool constrained;
+            internal bool FitsSlot {get{return !constrained&&naturalWidth<measuredSlot&&IsMeasureValid&&active.IsMeasureValid&&active.DesiredSize.Width==naturalWidth;}}
+            internal double SpareWidth {get{return measuredSlot-naturalWidth;}}
+            internal double MeasuredWidth {get{return !window.wordWrap&&active.IsMeasureValid?active.DesiredSize.Width:0;}}
+            internal DiffTextHost(DiffWindow window){
+                this.window=window;
+                active=plain=window.RowText();
+                Children.Add(plain);
+            }
+            internal void SyncFont(){
+                plain.FontFamily=window.codeFont;
+                if(rich!=null)rich.FontFamily=window.codeFont;
+            }
+            internal bool SyncWrap(){
+                var mode=window.wordWrap?TextWrapping.Wrap:TextWrapping.NoWrap;
+                if(plain.TextWrapping==mode){
+                    if(!window.wordWrap&&active.DesiredSize.Width>window.maxLineWidth)InvalidateMeasure();
+                    return false;
+                }
+                plain.TextWrapping=mode;
+                plain.RenderTransform=window.wordWrap?null:window.hTransform;
+                if(rich!=null){rich.TextWrapping=mode;rich.RenderTransform=plain.RenderTransform;}
+                InvalidateMeasure();
+                return true;
+            }
+            internal void Show(string value,DiffSpan[] spans,string brush,DiffTextHost peer=null){
+                value=DisplayLine(value);
+                bool highlighted=!string.IsNullOrEmpty(value)&&spans!=null&&spans.Length!=0;
+                if(highlighted&&rich==null){rich=window.RowText();Children.Add(rich);}
+                var next=highlighted?rich:plain;
+                if(active!=next){
+                    active.Visibility=Visibility.Collapsed;
+                    active=next;
+                    active.Visibility=Visibility.Visible;
+                    constrained=false;
+                }
+                if(highlighted)window.FillRuns(active,value,spans,brush,peer==null?null:peer.active);
+                else active.Text=value??"";
+                if(!window.wordWrap&&!active.IsMeasureValid)InvalidateMeasure();
+            }
             protected override Size MeasureOverride(Size constraint){
-                var child=Child;
-                if(child==null)return new Size();
-                if(window.wordWrap){child.Measure(constraint);return child.DesiredSize;}
-                child.Measure(new Size(double.PositiveInfinity,constraint.Height));
-                double w=child.DesiredSize.Width;
-                if(w>window.maxLineWidth)window.NoteLineWidth(w);
-                return new Size(Math.Min(constraint.Width,w),child.DesiredSize.Height);
+                var child=active;
+                measuredSlot=constraint.Width;
+                if(!window.wordWrap||!constrained||!child.IsMeasureValid||constraint.Width>naturalWidth){
+                    child.Measure(new Size(double.PositiveInfinity,constraint.Height));
+                    naturalWidth=child.DesiredSize.Width;
+                    constrained=window.wordWrap&&naturalWidth>=constraint.Width;
+                    if(!constrained){
+                        if(!window.wordWrap&&naturalWidth>window.maxLineWidth)window.NoteLineWidth(naturalWidth);
+                        return new Size(Math.Min(constraint.Width,naturalWidth),child.DesiredSize.Height);
+                    }
+                }
+                child.Measure(constraint);
+                return child.DesiredSize;
             }
             protected override Size ArrangeOverride(Size arrangeSize){
-                var child=Child;
-                if(child==null)return arrangeSize;
-                if(window.wordWrap){child.Arrange(new Rect(arrangeSize));return arrangeSize;}
-                child.Arrange(new Rect(0,0,Math.Max(arrangeSize.Width,child.DesiredSize.Width),arrangeSize.Height));
+                var child=active;
+                if(constrained)child.Arrange(new Rect(arrangeSize));
+                else child.Arrange(new Rect(0,0,child.DesiredSize.Width,arrangeSize.Height));
                 return arrangeSize;
             }
         }
 
+        sealed class PrintFace {
+            readonly GlyphTypeface face;
+            readonly ushort[] ids=new ushort[127];
+            readonly double[] advances=new double[127];
+            readonly double size,dpi,baseline;
+            internal readonly double Height;
+            internal PrintFace(FontFamily family,FontWeight weight,double size,double dpi){
+                this.size=size;this.dpi=dpi;
+                GlyphTypeface type;
+                if(!new Typeface(family,FontStyles.Normal,weight,FontStretches.Normal).TryGetGlyphTypeface(out type)||type.Symbol)return;
+                face=type;
+                Height=Math.Ceiling(type.Height*size*dpi)/dpi;
+                baseline=Math.Round(type.Baseline*size*dpi)/dpi;
+                for(int i=32;i<ids.Length;i++){
+                    ushort glyph;
+                    if(!type.CharacterToGlyphMap.TryGetValue(i,out glyph)||glyph==0)continue;
+                    ids[i]=glyph;
+                    advances[i]=Math.Round(type.AdvanceWidths[glyph]*size*dpi,MidpointRounding.AwayFromZero)/dpi;
+                }
+            }
+            internal double Width(string value){
+                if(face==null||value.Length>DisplayLimit)return double.PositiveInfinity;
+                double width=0;
+                for(int i=0;i<value.Length;i++){
+                    int c=value[i];
+                    if(c>=ids.Length||ids[c]==0)return double.PositiveInfinity;
+                    width+=advances[c];
+                }
+                return width;
+            }
+            internal GlyphRun Run(string value,double x,double y){
+                if(value.Length==0)return null;
+                var glyphs=new ushort[value.Length];
+                var widths=new double[value.Length];
+                for(int i=0;i<value.Length;i++){
+                    int c=value[i];
+                    glyphs[i]=ids[c];widths[i]=advances[c];
+                }
+                return new GlyphRun(face,0,false,size,(float)dpi,glyphs,new Point(x,y+baseline),widths,null,null,null,null,null,null);
+            }
+        }
+        sealed class RowFaces {
+            internal readonly PrintFace Text,Number,Bold;
+            internal readonly double Dpi;
+            internal RowFaces(FontFamily family,double dpi){
+                Dpi=dpi;
+                Text=new PrintFace(family,FontWeights.Normal,TextSize,dpi);
+                Number=new PrintFace(family,FontWeights.Normal,CaptionSize,dpi);
+                Bold=new PrintFace(family,FontWeights.Bold,CaptionSize,dpi);
+            }
+        }
+        RowFaces Faces(){
+            double dpi=VisualTreeHelper.GetDpi(this).PixelsPerDip;
+            if(rowFaces==null||rowFaces.Dpi!=dpi)rowFaces=new RowFaces(codeFont,dpi);
+            return rowFaces;
+        }
         sealed class DiffRowItem : ListBoxItem {
             readonly DiffWindow window;
             Grid sideGrid, unifiedGrid;
+            SideSurface surface;
             ColumnDefinition sideLeftNoCol, sideRightNoCol, sideGutterCol, uniLeftNoCol, uniRightNoCol;
             StackPanel sideArrows;
             Button foldBar, toLeft, toRight;
             Border leftNoCell, rightNoCell, leftCell, rightCell, sideGutter, unifiedLeftNoCell, unifiedRightNoCell, unifiedCell;
             DiffTextHost leftHost, rightHost, unifiedHost;
-            TextBlock leftNo, rightNo, leftText, rightText, unifiedLeftNo, unifiedRightNo, unifiedPrefix, unifiedText;
+            TextBlock leftNo, rightNo, unifiedLeftNo, unifiedRightNo, unifiedPrefix;
             DiffRow row;
+            RowKey boundKey;
+            int boundRevision;
+            DiffOptions boundOptions;
+            internal int RealizedIndex=-1;
+            Size fitDesired;
+            double fitDpi,fitHeight,fitMinWidth;
+            bool fitMeasured;
             int rowChromeVersion;
             string leftNoBg, rightNoBg, unifiedNoBg;
+            internal void RefreshDrawing(){
+                fitMeasured=false;
+                if(surface!=null)surface.Refresh();
+            }
             internal DiffRowItem(DiffWindow window){
                 this.window=window;
                 rowChromeVersion=window.chromeVersion;
+                Content=null;
                 Template=window.rowItemTemplate;FocusVisualStyle=null;Padding=new Thickness(0);Margin=new Thickness(0);BorderThickness=new Thickness(0);
                 HorizontalContentAlignment=HorizontalAlignment.Stretch;
                 SetResourceReference(ForegroundProperty,"Ink");
             }
+            bool FitsText(){
+                if(window.unified)return unifiedGrid!=null&&Content==unifiedGrid&&unifiedGrid.IsMeasureValid&&unifiedHost.FitsSlot;
+                return surface!=null&&Content==surface&&!surface.Drawing&&surface.IsMeasureValid&&sideGrid.IsMeasureValid&&leftHost!=null&&leftHost.FitsSlot&&rightHost.FitsSlot;
+            }
+            protected override Size MeasureOverride(Size constraint){
+                if(fitMeasured&&IsMeasureValid&&fitDpi==window.metricsDpi&&constraint.Height==fitHeight&&
+                   constraint.Width>=fitMinWidth&&FitsText())
+                    return fitDesired;
+                Size desired=base.MeasureOverride(constraint);
+                fitMeasured=desired.Width<constraint.Width&&!Double.IsInfinity(constraint.Width)&&FitsText();
+                if(fitMeasured){
+                    fitHeight=constraint.Height;fitDesired=desired;fitDpi=window.metricsDpi;
+                    double spare=window.unified?unifiedHost.SpareWidth:Math.Min(leftHost.SpareWidth,rightHost.SpareWidth);
+                    double shrink=fitDpi>0?Math.Max(0,Math.Floor(spare*fitDpi)-1)/fitDpi:0;
+                    fitMinWidth=Math.Max(desired.Width,constraint.Width-shrink*(window.unified?1:2));
+                }
+                return desired;
+            }
             internal void SyncChrome(){
+                fitMeasured=false;
                 rowChromeVersion=window.chromeVersion;
                 if(foldBar!=null&&row!=null&&row.Kind==DiffRowKind.FoldedContext)
                     foldBar.Content=string.Format(CultureInfo.CurrentCulture,window.foldFormat,row.FoldedCount);
-                if(sideGrid!=null){
+                if(surface!=null)surface.Refresh();
+                if(leftHost!=null){
                     leftNo.FontFamily=window.codeFont;rightNo.FontFamily=window.codeFont;
-                    leftText.FontFamily=window.codeFont;rightText.FontFamily=window.codeFont;
+                    leftHost.SyncFont();rightHost.SyncFont();
+                }
+                if(toRight!=null){
                     SetTipAndName(toRight,window.T("오른쪽 문서에 복사"));
                     SetTipAndName(toLeft,window.T("왼쪽 문서에 복사"));
                 }
                 if(unifiedGrid!=null){
                     unifiedLeftNo.FontFamily=window.codeFont;unifiedRightNo.FontFamily=window.codeFont;
-                    unifiedPrefix.FontFamily=window.codeFont;unifiedText.FontFamily=window.codeFont;
+                    unifiedPrefix.FontFamily=window.codeFont;unifiedHost.SyncFont();
                 }
             }
             internal void SyncNumberWidths(){
                 if(sideLeftNoCol!=null){
                     double w=window.sideNumberWidth;
-                    if(sideLeftNoCol.Width.Value!=w)sideLeftNoCol.Width=new GridLength(w);
-                    if(sideRightNoCol.Width.Value!=w)sideRightNoCol.Width=new GridLength(w);
+                    if(sideLeftNoCol.Width.Value!=w){fitMeasured=false;sideLeftNoCol.Width=new GridLength(w);}
+                    if(sideRightNoCol.Width.Value!=w){fitMeasured=false;sideRightNoCol.Width=new GridLength(w);}
                 }
                 if(uniLeftNoCol!=null){
                     double w=window.unifiedNumberWidth;
-                    if(uniLeftNoCol.Width.Value!=w)uniLeftNoCol.Width=new GridLength(w);
-                    if(uniRightNoCol.Width.Value!=w)uniRightNoCol.Width=new GridLength(w);
+                    if(uniLeftNoCol.Width.Value!=w){fitMeasured=false;uniLeftNoCol.Width=new GridLength(w);}
+                    if(uniRightNoCol.Width.Value!=w){fitMeasured=false;uniRightNoCol.Width=new GridLength(w);}
                 }
             }
             internal void SyncGutter(){
                 if(sideGutterCol==null)return;
                 bool show=window.ShowGutter;
                 double width=show?GutterWidth:1;
-                if(sideGutterCol.Width.Value!=width)sideGutterCol.Width=new GridLength(width);
+                if(sideGutterCol.Width.Value==width)return;
+                fitMeasured=false;
+                sideGutterCol.Width=new GridLength(width);
                 sideGutter.BorderThickness=show?new Thickness(1,0,1,0):new Thickness(1,0,0,0);
-                sideArrows.Visibility=show?Visibility.Visible:Visibility.Collapsed;
+                if(sideArrows!=null)sideArrows.Visibility=show?Visibility.Visible:Visibility.Collapsed;
             }
+            internal double MeasuredWidth {get{
+                if(window.unified)return unifiedHost!=null&&Content==unifiedGrid?unifiedHost.MeasuredWidth:0;
+                return surface!=null&&Content==surface&&surface.CellsBound?Math.Max(leftHost.MeasuredWidth,rightHost.MeasuredWidth):0;
+            }}
             internal void SyncWrap(){
-                bool wrap=window.wordWrap;
-                var mode=wrap?TextWrapping.Wrap:TextWrapping.NoWrap;
-                Transform tf=wrap?null:window.hTransform;
-                if(leftText!=null){leftText.TextWrapping=mode;leftText.RenderTransform=tf;leftHost.InvalidateMeasure();}
-                if(rightText!=null){rightText.TextWrapping=mode;rightText.RenderTransform=tf;rightHost.InvalidateMeasure();}
-                if(unifiedText!=null){unifiedText.TextWrapping=mode;unifiedText.RenderTransform=tf;unifiedHost.InvalidateMeasure();}
+                if(surface!=null)surface.SyncWrap();
+                if(leftHost!=null&&leftHost.SyncWrap())fitMeasured=false;
+                if(rightHost!=null&&rightHost.SyncWrap())fitMeasured=false;
+                if(unifiedHost!=null&&unifiedHost.SyncWrap())fitMeasured=false;
             }
-            internal void Bind(DiffRow value){
-                row=value;
+            bool SameVisibleRow(DiffRow a,DiffRow b){
+                return a!=null&&b!=null&&a.Kind==b.Kind&&a.Kind!=DiffRowKind.FoldedContext&&
+                    (a.Kind!=DiffRowKind.Modified||!a.IntraComputed&&!b.IntraComputed&&
+                        boundOptions.IgnoreWhitespace==window.resultOptions.IgnoreWhitespace&&boundOptions.IgnoreCase==window.resultOptions.IgnoreCase)&&
+                    a.SourceRow==null&&b.SourceRow==null&&a.LeftLineNumber==b.LeftLineNumber&&a.RightLineNumber==b.RightLineNumber&&
+                    a.LeftText==b.LeftText&&a.RightText==b.RightText;
+            }
+            internal void Bind(RowKey key){
+                RealizedIndex=key==null?-1:key.Index;
+                var items=window.list.ItemsSource as DiffItems;
+                int revision=items==null?0:items.Revision;
+                bool retained=key!=null&&boundKey==key&&row!=null;
+                if(!retained||revision!=boundRevision){
+                    var next=window.list.RowFor(key);
+                    retained=retained&&SameVisibleRow(row,next);
+                    if(!retained)fitMeasured=false;
+                    boundKey=key;boundRevision=revision;boundOptions=window.resultOptions;
+                    row=next;
+                }
                 if(row==null){Content=null;return;}
                 if(rowChromeVersion!=window.chromeVersion)SyncChrome();
-                if(row.Kind==DiffRowKind.FoldedContext)BindFold();
+                if(retained&&row.Kind==DiffRowKind.FoldedContext&&Content==foldBar)return;
+                if(retained&&row.Kind!=DiffRowKind.FoldedContext&&Content==(window.unified?(object)unifiedGrid:surface)){
+                    SyncNumberWidths();SyncWrap();
+                    if(!window.unified){SyncGutter();UpdateArrows();}
+                }else if(row.Kind==DiffRowKind.FoldedContext)BindFold();
                 else if(window.unified)BindUnified();
                 else BindSide();
                 UpdateSelection();
@@ -1798,23 +2254,30 @@ namespace MDNote {
             void EnsureSide(){
                 if(sideGrid!=null)return;
                 sideGrid=new Grid {MinHeight=RowHeight};
+                surface=new SideSurface(this){Child=sideGrid};
                 sideLeftNoCol=new ColumnDefinition {Width=new GridLength(window.sideNumberWidth)};sideGrid.ColumnDefinitions.Add(sideLeftNoCol);
                 AddColumn(sideGrid,0);
                 sideGutterCol=new ColumnDefinition {Width=new GridLength(window.ShowGutter?GutterWidth:1)};sideGrid.ColumnDefinitions.Add(sideGutterCol);
                 sideRightNoCol=new ColumnDefinition {Width=new GridLength(window.sideNumberWidth)};sideGrid.ColumnDefinitions.Add(sideRightNoCol);
                 AddColumn(sideGrid,0);
+                sideGutter=new Border {BorderThickness=window.ShowGutter?new Thickness(1,0,1,0):new Thickness(1,0,0,0)};
+                sideGutter.SetResourceReference(Border.BorderBrushProperty,"Line");
+                Place(sideGrid,sideGutter,2);
+            }
+            void EnsureTextCells(){
+                if(leftHost!=null)return;
                 leftNoCell=window.NumberCell(out leftNo);leftNoCell.SetResourceReference(Border.BorderBrushProperty,"Ink");Place(sideGrid,leftNoCell,0);
-                leftCell=window.TextCell(out leftText,out leftHost);Place(sideGrid,leftCell,1);
+                leftCell=window.TextCell(out leftHost);Place(sideGrid,leftCell,1);
+                rightNoCell=window.NumberCell(out rightNo);Place(sideGrid,rightNoCell,3);
+                rightCell=window.TextCell(out rightHost);Place(sideGrid,rightCell,4);
+            }
+            void CreateArrows(){
                 toLeft=window.GutterButton(false);toRight=window.GutterButton(true);
                 toLeft.Click+=delegate{if(row!=null)window.CopyHunk(row.HunkIndex,false);};
                 toRight.Click+=delegate{if(row!=null)window.CopyHunk(row.HunkIndex,true);};
                 sideArrows=new StackPanel {Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Top,Margin=new Thickness(0,2,0,0)};
                 sideArrows.Children.Add(toLeft);sideArrows.Children.Add(toRight);
-                sideGutter=new Border {Child=sideArrows,BorderThickness=new Thickness(1,0,0,0)};
-                sideGutter.SetResourceReference(Border.BorderBrushProperty,"Line");
-                Place(sideGrid,sideGutter,2);
-                rightNoCell=window.NumberCell(out rightNo);Place(sideGrid,rightNoCell,3);
-                rightCell=window.TextCell(out rightText,out rightHost);Place(sideGrid,rightCell,4);
+                sideGutter.Child=sideArrows;
             }
             void BindSide(){
                 EnsureSide();
@@ -1822,26 +2285,190 @@ namespace MDNote {
                 SyncNumberWidths();
                 SyncWrap();
                 var kind=row.Kind;
+                leftNoBg=kind==DiffRowKind.Deleted||kind==DiffRowKind.Modified?"DiffDelBg":kind==DiffRowKind.Added?"DiffPadBg":null;
+                rightNoBg=kind==DiffRowKind.Added||kind==DiffRowKind.Modified?"DiffAddBg":kind==DiffRowKind.Deleted?"DiffPadBg":null;
+                surface.Bind();
+                UpdateArrows();
+                if(Content!=surface)Content=surface;
+            }
+            void BindTextCells(){
+                EnsureTextCells();
+                var kind=row.Kind;
                 bool hasLeft=kind!=DiffRowKind.Added&&(kind!=DiffRowKind.Equal||row.LeftLineNumber>0);
                 bool hasRight=kind!=DiffRowKind.Deleted&&(kind!=DiffRowKind.Equal||row.RightLineNumber>0);
                 leftNo.Text=hasLeft?LineNumber(row.LeftLineNumber):"";
-                rightNo.Text=hasRight?LineNumber(row.RightLineNumber):"";
-                leftNoBg=kind==DiffRowKind.Deleted||kind==DiffRowKind.Modified?"DiffDelBg":kind==DiffRowKind.Added?"DiffPadBg":null;
-                rightNoBg=kind==DiffRowKind.Added||kind==DiffRowKind.Modified?"DiffAddBg":kind==DiffRowKind.Deleted?"DiffPadBg":null;
+                rightNo.Text=!hasRight?"":hasLeft&&row.LeftLineNumber==row.RightLineNumber?leftNo.Text:LineNumber(row.RightLineNumber);
                 SetBackground(leftCell,leftNoBg);
                 SetBackground(rightCell,rightNoBg);
                 DiffSpan[] leftSpans=null,rightSpans=null;
                 if(kind==DiffRowKind.Modified)window.GetIntraSpans(row,out leftSpans,out rightSpans);
-                window.FillRuns(leftText,hasLeft?row.LeftText:null,leftSpans,"DiffDelWordBg");
-                window.FillRuns(rightText,hasRight?row.RightText:null,rightSpans,"DiffAddWordBg");
-                UpdateArrows();
-                Content=sideGrid;
+                leftHost.Show(hasLeft?row.LeftText:null,leftSpans,"DiffDelWordBg");
+                rightHost.Show(hasRight?row.RightText:null,rightSpans,"DiffAddWordBg",leftHost);
+                if(!window.wordWrap)window.NoteLineWidth(Math.Max(leftHost.MeasuredWidth,rightHost.MeasuredWidth));
+                MarkNumber(leftNoCell,leftNo,IsSelected,leftNoBg,true);MarkNumber(rightNoCell,rightNo,IsSelected,rightNoBg,false);
+            }
+            sealed class SideSurface : Decorator {
+                sealed class RowInk : FrameworkElement {
+                    internal readonly DrawingVisual Left=new DrawingVisual(),Right=new DrawingVisual();
+                    internal RowInk(){
+                        IsHitTestVisible=false;
+                        AddVisualChild(Left);AddVisualChild(Right);
+                    }
+                    protected override int VisualChildrenCount {get{return 2;}}
+                    protected override Visual GetVisualChild(int index){
+                        if(index==0)return Left;
+                        if(index==1)return Right;
+                        throw new ArgumentOutOfRangeException("index");
+                    }
+                }
+                readonly DiffRowItem item;
+                readonly DiffWindow window;
+                readonly RowInk ink=new RowInk();
+                RowFaces faces;
+                GlyphRun left,right,leftNumber,rightNumber;
+                string leftLabel,rightLabel;
+                double labelRoom,textWidth,numberWidth,leftWidth,rightWidth,height;
+                bool cellsBound,wrap,selected,dirty;
+                internal bool Drawing {get;private set;}
+                internal SideSurface(DiffRowItem item){
+                    this.item=item;window=item.window;
+                    wrap=window.wordWrap;
+                    Grid.SetColumnSpan(ink,5);
+                    item.sideGrid.Children.Add(ink);
+                }
+                internal void Refresh(){
+                    faces=null;dirty=true;
+                    InvalidateMeasure();InvalidateArrange();
+                }
+                internal void SyncWrap(){
+                    if(wrap==window.wordWrap)return;
+                    wrap=window.wordWrap;
+                    Refresh();
+                }
+                internal void Select(bool on){
+                    if(selected==on)return;
+                    selected=on;leftNumber=rightNumber=null;
+                    if(Drawing){cellsBound=false;dirty=true;InvalidateArrange();}
+                }
+                internal bool CellsBound {get{return cellsBound;}}
+                internal void Bind(){
+                    cellsBound=false;
+                    Refresh();
+                }
+                protected override AutomationPeer OnCreateAutomationPeer(){return new SidePeer(this);}
+                sealed class SidePeer : FrameworkElementAutomationPeer {
+                    internal SidePeer(SideSurface owner):base(owner){}
+                    protected override string GetNameCore(){
+                        var side=(SideSurface)Owner;
+                        var row=side.item.row;
+                        if(!side.Drawing||row==null)return base.GetNameCore();
+                        return LineNumber(row.LeftLineNumber)+" "+row.LeftText+"   "+LineNumber(row.RightLineNumber)+" "+row.RightText;
+                    }
+                }
+                void Prepare(RowFaces current){
+                    var row=item.row;
+                    faces=current;
+                    left=right=leftNumber=rightNumber=null;
+                    leftLabel=LineNumber(row.LeftLineNumber);
+                    rightLabel=row.LeftLineNumber==row.RightLineNumber?leftLabel:LineNumber(row.RightLineNumber);
+                    double a=faces.Text.Width(row.LeftText);
+                    textWidth=row.LeftText==row.RightText?a:Math.Max(a,faces.Text.Width(row.RightText));
+                    numberWidth=Math.Max(Math.Max(faces.Number.Width(leftLabel),faces.Bold.Width(leftLabel)),
+                        Math.Max(faces.Number.Width(rightLabel),faces.Bold.Width(rightLabel)));
+                }
+                protected override Size MeasureOverride(Size constraint){
+                    if(item.row==null||item.Content!=this)return base.MeasureOverride(constraint);
+                    if(faces!=window.rowFaces||faces==null)Prepare(window.Faces());
+                    double gutter=item.sideGutterCol.Width.Value;
+                    double slot=(constraint.Width-gutter)/2-window.sideNumberWidth;
+                    bool draw=wrap&&numberWidth+10<=window.sideNumberWidth&&textWidth+12+1/faces.Dpi<=slot&&
+                        !Double.IsInfinity(constraint.Width);
+                    if(!draw&&!cellsBound){
+                        item.BindTextCells();cellsBound=true;
+                    }
+                    if(draw!=Drawing){
+                        Drawing=draw;
+                        ShowElement(ink,draw);
+                        if(item.leftHost!=null){
+                            ShowElement(item.leftNoCell,!draw);ShowElement(item.rightNoCell,!draw);
+                            ShowElement(item.leftCell,!draw);ShowElement(item.rightCell,!draw);
+                        }
+                        dirty=true;
+                    }
+                    var size=base.MeasureOverride(constraint);
+                    if(!draw)return size;
+                    double height=Math.Max(faces.Text.Height+4,Math.Max(faces.Number.Height,faces.Bold.Height)+3);
+                    return new Size(Math.Max(size.Width,2*(window.sideNumberWidth+textWidth+12)+gutter),Math.Max(size.Height,height));
+                }
+                protected override Size ArrangeOverride(Size size){
+                    var arranged=base.ArrangeOverride(size);
+                    if(Drawing&&faces!=null&&item.Content==this&&item.row!=null){
+                        double split=VisualTreeHelper.GetOffset(item.sideGutter).X;
+                        double origin=split+item.sideGutter.RenderSize.Width;
+                        double rightSize=Math.Max(0,arranged.Width-origin);
+                        if(ink.Right.Offset.X!=origin)ink.Right.Offset=new Vector(origin,0);
+                        if(dirty||labelRoom!=window.sideNumberWidth||height!=arranged.Height||
+                            (leftWidth!=split&&item.leftNoBg!=null)||(rightWidth!=rightSize&&item.rightNoBg!=null)){
+                            leftWidth=split;rightWidth=rightSize;height=arranged.Height;
+                            DrawRow();dirty=false;
+                        }
+                    }
+                    return arranged;
+                }
+                Brush Ink(string key){return (Brush)window.FindResource(key);}
+                GlyphRun Number(PrintFace face,string label){
+                    return face.Run(label,labelRoom-8-face.Width(label),3);
+                }
+                void DrawRow(){
+                    var row=item.row;
+                    if(labelRoom!=window.sideNumberWidth){
+                        labelRoom=window.sideNumberWidth;
+                        left=right=leftNumber=rightNumber=null;
+                    }
+                    var face=selected?faces.Bold:faces.Number;
+                    if(leftNumber==null)leftNumber=Number(face,leftLabel);
+                    if(rightNumber==null)rightNumber=leftLabel==rightLabel?leftNumber:Number(face,rightLabel);
+                    if(left==null)left=faces.Text.Run(row.LeftText,labelRoom+6,2);
+                    if(right==null)right=row.LeftText==row.RightText?left:faces.Text.Run(row.RightText,labelRoom+6,2);
+                    DiffSpan[] a=null,b=null;
+                    if(row.Kind==DiffRowKind.Modified)window.GetIntraSpans(row,out a,out b);
+                    Brush text=Ink("Ink"),number=selected?text:Ink("Muted");
+                    using(var dc=ink.Left.RenderOpen()){
+                        Paint(dc,leftWidth,left,leftNumber,item.leftNoBg,a,"DiffDelWordBg",text,number);
+                        if(selected)dc.DrawRectangle(text,null,new Rect(0,0,2,height));
+                    }
+                    using(var dc=ink.Right.RenderOpen())Paint(dc,rightWidth,right,rightNumber,item.rightNoBg,b,"DiffAddWordBg",text,number);
+                }
+                void Paint(DrawingContext dc,double width,GlyphRun line,GlyphRun label,string background,DiffSpan[] spans,string word,Brush text,Brush number){
+                    if(background!=null)dc.DrawRectangle(Ink(background),null,new Rect(0,0,width,height));
+                    if(label!=null)dc.DrawGlyphRun(number,label);
+                    if(line==null)return;
+                    if(spans!=null&&spans.Length>0){
+                        Brush brush=Ink(word);
+                        var widths=line.AdvanceWidths;
+                        int pos=0;
+                        double x=labelRoom+6;
+                        foreach(var span in spans){
+                            int end=Math.Min(widths.Count,span.Start+span.Length);
+                            if(end<=pos)continue;
+                            while(pos<span.Start&&pos<end)x+=widths[pos++];
+                            double from=x;
+                            while(pos<end)x+=widths[pos++];
+                            if(x>from)dc.DrawRectangle(brush,null,new Rect(from,2,x-from,faces.Text.Height));
+                        }
+                    }
+                    dc.DrawGlyphRun(text,line);
+                }
             }
             internal void UpdateArrows(){
-                if(toLeft==null)return;
+                if(sideGrid==null)return;
                 bool first=row!=null&&row.IsHunkFirstRow&&IsChange(row.Kind);
-                toRight.Visibility=first&&window.canApplyRight?Visibility.Visible:Visibility.Collapsed;
-                toLeft.Visibility=first&&window.canApplyLeft?Visibility.Visible:Visibility.Collapsed;
+                if(toLeft==null){
+                    if(!first||!window.ShowGutter||window.unified)return;
+                    CreateArrows();
+                }
+                ShowElement(toRight,first&&window.canApplyRight);
+                ShowElement(toLeft,first&&window.canApplyLeft);
             }
             void EnsureUnified(){
                 if(unifiedGrid!=null)return;
@@ -1854,8 +2481,7 @@ namespace MDNote {
                 unifiedCell=new Border();Grid.SetColumnSpan(unifiedCell,2);Place(unifiedGrid,unifiedCell,2);
                 unifiedPrefix=new TextBlock {FontFamily=window.codeFont,FontSize=TextSize,TextAlignment=TextAlignment.Center,VerticalAlignment=VerticalAlignment.Top,Margin=new Thickness(0,2,0,0)};
                 Place(unifiedGrid,unifiedPrefix,2);
-                TextBlock text;
-                var textCell=window.TextCell(out text,out unifiedHost);unifiedText=text;
+                var textCell=window.TextCell(out unifiedHost);
                 Place(unifiedGrid,textCell,3);
             }
             void BindUnified(){
@@ -1871,79 +2497,111 @@ namespace MDNote {
                     default:text=row.RightLineNumber>0?row.RightText:row.LeftText;break;
                 }
                 unifiedLeftNo.Text=row.Kind==DiffRowKind.Added?"":LineNumber(row.LeftLineNumber);
-                unifiedRightNo.Text=row.Kind==DiffRowKind.Deleted?"":LineNumber(row.RightLineNumber);
-                unifiedPrefix.Text=prefix;
-                unifiedPrefix.SetResourceReference(TextBlock.ForegroundProperty,prefixBrush);
+                unifiedRightNo.Text=row.Kind==DiffRowKind.Deleted?"":row.LeftLineNumber==row.RightLineNumber?unifiedLeftNo.Text:LineNumber(row.RightLineNumber);
+                if(unifiedPrefix.Text!=prefix){
+                    unifiedPrefix.Text=prefix;
+                    unifiedPrefix.SetResourceReference(TextBlock.ForegroundProperty,prefixBrush);
+                }
                 unifiedNoBg=background;
                 SetBackground(unifiedCell,background);
-                window.FillRuns(unifiedText,text,spans,wordBrush);
-                Content=unifiedGrid;
+                unifiedHost.Show(text,spans,wordBrush);
+                if(Content!=unifiedGrid)Content=unifiedGrid;
             }
             void UpdateSelection(){
                 bool selected=IsSelected;
-                MarkNumber(leftNoCell,leftNo,selected,leftNoBg,true);MarkNumber(rightNoCell,rightNo,selected,rightNoBg,false);
+                if(surface!=null)surface.Select(selected);
+                if(surface!=null&&!surface.Drawing){
+                    MarkNumber(leftNoCell,leftNo,selected,leftNoBg,true);MarkNumber(rightNoCell,rightNo,selected,rightNoBg,false);
+                }
                 MarkNumber(unifiedLeftNoCell,unifiedLeftNo,selected,unifiedNoBg,true);MarkNumber(unifiedRightNoCell,unifiedRightNo,selected,unifiedNoBg,false);
             }
             static void MarkNumber(Border cell,TextBlock number,bool selected,string normalBg,bool edgeBar){
                 if(cell==null)return;
                 SetBackground(cell,normalBg);
+                string ink=selected?"Ink":"Muted";
+                if(number.Tag as string==ink)return;
+                number.Tag=ink;
                 if(edgeBar){
                     cell.BorderThickness=selected?new Thickness(2,0,0,0):new Thickness(0);
                     cell.Padding=selected?new Thickness(0):new Thickness(2,0,0,0);
                 }
                 number.FontWeight=selected?FontWeights.Bold:FontWeights.Normal;
-                number.SetResourceReference(TextBlock.ForegroundProperty,selected?"Ink":"Muted");
+                number.SetResourceReference(TextBlock.ForegroundProperty,ink);
             }
-            protected override void OnSelected(RoutedEventArgs e){base.OnSelected(e);UpdateSelection();}
-            protected override void OnUnselected(RoutedEventArgs e){base.OnUnselected(e);UpdateSelection();}
+            protected override void OnSelected(RoutedEventArgs e){fitMeasured=false;base.OnSelected(e);UpdateSelection();}
+            protected override void OnUnselected(RoutedEventArgs e){fitMeasured=false;base.OnUnselected(e);UpdateSelection();}
         }
 
-        sealed class DiffOverview : FrameworkElement {
+        sealed class DiffOverview : Decorator {
             internal static readonly DependencyProperty AddBrushProperty=RegisterBrush("AddBrush");
             internal static readonly DependencyProperty DeleteBrushProperty=RegisterBrush("DeleteBrush");
             internal static readonly DependencyProperty ViewportBrushProperty=RegisterBrush("ViewportBrush");
             const double MinMarkHeight=2, MarkInset=2;
             internal Action<double> Jumped;
             int total;
-            int[] starts, ends;
-            byte[] kinds;
+            IList<DiffHunk> changes;
+            bool single;
+            readonly RectangleGeometry viewportShape=new RectangleGeometry();
             double viewTop, viewSize, viewExtent;
+            sealed class Marks : FrameworkElement {
+                readonly DiffOverview owner;
+                internal Marks(DiffOverview owner){this.owner=owner;IsHitTestVisible=false;}
+                protected override void OnRender(DrawingContext dc){owner.DrawMarks(dc,ActualWidth,ActualHeight);}
+            }
             static DependencyProperty RegisterBrush(string name){
-                return DependencyProperty.Register(name,typeof(Brush),typeof(DiffOverview),new FrameworkPropertyMetadata(null,FrameworkPropertyMetadataOptions.AffectsRender));
+                return DependencyProperty.Register(name,typeof(Brush),typeof(DiffOverview),new FrameworkPropertyMetadata(null,FrameworkPropertyMetadataOptions.AffectsRender,BrushChanged));
+            }
+            static void BrushChanged(DependencyObject sender,DependencyPropertyChangedEventArgs e){
+                var bar=(DiffOverview)sender;
+                if(e.Property!=ViewportBrushProperty&&bar.Child!=null)bar.Child.InvalidateVisual();
             }
             internal DiffOverview(){
+                Child=new Marks(this);
                 SetResourceReference(AddBrushProperty,"DiffMarkAdd");
                 SetResourceReference(DeleteBrushProperty,"DiffMarkDel");
                 SetResourceReference(ViewportBrushProperty,"Hover");
                 Cursor=Cursors.Hand;
             }
-            internal void SetData(int rowCount,int[] rowStarts,int[] rowEnds,byte[] markKinds){
-                total=rowCount;starts=rowStarts;ends=rowEnds;kinds=markKinds;InvalidateVisual();
+            internal void SetData(int rowCount,IList<DiffHunk> hunks,bool unified){
+                total=rowCount;changes=hunks;single=unified;Child.InvalidateVisual();
             }
             internal void SetViewport(double top,double size,double extent){
                 if(top==viewTop&&size==viewSize&&extent==viewExtent)return;
-                viewTop=top;viewSize=size;viewExtent=extent;InvalidateVisual();
+                viewTop=top;viewSize=size;viewExtent=extent;
+                UpdateViewport();
+            }
+            void UpdateViewport(){
+                double width=ActualWidth,height=ActualHeight;
+                Rect bounds=Rect.Empty;
+                if(height>0&&width>0&&viewExtent>0&&viewSize<viewExtent){
+                    double y=viewTop/viewExtent*height,h=Math.Max(MinMarkHeight,viewSize/viewExtent*height);
+                    bounds=new Rect(0,Math.Max(0,Math.Min(y,height-h)),width,h);
+                }
+                if(viewportShape.Rect!=bounds)viewportShape.Rect=bounds;
             }
             protected override void OnRender(DrawingContext dc){
                 double width=ActualWidth,height=ActualHeight;
                 dc.DrawRectangle(Brushes.Transparent,null,new Rect(0,0,width,height));
                 if(height<=0||width<=0)return;
+                UpdateViewport();
                 var viewport=(Brush)GetValue(ViewportBrushProperty);
-                if(viewport!=null&&viewExtent>0&&viewSize<viewExtent){
-                    double y=viewTop/viewExtent*height,h=Math.Max(MinMarkHeight,viewSize/viewExtent*height);
-                    dc.DrawRectangle(viewport,null,new Rect(0,Math.Max(0,Math.Min(y,height-h)),width,h));
-                }
-                if(total<=0||starts==null)return;
+                if(viewport!=null)dc.DrawGeometry(viewport,null,viewportShape);
+            }
+            void DrawMarks(DrawingContext dc,double width,double height){
+                if(total<=0||changes==null||height<=0||width<=0)return;
                 var add=(Brush)GetValue(AddBrushProperty);var del=(Brush)GetValue(DeleteBrushProperty);
                 double markWidth=Math.Max(1,width-MarkInset*2);
                 double half=markWidth/2;
-                for(int i=0;i<starts.Length;i++){
-                    if(starts[i]<0)continue;
-                    double y=Math.Max(0,Math.Min(starts[i]/(double)total*height,height-MinMarkHeight));
-                    double h=Math.Max(MinMarkHeight,(ends[i]-starts[i]+1)/(double)total*height);
+                for(int i=0;i<changes.Count;i++){
+                    var hunk=changes[i];
+                    int start=HunkStart(hunk,single);
+                    int span=single?hunk.LeftLineCount+hunk.RightLineCount:hunk.SideRowCount;
+                    if(start<0||start>=total||span<=0)continue;
+                    double y=Math.Max(0,Math.Min(start/(double)total*height,height-MinMarkHeight));
+                    double h=Math.Max(MinMarkHeight,Math.Min(total-start,span)/(double)total*height);
                     if(y+h>height)h=Math.Max(1,height-y);
-                    if(kinds[i]==MarkAdd){if(add!=null)dc.DrawRectangle(add,null,new Rect(MarkInset,y,markWidth,h));}
-                    else if(kinds[i]==MarkDel){if(del!=null)dc.DrawRectangle(del,null,new Rect(MarkInset,y,markWidth,h));}
+                    if(hunk.LeftLineCount==0){if(add!=null)dc.DrawRectangle(add,null,new Rect(MarkInset,y,markWidth,h));}
+                    else if(hunk.RightLineCount==0){if(del!=null)dc.DrawRectangle(del,null,new Rect(MarkInset,y,markWidth,h));}
                     else{
                         if(del!=null)dc.DrawRectangle(del,null,new Rect(MarkInset,y,half,h));
                         if(add!=null)dc.DrawRectangle(add,null,new Rect(MarkInset+half,y,markWidth-half,h));

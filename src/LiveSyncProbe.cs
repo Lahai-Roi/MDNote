@@ -51,6 +51,7 @@ internal static class LiveSyncProbe {
             check("live view keeps the source",ShowsSource(a)&&!ReadStatic<bool>("hideMarkers")&&ReadProperty<bool>(a,"CodeMode"),
                 "hideMarkers="+ReadStatic<bool>("hideMarkers")+", code="+ReadProperty<bool>(a,"CodeMode"));
             check("view modes preserve text",ReadProperty<string>(a,"text")==document&&ReadProperty<string>(b,"text")==document,"both generated buffers unchanged");
+            CheckLiveCommandContracts(b,check);
 
             // N9: the size box used to commit on every focus loss. In live mode that ran a size
             // command and source.Focus(), which closed the drop-down the moment it opened.
@@ -185,6 +186,50 @@ internal static class LiveSyncProbe {
         }
         File.WriteAllText(all?passFile:failFile,report.ToString(),new UTF8Encoding(false));
         return all?0:1;
+    }
+    static void CheckLiveCommandContracts(MainWindow window,Action<string,bool,string> check){
+        Invoke(window,"SetText","abcdef");Pump();
+        var editor=ReadField<SourceEditor>(window,"source");
+        var doc=editor.Document;
+        editor.Focus();editor.Select(2,0);
+        int requests=editor.CompositionRequests,calls=0,start=-1,length=-1;
+        Func<ICSharpCode.AvalonEdit.Document.TextDocument,int,int,CommandResult> observe=delegate(ICSharpCode.AvalonEdit.Document.TextDocument d,int s,int l){
+            calls++;start=s;length=l;return null;
+        };
+        editor.SimulateImeCommit(1);
+        try{
+            Invoke(window,"RunLiveCommand",observe,false);
+            bool deferred=calls==0&&editor.HasParkedCommand&&editor.CompositionRequests>requests;
+            editor.TextArea.PerformTextInput("한");
+            editor.Select(3,2);Pump();
+            check("format reads selection after IME commit",deferred&&calls==1&&start==3&&length==2&&doc.Text=="ab한cdef",
+                "deferred="+deferred+" calls="+calls+" selection="+start+"+"+length+" text="+doc.Text);
+        }finally{editor.ResetCompositionSimulation();}
+        Invoke(window,"Undo");Pump();
+        var invalid=new CommandResult();
+        invalid.Add(3,2,"X");
+        invalid.Add(2,2,"Y");
+        bool undone=doc.Text=="abcdef";
+        bool refused=!(bool)Invoke(window,"ApplyCommandResult",invalid,-1,0);
+        bool intact=doc.Text=="abcdef";
+        Invoke(window,"Redo");Pump();
+        check("overlapping edits preserve text and redo",undone&&refused&&intact&&doc.Text=="ab한cdef",
+            "undone="+undone+" refused="+refused+" intact="+intact+" redo="+doc.Text);
+
+        editor.Select(1,3);
+        int caret=editor.CaretIndex;
+        var edit=new CommandResult();
+        edit.Add(0,1,"XX");
+        bool injected=false;
+        EventHandler<ICSharpCode.AvalonEdit.Document.DocumentChangeEventArgs> fail=delegate{
+            if(injected)return;
+            injected=true;throw new InvalidOperationException("probe post-edit failure");
+        };
+        doc.Changed+=fail;
+        try{refused=!(bool)Invoke(window,"ApplyCommandResult",edit,-1,0);}
+        finally{doc.Changed-=fail;}
+        check("failed live edit restores document and selection",injected&&refused&&doc.Text=="ab한cdef"&&editor.SelectionStart==1&&editor.SelectionLength==3&&editor.CaretIndex==caret,
+            "injected="+injected+" text="+doc.Text+" selection="+editor.SelectionStart+"+"+editor.SelectionLength+" caret="+editor.CaretIndex);
     }
     internal static void WriteTallImage(string file){WriteImage(file,200,900);}
     static void WriteImage(string file,int width,int height){
@@ -1538,6 +1583,7 @@ internal static class NoRevealWindowProbe {
         // one does: after the editor's own release handler and its final hit-test.
         var up=new MouseButtonEventArgs(Mouse.PrimaryDevice,Environment.TickCount,MouseButton.Left){RoutedEvent=Mouse.MouseUpEvent};
         if(source!=null)source.TextArea.RaiseEvent(up);else window.RaiseEvent(up);
+        if(source!=null&&source.TextArea.IsMouseCaptured)source.TextArea.ReleaseMouseCapture();
         WndPump();
         if(session!=null)session.EndPress();WndPump();
     }
@@ -1676,6 +1722,25 @@ internal static class NoRevealWindowProbe {
         source.SimulateImeCommit(1);source.TextArea.PerformTextInput("한");source.ResetCompositionSimulation();WndPump();
         check("an IME commit on that line keeps the blank line",source.Document.Text==BelowTyped.Replace("\nk\n","\n한\n")&&source.CaretIndex==blank+2&&!source.ImeBusy,
             "text=["+FlatWindowText(source.Document.Text)+"] caret="+source.CaretIndex+"/"+(blank+2)+" busy="+source.ImeBusy);
+        WndInvoke(window,"SetText",Below);WndPump();
+        source=WndField<SourceEditor>(window,"source");
+        blank=source.Document.GetLineByNumber(6).Offset;
+        source.Select(blank,0);WndPump();
+        bool idle;
+        try{
+            source.SimulateImeCommit(2);
+            source.TextArea.PerformTextInput("한");
+            source.TextArea.PerformTextInput("글");
+            idle=!source.ImeBusy;
+        }finally{source.ResetCompositionSimulation();}
+        WndPump();
+        string split=source.Document.GetText(0,source.Document.TextLength);
+        check("a split IME result inserts both characters and just one separator",idle&&!source.ImeBusy&&
+            split==BelowTyped.Replace("\nk\n","\n한글\n")&&source.CaretIndex==blank+3,
+            "text=["+FlatWindowText(split)+"] caret="+source.CaretIndex+"/"+(blank+3)+" idle="+idle);
+        WndInvoke(window,"Undo");WndPump();
+        check("one undo takes back the split result and the separator",source.Document.GetText(0,source.Document.TextLength)==Below,
+            "caret="+source.CaretIndex);
         // A paste on the same line is the same rule, in the paste's own one-step undo.
         WndInvoke(window,"SetText",Below);WndPump();
         source=WndField<SourceEditor>(window,"source");

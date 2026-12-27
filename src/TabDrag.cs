@@ -195,12 +195,17 @@ public partial class MainWindow {
                 if(fileOpenClosed||placementClosed||!CanRunTabAction())return;
                 if(index>=closedTabs.Count||!Object.ReferenceEquals(entry,closedTabs[index]))return;
                 if(!exists&&network){retainedNetworkTab=true;continue;}
-                closedTabs.RemoveAt(index);
-                if(!exists)continue;
-                if(ActivateOpenFile(file))return;
+                if(!exists){closedTabs.RemoveAt(index);continue;}
+                if(ActivateOpenFile(file)){closedTabs.Remove(entry);return;}
                 var operation=new FileOperation {Name=file,CodePage=entry.ExplicitCodePage,InferredCodePage=entry.InferredCodePage,Fingerprint=entry.Fingerprint,SavedNewline=entry.SavedNewline,Reopen=false};
                 if(Program.IsSelfTest&&!entry.ExplicitCodePage.HasValue)LoadFileSynchronously(file,operation:operation);
-                else EnqueueFileOperation(operation);
+                else{
+                    var completion=new System.Threading.Tasks.TaskCompletionSource<bool>(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
+                    operation.Completion=completion;EnqueueFileOperation(operation);
+                    try{if(!await completion.Task)return;}
+                    catch(Exception){return;}
+                }
+                closedTabs.Remove(entry);
                 return;
             }
             if(retainedNetworkTab)ShowStatusNotice(T("파일에 연결할 수 없어 탭을 다시 열지 못했습니다."));
@@ -406,10 +411,6 @@ sealed class TabStripDrag {
     }
     bool PointerLeftStrip(bool show){
         Point point=Pointer(strip);double width=strip.ActualWidth,height=strip.ActualHeight;
-        if(point.X>=0&&point.X<=width&&point.Y>=0&&point.Y<=height){
-            if(transferFeedback!=null){transferFeedback.Hide();transferFeedback=null;}
-            return false;
-        }
         bool far=point.X<=-TearOutDistance||point.X>=width+TearOutDistance||point.Y<=-TearOutDistance||point.Y>=height+TearOutDistance;
         if(transferFeedback==null)transferFeedback=new TabTransfer.DragFeedback();
         return transferFeedback.Update(window,items[origin],point,far,show);

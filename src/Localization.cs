@@ -326,6 +326,8 @@ public partial class MainWindow {
         {"GPU 가속 사용",new[]{"Use GPU acceleration","GPU アクセラレーションを使う","使用 GPU 加速","使用 GPU 加速"}},
         {"끄면 메모리를 덜 씁니다. 화면이 끊기면 켜세요.",new[]{"Off uses less memory. Turn on if scrolling stutters.","オフにするとメモリ使用量が減ります。表示がカクつく場合はオンにしてください。","关闭可减少内存占用。若滚动卡顿请开启。","關閉可減少記憶體使用量。若捲動卡頓請開啟。"}},
         {"MDNote 정보",new[]{"About MDNote","MDNoteについて","关于 MDNote","關於 MDNote"}},
+        {"기본 프로그램으로 설정…",new[]{"Set as default app…","既定のアプリとして設定…","设为默认应用…","設為預設應用程式…"}},
+        {"Windows 기본 앱 설정을 열지 못했습니다.",new[]{"Could not open Windows Default Apps settings.","Windows の既定のアプリ設定を開けませんでした。","无法打开 Windows 默认应用设置。","無法開啟 Windows 預設應用程式設定。"}},
         {"업데이트 확인",new[]{"Check for updates","更新の確認","检查更新","檢查更新"}},
         {"새 버전이 있습니다: {0}\n현재 버전: {1}",new[]{"A new version, {0}, is available.\nCurrent version: {1}","新しいバージョン {0} があります。\n現在のバージョン: {1}","有新版本 {0}。\n当前版本：{1}","有新版本 {0}。\n目前版本：{1}"}},
         {"최신 버전입니다. ({0})",new[]{"You are up to date. ({0})","最新バージョンです。({0})","已是最新版本。({0})","已是最新版本。({0})"}},
@@ -616,9 +618,26 @@ public partial class MainWindow {
         return translations;
     }
     internal string TranslateLabel(string value){return T(value);}
-    string OriginalKey(string value){if(translations==null)return value;if(translations.ContainsKey(value))return value;foreach(var pair in translations)foreach(string translated in pair.Value)if(translated==value)return pair.Key;return value;}
-    string T(string key){return TranslatedText(language,key);}
-    internal static string TranslatedText(string code,string key){int exact=Array.IndexOf(languageCodes,code)-1;if(exact<0)return key;var map=EnsureTranslations();string[] whole;if(map.TryGetValue(key,out whole))return whole[exact];if(key.StartsWith("제목 ",StringComparison.Ordinal))return TranslatedText(code,"제목")+key.Substring(2).Replace("적용",TranslatedText(code,"적용"));if(key.Contains(" · ")){int split=key.IndexOf(" · ",StringComparison.Ordinal);return TranslatedText(code,key.Substring(0,split))+key.Substring(split);}return key;}
+    static readonly Lazy<Dictionary<string,string>> translatedKeys=new Lazy<Dictionary<string,string>>(IndexTranslatedKeys);
+    static Dictionary<string,string> IndexTranslatedKeys(){
+        var map=EnsureTranslations();
+        var keys=new Dictionary<string,string>(map.Count*(languageCodes.Length-1),StringComparer.Ordinal);
+        foreach(var pair in map)foreach(string translated in pair.Value)
+            if(!keys.ContainsKey(translated))keys.Add(translated,pair.Key);
+        return keys;
+    }
+    string OriginalKey(string value){
+        if(translations==null||translations.ContainsKey(value))return value;
+        string original;return translatedKeys.Value.TryGetValue(value,out original)?original:value;
+    }
+    string T(string key){return language=="ko"?key:TranslatedText(language,key);}
+    internal static string TranslatedText(string code,string key){
+        int exact=Array.IndexOf(languageCodes,code)-1;if(exact<0)return key;
+        string[] whole;if(EnsureTranslations().TryGetValue(key,out whole))return whole[exact];
+        if(key.StartsWith("제목 ",StringComparison.Ordinal))return TranslatedText(code,"제목")+key.Substring(2).Replace("적용",TranslatedText(code,"적용"));
+        int split=key.IndexOf(" · ",StringComparison.Ordinal);
+        return split<0?key:TranslatedText(code,key.Substring(0,split))+key.Substring(split);
+    }
 #if PROBES
     static string probeLanguage;
 #endif
@@ -630,26 +649,52 @@ public partial class MainWindow {
     void BuildLanguages(Menu menu,MenuItem help){
         var languages=new MenuItem {Header="언어"};menu.Items.Insert(menu.Items.IndexOf(help),languages);
         for(int i=0;i<languageCodes.Length;i++){string code=languageCodes[i];var item=new MenuItem {Header=languageNames[i],IsCheckable=true,Tag=code};item.Click+=delegate{language=code;ApplyLanguage();SavePreferences();};languages.Items.Add(item);languageItems.Add(item);}
-        ApplyLanguage();
     }
+    string appliedLanguage;
     void ApplyLanguage(){
         language=KnownLanguage(language)??"ko";
 #if PROBES
         if(Program.IsSelfTest)probeLanguage=language;
 #endif
-        FontFamily=Ui.ChromeFamily(language);Resources["ChromeFont"]=FontFamily;foreach(var chrome in new DependencyObject[]{root.Children[0],documentTabs,ribbonHost,tableToolsBuilt?tableToolsHost:null,searchBuilt?searchHost:null,statusBar,saveMenu,headingMenu,colorPopup.Child,topOverflowMenu,ribbonOverflowMenu})if(chrome!=null)Ui.ToolbarText(chrome,FontFamily);TranslateTree(root);if(colorPopup.Child!=null)TranslateTree(colorPopup.Child);TranslateTree(saveMenu);if(ribbonOverflowMenu!=null)TranslateTree(ribbonOverflowMenu);if(topOverflowMenu!=null)TranslateTree(topOverflowMenu);foreach(var document in documents){var header=document.Item.Header as StackPanel;if(header!=null&&header.Children.Count>1)((Button)header.Children[1]).ToolTip=T("탭 닫기 (Ctrl+W)");}UpdateEditCaption();editButton.ToolTip=EditToggleTip();preview.ToolTip=SourceToggleTip();if(outlineButton!=null)outlineButton.ToolTip=OutlineToggleTip();if(quickText!=null)quickText.ToolTip=TextToggleTip();SyncViewButtonWidths();if(sizes.Items.Count>0)sizes.Items[0]=T("크기");UpdateHeadingCaption();UpdateListCaption();UpdateTitle();UpdateLineMenu();foreach(var item in languageItems)item.IsChecked=Object.Equals(item.Tag,language);
+        bool initial=appliedLanguage==null;
+        var font=Ui.ChromeFamily(language);
+        bool sameFont=FontFamily.Source==font.Source&&Object.Equals(Resources["ChromeFont"],font);
+        if(!sameFont){FontFamily=font;Resources["ChromeFont"]=font;}
+        if(initial&&sameFont){
+            Ui.ToolbarTextExcept(root.Children[0],FontFamily,topMenu);
+            Ui.ToolbarTextExcept(ribbonHost,FontFamily,formatBar);
+            Ui.ToolbarText(statusBar,FontFamily);
+        }else if(!sameFont||appliedLanguage!=language){
+            foreach(var chrome in new DependencyObject[]{root.Children[0],documentTabs,ribbonHost,tableToolsBuilt?tableToolsHost:null,searchBuilt?searchHost:null,statusBar,saveMenu,headingMenu,colorPopup.Child,topOverflowMenu,ribbonOverflowMenu})
+                if(chrome!=null)Ui.ToolbarText(chrome,FontFamily);
+        }
+        if(!initial||language!="ko"){
+            TranslateTree(root);if(colorPopup.Child!=null)TranslateTree(colorPopup.Child);TranslateTree(saveMenu);
+            if(ribbonOverflowMenu!=null)TranslateTree(ribbonOverflowMenu);if(topOverflowMenu!=null)TranslateTree(topOverflowMenu);
+            RefreshFolderMoreLabels();
+            foreach(var document in documents){
+                UpdateTabCloseShortcutTip(document.Item);
+                if(document!=activeDocument)RefreshTabCaption(document);
+            }
+        }
+        UpdateEditCaption();
+        editButton.ToolTip=EditToggleTip();preview.ToolTip=SourceToggleTip();if(outlineButton!=null)outlineButton.ToolTip=OutlineToggleTip();if(quickText!=null)quickText.ToolTip=TextToggleTip();
+        SyncViewButtonWidths();if(sizes.Items.Count>0&&!Object.Equals(sizes.Items[0],T("크기")))sizes.Items[0]=T("크기");
+        if(!initial||language!="ko"){UpdateHeadingCaption();UpdateListCaption();UpdateLineMenu();}
+        UpdateTitle();foreach(var item in languageItems)item.IsChecked=Object.Equals(item.Tag,language);
+        appliedLanguage=language;
         SyncSidebarSearchSlot();RefreshSupplementalChrome(false);
     }
     void TranslateTree(DependencyObject element){
         if(TranslateFocusChoice(element))return;
         if(element==status||element==documentTabs||element==source||element==outline||element==sidebarSearchHint||element is FileSystemLabel||element==listBulletMenuItem||element==listNumberMenuItem||element==customLine)return;var menu=element as MenuItem;var content=element as ContentControl;var textBlock=element as TextBlock;
         string value=menu!=null?menu.Header as string:content!=null?content.Content as string:textBlock!=null?textBlock.Text:null;
-        if(value!=null){string original;if(!originalLabels.TryGetValue(element,out original)){original=OriginalKey(value);originalLabels.Remove(element);originalLabels.Add(element,original);}string translated=T(original);if(menu!=null)menu.Header=translated;else if(content!=null)content.Content=translated;else textBlock.Text=translated;}
+        if(value!=null){string original;if(!originalLabels.TryGetValue(element,out original)){original=OriginalKey(value);originalLabels.Add(element,original);}string translated=T(original);if(value!=translated){if(menu!=null)menu.Header=translated;else if(content!=null)content.Content=translated;else textBlock.Text=translated;}}
         var framework=element as FrameworkElement;
         if(framework!=null&&shortcutTipIds.ContainsKey(framework))RefreshShortcutTip(framework);
-        else if(framework!=null&&framework.ToolTip is string){string tip;if(!originalTips.TryGetValue(element,out tip)){tip=(string)framework.ToolTip;tip=OriginalKey(tip);originalTips.Remove(element);originalTips.Add(element,tip);}framework.ToolTip=T(tip);}
+        else if(framework!=null&&framework.ToolTip is string){string tip;if(!originalTips.TryGetValue(element,out tip)){tip=OriginalKey((string)framework.ToolTip);originalTips.Add(element,tip);}string translated=T(tip);if((string)framework.ToolTip!=translated)framework.ToolTip=translated;}
         string automationName=System.Windows.Automation.AutomationProperties.GetName(element);
-        if(!String.IsNullOrEmpty(automationName)){string originalName;if(!originalNames.TryGetValue(element,out originalName)){originalName=OriginalKey(automationName);originalNames.Remove(element);originalNames.Add(element,originalName);}System.Windows.Automation.AutomationProperties.SetName(element,T(originalName));}
+        if(!String.IsNullOrEmpty(automationName)&&!shortcutNameControls.Contains(framework)){string originalName;if(!originalNames.TryGetValue(element,out originalName)){originalName=OriginalKey(automationName);originalNames.Add(element,originalName);}string translated=T(originalName);if(automationName!=translated)System.Windows.Automation.AutomationProperties.SetName(element,translated);}
         foreach(object child in LogicalTreeHelper.GetChildren(element)){var dependency=child as DependencyObject;if(dependency!=null)TranslateTree(dependency);}
     }
 }

@@ -2,7 +2,7 @@ using System;using System.IO;using System.Text;using System.Windows;using System
 namespace MDNote {public partial class MainWindow {
 sealed class OpenEncodingChoice {internal string Name;internal int? CodePage;public override string ToString(){return Name;}}
 void BuildOpenEncodingMenu(MenuItem file){var item=new MenuItem {Header=T("인코딩을 지정하여 열기…")};item.Click+=delegate{OpenWithEncoding();};int at=Math.Min(2,file.Items.Count);for(int i=0;i<file.Items.Count;i++){var open=file.Items[i] as MenuItem;if(open!=null&&Object.Equals(open.Tag,"file.open")){at=i+1;break;}}file.Items.Insert(at,item);BindShortcutMenu(item,"file.openEncoding");}
-void OpenWithEncoding(){RunAfterCompositionOrNow(OpenWithEncodingNow);}
+void OpenWithEncoding(){RunAfterModalComposition(OpenWithEncodingNow);}
 void OpenWithEncodingNow(){
     if(fileOpenClosed||placementClosed||DocumentActionBlocked)return;
     var files=new Microsoft.Win32.OpenFileDialog {Multiselect=true,Filter=T("Markdown / 텍스트|*.md;*.markdown;*.txt|모든 파일|*.*")};

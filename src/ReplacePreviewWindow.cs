@@ -6,7 +6,6 @@ using System.Text;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
-using System.Windows.Data;
 using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Markup;
@@ -29,8 +28,6 @@ namespace MDNote {
         const string Dots="…";
         const string XamlNs=" xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml'";
 
-        static readonly DependencyProperty NumberColumnProperty=DependencyProperty.Register("NumberColumn",typeof(GridLength),typeof(ReplacePreviewWindow),new PropertyMetadata(new GridLength(NumberWidth)));
-
         readonly IReplacePreviewSource source;
         readonly Func<string,string> translate;
         readonly int count, selectable;
@@ -39,22 +36,31 @@ namespace MDNote {
         readonly Typeface codeFace;
         readonly ControlTemplate checkTemplate, rowTemplate;
         readonly string countFormat, replaceFormat, rowFormat, checkedText, uncheckedText, blockedText, deletedText;
-        readonly List<RowItem> rows=new List<RowItem>();
+        readonly HashSet<RowItem> rows=new HashSet<RowItem>();
+        [ThreadStatic] static Dictionary<string,ControlTemplate> templates;
+        readonly PageCache<string,double> codeWidths=new PageCache<string,double>();
+        readonly PageCache<FitKey,FitValue> fits=new PageCache<FitKey,FitValue>();
+        double measuredDpi;
+        CultureInfo measuredCulture;
+        bool summaryPending;
         RowList list;
         ToggleBox selectAll;
         TextBlock countText;
         Button cancel, primary;
-        ColumnDefinition scrollSpacer;
+        ColumnDefinition scrollSpacer,numberHeader;
         int selectedCount, numberDigits;
+        bool selectionExposed;
 
-        internal ReplacePreviewWindow(MainWindow owner,IReplacePreviewSource source,Func<string,string> translate,string editorFamily,bool dark){
+        internal ReplacePreviewWindow(MainWindow owner,IReplacePreviewSource source,Func<string,string> translate,string editorFamily,bool dark,bool allAvailable=false){
             if(owner==null)throw new ArgumentNullException("owner");
             if(source==null)throw new ArgumentNullException("source");
             this.source=source;this.translate=translate;
             count=source.Count;
-            selected=new BitArray(count);
-            for(int i=0;i<count;i++)if(!source.IsBlocked(i)){selected[i]=true;selectable++;}
-            available=new BitArray(selected);selectedCount=selectable;
+            selected=new BitArray(count,true);
+            selectable=count;
+            if(!allAvailable)for(int i=0;i<count;i++)if(source.IsBlocked(i)){selected[i]=false;selectable--;}
+            if(selectable!=count)available=new BitArray(selected);
+            selectedCount=selectable;
             countFormat=T("{0}개 중 {1}개 선택");replaceFormat=T("{0}개 바꾸기");
             rowFormat=T("{0}번째 줄, 바꾸기 전 {1}, 바꾼 뒤 {2}");checkedText=T("선택함");uncheckedText=T("선택 안 함");
             blockedText=T("이 항목은 구조에 걸려 바꿀 수 없습니다");deletedText=T("(삭제)");
@@ -88,16 +94,25 @@ namespace MDNote {
             UpdateSummary();
             SourceInitialized+=delegate{MainWindow.ApplyDiffTitleTheme(this,dark);};
             Loaded+=delegate{if(!Program.IsSelfTest)FocusRow(0);};
+            Closed+=delegate{summaryPending=false;};
         }
 
-        internal BitArray Selected {get{return selected;}}
+        internal BitArray Selected {get{selectionExposed=true;return selected;}}
         internal int SelectedCount {get{return selectedCount;}}
+        internal BitArray SelectionForApply(out int total){
+            total=selectedCount;
+            if(selectionExposed){
+                total=0;
+                for(int i=0;i<count;i++)if(selected[i])total++;
+            }
+            return Selected;
+        }
 #if PROBES
         internal ListBox ProbeList {get{return list;}}
         internal CheckBox ProbeSelectAllBox {get{return selectAll;}}
-        internal Button ProbePrimary {get{return primary;}}
+        internal Button ProbePrimary {get{FlushSummary();return primary;}}
         internal Button ProbeCancel {get{return cancel;}}
-        internal string ProbeCountText {get{return countText.Text;}}
+        internal string ProbeCountText {get{FlushSummary();return countText.Text;}}
         internal void ProbeToggle(int index){ToggleRow(index);}
         internal void ProbeToggleAll(){ToggleAll();}
         internal void ProbeConfirm(){Confirm();}
@@ -113,27 +128,40 @@ namespace MDNote {
             try{return new FontFamily(family);}catch(ArgumentException){return new FontFamily(DefaultCodeFont);}
         }
 
+        bool Blocked(int index){return available!=null&&!available[index];}
         void ToggleRow(int index){
-            if(index<0||index>=count||!available[index])return;
+            if(index<0||index>=count||Blocked(index))return;
             bool on=!selected[index];
             selected[index]=on;selectedCount+=on?1:-1;
-            foreach(var row in rows)if(row.Index==index)row.SyncChecked();
-            UpdateSummary();
+            if(selectedCount<=1||selectedCount>=selectable-1)UpdateSummaryState();
+            if(summaryPending)return;
+            summaryPending=true;
+            Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Render,new Action(FlushSummary));
         }
         void ToggleAll(){
             bool on=selectedCount<selectable;
-            selected.SetAll(false);
-            if(on)selected.Or(available);
+            selected.SetAll(on&&available==null);
+            if(on&&available!=null)selected.Or(available);
             selectedCount=on?selectable:0;
-            foreach(var row in rows)row.SyncChecked();
             UpdateSummary();
         }
-        void UpdateSummary(){
+        void UpdateSummaryState(){
+            bool? all=selectedCount==0?false:selectedCount==selectable?true:(bool?)null;
+            if(primary.IsEnabled!=(selectedCount>0))primary.IsEnabled=selectedCount>0;
+            if(selectAll.IsEnabled!=(selectable>0))selectAll.IsEnabled=selectable>0;
+            if(selectAll.IsChecked!=all)selectAll.IsChecked=all;
+        }
+        void FlushSummary(){
+            if(!summaryPending)return;
+            summaryPending=false;
+            foreach(var row in rows)row.SyncChecked(false);
             countText.Text=string.Format(CultureInfo.CurrentCulture,countFormat,count,selectedCount);
             primary.Content=string.Format(CultureInfo.CurrentCulture,replaceFormat,selectedCount);
-            primary.IsEnabled=selectedCount>0;
-            selectAll.IsEnabled=selectable>0;
-            selectAll.IsChecked=selectedCount==0?false:selectedCount==selectable?true:(bool?)null;
+        }
+        void UpdateSummary(){
+            UpdateSummaryState();
+            summaryPending=true;
+            FlushSummary();
         }
         void Confirm(){if(selectedCount>0)DialogResult=true;}
         void FocusRow(int index){
@@ -158,14 +186,13 @@ namespace MDNote {
             grid.ColumnDefinitions.Add(column);
             return column;
         }
-        void AddTableColumns(Grid grid,double checkWidth){
+        ColumnDefinition AddTableColumns(Grid grid,double checkWidth){
             AddColumn(grid,checkWidth);
-            var number=new ColumnDefinition();
-            number.SetBinding(ColumnDefinition.WidthProperty,new Binding {Source=this,Path=new PropertyPath(NumberColumnProperty)});
-            grid.ColumnDefinitions.Add(number);
+            var number=AddColumn(grid,numberHeader==null?NumberWidth:numberHeader.Width.Value);
             grid.ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(1,GridUnitType.Star)});
             AddColumn(grid,1);
             grid.ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(1,GridUnitType.Star)});
+            return number;
         }
         static Border Bar(FrameworkElement child,double minHeight,Thickness padding,string background,Thickness border){
             var bar=new Border {Child=child,MinHeight=minHeight,Padding=padding,BorderThickness=border};
@@ -218,7 +245,7 @@ namespace MDNote {
             body.RowDefinitions.Add(new RowDefinition {Height=new GridLength(1)});
             body.RowDefinitions.Add(new RowDefinition {Height=new GridLength(1,GridUnitType.Star)});
             AddColumn(body,SidePad);
-            AddTableColumns(body,CheckColumn);
+            numberHeader=AddTableColumns(body,CheckColumn);
             AddColumn(body,SidePad);
             scrollSpacer=AddColumn(body,0);
             Place(body,Caption(T("바꾸기 전"),CaptionSize,"Muted",new Thickness(CellPad,0,CellPad,0)),3);
@@ -232,6 +259,7 @@ namespace MDNote {
             list.SetResourceReference(ForegroundProperty,"Ink");
             VirtualizingPanel.SetIsVirtualizing(list,true);
             VirtualizingPanel.SetVirtualizationMode(list,VirtualizationMode.Recycling);
+            VirtualizingPanel.SetCacheLength(list,new VirtualizationCacheLength(0));
             VirtualizingPanel.SetScrollUnit(list,ScrollUnit.Item);
             AutomationProperties.SetName(list,Title);
             list.AddHandler(ScrollViewer.ScrollChangedEvent,new ScrollChangedEventHandler(ListScrollChanged));
@@ -244,10 +272,16 @@ namespace MDNote {
             return body;
         }
         void ListScrollChanged(object sender,ScrollChangedEventArgs e){
+            if(e.VerticalChange!=0||e.ViewportWidthChange!=0){codeWidths.Advance();fits.Advance();}
             if(e.ViewportWidthChange!=0)scrollSpacer.Width=new GridLength(Math.Max(0,list.ActualWidth-e.ViewportWidth));
         }
 
-        static ControlTemplate ParseTemplate(string xaml){return (ControlTemplate)XamlReader.Parse(xaml);}
+        static ControlTemplate ParseTemplate(string xaml){
+            if(templates==null)templates=new Dictionary<string,ControlTemplate>(StringComparer.Ordinal);
+            ControlTemplate result;
+            if(!templates.TryGetValue(xaml,out result))templates.Add(xaml,result=(ControlTemplate)XamlReader.Parse(xaml));
+            return result;
+        }
         static ControlTemplate BuildListTemplate(){
             return ParseTemplate(@"<ControlTemplate"+XamlNs+@" TargetType='ListBox'><ScrollViewer Focusable='False' CanContentScroll='True' HorizontalScrollBarVisibility='Disabled' VerticalScrollBarVisibility='Auto'><ItemsPresenter/></ScrollViewer></ControlTemplate>");
         }
@@ -297,28 +331,71 @@ namespace MDNote {
 </ControlTemplate>");
         }
 
+        sealed class PageCache<TKey,TValue> {
+            Dictionary<TKey,TValue> current=new Dictionary<TKey,TValue>(),previous=new Dictionary<TKey,TValue>();
+            internal void Advance(){
+                if(current.Count==0)return;
+                previous.Clear();
+                var spare=previous;previous=current;current=spare;
+            }
+            internal void Clear(){current.Clear();previous.Clear();}
+            internal bool TryGetValue(TKey key,out TValue value){
+                if(current.TryGetValue(key,out value))return true;
+                if(!previous.TryGetValue(key,out value))return false;
+                current.Add(key,value);
+                return true;
+            }
+            internal void Add(TKey key,TValue value){current.Add(key,value);}
+        }
+        struct FitKey : IEquatable<FitKey> {
+            internal string Text;
+            internal double Room;
+            internal bool FromEnd;
+            public bool Equals(FitKey other){return Room==other.Room&&FromEnd==other.FromEnd&&Text==other.Text;}
+            public override bool Equals(object value){return value is FitKey&&Equals((FitKey)value);}
+            public override int GetHashCode(){return Text.GetHashCode()^Room.GetHashCode()^(FromEnd?int.MinValue:0);}
+        }
+        struct FitValue {internal string Text;internal double Width;}
+        void EnsureMeasurements(){
+            double dpi=VisualTreeHelper.GetDpi(this).PixelsPerDip;
+            CultureInfo culture=CultureInfo.CurrentUICulture;
+            if(dpi==measuredDpi&&culture==measuredCulture)return;
+            codeWidths.Clear();fits.Clear();
+            measuredDpi=dpi;measuredCulture=culture;
+        }
         double TextWidth(string text,Typeface face,double size){
             double dpi=1.0;
             try{var scale=VisualTreeHelper.GetDpi(this);if(scale.PixelsPerDip>0)dpi=scale.PixelsPerDip;}catch(InvalidOperationException){}
-            var formatted=new FormattedText(text,CultureInfo.CurrentUICulture,FlowDirection.LeftToRight,face,size,Brushes.Transparent,null,TextFormattingMode.Display,dpi);
-            return Math.Ceiling(formatted.WidthIncludingTrailingWhitespace);
+            CultureInfo culture=CultureInfo.CurrentUICulture;
+            bool cache=face==codeFace&&size==TextSize;
+            double width;
+            if(cache&&codeWidths.TryGetValue(text,out width))return width;
+            var formatted=new FormattedText(text,culture,FlowDirection.LeftToRight,face,size,Brushes.Transparent,null,TextFormattingMode.Display,dpi);
+            width=Math.Ceiling(formatted.WidthIncludingTrailingWhitespace);
+            if(cache)codeWidths.Add(text,width);
+            return width;
         }
         double CodeWidth(string text){return TextWidth(Visible(text),codeFace,TextSize);}
         static string Eights(int number){return new string('8',number.ToString(CultureInfo.InvariantCulture).Length);}
-        void NoteLine(int line){
-            int digits=line.ToString(CultureInfo.InvariantCulture).Length;
+        void NoteLine(int digits){
             if(digits<=numberDigits)return;
             numberDigits=digits;
-            double width=Math.Max(NumberWidth,TextWidth(Eights(line),codeFace,CaptionSize)+14);
-            if(((GridLength)GetValue(NumberColumnProperty)).Value!=width)SetValue(NumberColumnProperty,new GridLength(width));
+            double width=Math.Max(NumberWidth,TextWidth(new string('8',digits),codeFace,CaptionSize)+14);
+            if(numberHeader.Width.Value==width)return;
+            numberHeader.Width=new GridLength(width);
+            foreach(var row in rows)row.SyncNumberWidth();
         }
 
         static string Visible(string text){return text.Replace('\n','↵').Replace('\t','→');}
         static bool IsBreak(char c){return c=='\n'||c=='\r'||c=='\v'||c=='\f'||c=='\u0085'||c=='\u2028'||c=='\u2029';}
         static string Clean(string text,bool context){
             if(string.IsNullOrEmpty(text))return "";
+            int first=0;
+            while(first<text.Length&&!IsBreak(text[first])&&(!context||text[first]!='\t'))first++;
+            if(first==text.Length)return text;
             var clean=new StringBuilder(text.Length);
-            for(int i=0;i<text.Length;i++){
+            clean.Append(text,0,first);
+            for(int i=first;i<text.Length;i++){
                 char c=text[i];
                 if(c=='\r'&&i+1<text.Length&&text[i+1]=='\n')continue;
                 if(IsBreak(c))c='\n';
@@ -336,6 +413,15 @@ namespace MDNote {
         string Fitted(string text,double room,bool fromEnd,out double width){
             width=0;
             if(text.Length==0)return "";
+            var key=new FitKey {Text=text,Room=room,FromEnd=fromEnd};
+            FitValue cached;
+            if(fits.TryGetValue(key,out cached)){width=cached.Width;return cached.Text;}
+            string shown=FitText(text,room,fromEnd,out width);
+            fits.Add(key,new FitValue {Text=shown,Width=width});
+            return shown;
+        }
+        string FitText(string text,double room,bool fromEnd,out double width){
+            width=0;
             int high=Math.Min(text.Length,32);
             while(true){
                 double measured=CodeWidth(Slice(text,high,fromEnd));
@@ -392,16 +478,17 @@ namespace MDNote {
         sealed class RowList : ListBox {
             readonly ReplacePreviewWindow window;
             internal RowList(ReplacePreviewWindow window){this.window=window;}
-            protected override DependencyObject GetContainerForItemOverride(){
-                var row=new RowItem(window);
-                window.rows.Add(row);
-                return row;
-            }
+            protected override DependencyObject GetContainerForItemOverride(){return new RowItem(window);}
             protected override bool IsItemItsOwnContainerOverride(object item){return item is RowItem;}
             protected override void PrepareContainerForItemOverride(DependencyObject element,object item){
                 base.PrepareContainerForItemOverride(element,item);
                 var row=element as RowItem;
-                if(row!=null&&item is int)row.Bind((int)item);
+                if(row!=null&&item is int){window.rows.Add(row);row.Bind((int)item);}
+            }
+            protected override void ClearContainerForItemOverride(DependencyObject element,object item){
+                var row=element as RowItem;
+                if(row!=null){window.rows.Remove(row);row.Index=-1;}
+                base.ClearContainerForItemOverride(element,item);
             }
             protected override void OnKeyDown(KeyEventArgs e){
                 if(e.Key==Key.Space&&Keyboard.Modifiers==ModifierKeys.None){
@@ -418,6 +505,7 @@ namespace MDNote {
         sealed class RowItem : ListBoxItem {
             readonly ReplacePreviewWindow window;
             readonly Grid grid;
+            readonly ColumnDefinition numberColumn;
             readonly ToggleBox check;
             readonly TextBlock number;
             readonly ChangeCell before, after;
@@ -431,7 +519,7 @@ namespace MDNote {
                 SetResourceReference(ForegroundProperty,"Ink");
                 InputMethod.SetIsInputMethodEnabled(this,false);
                 grid=new Grid();
-                window.AddTableColumns(grid,CheckColumn+1);
+                numberColumn=window.AddTableColumns(grid,CheckColumn+1);
                 check=new ToggleBox {Template=window.checkTemplate,Focusable=false,Cursor=Cursors.Hand,HorizontalAlignment=HorizontalAlignment.Stretch,VerticalAlignment=VerticalAlignment.Stretch};
                 check.Toggled=delegate{window.ToggleRow(Index);if(IsMouseOver)window.FocusRow(Index);};
                 Place(grid,check,0);
@@ -439,14 +527,19 @@ namespace MDNote {
                 Place(grid,number,1);
                 before=new ChangeCell(window,false);Place(grid,before,2);
                 after=new ChangeCell(window,true);Place(grid,after,4);
+                Content=grid;
+            }
+            internal void SyncNumberWidth(){
+                if(numberColumn.Width!=window.numberHeader.Width)numberColumn.Width=window.numberHeader.Width;
             }
             internal void Bind(int index){
                 Index=index;
                 var data=window.source.Row(index)??new ReplacePreviewRow();
-                bool blocked=!window.available[index];
+                bool blocked=window.Blocked(index);
                 string lead=Clean(data.Lead,true),old=Clean(data.Before,false),fresh=Clean(data.After,false),tail=Clean(data.Tail,true);
-                window.NoteLine(data.Line);
                 number.Text=data.Line.ToString(CultureInfo.InvariantCulture);
+                window.NoteLine(number.Text.Length);
+                SyncNumberWidth();
                 number.SetResourceReference(TextBlock.ForegroundProperty,blocked?"SearchMuted":"Muted");
                 before.Show(lead,old,fresh,tail,blocked);after.Show(lead,old,fresh,tail,blocked);
                 name=string.Format(CultureInfo.CurrentCulture,window.rowFormat,data.Line,Visible(old),fresh.Length==0&&old.Length>0?window.deletedText:Visible(fresh));
@@ -454,14 +547,14 @@ namespace MDNote {
                 ToolTip=blocked?window.blockedText:null;
                 check.IsEnabled=!blocked;
                 AutomationProperties.SetName(check,name);
-                SyncChecked();SyncRule();
-                Content=grid;
+                SyncChecked(true);SyncRule();
             }
-            internal void SyncChecked(){
+            internal void SyncChecked(bool binding){
                 if(Index<0)return;
                 bool on=window.selected[Index];
+                if(!binding&&check.IsChecked==on)return;
                 check.IsChecked=on;
-                AutomationProperties.SetName(this,name+", "+(!window.available[Index]?window.blockedText:on?window.checkedText:window.uncheckedText));
+                AutomationProperties.SetName(this,name+", "+(window.Blocked(Index)?window.blockedText:on?window.checkedText:window.uncheckedText));
             }
             void SyncRule(){if(rule!=null)rule.Visibility=Index==window.count-1?Visibility.Hidden:Visibility.Visible;}
             public override void OnApplyTemplate(){
@@ -479,8 +572,11 @@ namespace MDNote {
             readonly bool isAfter;
             readonly TextBlock text;
             string lead="", before="", after="", tail="";
-            bool blocked;
+            string shownLead,shownValue,shownTail;
+            bool blocked,shownBlocked,shownDelete;
             double fittedWidth=double.NaN;
+            double fittedDpi;
+            CultureInfo fittedCulture;
             internal ChangeCell(ReplacePreviewWindow window,bool isAfter){
                 this.window=window;this.isAfter=isAfter;
                 text=new TextBlock {FontFamily=window.codeFont,FontSize=TextSize,TextWrapping=TextWrapping.NoWrap,TextTrimming=TextTrimming.CharacterEllipsis,VerticalAlignment=VerticalAlignment.Center};
@@ -488,13 +584,19 @@ namespace MDNote {
                 Child=text;
             }
             internal void Show(string lead,string before,string after,string tail,bool blocked){
+                if(shownLead!=null&&this.lead==lead&&this.before==before&&this.after==after&&this.tail==tail&&this.blocked==blocked)return;
+                if(shownLead==null||this.blocked!=blocked)text.SetResourceReference(TextBlock.ForegroundProperty,blocked?"SearchMuted":"Ink");
                 this.lead=lead;this.before=before;this.after=after;this.tail=tail;this.blocked=blocked;
-                text.SetResourceReference(TextBlock.ForegroundProperty,blocked?"SearchMuted":"Ink");
                 fittedWidth=double.NaN;
                 InvalidateMeasure();
             }
             protected override Size MeasureOverride(Size constraint){
-                if(constraint.Width!=fittedWidth){fittedWidth=constraint.Width;Fit(Math.Floor(constraint.Width)-1);}
+                window.EnsureMeasurements();
+                double room=Math.Floor(constraint.Width)-1;
+                if(room!=fittedWidth||fittedDpi!=window.measuredDpi||fittedCulture!=window.measuredCulture){
+                    fittedWidth=room;fittedDpi=window.measuredDpi;fittedCulture=window.measuredCulture;
+                    Fit(room);
+                }
                 text.Measure(constraint);
                 return new Size(Math.Min(constraint.Width,text.DesiredSize.Width),text.DesiredSize.Height);
             }
@@ -504,12 +606,17 @@ namespace MDNote {
                 string beforeText=window.Fitted(before,room,false,out beforeWidth);
                 string afterText=window.Fitted(deletes?window.deletedText:after,room,false,out afterWidth);
                 double rest=Math.Max(0,room-Math.Max(beforeWidth,afterWidth));
-                window.Fitted(tail,rest,false,out tailWidth);
+                string fittedTail=window.Fitted(tail,rest,false,out tailWidth);
                 string leadText=window.Fitted(lead,Math.Max(rest/2,rest-tailWidth),true,out leadWidth);
-                string tailText=window.Fitted(tail,Math.Max(0,room-leadWidth-(isAfter?afterWidth:beforeWidth)),false,out tailWidth);
-                text.Inlines.Clear();
+                double tailRoom=Math.Max(0,room-leadWidth-(isAfter?afterWidth:beforeWidth));
+                string tailText=tailRoom==rest||tailRoom>rest&&ReferenceEquals(fittedTail,tail)?fittedTail:window.Fitted(tail,tailRoom,false,out tailWidth);
+                string value=isAfter?afterText:beforeText;
+                bool mark=deletes&&isAfter;
+                if(shownLead==leadText&&shownTail==tailText&&shownValue==value&&shownBlocked==blocked&&shownDelete==mark)return;
+                if(shownLead!=null)text.Inlines.Clear();
+                shownLead=leadText;shownTail=tailText;shownValue=value;shownBlocked=blocked;shownDelete=mark;
                 if(leadText.Length>0)text.Inlines.Add(new Run(leadText));
-                if(deletes&&isAfter)AddChanged(afterText,true);else AddChangedText(isAfter?afterText:beforeText);
+                if(mark)AddChanged(value,true);else AddChangedText(value);
                 if(tailText.Length>0)text.Inlines.Add(new Run(tailText));
             }
             void AddChangedText(string value){

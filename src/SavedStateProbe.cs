@@ -29,7 +29,9 @@ internal static class SavedStateProbe {
             Step("r15-09-saved-fold-zoom");CaseR15SavedFoldZoom(outRoot);
             Step("external-change-discard");CaseExternalChangeAndDiscard(outRoot);
             Step("mixed-newline");CaseMixedNewlineCleanSave(outRoot);
+            Step("mixed-recreate");CaseMixedRecreate(outRoot);
             Step("newline-toggle");CaseNewlineToggle(outRoot);
+            Step("newline-scroll");CaseNewlineScroll(outRoot);
             Step("newline-fold");CaseNewlineFold(outRoot);
             Step("recovery-draft");CaseRecoveryDraftForDirtyLargeTab(outRoot);
             Step("tab-switch");CaseTabSwitchRoundTrip(outRoot);
@@ -61,6 +63,7 @@ internal static class SavedStateProbe {
             Step("r8-save-snapshot");CaseR8SaveSnapshot(outRoot);
             Step("r9-format-history-during-save");CaseR9FormatHistoryDuringSave(outRoot);
             Step("r8-reopen-confirm-save");CaseR8ReopenConfirmSave(outRoot);
+            Step("r8-reopen-save-as");CaseR8ReopenConfirmSave(outRoot,true);
             Step("r9-save-consent");CaseR9SaveDestinationConsent(outRoot);
             Step("r9-save-folder-history");CaseR8SaveSnapshot(outRoot,true);
             Step("r9-save-image-stale");CaseR9SaveStaleImagePlan(outRoot);
@@ -87,6 +90,7 @@ internal static class SavedStateProbe {
             Step("f3-position-lifecycle");CaseF3PositionLifecycle(outRoot);
             Step("a2-a6-shortcut-lru");CaseA2A6ShortcutAndLruTouch(outRoot);
             Step("window-placement-last-interacted");CaseWindowPlacementLastInteracted();
+            Step("non-md-default-txt");CaseNonMarkdownDefaultTxt(outRoot);
             Step("done");
         }catch(Exception ex){
             failed++;
@@ -193,7 +197,7 @@ internal static class SavedStateProbe {
                 // A dirty elided background tab would otherwise make Close show the save prompt on the hidden desktop.
                 if((tab.SavedBaseline!=null||tab.TextElided)&&tab.Source!=null&&tab.Source.Document!=null){tab.SavedBaseline=SavedBaseline.Capture(tab.Source.Document);tab.Saved="";}
                 else if(tab.SavedBaseline==null&&!tab.TextElided)tab.Saved=tab.Text;
-                tab.SavedTextMode=tab.TextMode??String.Equals(Path.GetExtension(tab.Path??""),".txt",StringComparison.OrdinalIgnoreCase);
+                tab.SavedTextMode=IsPlainTextMode(tab.TextMode,tab.Path);
                 tab.Dirty=false;tab.Recovered=false;
             }
             window.queuedSaveChoices.Clear();
@@ -382,6 +386,20 @@ internal static class SavedStateProbe {
         }
     }
 
+    static void CaseMixedRecreate(string outRoot){
+        string file=Path.Combine(outRoot,"mixed-recreate.txt");
+        byte[] raw=new UTF8Encoding(false).GetBytes("first\r\nmiddle\nlast\r\n");
+        File.WriteAllBytes(file,raw);
+        MainWindow window=null;
+        try{
+            window=OpenLargeWindow(file);
+            MainWindow.ExternalChangeDialog=delegate{return true;};
+            File.Delete(file);window.RunExternalCheck();
+            bool missing=window.documentFingerprint=="missing";
+            bool saved=window.Save(false);
+            Assert("mixed.recreate-original-bytes",missing&&saved&&BytesEqual(raw,File.ReadAllBytes(file)),"missing="+missing+" saved="+saved);
+        }finally{MainWindow.ExternalChangeDialog=null;SafeClose(window);}
+    }
     static void CaseMixedNewlineCleanSave(string outRoot){
         string dir=Path.Combine(outRoot,"case-mixed");
         Directory.CreateDirectory(dir);
@@ -529,6 +547,65 @@ internal static class SavedStateProbe {
             }catch(Exception ex){Assert("newline."+i+".exception",false,ex.ToString());}
             finally{if(detached!=null)detached.savedNewline=detached.documentNewline;if(window!=null)window.savedNewline=window.documentNewline;SafeClose(detached);SafeClose(window);}
         }
+    }
+
+    static int FirstVisibleLine(SourceEditor editor){
+        var view=editor.TextArea.TextView;
+        view.EnsureVisualLines();
+        foreach(var line in view.VisualLines)
+            if(!line.IsDisposed&&line.VisualTop+line.Height>view.VerticalOffset)return line.FirstDocumentLine.LineNumber;
+        return 0;
+    }
+    static void CaseNewlineScroll(string outRoot){
+        string file=Path.Combine(outRoot,"newline-scroll.md");
+        var text=new StringBuilder();
+        for(int i=1;i<=500;i++){
+            text.Append(i);
+            for(int j=0;j<4;j++)text.Append(" 강을 따라 천천히 걸으며 다리 건너편을 바라봤다. The morning sky was clear.");
+            text.Append("\r\n");
+        }
+        File.WriteAllText(file,text.ToString(),new UTF8Encoding(false));
+        MainWindow window=null;
+        try{
+            window=OpenLargeWindow(file);window.SetMode(true);
+            var editor=window.source;editor.WordWrap=true;LongLineBench.Idle();
+            var view=editor.TextArea.TextView;
+            for(int line=50;line<=250;line+=50){
+                editor.ScrollToVerticalOffset(view.GetVisualTopByDocumentLine(line)+3);
+                editor.UpdateLayout();
+            }
+            LongLineBench.Idle();
+            int before=FirstVisibleLine(editor);
+            Assert("newline.scroll.start",Math.Abs(before-250)<=1,"line="+before);
+            foreach(string step in new[]{"toggle","undo","redo"}){
+                if(step=="toggle")window.ToggleDocumentNewline();
+                else if(step=="undo")window.Undo();
+                else window.Redo();
+                LongLineBench.Idle();
+                int after=FirstVisibleLine(editor);
+                Assert("newline.scroll."+step,window.DocumentNewlineCaption==(step=="undo"?"CRLF":"LF")&&Math.Abs(after-before)<=1,
+                    "before="+before+" after="+after+" caption="+window.DocumentNewlineCaption);
+            }
+            editor.Select(0,0);
+            double prevHeight=-1;
+            for(int tries=0;tries<10;tries++){
+                editor.ScrollToEnd();editor.UpdateLayout();LongLineBench.Idle();
+                if(Math.Abs(editor.ExtentHeight-prevHeight)<0.5)break;
+                prevHeight=editor.ExtentHeight;
+            }
+            int bottomBefore=FirstVisibleLine(editor);
+            Assert("newline.scroll.bottom.start",bottomBefore>=450,"line="+bottomBefore);
+            foreach(string step in new[]{"toggle","undo","redo"}){
+                if(step=="toggle")window.ToggleDocumentNewline();
+                else if(step=="undo")window.Undo();
+                else window.Redo();
+                LongLineBench.Idle();
+                int after=FirstVisibleLine(editor);
+                Assert("newline.scroll.bottom."+step,Math.Abs(after-bottomBefore)<=1,
+                    "before="+bottomBefore+" after="+after+" caption="+window.DocumentNewlineCaption);
+            }
+        }catch(Exception ex){Assert("newline.scroll.exception",false,ex.ToString());}
+        finally{if(window!=null)window.savedNewline=window.documentNewline;SafeClose(window);}
     }
 
     static void CaseUnicodeNewlines(){
@@ -2884,28 +2961,46 @@ internal static class SavedStateProbe {
         }finally{MainWindow.ExternalChangeDialog=null;SafeClose(window);}
     }
 
-    static void CaseR8ReopenConfirmSave(string outRoot){
+    static void CaseR8ReopenConfirmSave(string outRoot,bool saveAs=false){
         string file=Path.Combine(outRoot,"r8-reopen-confirm-save.txt");
+        string target=saveAs?Path.Combine(outRoot,"r8-reopen-other.txt"):file;
         var utf8=new UTF8Encoding(false);
         File.WriteAllText(file,"original\n",utf8);
         MainWindow window=null;
         DispatcherTimer timeout=null;
         try{
             window=OpenLargeWindow(file);window.SetMode(true);window.ToggleTextModeNow();
+            if(!saveAs){
+                string before=window.source.Document.Text;
+                window.source.Select(0,3);
+                window.PasteCapturedNow(new PasteSnapshot {Markdown="***",MarkdownKind=MarkdownClipboard.PayloadKind.BlockMarkdown,Value="***"},true);
+                Assert("plain.empty-keeps-selection",window.source.Document.Text==before&&window.source.SelectionLength==3,"selection="+window.source.SelectionLength);
+                window.source.Select(0,0);
+            }
             window.source.Document.Insert(0,BuildLargeText(270000,"\n"));
             bool requiresConversion=window.FormatChangeNeedsAsync(file,true);
             var tab=window.activeDocument;
             window.queuedSaveChoices.Enqueue(MainWindow.SaveChoice.Save);
-            int picks=0;MainWindow.SaveTargetPicker=delegate{picks++;return file;};
+            int picks=0;MainWindow.SaveTargetPicker=delegate{picks++;return target;};
             bool expired=false;
             timeout=new DispatcherTimer(DispatcherPriority.Background){Interval=TimeSpan.FromSeconds(15)};
             timeout.Tick+=delegate{expired=true;timeout.Stop();window.CancelFileOpen();};
             timeout.Start();
-            window.EnqueueFileOperation(new MainWindow.FileOperation {Name=file,Reopen=true,CodePage=65001});
+            window.EnqueueFileOperation(new MainWindow.FileOperation {Name=file,Reopen=true,CodePage=65001,ForceTab=saveAs,ForceEditing=saveAs});
             var wait=System.Diagnostics.Stopwatch.StartNew();
             while(window.fileOpenRunning&&wait.ElapsedMilliseconds<16000)LongLineBench.Idle();
             Assert("r8.reopen-confirmed-large-save-completes",requiresConversion&&picks==1&&!expired&&!window.fileOpenRunning&&window.LastFileOpenError==null,"conversion="+requiresConversion+" picker="+picks+" timeout="+expired+" openError="+window.LastFileOpenError);
-            Assert("r8.reopen-confirmed-save-reloads-committed-file",window.activeDocument==tab&&window.PlainText&&window.explicitCodePage==65001&&!window.source.IsReadOnly&&!window.HasUnsavedChanges&&File.ReadAllText(file,utf8)==window.source.Document.Text&&window.source.Document.Text.StartsWith("Heading 0",StringComparison.Ordinal),"same tab, saved TXT, requested encoding and unlocked editor");
+            if(saveAs){
+                bool newTab=window.activeDocument!=tab;
+                bool savedHeading=File.Exists(target)&&File.ReadAllText(target,utf8).StartsWith("Heading 0",StringComparison.Ordinal);
+                string reopened=window.source.Document.Text;
+                var overlay=window.fileOpenOverlay.Visibility;
+                Assert("r8.reopen-save-as-unlocks",newTab&&SameFullPath(window.path,file)&&SameFullPath(tab.Path,target)
+                    &&savedHeading&&reopened=="original\n"&&window.editing&&!window.documentOperationBusy&&!window.source.IsReadOnly&&overlay==Visibility.Collapsed,
+                    "newTab="+newTab+" path="+window.path+" savedTabPath="+tab.Path+" savedHeading="+savedHeading
+                    +" reopenedLength="+reopened.Length+" prefix="+reopened.Substring(0,Math.Min(16,reopened.Length)).Replace("\r","\\r").Replace("\n","\\n")
+                    +" editing="+window.editing+" busy="+window.documentOperationBusy+" readOnly="+window.source.IsReadOnly+" overlay="+overlay);
+            }else Assert("r8.reopen-confirmed-save-reloads-committed-file",window.activeDocument==tab&&window.PlainText&&window.explicitCodePage==65001&&!window.source.IsReadOnly&&!window.HasUnsavedChanges&&File.ReadAllText(file,utf8)==window.source.Document.Text&&window.source.Document.Text.StartsWith("Heading 0",StringComparison.Ordinal),"same tab, saved TXT, requested encoding and unlocked editor");
         }finally{if(timeout!=null)timeout.Stop();MainWindow.SaveTargetPicker=null;SafeClose(window);}
     }
 
@@ -4099,6 +4194,36 @@ internal static class SavedStateProbe {
             fRemembered.SetValue(null,oldRemembered);fLastClosed.SetValue(null,oldLastClosed);fLastMoved.SetValue(null,oldLastMoved);fWasClose.SetValue(null,oldWasClose);fInFlight.SetValue(null,oldInFlight);
             SafeClose(wD);SafeClose(wC);SafeClose(wB);SafeClose(wA);
         }
+    }
+
+    static void CaseNonMarkdownDefaultTxt(string outRoot){
+        string dir=Path.Combine(outRoot,"non-md-txt");
+        Directory.CreateDirectory(dir);
+        string js=Path.Combine(dir,"sample.js");
+        string json=Path.Combine(dir,"data.json");
+        string noExt=Path.Combine(dir,"README");
+        string mdUpper=Path.Combine(dir,"DOC.MD");
+        string markdown=Path.Combine(dir,"notes.markdown");
+        File.WriteAllText(js,"if (a === b && c !== d) return 1;\n",new UTF8Encoding(false));
+        File.WriteAllText(json,"{\"a\": 1}\n",new UTF8Encoding(false));
+        File.WriteAllText(noExt,"plain text === note\n",new UTF8Encoding(false));
+        File.WriteAllText(mdUpper,"# Heading\n",new UTF8Encoding(false));
+        File.WriteAllText(markdown,"**bold**\n",new UTF8Encoding(false));
+        MainWindow w=null;
+        try{
+            w=OpenLargeWindow(js);
+            Assert("nonmd.js-opens-txt",w.PlainText&&!w.LivePreviewAttached,"plain="+w.PlainText+" live="+w.LivePreviewAttached);
+            Assert("nonmd.js-format-mismatch-false-in-txt",!FormatMismatch(js,true)&&!FormatMismatch(Path.Combine(dir,"notes.mdx"),false)&&FormatMismatch(Path.Combine(dir,"a.txt"),false)&&FormatMismatch(mdUpper,true),"");
+            w.LoadFile(json);LongLineBench.Idle();
+            Assert("nonmd.json-opens-txt",w.PlainText,"plain="+w.PlainText);
+            w.LoadFile(noExt);LongLineBench.Idle();
+            Assert("nonmd.noext-opens-txt",w.PlainText,"plain="+w.PlainText);
+            w.LoadFile(mdUpper);LongLineBench.Idle();
+            Assert("nonmd.MD-upper-opens-md",!w.PlainText,"plain="+w.PlainText);
+            w.LoadFile(markdown);LongLineBench.Idle();
+            Assert("nonmd.markdown-opens-md",!w.PlainText,"plain="+w.PlainText);
+            Assert("nonmd.untitled-null-stays-md",!IsPlainTextMode(null,""),"");
+        }finally{SafeClose(w);}
     }
 
     static bool BytesEqual(byte[] a,byte[] b){

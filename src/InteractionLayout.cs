@@ -9,6 +9,7 @@ namespace MDNote {public partial class MainWindow {
         if(source==null||source.Visibility!=Visibility.Visible)return;
         double pixels=fontSize*linePercent/100*4*args.Delta/120.0;
         source.ScrollToVerticalOffset(Math.Max(0,source.VerticalOffset-pixels));
+        FocusSurface.NoteMouseScroll(source);
         args.Handled=true;
     }
 #if PROBES

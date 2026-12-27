@@ -13,11 +13,13 @@ internal sealed class ChapterMovePlan {
 
 internal static class OutlineReorder {
     struct FailedOpener { internal int Line,ReachEnd; internal bool Guarded; }
+    struct OpenGap { internal int First,Last; }
     sealed class Boundaries {
         internal ITextSourceVersion Version;
         readonly List<int> changes=new List<int>(),owners=new List<int>();
         readonly List<int> verbatimChanges=new List<int>();
         readonly List<FailedOpener> failedOpeners=new List<FailedOpener>();
+        readonly List<OpenGap> gaps=new List<OpenGap>();
         readonly HashSet<int> literalTags=new HashSet<int>();
         readonly Dictionary<int,List<DetailsFold.Block>> enclosing=new Dictionary<int,List<DetailsFold.Block>>();
         internal readonly MarkdownLivePreview.ChapterSlotScan Slots;
@@ -30,13 +32,14 @@ internal static class OutlineReorder {
             bool verbatim=false,openAfter=false;
             var slots=new MarkdownLivePreview.ChapterSlotScan(document.LineCount);Slots=slots;
             walk(delegate(MarkdownLivePreview.StreamBlockLine row){
+                string text=row.Text;
                 slots.Visit(row);
                 var b=row.Block;
                 bool openBefore=b.InFrontMatter||MarkdownLivePreview.IsVerbatimOpen(b.Before);
                 if(openBefore!=verbatim){verbatimChanges.Add(row.LineNumber);verbatim=openBefore;}
                 openAfter=MarkdownLivePreview.IsVerbatimOpen(b.After);
                 if(openBefore){
-                    if(row.Text!=null&&row.Text.TrimStart().StartsWith("<",StringComparison.Ordinal))literalTags.Add(row.LineNumber);
+                    if(text!=null&&text.TrimStart().StartsWith("<",StringComparison.Ordinal))literalTags.Add(row.LineNumber);
                 }
                 int reachEnd;bool guarded;
                 if(!b.IsVerbatim&&MarkdownLivePreview.IsFailedChapterLookaheadOpener(document,row,out reachEnd,out guarded))
@@ -48,6 +51,57 @@ internal static class OutlineReorder {
                 changes.Add(row.LineNumber+1);owners.Add(depth==0?0:stack[depth-1]);
             });
             if(openAfter!=verbatim)verbatimChanges.Add(document.LineCount+1);
+            BuildGaps(document.LineCount+1);
+        }
+        void BuildGaps(int last){
+            int change=0,owner=0,verb=0,failed=0,through=0,start=0;
+            for(int line=1;line<=last;line++){
+                if(change<changes.Count&&changes[change]==line)owner=owners[change++];
+                if(verb<verbatimChanges.Count&&verbatimChanges[verb]==line)verb++;
+                if(failed<failedOpeners.Count&&failedOpeners[failed].Line<line){
+                    var op=failedOpeners[failed++];
+                    through=Math.Max(through,op.Guarded?op.ReachEnd:op.ReachEnd+1);
+                }
+                if(owner==0&&(verb&1)==0&&line>through&&!Slots.Blocked(line)){
+                    if(start==0)start=line;
+                }else if(start!=0){
+                    gaps.Add(new OpenGap {First=start,Last=line-1});start=0;
+                }
+            }
+            if(start!=0)gaps.Add(new OpenGap {First=start,Last=last});
+        }
+        int FirstGapEndingAtOrAfter(int line){
+            int lo=0,hi=gaps.Count;
+            while(lo<hi){
+                int mid=lo+(hi-lo)/2;
+                if(gaps[mid].Last<line)lo=mid+1;else hi=mid;
+            }
+            return lo;
+        }
+        internal bool Open(int line){
+            int index=FirstGapEndingAtOrAfter(line);
+            return index<gaps.Count&&gaps[index].First<=line;
+        }
+        internal int Nearest(int line,bool down,int limit,Func<int,bool> hidden){
+            int right=FirstGapEndingAtOrAfter(line);
+            int left=right<gaps.Count&&gaps[right].First<=line?right:right-1;
+            int lower=left<0?0:Math.Min(gaps[left].Last,line);
+            int upper=right==gaps.Count?0:Math.Max(gaps[right].First,line);
+            while(lower!=0||upper!=0){
+                long upDistance=lower==0?Int64.MaxValue:(long)line-lower;
+                long downDistance=upper==0?Int64.MaxValue:(long)upper-line;
+                if(Math.Min(upDistance,downDistance)>limit)break;
+                if(downDistance<upDistance||downDistance==upDistance&&down){
+                    if(!hidden(upper))return upper;
+                    if(upper<gaps[right].Last)upper++;
+                    else upper=++right<gaps.Count?gaps[right].First:0;
+                }else{
+                    if(!hidden(lower))return lower;
+                    if(lower>gaps[left].First)lower--;
+                    else lower=--left>=0?gaps[left].Last:0;
+                }
+            }
+            return 0;
         }
         internal int Before(int line){
             int i=changes.BinarySearch(line);if(i<0)i=~i-1;
@@ -73,7 +127,7 @@ internal static class OutlineReorder {
             var line=n<=document.LineCount?document.GetLineByNumber(n):null;
             if(literal!=null)return DetailsFold.EnclosingBlocks(document,line,literal);
             List<DetailsFold.Block> found;
-            if(!enclosing.TryGetValue(n,out found))enclosing[n]=found=DetailsFold.EnclosingBlocks(document,line,Literal);
+            if(!enclosing.TryGetValue(n,out found))enclosing[n]=found=DetailsFold.IndexedEnclosures(document,line,Literal,false,this);
             return found;
         }
     }
@@ -123,21 +177,11 @@ internal static class OutlineReorder {
     internal static bool SlotOpen(TextDocument document,List<HeadingEntry> headings,int line){
         if(document==null||headings==null||line<1||line>document.LineCount+1)return false;
         var bounds=CurrentBoundaries(document,headings);
-        return bounds!=null&&SlotOpen(bounds,line);
-    }
-    static bool SlotOpen(Boundaries bounds,int line){
-        return !bounds.Slots.Blocked(line)&&bounds.Before(line)==0&&TargetOutsideVerbatim(bounds,Int32.MaxValue,0,line);
+        return bounds!=null&&bounds.Open(line);
     }
     internal static int NearestSlot(TextDocument document,List<HeadingEntry> headings,int line,bool down,Func<int,bool> hidden){
         var bounds=CurrentBoundaries(document,headings);
-        if(bounds==null)return 0;
-        int last=document.LineCount+1;
-        for(int step=0;step<=last;step++){
-            int near=down?line+step:line-step,far=down?line-step:line+step;
-            if(near>=1&&near<=last&&SlotOpen(bounds,near)&&!hidden(near))return near;
-            if(far>=1&&far<=last&&SlotOpen(bounds,far)&&!hidden(far))return far;
-        }
-        return 0;
+        return bounds==null?0:bounds.Nearest(line,down,document.LineCount+1,hidden);
     }
     internal static bool InsideObject(TextDocument document,List<HeadingEntry> headings,int line){
         var bounds=CurrentBoundaries(document,headings);
@@ -234,6 +278,7 @@ internal static partial class MarkdownLivePreview {
         int front;
         BlockCache cache=AttachedBlocks(document,out front);
         if(cache==null||front<0)front=EffectiveFrontMatterEnd(document);
+        if(first<=200&&front!=PlannedFrontMatterEnd(new ChapterBlockSource(document,first,middle,end,1)))return false;
         int checkedThrough=0;
         foreach(int right in seams) {
             int n=Math.Max(Math.Max(1,right-1),checkedThrough+1);

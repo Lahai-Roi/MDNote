@@ -16,7 +16,7 @@ static class MermaidOutput {
         "xmlns","viewBox","width","height","x","y","x1","y1","x2","y2","cx","cy","r","rx","ry","d","points",
         "transform","fill","stroke","stroke-width","stroke-dasharray","stroke-linecap","stroke-linejoin",
         "fill-opacity","stroke-opacity","opacity","text-anchor","dominant-baseline","font-size","font-weight",
-        "font-style","font-family","class","dx","dy","style"
+        "font-style","font-family","class","dx","dy","style","baseline-shift","text-decoration"
     );
 
     internal static bool IsMermaidInfo(string info) {
@@ -44,12 +44,13 @@ static class MermaidOutput {
         width = 0;
         height = 0;
         try {
-            if (!MermaidRender.WithinSourceLimits(source) || string.IsNullOrWhiteSpace(source)) return null;
+            int firstCr;
+            if (!MermaidRender.WithinSourceLimits(source, out firstCr) || string.IsNullOrWhiteSpace(source)) return null;
             Idle.Touch();
             if (MermaidEngine.Unavailable) return null;
             if (!SvgToWpf.IsFinitePositive(fontSize) || fontSize < 4) fontSize = 16;
             string family = string.IsNullOrEmpty(fontFamily) ? "Segoe UI" : fontFamily;
-            source = MermaidRender.FenceSource(source);
+            source = MermaidRender.FenceSource(source, firstCr);
             string key = source + MermaidRender.Suffix(family, fontSize, 1.0);
             int wait = RenderWaitMilliseconds;
             bool scoped, owner;
@@ -165,22 +166,25 @@ static class MermaidOutput {
     }
 
     sealed class Atom {
-        internal string Name, Closing;
+        internal string Name, Closing, Empty, Attribute;
+        internal int Index;
         internal ulong Bit;
         internal Atom Next;
         internal bool Text, Plain;
     }
     sealed class Names {
         readonly Atom[] buckets = new Atom[256];
+        internal readonly int Count;
         static int Bucket(string text, int start, int length) {
             return (length * 71 + (text[start] | 32) * 23 + (text[start + length - 1] | 32)) & 255;
         }
         internal Names(params string[] words) {
+            Count = words.Length;
             for (int i = 0; i < words.Length; i++) {
                 string word = words[i];
                 int slot = Bucket(word, 0, word.Length);
-                buckets[slot] = new Atom { Name = word, Bit = 1UL << i, Next = buckets[slot],
-                    Closing = "</" + word + ">", Plain = word != "style" && word != "xmlns",
+                buckets[slot] = new Atom { Name = word, Index = i, Attribute = " " + word + "=\"", Bit = 1UL << i, Next = buckets[slot],
+                    Closing = "</" + word + ">", Empty = "></" + word + ">", Plain = word != "style" && word != "xmlns",
                     Text = word == "text" || word == "tspan" || word == "title" || word == "desc" };
             }
         }
@@ -211,7 +215,7 @@ static class MermaidOutput {
         catch (XmlException) { return null; }
         finally {
             scanner.Reset();
-            if (scanner.Output.Capacity <= 65536) available = scanner;
+            available = scanner;
         }
     }
 
@@ -253,26 +257,97 @@ static class MermaidOutput {
             return hash;
         }
     }
+    sealed class SvgBuffer {
+        char[] data;
+        internal int Length;
+        internal int Capacity { get { return data.Length; } }
+        internal SvgBuffer(int capacity) { data = new char[capacity]; }
+        void Grow(int count) {
+            int required = checked(Length + count);
+            Array.Resize(ref data, data.Length <= int.MaxValue / 2 ? Math.Max(required, data.Length * 2) : required);
+        }
+        internal SvgBuffer Append(string text, int from, int count) {
+            if (count > data.Length - Length) Grow(count);
+            text.CopyTo(from, data, Length, count);
+            Length += count;
+            return this;
+        }
+        internal SvgBuffer Append(string text) { return Append(text, 0, text.Length); }
+        internal SvgBuffer Append(char value) {
+            if (Length == data.Length) Grow(1);
+            data[Length++] = value;
+            return this;
+        }
+        internal void Repeat(int from, int count) {
+            if (count > data.Length - Length) Grow(count);
+            Array.Copy(data, from, data, Length, count);
+            Length += count;
+        }
+        public override string ToString() { return new string(data, 0, Length); }
+    }
     sealed class Sanitizer {
         const string XmlNamespace = "http://www.w3.org/XML/1998/namespace";
         const string XmlnsNamespace = "http://www.w3.org/2000/xmlns/";
+        struct StyleCopy {
+            internal int Start, Length, Offset, Count;
+            internal bool Unchanged;
+        }
+        struct AttributeRun {
+            internal int Start, Length, Count;
+            internal ulong Mask;
+        }
         readonly Tag[] stack = new Tag[65];
+        readonly StyleCopy[] styles = new StyleCopy[AllowedElements.Count];
         readonly List<Binding> bindings = new List<Binding>();
         readonly List<QualifiedName> qualified = new List<QualifiedName>();
         readonly HashSet<SvgSlice> unusual = new HashSet<SvgSlice>();
         readonly HashSet<QualifiedName> expanded = new HashSet<QualifiedName>();
-        readonly StringBuilder decoded = new StringBuilder();
-        internal readonly StringBuilder Output = new StringBuilder();
+        readonly Atom[] predicted = new Atom[AllowedElements.Count * AllowedAttributes.Count];
+        readonly AttributeRun[] runs = new AttributeRun[AllowedElements.Count * AllowedAttributes.Count];
+        StringBuilder decoded = new StringBuilder();
+        SvgBuffer output;
+        WeakReference<SvgBuffer> largeOutput;
 #if PROBES
         readonly List<string> dropped = new List<string>();
 #endif
         string source;
-        int p, depth, elements;
+        int p, depth, elements, runStart, runEnd;
+
+        SvgBuffer Write() {
+            if (output == null) {
+                if (largeOutput == null || !largeOutput.TryGetTarget(out output)) output = new SvgBuffer(source.Length);
+                else output.Length = 0;
+            }
+            if (runStart != runEnd) {
+                output.Append(source, runStart, runEnd - runStart);
+                runStart = runEnd;
+            }
+            return output;
+        }
+
+        void Keep(int start, int end) {
+            if (start == end) return;
+            if (start != runEnd) {
+                if (runStart != runEnd) Write();
+                runStart = start;
+            }
+            runEnd = end;
+        }
 
         internal void Reset() {
             source = null;
-            p = depth = elements = 0;
-            Output.Length = decoded.Length = 0;
+            p = depth = elements = runStart = runEnd = 0;
+            Array.Clear(styles, 0, styles.Length);
+            Array.Clear(runs, 0, runs.Length);
+            if (output != null) {
+                if (output.Capacity > 65536) {
+                    if (largeOutput == null) largeOutput = new WeakReference<SvgBuffer>(output);
+                    else largeOutput.SetTarget(output);
+                    output = null;
+                } else output.Length = 0;
+            }
+            if (decoded.Capacity > 65536) decoded = new StringBuilder();
+            else decoded.Length = 0;
             bindings.Clear();
             qualified.Clear();
             unusual.Clear();
@@ -284,7 +359,6 @@ static class MermaidOutput {
 
         internal string Read(string svg) {
             source = svg;
-            Output.EnsureCapacity(svg.Length);
             while (p < svg.Length) {
                 if (svg[p] != '<') {
                     if (depth == 0) { if (!Space()) return null; }
@@ -296,13 +370,14 @@ static class MermaidOutput {
                 if (c == '/') {
                     if (depth == 0) return null;
                     Tag tag = stack[depth - 1];
+                    int closing = p - 1;
                     p++;
                     int length = tag.End - tag.Start;
                     if (length > svg.Length - p || string.CompareOrdinal(svg, p, svg, tag.Start, length) != 0) return null;
                     p += length;
                     Space();
                     if (!Take('>')) return null;
-                    Close(tag);
+                    Close(tag, closing);
                 } else if (c == '!') {
                     p++;
                     if (Take("--")) {
@@ -320,7 +395,8 @@ static class MermaidOutput {
             Action<string> report = DiagStyleDropped;
             if (report != null) foreach (string declaration in dropped) report(declaration);
 #endif
-            return Output.ToString();
+            if (output == null || output.Length == 0) return svg.Substring(runStart, runEnd - runStart);
+            return Write().ToString();
         }
 
         bool Take(char c) {
@@ -420,20 +496,30 @@ static class MermaidOutput {
                 tag.Element = AllowedElements.Find(source, tag.Local, tag.End - tag.Local, out tag.Exact);
                 if (depth == 0 && (tag.Element == null || tag.Element.Name != "svg")) return false;
             }
-            if (tag.Element != null && tag.Start != tag.Local) Output.Append('<');
+            if (tag.Element != null && tag.Start != tag.Local) Keep(tag.Start - 1, tag.Start);
             if (!Attributes(tag)) return false;
             if (tag.Start != tag.Local && ResolvePrefix(new SvgSlice(source, tag.Start, tag.Local - 1)).Text == null) return false;
             bool empty = Take('/');
             if (!Take('>')) return false;
-            if (tag.Element != null) Output.Append('>');
+            if (empty && tag.Exact && bindings.Count == tag.Namespaces) {
+                Write().Append(tag.Element.Empty);
+                return true;
+            }
+            if (tag.Element != null) {
+                if (empty) Write().Append('>');
+                else Keep(p - 1, p);
+            }
             stack[depth++] = tag;
-            if (empty) Close(tag);
+            if (empty) Close(tag, -1);
             return true;
         }
-        void Close(Tag tag) {
+        void Close(Tag tag, int closing) {
             depth--;
-            if (tag.Exact) Output.Append(tag.Element.Closing);
-            else if (tag.Element != null) Output.Append("</").Append(source, tag.Local, tag.End - tag.Local).Append('>');
+            if (tag.Element != null) {
+                if (closing >= 0 && tag.Start == tag.Local && p - closing == tag.End - tag.Start + 3) Keep(closing, p);
+                else if (tag.Exact) Write().Append(tag.Element.Closing);
+                else Write().Append("</").Append(source, tag.Local, tag.End - tag.Local).Append('>');
+            }
             if (bindings.Count != tag.Namespaces) bindings.RemoveRange(tag.Namespaces, bindings.Count - tag.Namespaces);
         }
 
@@ -482,21 +568,40 @@ static class MermaidOutput {
             i = p;
             return true;
         }
-        static readonly bool[] Specials = SpecialChars();
-        static bool[] SpecialChars() {
-            bool[] table = new bool[128];
-            for (int i = 0; i < ' '; i++) table[i] = true;
-            foreach (char c in "<>&\"'UuJj") table[c] = true;
+        const byte AttributeSpecial = 1, TextSpecial = 2;
+        static readonly byte[] Specials = SpecialChars();
+        static byte[] SpecialChars() {
+            byte[] table = new byte[char.MaxValue + 1];
+            for (int i = 0; i < ' '; i++) table[i] = AttributeSpecial | TextSpecial;
+            for (int i = 0xd800; i < table.Length; i++) table[i] = AttributeSpecial | TextSpecial;
+            foreach (char c in "<>&") table[c] = AttributeSpecial | TextSpecial;
+            foreach (char c in "\"'UuJj\t\n") table[c] = AttributeSpecial;
             return table;
         }
         static int PlainEnd(string text, int i, int end) {
-            bool[] specials = Specials;
+            byte[] specials = Specials;
             while (i < end) {
                 char c = text[i];
-                if (c < specials.Length ? specials[c] : c >= '\ud800') break;
+                if ((specials[c] & AttributeSpecial) != 0) {
+                    if ((c | 32) != 'u' || i + 1 < end && (text[i + 1] | 32) == 'r') break;
+                }
                 i++;
             }
             return i;
+        }
+        static int PlainTextEnd(string text, int i) {
+            byte[] specials = Specials;
+            while (i < text.Length) {
+                char c = text[i];
+                if ((specials[c] & TextSpecial) == 0) { i++; continue; }
+                if (c == '<') return i;
+                if (c != '&' || text.Length - i < 4) return -1;
+                char entity = text[i + 1];
+                if ((entity == 'l' || entity == 'g') && text[i + 2] == 't' && text[i + 3] == ';') i += 4;
+                else if (entity == 'a' && text.Length - i >= 5 && text[i + 2] == 'm' && text[i + 3] == 'p' && text[i + 4] == ';') i += 5;
+                else return -1;
+            }
+            return -1;
         }
         bool Content(char quote, bool cdata, out Part part) {
             string s = source;
@@ -561,12 +666,20 @@ static class MermaidOutput {
         }
 
         bool Text(bool cdata) {
+            Atom element = stack[depth - 1].Element;
+            if (!cdata) {
+                int end = PlainTextEnd(source, p);
+                if (end >= 0) {
+                    if (element != null && element.Text) Keep(p, end);
+                    p = end;
+                    return true;
+                }
+            }
             Part part;
             if (!Content('\0', cdata, out part)) return false;
-            Atom element = stack[depth - 1].Element;
             if (element != null && element.Text) {
-                if (part.Escape) AppendEscaped(Output, part.Text, part.Start, part.End, false);
-                else Output.Append(part.Text, part.Start, part.End - part.Start);
+                if (part.Escape) AppendEscaped(Write(), part.Text, part.Start, part.End, false);
+                else Keep(part.Start, part.End);
             }
             return true;
         }
@@ -576,26 +689,46 @@ static class MermaidOutput {
             if (qualified.Count != 0) qualified.Clear();
             string s = source;
             int run = tag.Local == tag.Start ? tag.Start - 1 : tag.Local;
+            int prediction = tag.Element == null ? 0 : tag.Element.Index * AllowedAttributes.Count;
             for (;;) {
                 if (tag.Element != null) {
+                    int first = prediction, from = p;
+                    ulong prior = seen;
+                    AttributeRun previous = runs[first];
+                    bool repeated = previous.Length != 0 && previous.Length <= s.Length - p &&
+                        string.CompareOrdinal(s, previous.Start, s, p, previous.Length) == 0;
+                    if (repeated) {
+                        if ((seen & previous.Mask) != 0) return false;
+                        seen |= previous.Mask;
+                        prediction += previous.Count;
+                        p += previous.Length;
+                    }
                     while (p < s.Length && s[p] == ' ') {
-                        int name = p + 1, i = name;
-                        while (i < s.Length) {
-                            char c = s[i];
-                            if (!Letter(c) && c != '-' && (c < '0' || c > '9')) break;
-                            i++;
+                        Atom plain = predicted[prediction];
+                        if (plain == null || s.Length - p < plain.Attribute.Length ||
+                            string.CompareOrdinal(s, p, plain.Attribute, 0, plain.Attribute.Length) != 0) {
+                            int name = p + 1, i = name;
+                            while (i < s.Length) {
+                                char c = s[i];
+                                if (!Letter(c) && c != '-' && (c < '0' || c > '9')) break;
+                                i++;
+                            }
+                            if (i + 1 >= s.Length || s[i] != '=' || s[i + 1] != '"') break;
+                            bool canonical;
+                            plain = AllowedAttributes.Find(s, name, i - name, out canonical);
+                            if (!canonical || !plain.Plain) break;
+                            predicted[prediction] = plain;
                         }
-                        if (i + 1 >= s.Length || s[i] != '=' || s[i + 1] != '"') break;
-                        bool canonical;
-                        Atom plain = AllowedAttributes.Find(s, name, i - name, out canonical);
-                        if (!canonical || !plain.Plain) break;
-                        int end = PlainEnd(s, i + 2, s.Length);
+                        int end = PlainEnd(s, p + plain.Attribute.Length, s.Length);
                         if (end == s.Length || s[end] != '"') break;
                         if ((seen & plain.Bit) != 0) return false;
                         seen |= plain.Bit;
+                        prediction++;
                         p = end + 1;
                     }
-                    if (p != run) Output.Append(s, run, p - run);
+                    if (p > from && (!repeated || p - from != previous.Length))
+                        runs[first] = new AttributeRun { Start = from, Length = p - from, Count = prediction - first, Mask = seen ^ prior };
+                    Keep(run, p);
                 }
                 if (!Space()) break;
                 if (p == s.Length) return false;
@@ -611,6 +744,10 @@ static class MermaidOutput {
                     if ((seen & atom.Bit) != 0) return false;
                     seen |= atom.Bit;
                 } else if (!unusual.Add(new SvgSlice(s, atom == null ? start : local, p))) return false;
+                if (atom != null && atom.Name == "style" && tag.Element != null && RepeatStyle(local - 1, tag.Element.Index)) {
+                    run = p;
+                    continue;
+                }
                 Space();
                 if (!Take('=')) return false;
                 Space();
@@ -642,7 +779,7 @@ static class MermaidOutput {
                 }
                 if (tag.Element == null || atom == null || part.Script) continue;
                 if (atom.Name == "style") {
-                    if (!part.Url) CleanStyle(part, local, length);
+                    if (!part.Url) Style(part, local, length, tag.Element.Index);
                     continue;
                 }
                 if (part.Url) {
@@ -652,12 +789,12 @@ static class MermaidOutput {
                     part = new Part { Text = stripped, End = stripped.Length, Escape = true };
                 }
                 if (!part.Escape && quote == '"' && start == local && part.Start == local + length + 2 && s[start - 1] == ' ') {
-                    Output.Append(s, start - 1, p - start + 1);
+                    Keep(start - 1, p);
                 } else {
-                    Output.Append(' ').Append(s, local, length).Append("=\"");
-                    if (part.Escape) AppendEscaped(Output, part.Text, part.Start, part.End, true);
-                    else Output.Append(part.Text, part.Start, part.End - part.Start);
-                    Output.Append('"');
+                    SvgBuffer target = Write().Append(' ').Append(s, local, length).Append("=\"");
+                    if (part.Escape) AppendEscaped(target, part.Text, part.Start, part.End, true);
+                    else target.Append(part.Text, part.Start, part.End - part.Start);
+                    target.Append('"');
                 }
             }
             if (qualified.Count > 0) {
@@ -685,9 +822,30 @@ static class MermaidOutput {
             return false;
         }
 
+        int Written { get { return (output == null ? 0 : output.Length) + (runEnd - runStart); } }
+        bool RepeatStyle(int start, int index) {
+#if PROBES
+            if (DiagStyleDropped != null) return false;
+#endif
+            StyleCopy previous = styles[index];
+            if (previous.Length == 0 || previous.Length > source.Length - start ||
+                string.CompareOrdinal(source, previous.Start, source, start, previous.Length) != 0) return false;
+            p = start + previous.Length;
+            if (previous.Unchanged) Keep(start, p);
+            else if (previous.Count != 0) Write().Repeat(previous.Offset, previous.Count);
+            return true;
+        }
+        void Style(Part part, int local, int length, int index) {
+            int start = local - 1;
+            int before = Written;
+            CleanStyle(part, local, length);
+            styles[index] = new StyleCopy { Start = start, Length = p - start, Offset = before, Count = Written - before,
+                Unchanged = runStart <= start && runEnd == p };
+        }
         void CleanStyle(Part part, int local, int length) {
             if (BlockedStyle(part)) return;
             string s = part.Text;
+            bool inline = !part.Escape && part.Start == local + length + 2 && s[local - 1] == ' ' && s[part.Start - 1] == '"';
             bool kept = false;
             int i = part.Start;
             while (i < part.End) {
@@ -709,14 +867,28 @@ static class MermaidOutput {
 #endif
                     continue;
                 }
-                if (kept) Output.Append(';');
-                else Output.Append(' ').Append(source, local, length).Append("=\"");
+                if (kept) {
+                    if (inline && s[start - 1] == ';') Keep(start - 1, start);
+                    else Write().Append(';');
+                } else if (inline) Keep(local - 1, part.Start);
+                else Write().Append(' ').Append(source, local, length).Append("=\"");
                 kept = true;
-                Output.Append(s, start, nameEnd - start).Append(':');
-                if (part.Escape) AppendEscaped(Output, s, value, end, true);
-                else Output.Append(s, value, end - value);
+                if (!part.Escape) {
+                    if (nameEnd == colon && value == colon + 1) Keep(start, end);
+                    else {
+                        Keep(start, nameEnd);
+                        Keep(colon, colon + 1);
+                        Keep(value, end);
+                    }
+                } else {
+                    SvgBuffer target = Write().Append(s, start, nameEnd - start).Append(':');
+                    AppendEscaped(target, s, value, end, true);
+                }
             }
-            if (kept) Output.Append('"');
+            if (kept) {
+                if (inline) Keep(part.End, part.End + 1);
+                else Write().Append('"');
+            }
         }
     }
 
@@ -766,7 +938,7 @@ static class MermaidOutput {
         return depth == 0 && (singles & 1) == 0 && (doubles & 1) == 0;
     }
 
-    static void AppendEscaped(StringBuilder output, string value, int start, int end, bool attribute) {
+    static void AppendEscaped(SvgBuffer output, string value, int start, int end, bool attribute) {
         for (int i = start; i < end; i++) {
             char c = value[i];
             if (c > '>') continue;

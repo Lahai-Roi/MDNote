@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
@@ -22,6 +23,7 @@ internal static partial class MarkdownLivePreview {
         TableCaretLayer tableCaretLayer;
         bool tableCaretUpdating;
         DispatcherOperation tableCaretWork;
+        Action refreshTableCaret;
         Vector tableCaretScroll;
         Brush tableCaretStockBrush;
         bool tableCaretStockHidden;
@@ -30,6 +32,200 @@ internal static partial class MarkdownLivePreview {
         DispatcherOperation tableCaretReassertWork;
         bool tableCaretLayoutOnce;
         static readonly Brush TableCaretHiddenBrush = Brushes.Transparent;
+
+        bool tableWidthPending, tableWidthDisarmQueued, tableScrollHeld;
+        int tableWidthToken;
+        double tableScrollFloor;
+        LineInfo gridInput;
+        ConditionalWeakTable<LineInfo, RowLayout> formattedRows;
+        WeakReference lastRawTableRow;
+        internal void HoldTableWidthScroll() {
+            if (disposed || tableScrollHeld || tables.Count == 0 || !View.VisualLinesValid || !Editor.WordWrap ||
+                Editor.VerticalScrollBarVisibility != ScrollBarVisibility.Auto || Editor.ViewportHeight <= 0 ||
+                Editor.ExtentHeight <= Editor.ViewportHeight || Document.IsInUpdate) return;
+            foreach (VisualLine line in visible) {
+                if (line.IsDisposed) continue;
+                var strut = StrutOf(line);
+                if (strut == null || strut.Layout == null) continue;
+                TableLayout table = strut.Layout.Table;
+                if (table.Dirty || table.PendingRemeasure || table.NeedsFull || table.Start.IsDeleted ||
+                    table.SampleEnd == null || table.SampleEnd.IsDeleted || table.Rows < 3) continue;
+                int body = Math.Min(table.Rows - 2, table.SampleEnd.LineNumber - table.Start.LineNumber - 1);
+                double floor = body * (2 * TableRowPad);
+                if (floor <= Editor.ActualHeight) continue;
+                tableScrollFloor = floor;
+                tableScrollHeld = true;
+                Document.Changing += TableWidthContentChanging;
+                Editor.VerticalScrollBarVisibility = ScrollBarVisibility.Visible;
+                return;
+            }
+        }
+        void TableWidthContentChanging(object sender, DocumentChangeEventArgs e) { ReleaseTableWidthScroll(); }
+        internal void ReleaseTableWidthScroll() {
+            if (!tableScrollHeld) return;
+            tableScrollHeld = false;
+            Document.Changing -= TableWidthContentChanging;
+            if (Editor.VerticalScrollBarVisibility == ScrollBarVisibility.Visible)
+                Editor.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
+        }
+        internal void PrepareTableWidthChange() {
+            if (disposed || tableWidthPending || tables.Count == 0 || !Editor.WordWrap) return;
+            tableWidthPending = true;
+            int token = ++tableWidthToken;
+            View.SizeChanged -= ViewSizeChanged;
+            View.SizeChanged += TableViewportChanged;
+            if (!tableWidthDisarmQueued) {
+                tableWidthDisarmQueued = true;
+                View.Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(delegate { DisarmTableWidthChange(token); }));
+            }
+        }
+        void DisarmTableWidthChange(int token) {
+            tableWidthDisarmQueued = false;
+            if (disposed || !tableWidthPending) return;
+            if (token != tableWidthToken) {
+                int current = tableWidthToken;
+                tableWidthDisarmQueued = true;
+                View.Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(delegate { DisarmTableWidthChange(current); }));
+                return;
+            }
+            tableWidthPending = false;
+            View.SizeChanged -= TableViewportChanged;
+            View.SizeChanged += ViewSizeChanged;
+        }
+        void TableViewportChanged(object sender, SizeChangedEventArgs e) {
+            if (disposed || !e.WidthChanged) return;
+            View.SizeChanged -= TableViewportChanged;
+            View.SizeChanged += ViewSizeChanged;
+            tableWidthPending = false;
+            if (!View.VisualLinesValid || Document.IsInUpdate || tables.Count == 0 || Editor.ImeBusy) {
+                ViewSizeChanged(sender, e);
+                return;
+            }
+            lastRowParagraphWidth = 0;
+            if (widthRedraw != null) { widthRedraw.Abort(); widthRedraw = null; }
+            EnsureFormatter();
+            foreach (VisualLine line in visible) {
+                if (line.IsDisposed) continue;
+                if (!ReuseTableVisual(line)) View.Redraw(line);
+            }
+        }
+        bool ReuseTableVisual(VisualLine line) {
+            TableRowElement element = LiveTableSelectionLayer.RenderedRow(line);
+            if (element == null || line.FirstDocumentLine.IsDeleted) return false;
+            RowLayout drawn = element.Row;
+            LineInfo info;
+            if (!TableRowElement.RowAligned(line, drawn) || !lines.TryGetValue(line.FirstDocumentLine, out info) ||
+                info != element.Info || info.Row != drawn || RawWithInfo(line.FirstDocumentLine, info)) return false;
+            if (drawn.ParagraphWidth > 0 && Math.Max(1, Math.Max(40, drawn.ParagraphWidth) - drawn.Indent) < RowBaseWidth(drawn.Indent) - .5) return false;
+            return ResizeTableGrid(info, drawn);
+        }
+        bool SameRowContent(LineInfo info, RowLayout drawn) {
+            return !drawn.Raw && !drawn.Table.HasImages && drawn.Version == drawn.Table.Version &&
+                info.TableStart == drawn.Table.Start && info.ImeCell < 0 && info.LeadCell < 0 &&
+                Object.ReferenceEquals(drawn.Source, info.Text) && drawn.MathKey == info.MathTouchKey &&
+                drawn.ImeKey == info.ImeKey && drawn.LeadCell == info.LeadCell && drawn.ImeLead == info.ImeLead &&
+                drawn.FormattingMode == FormatterMode && drawn.Table == FindTable(info.TableStart);
+        }
+        RowLayout NewTableGrid(LineInfo info, TableLayout table) {
+            if (gridInput == null) gridInput = new LineInfo { Table = true, Cells = new List<Cell>() };
+            gridInput.Text = info.Text;
+            gridInput.TableIndent = info.TableIndent;
+            gridInput.MathTouchKey = info.MathTouchKey;
+            gridInput.ImeKey = info.ImeKey;
+            gridInput.ImeLead = info.ImeLead;
+            RowLayout next = new RowLayout(gridInput, table, this, false);
+            gridInput.Text = gridInput.MathTouchKey = gridInput.ImeKey = null;
+            return next;
+        }
+        bool ResizeTableGrid(LineInfo info, RowLayout drawn) {
+            if (!SameRowContent(info, drawn)) return false;
+            RowLayout next = NewTableGrid(info, drawn.Table);
+            if (next.Widths.Length != drawn.Widths.Length || next.Indent != drawn.Indent) return false;
+            bool sameGrid = true;
+            for (int i = 0; i < next.Widths.Length; i++) {
+                CellText text = drawn.Texts[i];
+                List<CellSlice> slices = drawn.Slices[i];
+                if (text != null && (text.HasImage || text.HasMath || text.ImeLength > 0 ||
+                    text.Default != CellDefaults[info.Header ? 1 : 0])) return false;
+                if (next.Widths[i] != drawn.Widths[i]) {
+                    if (text != null && (text.Pads != null || text.Breaks != null || slices.Count != 1 ||
+                        slices[0].Length != text.Text.Length || slices[0].Width > next.Widths[i] - next.Padding * 2 - 1)) return false;
+                    sameGrid = false;
+                }
+                if (next.Align[i] != drawn.Align[i]) sameGrid = false;
+                next.Texts[i] = text;
+                next.Slices[i] = slices;
+            }
+            if (sameGrid) {
+                drawn.ViewWidth = next.ViewWidth;
+                drawn.BaseWidth = next.BaseWidth;
+                return true;
+            }
+            next.PhysicalRows = drawn.PhysicalRows;
+            next.RefreshHasShades();
+            info.Row = next;
+            return false;
+        }
+        static bool SameTableDecorations(LineInfo a, LineInfo b) {
+            if (a.Styles.Count != b.Styles.Count || a.Replacements.Count != b.Replacements.Count) return false;
+            for (int i = 0; i < a.Styles.Count; i++) {
+                StyledPart x = a.Styles[i], y = b.Styles[i];
+                if (x.Start != y.Start || x.Length != y.Length || x.Style != y.Style ||
+                    x.Color != y.Color || x.Size != y.Size || x.SizeEm != y.SizeEm) return false;
+            }
+            for (int i = 0; i < a.Replacements.Count; i++) {
+                Replacement x = a.Replacements[i], y = b.Replacements[i];
+                if (x.Kind != ReplacementKind.Hidden || y.Kind != x.Kind || x.PadEm != 0 || y.PadEm != 0 ||
+                    x.Start != y.Start || x.Length != y.Length) return false;
+            }
+            return true;
+        }
+        bool ReuseAdjacentTableCells(LineInfo info, DocumentLine neighbor) {
+            LineInfo other;
+            if (neighbor == null || !lines.TryGetValue(neighbor, out other) || other.Header || other.Row == null ||
+                other.TableStart != info.TableStart || other.TableIndent != info.TableIndent || other.ImeCell >= 0 ||
+                other.LeadCell >= 0 || other.MathTouchKey != null || !SameRowContent(other, other.Row)) return false;
+            RowLayout prior = other.Row;
+            TableLayout table = prior.Table;
+            if (table.PendingRemeasure || table.Dirty || table.NeedsFull || info.Cells.Count != prior.Texts.Length ||
+                prior.BaseWidth != RowBaseWidth(prior.Indent) || prior.ViewWidth != View.ActualWidth ||
+                !SameTableDecorations(info, other)) return false;
+            bool shared = false;
+            for (int c = 0; c < prior.Texts.Length; c++) {
+                Cell cell = info.Cells[c];
+                CellText text = prior.Texts[c];
+                if (text == null || text.Default != CellDefaults[0] || text.ImeLength != 0 || text.HasImage || text.HasMath) return false;
+                if (text.Plain) {
+                    if (!PlainCell(info, cell)) return false;
+                } else {
+                    if (cell.Start != text.SourceStart || cell.End - cell.Start != text.SourceLength ||
+                        String.CompareOrdinal(info.Text, cell.Start, text.Source, cell.Start, text.SourceLength) != 0) return false;
+                    shared = true;
+                }
+            }
+            if (!shared) return false;
+            EnsureFormatter();
+            if (table.Version != prior.Version) return false;
+            RowLayout next = NewTableGrid(info, table);
+            if (next.Widths != prior.Widths) return false;
+            for (int c = 0; c < next.Texts.Length; c++) {
+                Cell cell = info.Cells[c];
+                CellText text = prior.Texts[c];
+                if (!text.Plain || cell.Start == text.SourceStart && cell.End - cell.Start == text.SourceLength &&
+                    String.CompareOrdinal(info.Text, cell.Start, text.Source, cell.Start, text.SourceLength) == 0) {
+                    next.Texts[c] = text;
+                    next.Slices[c] = prior.Slices[c];
+                } else {
+                    double width = Math.Max(1, next.Widths[c] - next.Padding * 2 - 1);
+                    next.Texts[c] = new CellText(info, cell, this, false, width);
+                    next.Slices[c] = FormatCell(info, cell, next.Texts[c], table, width, true, null);
+                }
+                next.PhysicalRows = Math.Max(next.PhysicalRows, next.Slices[c].Count);
+            }
+            next.RefreshHasShades();
+            info.Row = next;
+            return true;
+        }
 
         void AttachTableCaret() {
             if (tableCaretLayer != null) return;
@@ -52,6 +248,8 @@ internal static partial class MarkdownLivePreview {
         }
 
         void DetachTableCaret() {
+            ReleaseTableWidthScroll();
+            if (tableWidthPending) { View.SizeChanged -= TableViewportChanged; tableWidthPending = false; }
             Editor.TextArea.Caret.PositionChanged -= TableCaretCaretChanged;
             Editor.TextArea.Caret.Refreshed -= TableCaretRefreshed;
             Editor.TextArea.SelectionChanged -= TableCaretSelectionChanged;
@@ -94,6 +292,9 @@ internal static partial class MarkdownLivePreview {
 
         void TableCaretForegroundChanged(object sender, EventArgs e) { ScheduleTableCaretReassert(); }
         void TableCaretLayoutUpdated(object sender, EventArgs e) {
+            if (tableScrollHeld && (!Editor.IsVisible || !Editor.WordWrap || Editor.ActualHeight >= tableScrollFloor ||
+                Editor.ExtentHeight <= Editor.ViewportHeight))
+                ReleaseTableWidthScroll();
             if (TableCaretStockNeedsHide()) ScheduleTableCaretReassert();
         }
 
@@ -122,10 +323,12 @@ internal static partial class MarkdownLivePreview {
 
         void QueueTableCaretUpdate() {
             if (disposed || tableCaretWork != null) return;
-            tableCaretWork = Editor.Dispatcher.BeginInvoke(DispatcherPriority.Render, new Action(delegate {
-                tableCaretWork = null;
-                UpdateTableCaret();
-            }));
+            if (refreshTableCaret == null) refreshTableCaret = RefreshTableCaret;
+            tableCaretWork = Editor.Dispatcher.BeginInvoke(DispatcherPriority.Render, refreshTableCaret);
+        }
+        void RefreshTableCaret() {
+            tableCaretWork = null;
+            UpdateTableCaret();
         }
 
         void UpdateTableCaret() {
@@ -175,47 +378,85 @@ internal static partial class MarkdownLivePreview {
         DocumentLine imeRowLine;
 
         internal void NoteRowIme(DocumentLine line, LineInfo info, bool raw) {
+            ReadRowComposition(line, info, raw);
+            RowLayout previous = info.Row;
+            if (info.Delimiter || disposed || info.ImeCell >= 0 || info.LeadCell >= 0) return;
+            if (raw && (previous == null || !previous.Raw)) {
+                if (previous != null && SameRowContent(info, previous)) {
+                    if (formattedRows == null) formattedRows = new ConditionalWeakTable<LineInfo, RowLayout>();
+                    formattedRows.Remove(info);
+                    formattedRows.Add(info, previous);
+                }
+                var seed = lastRawTableRow == null ? null : lastRawTableRow.Target as RowLayout;
+                if (seed != null && seed.Table.Start == info.TableStart && seed.Version == seed.Table.Version &&
+                    seed.Table == FindTable(info.TableStart) && !Object.ReferenceEquals(info.Text, seed.Source) &&
+                    seed != previousRow && !Document.IsInUpdate && !Editor.ImeBusy) info.Row = seed;
+                return;
+            }
+            if (previous == null) {
+                if (!info.Header && info.Styles.Count != 0 && info.Cells != null && info.MathTouchKey == null &&
+                    !Document.IsInUpdate && !Editor.ImeBusy && !ReuseAdjacentTableCells(info, line.PreviousLine))
+                    ReuseAdjacentTableCells(info, line.NextLine);
+                return;
+            }
+            if (previous.Raw && !raw) {
+                if (previous.ImeKey == null && previous.LeadCell < 0) {
+                    if (lastRawTableRow == null) lastRawTableRow = new WeakReference(previous);
+                    else lastRawTableRow.Target = previous;
+                }
+                RowLayout saved;
+                if (formattedRows == null || !formattedRows.TryGetValue(info, out saved)) return;
+                formattedRows.Remove(info);
+                if (SameRowContent(info, saved)) info.Row = saved;
+            } else if (tableWidthPending && !raw && !Document.IsInUpdate && !Editor.ImeBusy &&
+                (previous.BaseWidth != RowBaseWidth(previous.Indent) || previous.ViewWidth != View.ActualWidth)) {
+                EnsureFormatter();
+                ResizeTableGrid(info, previous);
+            }
+        }
+        void ReadRowComposition(DocumentLine line, LineInfo info, bool raw) {
             info.ImeText = null; info.ImeKey = null; info.ImeAttrs = null; info.ImeCell = -1; info.ImeLead = 0; info.LeadCell = -1;
             if (info.Delimiter || info.Cells == null || info.Cells.Count == 0) return;
             if (disposed || Editor.Document != Document) return;
-            int caret = Editor.CaretOffset;
-            if (caret < line.Offset || caret > line.EndOffset) return;
+            if (line.LineNumber != Editor.TextArea.Caret.Line) return;
             string text = Editor.ImeCompositionText;
+            if (String.IsNullOrEmpty(text) && (raw || Editor.SelectionLength != 0)) return;
+            int relative = Editor.CaretOffset - line.Offset;
+            if (relative < 0 || relative > line.Length) return;
             int at;
-            int cell = ImeCellOf(info, caret - line.Offset, out at);
+            int cell = ImeCellOf(info, relative, out at);
             if (cell < 0) return;
             if (String.IsNullOrEmpty(text)) {
-                if (raw) return;
-                int spaces = Editor.SelectionLength == 0 ? ImeLeadOf(info.Text, at, caret - line.Offset) : 0;
+                int spaces = ImeLeadOf(info.Text, at, relative);
                 if (spaces > 0) { info.LeadCell = cell; info.ImeAt = at; info.ImeLead = spaces; }
                 return;
             }
             info.ImeText = text; info.ImeAttrs = Editor.ImeCompositionAttrs; info.ImeCell = cell; info.ImeAt = at;
-            info.ImeLead = ImeLeadOf(info.Text, at, caret - line.Offset);
+            info.ImeLead = ImeLeadOf(info.Text, at, relative);
             info.ImeKey = ImeKeyOf(info);
             imeRowLine = line;
         }
 
         static int ImeCellOf(LineInfo info, int relative, out int at) {
+            return TableCellContaining(info, info.Cells == null ? 0 : info.Cells.Count, relative, out at);
+        }
+        static int TableCellContaining(LineInfo info, int count, int relative, out int at) {
             List<Cell> cells = info.Cells;
             at = relative;
-            if (cells == null || cells.Count == 0) return -1;
+            if (count == 0) return -1;
             if (relative < cells[0].Start) { at = cells[0].Start; return 0; }
-            for (int c = 0; c < cells.Count; c++) {
-                if (relative < cells[c].Start) break;
+            for (int c = 0; c < count; c++) {
+                if (relative < cells[c].Start) {
+                    int pipe = cells[c - 1].End;
+                    while (pipe < cells[c].Start && pipe < info.Text.Length && info.Text[pipe] != '|') pipe++;
+                    if (relative <= pipe) { at = cells[c - 1].End; return c - 1; }
+                    at = cells[c].Start; return c;
+                }
                 if (relative > cells[c].End) continue;
                 return c;
             }
-            for (int c = 0; c + 1 < cells.Count; c++) {
-                if (relative >= cells[c + 1].Start) continue;
-                string text = info.Text;
-                int pipe = cells[c].End;
-                while (pipe < cells[c + 1].Start && pipe < text.Length && text[pipe] != '|') pipe++;
-                if (relative <= pipe) { at = cells[c].End; return c; }
-                at = cells[c + 1].Start; return c + 1;
-            }
-            at = cells[cells.Count - 1].End;
-            return cells.Count - 1;
+            at = cells[count - 1].End;
+            return count - 1;
         }
 
         internal static int ImeLeadOf(string text, int at, int relative) {
@@ -312,11 +553,11 @@ internal static partial class MarkdownLivePreview {
             if (!synchronous && info.Row == null) return Rect.Empty;
             VisualLine visual = View.GetOrConstructVisualLine(line);
             if (visual == null || visual.IsDisposed) return Rect.Empty;
-            info = Info(line);
+            TableRowElement element = LiveTableSelectionLayer.RenderedRow(visual);
+            if (element == null) return Rect.Empty;
+            if (!Object.ReferenceEquals(element.Info, info)) info = Info(line);
             if (info.Row == null) return Rect.Empty;
-            TableRowElement element = null;
-            foreach (VisualLineElement candidate in visual.Elements) { element = candidate as TableRowElement; if (element != null) break; }
-            if (element == null || !TableRowElement.RowAligned(visual, info.Row)) return Rect.Empty;
+            if (!TableRowElement.RowAligned(visual, info.Row)) return Rect.Empty;
             int relative = offset - line.Offset;
             int cell, textIndex;
             if (!TableCellForOffset(info, element, relative, out cell, out textIndex)) return Rect.Empty;
@@ -336,22 +577,24 @@ internal static partial class MarkdownLivePreview {
                 }
                 atWrapEnd = false;
             }
-            double x, rowTop, rowBottom;
-            if (!CellGeometry(line, cell, textIndex, atWrapEnd, out x, out rowTop, out rowBottom)) return Rect.Empty;
+            if (info.Row.Texts[cell] == null) return Rect.Empty;
+            int slice = TableCaretSlice(info.Row, cell, textIndex, atWrapEnd);
+            if (slice < 0) return Rect.Empty;
+            int column = element.SliceStartColumn(cell, slice);
+            if (column < 0) return Rect.Empty;
+            CellSlice part = info.Row.Slices[cell][slice];
+            int within = Math.Max(0, Math.Min(part.Length, textIndex - part.Start));
+            TextLine ownLine = visual.GetTextLine(column);
+            double x = visual.GetTextLineVisualXPosition(ownLine, column + within) - View.HorizontalOffset;
             Rect box = TableCellBox(visual, cell);
             if (box.IsEmpty || box.Width <= 0) return Rect.Empty;
-            double top = rowTop, bottom = rowBottom;
-            int slice = TableCaretSlice(info.Row, cell, textIndex, atWrapEnd);
-            if (slice >= 0) {
-                int column = element.SliceStartColumn(cell, slice);
-                if (column >= 0) {
-                    TextLine own = visual.GetTextLine(column);
-                    top = visual.GetTextLineVisualYPosition(own, VisualYPosition.TextTop) - View.VerticalOffset;
-                    bottom = visual.GetTextLineVisualYPosition(own, VisualYPosition.TextBottom) - View.VerticalOffset;
-                }
+            double top = visual.GetTextLineVisualYPosition(ownLine, VisualYPosition.TextTop) - View.VerticalOffset;
+            double bottom = visual.GetTextLineVisualYPosition(ownLine, VisualYPosition.TextBottom) - View.VerticalOffset;
+            if (bottom - top < 1) {
+                top = visual.GetTextLineVisualYPosition(ownLine, VisualYPosition.LineTop) - View.VerticalOffset;
+                bottom = visual.GetTextLineVisualYPosition(ownLine, VisualYPosition.LineBottom) - View.VerticalOffset;
             }
             double height = bottom - top;
-            if (height < 1) { top = rowTop; bottom = rowBottom; height = bottom - top; }
             if (height < 1) height = 1;
             double width = SystemParameters.CaretWidth;
             if (width < 1) width = 1;
@@ -380,30 +623,12 @@ internal static partial class MarkdownLivePreview {
         }
 
         bool TableCellForOffset(LineInfo info, TableRowElement element, int relative, out int cell, out int textIndex) {
-            cell = -1; textIndex = -1;
-            List<Cell> cells = info.Cells;
-            if (cells == null || cells.Count == 0) return false;
-            int count = info.Row != null && info.Row.Texts != null ? Math.Min(cells.Count, info.Row.Texts.Length) : 0;
-            if (count == 0) return false;
-            if (relative < cells[0].Start) { cell = 0; textIndex = 0; return true; }
-            for (int c = 0; c < count; c++) {
-                if (relative < cells[c].Start) break;
-                if (relative > cells[c].End) continue;
-                int at = element.TextIndexOf(c, relative);
-                if (at < 0) at = relative <= cells[c].Start ? 0 : TableCaretTextLength(info, c);
-                cell = c; textIndex = Math.Max(0, at); return true;
-            }
-            for (int c = 0; c + 1 < count; c++) {
-                if (relative >= cells[c + 1].Start) continue;
-                string text = info.Text;
-                int pipe = cells[c].End;
-                while (pipe < cells[c + 1].Start && pipe < text.Length && text[pipe] != '|') pipe++;
-                if (relative <= pipe) { cell = c; textIndex = TableCaretTextLength(info, c); }
-                else { cell = c + 1; textIndex = 0; }
-                return true;
-            }
-            cell = count - 1;
-            textIndex = TableCaretTextLength(info, cell);
+            int count = info.Cells != null && info.Row != null && info.Row.Texts != null ? Math.Min(info.Cells.Count, info.Row.Texts.Length) : 0;
+            int at;
+            cell = TableCellContaining(info, count, relative, out at);
+            if (cell < 0) { textIndex = -1; return false; }
+            textIndex = at == relative ? element.TextIndexOf(cell, relative) : -1;
+            if (textIndex < 0) textIndex = relative <= info.Cells[cell].Start ? 0 : TableCaretTextLength(info, cell);
             return true;
         }
 
@@ -486,15 +711,17 @@ internal static partial class MarkdownLivePreview {
             void BlinkTick(object sender, EventArgs e) { blink = !blink; InvalidateVisual(); }
             internal bool BlinkRunning { get { return blinkTimer.IsEnabled; } }
             internal void SetCaret(Rect rect) {
+                if (!drawing && rect.IsEmpty) return;
                 drawing = !rect.IsEmpty;
                 blink = true;
+                if (!session.TableCaretFocused) { if (blinkTimer.IsEnabled) blinkTimer.Stop(); return; }
                 if (!drawing) blinkTimer.Stop();
                 else StartBlink();
                 InvalidateVisual();
             }
             internal void ShiftCaret() {
                 if (!drawing) drawing = !session.DrawnTableCaret.IsEmpty;
-                InvalidateVisual();
+                if (session.TableCaretFocused) InvalidateVisual();
             }
             void StartBlink() {
                 blinkTimer.Stop();

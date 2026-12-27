@@ -66,6 +66,18 @@ internal sealed class ViewPreferences {
         if(tag=="zh-tw"||tag=="zh-hk"||tag=="zh-mo"||tag.StartsWith("zh-hant"))return "zh-TW";if(tag.StartsWith("zh"))return "zh-CN";
         return "en";
     }
+#if PROBES
+    internal static bool? ProbeInstalledOverride;
+#endif
+    internal static bool IsInstalledBuild(){
+#if PROBES
+        if(ProbeInstalledOverride.HasValue)return ProbeInstalledOverride.Value;
+#endif
+        try{string ini=System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"install-info.ini");if(!File.Exists(ini))return false;
+            foreach(string raw in File.ReadAllLines(ini)){string line=raw.Trim();if(line.StartsWith("AppId=",StringComparison.OrdinalIgnoreCase)&&line.Substring(6).Trim().Length>0)return true;}
+        }catch(IOException){}catch(UnauthorizedAccessException){}
+        return false;
+    }
     internal static string InstallerLanguage(){
         try {string ini=System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"install-info.ini");if(!File.Exists(ini))return null;
             foreach(string raw in File.ReadAllLines(ini)){string line=raw.Trim();if(!line.StartsWith("Language=",StringComparison.OrdinalIgnoreCase))continue;string value=line.Substring(9).Trim();
@@ -88,6 +100,7 @@ internal sealed class ViewPreferences {
     static bool RootedRecentPath(string value){try{return System.IO.Path.IsPathRooted(value);}catch(ArgumentException){return false;}}
     internal static ViewPreferences Load(string path,out bool unreadable){bool ioFailure;return Load(path,out unreadable,out ioFailure);}
     internal static ViewPreferences Load(string path,out bool unreadable,out bool ioFailure){
+        MainWindow.FlushZoomBeforeRead(path);
         unreadable=false;ioFailure=false;
         var result=new ViewPreferences();result.HideMarkers=true;result.AlwaysEditing=true;
         if(!File.Exists(path)){result.ApplyDefaultFirstRunLanguage();return result;}
@@ -233,8 +246,11 @@ public partial class MainWindow {
         var mutex=preferencesFileMutex;if(!held||mutex==null)return;
         try{mutex.ReleaseMutex();}catch(ApplicationException){}
     }
+    bool preferencesLoadFailed;
     void LoadPreferences(){
         if(SkipSelfTestPreferences())return;
+        FlushZoomBeforeRead(PreferencesPath);
+        recentFiles.Clear();
         bool unreadable=false;ViewPreferences value=null;bool held=LockPreferencesFile();
         try{
             // A concurrent settings-file replacement can make reads fail transiently.
@@ -243,6 +259,7 @@ public partial class MainWindow {
                 bool ioFailure;value=ViewPreferences.Load(PreferencesPath,out unreadable,out ioFailure);
                 if(ioFailure){value=null;if(attempt<2)System.Threading.Thread.Sleep(10);}
             }
+            preferencesLoadFailed=value==null||unreadable;
             if(value==null){value=new ViewPreferences();value.HideMarkers=true;value.AlwaysEditing=true;value.ApplyDefaultFirstRunLanguage();}
             if(unreadable){
                 if(!held)preferencesUnreadable=true;
@@ -250,7 +267,8 @@ public partial class MainWindow {
                 catch(IOException){preferencesUnreadable=true;}catch(UnauthorizedAccessException){preferencesUnreadable=true;}
             }
         }finally{UnlockPreferencesFile(held);}
-        recentFiles.AddRange(value.Recent);recentOff=value.RecentOff;language=value.Language;rememberedWindow=value.WindowPlacement;newDocumentsText=value.NewDocumentsText;alwaysEditing=value.AlwaysEditing;hideMarkers=value.HideMarkers;LoadShortcutProfile(value);lastHeadingLevel=value.HeadingLevel;numberedList=value.NumberedList;openInTabs=value.OpenInTabs;family=value.Family;fontSize=value.Size;customColor=value.Color;dark=value.Dark;linePercent=value.LinePercent;customLinePercent=value.CustomLinePercent;wordWrap=value.WordWrap;gpuAcceleration=value.GpuAcceleration;continueSession=value.ContinueSession;rememberFilePosition=value.RememberFilePosition;replacePreview=value.ReplacePreview;compareMineLeft=value.CompareMineLeft;focusMode=value.FocusMode;focusLastLevel=value.FocusLastLevel;typewriterMode=value.TypewriterMode;readingWidth=value.ReadingWidth;immersionBarPinned=value.ImmersionBarPinned;headingMarkStyle=value.HeadingMarkStyle;headingMarkLast=value.HeadingMarkLast;autoUpdateChoice=value.AutoUpdateChoice;updateCheckedDate=value.UpdateCheckedDate;skippedUpdateVersion=value.SkippedUpdateVersion;savedPreferences=value.Copy();lastPreferences=null;Loaded+=delegate{if(wrapToggle!=null){wrapToggle.IsChecked=wordWrap;}if(focusMode!=0||typewriterMode)SyncFocusModes();};
+        if(!preferencesLoadFailed)LoadShortcutProfile(value);
+        recentFiles.AddRange(value.Recent);recentOff=value.RecentOff;language=value.Language;rememberedWindow=value.WindowPlacement;newDocumentsText=value.NewDocumentsText;alwaysEditing=value.AlwaysEditing;hideMarkers=value.HideMarkers;lastHeadingLevel=value.HeadingLevel;numberedList=value.NumberedList;openInTabs=value.OpenInTabs;family=value.Family;fontSize=value.Size;customColor=value.Color;dark=value.Dark;linePercent=value.LinePercent;customLinePercent=value.CustomLinePercent;wordWrap=value.WordWrap;gpuAcceleration=value.GpuAcceleration;continueSession=value.ContinueSession;rememberFilePosition=value.RememberFilePosition;replacePreview=value.ReplacePreview;compareMineLeft=value.CompareMineLeft;focusMode=value.FocusMode;focusLastLevel=value.FocusLastLevel;typewriterMode=value.TypewriterMode;readingWidth=value.ReadingWidth;immersionBarPinned=value.ImmersionBarPinned;headingMarkStyle=value.HeadingMarkStyle;headingMarkLast=value.HeadingMarkLast;autoUpdateChoice=value.AutoUpdateChoice;updateCheckedDate=value.UpdateCheckedDate;skippedUpdateVersion=value.SkippedUpdateVersion;savedPreferences=value.Copy();lastPreferences=null;Loaded+=delegate{if(wrapToggle!=null){wrapToggle.IsChecked=wordWrap;}if(focusMode!=0||typewriterMode)SyncFocusModes();};
     }
     ViewPreferences WindowPreferences(){return new ViewPreferences {WindowPlacement=rememberedWindow,NewDocumentsText=newDocumentsText,AlwaysEditing=alwaysEditing,HideMarkers=hideMarkers,ContinueSession=continueSession,RememberFilePosition=rememberFilePosition,ReplacePreview=replacePreview,CompareMineLeft=compareMineLeft,FocusMode=focusMode,FocusLastLevel=focusLastLevel,TypewriterMode=typewriterMode,ReadingWidth=readingWidth,ImmersionBarPinned=immersionBarPinned,HeadingMarkStyle=headingMarkStyle,HeadingMarkLast=headingMarkLast,AutoUpdateChoice=autoUpdateChoice,UpdateCheckedDate=updateCheckedDate,SkippedUpdateVersion=skippedUpdateVersion,Shortcuts=ShortcutStore.Current,HeadingLevel=lastHeadingLevel,NumberedList=numberedList,Recent=new List<string>(recentFiles),RecentOff=recentOff,Language=language,OpenInTabs=openInTabs,Family=family,Size=fontSize,Color=customColor,Dark=dark,LinePercent=linePercent,CustomLinePercent=customLinePercent,WordWrap=wordWrap,GpuAcceleration=gpuAcceleration};}
     bool PreferencesDirty(){if(savedPreferences==null)return true;ViewPreferences mine=WindowPreferences();mine.WindowPlacement=savedPreferences.WindowPlacement;return mine.Serialize()!=savedPreferences.Serialize();}
@@ -278,9 +296,49 @@ public partial class MainWindow {
         SyncOtherWindowBaselines(delegate(ViewPreferences value){value.Shortcuts=profile;value.ShortcutsMigrated=false;});
         ShortcutStore.Apply(profile);
     }
+    [ThreadStatic] static MainWindow pendingZoomOwner;
+    System.Windows.Threading.DispatcherTimer zoomSaveTimer;
+    System.Windows.Application zoomSaveApplication;
+    string zoomSavePath;
+    void QueueZoomPreferences(){
+        if(SkipSelfTestPreferences()||preferencesUnreadable)return;
+        if(pendingZoomOwner!=null&&pendingZoomOwner!=this)pendingZoomOwner.FlushZoomPreferences();
+        if(savedPreferences.Size==fontSize){CancelZoomPreferences();return;}
+        if(fileOpenClosed||Dispatcher.HasShutdownStarted){SavePreferences();return;}
+        if(zoomSaveTimer==null){
+            zoomSaveTimer=new System.Windows.Threading.DispatcherTimer(System.Windows.Threading.DispatcherPriority.Background,Dispatcher){Interval=EditorIdleDelay};
+            zoomSaveTimer.Tick+=ZoomSaveDue;
+            Closed+=ZoomSaveDue;
+        }
+        if(pendingZoomOwner!=this){
+            pendingZoomOwner=this;zoomSavePath=PreferencesPath;
+            Dispatcher.ShutdownStarted+=ZoomSaveDue;
+            zoomSaveApplication=System.Windows.Application.Current;
+            if(zoomSaveApplication!=null)zoomSaveApplication.SessionEnding+=ZoomSaveDue;
+        }
+        zoomSaveTimer.Stop();zoomSaveTimer.Start();
+    }
+    void CancelZoomPreferences(){
+        if(pendingZoomOwner!=this)return;
+        pendingZoomOwner=null;zoomSaveTimer.Stop();zoomSavePath=null;
+        Dispatcher.ShutdownStarted-=ZoomSaveDue;
+        if(zoomSaveApplication!=null){zoomSaveApplication.SessionEnding-=ZoomSaveDue;zoomSaveApplication=null;}
+    }
+    void ZoomSaveDue(object sender,EventArgs args){FlushZoomPreferences();}
+    void FlushZoomPreferences(){
+        if(pendingZoomOwner!=this)return;
+        if(String.Equals(zoomSavePath,PreferencesPath,StringComparison.OrdinalIgnoreCase))SavePreferences();
+        else CancelZoomPreferences();
+    }
+    internal static void FlushZoomBeforeRead(string path){
+        var owner=pendingZoomOwner;
+        if(owner!=null&&String.Equals(owner.zoomSavePath,path,StringComparison.OrdinalIgnoreCase))owner.FlushZoomPreferences();
+    }
     void SavePreferences(){
+        CancelZoomPreferences();
         if((SkipSelfTestPreferences())||preferencesUnreadable)return;
-        bool held=LockPreferencesFile();string broadcastLanguage=null;ShortcutProfile persistedShortcuts=null;ViewPreferences persistedRecent=null;
+        FlushZoomBeforeRead(PreferencesPath);
+        bool held=LockPreferencesFile();string broadcastLanguage=null,writtenXml=null;ShortcutProfile persistedShortcuts=null;ViewPreferences persistedRecent=null;
         if(!held)return;
         try{
             ViewPreferences mine=WindowPreferences(),disk=ReadPreferencesFromDisk();if(disk==null&&File.Exists(PreferencesPath))return;
@@ -296,11 +354,12 @@ public partial class MainWindow {
                 if(!merged.Shortcuts.ContentEquals(mine.Shortcuts))persistedShortcuts=merged.Shortcuts;
             }else{
                 string previousLanguage=savedPreferences==null?null:savedPreferences.Language;
-                try{ViewPreferences.Save(PreferencesPath,xml);lastPreferences=xml;savedPreferences=mine.Copy();savedPreferences.Shortcuts=merged.Shortcuts;persistedRecent=merged;if(migrate||shortcutSavePending||!merged.Shortcuts.ContentEquals(diskShortcuts)||!merged.Shortcuts.ContentEquals(mine.Shortcuts))persistedShortcuts=merged.Shortcuts;if(previousLanguage!=null&&!String.Equals(mine.Language,previousLanguage,StringComparison.Ordinal))broadcastLanguage=mine.Language;}catch(IOException){}catch(UnauthorizedAccessException){}
+                try{ViewPreferences.Save(PreferencesPath,xml);writtenXml=xml;savedPreferences=mine.Copy();savedPreferences.Shortcuts=merged.Shortcuts;persistedRecent=merged;if(migrate||shortcutSavePending||!merged.Shortcuts.ContentEquals(diskShortcuts)||!merged.Shortcuts.ContentEquals(mine.Shortcuts))persistedShortcuts=merged.Shortcuts;if(previousLanguage!=null&&!String.Equals(mine.Language,previousLanguage,StringComparison.Ordinal))broadcastLanguage=mine.Language;}catch(IOException){}catch(UnauthorizedAccessException){}
             }
         }finally{UnlockPreferencesFile(held);}
         if(persistedRecent!=null){
             AdoptRecent(persistedRecent,false);
+            lastPreferences=writtenXml;
             SyncOtherWindowPreferences(delegate(MainWindow other){other.AdoptRecent(persistedRecent,true);});
         }
         if(persistedShortcuts!=null)AdoptSavedShortcuts(persistedShortcuts);
@@ -329,6 +388,8 @@ public partial class MainWindow {
     }
     void SaveWindowPlacement(){
         if((SkipSelfTestPreferences())||preferencesUnreadable)return;
+        if(pendingZoomOwner==this){SavePreferences();return;}
+        FlushZoomBeforeRead(PreferencesPath);
         if(shortcutSavePending||savedPreferences!=null&&savedPreferences.ShortcutsMigrated||PreferencesDirty()){SavePreferences();return;}
         bool defaultsOnly=false;bool held=LockPreferencesFile();
         if(!held)return;

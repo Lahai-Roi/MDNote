@@ -181,6 +181,7 @@ internal static class ImeProbeRunner {
         VerifyClauseCommitUndo(window,editor,check,message,composition,hwnd);
         VerifyFormattedSelectionComposition(window,editor,check,message,composition,hwnd);
         VerifyJapaneseSelection(window,editor,check,message,composition,hwnd);
+        VerifyChineseSelection(window,editor,check,message,composition,hwnd);
         VerifyRectangleComposition(window,editor,check,message,composition,hwnd);
         VerifyMultilineFormattedCommit(window,editor,check,message,composition,hwnd);
         editor.ResetCompositionSimulation();
@@ -241,6 +242,83 @@ internal static class ImeProbeRunner {
                 }
             }
         }finally{
+            editor.ResetCompositionSimulation();
+            SetHideMarkers(window,oldHide);
+        }
+    }
+    static void VerifyChineseSelection(MainWindow window,SourceEditor editor,Action<string,int,string> check,MethodInfo message,MethodInfo composition,IntPtr hwnd){
+        var process=typeof(SourceEditor).GetMethod("ProcessImeMessage",Members);
+        var layout=typeof(SourceEditor).GetMethod("NonKoreanCjkLayout",Members);
+        var oldKorean=SourceEditor.KoreanLayoutOverride;
+        bool oldHide=ReadStatic<bool>("hideMarkers");
+        const string original="start hello end";
+        const int WM_INPUTLANGCHANGE=0x0051;
+        try{
+            foreach(bool live in new[]{false,true}){
+                Invoke(window,"SetLiveMode",live);
+                foreach(string variant in new[]{"Esc","empty","no preedit","Bopomofo","layout cancel","layout pending","punctuation without START"}){
+                    string name="Chinese selection "+(live?"live ":"basic ")+variant;
+                    editor.ResetCompositionSimulation();window.SetText(original);window.SetMode(true);Pump();
+                    if(!FocusSource(window,editor)){check(name,0,"keyboard focus unavailable");continue;}
+                    var history=ReadProperty<DocumentHistory>(window,"History");
+                    editor.Select(6,5);
+                    var version=editor.Document.Version;
+                    int caret=editor.CaretOffset;
+                    bool punctuation=variant=="punctuation without START";
+                    bool continuing=variant=="Bopomofo";
+                    bool pendingSwitch=variant=="layout pending";
+                    bool cancel=variant=="Esc"||variant=="empty"||variant=="layout cancel";
+                    bool retained=true;
+                    if(!punctuation){
+                        bool defer=(bool)layout.Invoke(null,new object[]{new IntPtr(continuing?0x0404:0x0804)});
+                        process.Invoke(editor,new object[]{hwnd,WM_IME_STARTCOMPOSITION,IntPtr.Zero,IntPtr.Zero,false,defer});
+                        if(variant!="no preedit")composition.Invoke(editor,new object[]{(long)GCS_COMPSTR,null,5});
+                        if(variant=="Esc")message.Invoke(editor,new object[]{hwnd,WM_IME_COMPOSITION,IntPtr.Zero,IntPtr.Zero,false});
+                        if(variant=="empty")composition.Invoke(editor,new object[]{(long)GCS_COMPSTR,null,0});
+                        if(variant=="layout cancel")message.Invoke(editor,new object[]{hwnd,WM_INPUTLANGCHANGE,IntPtr.Zero,new IntPtr(0x0409),false});
+                        retained=defer&&editor.ImeComposing&&editor.Document.Version==version&&!history.CanUndo&&
+                            editor.SelectionStart==6&&editor.SelectionLength==5&&editor.CaretOffset==caret;
+                    }
+                    if(continuing){
+                        composition.Invoke(editor,new object[]{(long)(GCS_RESULTSTR|GCS_COMPSTR),"中",3});
+                        editor.TextArea.PerformTextInput("中");
+                        check(name+" first clause",editor.ImeComposing&&IntlPending(editor)==0&&editor.Document.Text=="start 中 end"&&
+                            editor.SelectionLength==0&&editor.CaretOffset==7?1:-1,editor.Document.Text+", "+editor.CompositionState());
+                        composition.Invoke(editor,new object[]{(long)GCS_RESULTSTR,"文",0});
+                        editor.TextArea.PerformTextInput("文");
+                    }else if(!cancel){
+                        string result=punctuation?"，":"中文";
+                        composition.Invoke(editor,new object[]{(long)GCS_RESULTSTR,result,0});
+                        if(!punctuation){
+                            editor.TextArea.PerformTextInput("中");
+                            if(pendingSwitch){
+                                SourceEditor.KoreanLayoutOverride=delegate{return true;};
+                                message.Invoke(editor,new object[]{hwnd,WM_INPUTLANGCHANGE,IntPtr.Zero,new IntPtr(0x0412),false});
+                                message.Invoke(editor,new object[]{hwnd,WM_IME_ENDCOMPOSITION,IntPtr.Zero,IntPtr.Zero,false});
+                            }
+                            retained=retained&&IntlPending(editor)==1&&editor.Document.Version==version&&!history.CanUndo;
+                        }
+                        editor.TextArea.PerformTextInput(punctuation?"，":"文");
+                    }
+                    if(!punctuation&&!pendingSwitch)message.Invoke(editor,new object[]{hwnd,WM_IME_ENDCOMPOSITION,IntPtr.Zero,IntPtr.Zero,false});
+                    SourceEditor.KoreanLayoutOverride=oldKorean;
+                    Pump();
+                    bool idle=SourceIdle(window,editor)&&IntlPending(editor)==0;
+                    if(cancel){
+                        check(name,retained&&idle&&editor.Document.Version==version&&editor.Document.Text==original&&
+                            editor.SelectionStart==6&&editor.SelectionLength==5&&editor.CaretOffset==caret&&!history.CanUndo&&!history.CanRedo?1:-1,
+                            "retained="+retained+" selection="+editor.SelectionStart+"+"+editor.SelectionLength+" undo="+history.CanUndo);
+                    }else{
+                        string text=editor.Document.Text;
+                        bool replaced=text==(punctuation?"start ， end":"start 中文 end")&&editor.SelectionLength==0&&editor.CaretOffset==(punctuation?7:8);
+                        if(!continuing)Invoke(window,"RestoreEditorHistory",false);
+                        check(name,retained&&idle&&replaced&&(continuing||editor.Document.Text==original&&!history.CanUndo&&history.CanRedo)?1:-1,
+                            "retained="+retained+" idle="+idle+" committed=["+text+"]");
+                    }
+                }
+            }
+        }finally{
+            SourceEditor.KoreanLayoutOverride=oldKorean;
             editor.ResetCompositionSimulation();
             SetHideMarkers(window,oldHide);
         }

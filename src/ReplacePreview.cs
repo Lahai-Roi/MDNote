@@ -38,11 +38,11 @@ public partial class MainWindow {
         replacePreview=value;
         if(replacePreviewBox!=null)replacePreviewBox.IsChecked=value;
     }
-    void PreviewReplaceAll(SearchMap map,List<int> matches,int queryLength,string replaceWith,string[] values){
+    void PreviewReplaceAll(SearchMap map,List<int> matches,int queryLength,string replaceWith,string[] values,int intent){
         var editor=source;var document=editor.Document;var version=document.Version;
         Func<bool> current=delegate{
             SearchMap now;List<int> nowMatches;
-            return Object.ReferenceEquals(source,editor)&&Object.ReferenceEquals(editor.Document,document)&&Object.ReferenceEquals(document.Version,version)&&
+            return intent==tabSelectionIntent&&Object.ReferenceEquals(source,editor)&&Object.ReferenceEquals(editor.Document,document)&&Object.ReferenceEquals(document.Version,version)&&
                 !searchBusy&&ReplacementText()==replaceWith&&TryGetReplaceResult(false,out now,out nowMatches)&&
                 Object.ReferenceEquals(now,map)&&Object.ReferenceEquals(nowMatches,matches);
         };
@@ -57,10 +57,12 @@ public partial class MainWindow {
                 return;
             }
             SearchHighlight.PrepareMatches(map,matches,queryLength,document.TextLength);
-            var window=new ReplacePreviewWindow(this,new ReplacePreviewSource(map,matches,queryLength,replaceWith,values,document),T,family,dark);
+            var window=new ReplacePreviewWindow(this,new ReplacePreviewSource(map,matches,queryLength,replaceWith,values,document),T,family,dark,map.Protected==null);
             if(!RunModalDialog(delegate{return ShowReplacePreview(window);}))return;
             if(!current()){ShowStatusNotice(T("그사이 문서나 검색 결과가 바뀌어 바꾸지 않았습니다."));return;}
-            ReplaceSelectedMatches(map,matches,queryLength,replaceWith,values,window.Selected);
+            int count;
+            var selected=window.SelectionForApply(out count);
+            ReplaceSelectedMatches(map,matches,queryLength,replaceWith,values,count,selected);
         };
         Dispatcher.BeginInvoke(DispatcherPriority.Input,open);
     }
@@ -70,15 +72,14 @@ public partial class MainWindow {
 #endif
         return window.ShowDialog()==true;
     }
-    void ReplaceSelectedMatches(SearchMap map,List<int> matches,int queryLength,string replaceWith,string[] values,System.Collections.BitArray selected){
-        int count=0;
-        for(int i=0;i<matches.Count;i++)if(selected[i])count++;
+    void ReplaceSelectedMatches(SearchMap map,List<int> matches,int queryLength,string replaceWith,string[] values,int count,System.Collections.BitArray selected){
         if(count==0)return;
         if(count==matches.Count){ApplyReplaceAll(map,matches,queryLength,replaceWith,values);return;}
+        if(TryApplyPackedWords(map,matches,queryLength,replaceWith,values,count,selected))return;
         var chosen=new List<int>(count);
         var lengths=map.Lengths==null?null:new List<int>(count);
         var chosenValues=values==null?null:new string[count];
-        for(int i=0;i<matches.Count;i++){
+        for(int i=0;chosen.Count<count;i++){
             if(!selected[i])continue;
             if(chosenValues!=null)chosenValues[chosen.Count]=values[i];
             chosen.Add(matches[i]);
@@ -86,7 +87,7 @@ public partial class MainWindow {
         }
         var subset=map.ForSubset(lengths);
         SearchHighlight.PrepareMatches(subset,chosen,queryLength,source.Document.TextLength);
-        ApplyReplaceAll(subset,chosen,queryLength,replaceWith,chosenValues);
+        ApplyPlannedReplaceAll(subset,chosen,queryLength,replaceWith,chosenValues);
     }
     sealed class ReplacePreviewSource : IReplacePreviewSource {
         const int ContextCharacters=160,ValueCharacters=400;
@@ -102,9 +103,9 @@ public partial class MainWindow {
             view=map.Snapshot??new StringTextSource(map.Text);
         }
         public int Count {get{return matches.Count;}}
-        public bool IsBlocked(int index){int at,length;bool blocked;SourceRange(index,out at,out length,out blocked);return blocked;}
+        public bool IsBlocked(int index){return map.HighlightRanges.IsProtected(index);}
         public ReplacePreviewRow Row(int index){
-            int at,length;bool blocked;SourceRange(index,out at,out length,out blocked);
+            int at=map.HighlightRanges.SourceStart(index);
             int start=matches[index]-map.LiteralBase,end=start+LenAt(map,index,queryLength);
             int first=start,last=end;
             while(first>0&&start-first<ContextCharacters&&!LineBreakAt(first-1))first--;
@@ -119,9 +120,6 @@ public partial class MainWindow {
                 After=Shorten(values==null?replaceWith:values[index]),
                 Tail=view.GetText(end,Math.Max(0,last-end))+(cutRight?"…":"")
             };
-        }
-        void SourceRange(int index,out int at,out int length,out bool blocked){
-            MapMatchSourceRange(map,matches[index],LenAt(map,index,queryLength),document.TextLength,out at,out length,out blocked,index);
         }
         bool LineBreakAt(int offset){char c=view.GetCharAt(offset);return c=='\n'||c=='\r';}
         static string Shorten(string text){

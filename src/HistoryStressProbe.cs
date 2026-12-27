@@ -399,7 +399,8 @@ internal static class HistoryStressProbe {
     static void CloseWindow(MainWindow window){
         if(window==null)return;
         try{
-            SetField(window,"documentOperationBusy",false);SetField(window,"imeComposing",false);
+            SetField(window,"documentOperationBusy",false);
+            var editor=Source(window);if(editor!=null)editor.ResetCompositionSimulation();
             Invoke(window,"FlushDocumentChanges");
             string value=Text(window);SetField(window,"saved",value);SetField(window,"savedTextMode",Plain(window));SetField(window,"recoveredDocument",false);
             IList documents=(IList)FieldValue(window,"documents");

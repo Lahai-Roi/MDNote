@@ -62,18 +62,24 @@ namespace MDNote {public partial class MainWindow {
             id=="edit.sortLinesAscending"||id=="edit.sortLinesDescending"||id=="edit.removeDuplicateLines";
         if(lineCommand&&!EditorOwnsKeyboard()&&focused!=null)return false;
         bool tableLevel=id=="table.indent"||id=="table.outdent";
-        bool composing=CompositionOwnsStore();
-        if(tableLevel&&(!LiveFormat||!composing&&!TableLevelShortcutAtCaret()))return false;
+        bool defer=MustQueueEditorAction();
+        if(tableLevel&&(!LiveFormat||!defer&&!TableLevelShortcutAtCaret()))return false;
         if(inField&&FindFieldOwnsEscape(Key.Escape,focused))return false;
         e.Handled=true;
         if((modifiers&ModifierKeys.Alt)!=0)shortcutAltRelease=true;
         if(key==Key.F10&&modifiers==ModifierKeys.None)shortcutF10Release=true;
-        if(!(composing&&tableLevel)&&!ShortcutAvailable(command))return true;
-        if(composing){
+        if(!(defer&&tableLevel)&&!ShortcutAvailable(command))return true;
+        bool capturesNow=id=="edit.paste"||id=="edit.pastePlain"||id=="edit.dateTime"||
+            id=="format.link"||id=="format.image"||id=="table.insert"||
+            id=="tabs.next"||id=="tabs.previous"||id=="file.save"||id=="file.saveAs";
+        if(defer&&!capturesNow){
+            bool modal=id=="file.open"||id=="file.openEncoding"||id=="file.print"||id=="file.compare"||
+                id=="edit.goToLine"||id=="view.chooseFont"||id=="view.chooseDefaultColor";
+            int? intent=modal?(int?)tabSelectionIntent:null;
             CommitCompositionForKeyboardCommand();
-            RunAfterCompositionOrNow(delegate{
+            RunAfterEditorComposition("shortcut",delegate{
                 if(!CompositionOwnsStore()&&ShortcutAvailable(command)&&(!tableLevel||TableLevelShortcutAtCaret()))ExecuteShortcut(id);
-            });
+            },expectedTabIntent:intent);
         }else if(!ExecuteShortcut(id)&&(modifiers&ModifierKeys.Alt)==0)e.Handled=false;
         return e.Handled;
     }
@@ -114,8 +120,8 @@ namespace MDNote {public partial class MainWindow {
             case "file.compare":ShowDocumentDiff();break;
             case "file.print":Print();break;
             case "edit.toggleEdit":Toggle();break;
-            case "edit.undo":RestoreEditorHistory(false);break;
-            case "edit.redo":RestoreEditorHistory(true);break;
+            case "edit.undo":Undo();break;
+            case "edit.redo":Redo();break;
             case "edit.copyPlain":return CopyReadable();
             case "edit.paste":PasteClipboard(false);break;
             case "edit.pastePlain":PasteClipboard(true);break;
@@ -196,8 +202,8 @@ namespace MDNote {public partial class MainWindow {
             case "table.paragraphAfter":EditTable(5);break;
             case "table.outdent":RunTableLevelShortcut(false);break;
             case "table.indent":RunTableLevelShortcut(true);break;
-            case "tabs.previous":CycleTab(-1);break;
-            case "tabs.next":CycleTab(1);break;
+            case "tabs.previous":RequestTabCycle(-1,MustQueueEditorAction());break;
+            case "tabs.next":RequestTabCycle(1,MustQueueEditorAction());break;
             case "tabs.close":if(activeDocument!=null)CloseTab(activeDocument);break;
             case "tabs.reopenClosed":ReopenClosedTab();break;
             case "tabs.closeOthers":CloseOtherTabs(activeDocument,false);break;
@@ -252,10 +258,10 @@ namespace MDNote {public partial class MainWindow {
     void InsertDateTime(){
         if(source==null||source.Document==null||!editing||documentOperationBusy||source.IsReadOnly)return;
         string stamp=DateTimeStamp();
-        try{source.RunAfterComposition(GuardActiveSurface(delegate{
+        try{RunAfterEditorComposition("date time",delegate{
             try{
+                if(!editing||DocumentActionBlocked||source==null||source.Document==null||source.IsReadOnly)return;
                 if(LiveFormat&&LivePreviewWanted){
-                    if(source.IsReadOnly)return;
                     FlushDocumentChanges();
                     if(source.TextArea.Selection is ICSharpCode.AvalonEdit.Editing.RectangleSelection)source.Select(source.CaretIndex,0);
                     if(DateTimeSelectionUnsafe())return;
@@ -266,7 +272,7 @@ namespace MDNote {public partial class MainWindow {
                     source.Focus();
                 }else if(!LivePreviewWanted)InsertStampNow(stamp);
             }catch(Exception ex){ReportCommandFailure(ex);}
-        }));}catch(Exception ex){ReportCommandFailure(ex);}
+        });}catch(Exception ex){ReportCommandFailure(ex);}
     }
     void InsertStampNow(string stamp){
         if(source==null||!editing||documentOperationBusy||source.IsReadOnly||source.Document==null)return;
@@ -279,7 +285,7 @@ namespace MDNote {public partial class MainWindow {
     }
     void SetupShortcutMenu(){
         var item=AddMenu(topMenu,"단축키");topMenu.Items.Remove(item);topMenu.Items.Insert(3,item);
-        item.Click+=delegate{CommitCompositionForMenu("shortcut settings");RunAfterCompositionOrNow(ShowShortcutSettings);};
+        item.Click+=delegate{CommitCompositionForMenu("shortcut settings");RunAfterModalComposition(ShowShortcutSettings);};
         AddHandler(Keyboard.PreviewKeyDownEvent,new KeyEventHandler(TrackToolbarAlt),true);
         PreviewKeyUp+=ShortcutKeyUp;
         PreviewMouseDown+=delegate{toolbarAltPending=false;};

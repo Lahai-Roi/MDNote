@@ -14,6 +14,9 @@ using System.Windows.Threading;
 using Forms = System.Windows.Forms;
 
 namespace MDNote {
+internal sealed class PrintParagraph : Paragraph {
+    static PrintParagraph(){MarginProperty.OverrideMetadata(typeof(PrintParagraph),new FrameworkPropertyMetadata(new Thickness(0)));}
+}
 public static partial class Markdown {
     // Rich copy (RTF) only: WPF's RTF writer drops UI containers, so every picture/control site emits its text instead.
     [ThreadStatic] internal static bool RichCopy;
@@ -55,11 +58,20 @@ public static partial class Markdown {
 #endif
     }
     internal static bool IsInlineCodeFont(FontFamily font){return font!=null&&(String.Equals(font.Source,"Consolas, Malgun Gothic",StringComparison.OrdinalIgnoreCase)||font.Source.EndsWith(", Consolas, Malgun Gothic",StringComparison.OrdinalIgnoreCase));}
-    internal static FontFamily InlineCodeFont(string family){return new FontFamily(family+", Consolas, Malgun Gothic");}
+    internal static FontFamily InlineCodeFont(string family){
+        if(!PrintMode||family!=printState.Family)return new FontFamily(family+", Consolas, Malgun Gothic");
+        return printState.InlineFont??(printState.InlineFont=new FontFamily(family+", Consolas, Malgun Gothic"));
+    }
     internal static double HeadingScale(int level){return level==1?2:level==2?1.6:level==3?1.3:level==4?1.15:level==5?1.1:1.06;}
     internal static int HeadingLevel(Paragraph paragraph,double normal){if(paragraph.FontWeight.ToOpenTypeWeight()<600||paragraph.FontSize<=normal*1.05)return 0;double ratio=paragraph.FontSize/normal,best=Double.MaxValue;int found=0;for(int level=1;level<=6;level++){double distance=Math.Abs(ratio-HeadingScale(level));if(distance<best){best=distance;found=level;}}return found;}
     static int ImageDecodeWidth(Uri uri){if(!uri.IsFile)return 0;try{using(var image=System.Drawing.Image.FromFile(uri.LocalPath))return Math.Min(1400,image.Width);}catch{return 0;}}
-    static SolidColorBrush Brush(byte r,byte g,byte b){return new SolidColorBrush(Color.FromRgb(r,g,b));}
+    static SolidColorBrush Brush(byte r,byte g,byte b){
+        return PrintMode?printState.Ink(255,r,g,b):Ui.SolidBrush(255,r,g,b,false);
+    }
+    static FontFamily CodeFont(){
+        if(!PrintMode)return new FontFamily("Consolas, Malgun Gothic");
+        return printState.CodeFont??(printState.CodeFont=new FontFamily("Consolas, Malgun Gothic"));
+    }
     static InlineHtml.Tag HtmlTagLine(string line){int start;return InlineHtml.BlockTagLine(line,out start);}
     static InlineHtml.Tag HtmlSingleLine(string line){InlineHtml.Tag open;return MarkdownPlainText.SingleLineHtmlBlock(line,out open)?open:null;}
     static int HtmlAlignValue(InlineHtml.Tag tag,string line){
@@ -160,10 +172,15 @@ public static partial class Markdown {
         while(source.Blocks.FirstBlock!=null){Block block=source.Blocks.FirstBlock;source.Blocks.Remove(block);target.Add(block);}
     }
     static void StyleHeading(Paragraph paragraph,double size,int level){
-        paragraph.FontSize=size*HeadingScale(level);
-        paragraph.FontWeight=FontWeights.Bold;
-        paragraph.LineHeight=Double.NaN;
-        paragraph.Margin=new Thickness(0,level==1?8:18,0,10);
+        if(PrintMode){
+            printState.Heading(paragraph,size,level);
+            paragraph.SetValue(Block.MarginProperty,level==1?PrintParseState.FirstHeadingMargin:PrintParseState.HeadingMargin);
+        }else{
+            paragraph.FontSize=size*HeadingScale(level);
+            paragraph.FontWeight=FontWeights.Bold;
+            paragraph.LineHeight=Double.NaN;
+            paragraph.Margin=new Thickness(0,level==1?8:18,0,10);
+        }
     }
     static void ApplyHtmlAlignment(Block block,TextAlignment align){
         if(block.Resources.Contains("HtmlAligned"))return;
@@ -212,12 +229,143 @@ public static partial class Markdown {
     static Paragraph HtmlCodeParagraph(string code,double size,bool dark){
         return CodeParagraph(code,size,dark,null);
     }
-    static Paragraph CodeParagraph(string code,double size,bool dark,string language){
-        var p=new Paragraph(new Run(code)){FontFamily=new FontFamily("Consolas, Malgun Gothic"),FontSize=size*.9,Background=dark?Brush(55,61,73):Brush(235,238,242),BorderBrush=dark?Brush(91,103,120):Brush(173,184,198),BorderThickness=new Thickness(1),Padding=new Thickness(14),Margin=new Thickness(0,6,0,12)};
-        p.Resources["HtmlCode"]=true;
-        if(!String.IsNullOrEmpty(language))DecorateCode(p,language,dark);
+    sealed class PrintCodeParagraph : Paragraph {
+        static PrintCodeParagraph(){
+            var type=typeof(PrintCodeParagraph);
+            BorderThicknessProperty.OverrideMetadata(type,new FrameworkPropertyMetadata(PrintParseState.CodeBorder));
+            PaddingProperty.OverrideMetadata(type,new FrameworkPropertyMetadata(PrintParseState.CodePadding));
+            MarginProperty.OverrideMetadata(type,new FrameworkPropertyMetadata(PrintParseState.BlockMargin));
+            BorderBrushProperty.OverrideMetadata(type,new FrameworkPropertyMetadata(PrintParseState.LightBorder));
+            BackgroundProperty.OverrideMetadata(type,new FrameworkPropertyMetadata(Ui.SolidBrush(255,235,238,242,true)));
+        }
+        protected override void OnContextMenuOpening(ContextMenuEventArgs e){
+            if(ContextMenu!=null&&ContextMenu.Items.Count==0)DecorateCode(this,null,false);
+            base.OnContextMenuOpening(e);
+        }
+    }
+    static Paragraph CodeParagraph(string code,double size,bool dark,string language,BlockCollection printTarget=null,string[] lines=null,int first=0,int end=0){
+        bool print=PrintMode;
+        var p=print?new PrintCodeParagraph():new Paragraph(new Run(code));
+        p.FontFamily=CodeFont();
+        if(print){
+            p.SetValue(TextElement.FontSizeProperty,printState.CodeSize(size));
+            if(dark){p.Background=Brush(55,61,73);p.BorderBrush=Brush(91,103,120);}
+            if(!String.IsNullOrEmpty(language))p.ContextMenu=printState.CodeMenu;
+            if(printTarget!=null)printTarget.Add(p);
+            PrintCodeRuns(p,code,language,dark,lines,first,end);
+        }else{
+            p.FontSize=size*.9;p.Background=dark?Brush(55,61,73):Brush(235,238,242);p.BorderBrush=dark?Brush(91,103,120):Brush(173,184,198);
+            p.BorderThickness=new Thickness(1);p.Padding=new Thickness(14);p.Margin=new Thickness(0,6,0,12);
+            p.Resources["HtmlCode"]=true;
+            if(!String.IsNullOrEmpty(language))DecorateCode(p,language,dark);
+        }
         if(RichCopy){RichCopyLineBreaks(p);p.FontFamily=new FontFamily("Consolas");}
         return p;
+    }
+    static TextPointer PrintAppend(TextElement element){
+        var end=element.ContentEnd;
+        return end.LogicalDirection==LogicalDirection.Forward?end:end.GetPositionAtOffset(0,LogicalDirection.Forward);
+    }
+    static void PrintCodeRuns(Paragraph paragraph,string code,string language,bool dark,string[] lines,int first,int end){
+        int at=0,offset=0,commentDepth=0;
+        var append=PrintAppend(paragraph);
+        CodeCommentStyle style;
+        if(lines!=null&&codeLanguages.TryGetValue(FirstLanguageWord(language),out style)){
+            var checkpoint=printParseCheckpoint;
+            for(int i=first;i<end&&offset<code.Length;i++){
+                if(checkpoint!=null)CheckPrintParse(checkpoint);
+                string line=lines[i];
+                if(CanColorizeCode(line.Length)){
+                    bool complete=true;
+                    var tokens=style==CodeCommentStyle.Slash&&commentDepth==0?PrintSlashTokens(line,checkpoint,out complete):null;
+                    if(tokens==null)tokens=printState.CodeTokens(line,language,style,checkpoint,ref commentDepth,out complete);
+                    if(complete)for(int k=0;k<tokens.Count;){
+                        var token=tokens[k++];
+                        if(token.Length==0)continue;
+                        var ink=LiveCodeHighlight.TokenBrush(token.Kind,dark);
+                        int stop=token.Start+token.Length;
+                        while(k<tokens.Count&&Object.ReferenceEquals(ink,LiveCodeHighlight.TokenBrush(tokens[k].Kind,dark))){
+                            int next=stop;
+                            while(next<tokens[k].Start&&line[next]==' ')next++;
+                            if(next!=tokens[k].Start)break;
+                            stop=next+tokens[k++].Length;
+                        }
+                        int start=offset+token.Start;
+                        if(start>at)new Run(printState.Slice(code,at,start),append);
+                        new Run(printState.Slice(line,token.Start,stop),append){Foreground=ink};
+                        at=offset+stop;
+                    }
+                }else if(commentDepth>0)commentDepth=BlockCommentExit(line,language,commentDepth);
+                offset+=line.Length+1;
+            }
+        }
+        if(at==0||at<code.Length)new Run(at==0?code:printState.Slice(code,at,code.Length),append);
+    }
+    static class PrintCodeWords {
+        static readonly Dictionary<int,List<string>> words=new Dictionary<int,List<string>>();
+        static PrintCodeWords(){
+            foreach(string word in codeKeywords){
+                int key=(word.Length<<8)|word[0];
+                List<string> group;
+                if(!words.TryGetValue(key,out group))words.Add(key,group=new List<string>());
+                group.Add(word);
+            }
+        }
+        internal static bool Contains(string line,int start,int length){
+            List<string> group;
+            if(!words.TryGetValue((length<<8)|line[start],out group))return false;
+            foreach(string word in group)if(String.CompareOrdinal(line,start,word,0,length)==0)return true;
+            return false;
+        }
+    }
+    static bool PrintWordChar(char c){
+        return c>='a'&&c<='z'||c>='A'&&c<='Z'||c>='0'&&c<='9'||c=='_';
+    }
+    static List<LiveCodeHighlight.Token> PrintSlashTokens(string line,Action checkpoint,out bool complete){
+        complete=true;
+        int end=line.Length;
+        for(int i=0;i<end;i++){
+            char c=line[i];
+            if(c>127||c=='\''||c=='"'||c=='`')return null;
+            if(c!='/'||i+1==end)continue;
+            if(line[i+1]=='*')return null;
+            if(line[i+1]=='/'){end=i;break;}
+        }
+        var tokens=printState.Tokens;
+        if(tokens==null)printState.Tokens=tokens=new List<LiveCodeHighlight.Token>();
+        tokens.Clear();
+        int at=0,matches=0;
+        if(checkpoint!=null)CheckPrintParse(checkpoint);
+        while(at<line.Length){
+            while(at<end&&!PrintWordChar(line[at]))at++;
+            int start=at;
+            LiveCodeHighlight.TokenKind kind;
+            if(at==end){
+                if(end==line.Length)break;
+                kind=LiveCodeHighlight.TokenKind.Comment;at=line.Length;
+            }else if(line[at]>='0'&&line[at]<='9'){
+                while(at<end&&line[at]>='0'&&line[at]<='9')at++;
+                if(at<end&&PrintWordChar(line[at])){
+                    while(at<end&&PrintWordChar(line[at]))at++;
+                    continue;
+                }
+                if(at+1<end&&line[at]=='.'&&line[at+1]>='0'&&line[at+1]<='9'){
+                    int stop=at+2;
+                    while(stop<end&&line[stop]>='0'&&line[stop]<='9')stop++;
+                    if(stop==end||!PrintWordChar(line[stop]))at=stop;
+                }
+                kind=LiveCodeHighlight.TokenKind.Number;
+            }else{
+                while(at<end&&PrintWordChar(line[at]))at++;
+                kind=PrintCodeWords.Contains(line,start,at-start)?LiveCodeHighlight.TokenKind.Keyword:LiveCodeHighlight.TokenKind.None;
+            }
+            if(kind!=LiveCodeHighlight.TokenKind.None){
+                if(tokens.Count<MaxColoredTokens)tokens.Add(new LiveCodeHighlight.Token {Start=start,Length=at-start,Kind=kind});
+                else complete=false;
+            }
+            if(checkpoint!=null&&++matches%32==0&&at<line.Length)CheckPrintParse(checkpoint);
+        }
+        return tokens;
     }
     const int MaxParseDepth=64;
     [ThreadStatic] static int parseCoreDepth;
@@ -287,30 +435,83 @@ public static partial class Markdown {
         return null;
     }
     struct RichCopyLinkEdit {internal int Start,Length;internal string Text;}
+    static int RichCopySliceOffset(MarkdownPlainText.SelectionSourceSlice slice,int position){
+        int index=position-slice.Start;
+        return slice.SegmentStart+(slice.OffsetMap==null?index:slice.OffsetMap[index]);
+    }
+    static void AppendRichCopyLabelText(StringBuilder label,string text,int start,int end){
+        for(int i=start;i<end;i++){
+            char c=text[i];
+            if(c=='['||c==']')label.Append('\\');
+            label.Append(c);
+            if(c=='\\')label.Append(i+1<end?text[++i]:'\\');
+        }
+    }
+    static string RichCopyLinkLabel(string text,MarkdownPlainText.SelectionSourceSlice slice,List<MarkdownLivePreview.InlineToken> tokens,int index,int a,int b){
+        var label=new StringBuilder(b-a);
+        int at=RichCopySliceOffset(slice,a);
+        var parts=new List<RichCopyLinkEdit>();
+        for(int i=index+1;i<tokens.Count&&tokens[i].Start<b;i++){
+            var child=tokens[i];
+            if(child.End<=a)continue;
+            if(PrintStyle(child.Kind)!=MarkdownLivePreview.Style.None&&(child.Start<a||child.End>b)){
+                if(child.BodyStart>a){
+                    int left=RichCopySliceOffset(slice,Math.Max(a,child.Start));
+                    parts.Add(new RichCopyLinkEdit {Start=left,Length=RichCopySliceOffset(slice,Math.Min(b,child.BodyStart))-left,Text=""});
+                }
+                if(child.BodyEnd<b){
+                    int right=RichCopySliceOffset(slice,Math.Max(a,child.BodyEnd));
+                    parts.Add(new RichCopyLinkEdit {Start=right,Length=RichCopySliceOffset(slice,Math.Min(b,child.End))-right,Text=""});
+                }
+                continue;
+            }
+            bool repairedCode=child.Kind==MarkdownLivePreview.InlineTokenKind.Code||
+                (child.Kind==MarkdownLivePreview.InlineTokenKind.Html&&child.Tag!=null&&InlineHtml.Code(child.Tag.Name));
+            if(repairedCode){
+                if((child.Start<a||child.End>b)&&slice.OffsetMap==null)continue;
+            }else if(child.Kind==MarkdownLivePreview.InlineTokenKind.Image||child.Kind==MarkdownLivePreview.InlineTokenKind.Math||
+                (child.Kind==MarkdownLivePreview.InlineTokenKind.Html&&child.Tag!=null&&child.Tag.Name=="pre")){
+                if(child.Start<a||child.End>b)continue;
+            }else continue;
+            int start=RichCopySliceOffset(slice,Math.Max(a,child.Start));
+            int end=RichCopySliceOffset(slice,Math.Min(b,child.End));
+            parts.Add(new RichCopyLinkEdit {Start=start,Length=end-start});
+        }
+        parts.Sort(delegate(RichCopyLinkEdit x,RichCopyLinkEdit y){return x.Start.CompareTo(y.Start);});
+        foreach(var part in parts){
+            if(part.Start<at)continue;
+            AppendRichCopyLabelText(label,text,at,part.Start);
+            if(part.Text==null)label.Append(text,part.Start,part.Length);
+            at=part.Start+part.Length;
+        }
+        AppendRichCopyLabelText(label,text,at,RichCopySliceOffset(slice,b));
+        return label.ToString();
+    }
     static string RichCopySourceLinks(MarkdownPlainText.SelectionSegment seg,ReferenceTable references){
         if(seg.SourceSlices==null||seg.SourceSlices.Count==0||seg.Text==null)return seg.Text;
         var edits=new List<RichCopyLinkEdit>();
         foreach(var slice in seg.SourceSlices){
             int end=slice.Start+slice.Length;
             if(slice.Start==0&&end==slice.Line.Length)continue;
-            foreach(var token in MarkdownLivePreview.InlineTokens(slice.Line,table:slice.Table,references:references)){
+            var tokens=MarkdownLivePreview.InlineTokens(slice.Line,table:slice.Table,references:references);
+            for(int i=0;i<tokens.Count;i++){
+                var token=tokens[i];
                 bool angle=token.Kind==MarkdownLivePreview.InlineTokenKind.Autolink;
                 if(!angle&&token.Kind!=MarkdownLivePreview.InlineTokenKind.Link&&token.Kind!=MarkdownLivePreview.InlineTokenKind.Reference)continue;
                 if(slice.Start<=token.Start&&end>=token.End)continue;
                 int a=Math.Max(slice.Start,token.BodyStart),b=Math.Min(end,token.BodyEnd);
                 if(a>=b)continue;
                 int from=Math.Max(slice.Start,token.Start),to=Math.Min(end,token.End);
-                string body=slice.Line.Substring(a,b-a),replacement;
+                string body=a!=token.BodyStart||b!=token.BodyEnd?RichCopyLinkLabel(seg.Text,slice,tokens,i,a,b):slice.Line.Substring(a,b-a),replacement;
                 if(angle){
                     string target=slice.Line.Substring(token.BodyStart,token.BodyEnd-token.BodyStart);
                     if(target.IndexOf(':')<0)target="mailto:"+target;
                     replacement="["+body+"](<"+target+">)";
                 }else if(token.Kind==MarkdownLivePreview.InlineTokenKind.Reference&&token.Destination!=null)
-                    replacement="["+body+"]("+token.Destination+")";
+                    replacement="["+body+"]("+MarkdownPlainText.SerializeReferenceTarget(token.Destination)+")";
                 else replacement="["+body+slice.Line.Substring(token.BodyEnd,token.End-token.BodyEnd);
-                int mappedFrom=slice.OffsetMap==null?from-slice.Start:slice.OffsetMap[from-slice.Start];
-                int mappedTo=slice.OffsetMap==null?to-slice.Start:slice.OffsetMap[to-slice.Start];
-                edits.Add(new RichCopyLinkEdit {Start=slice.SegmentStart+mappedFrom,Length=mappedTo-mappedFrom,Text=replacement});
+                int mappedFrom=RichCopySliceOffset(slice,from),mappedTo=RichCopySliceOffset(slice,to);
+                edits.Add(new RichCopyLinkEdit {Start=mappedFrom,Length=mappedTo-mappedFrom,Text=replacement});
             }
         }
         if(edits.Count==0)return seg.Text;
@@ -319,37 +520,319 @@ public static partial class Markdown {
         foreach(var edit in edits)result=result.Remove(edit.Start,edit.Length).Insert(edit.Start,edit.Text);
         return result;
     }
+    sealed class PrintParseState {
+        internal static readonly object ZeroMargin=new Thickness(0),ItemMargin=new Thickness(0,2,0,4);
+        internal static readonly object ListMargin=new Thickness(18,2,0,5),FirstHeadingMargin=new Thickness(0,8,0,10),HeadingMargin=new Thickness(0,18,0,10);
+        internal static readonly object CellBorder=new Thickness(.5),CellPadding=new Thickness(10,6,10,6);
+        internal static readonly object CodeBorder=new Thickness(1),CodePadding=new Thickness(14),BlockMargin=new Thickness(0,6,0,12);
+        internal static readonly SolidColorBrush LightBorder=Ui.SolidBrush(255,173,184,198,true);
+        internal static readonly object BoldWeight=FontWeights.Bold,StrongWeight=FontWeights.ExtraBold,ItalicStyle=FontStyles.Italic;
+        internal static readonly object Left=TextAlignment.Left,Center=TextAlignment.Center,Right=TextAlignment.Right;
+        internal readonly PrintStrings Strings;
+        internal readonly List<TextElement> RestoreTargets=new List<TextElement>();
+        internal bool CodeBackground,PageDefaults;
+        internal string Family;
+        internal FontFamily BodyFont,InlineFont,CodeFont;
+        internal List<LiveCodeHighlight.Token> Tokens;
+        internal Func<bool> ShouldYield;
+        PrintTaskFaces tasks,quoteTasks;
+        internal PrintTaskFaces TaskFaces(bool quoted){
+            if(quoted)return quoteTasks??(quoteTasks=new PrintTaskFaces());
+            return tasks??(tasks=new PrintTaskFaces());
+        }
+        internal PrintParseState(int length){Strings=new PrintStrings(length);}
+        internal string Slice(string source,int start,int end){return Strings.Slice(source,start,end);}
+        ContextMenu codeMenu;
+        internal ContextMenu CodeMenu {get{return codeMenu??(codeMenu=new ContextMenu());}}
+        object codeSize;
+        double codeBase;
+        internal object CodeSize(double size){
+            if(codeSize==null||codeBase!=size){codeBase=size;codeSize=size*.9;}
+            return codeSize;
+        }
+        List<LiveCodeHighlight.Token> codeTokens;
+        string codeLine;
+        CodeCommentStyle codeStyle;
+        int codeBefore,codeAfter;
+        internal List<LiveCodeHighlight.Token> CodeTokens(string line,string language,CodeCommentStyle style,Action checkpoint,ref int depth,out bool complete){
+            if(checkpoint!=null)return ScanCodeTokens(line,language,checkpoint,true,ref depth,out complete);
+            if(codeLine==line&&codeStyle==style&&codeBefore==depth){
+                depth=codeAfter;complete=true;return codeTokens;
+            }
+            int before=depth;
+            var tokens=ScanCodeTokens(line,language,null,true,ref depth,out complete);
+            if(complete){codeLine=line;codeStyle=style;codeBefore=before;codeAfter=depth;codeTokens=tokens;}
+            return tokens;
+        }
+        struct InlineInput {
+            internal string Source;
+            internal bool Strip;
+            internal MarkdownPlainText.PreparedInline Part;
+        }
+        InlineInput[] inputs;
+        internal MarkdownPlainText.PreparedInline Prepare(string value,bool strip){
+            if(value.Length>MarkdownLivePreview.ParseLimit)
+                return MarkdownPlainText.PrepareInlinePart(value,referenceContext,richCopyDocumentLinks,strip);
+            if(inputs==null)inputs=new InlineInput[Strings.Capacity];
+            int slot=(value.GetHashCode()&Int32.MaxValue)%inputs.Length;
+            if(inputs[slot].Strip==strip&&inputs[slot].Source==value)return inputs[slot].Part;
+            var part=MarkdownPlainText.PrepareInlinePart(value,referenceContext,richCopyDocumentLinks,strip);
+            if(part.Value.Length<=MarkdownLivePreview.ParseLimit)inputs[slot]=new InlineInput {Source=value,Strip=strip,Part=part};
+            return part;
+        }
+        struct InlinePlan {
+            internal MarkdownPlainText.InlineKey Key;
+            internal List<MarkdownLivePreview.InlineToken> Tokens;
+            internal bool SameTargetLayout(string source){
+                string old=Key.Source;
+                if(old==null||old.Length!=source.Length||source.IndexOf('<')>=0||source.IndexOf('$')>=0)return false;
+                int at=0;
+                foreach(var token in Tokens){
+                    if(token.TargetStart<at||token.Kind!=MarkdownLivePreview.InlineTokenKind.Link&&token.Kind!=MarkdownLivePreview.InlineTokenKind.Image)continue;
+                    if(String.CompareOrdinal(source,at,old,at,token.TargetStart-at)!=0)return false;
+                    for(int i=token.TargetStart;i<token.TargetEnd;i++){
+                        char a=source[i],b=old[i];
+                        if(a!=b&&(a>127||b>127||!Char.IsLetterOrDigit(a)||!Char.IsLetterOrDigit(b)))return false;
+                    }
+                    at=token.TargetEnd;
+                }
+                return at>0&&String.CompareOrdinal(source,at,old,at,source.Length-at)==0;
+            }
+        }
+        static readonly List<MarkdownLivePreview.InlineToken> noTokens=new List<MarkdownLivePreview.InlineToken>();
+        InlinePlan[] plans;
+        internal List<MarkdownLivePreview.InlineToken> InlineTokens(string source,int limit){
+            if(source.Length>limit)return noTokens;
+            if(source.Length>MarkdownLivePreview.ParseLimit)return MarkdownLivePreview.InlineTokens(source,limit:limit);
+            bool literal;
+            var key=MarkdownPlainText.InlineSource(source,out literal);
+            if(literal)return noTokens;
+            if(plans==null)plans=new InlinePlan[Strings.Capacity];
+            bool linked=source.IndexOf("](",StringComparison.Ordinal)>=0;
+            int slot=linked?source.Length%plans.Length:key.Slot(plans.Length);
+            if(key.Matches(plans[slot].Key)||linked&&plans[slot].SameTargetLayout(source))return plans[slot].Tokens;
+            var tokens=MarkdownLivePreview.InlineTokens(source,limit:limit);
+            plans[slot]=new InlinePlan {Key=key,Tokens=tokens};
+            return tokens;
+        }
+        string tableHeader,tableDelimiter;
+        MarkdownLivePreview.TableShape tableShape;
+        List<int> pipes;
+        struct RowPlan {
+            internal string Source;
+            internal List<MarkdownLivePreview.Cell> Cells;
+            internal bool Matches(string line){
+                if(Object.ReferenceEquals(Source,line))return true;
+                if(Source==null||Source.Length!=line.Length)return false;
+                for(int i=0;i<line.Length;i++)
+                    if(Source[i]!=line[i]&&(!Char.IsLetterOrDigit(Source[i])||!Char.IsLetterOrDigit(line[i])))return false;
+                return true;
+            }
+        }
+        RowPlan[] rows;
+        internal bool TableShape(string header,string delimiter,out MarkdownLivePreview.TableShape shape){
+            if(header==tableHeader&&delimiter==tableDelimiter){shape=tableShape;return shape!=null;}
+            tableHeader=header;tableDelimiter=delimiter;
+            bool valid=MarkdownLivePreview.TryTableShape(header,delimiter,out shape);
+            tableShape=shape;return valid;
+        }
+        internal List<MarkdownLivePreview.Cell> Cells(string line){
+            if(rows==null)rows=new RowPlan[Strings.Capacity];
+            int slot=line.Length%rows.Length;
+            if(rows[slot].Matches(line))return rows[slot].Cells;
+            if(pipes==null)pipes=new List<int>();
+            var cells=MarkdownLivePreview.SplitCells(line,pipes,null);
+            rows[slot]=new RowPlan {Source=line,Cells=cells};
+            return cells;
+        }
+        object[] headingSizes;
+        double headingBase;
+        internal void Heading(Paragraph paragraph,double size,int level){
+            if(headingSizes==null||headingBase!=size){headingSizes=new object[6];headingBase=size;}
+            object scaled=headingSizes[level-1];
+            if(scaled==null)headingSizes[level-1]=scaled=size*HeadingScale(level);
+            paragraph.SetValue(TextElement.FontSizeProperty,scaled);
+            paragraph.SetValue(TextElement.FontWeightProperty,BoldWeight);
+        }
+        readonly Dictionary<int,SolidColorBrush> inks=new Dictionary<int,SolidColorBrush>();
+        internal SolidColorBrush Ink(Color color){return Ink(color.A,color.R,color.G,color.B);}
+        internal SolidColorBrush Ink(byte a,byte r,byte g,byte b){
+            int key=(a<<24)|(r<<16)|(g<<8)|b;
+            SolidColorBrush ink;
+            if(!inks.TryGetValue(key,out ink)){
+                ink=Ui.SolidBrush(a,r,g,b,true);inks.Add(key,ink);
+            }
+            return ink;
+        }
+        FontFamily numberFamily;
+        double numberSize,numberSlot;
+        System.Globalization.CultureInfo numberCulture;
+        internal double NumberSlot(FontFamily family,double size){
+            var culture=System.Globalization.CultureInfo.CurrentCulture;
+            if(!Object.ReferenceEquals(numberFamily,family)||numberSize!=size||numberCulture!=culture){
+                numberSlot=MarkdownLivePreview.NumberSlot(family,size);
+                numberFamily=family;numberSize=size;numberCulture=culture;
+            }
+            return numberSlot;
+        }
+    }
+    [ThreadStatic] static PrintParseState printState;
+    static bool PrintMode {get{return printState!=null&&!RichCopy;}}
     [ThreadStatic] static Action printParseCheckpoint;
     [ThreadStatic] static PrintImageBatch printParseImages;
-    internal static FlowDocument ParseForPrint(string text,double size,string family,Brush foreground,string file,string imageLabel,Action checkpoint,PrintImageBatch images=null){
-        var previous=printParseCheckpoint;var previousImages=printParseImages;printParseCheckpoint=checkpoint;printParseImages=images;
-        try{return Parse(text,size,family,foreground,false,file,imageLabel);}
-        finally{printParseCheckpoint=previous;printParseImages=previousImages;}
+    internal sealed class PrintStrings {
+        internal readonly int Capacity;
+        string[] entries;
+        internal PrintStrings(int length){Capacity=Math.Max(1,(int)Math.Sqrt(length));}
+        internal string Slice(string source,int start,int end){
+            int length=end-start;
+            if(length==0)return "";
+            if(length==source.Length)return source;
+            if(entries==null)entries=new string[Capacity];
+            int slot=new MarkdownPlainText.InlineKey(source,start,end,start).Slot(entries.Length);
+            string cached=entries[slot];
+            if(cached!=null&&cached.Length==length&&String.CompareOrdinal(source,start,cached,0,length)==0)return cached;
+            return entries[slot]=source.Substring(start,length);
+        }
+    }
+    internal static int PrintLineEnd(string text,int start,out int next){
+        int end=start;
+        while(end<text.Length&&text[end]!='\r'&&text[end]!='\n')end++;
+        next=end+1;
+        if(next<text.Length&&text[end]=='\r'&&text[next]=='\n')next++;
+        return end;
+    }
+    internal static string[] SplitPrintLines(string text){
+        bool definitions;
+        return SplitPrintLines(text,out definitions);
+    }
+    static string[] SplitPrintLines(string text,out bool definitions,Action checkpoint=null){
+        var strings=PrintMode?printState.Strings:new PrintStrings(text.Length);
+        int count=0,next;
+        definitions=false;
+        if(checkpoint==null){
+            for(int start=0;start<=text.Length;start=next){PrintLineEnd(text,start,out next);count++;}
+        }
+        var lines=new string[checkpoint==null?count:strings.Capacity];
+        List<string[]> chunks=null;
+        int index=0;
+        for(int start=0;start<=text.Length;start=next){
+            int end=PrintLineEnd(text,start,out next);
+            string line=strings.Slice(text,start,end);
+            if(!definitions&&line.IndexOf("]:",StringComparison.Ordinal)>=0)definitions=true;
+            if(index==lines.Length){
+                if(chunks==null)chunks=new List<string[]>();
+                chunks.Add(lines);lines=new string[lines.Length];index=0;
+            }
+            lines[index++]=line;
+            if(checkpoint!=null)CheckPrintParse(checkpoint);
+        }
+        if(chunks==null&&index==lines.Length)return lines;
+        int filled=chunks==null?0:chunks.Count*lines.Length;
+        var result=new string[filled+index];
+        if(chunks!=null)for(int i=0;i<chunks.Count;i++)Array.Copy(chunks[i],0,result,i*lines.Length,lines.Length);
+        Array.Copy(lines,0,result,filled,index);
+        return result;
+    }
+    internal static FlowDocument ParseForPrint(string text,double size,string family,Brush foreground,string file,string imageLabel,Action checkpoint,PrintImageBatch images=null,Func<bool> shouldYield=null){
+        bool restore;
+        return ParsePrintPage(text,size,family,foreground,file,imageLabel,checkpoint,images,shouldYield,out restore,false);
+    }
+    internal static FlowDocument ParsePrintPage(string text,double size,string family,Brush foreground,string file,string imageLabel,Action checkpoint,PrintImageBatch images,Func<bool> shouldYield,out bool restore,bool finish=true){
+        var previous=printParseCheckpoint;var previousImages=printParseImages;var previousState=printState;var references=referenceContext;
+        printParseCheckpoint=checkpoint;printParseImages=images;
+        try{
+            restore=true;
+            if(RichCopy){
+                var richDocument=Parse(text,size,family,foreground,false,file,imageLabel);
+                if(finish)MainWindow.SetPrintDefaults(richDocument);
+                return richDocument;
+            }
+            printState=new PrintParseState(text.Length) {Family=family,BodyFont=new FontFamily(family),ShouldYield=shouldYield,PageDefaults=finish};
+            printState.CodeBackground=!IsInlineCodeFont(printState.BodyFont);
+            bool definitions;
+            string[] lines=SplitPrintLines(text,out definitions,shouldYield!=null&&references==null?checkpoint:null);
+            if(references==null){
+                referenceContext=new ReferenceContext {Family=family};
+                if(definitions){
+                    int frontMatter=skipFrontMatter?0:MarkdownLivePreview.FrontMatterEnd(lines);
+                    referenceContext.Scan(lines,frontMatter,checkpoint==null?(Action)null:delegate{CheckPrintParse(checkpoint);});
+                }else if(checkpoint!=null&&shouldYield==null){
+                    for(int i=0;i<lines.Length;i++)CheckPrintParse(checkpoint);
+                }
+            }
+            var document=ParseCore(text,size,family,foreground,false,file,imageLabel,lines);
+            restore=printState.RestoreTargets.Count!=0;
+            if(restore||!finish)InlineCodeBackground.TrackPrintTargets(document,printState.RestoreTargets);
+            return document;
+        }finally{referenceContext=references;printState=previousState;printParseCheckpoint=previous;printParseImages=previousImages;}
     }
     static void CheckPrintParse(Action checkpoint){
+        var state=printState;
+        if(PrintMode&&state.ShouldYield!=null&&!state.ShouldYield())return;
         var references=referenceContext;var documentLinks=richCopyDocumentLinks;var images=printParseImages;int coreDepth=parseCoreDepth,quotes=quoteDepth,lineOffset=parseLineOffset,htmlLists=htmlListDepth;bool rich=RichCopy,skip=skipFrontMatter;var mermaidScope=MermaidOutput.SuspendDocument();
-        referenceContext=null;richCopyDocumentLinks=null;parseCoreDepth=0;parseLineOffset=0;quoteDepth=0;htmlListDepth=0;RichCopy=false;skipFrontMatter=false;printParseCheckpoint=null;printParseImages=null;
+        referenceContext=null;richCopyDocumentLinks=null;parseCoreDepth=0;parseLineOffset=0;quoteDepth=0;htmlListDepth=0;RichCopy=false;skipFrontMatter=false;printParseCheckpoint=null;printParseImages=null;printState=null;
         try{checkpoint();}
-        finally{MermaidOutput.ResumeDocument(mermaidScope);referenceContext=references;richCopyDocumentLinks=documentLinks;parseCoreDepth=coreDepth;parseLineOffset=lineOffset;quoteDepth=quotes;htmlListDepth=htmlLists;RichCopy=rich;skipFrontMatter=skip;printParseCheckpoint=checkpoint;printParseImages=images;}
+        finally{MermaidOutput.ResumeDocument(mermaidScope);referenceContext=references;richCopyDocumentLinks=documentLinks;parseCoreDepth=coreDepth;parseLineOffset=lineOffset;quoteDepth=quotes;htmlListDepth=htmlLists;RichCopy=rich;skipFrontMatter=skip;printParseCheckpoint=checkpoint;printParseImages=images;printState=state;}
     }
-    static FlowDocument ParseCore(string text,double size,string family,Brush foreground,bool dark,string file,string imageLabel) {
+    static FlowDocument ParseCore(string text,double size,string family,Brush foreground,bool dark,string file,string imageLabel,string[] printLines=null) {
         MermaidOutput.BeginDocument();bool frontMatterRoot=parseCoreDepth++==0;int previousHtmlListDepth=htmlListDepth;if(frontMatterRoot)htmlListDepth=0;try{
-        var doc=new FlowDocument {FontFamily=new FontFamily(family),FontSize=size,Foreground=foreground,PagePadding=new Thickness(18,24,0,24),ColumnWidth=100000};
-        string[] lines=text.Replace("\r\n","\n").Replace('\r','\n').Split('\n');
+        bool print=PrintMode;
+        var doc=new FlowDocument {FontFamily=print&&family==printState.Family?printState.BodyFont:new FontFamily(family),FontSize=size,Foreground=foreground,ColumnWidth=100000};
+        if(print&&printLines!=null&&printState.PageDefaults)MainWindow.SetPrintDefaults(doc);
+        else doc.PagePadding=new Thickness(18,24,0,24);
+        if(print)doc.LineHeight=Double.NaN;
+        string[] lines=print?(printLines??SplitPrintLines(text)):text.Replace("\r\n","\n").Replace('\r','\n').Split('\n');
+        var roots=ParseBlocks(doc,text,lines,size,family,foreground,dark,file,imageLabel,print,frontMatterRoot);
+        var blocks=doc.Blocks;
+        if(print&&printParseCheckpoint==null)blocks.AddRange(roots);
+        else foreach(Block block in roots)blocks.Add(block);
+        return doc;
+        }finally{htmlListDepth=previousHtmlListDepth;parseCoreDepth--;MermaidOutput.EndDocument();}
+    }
+    static IEnumerable<Block> ParseBlocks(FlowDocument doc,string text,string[] lines,double size,string family,Brush foreground,bool dark,string file,string imageLabel,bool print,bool frontMatterRoot){
         List<MarkdownLivePreview.TocEntry> tocEntries=null;
         var checkpoint=printParseCheckpoint;
+        Action checkRange=checkpoint==null?null:(Action)delegate{CheckPrintParse(checkpoint);};
         int frontMatter=frontMatterRoot&&!skipFrontMatter?MarkdownLivePreview.FrontMatterEnd(lines):0;
         int stepped=frontMatter-1;
         var blockState=new MarkdownLivePreview.BlockState();
-        var listItems=new Dictionary<Block,ParsedListItem>();
-        var listOwners=new Dictionary<Block,MarkdownLivePreview.ListState>();
+        var printLists=print?new PrintLists(doc):null;
+        var listItems=print?null:new Dictionary<Block,ParsedListItem>();
+        var listOwners=print?null:new Dictionary<Block,MarkdownLivePreview.ListState>();
+        Action<Block,MarkdownLivePreview.ListState,int,int,string> addHtml=delegate(Block block,MarkdownLivePreview.ListState owner,int first,int last,string kind){
+            if(print){printLists.Target(owner).Add(block);return;}
+            if(kind==null)doc.Blocks.Add(block);
+            else Add(doc,block,lines,first,last,kind);
+            if(owner!=null)listOwners[block]=owner;
+        };
         for(int i=frontMatter;i<lines.Length;i++) {
             if(checkpoint!=null)CheckPrintParse(checkpoint);
             if(i%500==0)Stage("parse-lines",i);int start=i;string line=lines[i];
             if(stepped+1<i)blockState=MarkdownLivePreview.AdvanceBlocks(lines,stepped+1,i-1,frontMatter,blockState);
+            if(print&&htmlListDepth==0&&line.Length<=MarkdownLivePreview.ParseLimit&&(line.Length==0||Char.IsLetter(line[0]))&&
+                blockState.Equals(new MarkdownLivePreview.BlockState {Setext=blockState.Setext})&&
+                (line.Length==0||line.IndexOf('|')<0&&
+                (i+1==lines.Length||MarkdownLivePreview.ReadSetextUnderlineLevel(lines[i+1])==0))){
+                blockState.Setext=line.Length!=0;stepped=i;
+                var paragraph=printLists.RootParagraph();
+                yield return paragraph;
+                if(line.Length!=0)FillParagraph(paragraph,line,size,dark,file,imageLabel,true);
+                continue;
+            }
             MarkdownLivePreview.LineBlockInfo blockInfo;
             blockState=MarkdownLivePreview.StepOutputBlock(lines,i,frontMatter,blockState,out blockInfo);
             stepped=i;
+            if(print&&htmlListDepth==0&&!blockInfo.IsVerbatim&&!blockInfo.InTable&&blockInfo.Kind==MarkdownLivePreview.LineBlockKind.None){
+                if(line.Length==0){
+                    yield return printLists.RootParagraph(null,blockInfo.After.List);
+                    continue;
+                }
+                if(Char.IsLetter(line[0])&&(!blockInfo.After.Setext||i+1==lines.Length||MarkdownLivePreview.ReadSetextUnderlineLevel(lines[i+1])==0)){
+                    printLists.Text(line,blockInfo.After.List,size,dark,file,imageLabel);
+                    continue;
+                }
+            }
             int mathLast;string mathSource;
             mathLast=i+blockInfo.After.Math;
             bool displayMath=MarkdownLivePreview.TryOneLineMath(blockInfo,out mathSource);
@@ -362,23 +845,38 @@ public static partial class Markdown {
                 double mathAscent,mathDescent;
                 FrameworkElement picture=!RichCopy&&MathRender.Check(mathSource)?MathRender.CreatePicture(mathSource,true,size,MathInk(dark),family,out mathAscent,out mathDescent):null;
                 Block mathBlock;
-                if(picture!=null){picture.HorizontalAlignment=HorizontalAlignment.Center;mathBlock=new BlockUIContainer(picture){Margin=new Thickness(0,8,0,12)};}
+                if(picture!=null){picture.HorizontalAlignment=HorizontalAlignment.Center;mathBlock=new BlockUIContainer(picture){Margin=new Thickness(0,8,0,12)};if(print)printState.RestoreTargets.Add(mathBlock);}
                 else{
                     var literal=new Paragraph(new Run(String.Join("\n",lines,start,mathLast-start+1))){TextAlignment=TextAlignment.Center,LineHeight=Double.NaN,Margin=new Thickness(0,8,0,12)};
                     if(RichCopy)RichCopyLineBreaks(literal);
                     mathBlock=literal;
                 }
-                Add(doc,mathBlock,lines,start,mathLast,"math");if(blockInfo.After.List!=null)listOwners[mathBlock]=blockInfo.After.List;i=mathLast;continue;
+                if(print)printLists.Target(blockInfo.After.List).Add(mathBlock);
+                else{Add(doc,mathBlock,lines,start,mathLast,"math");if(blockInfo.After.List!=null)listOwners[mathBlock]=blockInfo.After.List;}
+                i=mathLast;continue;
             }
             MarkdownLivePreview.OutputCodeRange code;
             MarkdownLivePreview.BlockState afterCode;
-            if(MarkdownLivePreview.TryOutputCodeRange(lines,i,frontMatter,blockInfo,out code,out afterCode,checkpoint==null?null:(Action)delegate{CheckPrintParse(checkpoint);})){
+            if(MarkdownLivePreview.TryOutputCodeRange(lines,i,frontMatter,blockInfo,out code,out afterCode,checkRange)){
                 blockState=afterCode;stepped=i=code.Last;
-                string body=code.Body(lines);
-                if(!code.Start.Fence){Add(doc,HtmlCodeParagraph(body,size,dark),lines,start,i,code.Start.Single?"html:pre":"htmlpre");continue;}
+                string body=print&&!code.Start.Single&&code.BodyEnd==code.BodyFirst+1?lines[code.BodyFirst]:code.Body(lines);
+                if(!code.Start.Fence){addHtml(HtmlCodeParagraph(body,size,dark),blockInfo.After.List,start,i,code.Start.Single?"html:pre":"htmlpre");continue;}
                 string language=code.Info??"";
-                if(!RichCopy&&MermaidOutput.IsMermaidInfo(language)){FrameworkElement picture=MermaidOutput.CreatePicture(body,family,size,dark);if(picture!=null){picture.HorizontalAlignment=HorizontalAlignment.Center;var diagram=new BlockUIContainer(picture){Margin=new Thickness(0,8,0,12)};Add(doc,diagram,lines,start,i,"mermaid");if(blockInfo.After.List!=null)listOwners[diagram]=blockInfo.After.List;continue;}}
-                var codeBlock=CodeParagraph(body,size,dark,language);Add(doc,codeBlock,lines,start,i,"code:"+language);if(blockInfo.After.List!=null)listOwners[codeBlock]=blockInfo.After.List;continue;
+                if(!RichCopy&&MermaidOutput.IsMermaidInfo(language)){
+                    FrameworkElement picture=MermaidOutput.CreatePicture(body,family,size,dark);
+                    if(picture!=null){
+                        picture.HorizontalAlignment=HorizontalAlignment.Center;var diagram=new BlockUIContainer(picture){Margin=new Thickness(0,8,0,12)};
+                        if(print){printState.RestoreTargets.Add(diagram);printLists.Target(blockInfo.After.List).Add(diagram);}
+                        else{Add(doc,diagram,lines,start,i,"mermaid");if(blockInfo.After.List!=null)listOwners[diagram]=blockInfo.After.List;}
+                        continue;
+                    }
+                }
+                if(print)CodeParagraph(body,size,dark,language,printLists.Target(blockInfo.After.List),lines,code.BodyFirst,code.BodyEnd);
+                else{
+                    var codeBlock=CodeParagraph(body,size,dark,language);Add(doc,codeBlock,lines,start,i,"code:"+language);
+                    if(blockInfo.After.List!=null)listOwners[codeBlock]=blockInfo.After.List;
+                }
+                continue;
             }
             InlineHtml.Tag liTag=null;string liInlineBody=null;bool liClosedOnLine=false,isHtmlLi=false;
             var liItems=htmlListDepth>0?MarkdownPlainText.HtmlLiItems(line):null;
@@ -435,7 +933,7 @@ public static partial class Markdown {
                 string liInner=JoinLiBody(lines,i+1,liEnd,liTrailingClose);
                 FlowDocument liBlockChild=parseCoreDepth>=MaxParseDepth?null:ParseAtLineOffset(liInner,parseLineOffset+start+1,size,family,foreground,dark,file,imageLabel);
                 Paragraph firstBlockPara=liBlockChild!=null?liBlockChild.Blocks.FirstBlock as Paragraph:null;
-                bool canAttach=firstBlockPara!=null&&!firstBlockPara.Resources.Contains("HtmlLi")&&!firstBlockPara.Resources.Contains("HtmlCode");
+                bool canAttach=firstBlockPara!=null&&!(firstBlockPara is PrintCodeParagraph)&&!firstBlockPara.Resources.Contains("HtmlLi")&&!firstBlockPara.Resources.Contains("HtmlCode");
                 if(canAttach){
                     InsertFirst(firstBlockPara,new Run("•  "){Tag="marker"});
                     firstBlockPara.Resources["HtmlLi"]=true;
@@ -472,12 +970,12 @@ public static partial class Markdown {
                 }
                 string htmlInner=String.Join("\n",lines,i+1,htmlEnd-i-1);
                 if(htmlTag.Name=="blockquote"){
-                    if(quoteDepth<MarkdownLivePreview.MaxQuoteMarkers){var quoteBlock=QuoteSection(htmlInner,size,family,foreground,dark,file,imageLabel,true,true);quoteBlock.Resources["HtmlListContainer"]=true;Add(doc,quoteBlock,lines,start,htmlClose,"htmlquote");}
-                    else Add(doc,Para(htmlInner,size,dark,file,imageLabel),lines,start,htmlClose,"htmlquote");
+                    if(quoteDepth<MarkdownLivePreview.MaxQuoteMarkers){var quoteBlock=QuoteSection(htmlInner,size,family,foreground,dark,file,imageLabel,true,true);quoteBlock.Resources["HtmlListContainer"]=true;addHtml(quoteBlock,blockInfo.After.List,start,htmlClose,"htmlquote");}
+                    else addHtml(Para(htmlInner,size,dark,file,imageLabel),blockInfo.After.List,start,htmlClose,"htmlquote");
                     i=htmlClose;continue;
                 }
                 if(parseCoreDepth>=MaxParseDepth){
-                    Add(doc,Para(htmlInner,size,dark,file,imageLabel),lines,start,htmlClose,"html");
+                    addHtml(Para(htmlInner,size,dark,file,imageLabel),blockInfo.After.List,start,htmlClose,"html");
                     i=htmlClose;continue;
                 }
                 bool entersHtmlList=htmlTag.Name=="ol"||htmlTag.Name=="ul";
@@ -503,8 +1001,12 @@ public static partial class Markdown {
                         ApplyHtmlAlignment(group,htmlAlign==2?TextAlignment.Right:TextAlignment.Center);
                         group.Resources["HtmlAligned"]=true;
                     }
-                    Add(doc,group,lines,start,htmlClose,htmlAlign!=0?"htmlalign":htmlHeadingLevel>0?"htmlheading":"htmldetails");
-                }else MoveBlocks(htmlChild,doc.Blocks);
+                    addHtml(group,blockInfo.After.List,start,htmlClose,htmlAlign!=0?"htmlalign":htmlHeadingLevel>0?"htmlheading":"htmldetails");
+                }else while(htmlChild.Blocks.FirstBlock!=null){
+                    Block moved=htmlChild.Blocks.FirstBlock;
+                    htmlChild.Blocks.Remove(moved);
+                    addHtml(moved,blockInfo.After.List,start,htmlClose,null);
+                }
                 i=htmlClose;continue;
             }
             InlineHtml.Tag htmlOpen;
@@ -543,22 +1045,36 @@ public static partial class Markdown {
                     if(htmlAlign==1){htmlParagraph.TextAlignment=TextAlignment.Center;htmlParagraph.Resources["HtmlAligned"]=true;}
                     else if(htmlAlign==2){htmlParagraph.TextAlignment=TextAlignment.Right;htmlParagraph.Resources["HtmlAligned"]=true;}
                 }
-                Add(doc,htmlParagraph,lines,start,i,"html:"+htmlName);continue;
+                addHtml(htmlParagraph,blockInfo.After.List,start,i,"html:"+htmlName);
+                continue;
             }
             if(quoteDepth==0&&blockInfo.InHtmlTable&&blockInfo.Before.HtmlTable==0){
                 int htmlTableClose=i+blockInfo.After.HtmlTable;
                 string htmlTableSource=HtmlTableModel.JoinSource(lines,i,htmlTableClose);
                 HtmlTableModel htmlTable=htmlTableSource!=null?HtmlTableModel.Parse(htmlTableSource):null;
                 if(htmlTable!=null){
-                    AddHtmlTable(doc,htmlTable,lines,start,htmlTableClose,size,dark);
                     var owner=MarkdownLivePreview.OutputTableOwner(blockInfo);
-                    Block table=doc.Blocks.LastBlock;
-                    listOwners[table]=owner;
-                    if(htmlTable.Caption!=null&&htmlTable.Caption.Length>0)listOwners[table.PreviousBlock]=owner;
+                    AddHtmlTable(doc,htmlTable,lines,start,htmlTableClose,size,dark,print?printLists.Target(owner):null);
+                    if(!print){
+                        Block table=doc.Blocks.LastBlock;
+                        listOwners[table]=owner;
+                        if(htmlTable.Caption!=null&&htmlTable.Caption.Length>0)listOwners[table.PreviousBlock]=owner;
+                    }
                     i=htmlTableClose;continue;
                 }
             }
-            if(MarkdownPlainText.BlankLine(line)){var blank=Para("",size,dark,file,imageLabel);int indent=line.Replace("\t","    ").Length;if(indent>0)blank.Margin=new Thickness(indent*size*.5,0,0,0);Add(doc,blank,lines,start,i,indent>0?"unlisted-indent:"+indent:"blank");if(blockInfo.After.List!=null)listOwners[blank]=blockInfo.After.List;continue;}
+            if(MarkdownPlainText.BlankLine(line)){
+                if(print){
+                    int columns=0;
+                    foreach(char c in line)columns+=c=='\t'?4:1;
+                    yield return printLists.RootParagraph(columns==0?PrintParseState.ZeroMargin:new Thickness(columns*size*.5,0,0,0),blockInfo.After.List);
+                    continue;
+                }
+                var blank=Para("",size,dark,file,imageLabel);int indent=line.Replace("\t","    ").Length;
+                if(indent>0)blank.Margin=new Thickness(indent*size*.5,0,0,0);
+                Add(doc,blank,lines,start,i,indent>0?"unlisted-indent:"+indent:"blank");
+                if(blockInfo.After.List!=null)listOwners[blank]=blockInfo.After.List;continue;
+            }
             if(quoteDepth==0&&MarkdownLivePreview.IsTocAt(blockInfo)){
                 if(tocEntries==null)tocEntries=MainWindow.ScanTocEntries(text);
                 for(int t=0;t<tocEntries.Count;t++){
@@ -571,10 +1087,10 @@ public static partial class Markdown {
             }
             string definitionId,definitionBody;bool note;if(ReferenceTable.CanDefine(blockInfo,quoteDepth)&&TryDefinition(line,out definitionId,out definitionBody,out note)&&referenceContext!=null&&(note?referenceContext.OwnedNoteNumber(definitionId,parseLineOffset+start,quoteDepth)>0:referenceContext.OwnsLink(definitionId,parseLineOffset+start,quoteDepth))){if(note){ReferenceTable.FootnoteBodyRange range;if(ReferenceTable.TryFootnoteBodyRange(lines,i,blockInfo,out range)){var body=new StringBuilder(definitionBody);while(i+1<range.EndLineExclusive){string continuation=lines[++i];body.Append('\n').Append(continuation,ReferenceTable.FootnoteContinuationStart(continuation),continuation.Length-ReferenceTable.FootnoteContinuationStart(continuation));}definitionBody=body.ToString();}string noteId=definitionId;var paragraph=Para(definitionBody,size,dark,file,imageLabel);paragraph.FontSize=size*.9;paragraph.Foreground=MutedInk(dark);int noteNumber=referenceContext==null?0:referenceContext.OwnedNoteNumber(noteId,parseLineOffset+start,quoteDepth);Inline marker;if(noteNumber>0){var markerRun=new Run(noteNumber+"."){Tag="marker",FontSize=size*.75,BaselineAlignment=BaselineAlignment.Superscript,Foreground=AccentInk(dark)};var link=new Hyperlink {Foreground=AccentInk(dark),ToolTip="[^"+noteId+"]"};link.Inlines.Add(markerRun);link.Resources["FootnoteRef"]=noteId;marker=link;}else marker=new Run("[^"+noteId+"]:"){Tag="marker"};if(paragraph.Inlines.FirstInline==null)paragraph.Inlines.Add(marker);else paragraph.Inlines.InsertBefore(paragraph.Inlines.FirstInline,marker);paragraph.Inlines.InsertAfter(marker,new Run(" "){Tag="marker"});Add(doc,paragraph,lines,start,i,"footnote:"+noteId);}else{var label=new TextBlock {Text=line,FontSize=size*.9,Foreground=MutedInk(dark),TextWrapping=TextWrapping.NoWrap};var paragraph=new Paragraph {Margin=new Thickness(0),LineHeight=Double.NaN};if(RichCopy)paragraph.Inlines.Add(new Run(line){FontSize=size*.9,Foreground=MutedInk(dark)});else paragraph.Inlines.Add(new InlineUIContainer(label));Add(doc,paragraph,lines,start,i,"reference");}continue;}
             MarkdownLivePreview.TableShape shape;
-            if(i+1<lines.Length&&blockInfo.After.TableHeader&&MarkdownLivePreview.TryTableShape(line,lines[i+1],out shape)) {
-                var table=new Table {CellSpacing=0,Margin=new Thickness(0,6,0,12)};var group=new TableRowGroup();table.RowGroups.Add(group);
-                string[] headers=Cells(line);for(int c=0;c<headers.Length;c++)table.Columns.Add(new TableColumn());
-                AddRow(group,headers,true,size,dark,file,imageLabel,MarkdownPlainText.HasOpenTrailingCell(line)?headers.Length-1:-1);AlignRow(group.Rows[group.Rows.Count-1],shape.Alignments);
+            if(i+1<lines.Length&&blockInfo.After.TableHeader&&(print?printState.TableShape(line,lines[i+1],out shape):MarkdownLivePreview.TryTableShape(line,lines[i+1],out shape))) {
+                var table=NewTable(print?printLists.Target(MarkdownLivePreview.OutputTableOwner(blockInfo)):null);
+                var group=new TableRowGroup();table.RowGroups.Add(group);
+                int columns=TableRowFromSource(table,group,line,0,true,shape.Alignments,size,dark,file,imageLabel,shape.HeaderCells);
                 MarkdownLivePreview.LineBlockInfo rowBlock;
                 blockState=MarkdownLivePreview.StepOutputBlock(lines,++i,frontMatter,blockState,out rowBlock);stepped=i;
                 while(i+1<lines.Length&&!MarkdownPlainText.BlankLine(lines[i+1])){
@@ -582,10 +1098,11 @@ public static partial class Markdown {
                     var nextState=MarkdownLivePreview.StepOutputBlock(lines,i+1,frontMatter,blockState,out rowBlock);
                     if(!MarkdownLivePreview.IsTableRowStateAt(rowBlock))break;
                     i++;stepped=i;blockState=nextState;
-                    string[] rawCells=Cells(lines[i]);
-                    AddRow(group,FitCells(rawCells,headers.Length),false,size,dark,file,imageLabel,MarkdownPlainText.HasOpenTrailingCell(lines[i])?rawCells.Length-1:-1);AlignRow(group.Rows[group.Rows.Count-1],shape.Alignments);
+                    TableRowFromSource(table,group,lines[i],columns,false,shape.Alignments,size,dark,file,imageLabel);
                 }
-                Add(doc,table,lines,start,i,"table");listOwners[table]=MarkdownLivePreview.OutputTableOwner(blockInfo);continue;
+                if(print)table.EndInit();
+                else{Add(doc,table,lines,start,i,"table");listOwners[table]=MarkdownLivePreview.OutputTableOwner(blockInfo);}
+                continue;
             }
             MarkdownLivePreview.HeadingRange heading;
             MarkdownLivePreview.LineBlockInfo underline;
@@ -593,59 +1110,96 @@ public static partial class Markdown {
             MarkdownLivePreview.ListPrefix prefix;
             bool isItem=MarkdownLivePreview.TryOutputListItem(line,blockInfo,out prefix);
             if(hasHeading&&!isItem){
-                var p=Para(heading.Body(line),size,dark,file,imageLabel);p.FontSize=size*HeadingScale(heading.Level);p.FontWeight=FontWeights.Bold;p.LineHeight=Double.NaN;
                 var headingOwner=MarkdownLivePreview.OutputHeadingOwner(blockInfo,underline);
+                string headingBody=print?printState.Slice(line,heading.BodyStart,heading.BodyEnd):heading.Body(line);
+                Paragraph p;
+                if(print&&headingOwner==null){
+                    p=printLists.RootParagraph(heading.Level==1?PrintParseState.FirstHeadingMargin:PrintParseState.HeadingMargin);
+                    printState.Heading(p,size,heading.Level);
+                    yield return p;
+                    FillParagraph(p,headingBody,size,dark,file,imageLabel,heading.BodyEnd==line.Length);
+                }else p=Para(headingBody,size,dark,file,imageLabel,heading.BodyEnd==line.Length,printTarget:print?printLists.Target(headingOwner):null,printHeading:heading.Level);
+                if(!print){p.FontSize=size*HeadingScale(heading.Level);p.FontWeight=FontWeights.Bold;p.LineHeight=Double.NaN;}
                 if(headingOwner!=null){
-                    listOwners[p]=headingOwner;
+                    if(!print)listOwners[p]=headingOwner;
                     int lead=underline.StateKnown?heading.BodyStart:heading.OpenStart;
                     if(lead>0)InsertFirst(p,new Run(line.Substring(0,lead)));
-                }else p.Margin=new Thickness(0,heading.Level==1?8:18,0,10);
+                }else if(!print)p.Margin=new Thickness(0,heading.Level==1?8:18,0,10);
                 if(underline.StateKnown){blockState=underline.After;stepped=++i;}
-                Add(doc,p,lines,start,i,"h:"+heading.Level);continue;
+                if(!print)Add(doc,p,lines,start,i,"h:"+heading.Level);
+                continue;
             }
             if(MarkdownLivePreview.IsOutputThematicBreak(line,blockInfo)){if(RichCopy){Add(doc,RichCopyRule(dark),lines,start,i,"rule");continue;}Add(doc,new BlockUIContainer(new System.Windows.Controls.Border {Height=1,Background=dark?Brush(110,118,130):Brush(220,222,226),Margin=new Thickness(0,10,0,10)}),lines,start,i,"rule");continue;}
             var quote=MarkdownLivePreview.QuoteMarkers(line,quoteDepth);
             if(quote.Depth>0){
                 var itemOwner=MarkdownLivePreview.ItemQuoteOwnerAt(blockInfo);
                 string body=MarkdownLivePreview.CollectQuoteRun(lines,frontMatter,quoteDepth,itemOwner,line.Substring(quote.FirstBodyStart),false,ref i,ref blockState,
-                    checkpoint==null?null:(Action)delegate{CheckPrintParse(checkpoint);});
+                    checkRange);
                 stepped=i;
-                var section=QuoteSection(body,size,family,foreground,dark,file,imageLabel);
-                if(itemOwner!=null)listOwners[section]=itemOwner;
-                Add(doc,section,lines,start,i,"quote");continue;
+                bool alert;
+                var section=QuoteSection(body,size,family,foreground,dark,file,imageLabel,true,false,out alert);
+                if(print)printLists.Quote(section,itemOwner,alert,start,i);
+                else{
+                    if(itemOwner!=null)listOwners[section]=itemOwner;
+                    Add(doc,section,lines,start,i,"quote");
+                }
+                continue;
             }
             if(isItem){
-                string body=line.Substring(prefix.Body),rawPrefix=line.Substring(0,prefix.Body);
+                string rawPrefix=print?null:line.Substring(0,prefix.Body);
                 bool checkedBox=prefix.Checked;
+                bool? printTask=print&&prefix.Task?(bool?)checkedBox:null;
+                var itemTarget=print?printLists.StartItem(prefix,blockInfo.After.List):null;
                 Block itemBlock;
                 if(hasHeading){
-                    var p=Para(heading.Body(line),size,dark,file,imageLabel);
-                    p.FontSize=size*HeadingScale(heading.Level);p.FontWeight=FontWeights.Bold;p.LineHeight=Double.NaN;
-                    p.Margin=new Thickness(0,heading.Level==1?8:18,0,10);
-                    if(prefix.Task)InsertFirst(p,TaskBox(p,checkedBox));
+                    var p=Para(print?printState.Slice(line,heading.BodyStart,heading.BodyEnd):heading.Body(line),size,dark,file,imageLabel,heading.BodyEnd==line.Length,printTarget:itemTarget,printMargin:print?PrintParseState.ItemMargin:null,printHeading:heading.Level,printTask:printTask);
+                    if(!print)StyleHeading(p,size,heading.Level);
+                    if(!print&&prefix.Task)AddTaskBox(p,checkedBox);
                     itemBlock=p;
                 }else{
+                    string body=print?printState.Slice(line,prefix.Body,line.Length):line.Substring(prefix.Body);
                     var itemQuote=MarkdownLivePreview.QuoteMarkers(body,quoteDepth);
                     if(itemQuote.Depth>0){
-                        var section=QuoteSection(body.Substring(itemQuote.FirstBodyStart),size,family,foreground,dark,file,imageLabel);
-                        var first=section.Blocks.FirstBlock as Paragraph;
-                        if(prefix.Task&&first!=null)InsertFirst(first,TaskBox(first,checkedBox,QuoteTaskBoxWidth));
+                        string quoted=MarkdownLivePreview.CollectQuoteRun(lines,frontMatter,quoteDepth,MarkdownLivePreview.ItemQuoteOwnerAt(blockInfo),
+                            body.Substring(itemQuote.FirstBodyStart),true,ref i,ref blockState,checkRange);
+                        stepped=i;
+                        var section=QuoteSection(quoted,size,family,foreground,dark,file,imageLabel);
+                        if(prefix.Task){
+                            Block first=section.Blocks.FirstBlock;
+                            while(first is Section)first=((Section)first).Blocks.FirstBlock;
+                            var paragraph=first as Paragraph;
+                            if(paragraph==null){
+                                paragraph=new Paragraph();
+                                if(section.Blocks.FirstBlock==null)section.Blocks.Add(paragraph);
+                                else section.Blocks.InsertBefore(section.Blocks.FirstBlock,paragraph);
+                            }
+                            AddTaskBox(paragraph,checkedBox,QuoteTaskBoxWidth);
+                        }
+                        if(print){section.SetValue(Block.MarginProperty,PrintParseState.ItemMargin);itemTarget.Add(section);}
                         itemBlock=section;
                     }else{
-                        var p=Para(body,size,dark,file,imageLabel);
-                        Inline marker=prefix.Task?TaskBox(p,checkedBox):new Run(prefix.Ordered?rawPrefix:"•  "){Tag="marker"};
-                        InsertFirst(p,marker);p.Margin=new Thickness(12+Math.Min(100,prefix.Start*5),2,0,4);
+                        var p=Para(body,size,dark,file,imageLabel,printTarget:itemTarget,printMargin:print?PrintParseState.ItemMargin:null,printTask:printTask);
+                        if(!print){
+                            if(prefix.Task)AddTaskBox(p,checkedBox);
+                            else InsertFirst(p,new Run(prefix.Ordered?rawPrefix:"•  "){Tag="marker"});
+                            p.Margin=new Thickness(12+Math.Min(100,prefix.Start*5),2,0,4);
+                        }
                         itemBlock=p;
                     }
                 }
+                if(print)continue;
                 listItems.Add(itemBlock,new ParsedListItem {Prefix=prefix,Item=blockInfo.After.List});
                 Add(doc,itemBlock,lines,start,i,(itemBlock is Section?"listquote:":"list:")+rawPrefix);continue;
             }
+            if(print){printLists.Text(line,blockInfo.After.List,size,dark,file,imageLabel);continue;}
             var continuationPara=Para(line,size,dark,file,imageLabel);
             if(blockInfo.After.List!=null)listOwners[continuationPara]=blockInfo.After.List;
             Add(doc,continuationPara,lines,start,i,"");
-        }Stage("nest-start",lines.Length);NestLists(doc,listItems,listOwners,new ParseContext {Size=size,Family=family,Foreground=foreground,Dark=dark,File=file,ImageLabel=imageLabel});Stage("parse-complete",lines.Length);return doc;
-        }finally{htmlListDepth=previousHtmlListDepth;parseCoreDepth--;MermaidOutput.EndDocument();}
+        }
+        Stage("nest-start",lines.Length);
+        if(print)printLists.FinishQuotes(lines,size,family,foreground,dark,file,imageLabel);
+        else NestLists(doc,listItems,listOwners,new ParseContext {Size=size,Family=family,Foreground=foreground,Dark=dark,File=file,ImageLabel=imageLabel});
+        Stage("parse-complete",lines.Length);
     }
     internal static void SetListIndent(System.Windows.Documents.List list){
         double ideal,error=0;
@@ -660,7 +1214,10 @@ public static partial class Markdown {
         var margin=new Thickness(left,list.Margin.Top,list.Margin.Right,list.Margin.Bottom);
         if(list.Margin!=margin)list.Margin=margin;
     }
-    static double ListSlot(System.Windows.Documents.List list){return list.MarkerStyle==TextMarkerStyle.Decimal?MarkdownLivePreview.NumberSlot(list.FontFamily,list.FontSize):18;}
+    static double ListSlot(System.Windows.Documents.List list){
+        if(list.MarkerStyle!=TextMarkerStyle.Decimal)return 18;
+        return PrintMode?printState.NumberSlot(list.FontFamily,list.FontSize):MarkdownLivePreview.NumberSlot(list.FontFamily,list.FontSize);
+    }
     // FlowDocument list margins cannot go negative when a child marker needs less space than its parent's marker.
     static double ListError(System.Windows.Documents.List list){
         if(list==null)return 0;
@@ -679,7 +1236,110 @@ public static partial class Markdown {
         }
         return error;
     }
-    sealed class ListLevel {internal MarkdownLivePreview.ListState Item;internal System.Windows.Documents.List List;internal ListItem Last;}
+    sealed class PrintList : System.Windows.Documents.List {
+        static PrintList(){
+            var type=typeof(PrintList);
+            MarginProperty.OverrideMetadata(type,new FrameworkPropertyMetadata(PrintParseState.ListMargin));
+            PaddingProperty.OverrideMetadata(type,new FrameworkPropertyMetadata(PrintParseState.ZeroMargin));
+            MarkerStyleProperty.OverrideMetadata(type,new FrameworkPropertyMetadata(TextMarkerStyle.None));
+        }
+    }
+    sealed class ListLevel {internal MarkdownLivePreview.ListState Item;internal System.Windows.Documents.List List;internal ListItem Last;internal ListItemCollection Entries;}
+    sealed class PrintLists {
+        readonly FlowDocument document;
+        readonly BlockCollection root;
+        readonly List<ListLevel> levels=new List<ListLevel>();
+        readonly List<Block> pending=new List<Block>();
+        struct Join {
+            internal ListItem Item;
+            internal Section Previous,Incoming;
+            internal int First,Last;
+            internal bool Alert;
+        }
+        List<Join> joins;
+        HashSet<Section> quotes;
+        internal PrintLists(FlowDocument document){this.document=document;root=document.Blocks;}
+        void CheckTail(){
+            if(levels.Count==0)return;
+            Block tail=pending.Count==0?levels[0].List:pending[pending.Count-1];
+            if(root.LastBlock!=tail){levels.Clear();pending.Clear();}
+        }
+        void FlushBlanks(){
+            if(pending.Count>0)AttachListBlanks(document,pending,levels[levels.Count-1].Last,null);
+        }
+        internal BlockCollection StartItem(MarkdownLivePreview.ListPrefix prefix,MarkdownLivePreview.ListState item){
+            CheckTail();FlushBlanks();
+            while(levels.Count>0&&levels[levels.Count-1].Item!=item.Parent&&
+                !MarkdownLivePreview.OutputListSiblings(levels[levels.Count-1].Item,item))levels.RemoveAt(levels.Count-1);
+            ListLevel level=levels.Count==0?null:levels[levels.Count-1];
+            if(level==null||!MarkdownLivePreview.OutputListSiblings(level.Item,item)){
+                var list=new PrintList();
+                if(!prefix.Task)list.MarkerStyle=prefix.Ordered?TextMarkerStyle.Decimal:TextMarkerStyle.Disc;
+                if(prefix.Ordered&&item.Number!=list.StartIndex)list.StartIndex=item.Number;
+                if(level==null)root.Add(list);else level.Last.Blocks.Add(list);
+                if(level!=null||prefix.Ordered)SetListIndent(list);
+                level=new ListLevel {List=list,Entries=list.ListItems};levels.Add(level);
+            }
+            level.Item=item;
+            var entry=new ListItem();
+            if(prefix.Task)entry.Tag=prefix.Checked?"task:x":"task: ";
+            level.Entries.Add(entry);level.Last=entry;
+            return entry.Blocks;
+        }
+        ListItem Parent(MarkdownLivePreview.ListState owner,bool blank=false){
+            if(owner==null){
+                if(levels.Count!=0){levels.Clear();pending.Clear();}
+                return null;
+            }
+            CheckTail();
+            int keep=levels.Count-1;
+            while(keep>=0&&levels[keep].Item!=owner)keep--;
+            if(keep<0){levels.Clear();pending.Clear();return null;}
+            if(!blank)FlushBlanks();
+            if(keep+1<levels.Count)levels.RemoveRange(keep+1,levels.Count-keep-1);
+            return levels[keep].Last;
+        }
+        internal BlockCollection Target(MarkdownLivePreview.ListState owner){
+            var item=Parent(owner);
+            return item==null?root:item.Blocks;
+        }
+        internal void Text(string line,MarkdownLivePreview.ListState owner,double size,bool dark,string file,string imageLabel){
+            var item=Parent(owner);
+            Para(line,size,dark,file,imageLabel,printTarget:item==null?root:item.Blocks,printMargin:item==null?null:PrintParseState.ItemMargin);
+        }
+        internal Paragraph RootParagraph(object margin=null,MarkdownLivePreview.ListState blankOwner=null){
+            var paragraph=NewParagraph(margin);
+            if(Parent(blankOwner,true)!=null)pending.Add(paragraph);
+            return paragraph;
+        }
+        internal void Quote(Section section,MarkdownLivePreview.ListState owner,bool alert,int first,int last){
+            bool canJoin=pending.Count==0&&levels.Count>0&&levels[levels.Count-1].Item==owner;
+            var item=Parent(owner);
+            if(item==null){root.Add(section);return;}
+            var previous=canJoin?item.Blocks.LastBlock as Section:null;
+            if(previous==null||quotes==null||!quotes.Contains(previous)){
+                section.SetValue(Block.MarginProperty,PrintParseState.ItemMargin);
+                item.Blocks.Add(section);
+                if(quotes==null)quotes=new HashSet<Section>();
+                quotes.Add(section);
+                return;
+            }
+            if(joins==null)joins=new List<Join>();
+            joins.Add(new Join {Item=item,Previous=previous,Incoming=section,First=first,Last=last,Alert=alert});
+        }
+        internal void FinishQuotes(string[] lines,double size,string family,Brush foreground,bool dark,string file,string imageLabel){
+            if(joins==null)return;
+            foreach(var join in joins){
+                if(printParseCheckpoint!=null)CheckPrintParse(printParseCheckpoint);
+                var incoming=join.Incoming;
+                if(join.Alert){
+                    string raw=String.Join("\n",lines,join.First,join.Last-join.First+1);
+                    incoming=QuoteSection(QuoteBodyOf(TrimListQuote(raw)),size,family,foreground,dark,file,imageLabel,false);
+                }
+                JoinQuoteBlocks(join.Item,join.Previous,incoming);
+            }
+        }
+    }
     struct ParsedListItem {internal MarkdownLivePreview.ListPrefix Prefix;internal MarkdownLivePreview.ListState Item;}
     sealed class ParseContext {internal double Size;internal string Family;internal Brush Foreground;internal bool Dark;internal string File;internal string ImageLabel;}
     static void NestLists(FlowDocument document,Dictionary<Block,ParsedListItem> listItems,Dictionary<Block,MarkdownLivePreview.ListState> owners,ParseContext context){
@@ -730,36 +1390,45 @@ public static partial class Markdown {
                 SetListIndent(list);level=new ListLevel {List=list};levels.Add(level);
             }
             level.Item=item;
-            originals[levels[0].List].Add(meta.Original);document.Blocks.Remove(block);
+            originals[levels[0].List].Add(meta.Original);
+            document.Blocks.Remove(block);
             var paragraph=block as Paragraph;
             if(!prefix.Task&&paragraph!=null&&paragraph.Inlines.FirstInline!=null&&Object.Equals(paragraph.Inlines.FirstInline.Tag,"marker"))paragraph.Inlines.Remove(paragraph.Inlines.FirstInline);
             block.Margin=new Thickness(0,2,0,4);
-            MarkdownWriter.Track(block,paragraph==null?"quote":"",meta.Original.Substring(prefix.Body));
+            string itemOriginal=meta.Original.Substring(prefix.Body);
+            MarkdownWriter.Track(block,paragraph==null?"quote":"",paragraph==null?TrimListQuote(itemOriginal):itemOriginal);
             var listItem=new ListItem();listItem.Blocks.Add(block);if(prefix.Task)listItem.Tag=prefix.Checked?"task:x":"task: ";
             level.List.ListItems.Add(listItem);level.Last=listItem;
         }
         foreach(var original in originals)MarkdownWriter.Track(original.Key,"listblock",String.Join("\n",original.Value));
     }
     static void AttachListBlanks(FlowDocument document,List<Block> pending,ListItem item,List<string> original){
-        foreach(Block blank in pending){document.Blocks.Remove(blank);item.Blocks.Add(blank);original.Add(((BlockMeta)blank.Tag).Original);}
+        foreach(Block blank in pending){document.Blocks.Remove(blank);item.Blocks.Add(blank);if(original!=null)original.Add(((BlockMeta)blank.Tag).Original);}
         pending.Clear();
     }
-    static void AppendListQuote(ListItem target,Section section,BlockMeta meta,bool canJoin,ParseContext context){
+    static string TrimListQuote(string original){
         var trimmed=new StringBuilder();bool firstLine=true;
-        foreach(string quoteLine in meta.Original.Split('\n')){if(!firstLine)trimmed.Append('\n');firstLine=false;trimmed.Append(quoteLine.TrimStart(' ','\t'));}
+        foreach(string quoteLine in original.Split('\n')){if(!firstLine)trimmed.Append('\n');firstLine=false;trimmed.Append(quoteLine.TrimStart(' ','\t'));}
+        return trimmed.ToString();
+    }
+    static void JoinQuoteBlocks(ListItem target,Section joined,Section incoming){
+        string taskTag=target.Tag as string;bool task=taskTag!=null&&taskTag.StartsWith("task:");
+        while(incoming.Blocks.FirstBlock!=null){Block moved=incoming.Blocks.FirstBlock;incoming.Blocks.Remove(moved);if(task)moved.Margin=new Thickness(moved.Margin.Left+QuoteTaskBoxWidth+QuoteTaskBoxGap,moved.Margin.Top,moved.Margin.Right,moved.Margin.Bottom);joined.Blocks.Add(moved);}
+    }
+    static void AppendListQuote(ListItem target,Section section,BlockMeta meta,bool canJoin,ParseContext context){
+        string trimmed=TrimListQuote(meta.Original);
         Section joined=canJoin?target.Blocks.LastBlock as Section:null;
         BlockMeta joinedMeta=joined==null?null:joined.Tag as BlockMeta;
         if(joinedMeta==null||joinedMeta.Kind!="quote")joined=null;
         if(joined!=null){
             Section incoming=section;
             var incomingTitle=section.Blocks.FirstBlock as Paragraph;var incomingMeta=incomingTitle==null?null:incomingTitle.Tag as BlockMeta;
-            if(incomingMeta!=null&&incomingMeta.Kind.StartsWith("alert:")&&context!=null)incoming=QuoteSection(QuoteBodyOf(trimmed.ToString()),context.Size,context.Family,context.Foreground,context.Dark,context.File,context.ImageLabel,false);
-            string taskTag=target.Tag as string;bool task=taskTag!=null&&taskTag.StartsWith("task:");
-            while(incoming.Blocks.FirstBlock!=null){Block moved=incoming.Blocks.FirstBlock;incoming.Blocks.Remove(moved);if(task)moved.Margin=new Thickness(moved.Margin.Left+QuoteTaskBoxWidth+QuoteTaskBoxGap,moved.Margin.Top,moved.Margin.Right,moved.Margin.Bottom);joined.Blocks.Add(moved);}
-            MarkdownWriter.Track(joined,"quote",joinedMeta.Original+"\n"+trimmed.ToString());
+            if(incomingMeta!=null&&incomingMeta.Kind.StartsWith("alert:")&&context!=null)incoming=QuoteSection(QuoteBodyOf(trimmed),context.Size,context.Family,context.Foreground,context.Dark,context.File,context.ImageLabel,false);
+            JoinQuoteBlocks(target,joined,incoming);
+            MarkdownWriter.Track(joined,"quote",joinedMeta.Original+"\n"+trimmed);
         }else{
             section.Margin=new Thickness(0,2,0,4);
-            MarkdownWriter.Track(section,"quote",trimmed.ToString());
+            MarkdownWriter.Track(section,"quote",trimmed);
             target.Blocks.Add(section);
         }
     }
@@ -772,20 +1441,86 @@ public static partial class Markdown {
         }
         return result.ToString();
     }
-    static void Add(FlowDocument doc,Block block,string[] lines,int from,int to,string kind){MarkHistoryReferences(block);doc.Blocks.Add(block);MarkdownWriter.Track(block,kind,String.Join("\n",lines,from,Math.Min(to,lines.Length-1)-from+1));}
+    static void Add(FlowDocument doc,Block block,string[] lines,int from,int to,string kind){
+        if(PrintMode){doc.Blocks.Add(block);return;}
+        MarkHistoryReferences(block);doc.Blocks.Add(block);MarkdownWriter.Track(block,kind,String.Join("\n",lines,from,Math.Min(to,lines.Length-1)-from+1));
+    }
     static readonly DependencyProperty historyGlobalReferencesProperty=DependencyProperty.RegisterAttached("HistoryGlobalReferences",typeof(bool),typeof(Markdown),new PropertyMetadata(false));
     internal static bool HistoryHasGlobalReferences(Block block){return (bool)block.GetValue(historyGlobalReferencesProperty);}
     static void MarkHistoryReferences(FrameworkContentElement element){if(referenceContext!=null&&(referenceContext.Links.Count>0||referenceContext.Notes.Count>0))element.SetValue(historyGlobalReferencesProperty,true);}
     const double QuoteTaskBoxWidth=16;
     const double QuoteTaskBoxGap=6;
-    static Inline TaskBox(Paragraph paragraph,bool done){return TaskBox(paragraph,done,0);}
-    static Inline TaskBox(Paragraph paragraph,bool done,double width){if(RichCopy)return new Run(done?"☑ ":"☐ "){Tag="marker"};var box=new CheckBox {IsChecked=done,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,QuoteTaskBoxGap,0),ToolTip=new ToolTip {Content="체크/해제 | 저장 필요",Padding=new Thickness(6,3,6,3),MinHeight=0,Height=Double.NaN}};if(width>0)box.Width=width;var marker=new InlineUIContainer(box){Tag="marker",BaselineAlignment=BaselineAlignment.Center};box.ToolTipOpening+=delegate{var owner=Window.GetWindow(box) as MainWindow;if(owner!=null)((ToolTip)box.ToolTip).Content=new TextBlock {Text=owner.TaskTooltip(),FontSize=12,LineHeight=Double.NaN,LineStackingStrategy=LineStackingStrategy.MaxHeight,Margin=new Thickness(0)};};return marker;}
-    static void InsertFirst(Paragraph paragraph,Inline inline){if(paragraph.Inlines.FirstInline==null)paragraph.Inlines.Add(inline);else paragraph.Inlines.InsertBefore(paragraph.Inlines.FirstInline,inline);}
+    const string TaskTipText="체크/해제 | 저장 필요";
+    sealed class PrintTaskFaces {
+        VisualBrush marked,empty;
+        internal VisualBrush Get(CheckBox task){
+            bool done=task.IsChecked==true;
+            var face=done?marked:empty;
+            if(face!=null)return face;
+            var model=new CheckBox {Style=null,IsChecked=done,IsHitTestVisible=false,Focusable=false,Width=task.Width,VerticalAlignment=VerticalAlignment.Center};
+            model.Measure(new Size(Double.PositiveInfinity,Double.PositiveInfinity));
+            var bounds=new Rect(model.DesiredSize);
+            model.Arrange(bounds);
+            face=new VisualBrush {AutoLayoutContent=false,ViewboxUnits=BrushMappingMode.Absolute,Viewbox=bounds,Visual=model};
+            if(done)marked=face;else empty=face;
+            return face;
+        }
+    }
+    sealed class PrintTaskCheckBox : CheckBox {
+        readonly PrintTaskFaces faces;
+        static PrintTaskCheckBox(){
+            var type=typeof(PrintTaskCheckBox);
+            OverridesDefaultStyleProperty.OverrideMetadata(type,new FrameworkPropertyMetadata(true));
+            IsHitTestVisibleProperty.OverrideMetadata(type,new FrameworkPropertyMetadata(false));
+            FocusableProperty.OverrideMetadata(type,new FrameworkPropertyMetadata(false));
+            VerticalAlignmentProperty.OverrideMetadata(type,new FrameworkPropertyMetadata(VerticalAlignment.Center));
+            MarginProperty.OverrideMetadata(type,new FrameworkPropertyMetadata(new Thickness(0,0,QuoteTaskBoxGap,0)));
+            ToolTipProperty.OverrideMetadata(type,new FrameworkPropertyMetadata(TaskTipText));
+        }
+        internal PrintTaskCheckBox(PrintTaskFaces faces){this.faces=faces;}
+        protected override Size MeasureOverride(Size availableSize){return faces.Get(this).Viewbox.Size;}
+        protected override void OnRender(DrawingContext context){
+            var face=faces.Get(this);
+            context.DrawRectangle(face,null,face.Viewbox);
+        }
+        protected override void OnToolTipOpening(ToolTipEventArgs e){
+            UpdateTaskTip(this,e);
+            base.OnToolTipOpening(e);
+        }
+    }
+    static ToolTip NewTaskTip(){return new ToolTip {Content=TaskTipText,Padding=new Thickness(6,3,6,3),MinHeight=0,Height=Double.NaN};}
+    static void UpdateTaskTip(object sender,ToolTipEventArgs e){
+        var box=(CheckBox)sender;
+        var tip=box.ToolTip as ToolTip;
+        if(tip==null)box.ToolTip=tip=NewTaskTip();
+        var owner=Window.GetWindow(box) as MainWindow;
+        if(owner!=null)tip.Content=new TextBlock {Text=owner.TaskTooltip(),FontSize=12,LineHeight=Double.NaN,LineStackingStrategy=LineStackingStrategy.MaxHeight,Margin=new Thickness(0)};
+    }
+    static void AddTaskBox(Paragraph paragraph,bool done,double width=0){
+        if(RichCopy){InsertFirst(paragraph,new Run(done?"☑ ":"☐ "){Tag="marker"});return;}
+        if(PrintMode){
+            var task=new PrintTaskCheckBox(printState.TaskFaces(width>0));
+            if(done)task.IsChecked=true;
+            if(width>0)task.Width=width;
+            new InlineUIContainer(task,paragraph.ContentStart){Tag="marker",BaselineAlignment=BaselineAlignment.Center};
+            return;
+        }
+        var box=new CheckBox {IsChecked=done,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,QuoteTaskBoxGap,0),ToolTip=NewTaskTip()};
+        if(width>0)box.Width=width;
+        box.ToolTipOpening+=UpdateTaskTip;
+        InsertFirst(paragraph,new InlineUIContainer(box){Tag="marker",BaselineAlignment=BaselineAlignment.Center});
+    }
+    static void InsertFirst(Paragraph paragraph,Inline inline){var items=paragraph.Inlines;var first=items.FirstInline;if(first==null)items.Add(inline);else items.InsertBefore(first,inline);}
     static Section QuoteSection(string body,double size,string family,Brush foreground,bool dark,string file,string imageLabel){return QuoteSection(body,size,family,foreground,dark,file,imageLabel,true,false);}
     static Section QuoteSection(string body,double size,string family,Brush foreground,bool dark,string file,string imageLabel,bool alerts,bool keepHtmlList=false){
+        bool hasAlert;
+        return QuoteSection(body,size,family,foreground,dark,file,imageLabel,alerts,keepHtmlList,out hasAlert);
+    }
+    static Section QuoteSection(string body,double size,string family,Brush foreground,bool dark,string file,string imageLabel,bool alerts,bool keepHtmlList,out bool hasAlert){
         int alertEnd=0,alertTitle=0;string alertWord=null;int newline=body.IndexOf('\n');
         string firstLine=newline<0?body:body.Substring(0,newline);
         AlertKind alert=alerts?MarkdownPlainText.AlertMarker(firstLine,0,out alertEnd,out alertTitle,out alertWord):AlertKind.None;
+        hasAlert=alert!=AlertKind.None;
         int previousHtmlListDepth=htmlListDepth;
         if(!keepHtmlList)htmlListDepth=0;
         quoteDepth++;
@@ -795,7 +1530,11 @@ public static partial class Markdown {
         var section=new Section {BorderThickness=new Thickness(alert==AlertKind.None?3:4,0,0,0),BorderBrush=alert==AlertKind.None?(dark?Brush(152,162,181):Brush(130,140,160)):AlertBrush(alert,dark),Padding=new Thickness(14,5,8,5),Margin=new Thickness(0,5,0,10),Foreground=dark?Brush(194,200,210):Brush(95,103,116)};
         if(alert!=AlertKind.None)section.Blocks.Add(AlertTitle(alert,alertWord,alertTitle<firstLine.Length?firstLine.Substring(alertTitle).TrimEnd(' ','\t'):null,firstLine,size,dark,file,imageLabel));
         while(child!=null&&child.Blocks.FirstBlock!=null){var block=child.Blocks.FirstBlock;child.Blocks.Remove(block);section.Blocks.Add(block);}return section;}
-    static SolidColorBrush AlertBrush(AlertKind kind,bool dark){var brush=new SolidColorBrush((Color)ColorConverter.ConvertFromString(AlertArt.Hex(kind,dark)));brush.Freeze();return brush;}
+    static SolidColorBrush AlertBrush(AlertKind kind,bool dark){
+        Color color=(Color)ColorConverter.ConvertFromString(AlertArt.Hex(kind,dark));
+        if(PrintMode)return printState.Ink(color);
+        var brush=new SolidColorBrush(color);brush.Freeze();return brush;
+    }
     static Paragraph AlertTitle(AlertKind kind,string word,string own,string source,double size,bool dark,string file,string imageLabel){
         var title=own!=null?Para(own,size,dark,file,imageLabel):new Paragraph(new Run(MarkdownPlainText.AlertDefaultTitle(kind,word))){Margin=new Thickness(0),LineHeight=Double.NaN};
         SolidColorBrush color=AlertBrush(kind,dark);
@@ -806,42 +1545,132 @@ public static partial class Markdown {
         if(dots!=null)canvas.Children.Add(new System.Windows.Shapes.Path {Data=dots,Fill=color});
         var box=new Viewbox {Width=Math.Round(size*.85),Height=Math.Round(size*.85),Child=canvas,Margin=new Thickness(0,0,6,0)};
         if(!RichCopy)InsertFirst(title,new InlineUIContainer(box) {Tag="marker",BaselineAlignment=BaselineAlignment.Center});
-        MarkdownWriter.Track(title,"alert:"+source,source);
+        if(!PrintMode)MarkdownWriter.Track(title,"alert:"+source,source);
         return title;
     }
     static bool TableDelimiterLine(string line){return MarkdownPlainText.TableDelimiter(line);}
-    static string[] Cells(string line){return MarkdownPlainText.Cells(line);}
+    static int TableRowFromSource(Table table,TableRowGroup group,string line,int columns,bool header,List<MarkdownLivePreview.TableAlignment> alignment,double size,bool dark,string file,string imageLabel,List<MarkdownLivePreview.Cell> headerCells=null){
+        if(!PrintMode){
+            string[] raw=MarkdownPlainText.Cells(line);
+            if(header){columns=raw.Length;for(int i=0;i<columns;i++)table.Columns.Add(new TableColumn());}
+            AddRow(group,header?raw:FitCells(raw,columns),header,size,dark,file,imageLabel,MarkdownPlainText.HasOpenTrailingCell(line)?raw.Length-1:-1);
+            AlignRow(group.Rows[group.Rows.Count-1],alignment);
+            return columns;
+        }
+        var escaped=line.IndexOf("\\|",StringComparison.Ordinal)>=0?MarkdownPlainText.Cells(line):null;
+        var spans=escaped==null?headerCells??printState.Cells(line):null;
+        int count=escaped==null?spans.Count:escaped.Length;
+        bool open=escaped==null?count>0&&spans[count-1].End==line.Length:MarkdownPlainText.HasOpenTrailingCell(line);
+        if(header){columns=count;for(int i=0;i<columns;i++)table.Columns.Add(new TableColumn());}
+        var row=new TableRow();
+        if(header)row.SetValue(TextElement.FontWeightProperty,PrintParseState.BoldWeight);
+        group.Rows.Add(row);
+        var rowCells=row.Cells;
+        for(int i=0;i<columns;i++){
+            string text="";
+            if(i<count){
+                if(escaped!=null)text=escaped[i].Trim();
+                else{
+                    var span=spans[i];int a=span.Start,b=span.End;
+                    while(a<b&&Char.IsWhiteSpace(line[a]))a++;
+                    while(b>a&&Char.IsWhiteSpace(line[b-1]))b--;
+                    text=printState.Slice(line,a,b);
+                }
+            }
+            var marker=i<alignment.Count?alignment[i]:MarkdownLivePreview.TableAlignment.Default;
+            TextAlignment value=marker==MarkdownLivePreview.TableAlignment.Center?TextAlignment.Center:marker==MarkdownLivePreview.TableAlignment.Right?TextAlignment.Right:TextAlignment.Left;
+            var cell=NewPrintCell(header,dark,value);rowCells.Add(cell);
+            if(i<alignment.Count&&value==TextAlignment.Left&&cell.TextAlignment!=value)SetPrintAlignment(cell,value);
+            Para(text,size,dark,file,imageLabel,open&&i==count-1,cell.Blocks,printAlignment:marker==MarkdownLivePreview.TableAlignment.Default?(TextAlignment?)null:value);
+        }
+        return columns;
+    }
+    static void SetPrintAlignment(TextElement element,TextAlignment alignment){
+        element.SetValue(Block.TextAlignmentProperty,alignment==TextAlignment.Center?PrintParseState.Center:alignment==TextAlignment.Right?PrintParseState.Right:PrintParseState.Left);
+    }
     static string[] FitCells(string[] cells,int count){if(cells.Length==count)return cells;var fit=new string[count];for(int i=0;i<count;i++)fit[i]=i<cells.Length?cells[i]:"";return fit;}
     static void AlignRow(TableRow row,List<MarkdownLivePreview.TableAlignment> alignment){for(int i=0;i<row.Cells.Count&&i<alignment.Count;i++){var marker=alignment[i];TextAlignment value=marker==MarkdownLivePreview.TableAlignment.Center?TextAlignment.Center:marker==MarkdownLivePreview.TableAlignment.Right?TextAlignment.Right:TextAlignment.Left;row.Cells[i].TextAlignment=value;if(marker!=MarkdownLivePreview.TableAlignment.Default){var paragraph=row.Cells[i].Blocks.FirstBlock as Paragraph;if(paragraph!=null)paragraph.TextAlignment=value;}}}
-    static void AddRow(TableRowGroup group,string[] cells,bool header,double size,bool dark,string file,string imageLabel,int openTrailingCell=-1){var row=new TableRow();group.Rows.Add(row);for(int i=0;i<cells.Length;i++){var c=new TableCell(Para(cells[i].Trim(),size,dark,file,imageLabel,i==openTrailingCell)){BorderBrush=dark?Brush(112,124,142):Brush(173,184,198),BorderThickness=new Thickness(.5),Padding=new Thickness(10,6,10,6)};if(header){c.FontWeight=FontWeights.Bold;c.Background=dark?Brush(68,77,92):Brush(225,231,238);}row.Cells.Add(c);}}
-    static void AddHtmlTableInlines(InlineCollection dest,HtmlTableRun[] runs,bool dark){
+    class PrintTableCell : TableCell {
+        static PrintTableCell(){
+            var type=typeof(PrintTableCell);
+            BorderBrushProperty.OverrideMetadata(type,new FrameworkPropertyMetadata(PrintParseState.LightBorder));
+            BorderThicknessProperty.OverrideMetadata(type,new FrameworkPropertyMetadata(PrintParseState.CellBorder));
+            PaddingProperty.OverrideMetadata(type,new FrameworkPropertyMetadata(PrintParseState.CellPadding));
+        }
+    }
+    sealed class PrintHeaderCell : PrintTableCell {
+        static PrintHeaderCell(){
+            BackgroundProperty.OverrideMetadata(typeof(PrintHeaderCell),new FrameworkPropertyMetadata(Ui.SolidBrush(255,225,231,238,true)));
+        }
+    }
+    static TableCell NewPrintCell(bool header,bool dark,TextAlignment alignment){
+        var cell=header?new PrintHeaderCell():new PrintTableCell();
+        if(alignment!=TextAlignment.Left)SetPrintAlignment(cell,alignment);
+        if(dark){cell.BorderBrush=Brush(112,124,142);if(header)cell.Background=Brush(68,77,92);}
+        return cell;
+    }
+    sealed class PrintTable : Table {
+        static PrintTable(){
+            CellSpacingProperty.OverrideMetadata(typeof(PrintTable),new FrameworkPropertyMetadata(0.0));
+            MarginProperty.OverrideMetadata(typeof(PrintTable),new FrameworkPropertyMetadata(PrintParseState.BlockMargin));
+        }
+    }
+    static Table NewTable(BlockCollection printTarget){
+        if(printTarget==null)return new Table {CellSpacing=0,Margin=new Thickness(0,6,0,12)};
+        var table=new PrintTable();
+        table.BeginInit();
+        SetPrintAlignment(table,TextAlignment.Left);
+        printTarget.Add(table);
+        return table;
+    }
+    static TableCell NewCell(Paragraph paragraph,bool dark){
+        var cell=new TableCell(paragraph);
+        cell.BorderBrush=dark?Brush(112,124,142):Brush(173,184,198);
+        cell.BorderThickness=new Thickness(.5);cell.Padding=new Thickness(10,6,10,6);
+        return cell;
+    }
+    static void AddRow(TableRowGroup group,string[] cells,bool header,double size,bool dark,string file,string imageLabel,int openTrailingCell=-1){
+        var row=new TableRow();group.Rows.Add(row);
+        for(int i=0;i<cells.Length;i++){
+            var c=NewCell(Para(cells[i].Trim(),size,dark,file,imageLabel,i==openTrailingCell),dark);
+            if(header){c.FontWeight=FontWeights.Bold;c.Background=dark?Brush(68,77,92):Brush(225,231,238);}
+            row.Cells.Add(c);
+        }
+    }
+    static void AddHtmlTableInlines(Paragraph paragraph,HtmlTableRun[] runs,bool dark){
         if(runs==null)return;
-        var codeFont=new FontFamily("Consolas, Malgun Gothic");
+        bool print=PrintMode;
+        var dest=print?null:paragraph.Inlines;
+        var append=print&&runs.Length>1?PrintAppend(paragraph):null;
+        var codeFont=CodeFont();
         Brush codeBg=RichCopy?Brushes.Transparent:(dark?Brush(73,83,99):Brush(225,230,238));
         for(int i=0;i<runs.Length;i++){
             HtmlTableRun r=runs[i];
-            if(r.Break){dest.Add(new LineBreak());continue;}
+            if(r.Break){(dest??paragraph.Inlines).Add(new LineBreak());continue;}
             if(string.IsNullOrEmpty(r.Text))continue;
-            var run=new Run(r.Code?r.Text:MarkdownPlainText.EmojiText(r.Text));
-            if(r.Bold)run.FontWeight=FontWeights.Bold;
-            if(r.Italic)run.FontStyle=FontStyles.Italic;
-            if(r.Code){run.FontFamily=codeFont;run.Background=codeBg;}
+            string text=r.Code?r.Text:MarkdownPlainText.EmojiText(r.Text);
+            var run=print?new Run(text,append??paragraph.ContentEnd):new Run(text);
+            if(r.Bold){if(print)run.SetValue(TextElement.FontWeightProperty,PrintParseState.BoldWeight);else run.FontWeight=FontWeights.Bold;}
+            if(r.Italic){if(print)run.SetValue(TextElement.FontStyleProperty,PrintParseState.ItalicStyle);else run.FontStyle=FontStyles.Italic;}
+            if(r.Code){if(print)printState.RestoreTargets.Add(run);run.FontFamily=codeFont;run.Background=codeBg;}
             if(r.Strike||r.Underline){
                 var decorations=new TextDecorationCollection();
                 if(r.Strike)decorations.Add(TextDecorations.Strikethrough[0]);
                 if(r.Underline)decorations.Add(TextDecorations.Underline[0]);
                 run.TextDecorations=decorations;
             }
-            dest.Add(run);
+            if(!print)dest.Add(run);
         }
     }
-    static void AddHtmlTable(FlowDocument doc,HtmlTableModel model,string[] lines,int start,int close,double size,bool dark){
+    static void AddHtmlTable(FlowDocument doc,HtmlTableModel model,string[] lines,int start,int close,double size,bool dark,BlockCollection printTarget){
+        bool print=PrintMode;
         if(model.Caption!=null&&model.Caption.Length>0){
             var caption=new Paragraph{Margin=new Thickness(0,6,0,2),LineHeight=Double.NaN,TextAlignment=TextAlignment.Center};
-            AddHtmlTableInlines(caption.Inlines,model.Caption,dark);
-            Add(doc,caption,lines,start,start,"htmltable-caption");
+            if(print)printTarget.Add(caption);
+            AddHtmlTableInlines(caption,model.Caption,dark);
+            if(!print)Add(doc,caption,lines,start,start,"htmltable-caption");
         }
-        var table=new Table{CellSpacing=0,Margin=new Thickness(0,6,0,12)};
+        var table=NewTable(printTarget);
         var group=new TableRowGroup();table.RowGroups.Add(group);
         for(int c=0;c<model.ColumnCount;c++)table.Columns.Add(new TableColumn());
         var checkpoint=printParseCheckpoint;
@@ -850,23 +1679,78 @@ public static partial class Markdown {
             HtmlTableRow srcRow=model.Rows[r];var row=new TableRow();group.Rows.Add(row);
             for(int c=0;c<srcRow.Cells.Length;c++){
                 HtmlTableCell srcCell=srcRow.Cells[c];
-                var p=new Paragraph{Margin=new Thickness(0),LineHeight=Double.NaN};
-                AddHtmlTableInlines(p.Inlines,srcCell.Runs,dark);
+                var p=NewParagraph();
+                if(!print)AddHtmlTableInlines(p,srcCell.Runs,dark);
                 TextAlignment align=srcCell.Align==HtmlTableAlign.Center?TextAlignment.Center:srcCell.Align==HtmlTableAlign.Right?TextAlignment.Right:srcCell.Align==HtmlTableAlign.Left?TextAlignment.Left:(srcCell.IsTh?TextAlignment.Center:TextAlignment.Left);
-                p.TextAlignment=align;
-                var cell=new TableCell(p){BorderBrush=dark?Brush(112,124,142):Brush(173,184,198),BorderThickness=new Thickness(.5),Padding=new Thickness(10,6,10,6),TextAlignment=align};
+                if(!print)p.TextAlignment=align;
+                var cell=print?NewPrintCell(srcCell.IsHeader,dark,align):NewCell(p,dark);
+                if(!print)cell.TextAlignment=align;
                 if(srcCell.ColSpan>1)cell.ColumnSpan=srcCell.ColSpan;
                 if(srcCell.RowSpan>1)cell.RowSpan=srcCell.RowSpan;
                 if(srcCell.IsTh)cell.FontWeight=FontWeights.Bold;
-                if(srcCell.IsHeader)cell.Background=dark?Brush(68,77,92):Brush(225,231,238);
+                if(!print&&srcCell.IsHeader)cell.Background=dark?Brush(68,77,92):Brush(225,231,238);
                 row.Cells.Add(cell);
+                if(print){if(align==TextAlignment.Left&&cell.TextAlignment!=align)SetPrintAlignment(cell,align);cell.Blocks.Add(p);if(p.TextAlignment!=align)SetPrintAlignment(p,align);AddHtmlTableInlines(p,srcCell.Runs,dark);}
             }
         }
-        Add(doc,table,lines,start,close,"htmltable");
+        if(print)table.EndInit();
+        else Add(doc,table,lines,start,close,"htmltable");
     }
-    static Paragraph Para(string value,double size,bool dark,string file,string imageLabel,bool stripLineEnd=true){
-        var p=new Paragraph{Margin=new Thickness(0),LineHeight=Double.NaN};
+    sealed class PrintItemParagraph : Paragraph {
+        static PrintItemParagraph(){MarginProperty.OverrideMetadata(typeof(PrintItemParagraph),new FrameworkPropertyMetadata(PrintParseState.ItemMargin));}
+    }
+    sealed class PrintFirstHeading : Paragraph {
+        static PrintFirstHeading(){MarginProperty.OverrideMetadata(typeof(PrintFirstHeading),new FrameworkPropertyMetadata(PrintParseState.FirstHeadingMargin));}
+    }
+    sealed class PrintHeading : Paragraph {
+        static PrintHeading(){MarginProperty.OverrideMetadata(typeof(PrintHeading),new FrameworkPropertyMetadata(PrintParseState.HeadingMargin));}
+    }
+    static Paragraph NewParagraph(object printMargin=null){
+        if(!PrintMode)return new Paragraph{Margin=new Thickness(0),LineHeight=Double.NaN};
+        if(printMargin==null||Object.ReferenceEquals(printMargin,PrintParseState.ZeroMargin))return new PrintParagraph();
+        if(Object.ReferenceEquals(printMargin,PrintParseState.ItemMargin))return new PrintItemParagraph();
+        if(Object.ReferenceEquals(printMargin,PrintParseState.FirstHeadingMargin))return new PrintFirstHeading();
+        if(Object.ReferenceEquals(printMargin,PrintParseState.HeadingMargin))return new PrintHeading();
+        var p=new Paragraph();
+        p.SetValue(Block.MarginProperty,printMargin);
+        return p;
+    }
+    static Paragraph Para(string value,double size,bool dark,string file,string imageLabel,bool stripLineEnd=true,BlockCollection printTarget=null,object printMargin=null,int printHeading=0,bool? printTask=null,TextAlignment? printAlignment=null){
+        var p=NewParagraph(printMargin);
+        if(PrintMode){
+            if(printHeading!=0)printState.Heading(p,size,printHeading);
+            if(printTarget!=null)printTarget.Add(p);
+            if(printAlignment.HasValue&&p.TextAlignment!=printAlignment.Value)SetPrintAlignment(p,printAlignment.Value);
+            if(printTask.HasValue)AddTaskBox(p,printTask.Value);
+        }
+        return FillParagraph(p,value,size,dark,file,imageLabel,stripLineEnd);
+    }
+    static Paragraph FillParagraph(Paragraph p,string value,double size,bool dark,string file,string imageLabel,bool stripLineEnd){
+        if(PrintMode){
+            if(value.Length==0)return p;
+            if(MarkdownPlainText.LiteralSpan(value,0,value.Length)){
+                new Run(value,p.ContentEnd);
+                return p;
+            }
+            if(value.Length<=MarkdownLivePreview.ParseLimit||value.IndexOf('\n')<0){
+                var part=printState.Prepare(value,stripLineEnd);
+                Inline(p.Inlines,part.Value,size,dark,file,imageLabel,0,false,part.Limit,p);
+                return p;
+            }
+        }
         var parts=MarkdownPlainText.PrepareInline(value,referenceContext,richCopyDocumentLinks,stripLineEnd);
+        if(PrintMode){
+            var plain=new StringBuilder();
+            for(int i=0;i<parts.Length;i++){
+                if(i>0)plain.Append('\n');
+                string part=parts[i].Value;
+                if(MarkdownPlainText.LiteralSpan(part,0,part.Length)){plain.Append(part);continue;}
+                if(plain.Length>0){new Run(plain.ToString(),p.ContentEnd);plain.Clear();}
+                Inline(p.Inlines,part,size,dark,file,imageLabel,parts.Length>1?1:0,false,parts[i].Limit,p);
+            }
+            if(plain.Length>0)new Run(plain.ToString(),p.ContentEnd);
+            return p;
+        }
         for(int i=0;i<parts.Length;i++){
             if(i>0)p.Inlines.Add(new Run("\n"));
             Inline(p.Inlines,parts[i].Value,size,dark,file,imageLabel,parts.Length>1?1:0,false,parts[i].Limit);
@@ -886,11 +1770,51 @@ public static partial class Markdown {
         FrameworkElement picture=MathRender.CreatePicture(source,false,size,MathInk(dark),referenceContext==null?"Malgun Gothic":referenceContext.Family,out ascent,out descent);
         if(picture==null)return false;
         picture.Margin=new Thickness(0,0,0,-descent);
-        dest.Add(new InlineUIContainer(picture){BaselineAlignment=BaselineAlignment.Baseline,Tag="math"});
+        var container=new InlineUIContainer(picture){BaselineAlignment=BaselineAlignment.Baseline,Tag="math"};
+        dest.Add(container);
+        if(PrintMode)printState.RestoreTargets.Add(container);
         return true;
     }
-    static void Inline(InlineCollection dest,string value,double size,bool dark,string file,string imageLabel,int depth,bool insideLink=false,int limit=MarkdownLivePreview.ParseLimit){
+    sealed class PrintInlineCodeRun : Run {
+        static PrintInlineCodeRun(){BackgroundProperty.OverrideMetadata(typeof(PrintInlineCodeRun),new FrameworkPropertyMetadata(Ui.PrintInlineCodeBrush()));}
+        internal PrintInlineCodeRun(string text,TextPointer append):base(text,append){}
+    }
+    static MarkdownLivePreview.Style PrintStyle(MarkdownLivePreview.InlineTokenKind kind){
+        switch(kind){
+            case MarkdownLivePreview.InlineTokenKind.Strong:return MarkdownLivePreview.Style.Bold;
+            case MarkdownLivePreview.InlineTokenKind.Emphasis:return MarkdownLivePreview.Style.Italic;
+            case MarkdownLivePreview.InlineTokenKind.Strike:return MarkdownLivePreview.Style.Strike;
+            case MarkdownLivePreview.InlineTokenKind.Highlight:return MarkdownLivePreview.Style.Highlight;
+            default:return MarkdownLivePreview.Style.None;
+        }
+    }
+    static bool FlatPrintRun(TextPointer append,string text,MarkdownLivePreview.InlineTokenKind kind,int depth,int limit,bool dark){
+        var style=PrintStyle(kind);
+        while(!MarkdownPlainText.LiteralSpan(text,0,text.Length)){
+            if(depth>12||text.Length>limit)return false;
+            var tokens=printState.InlineTokens(text,limit);
+            if(tokens.Count==0){text=MarkdownPlainText.NormalizeInlineText(text);break;}
+            var first=tokens[0];
+            var inner=PrintStyle(first.Kind);
+            if(inner==MarkdownLivePreview.Style.None||first.Start!=0||first.End!=text.Length||first.BodyEnd<=first.BodyStart)return false;
+            style|=inner;
+            text=printState.Slice(text,first.BodyStart,first.BodyEnd);
+            depth++;
+        }
+        var run=new Run(text,append);
+        if((style&MarkdownLivePreview.Style.Bold)!=0)run.SetValue(TextElement.FontWeightProperty,PrintParseState.StrongWeight);
+        if((style&MarkdownLivePreview.Style.Italic)!=0)run.SetValue(TextElement.FontStyleProperty,PrintParseState.ItalicStyle);
+        if((style&MarkdownLivePreview.Style.Strike)!=0)run.TextDecorations=TextDecorations.Strikethrough;
+        if((style&MarkdownLivePreview.Style.Highlight)!=0)run.Background=HighlightBrush(dark);
+        return true;
+    }
+    static void Inline(InlineCollection dest,string value,double size,bool dark,string file,string imageLabel,int depth,bool insideLink=false,int limit=MarkdownLivePreview.ParseLimit,TextElement printOwner=null){
         if(depth>12){dest.Add(new Run(MarkdownPlainText.NormalizeInlineText(value)));return;}
+        bool print=PrintMode;
+        if(print&&depth>0&&MarkdownPlainText.LiteralSpan(value,0,value.Length)){
+            if(value.Length>0){if(printOwner!=null)new Run(value,printOwner.ContentEnd);else dest.Add(value);}
+            return;
+        }
         if(depth==0&&value.IndexOf("\\\n",StringComparison.Ordinal)>=0)value=value.Replace("\\\n","\n");
         string[] lines=MarkdownPlainText.SplitLongInlineLines(value,limit);
         if(lines!=null){
@@ -901,12 +1825,24 @@ public static partial class Markdown {
             return;
         }
         int at=0;Dictionary<int,InlineHtml.Tag> html=null;
-        foreach(var m in MarkdownLivePreview.InlineTokens(value,limit:limit)){
+        StringBuilder joined=null;
+        var tokens=print?printState.InlineTokens(value,limit):MarkdownLivePreview.InlineTokens(value,limit:limit);
+        var append=printOwner==null?null:tokens.Count==0?printOwner.ContentEnd:PrintAppend(printOwner);
+        foreach(var m in tokens){
             if(m.Start<at)continue;
             if(m.Kind==MarkdownLivePreview.InlineTokenKind.Reference||m.Kind==MarkdownLivePreview.InlineTokenKind.HtmlLiteral||
                 m.Kind==MarkdownLivePreview.InlineTokenKind.Footnote&&(insideLink||referenceContext==null||
                 !referenceContext.Notes.ContainsKey(RestoreEscapes(value.Substring(m.BodyStart,m.BodyEnd-m.BodyStart)))))continue;
-            AddInlineText(dest,value,at,m.Start);
+            if(print&&(m.Kind==MarkdownLivePreview.InlineTokenKind.HtmlComment||
+                m.Kind==MarkdownLivePreview.InlineTokenKind.Html&&m.Tag!=null&&m.Tag.Name=="wbr"||
+                insideLink&&m.Kind==MarkdownLivePreview.InlineTokenKind.Autolink)){
+                if(joined==null)joined=new StringBuilder();
+                if(at<m.Start)joined.Append(PrintText(value,at,m.Start));
+                if(m.Kind==MarkdownLivePreview.InlineTokenKind.Html)joined.Append('\u200b');
+                if(m.Kind==MarkdownLivePreview.InlineTokenKind.Autolink)joined.Append(RestoreCodeEscapes(printState.Slice(value,m.BodyStart,m.BodyEnd)));
+                at=m.End;continue;
+            }
+            AddInlineText(dest,value,at,m.Start,append,ref joined);
             switch(m.Kind){
                 case MarkdownLivePreview.InlineTokenKind.Html:
                     if(m.Tag==null)dest.Add(new LineBreak());
@@ -919,9 +1855,18 @@ public static partial class Markdown {
                 case MarkdownLivePreview.InlineTokenKind.Math:
                     if(!AddMathPicture(dest,value,m,size,dark))dest.Add(new Run(RestoreCodeEscapes(value.Substring(m.Start,m.End-m.Start))));
                     break;
-                case MarkdownLivePreview.InlineTokenKind.Code:
-                    dest.Add(new Run(RestoreCodeEscapes(value.Substring(m.BodyStart,m.BodyEnd-m.BodyStart))){FontFamily=InlineCodeFont(referenceContext==null?"Malgun Gothic":referenceContext.Family),Background=Brushes.Transparent});
+                case MarkdownLivePreview.InlineTokenKind.Code:{
+                    string text=RestoreCodeEscapes(print?printState.Slice(value,m.BodyStart,m.BodyEnd):value.Substring(m.BodyStart,m.BodyEnd-m.BodyStart));
+                    bool painted=print&&depth==0&&printState.PageDefaults&&printState.CodeBackground;
+                    var run=painted?new PrintInlineCodeRun(text,append):new Run(text,append);
+                    run.FontFamily=InlineCodeFont(referenceContext==null?"Malgun Gothic":referenceContext.Family);
+                    if(!painted){
+                        if(print&&(depth>0||printState.CodeBackground))printState.RestoreTargets.Add(run);
+                        run.Background=Brushes.Transparent;
+                    }
+                    if(append==null)dest.Add(run);
                     break;
+                }
                 case MarkdownLivePreview.InlineTokenKind.Footnote:{
                     string id=RestoreEscapes(value.Substring(m.BodyStart,m.BodyEnd-m.BodyStart));
                     AddLink(dest,NoteNumber(id).ToString(System.Globalization.CultureInfo.InvariantCulture),"#mdnote-footnote-"+Uri.EscapeDataString(id),size,dark,file,imageLabel,depth,false,limit);
@@ -929,20 +1874,24 @@ public static partial class Markdown {
                 }
                 case MarkdownLivePreview.InlineTokenKind.Link:
                 case MarkdownLivePreview.InlineTokenKind.Image:{
-                    string content=value.Substring(m.BodyStart,m.BodyEnd-m.BodyStart),address,title;
-                    MarkdownPlainText.TargetParts(value,m.TargetStart,m.TargetEnd,out address,out title);
+                    string content=print?printState.Slice(value,m.BodyStart,m.BodyEnd):value.Substring(m.BodyStart,m.BodyEnd-m.BodyStart),address,title;
+                    if(print){
+                        var target=MarkdownPlainText.TargetRangeAt(value,m.TargetStart,m.TargetEnd);
+                        address=printState.Slice(value,target.DestinationStart,target.DestinationEnd);
+                    }else MarkdownPlainText.TargetParts(value,m.TargetStart,m.TargetEnd,out address,out title);
                     if(m.Kind==MarkdownLivePreview.InlineTokenKind.Image)AddImage(dest,value,m.Start,m.End,content,address,file,imageLabel);
                     else AddLink(dest,content,address,size,dark,file,imageLabel,depth,insideLink,limit);
                     break;
                 }
                 case MarkdownLivePreview.InlineTokenKind.Autolink:{
-                    string target=value.Substring(m.BodyStart,m.BodyEnd-m.BodyStart);
+                    string target=print?printState.Slice(value,m.BodyStart,m.BodyEnd):value.Substring(m.BodyStart,m.BodyEnd-m.BodyStart);
                     string url=RestoreCodeEscapes(target.IndexOf(':')<0?"mailto:"+target:target);
-                    var run=new Run(RestoreCodeEscapes(target));
-                    if(insideLink)dest.Add(run);
+                    string label=RestoreCodeEscapes(target);
+                    if(insideLink)dest.Add(new Run(label));
                     else{
                         var link=new Hyperlink {Foreground=dark?Brush(120,180,255):Brush(37,99,210),Tag=url,ToolTip=url};
-                        SetRichCopyNavigateUri(link,url);link.Inlines.Add(run);dest.Add(link);
+                        if(print){dest.Add(link);new Run(label,link.ContentEnd);}
+                        else{SetRichCopyNavigateUri(link,url);link.Inlines.Add(new Run(label));dest.Add(link);}
                     }
                     break;
                 }
@@ -950,24 +1899,38 @@ public static partial class Markdown {
                 case MarkdownLivePreview.InlineTokenKind.Emphasis:
                 case MarkdownLivePreview.InlineTokenKind.Highlight:
                 case MarkdownLivePreview.InlineTokenKind.Strike:{
+                    string content=print?printState.Slice(value,m.BodyStart,m.BodyEnd):value.Substring(m.BodyStart,m.BodyEnd-m.BodyStart);
+                    if(append!=null&&content.Length!=0&&FlatPrintRun(append,content,m.Kind,depth+1,limit,dark))break;
                     Span span;
                     if(m.Kind==MarkdownLivePreview.InlineTokenKind.Strong)span=new Bold {FontWeight=FontWeights.ExtraBold};
                     else if(m.Kind==MarkdownLivePreview.InlineTokenKind.Emphasis)span=new Italic();
                     else span=new Span();
                     if(m.Kind==MarkdownLivePreview.InlineTokenKind.Highlight)span.Background=HighlightBrush(dark);
-                    Inline(span.Inlines,value.Substring(m.BodyStart,m.BodyEnd-m.BodyStart),size,dark,file,imageLabel,depth+1,insideLink,limit);
+                    if(print)dest.Add(span);
+                    Inline(span.Inlines,content,size,dark,file,imageLabel,depth+1,insideLink,limit,print?span:null);
                     if(m.Kind==MarkdownLivePreview.InlineTokenKind.Strike)StrikeRuns(span.Inlines);
-                    dest.Add(span);
+                    if(!print)dest.Add(span);
                     break;
                 }
-                default:AddInlineText(dest,value,m.Start,m.End);break;
+                default:AddInlineText(dest,value,m.Start,m.End,append,ref joined);break;
             }
             at=m.End;
         }
-        AddInlineText(dest,value,at,value.Length);
+        AddInlineText(dest,value,at,value.Length,append,ref joined);
     }
-    static void AddInlineText(InlineCollection dest,string value,int start,int end){
-        if(end>start)dest.Add(new Run(MarkdownPlainText.NormalizeInlineText(value.Substring(start,end-start))));
+    static string PrintText(string value,int start,int end){
+        string text=printState.Slice(value,start,end);
+        return MarkdownPlainText.LiteralSpan(value,start,end)?text:MarkdownPlainText.NormalizeInlineText(text);
+    }
+    static void AddInlineText(InlineCollection dest,string value,int start,int end,TextPointer append,ref StringBuilder joined){
+        if(end<=start&&joined==null)return;
+        if(!PrintMode){dest.Add(new Run(MarkdownPlainText.NormalizeInlineText(value.Substring(start,end-start))));return;}
+        string text=PrintText(value,start,end);
+        if(joined!=null){
+            text=joined.Append(text).ToString();joined=null;
+            if(text.Length==0)return;
+        }
+        if(append==null)dest.Add(text);else new Run(text,append);
     }
     static void AddHtml(InlineCollection dest,string value,InlineHtml.Tag tag,Dictionary<int,InlineHtml.Tag> html,double size,bool dark,string file,string imageLabel,int depth,bool insideLink,int limit){
         string name=tag.Name;
@@ -983,7 +1946,8 @@ public static partial class Markdown {
         }
         if(name=="br"){dest.Add(new LineBreak());return;}
         if(name=="wbr"){dest.Add(new Run("​"));return;}
-        string content=value.Substring(tag.End,tag.CloseStart-tag.End);
+        bool print=PrintMode;
+        string content=print?printState.Slice(value,tag.End,tag.CloseStart):value.Substring(tag.End,tag.CloseStart-tag.End);
         if(name=="a"){AddLink(dest,content,InlineHtml.Attribute(value,tag,"href"),size,dark,file,imageLabel,depth,insideLink,limit);return;}
         var span=new Span{Tag="html:"+name};double childSize=size;
         MarkdownLivePreview.Style style=MarkdownLivePreview.HtmlStyle(name);
@@ -1005,14 +1969,17 @@ public static partial class Markdown {
         if(name=="span"||name=="font"){
             string attrs=InlineHtml.StyleSource(value,tag);
             var color=Regex.Match(attrs,@"(?:color\s*:\s*|\bcolor\s*=\s*[""']?)(#[a-fA-F0-9]{3,8}\b|[a-zA-Z]+)");
-            if(color.Success){try{span.Foreground=new SolidColorBrush((Color)ColorConverter.ConvertFromString(color.Groups[1].Value));}catch{}}
+            if(color.Success){try{var ink=(Color)ColorConverter.ConvertFromString(color.Groups[1].Value);span.Foreground=PrintMode?printState.Ink(ink):new SolidColorBrush(ink);}catch{}}
             double px,em;
             if(InlineHtml.TryFontSize(attrs,out px,out em)){childSize=em>0?InlineHtml.SpanFontPixels(em*size):px;span.FontSize=childSize;}
         }
+        bool attached=print&&name!="kbd";
+        if(attached)dest.Add(span);
         if(InlineHtml.Code(name)||name=="pre"){
             if(name=="pre")span.FontFamily=InlineCodeFont(referenceContext==null?"Malgun Gothic":referenceContext.Family);
-            span.Inlines.Add(new Run(MarkdownPlainText.HtmlCodeText(content,name)));
-        }else Inline(span.Inlines,content,childSize,dark,file,imageLabel,depth+1,insideLink,limit);
+            string code=MarkdownPlainText.HtmlCodeText(content,name);
+            if(attached)printState.RestoreTargets.Add(new Run(code,span.ContentEnd));else span.Inlines.Add(new Run(code));
+        }else Inline(span.Inlines,content,childSize,dark,file,imageLabel,depth+1,insideLink,limit,attached?span:null);
         if((style&MarkdownLivePreview.Style.Strike)!=0)StrikeRuns(span.Inlines);
         if(name=="q"){if(span.Inlines.FirstInline==null)span.Inlines.Add(new Run("“"));else span.Inlines.InsertBefore(span.Inlines.FirstInline,new Run("“"));span.Inlines.Add(new Run("”"));}
         if(name=="kbd"){
@@ -1021,42 +1988,64 @@ public static partial class Markdown {
             var border=new Border{Child=text,BorderBrush=dark?Brush(125,135,150):Brush(186,193,202),BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(3),Background=span.Background,Padding=new Thickness(1,0,1,0)};
             dest.Add(new InlineUIContainer(border){Tag="html:kbd"});return;
         }
-        dest.Add(span);
+        if(!attached)dest.Add(span);
     }
     static void SetRichCopyNavigateUri(Hyperlink link,string url){
         Uri uri;if(RichCopy&&Uri.TryCreate(url,UriKind.Absolute,out uri)&&(uri.Scheme==Uri.UriSchemeHttp||uri.Scheme==Uri.UriSchemeHttps||uri.Scheme==Uri.UriSchemeMailto))link.NavigateUri=uri;
     }
     static void AddLink(InlineCollection dest,string label,string address,double size,bool dark,string file,string imageLabel,int depth,bool insideLink,int limit){
         if(insideLink||address.Length==0){Inline(dest,label,size,dark,file,imageLabel,depth+1,insideLink,limit);return;}
-        string url=RestoreCodeEscapes(address);bool footnote=url.StartsWith("#mdnote-footnote-");var link=new Hyperlink{Foreground=footnote?AccentInk(dark):(dark?Brush(120,180,255):Brush(37,99,210))};if(footnote)link.Inlines.Add(new Run(label){FontSize=size*.75,BaselineAlignment=BaselineAlignment.Superscript});else Inline(link.Inlines,label,size,dark,file,imageLabel,depth+1,true,limit);link.Tag=url;if(footnote)link.Resources["FootnoteId"]=Uri.UnescapeDataString(url.Substring(17));link.ToolTip=url;
+        string url=RestoreCodeEscapes(address);bool footnote=url.StartsWith("#mdnote-footnote-");var link=new Hyperlink{Foreground=footnote?AccentInk(dark):(dark?Brush(120,180,255):Brush(37,99,210)),Tag=url,ToolTip=url};
+        bool print=PrintMode;
+        if(print)dest.Add(link);
+        if(footnote){
+            var marker=print?new Run(label,link.ContentEnd):new Run(label);
+            marker.FontSize=size*.75;marker.BaselineAlignment=BaselineAlignment.Superscript;
+            if(!print)link.Inlines.Add(marker);
+        }else if(print&&label.Length>0&&MarkdownPlainText.LiteralSpan(label,0,label.Length))new Run(label,link.ContentEnd);
+        else Inline(link.Inlines,label,size,dark,file,imageLabel,depth+1,true,limit,print?link:null);
+        if(footnote)link.Resources["FootnoteId"]=Uri.UnescapeDataString(url.Substring(17));
         if(!footnote)SetRichCopyNavigateUri(link,url);
-        dest.Add(link);
+        if(!print)dest.Add(link);
     }
     internal sealed class PrintImageBatch {
+        internal bool NeedsRestore;
         readonly List<PrintImage> images=new List<PrintImage>();
         internal bool HasPending {get{foreach(var image in images)if(!image.Completion.Task.IsCompleted)return true;return false;}}
         internal System.Threading.Tasks.Task WaitTask(){var tasks=new List<System.Threading.Tasks.Task>();foreach(var image in images)tasks.Add(image.Completion.Task);return System.Threading.Tasks.Task.WhenAll(tasks);}
-        internal void Add(InlineCollection dest,InlineUIContainer container,BitmapImage bitmap,string alt,string raw,string label,double width,double height){images.Add(new PrintImage(dest,container,bitmap,alt,raw,label,width,height));}
+        internal void Add(InlineCollection dest,InlineUIContainer container,BitmapImage bitmap,string alt,string raw,string label,double width,double height,Uri network){images.Add(new PrintImage(dest,container,bitmap,alt,raw,label,width,height,network));}
         internal void Finish(bool apply){foreach(var image in images)image.Finish(apply);images.Clear();}
     }
     sealed class PrintImage {
         readonly InlineCollection dest;readonly InlineUIContainer container;readonly BitmapImage bitmap;
         readonly string alt,raw,label;readonly double width,height;
         internal readonly System.Threading.Tasks.TaskCompletionSource<bool> Completion=new System.Threading.Tasks.TaskCompletionSource<bool>(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
+        readonly System.Threading.Tasks.Task<BitmapSource> fileLoad;
         bool failed;
-        internal PrintImage(InlineCollection dest,InlineUIContainer container,BitmapImage bitmap,string alt,string raw,string label,double width,double height){
+        internal PrintImage(InlineCollection dest,InlineUIContainer container,BitmapImage bitmap,string alt,string raw,string label,double width,double height,Uri network){
             this.dest=dest;this.container=container;this.bitmap=bitmap;this.alt=alt;this.raw=raw;this.label=label;this.width=width;this.height=height;
-            if(bitmap.IsDownloading){bitmap.DownloadCompleted+=Downloaded;bitmap.DownloadFailed+=Failed;bitmap.DecodeFailed+=Failed;}
+            if(network!=null){
+                fileLoad=System.Threading.Tasks.Task.Run<BitmapSource>(delegate{
+                    try{return MarkdownLivePreview.DecodeImageFileWithExif(network.LocalPath,ImageDecodeWidth(network));}
+                    catch{return null;}
+                });
+                fileLoad.ContinueWith(t=>Completion.TrySetResult(t.Result!=null),System.Threading.Tasks.TaskScheduler.Default);
+            }
+            else if(bitmap.IsDownloading){bitmap.DownloadCompleted+=Downloaded;bitmap.DownloadFailed+=Failed;bitmap.DecodeFailed+=Failed;}
             else Completion.TrySetResult(true);
         }
         void Downloaded(object sender,EventArgs e){Completion.TrySetResult(true);}
         void Failed(object sender,ExceptionEventArgs e){failed=true;Completion.TrySetResult(false);}
         internal void Finish(bool apply){
-            bitmap.DownloadCompleted-=Downloaded;bitmap.DownloadFailed-=Failed;bitmap.DecodeFailed-=Failed;
+            if(bitmap!=null){bitmap.DownloadCompleted-=Downloaded;bitmap.DownloadFailed-=Failed;bitmap.DecodeFailed-=Failed;}
             if(!apply)return;
             try{
-                if(failed||!Completion.Task.IsCompleted||bitmap.IsDownloading||bitmap.Width<=0||bitmap.Height<=0)throw new IOException("Image unavailable");
-                SizeImage((Image)container.Child,bitmap,width,height);
+                if(failed||!Completion.Task.IsCompleted||!Completion.Task.Result)throw new IOException("Image unavailable");
+                BitmapSource source=fileLoad==null?bitmap:fileLoad.Result;
+                if(source.IsDownloading||source.Width<=0||source.Height<=0)throw new IOException("Image unavailable");
+                var image=(Image)container.Child;
+                if(fileLoad!=null)image.Source=source;
+                SizeImage(image,source,width,height);
             }catch{
                 dest.InsertBefore(container,MissingImage(alt,raw,label));dest.Remove(container);container.Child=null;
             }
@@ -1073,13 +2062,19 @@ public static partial class Markdown {
         try{
             Uri uri=ImageUri(RestoreCodeEscapes(address),file);if(uri==null)throw new IOException("Unsupported image URI");
             BitmapSource bitmap;BitmapImage remote=null;
-            if(uri.IsFile)bitmap=MarkdownLivePreview.DecodeImageFileWithExif(uri.LocalPath,ImageDecodeWidth(uri));
+            bool network=PrintMode&&uri.IsFile&&FolderTree.MayUseNetwork(uri.LocalPath);
+            if(network){
+                if(printParseImages==null)throw new IOException("Image batch unavailable");
+                bitmap=null;
+            }
+            else if(uri.IsFile)bitmap=MarkdownLivePreview.DecodeImageFileWithExif(uri.LocalPath,ImageDecodeWidth(uri));
             else{UpdateChecker.AllowTls12();remote=new BitmapImage();remote.BeginInit();remote.CacheOption=BitmapCacheOption.Default;remote.UriSource=uri;remote.DecodePixelWidth=ImageDecodeWidth(uri);remote.EndInit();bitmap=remote;}
             var image=new Image {Source=bitmap,Stretch=Stretch.Uniform,StretchDirection=System.Windows.Controls.StretchDirection.DownOnly,MaxWidth=700,MaxHeight=700,ToolTip=RestoreEscapes(alt)};
             var container=new InlineUIContainer(image){Tag="image:"+RestoreCodeEscapes(raw)};
             bool pendingPrint=remote!=null&&printParseImages!=null&&(uri.Scheme==Uri.UriSchemeHttp||uri.Scheme==Uri.UriSchemeHttps);
-            if(pendingPrint){dest.Add(container);printParseImages.Add(dest,container,remote,alt,raw,imageLabel,requestedWidth,requestedHeight);}
+            if(network||pendingPrint){dest.Add(container);printParseImages.Add(dest,container,remote,alt,raw,imageLabel,requestedWidth,requestedHeight,network?uri:null);}
             else{SizeImage(image,bitmap,requestedWidth,requestedHeight);dest.Add(container);}
+            if(PrintMode)printState.RestoreTargets.Add(container);
         }catch{dest.Add(MissingImage(alt,raw,imageLabel));}
     }
     static Uri ImageUri(string location,string file){

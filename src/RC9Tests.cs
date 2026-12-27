@@ -128,24 +128,26 @@ internal void VerifyDeferredViewSettings(string scratch){
     try{
         window=new MainWindow();window.Show();window.UpdateLayout();
         Check(window.wordWrap&&ViewPreferences.Load(file).WordWrap,"Deferred view probe initial wrap was not enabled");
-        window.imeComposing=true;window.wrapToggle.IsChecked=false;window.wrapToggle.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+        window.source.SimulateImeComposition();window.wrapToggle.IsChecked=false;window.wrapToggle.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
         Check(window.wrapQueued&&window.wordWrap&&ViewPreferences.Load(file).WordWrap,"Wrap changed or was saved before composition ended");
-        window.imeComposing=false;window.Dispatcher.Invoke(System.Windows.Threading.DispatcherPriority.Background,new Action(delegate{}));
+        window.source.AbandonComposition("wrap probe");window.Dispatcher.Invoke(System.Windows.Threading.DispatcherPriority.Background,new Action(delegate{}));
         Check(!window.wrapQueued&&!window.wordWrap&&!window.wrapToggle.IsChecked&&!ViewPreferences.Load(file).WordWrap,"Deferred wrap was not applied and saved");
-        window.imeComposing=true;window.linePresets[200].IsChecked=true;window.linePresets[200].RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+        window.source.SimulateImeComposition();window.linePresets[200].IsChecked=true;window.linePresets[200].RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
         Check(window.linePercentQueued&&window.linePercent==150&&ViewPreferences.Load(file).LinePercent==150,"Line spacing changed or was saved before composition ended");
-        window.imeComposing=false;window.Dispatcher.Invoke(System.Windows.Threading.DispatcherPriority.Background,new Action(delegate{}));
+        window.source.AbandonComposition("line spacing probe");window.Dispatcher.Invoke(System.Windows.Threading.DispatcherPriority.Background,new Action(delegate{}));
         Check(!window.linePercentQueued&&window.linePercent==200&&window.linePresets[200].IsChecked&&ViewPreferences.Load(file).LinePercent==200,"Deferred line spacing was not applied and saved");
         window.SetLinePercent(150);double oldLine=window.linePercent;bool oldDark=window.dark;
-        window.imeComposing=true;window.wrapToggle.IsChecked=true;window.wrapToggle.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+        window.source.SimulateImeComposition();window.wrapToggle.IsChecked=true;window.wrapToggle.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
         window.linePresets[200].IsChecked=true;window.linePresets[200].RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
         window.darkToggle.IsChecked=!oldDark;window.darkToggle.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
         Check(window.wrapQueued&&window.linePercentQueued&&window.pendingViewSettings!=null,"View settings were not deferred during composition");
+        window.source.Document=new ICSharpCode.AvalonEdit.Document.TextDocument();
+        window.source.ResetCompositionSimulation();
         window.Dispatcher.Invoke(System.Windows.Threading.DispatcherPriority.Background,new Action(delegate{}));
         Check(!window.wrapQueued&&!window.linePercentQueued&&window.pendingViewSettings==null,"Guarded view settings were not dropped");
         Check(!window.wordWrap&&!window.wrapToggle.IsChecked&&window.linePercent==oldLine&&window.linePresets[150].IsChecked&&window.dark==oldDark&&window.darkToggle.IsChecked==oldDark,"Dropped view settings left incorrect menu checks");
         Check(!ViewPreferences.Load(file).WordWrap&&ViewPreferences.Load(file).LinePercent==oldLine&&ViewPreferences.Load(file).Dark==oldDark,"Dropped view settings were saved");
-    }finally{if(window!=null){window.imeComposing=false;window.saved=window.text;window.savedTextMode=window.PlainText;window.CaptureTab();window.Close();}TestPreferencesPath=previousPath;}
+    }finally{if(window!=null){window.source.ResetCompositionSimulation();window.saved=window.text;window.savedTextMode=window.PlainText;window.CaptureTab();window.Close();}TestPreferencesPath=previousPath;}
 }
 // The atomic-save checks drive the one product writer (DiskFile.Write) with the same bytes a save would produce.
 static void WriteDocumentAtomic(string file,string value,Encoding encoding){byte[] preamble=encoding.GetPreamble();byte[] body=encoding.GetBytes(value);byte[] content=new byte[preamble.Length+body.Length];Array.Copy(preamble,0,content,0,preamble.Length);Array.Copy(body,0,content,preamble.Length,body.Length);Action<string> observe=null;var observer=AtomicWriteObserver;if(observer!=null)observe=delegate(string phase){if(phase!="writing-temp")observer(phase);};DiskFile.Write(DiskFile.Resolve(file),content,null,observe);}
@@ -234,8 +236,9 @@ internal void VerifyTabSurfaceFlush(){
         string edited=window.text;Check(edited!=original,"Tab flush probe did not edit the document");
         window.RestoreEditorHistory(false);
         Check(window.source.Document.Text==original,"Undo did not reach the source buffer");
-        window.imeComposing=true;
-        try{window.SwitchTab(second);}finally{window.imeComposing=false;}
+        var editor=window.source;
+        editor.SimulateImeComposition();
+        try{window.SwitchTab(second);}finally{editor.ResetCompositionSimulation();}
         Check(Object.ReferenceEquals(window.activeDocument,second)&&window.text=="second tab","Tab switch during a composition lost the target document");
         Check(first.Text==original,"Switched-away tab kept the pre-undo text: "+first.Text.Replace("\n","/"));
         window.SwitchTab(first);
@@ -249,7 +252,7 @@ internal void VerifyTabSurfaceFlush(){
         window.saved=window.text;window.savedTextMode=window.PlainText;foreach(var state in window.documents)state.Saved=state.Text;
         window.CloseTab(window.activeDocument);
         Check(window.searchCacheMap==null&&window.searchCacheMatches==null&&window.searchCacheSource==null&&window.searchCacheVersion==null,"Closing a searched tab kept its search cache alive");
-    }finally{window.imeComposing=false;if(window.searchHost.Visibility==Visibility.Visible)window.CloseSearch();window.CaptureTab();foreach(var state in window.documents)state.Saved=state.Text;window.saved=window.text;window.savedTextMode=window.PlainText;window.Close();}
+    }finally{if(window.searchHost.Visibility==Visibility.Visible)window.CloseSearch();window.CaptureTab();foreach(var state in window.documents)state.Saved=state.Text;window.saved=window.text;window.savedTextMode=window.PlainText;window.Close();}
 }
 internal void VerifyFieldShortcutIsolation(){ShowSearch();try{UpdateLayout();sizes.ApplyTemplate();var sizeBox=sizes.Template==null?null:sizes.Template.FindName("PART_EditableTextBox",sizes) as TextBox;Check(sizeBox!=null,"Font size field template missing");
     Check(FieldOwnsFunctionKey(query)&&FieldOwnsFunctionKey(replacement)&&FieldOwnsFunctionKey(sizeBox)&&!FieldOwnsFunctionKey(source.TextArea),"Router misidentified a text field or the editor");

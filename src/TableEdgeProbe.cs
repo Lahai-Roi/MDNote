@@ -150,8 +150,190 @@ internal static class TableEdgeProbeRunner {
             RunOpenCellDeletes(window, mode);
             RunPipeDeleteParity(window, mode);
             RunHuntChecks(window, mode);
+            RunPreviewMarkerChecks(window, hideMarkers);
         } finally {
             CloseWindow(window);
+        }
+    }
+
+    static void RunPreviewMarkerChecks(MainWindow window, bool basic) {
+        const string head = "| h1 | h2 |\n| --- | --- |\n";
+        window.SetText(head + "| a | b |\n| c | d |");
+        LongLineBench.Idle();
+        var third = window.source.Document.GetLineByNumber(3);
+        int next = third.NextLine.Offset;
+        var session = window.livePreview;
+        session.View.EnsureVisualLines();
+        Rect box = session.TableCellBox(session.View.GetOrConstructVisualLine(third), 0);
+        bool clicked = false;
+        if (!box.IsEmpty) {
+            session.CacheClick(new Point(box.Left + box.Width / 2, box.Top + box.Height / 2));
+            clicked = session.TryMultiClick(3);
+        }
+        LongLineBench.Idle();
+        string mode = basic ? "basic" : "live";
+        Check(mode + " triple-click selects exactly one data row", clicked && window.source.SelectionStart == third.Offset &&
+            window.source.SelectionLength == third.TotalLength && window.source.CaretOffset == next,
+            "selection=" + window.source.SelectionStart + "+" + window.source.SelectionLength + " caret=" + window.source.CaretOffset + " next=" + next);
+        RunCmd(window, EditingCommands.SelectLeftByWord);
+        int rowTail = third.Offset + "| a | b".Length;
+        Check(mode + " word-left shrinks whole data row selection", window.source.SelectionStart == third.Offset &&
+            window.source.SelectionLength == rowTail - third.Offset && window.source.CaretOffset == rowTail,
+            "selection=" + window.source.SelectionStart + "+" + window.source.SelectionLength + " caret=" + window.source.CaretOffset + " expected=" + rowTail);
+        if (!basic) {
+            foreach (string prefix in new[] { "aa ", head + "| aa | " }) {
+                string suffix = prefix == "aa " ? " bb" : " |";
+                window.SetText(prefix + "[label](url)" + suffix);
+                LongLineBench.Idle();
+                window.source.Select(window.source.Document.TextLength - suffix.Length - "label](url)".Length, "label".Length);
+                LongLineBench.Idle();
+                PressDelete(window);
+                string actual = LineText(window, prefix == "aa " ? 1 : 3);
+                Check("live selected label keeps visible address " + FlatText(prefix),
+                    actual == (prefix == "aa " ? "aa [](url) bb" : "| aa | [](url) |"), actual);
+            }
+            const string row = "| ab | [x](url) |";
+            foreach (string stop in new[] { "]", "r" }) {
+                window.SetText(head + row);
+                LongLineBench.Idle();
+                int start = row.IndexOf('b'), end = row.IndexOf(stop, StringComparison.Ordinal);
+                window.source.Select(window.source.Document.GetLineByNumber(3).Offset + start, end - start);
+                LongLineBench.Idle();
+                PressDelete(window);
+                string actual = LineText(window, 3);
+                Check("live cross-cell delete stops before " + stop,
+                    actual == (stop == "]" ? "| a | ](url) |" : "| a | rl) |"), actual);
+            }
+            return;
+        }
+        const string tag = "<span class=\"term\">";
+        string source = "x" + tag + "ab</span>y";
+        int mid = source.IndexOf("ab", StringComparison.Ordinal) + 1;
+        window.SetText(source);
+        LongLineBench.Idle();
+        bool applied = window.livePreview.ReplaceVisible(0, mid, "X");
+        Check("visible replace retains non-style opener for suffix", applied && LineText(window, 1) == "X" + tag + "b</span>y", LineText(window, 1));
+        window.SetText(source);
+        LongLineBench.Idle();
+        applied = window.livePreview.ReplaceVisible(mid, source.Length, "X");
+        Check("visible replace retains non-style closer for prefix", applied && LineText(window, 1) == "x" + tag + "aX</span>", LineText(window, 1));
+        window.SetText(source);
+        LongLineBench.Idle();
+        applied = window.livePreview.ReplaceVisible(mid, source.Length, "\n");
+        Check("visible replace refuses split tag before mutation", !applied && LineText(window, 1) == source, LineText(window, 1));
+
+        window.SetText("$$\n\\unknown\n$$");
+        LongLineBench.Idle();
+        int[] offsets;
+        string visible = window.livePreview.VisibleText(out offsets);
+        Check("find exposes raw body of broken display math", visible.Contains("\\unknown"), FlatText(visible));
+        int unknown = visible.IndexOf("unknown", StringComparison.Ordinal);
+        applied = unknown >= 0 && window.livePreview.ReplaceVisible(offsets[unknown], offsets[unknown] + "unknown".Length, "alpha");
+        Check("visible replace edits part of a broken display math body", applied && LineText(window, 2) == @"\alpha", LineText(window, 2));
+        window.SetText("$$\\unknown$$\n$$\\unknown$$");
+        LongLineBench.Idle();
+        visible = window.livePreview.VisibleText(out offsets);
+        int firstMath = visible.IndexOf("unknown", StringComparison.Ordinal), lastMath = visible.LastIndexOf("unknown", StringComparison.Ordinal);
+        window.livePreview.BeginVisibleReplaceBatch();
+        try {
+            applied = firstMath >= 0 && lastMath > firstMath &&
+                window.livePreview.ReplaceVisible(offsets[lastMath], offsets[lastMath] + "unknown".Length, "alpha") &&
+                window.livePreview.ReplaceVisible(offsets[firstMath], offsets[firstMath] + "unknown".Length, "alpha");
+        } finally { window.livePreview.EndVisibleReplaceBatch(); }
+        Check("visible replace all edits broken one-line display math", applied &&
+            LineText(window, 1) == @"$$\alpha$$" && LineText(window, 2) == @"$$\alpha$$", LineText(window, 1) + " / " + LineText(window, 2));
+        window.SetText("C:\\temp **ab**");
+        LongLineBench.Idle();
+        window.source.Select(3, "temp **a".Length);
+        PressDelete(window);
+        Check("restored bold opener keeps path slash", LineText(window, 1) == @"C:\\**b**", LineText(window, 1));
+        window.SetText("C:\\x");
+        PutCaret(window, 4);
+        PressBackspace(window);
+        Check("deleting last character leaves visible slash", LineText(window, 1) == @"C:\\", LineText(window, 1));
+        window.SetText("old\n_word_");
+        LongLineBench.Idle();
+        int editStart, editLength, caret;
+        string editText;
+        bool planned = window.livePreview.PlanSelectionReplace(0, window.source.Document.GetLineByNumber(2).Offset, "X",
+            out editStart, out editLength, out editText, out caret);
+        string before = window.source.Document.GetText(0, window.source.Document.TextLength);
+        string after = planned ? before.Remove(editStart, editLength).Insert(editStart, editText) : before;
+        Check("replacing a whole line repairs the next italic opener", after == "X*word*", FlatText(after));
+        var image = MarkdownLivePreview.ParseInlineText(@"![logo](logo\(dark\).png)", false);
+        Check("image destination decodes escaped parentheses", image.Replacements.Exists(r =>
+            r.Kind == MarkdownLivePreview.ReplacementKind.Image && r.Source == "logo(dark).png"), null);
+        foreach (string path in new[] { @"..\..\images\photo.png", @"C:\notes\.assets\a.png", @"images\_cover.png", @"\\server\share\_cover.png" }) {
+            image = MarkdownLivePreview.ParseInlineText("![](" + path + ")", false);
+            Check("local image keeps directory separators " + path, image.Replacements.Exists(r =>
+                r.Kind == MarkdownLivePreview.ReplacementKind.Image && r.Source == path), null);
+        }
+        var local = MarkdownLivePreview.ParseInlineText(@"[next](..\..\notes\b.md)", false);
+        Check("relative link keeps both parent directories", local.Links != null && local.Links.Count == 1 &&
+            local.Links[0].Url == @"..\..\notes\b.md", null);
+        var remote = MarkdownLivePreview.ParseInlineText(@"[web](https://example.com/a\_b\#part)", false);
+        Check("remote link still decodes punctuation", remote.Links != null && remote.Links.Count == 1 &&
+            remote.Links[0].Url == "https://example.com/a_b#part", null);
+        var pre = new StringBuilder("<pre>\n");
+        for (int i = 0; i < MarkdownLivePreview.HtmlLineLimit + 2; i++) pre.Append("line\n");
+        window.SetText(pre.Append("# tail\n</pre>").ToString());
+        LongLineBench.Idle();
+        var doc = window.source.Document;
+        var tail = doc.GetLineByNumber(doc.LineCount - 1);
+        bool outside = window.livePreview.ResolveEditThrough(tail.Offset, doc.LineCount) && !window.livePreview.Info(tail).HtmlInPre;
+        doc.Remove(doc.GetLineByNumber(2).Offset, doc.GetLineByNumber(6).Offset - doc.GetLineByNumber(2).Offset);
+        LongLineBench.Idle();
+        Check("deleting pre body lines brings cached tail inside HTML window", outside &&
+            window.livePreview.ResolveEditThrough(tail.Offset, doc.LineCount) && window.livePreview.Info(tail).HtmlInPre, null);
+
+        foreach (bool reference in new[] { false, true }) {
+            string left = reference ? "[A]" : "Thanks!";
+            string right = reference ? "[B]" : "[Guide](u)";
+            string definitions = reference ? "\n\n[A]: /one\n[B]: /two" : "";
+            string expected = reference ? "[A][][B]" : @"Thanks\![Guide](u)";
+            foreach (string method in new[] { "find", "selection", "caret", "join" }) {
+                string gap = method == "join" ? "\n" : method == "caret" ? " " : " / ";
+                window.SetText(left + gap + right + definitions);
+                LongLineBench.Idle();
+                window.livePreview.VisibleProjectionNow();
+                if (method == "find") applied = window.livePreview.ReplaceVisible(left.Length, left.Length + gap.Length, "");
+                else {
+                    window.source.Select(left.Length, method == "selection" ? gap.Length : 0);
+                    LongLineBench.Idle();
+                    PressDelete(window);
+                    applied = true;
+                }
+                string actual = LineText(window, 1);
+                Check("basic " + method + " protects link seam " + left, applied && actual == expected, actual);
+            }
+        }
+        window.SetText("[A] / [B]\n\n[B]: /two");
+        LongLineBench.Idle();
+        window.livePreview.VisibleProjectionNow();
+        applied = window.livePreview.ReplaceVisible(3, 6, "");
+        Check("literal brackets cannot take over a shortcut reference", applied && LineText(window, 1) == @"\[A][B]", LineText(window, 1));
+        foreach (string pair in new[] { "![A] [B]", "[A] [B][]", "[A] [B][id]" }) {
+            window.SetText(pair + "\n\n[B]: /two\n[id]: /three");
+            LongLineBench.Idle();
+            window.livePreview.VisibleProjectionNow();
+            int gapAt = pair.IndexOf(' ');
+            applied = window.livePreview.ReplaceVisible(gapAt, gapAt + 1, "");
+            string guarded = pair.StartsWith("!", StringComparison.Ordinal) ? @"!\[A][B]" : @"\[A]" + pair.Substring(gapAt + 1);
+            Check("literal prefix cannot take over reference " + pair, applied && LineText(window, 1) == guarded, LineText(window, 1));
+        }
+        window.SetText("![A] [B]\n\n[A]: missing.png\n[B]: /two");
+        LongLineBench.Idle();
+        window.livePreview.VisibleProjectionNow();
+        applied = window.livePreview.ReplaceVisible(4, 5, "");
+        Check("defined image and shortcut keep separate targets", applied && LineText(window, 1) == "![A][][B]", LineText(window, 1));
+        foreach (string neighbor in new[] { "[B]", "(https://other.example)" }) {
+            window.SetText("[A]*x***y**" + neighbor + "\n\n[A]: /one\n[B]: /two");
+            LongLineBench.Idle();
+            var projection = window.livePreview.VisibleProjectionNow();
+            int xy = projection.Text.IndexOf("xy", StringComparison.Ordinal);
+            applied = xy >= 0 && window.livePreview.ReplaceVisible(projection.SourceStarts[xy], projection.SourceEnds[xy + 1], "");
+            Check("removing adjacent styled runs preserves shortcut before " + neighbor,
+                applied && LineText(window, 1) == "[A][]" + neighbor, LineText(window, 1));
         }
     }
 
@@ -2855,6 +3037,49 @@ internal static class TableEdgeProbeRunner {
             int cells = MarkdownLivePreview.SplitCells(row1).Count;
             Check(c, row1.StartsWith("|", StringComparison.Ordinal) && pipes == 3 && cells == 2,
                 "row1=[" + FlatText(row1) + "], pipes=" + pipes + ", cells=" + cells);
+        });
+
+        c = mode + " Hunt 24a AddColumnRight and RemoveColumn on table with <br> round-trip undo/redo";
+        HuntCase(c, delegate {
+            string[] prefixes = new[] { "", "Intro paragraph.\n\n" };
+            bool allOk = true;
+            string detail = "";
+            for (int p = 0; p < prefixes.Length; p++) {
+                string pref = prefixes[p];
+                string initial = pref + "| a | b |\n| --- | --- |\n| x<br>y | z |\n";
+                int at = pref.Length + 2;
+                window.SetText(initial);
+                LongLineBench.Idle();
+                window.source.Select(at, 0);
+                LongLineBench.Idle();
+                var addCmd = MarkdownTableCommands.AddColumnRight(window.source.Document, at);
+                bool applied = window.ApplyCommandResult(addCmd);
+                LongLineBench.Idle();
+                string afterAdd = window.source.Document.Text;
+                window.RestoreEditorHistory(false);
+                LongLineBench.Idle();
+                string afterUndo = window.source.Document.Text;
+                window.RestoreEditorHistory(true);
+                LongLineBench.Idle();
+                string afterRedo = window.source.Document.Text;
+                var remCmd = MarkdownTableCommands.RemoveColumn(window.source.Document, at);
+                bool removed = window.ApplyCommandResult(remCmd);
+                LongLineBench.Idle();
+                string afterRem = window.source.Document.Text;
+                window.RestoreEditorHistory(false);
+                LongLineBench.Idle();
+                string afterRemUndo = window.source.Document.Text;
+                bool ok = applied && removed
+                    && afterAdd == pref + "| a |   | b |\n| --- | --- | --- |\n| x<br>y |   | z |\n"
+                    && afterUndo == initial && afterRedo == afterAdd
+                    && afterRem == pref + "|   | b |\n| --- | --- |\n|   | z |\n"
+                    && afterRemUndo == afterAdd;
+                if (!ok) {
+                    allOk = false;
+                    detail += "p=" + p + " add=[" + FlatText(afterAdd) + "] undo=[" + FlatText(afterUndo) + "] rem=[" + FlatText(afterRem) + "] ";
+                }
+            }
+            Check(c, allOk, detail);
         });
     }
 }

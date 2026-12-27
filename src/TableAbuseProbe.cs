@@ -32,6 +32,7 @@ internal static class TableAbuseProbe {
     internal sealed class ChangeInfo {
         internal int Offset, Removed, Inserted;
         internal string Text, RemovedText;
+        internal OffsetChangeMap Map;
         internal bool Fallback;
     }
     internal sealed class TableInfo {
@@ -574,6 +575,7 @@ internal static class TableAbuseProbe {
             change.Offset = args.Offset;
             change.Removed = args.RemovalLength;
             change.Inserted = args.InsertionLength;
+            change.Map = args.OffsetChangeMap;
             change.Text = args.InsertedText == null ? "" : args.InsertedText.Text;
             // The removed text names what a key or command actually took; without it a failure
             // that removed a "|" cannot be told apart from one that only removed cell text.
@@ -1094,6 +1096,10 @@ internal static class TableAbuseProbe {
         for (int i = 0; i <= length; i++) map[i] = i;
         for (int c = 0; c < list.Count; c++) {
             ChangeInfo change = list[c];
+            if (change.Map != null && change.Map.Count > 1) {
+                for (int p = 0; p <= length; p++) map[p] = change.Map.GetNewOffset(map[p]);
+                continue;
+            }
             int start = change.Offset, removed = change.Removed, inserted = change.Inserted;
             for (int p = 0; p <= length; p++) {
                 int value = map[p];

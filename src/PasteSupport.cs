@@ -26,10 +26,14 @@ static string PastedImageTempFolder(){
     if(!String.IsNullOrEmpty(forced))return forced;
 #endif
     /* Portable copies need separate image staging folders because cleanup cannot see another copy's recovery drafts. */
-    if(AppDataPaths.Portable)return Path.Combine(AppDataPaths.Root,"images");
+    return Path.Combine(ImageStagingBase(),ImageStagingTail());
+}
+internal static string ImageStagingTail(){return AppDataPaths.Portable?"images":@"MDNote\images";}
+internal static string ImageStagingBase(){
+    if(AppDataPaths.Portable)return AppDataPaths.Root;
     string documents=Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
     if(String.IsNullOrEmpty(documents))documents=Path.GetTempPath();
-    return Path.Combine(Path.Combine(documents,"MDNote"),"images");
+    return documents;
 }
 static string PastedImageFolder(string documentPath){
     try{
@@ -37,14 +41,15 @@ static string PastedImageFolder(string documentPath){
         string name=Path.GetFileNameWithoutExtension(documentPath);
         if(String.IsNullOrEmpty(folder)||String.IsNullOrEmpty(name))return null;
         string own=Path.Combine(folder,name);
+        if(SamePicturePath(own,documentPath))own+="_images";
         return SamePicturePath(own,PastedImageTempFolder())?own+"-2":own;
     }catch(Exception){return null;}
 }
-static string WritePng(BitmapSource image,string folder){
+static string WritePng(BitmapSource image,string folder,byte[] png){
     const uint fileExists=0x80070050u,alreadyExists=0x800700B7u;
     string stem="image-"+DateTime.Now.ToString("yyyyMMdd-HHmmss",CultureInfo.InvariantCulture);
-    var encoder=new PngBitmapEncoder();
-    encoder.Frames.Add(BitmapFrame.Create(image));
+    PngBitmapEncoder encoder=null;
+    if(png==null){encoder=new PngBitmapEncoder();encoder.Frames.Add(BitmapFrame.Create(image));}
     for(int number=1;number<=999;number++){
         string name=number==1?stem:stem+"-"+number.ToString(CultureInfo.InvariantCulture);
         string file=Path.Combine(folder,name+".png");
@@ -56,7 +61,7 @@ static string WritePng(BitmapSource image,string folder){
             continue;
         }
         bool saved=false;
-        try{using(stream){encoder.Save(stream);saved=true;}}
+        try{using(stream){if(png==null)encoder.Save(stream);else stream.Write(png,0,png.Length);saved=true;}}
         finally{if(!saved)try{File.Delete(file);}catch(Exception){}}
         return file;
     }
@@ -128,14 +133,10 @@ static string CopiedImageFile(string source,string folder,out bool created){
     return null;
 }
 string ImageFileForInsert(string file){
-    if(String.IsNullOrEmpty(file))return file;
-    string full;
-    try{full=Path.GetFullPath(file);}catch(Exception){return file;}
-    if(!File.Exists(full))return full;
-    string folder;
     try{
-        folder=PastedImageTempFolder();
-        if(String.IsNullOrEmpty(folder))return full;
+        string full=Path.GetFullPath(file);
+        string folder=PastedImageTempFolder();
+        if(String.IsNullOrEmpty(folder)||!File.Exists(full))return ImageInsertFailed();
         string docPath=DocumentAssetBasePath();
         if(String.IsNullOrEmpty(docPath)){
             if(ImageInsideFolder(full,folder)){if(ImageDirectlyInFolder(full,folder))RecordStagedImageForUndo(activeDocument,full);return full;}
@@ -147,20 +148,27 @@ string ImageFileForInsert(string file){
         Directory.CreateDirectory(folder);
         string copied=CopiedImageFile(full,folder);
         if(copied!=null){RecordStagedImageForUndo(activeDocument,copied);return copied;}
-        return full;
     }catch(Exception error){
         System.Diagnostics.Trace.TraceError("MDNote image copy: {0}: {1}",error.GetType().Name,error.Message);
-        return full;
     }
+    return ImageInsertFailed();
+}
+string ImageInsertFailed(){
+    if(!Program.IsSelfTest)ShowDocumentNotice(T("문서 이미지 폴더를 만들거나 이미지를 복사할 수 없습니다."),"MDNote");
+    return null;
 }
 string[] ImageFilesForInsert(string[] files){
     if(files==null||files.Length==0)return files;
     if(PlainText)return files;
     var result=new string[files.Length];
-    for(int i=0;i<files.Length;i++)result[i]=ImageFileForInsert(files[i]);
+    for(int i=0;i<files.Length;i++){
+        result[i]=ImageFileForInsert(files[i]);
+        if(result[i]==null)return null;
+    }
     return result;
 }
-static BitmapSource ClipboardImage(IDataObject data){
+static BitmapSource ClipboardImage(IDataObject data,out byte[] png){
+    png=null;
     if(data==null)return null;
     object value=null;
     bool ok=ClipboardRetry.Try(delegate{
@@ -170,15 +178,43 @@ static BitmapSource ClipboardImage(IDataObject data){
         if(value==null&&data.GetDataPresent("DeviceIndependentBitmap"))value=data.GetData("DeviceIndependentBitmap");
     });
     if(!ok)return null;
-    return BitmapSourceOf(value);
+    return BitmapSourceOf(value,out png);
 }
-static BitmapSource BitmapSourceOf(object value){
+static bool PlainPng(byte[] data){
+    if(data.Length<45||data[0]!=137||data[1]!=80||data[2]!=78||data[3]!=71||data[4]!=13||data[5]!=10||data[6]!=26||data[7]!=10)return false;
+    bool pixels=false;
+    for(int at=8;at<=data.Length-12;){
+        int length=(data[at]<<24)|(data[at+1]<<16)|(data[at+2]<<8)|data[at+3];
+        if(length<0||length>data.Length-at-12)return false;
+        string type=Encoding.ASCII.GetString(data,at+4,4);
+        if(at==8){if(type!="IHDR"||length!=13)return false;}
+        else if(type=="IEND")return pixels&&length==0&&at==data.Length-12;
+        else if(type=="IDAT")pixels=true;
+        else if(type!="PLTE"&&type!="tRNS"&&type!="pHYs"&&type!="gAMA"&&type!="sRGB"&&type!="cHRM")return false;
+        at+=length+12;
+    }
+    return false;
+}
+static BitmapSource BitmapSourceOf(object value,out byte[] png){
+    png=null;
     if(value==null)return null;
     var source=value as BitmapSource;
     if(source!=null)return source;
     var stream=value as Stream;
+    if(value is byte[])stream=new MemoryStream((byte[])value,false);
     if(stream!=null){
-        try{var decoder=new PngBitmapDecoder(stream,BitmapCreateOptions.PreservePixelFormat,BitmapCacheOption.OnLoad);if(decoder.Frames.Count>0)return decoder.Frames[0];}catch(Exception){}
+        try{
+            var memory=stream as MemoryStream;
+            bool entire=memory!=null&&memory.Position==0;
+            var decoder=new PngBitmapDecoder(stream,BitmapCreateOptions.PreservePixelFormat,BitmapCacheOption.OnLoad);
+            if(decoder.Frames.Count>0){
+                if(entire&&decoder.Frames.Count==1){
+                    byte[] bytes=memory.ToArray();
+                    if(PlainPng(bytes))png=bytes;
+                }
+                return decoder.Frames[0];
+            }
+        }catch(Exception){}
         try{stream.Position=0;}catch(Exception){}
         try{var bitmap=new BitmapImage();bitmap.BeginInit();bitmap.CacheOption=BitmapCacheOption.OnLoad;bitmap.StreamSource=stream;bitmap.EndInit();bitmap.Freeze();return bitmap;}catch(Exception){return null;}
     }
@@ -205,7 +241,8 @@ bool PasteClipboardImage(IDataObject data){
         return true;
     }
     if(hasText&&!String.IsNullOrEmpty(text))return false;
-    BitmapSource image=ClipboardImage(data);
+    byte[] png;
+    BitmapSource image=ClipboardImage(data,out png);
     if(image==null)return false;
     if(documentOperationBusy){ShowImageBusyNotice();return true;}
     string folder=PastedImageTempFolder();
@@ -213,7 +250,7 @@ bool PasteClipboardImage(IDataObject data){
     string file;
     try{
         Directory.CreateDirectory(folder);
-        file=WritePng(image,folder);
+        file=WritePng(image,folder,png);
     }catch(Exception error){
         System.Diagnostics.Trace.TraceError("MDNote image paste: {0}: {1}",error.GetType().Name,error.Message);
         return false;
@@ -249,6 +286,41 @@ sealed class PastedImageLink {
 }
 static bool HasPictureTag(string body){return body.IndexOf("<img",StringComparison.OrdinalIgnoreCase)>=0;}
 static bool MayHavePictures(string body){return body.IndexOf("![",StringComparison.Ordinal)>=0||HasPictureTag(body);}
+static readonly bool[] imagePathSyntax=ImagePathSyntax();
+static bool[] ImagePathSyntax(){
+    var syntax=new bool[Char.MaxValue+1];
+    foreach(char c in "/\\%&:")syntax[c]=true;
+    return syntax;
+}
+static bool HasImagePathSyntax(char[] text,int count){
+    var syntax=imagePathSyntax;
+    int i=0;
+    for(;i<=count-4;i+=4)
+        if(syntax[text[i]]|syntax[text[i+1]]|syntax[text[i+2]]|syntax[text[i+3]])return true;
+    for(;i<count;i++)if(syntax[text[i]])return true;
+    return false;
+}
+static bool MayHavePictures(ITextSource source,bool requirePath){
+    if(source==null||source.TextLength<2)return false;
+    char[] chunk=new char[Math.Max(16,Math.Min(16384,source.TextLength))];
+    int carry=0;bool picture=false;
+    using(var reader=source.CreateReader()){
+        for(;;){
+            int read=reader.ReadBlock(chunk,carry,chunk.Length-carry);
+            if(read<=0)return false;
+            int total=carry+read;
+            if(requirePath&&HasImagePathSyntax(chunk,total))requirePath=false;
+            for(int i=0;!picture&&i<total;i++){
+                char c=chunk[i];
+                if(c=='!'&&i+1<total&&chunk[i+1]=='[')picture=true;
+                if(c=='<'&&i+3<total&&(chunk[i+1]=='i'||chunk[i+1]=='I')&&(chunk[i+2]=='m'||chunk[i+2]=='M')&&(chunk[i+3]=='g'||chunk[i+3]=='G'))picture=true;
+            }
+            if(picture&&!requirePath)return true;
+            carry=Math.Min(3,total);
+            if(carry>0)Array.Copy(chunk,total-carry,chunk,0,carry);
+        }
+    }
+}
 static void PastedImageLinks(TextDocument document,string body,List<PastedImageLink> links,string baseFolder,string oldFolder){
     if(body.IndexOf("![",StringComparison.Ordinal)>=0)foreach(var span in MarkdownLivePreview.ImageSpans(document,body))
         AddPastedImageLink(links,span.Offset,span.Length,span.Angle,false,span.Source,baseFolder,oldFolder);
@@ -282,11 +354,11 @@ static string PictureFile(string address,string baseFolder){
         return Path.GetFullPath(absolute?file:Path.Combine(baseFolder,file));
     }catch(Exception){return null;}
 }
-internal static HashSet<string> TempPicturesUsed(string body){
+internal static HashSet<string> TempPicturesUsed(string body,string baseFolder=null){
     var files=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     if(String.IsNullOrEmpty(body)||!MayHavePictures(body))return files;
     var links=new List<PastedImageLink>();
-    PastedImageLinks(new TextDocument(body),body,links,null,null);
+    PastedImageLinks(new TextDocument(body),body,links,baseFolder,null);
     foreach(var link in links)files.Add(link.File);
     return files;
 }
@@ -335,24 +407,43 @@ static void EnsurePastedImageDestination(string folder,PastedImageMoveState move
     var failure=new System.ComponentModel.Win32Exception(error);
     throw new IOException(failure.Message,failure);
 }
+WeakReference noImageMoveSource;
+string noImageMoveBase,noImageMoveOld,noImageMoveStage;
 PastedImageMoveState PlanPastedImagesForSave(DiskFile.Target destinationTarget,string sourcePath,SaveCapture capture){
     heldImageRewrite=null;
-    if(capture.Document==null||!MayHavePictures(capture.Text))return null;
-    string target=destinationTarget.AssetBase;
+    if(capture.Document==null)return null;
     if(capture.Plain||String.Equals(Path.GetExtension(destinationTarget.Name),".txt",StringComparison.OrdinalIgnoreCase))return null;
+    if(capture.Flat==null&&capture.Baseline==null)return null;
+    string target=destinationTarget.AssetBase;
     string folder=PastedImageFolder(target);
     if(String.IsNullOrEmpty(folder))return null;
-    FlushDocumentChanges();
     string effectiveSource=sourcePath??"";
     string baseFolder=MarkdownLivePreview.DocumentBaseFolder(effectiveSource),oldFolder=null;
     if(baseFolder!=null&&!SamePicturePath(effectiveSource,target)){
         oldFolder=PastedImageFolder(effectiveSource);
         if(String.IsNullOrEmpty(oldFolder)||String.Equals(oldFolder.TrimEnd('\\'),folder.TrimEnd('\\'),StringComparison.OrdinalIgnoreCase))oldFolder=null;
     }
+    string stage=PastedImageTempFolder();
+    object key=capture.Baseline!=null&&capture.Baseline.CleanVersion!=null?(object)capture.Version:capture.Flat;
+    if(key!=null&&noImageMoveSource!=null&&Object.ReferenceEquals(noImageMoveSource.Target,key)&&
+        baseFolder==noImageMoveBase&&oldFolder==noImageMoveOld&&stage==noImageMoveStage)return null;
+    bool requirePath=baseFolder==null||!ImageDirectlyInFolder(effectiveSource,stage)&&!ImageInsideFolder(baseFolder,stage);
+    ITextSource snapshot=capture.Flat==null?capture.Baseline.Snapshot:new StringTextSource(capture.Flat);
+    if(!MayHavePictures(snapshot,requirePath)){
+        RememberNoImageMove(key,baseFolder,oldFolder,stage);
+        return null;
+    }
+    FlushDocumentChanges();
     bool current=SaveCaptureCurrent(capture);
     var move=new PastedImageMoveState {Tab=capture.Tab,Editor=capture.Editor,Document=capture.Document,Folder=folder,Body=current?capture.Document.Text:capture.Text};
     PastedImageLinks(current?capture.Document:new TextDocument(capture.Text),move.Body,move.Links,baseFolder,oldFolder);
-    return move.Links.Count==0?null:move;
+    if(move.Links.Count!=0)return move;
+    if(!current||!sourceMirrorOutdated)RememberNoImageMove(key,baseFolder,oldFolder,stage);
+    return null;
+}
+void RememberNoImageMove(object key,string folder,string old,string stage){
+    noImageMoveSource=new WeakReference(key);
+    noImageMoveBase=folder;noImageMoveOld=old;noImageMoveStage=stage;
 }
 static string StagePastedImageCopy(string original,PastedImageMoveState move){
     string name=Path.GetFileName(original),stem=Path.GetFileNameWithoutExtension(name),extension=Path.GetExtension(name);
@@ -390,7 +481,7 @@ static void StagePastedImagesForSave(SaveTargetReservation reservation,PastedIma
         string reference=references[link.File];
         if(reference==null)continue;
         if(link.Angle)reference="<"+reference+">";
-        else if(link.Html)reference=reference.Replace("&","&amp;").Replace("'","&#39;");
+        else if(link.Html)reference=EscapeImageHtml(reference);
         if(!String.Equals(move.Body.Substring(link.Offset,link.Length),reference,StringComparison.Ordinal))
             move.Edits.Add(new SourceEdit(link.Offset,link.Length,reference));
     }
@@ -456,13 +547,14 @@ void ApplyPastedImagesForSave(PastedImageMoveState move){
         UpdateTitle();RefreshOutline();UpdateTools();
     }
 }
-static string NormalizedFolder(string filePath){
+internal static string NormalizedFolder(string filePath){
     if(String.IsNullOrEmpty(filePath))return null;
     try{
         string dir=MarkdownLivePreview.DocumentBaseFolder(filePath);
         return String.IsNullOrEmpty(dir)?null:dir.TrimEnd('\\');
     }catch(Exception){return null;}
 }
+internal static string EscapeImageHtml(string value){return value.Replace("&","&amp;").Replace("'","&#39;");}
 string DocumentBaseFolder(){return NormalizedFolder(DocumentAssetBasePath());}
 static bool FolderChangedTo(string baseFolder,string target){
     if(String.IsNullOrEmpty(baseFolder))return false;
@@ -578,8 +670,44 @@ bool ShowClipboardBusy(){
 }
 // Capture OLE clipboard data before deferring insertion for IME composition, since another copy can replace it while we wait.
 const string PasteSpreadsheetFormat="MDNote.SpreadsheetRange";
-sealed class PasteSnapshot {internal string Value,Markdown,ChapterSource,Html,Rtf;internal MarkdownClipboard.PayloadKind MarkdownKind;internal bool HasHtml,HasRtf,Spreadsheet;internal bool Rectangle,WholeLine,DroppedBelow;}
-PasteSnapshot CapturePaste(IDataObject data,bool plain){
+sealed class PasteSnapshot {
+    internal string Value,Markdown,ChapterSource,Html,Rtf;
+    internal MarkdownClipboard.PayloadKind MarkdownKind;
+    internal bool HasHtml,HasRtf,Spreadsheet,Rectangle,WholeLine,DroppedBelow;
+    internal IDataObject PendingRtf;
+    internal void CaptureRtf(){
+        var data=PendingRtf;PendingRtf=null;
+        if(data==null)return;
+        string rtf=null;
+        if(ClipboardRetry.Try(delegate{if(data.GetDataPresent(DataFormats.Rtf))rtf=data.GetData(DataFormats.Rtf) as string;})&&
+            !String.IsNullOrEmpty(rtf)&&rtf.Length<8*1024*1024){Rtf=rtf;HasRtf=true;}
+    }
+}
+sealed class PasteFormats:IDataObject {
+    readonly IDataObject data;
+    readonly PasteSnapshot snapshot;
+    internal PasteFormats(IDataObject data,PasteSnapshot snapshot){this.data=data;this.snapshot=snapshot;}
+    IDataObject Read(string format){
+        if(snapshot.PendingRtf!=null&&(format==null||format==DataFormats.Rtf)){
+            snapshot.CaptureRtf();
+            if(snapshot.HasRtf)data.SetData(DataFormats.Rtf,snapshot.Rtf);
+        }
+        return data;
+    }
+    public object GetData(string format){return Read(format).GetData(format);}
+    public object GetData(string format,bool convert){return Read(format).GetData(format,convert);}
+    public object GetData(Type format){return Read(null).GetData(format);}
+    public bool GetDataPresent(string format){return Read(format).GetDataPresent(format);}
+    public bool GetDataPresent(string format,bool convert){return Read(format).GetDataPresent(format,convert);}
+    public bool GetDataPresent(Type format){return Read(null).GetDataPresent(format);}
+    public string[] GetFormats(){return Read(null).GetFormats();}
+    public string[] GetFormats(bool convert){return Read(null).GetFormats(convert);}
+    public void SetData(object value){Read(null).SetData(value);}
+    public void SetData(Type format,object value){Read(null).SetData(format,value);}
+    public void SetData(string format,object value){Read(format).SetData(format,value);}
+    public void SetData(string format,object value,bool convert){Read(format).SetData(format,value,convert);}
+}
+PasteSnapshot CapturePaste(IDataObject data,bool plain,bool immediatePaste=false){
     var snapshot=new PasteSnapshot();
     string value=null;
     if(!ClipboardRetry.Try(delegate{value=data.GetDataPresent(DataFormats.UnicodeText)?data.GetData(DataFormats.UnicodeText) as string:null;}))return null;
@@ -596,7 +724,7 @@ PasteSnapshot CapturePaste(IDataObject data,bool plain){
         string chapterSource=null;
         if(ClipboardRetry.Try(delegate{chapterSource=data.GetDataPresent(ChapterPayload.Format,false)?data.GetData(ChapterPayload.Format,false) as string:null;}))snapshot.ChapterSource=chapterSource;
     }
-    if(!plain){
+    if(!plain&&String.IsNullOrEmpty(snapshot.Markdown)&&!(immediatePaste&&PlainText)){
         snapshot.Spreadsheet=PasteSpreadsheetRange(data);
         bool hasHtml=false;string html=null;
         if(ClipboardRetry.Try(delegate{hasHtml=data.GetDataPresent(DataFormats.Html);if(hasHtml)html=data.GetData(DataFormats.Html) as string;})&&hasHtml){
@@ -604,10 +732,8 @@ PasteSnapshot CapturePaste(IDataObject data,bool plain){
                 snapshot.Html=html;snapshot.HasHtml=true;
             }
         }
-        bool hasRtf=false;string rtf=null;
-        if(ClipboardRetry.Try(delegate{hasRtf=data.GetDataPresent(DataFormats.Rtf);if(hasRtf)rtf=data.GetData(DataFormats.Rtf) as string;})&&hasRtf){
-            if(!String.IsNullOrEmpty(rtf)&&rtf.Length<8*1024*1024){snapshot.Rtf=rtf;snapshot.HasRtf=true;}
-        }
+        snapshot.PendingRtf=data;
+        if(!immediatePaste)snapshot.CaptureRtf();
     }
     return snapshot;
 }
@@ -620,6 +746,7 @@ static IDataObject CapturedPasteData(PasteSnapshot snapshot,bool plain){
     if(!plain&&snapshot.Spreadsheet)data.SetData(PasteSpreadsheetFormat,true);
     if(!plain&&snapshot.HasHtml)data.SetData(DataFormats.Html,snapshot.Html);
     if(!plain&&snapshot.HasRtf)data.SetData(DataFormats.Rtf,snapshot.Rtf);
+    if(!plain&&snapshot.PendingRtf!=null)return new PasteFormats(data,snapshot);
     return data;
 }
 static bool PasteSpreadsheetRange(IDataObject data){
@@ -628,51 +755,127 @@ static bool PasteSpreadsheetRange(IDataObject data){
         ||data.GetDataPresent("XML Spreadsheet")||data.GetDataPresent("DataInterchangeFormat");});
     return read&&spreadsheet;
 }
+struct PasteSlice:IEquatable<PasteSlice> {
+    internal readonly string Source;
+    internal readonly int Start,Length;
+    internal PasteSlice(string source,int start,int length){Source=source;Start=start;Length=length;}
+    public bool Equals(PasteSlice other){return Length==other.Length&&String.CompareOrdinal(Source,Start,other.Source,other.Start,Length)==0;}
+    public override bool Equals(object obj){return obj is PasteSlice&&Equals((PasteSlice)obj);}
+    public override int GetHashCode(){
+        unchecked{
+            int hash=Length;
+            for(int i=Start,end=Start+Length;i<end;i++)hash=(hash*16777619)^Source[i];
+            return hash;
+        }
+    }
+    public override string ToString(){return Source.Substring(Start,Length);}
+}
+static bool ReadSheetField(string value,ref int pos,out PasteSlice field,out bool doubled,out char separator){
+    int start=pos,end;
+    doubled=false;field=new PasteSlice();separator='\0';
+    if(pos<value.Length&&value[pos]=='"'){
+        start=++pos;
+        while(true){
+            end=value.IndexOf('"',pos);
+            if(end<0)return false;
+            pos=end+1;
+            if(pos==value.Length||value[pos]!='"')break;
+            doubled=true;pos++;
+        }
+        if(pos<value.Length&&value[pos]!='\t'&&value[pos]!='\r'&&value[pos]!='\n')return false;
+    }else{
+        while(pos<value.Length&&value[pos]!='\t'&&value[pos]!='\r'&&value[pos]!='\n')pos++;
+        end=pos;
+    }
+    field=new PasteSlice(value,start,end-start);
+    if(pos<value.Length){
+        separator=value[pos++];
+        if(separator=='\r'&&pos<value.Length&&value[pos]=='\n')pos++;
+    }
+    return true;
+}
+const string PasteTableLiteralSet="\\*_[]<~&:`=$";
+static readonly char[] PasteTableLiteralChars=PasteTableLiteralSet.ToCharArray();
+static readonly char[] PasteSheetChars=(PasteTableLiteralSet+"|\r\n").ToCharArray();
+static readonly char[] PasteCellSyntax={'|','\r','\n'};
+static string SerializePasteCell(string text){
+    if(String.IsNullOrEmpty(text))return "";
+    return text[text.Length-1]=='\\'||text.IndexOfAny(PasteCellSyntax)>=0?MarkdownTableCommands.SerializeTableCell(text):text;
+}
+static void EndPasteRow(StringBuilder result,int columns,bool header){
+    result.Append(" |");
+    if(!header)return;
+    result.Append("\n| ");
+    for(int i=0;i<columns;i++)result.Append(i==0?"---":" | ---");
+    result.Append(" |");
+}
 static string PasteTextTable(string value){
     if(String.IsNullOrEmpty(value))return null;
-    var rows=new List<List<string>>();
-    var row=new List<string>();var field=new StringBuilder();bool quoted=false,fieldStart=true;
-    for(int i=0;i<value.Length;i++){
-        char c=value[i];
-        if(quoted){
-            if(c!='"'){field.Append(c);continue;}
-            if(i+1<value.Length&&value[i+1]=='"'){field.Append('"');i++;continue;}
-            quoted=false;
-            if(i+1<value.Length&&value[i+1]!='\t'&&value[i+1]!='\r'&&value[i+1]!='\n')return null;
-            continue;
+    int columns=0,pos=0,rows=0,count=0,characters=0;
+    bool blank=false,doubled;char separator;PasteSlice field;
+    do{
+        if(!ReadSheetField(value,ref pos,out field,out doubled,out separator))return null;
+        characters+=field.Length;count++;
+        if(separator=='\t'){if(count>=64)return null;continue;}
+        if(count==1&&field.Length==0)blank=true;
+        else{
+            if(columns==0)columns=count;
+            if(blank||columns<2||count!=columns||rows>=1000)return null;
+            rows++;
         }
-        if(c=='"'&&fieldStart){quoted=true;fieldStart=false;continue;}
-        if(c=='\t'){row.Add(field.ToString());field.Length=0;fieldStart=true;continue;}
-        if(c=='\r'||c=='\n'){
-            if(c=='\r'&&i+1<value.Length&&value[i+1]=='\n')i++;
-            row.Add(field.ToString());field.Length=0;rows.Add(row);row=new List<string>();fieldStart=true;continue;
+        count=0;
+    }while(separator!='\0');
+    if(rows<2)return null;
+    var result=new StringBuilder(characters+rows*(columns*3+2)+columns*6+1);
+    Dictionary<PasteSlice,string> literals=null,quotedLiterals=null;
+    pos=0;
+    for(int row=0;row<rows;row++){
+        if(row>0)result.Append('\n');
+        for(int col=0;col<columns;col++){
+            if(!ReadSheetField(value,ref pos,out field,out doubled,out separator))return null;
+            result.Append(col==0?"| ":" | ");
+            if(field.Length==0)continue;
+            if(!doubled&&value.IndexOfAny(PasteSheetChars,field.Start,field.Length)<0){
+                result.Append(value,field.Start,field.Length);continue;
+            }
+            var cache=doubled?quotedLiterals:literals;
+            if(cache==null){
+                cache=new Dictionary<PasteSlice,string>();
+                if(doubled)quotedLiterals=cache;else literals=cache;
+            }
+            string text;
+            if(!cache.TryGetValue(field,out text)){
+                text=field.ToString();
+                if(doubled)text=text.Replace("\"\"","\"");
+                if(text.IndexOfAny(PasteTableLiteralChars)>=0)text=PasteTableCellLiteral(text);
+                text=SerializePasteCell(text);cache.Add(field,text);
+            }
+            result.Append(text);
         }
-        fieldStart=false;
-        field.Append(c);
+        EndPasteRow(result,columns,row==0);
     }
-    if(quoted)return null;
-    row.Add(field.ToString());rows.Add(row);
-    while(rows.Count>0&&rows[rows.Count-1].Count==1&&rows[rows.Count-1][0].Length==0)rows.RemoveAt(rows.Count-1);
-    if(rows.Count<2||rows.Count>1000)return null;
-    int columns=rows[0].Count;
-    if(columns<2||columns>64)return null;
-    foreach(var line in rows)if(line.Count!=columns)return null;
-    return MarkdownTableCommands.SerializeTableRows(rows.ConvertAll<string[]>(line=>line.ConvertAll<string>(PasteTableCellLiteral).ToArray()),columns);
+    return result.ToString();
 }
-static readonly char[] PasteTableLiteralChars={'\\','*','_','[',']','<','~','&',':','`','=','$'};
 static string PasteTableCellLiteral(string value){
-    if(value.Length==0||value.IndexOfAny(PasteTableLiteralChars)<0)return value;
+    string prose=InlinePasteProse(value,true);
+    if(prose!=null)return prose;
+    if(value.IndexOfAny(PasteNewlines)<0){
+        string escaped=FullSoftLiteral(value,false,true,true,true);
+        if(Object.ReferenceEquals(value,escaped))return value;
+        return MinimalLiteral(value,text=>escaped,true);
+    }
     return MinimalLiteral(value,text=>FullSoftLiteral(text,false,true,true,true),true);
 }
 bool PasteData(IDataObject data,bool plain){
     if(data==null||!editing||documentOperationBusy)return true;
-    PasteSnapshot snapshot=CapturePaste(data,plain);
+    PasteSnapshot snapshot=CapturePaste(data,plain,!EditorOwnsComposition()&&(source==null||!source.HasQueuedCompositionActions));
     if(snapshot==null)return ShowClipboardBusy();
     PasteCaptured(snapshot,plain);
     return true;
 }
 void PasteCaptured(PasteSnapshot snapshot,bool plain){
     if(snapshot==null||!editing||documentOperationBusy)return;
+    if(snapshot.PendingRtf!=null&&(EditorOwnsComposition()||source!=null&&source.HasQueuedCompositionActions))snapshot.CaptureRtf();
     RunAfterEditorComposition("paste",delegate{
         if(fileOpenClosed||DocumentActionBlocked||!editing||EditorOwnsComposition())return;
         PasteCapturedNow(snapshot,plain);
@@ -692,6 +895,7 @@ internal const bool PasteItalicSuppressed=false;
 void PasteCapturedNow(PasteSnapshot snapshot,bool plain){
     if(!editing||documentOperationBusy)return;
     string value=plain?PlainPasteVisible(snapshot.Markdown,snapshot.MarkdownKind,snapshot.Value):snapshot.Value;
+    if(plain&&String.IsNullOrEmpty(value))return;
     if(PasteIntoRectangle(snapshot,plain,value))return;
     if(LivePasteCore(CapturedPasteData(snapshot,plain),plain,value,false,snapshot.DroppedBelow))return;
     if(value!=null){
@@ -700,17 +904,51 @@ void PasteCapturedNow(PasteSnapshot snapshot,bool plain){
         source.SelectedText=text;source.Select(at+text.Length,0);
     }
 }
+static bool BarePasteText(string value){
+    for(int at=0;at<value.Length;){
+        int next,end=ModeLines.End(value,at,out next);
+        if(!MarkdownPlainText.BareLine(value,at,end))return false;
+        at=next;
+    }
+    return true;
+}
 internal static string PlainPasteLiteralAt(TextDocument document,int offset,string value,bool rectangle=false){
     if(String.IsNullOrEmpty(value))return value;
     var line=document.GetLineByOffset(offset);
+    if(BarePasteText(value))return value;
     var body=AnalyzePasteBody(document,line,document.GetText(line.Offset,line.Length),Math.Min(offset-line.Offset,line.Length));
     return PlainPasteLiteralAt(body,value,rectangle);
 }
+static readonly char[] PasteNewlines={'\r','\n'};
+static readonly char[] PasteContextChars={'\r','\n','\\','<','|','&',':','^','!','$',MarkdownPlainText.EscapeLead};
+static string InlinePasteProse(string value,bool table){
+    if(value.Length==0||value.Length>MarkdownLivePreview.ParseLimit||!Char.IsLetter(value[0])||
+        value.IndexOfAny(PasteContextChars)>=0||value.Contains("``")||value.Contains("==="))return null;
+    if(MarkdownWriter.HasLeadingEmphasis(value))return FullSoftLiteral(value,false,true,true,table);
+    if(!Object.ReferenceEquals(value,MarkdownPlainText.ProtectEscapes(value)))return null;
+    var tokens=MarkdownLivePreview.InlineTokens(value);
+    if(tokens.Count==0)return value;
+    foreach(var token in tokens){
+        switch(token.Kind){
+            case MarkdownLivePreview.InlineTokenKind.Emphasis:
+            case MarkdownLivePreview.InlineTokenKind.Strong:
+            case MarkdownLivePreview.InlineTokenKind.Strike:
+            case MarkdownLivePreview.InlineTokenKind.Highlight:
+            case MarkdownLivePreview.InlineTokenKind.Code:
+            case MarkdownLivePreview.InlineTokenKind.Link:break;
+            default:return null;
+        }
+    }
+    return FullSoftLiteral(value,false,true,true,table);
+}
 static string PlainPasteLiteralAt(PasteBody body,string value,bool rectangle=false){
-    if(body.Block.InTable)return MinimalLiteral(value,text=>FullSoftLiteral(text,false,true,true,true),true);
+    if(body.Block.InTable)return value.IndexOfAny(PasteTableLiteralChars)<0?value:PasteTableCellLiteral(value);
     if(body.AtStart)return SoftLiteral(value);
-    int newline=rectangle?-1:value.IndexOfAny(new char[]{'\r','\n'});
-    return newline<0?SoftLiteral(value,false):SoftLiteral(value.Substring(0,newline),false)+SoftLiteral(value.Substring(newline));
+    int newline=rectangle?-1:value.IndexOfAny(PasteNewlines);
+    if(newline<0)return SoftLiteral(value,false);
+    string head=value.Substring(0,newline),tail=value.Substring(newline);
+    string first=SoftLiteral(head,false),rest=SoftLiteral(tail);
+    return first==head&&rest==tail?value:first+rest;
 }
 bool PasteIntoRectangle(PasteSnapshot snapshot,bool plain,string resolvedValue){
     if(snapshot==null||source==null||source.Document==null)return false;

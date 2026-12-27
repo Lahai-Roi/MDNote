@@ -14,16 +14,27 @@ using Microsoft.Win32;
 namespace MDNote {
     internal sealed class ShortcutDialog : Window {
         sealed class Row {
+            internal ShortcutDialog Owner;
             internal ShortcutCommand Command;
             internal string Label;
+            internal ShortcutBinding Binding;
+            internal bool Initialized;
+            internal string Primary,Secondary,PrimaryId,SecondaryId;
             internal Grid Panel;
             internal Border Host, Separator;
             internal TextBlock Name;
             internal Button Reset;
-            internal readonly Border[] Fields=new Border[2];
-            internal readonly Button[] Keys=new Button[2], Clear=new Button[2];
-            internal readonly TextBlock[] FixedKeys=new TextBlock[2];
-            internal readonly Border[] FixedLocks=new Border[2];
+            internal Border[] Fields,FixedLocks;
+            internal Button[] KeyButtons,Clear;
+            internal TextBlock[] FixedKeys;
+            internal Button[] Keys {get{if(Panel==null)Owner.BuildRow(this);return KeyButtons;}}
+        }
+        sealed class RowHost : Border {
+            internal Row Row;
+            protected override Size MeasureOverride(Size constraint){
+                if(Row.Panel==null)Row.Owner.BuildRow(Row);
+                return base.MeasureOverride(constraint);
+            }
         }
         sealed class GroupRows {
             internal ShortcutGroup Group;
@@ -33,6 +44,9 @@ namespace MDNote {
             internal Border HeaderSeparator, Separator;
             internal System.Windows.Shapes.Path Chevron;
             internal string Label;
+            internal int ModifiedCount;
+            internal int SummaryCount=-1;
+            internal bool SummarySearch;
             internal bool UserExpanded;
             internal bool? SearchExpanded;
             internal readonly List<Row> Rows=new List<Row>();
@@ -51,7 +65,14 @@ namespace MDNote {
         readonly HashSet<Key> systemKeyUps=new HashSet<Key>();
         readonly bool dark;
         readonly double keyIconOffset, categoryIconOffset;
-        readonly ControlTemplate dialogButtonTemplate, primaryButtonTemplate, keyAreaTemplate, clearButtonTemplate, resetButtonTemplate, categoryHeaderTemplate;
+        [ThreadStatic] static FontFamily measuredFont;
+        [ThreadStatic] static string measuredCategory;
+        [ThreadStatic] static double measuredKeyOffset,measuredCategoryOffset;
+        [ThreadStatic] static ControlTemplate dialogButtonTemplate,primaryButtonTemplate,keyAreaTemplate,resetButtonTemplate,categoryHeaderTemplate,scrollTemplate;
+        [ThreadStatic] static Dictionary<double,ControlTemplate> clearTemplates;
+        readonly ControlTemplate clearButtonTemplate;
+        ContextMenu slotMenu;
+        GroupRows lastVisibleGroup;
         readonly TextBox search;
         readonly TextBlock status, emptySearch;
         readonly Border statusPanel;
@@ -122,14 +143,24 @@ namespace MDNote {
             TextOptions.SetTextRenderingMode(this,TextRenderingMode.ClearType);
             RenderOptions.SetClearTypeHint(this,ClearTypeHint.Enabled);
             var chromeFont=TryFindResource("ChromeFont") as FontFamily??Ui.LabelFamily;
-            keyIconOffset=OpticalTextCenterOffset(chromeFont,Ui.LabelSize,FontWeights.Normal,"AF");
-            categoryIconOffset=OpticalTextCenterOffset(chromeFont,CategorySize,FontWeights.Bold,T("파일")+T("편집"));
-            dialogButtonTemplate=BuildDialogButtonTemplate();
-            primaryButtonTemplate=BuildPrimaryButtonTemplate();
-            keyAreaTemplate=BuildKeyAreaTemplate();
-            clearButtonTemplate=BuildClearButtonTemplate(keyIconOffset);
-            resetButtonTemplate=BuildResetButtonTemplate();
-            categoryHeaderTemplate=BuildCategoryHeaderTemplate();
+            string sample=T("파일")+T("편집");
+            bool fontChanged=!Object.Equals(chromeFont,measuredFont);
+            if(fontChanged)measuredKeyOffset=OpticalTextCenterOffset(chromeFont,Ui.LabelSize,FontWeights.Normal,"AF");
+            if(fontChanged||measuredCategory!=sample){
+                measuredCategoryOffset=OpticalTextCenterOffset(chromeFont,CategorySize,FontWeights.Bold,sample);
+                measuredFont=chromeFont;measuredCategory=sample;
+            }
+            keyIconOffset=measuredKeyOffset;categoryIconOffset=measuredCategoryOffset;
+            if(dialogButtonTemplate==null)dialogButtonTemplate=BuildDialogButtonTemplate();
+            if(primaryButtonTemplate==null)primaryButtonTemplate=BuildPrimaryButtonTemplate();
+            if(keyAreaTemplate==null)keyAreaTemplate=BuildKeyAreaTemplate();
+            if(clearTemplates==null)clearTemplates=new Dictionary<double,ControlTemplate>();
+            ControlTemplate clear;
+            if(!clearTemplates.TryGetValue(keyIconOffset,out clear))clearTemplates[keyIconOffset]=clear=BuildClearButtonTemplate(keyIconOffset);
+            clearButtonTemplate=clear;
+            if(resetButtonTemplate==null)resetButtonTemplate=BuildResetButtonTemplate();
+            if(categoryHeaderTemplate==null)categoryHeaderTemplate=BuildCategoryHeaderTemplate();
+            if(scrollTemplate==null)scrollTemplate=BuildOverlayScrollViewerTemplate();
 
             var panel=new DockPanel {Margin=new Thickness(16,16,0,16)};
             panel.SetResourceReference(TextElement.FontFamilyProperty,"ChromeFont");
@@ -176,7 +207,7 @@ namespace MDNote {
             var rows=new StackPanel();
             emptySearch=new TextBlock {Text=T("일치하는 단축키가 없습니다."),FontSize=CaptionSize,HorizontalAlignment=HorizontalAlignment.Center,Margin=new Thickness(0,24,0,0),Visibility=Visibility.Collapsed};
             emptySearch.SetResourceReference(TextBlock.ForegroundProperty,"Muted");
-            var scroll=new ScrollViewer {Content=rows,Padding=new Thickness(0,0,16,0),Template=BuildOverlayScrollViewerTemplate(),VerticalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled};
+            var scroll=new ScrollViewer {Content=rows,Padding=new Thickness(0,0,16,0),Template=scrollTemplate,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled};
             panel.Children.Add(scroll);
             BuildRows(rows);rows.Children.Add(emptySearch);UpdateRows();
             search.TextChanged+=delegate{
@@ -318,41 +349,34 @@ namespace MDNote {
             grid.ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(ActionColumn)});
             return grid;
         }
-        static List<string> SplitKeyParts(string display){
-            var parts=new List<string>();
-            if(String.IsNullOrEmpty(display))return parts;
-            if(display=="+"){parts.Add("+");return parts;}
-            string rest=display;
-            bool trailingPlus=rest.EndsWith("++",StringComparison.Ordinal);
-            if(trailingPlus)rest=rest.Substring(0,rest.Length-2);
-            foreach(string part in rest.Split('+'))if(part.Length>0)parts.Add(part);
-            if(trailingPlus)parts.Add("+");
-            return parts;
-        }
         void FillKeyRuns(TextBlock target,string display,bool fixedKey){
             target.Inlines.Clear();
-            if(String.IsNullOrEmpty(display)){
-                if(!fixedKey){
-                    var none=new Run(EmptySlotMark) {FontSize=Ui.LabelSize,FontWeight=FontWeights.Normal};
-                    none.SetResourceReference(Run.ForegroundProperty,"SearchMuted");
-                    target.Inlines.Add(none);
-                }
-                return;
-            }
-            var parts=SplitKeyParts(display);
-            for(int i=0;i<parts.Count;i++){
-                if(i>0){
+            if(String.IsNullOrEmpty(display))return;
+            bool trailing=display=="+"||display.EndsWith("++",StringComparison.Ordinal),first=true;
+            for(int start=0;start<display.Length;){
+                int end=display.IndexOf('+',start);
+                if(end<0||trailing&&start==display.Length-1)end=display.Length;
+                if(end==start){start++;continue;}
+                if(!first){
                     var plus=new Run(" + ") {FontSize=Ui.LabelSize,FontWeight=FontWeights.Normal};
                     plus.SetResourceReference(Run.ForegroundProperty,fixedKey?"SearchMuted":"Muted");
                     target.Inlines.Add(plus);
                 }
-                var token=new Run(parts[i]) {FontSize=Ui.LabelSize,FontWeight=FontWeights.Normal};
+                var token=new Run(display.Substring(start,end-start)) {FontSize=Ui.LabelSize,FontWeight=FontWeights.Normal};
                 token.SetResourceReference(Run.ForegroundProperty,fixedKey?"SearchMuted":"Ink");
                 target.Inlines.Add(token);
+                first=false;start=end+1;
             }
         }
         TextBlock KeyText(string display){
             var text=new TextBlock {VerticalAlignment=VerticalAlignment.Center,TextTrimming=TextTrimming.CharacterEllipsis};
+            if(String.IsNullOrEmpty(display)||display=="+"||display.IndexOf('+')<0){
+                bool empty=String.IsNullOrEmpty(display);
+                text.Text=empty?EmptySlotMark:display;
+                text.FontSize=Ui.LabelSize;text.FontWeight=FontWeights.Normal;
+                text.SetResourceReference(TextBlock.ForegroundProperty,empty?"SearchMuted":"Ink");
+                return text;
+            }
             FillKeyRuns(text,display,false);
             return text;
         }
@@ -418,25 +442,32 @@ namespace MDNote {
                     group=currentGroup;groups.Add(group);parent.Children.Add(group.Panel);
                     group.Panel.Children.Add(headerButton);group.Panel.Children.Add(headerSeparator);group.Panel.Children.Add(rowsPanel);group.Panel.Children.Add(groupSeparator);
                 }
-                var row=new Row {Command=command,Label=T(command.LabelKey),Panel=Columns()};
-                row.Host=new Border {Child=row.Panel,Height=32,CornerRadius=new CornerRadius(4),Padding=new Thickness(RowSidePad,0,RowSidePad,0),Background=Brushes.Transparent};
+                var row=new Row {Owner=this,Command=command,Label=T(command.LabelKey)};
+                row.Host=new RowHost {Row=row,Height=32,CornerRadius=new CornerRadius(4),Padding=new Thickness(RowSidePad,0,RowSidePad,0),Background=Brushes.Transparent};
                 row.Separator=new Border {Height=1,IsHitTestVisible=false};
                 row.Separator.SetResourceReference(Border.BackgroundProperty,"Ribbon");
-                var name=ColumnText(row.Panel,0,row.Label);name.FontSize=Ui.LabelSize;name.FontWeight=FontWeights.Normal;name.ToolTip=row.Label;
-                name.SetResourceReference(TextBlock.ForegroundProperty,command.Fixed?"SearchMuted":"Ink");
-                row.Name=name;
-                for(int slot=0;slot<2;slot++)BuildCell(row,slot);
-                if(!command.Fixed){
-                    var reset=new Button {Width=ResetButtonSize,Height=ResetButtonSize,HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center,
-                        Template=resetButtonTemplate,FocusVisualStyle=null,Cursor=Cursors.Hand,ToolTip=T("이 기능을 기본값으로"),Visibility=Visibility.Collapsed};
-                    AutomationProperties.SetName(reset,row.Label+" — "+T("이 기능을 기본값으로"));row.Reset=reset;
-                    reset.Click+=delegate{ResetRow(row);};Grid.SetColumn(reset,3);row.Panel.Children.Add(reset);
-                    row.Host.MouseEnter+=delegate{var old=hotRow;hotRow=row;if(old!=null&&old!=row)RefreshRowChrome(old);RefreshRowChrome(row);};
-                    row.Host.MouseLeave+=delegate{if(hotRow==row)hotRow=null;RefreshRowChrome(row);};
-                    row.Host.IsKeyboardFocusWithinChanged+=delegate{RefreshRowChrome(row);};
-                }
                 group.Rows.Add(row);group.RowsPanel.Children.Add(row.Host);group.RowsPanel.Children.Add(row.Separator);
             }
+        }
+        void BuildRow(Row row){
+            row.Panel=Columns();
+            var name=ColumnText(row.Panel,0,row.Label);name.FontSize=Ui.LabelSize;name.FontWeight=FontWeights.Normal;name.ToolTip=row.Label;
+            name.SetResourceReference(TextBlock.ForegroundProperty,row.Command.Fixed?"SearchMuted":"Ink");
+            row.Name=name;
+            if(row.Command.Fixed){row.FixedKeys=new TextBlock[2];row.FixedLocks=new Border[2];}
+            else{row.Fields=new Border[2];row.KeyButtons=new Button[2];row.Clear=new Button[2];}
+            for(int slot=0;slot<2;slot++)BuildCell(row,slot);
+            if(!row.Command.Fixed){
+                var reset=new Button {Width=ResetButtonSize,Height=ResetButtonSize,HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center,
+                    Template=resetButtonTemplate,FocusVisualStyle=null,Cursor=Cursors.Hand,ToolTip=T("이 기능을 기본값으로"),Visibility=Visibility.Collapsed};
+                AutomationProperties.SetName(reset,row.Label+" — "+T("이 기능을 기본값으로"));row.Reset=reset;
+                reset.Click+=delegate{ResetRow(row);};Grid.SetColumn(reset,3);row.Panel.Children.Add(reset);
+                row.Host.MouseEnter+=delegate{var old=hotRow;hotRow=row;if(old!=null&&old!=row)RefreshRowChrome(old);RefreshRowChrome(row);};
+                row.Host.MouseLeave+=delegate{if(hotRow==row)hotRow=null;RefreshRowChrome(row);};
+                row.Host.IsKeyboardFocusWithinChanged+=delegate{RefreshRowChrome(row);};
+            }
+            ShowBinding(row);
+            row.Host.Child=row.Panel;
         }
         void BuildCell(Row row,int slot){
             if(row.Command.Fixed){
@@ -474,8 +505,17 @@ namespace MDNote {
             button.MouseEnter+=delegate{RefreshSlotChrome(row,slot);};
             button.MouseLeave+=delegate{RefreshSlotChrome(row,slot);};
             button.GotKeyboardFocus+=delegate{RefreshSlotChrome(row,slot);};
-            var clearItem=new MenuItem {Header=T("단축키 지우기"),InputGestureText="Del"};clearItem.Click+=delegate{Assign(row,slot,default(ShortcutGesture));};
-            var resetItem=new MenuItem {Header=T("이 기능을 기본값으로")};resetItem.Click+=delegate{ResetRow(row);};
+            if(slotMenu==null)slotMenu=BuildSlotMenu();
+            button.Tag=row;button.ContextMenu=slotMenu;
+            button.LostKeyboardFocus+=delegate(object sender,KeyboardFocusChangedEventArgs e){
+                if(recording==row&&recordingSlot==slot&&e.NewFocus!=null&&e.NewFocus!=ok&&!button.IsKeyboardFocusWithin)FinishRecording(true);
+                RefreshSlotChrome(row,slot);
+            };
+        }
+        ContextMenu BuildSlotMenu(){
+            Row row=null;int slot=0;
+            var clearItem=new MenuItem {Header=T("단축키 지우기"),InputGestureText="Del"};clearItem.Click+=delegate{if(row!=null)Assign(row,slot,default(ShortcutGesture));};
+            var resetItem=new MenuItem {Header=T("이 기능을 기본값으로")};resetItem.Click+=delegate{if(row!=null)ResetRow(row);};
             var menu=new ContextMenu();
             if(dark){
                 menu.SetResourceReference(Control.BackgroundProperty,"Paper");
@@ -483,15 +523,15 @@ namespace MDNote {
                 menu.BorderThickness=new Thickness(1);menu.Padding=new Thickness(3);
                 menu.Template=Ui.DarkMenuTemplate();menu.ItemContainerStyle=Ui.DarkSubMenuItemStyle();
             }
-            menu.Items.Add(clearItem);menu.Items.Add(resetItem);button.ContextMenu=menu;
+            menu.Items.Add(clearItem);menu.Items.Add(resetItem);
             menu.Opened+=delegate{
-                clearItem.IsEnabled=!working.GetBinding(row.Command).Get(slot).IsEmpty;
-                resetItem.IsEnabled=!working.GetBinding(row.Command).Equals(row.Command.Defaults);
+                var target=menu.PlacementTarget as Button;
+                row=target==null?null:target.Tag as Row;
+                slot=row!=null&&row.Keys[1]==target?1:0;
+                clearItem.IsEnabled=row!=null&&!working.GetBinding(row.Command).Get(slot).IsEmpty;
+                resetItem.IsEnabled=row!=null&&IsModified(row);
             };
-            button.LostKeyboardFocus+=delegate(object sender,KeyboardFocusChangedEventArgs e){
-                if(recording==row&&recordingSlot==slot&&e.NewFocus!=null&&e.NewFocus!=ok&&!button.IsKeyboardFocusWithin)FinishRecording(true);
-                RefreshSlotChrome(row,slot);
-            };
+            return menu;
         }
         string SlotName(Row row,int slot){return row.Label+" — "+T(slot==0?"주 단축키":"보조 단축키");}
         void SetStatus(string text,bool isError=false){
@@ -500,28 +540,43 @@ namespace MDNote {
             statusPanel.Visibility=text.Length==0?Visibility.Collapsed:Visibility.Visible;
         }
         void UpdateRows(){
-            foreach(var group in groups)foreach(var row in group.Rows){
-                for(int slot=0;slot<2;slot++){
-                    var gesture=working.GetBinding(row.Command).Get(slot);
-                    string display=gesture.IsEmpty?"":gesture.ToDisplayText();
-                    if(row.Command.Fixed){
-                        var fixedText=row.FixedKeys[slot];
-                        FillKeyRuns(fixedText,display,true);
-                        if(row.FixedLocks[slot]!=null)row.FixedLocks[slot].Visibility=gesture.IsEmpty?Visibility.Collapsed:Visibility.Visible;
-                        AutomationProperties.SetName(fixedText,SlotName(row,slot)+" — "+(gesture.IsEmpty?translateNone+" ("+T("고정")+")":display));
-                    }else{
-                        var button=row.Keys[slot];
-                        button.Content=KeyText(display);
-                        button.ToolTip=gesture.IsEmpty?T("클릭하여 단축키 지정"):display;
-                        AutomationProperties.SetName(button,SlotName(row,slot)+" — "+(gesture.IsEmpty?EmptySlotMark:display));
-                    }
+            foreach(var group in groups){
+                group.ModifiedCount=0;
+                foreach(var row in group.Rows){
+                    var binding=working.GetBinding(row.Command);
+                    if(!row.Command.Fixed&&!binding.Equals(row.Command.Defaults))group.ModifiedCount++;
+                    if(row.Initialized&&row.Binding.Equals(binding)&&!LayoutKey(binding.Primary)&&!LayoutKey(binding.Secondary))continue;
+                    row.Binding=binding;row.Initialized=true;
+                    row.Primary=row.Secondary=row.PrimaryId=row.SecondaryId=null;
+                    if(row.Panel!=null)ShowBinding(row);
                 }
-                RefreshRowChrome(row);
             }
             FilterRows();
         }
+        static bool LayoutKey(ShortcutGesture gesture){return gesture.MainKey>=Key.Oem1&&gesture.MainKey<=Key.Oem102;}
+        void ShowBinding(Row row){
+            if(row.Primary==null||LayoutKey(row.Binding.Primary))row.Primary=row.Binding.Primary.ToDisplayText();
+            if(row.Secondary==null||LayoutKey(row.Binding.Secondary))row.Secondary=row.Binding.Secondary.ToDisplayText();
+            for(int slot=0;slot<2;slot++){
+                var gesture=row.Binding.Get(slot);
+                string display=slot==0?row.Primary:row.Secondary;
+                if(row.Command.Fixed){
+                    var fixedText=row.FixedKeys[slot];
+                    FillKeyRuns(fixedText,display,true);
+                    row.FixedLocks[slot].Visibility=gesture.IsEmpty?Visibility.Collapsed:Visibility.Visible;
+                    AutomationProperties.SetName(fixedText,SlotName(row,slot)+" — "+(gesture.IsEmpty?translateNone+" ("+T("고정")+")":display));
+                }else{
+                    var button=row.Keys[slot];
+                    button.Content=KeyText(display);
+                    button.ToolTip=gesture.IsEmpty?T("클릭하여 단축키 지정"):display;
+                    AutomationProperties.SetName(button,SlotName(row,slot)+" — "+(gesture.IsEmpty?EmptySlotMark:display));
+                }
+            }
+            RefreshRowChrome(row);
+        }
         bool IsModified(Row row){return !row.Command.Fixed&&!working.GetBinding(row.Command).Equals(row.Command.Defaults);}
         void RefreshRowChrome(Row row){
+            if(row.Panel==null)return;
             if(row.Command.Fixed){
                 row.Host.Background=Brushes.Transparent;
                 return;
@@ -585,7 +640,7 @@ namespace MDNote {
             }
             if(hasQuery)group.SearchExpanded=next;
             else group.UserExpanded=next;
-            FilterRows();
+            if(group.Panel.Visibility==Visibility.Visible)ShowGroup(group,next);
             return next;
         }
         internal bool ToggleGroup(ShortcutGroup target){
@@ -604,47 +659,55 @@ namespace MDNote {
             return label==null||selectedRow!=null;
         }
 #endif
+        static void Visible(UIElement element,bool show){
+            var wanted=show?Visibility.Visible:Visibility.Collapsed;
+            if(element.Visibility!=wanted)element.Visibility=wanted;
+        }
+        static bool MatchesGesture(ShortcutGesture gesture,ref string id,ref string display,string query){
+            if(gesture.IsEmpty)return false;
+            if(id==null)id=gesture.ToStorageText();
+            if(Matches(id,query))return true;
+            if(display==null||LayoutKey(gesture))display=gesture.ToDisplayText();
+            return id!=display&&Matches(display,query);
+        }
+        void ShowGroup(GroupRows group,bool expanded){
+            Visible(group.HeaderSeparator,expanded);
+            if((group.RowsPanel.Visibility==Visibility.Visible)!=expanded){
+                group.RowsPanel.Margin=expanded?new Thickness(0,4,0,4):new Thickness(0);
+                group.Chevron.Data=expanded?ChevronExpandedGlyph:ChevronCollapsedGlyph;
+                Visible(group.RowsPanel,expanded);
+            }
+            Visible(group.Separator,!expanded||group!=lastVisibleGroup);
+        }
         void FilterRows(){
             string query=search.Text.Trim();
             bool hasQuery=query.Length>0;
-            GroupRows lastVisibleGroup=null;
+            lastVisibleGroup=null;
             foreach(var group in groups){
                 bool groupMatch=!hasQuery||Matches(group.Label,query);
-                int visibleCount=0,modifiedCount=0;
+                int visibleCount=0;
                 Row lastVisible=null;
                 foreach(var row in group.Rows){
-                    var binding=working.GetBinding(row.Command);
                     bool visible=groupMatch||Matches(row.Label,query)||Matches(row.Command.Id,query)||
-                        Matches(binding.Primary.ToStorageText(),query)||Matches(binding.Secondary.ToStorageText(),query)||
-                        Matches(binding.Primary.ToDisplayText(),query)||Matches(binding.Secondary.ToDisplayText(),query);
-                    row.Host.Visibility=visible?Visibility.Visible:Visibility.Collapsed;
-                    row.Separator.Visibility=Visibility.Collapsed;
-                    if(visible){lastVisible=row;visibleCount++;}
-                    if(IsModified(row))modifiedCount++;
+                        MatchesGesture(row.Binding.Primary,ref row.PrimaryId,ref row.Primary,query)||
+                        MatchesGesture(row.Binding.Secondary,ref row.SecondaryId,ref row.Secondary,query);
+                    Visible(row.Host,visible);
+                    if(!visible){Visible(row.Separator,false);continue;}
+                    if(lastVisible!=null)Visible(lastVisible.Separator,true);
+                    lastVisible=row;visibleCount++;
                 }
-                foreach(var row in group.Rows){
-                    if(row.Host.Visibility==Visibility.Visible&&row!=lastVisible)row.Separator.Visibility=Visibility.Visible;
-                }
-                bool any=visibleCount>0;
-                group.Panel.Visibility=any?Visibility.Visible:Visibility.Collapsed;
-                if(any){
-                    lastVisibleGroup=group;
-                    bool expanded=IsGroupExpanded(group,hasQuery);
-                    group.HeaderSeparator.Visibility=expanded?Visibility.Visible:Visibility.Collapsed;
-                    group.RowsPanel.Visibility=expanded?Visibility.Visible:Visibility.Collapsed;
-                    group.RowsPanel.Margin=new Thickness(0,expanded?4:0,0,expanded?4:0);
-                    group.Chevron.Data=expanded?ChevronExpandedGlyph:ChevronCollapsedGlyph;
-                    if(hasQuery)group.Summary.Text=String.Format(T("일치 {0}/{1}"),visibleCount,group.Rows.Count);
-                    else if(modifiedCount>0)group.Summary.Text=String.Format(T("변경 {0}/{1}"),modifiedCount,group.Rows.Count);
-                    else group.Summary.Text=group.Rows.Count.ToString(System.Globalization.CultureInfo.InvariantCulture);
-                }
+                Visible(group.Panel,lastVisible!=null);
+                if(lastVisible==null){Visible(group.Separator,false);continue;}
+                Visible(lastVisible.Separator,false);
+                lastVisibleGroup=group;
+                int count=hasQuery?visibleCount:group.ModifiedCount;
+                if(group.SummaryCount==count&&group.SummarySearch==hasQuery)continue;
+                group.SummaryCount=count;group.SummarySearch=hasQuery;
+                group.Summary.Text=hasQuery||count>0?String.Format(T(hasQuery?"일치 {0}/{1}":"변경 {0}/{1}"),count,group.Rows.Count):
+                    group.Rows.Count.ToString(System.Globalization.CultureInfo.InvariantCulture);
             }
-            foreach(var group in groups){
-                if(group.Panel.Visibility!=Visibility.Visible){group.Separator.Visibility=Visibility.Collapsed;continue;}
-                bool expanded=IsGroupExpanded(group,hasQuery);
-                group.Separator.Visibility=(!expanded||group!=lastVisibleGroup)?Visibility.Visible:Visibility.Collapsed;
-            }
-            emptySearch.Visibility=lastVisibleGroup!=null?Visibility.Collapsed:Visibility.Visible;
+            foreach(var group in groups)if(group.Panel.Visibility==Visibility.Visible)ShowGroup(group,IsGroupExpanded(group,hasQuery));
+            Visible(emptySearch,lastVisibleGroup==null);
         }
         void StartRecording(Row row,int slot){
             if(recording==row&&recordingSlot==slot)return;
@@ -668,7 +731,7 @@ namespace MDNote {
         }
         bool ClearFocusedKey(){
             foreach(var group in groups)foreach(var row in group.Rows)for(int slot=0;slot<2;slot++){
-                if(row.Keys[slot]==null||!row.Keys[slot].IsKeyboardFocused)continue;
+                if(row.KeyButtons==null||!row.KeyButtons[slot].IsKeyboardFocused)continue;
                 if(row.Command.Fixed||working.GetBinding(row.Command).Get(slot).IsEmpty)return false;
                 Assign(row,slot,default(ShortcutGesture));row.Keys[slot].Focus();return true;
             }
@@ -728,7 +791,7 @@ namespace MDNote {
 #endif
         bool FinishRecording(bool commit){
             if(recording==null)return true;
-            Row row=recording;int slot=recordingSlot;recording=null;
+            Row row=recording;int slot=recordingSlot;recording=null;row.Initialized=false;
             SetStatus("");
             bool accepted=true;
             if(commit&&capture.HasInput){

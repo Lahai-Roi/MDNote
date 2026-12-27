@@ -622,6 +622,7 @@ internal static class PrintProbe {
         }finally{preview.Close();}
     }
     static void RunPrintPictureChecks(MainWindow window){
+        CheckRepeatedInlineResize();
         var formula=new StringBuilder("x_g");
         for(int i=0;i<80;i++)formula.Append("+x_g");
         var diagram=new StringBuilder("```mermaid\nflowchart LR\n");
@@ -638,6 +639,23 @@ internal static class PrintProbe {
         tower.Append("```");
         CheckTallPicture(window,"mermaid-tall",tower.ToString());
         CheckTableEmoji(window);
+    }
+    static void CheckRepeatedInlineResize(){
+        var picture=new Image{Width=800,Height=400,Margin=new Thickness(0,0,0,-24)};
+        var document=new FlowDocument(new Paragraph(new InlineUIContainer(picture))){PagePadding=new Thickness(20),PageWidth=1000,PageHeight=800};
+        InlineCodeBackground.RestorePrintBackground(document);
+        foreach(var size in new[]{
+            new[]{240.0,600,200,100,-6},
+            new[]{640.0,800,600,300,-18},
+            new[]{640.0,240,400,200,-12},
+            new[]{240.0,800,200,100,-6},
+            new[]{1040.0,800,800,400,-24}
+        }){
+            document.PageWidth=size[0];document.PageHeight=size[1];
+            Check("inline-math","resize-"+F(size[0])+"x"+F(size[1]),
+                picture.Width==size[2]&&picture.Height==size[3]&&picture.Margin.Bottom==size[4],
+                "size="+F(picture.Width)+"x"+F(picture.Height)+" descent="+F(picture.Margin.Bottom));
+        }
     }
     static void CheckTallPicture(MainWindow window,string label,string markdown){
         var document=window.CreatePrintDocument(PageWidth,PageHeight,"above\n\n"+markdown+"\n\nbelow",false,"");
@@ -897,6 +915,14 @@ internal static class PrintProbe {
         Check("rules","code-span-all-spaces",ParagraphText(spaces)=="a  b","text=["+ParagraphText(spaces)+"]");
         Paragraph lineEnd=FirstParagraph(Markdown.Parse("줄 끝\\",size,"Malgun Gothic",Brushes.Black,false,""));
         Check("rules","line-end-backslash-hidden",ParagraphText(lineEnd)=="줄 끝","text=["+ParagraphText(lineEnd)+"]");
+        foreach(string sourceCase in new[]{"[ ]: 미완료",@"## C:\ ###"}){
+            string expectedCase=sourceCase[0]=='#'?@"C:\":sourceCase;
+            string caseName=sourceCase[0]=='#'?"heading-backslash":"blank-reference-label";
+            string txtCase=MarkdownPlainText.Convert(sourceCase);
+            string printCase=FlowLines(Markdown.ParseForPrint(sourceCase,size,"Malgun Gothic",Brushes.Black,"","[이미지: ",null).Blocks);
+            Check("rules","txt-"+caseName,txtCase==expectedCase,"text=["+txtCase+"]");
+            Check("rules","print-"+caseName,printCase==expectedCase,"text=["+printCase+"]");
+        }
         Paragraph pair=FirstParagraph(Markdown.Parse("a\\\\",size,"Malgun Gothic",Brushes.Black,false,""));
         Check("rules","line-end-backslash-pair-kept",ParagraphText(pair)=="a\\","text=["+ParagraphText(pair)+"]");
         Paragraph angle=FirstParagraph(Markdown.Parse("<https://example.com/a>",size,"Malgun Gothic",Brushes.Black,false,""));
@@ -1033,6 +1059,30 @@ internal static class PrintProbe {
             var n29Lists=TopLists(ParseSharedFixture(n29List));
             Check("lists","n29-08-owned-block-"+(content.IndexOf("$$",StringComparison.Ordinal)>=0?"math":"fence"),
                 n29Lists.Count==1&&n29Lists[0].StartIndex==1&&n29Lists[0].ListItems.Count==2,DescribeLists(n29Lists));
+        }
+        foreach(string html in new[]{"  <details><summary>more</summary>\n  note\n  </details>","  <pre>code</pre>"}){
+            string fixture="- parent\n"+html+"\n  - child";
+            foreach(bool printing in new[]{false,true}){
+                var output=printing?Markdown.ParseForPrint(fixture,size,"Malgun Gothic",Brushes.Black,"","[이미지: ",null):ParseSharedFixture(fixture);
+                var rootList=output.Blocks.FirstBlock as System.Windows.Documents.List;
+                var parentItem=rootList!=null&&rootList.ListItems.Count==1?rootList.ListItems.FirstListItem:null;
+                var childList=parentItem==null?null:parentItem.Blocks.LastBlock as System.Windows.Documents.List;
+                Check("lists","owned-html-"+(html.Contains("<pre>")?"pre":"details")+"-"+printing,
+                    output.Blocks.Count==1&&childList!=null&&parentItem.Blocks.Count==3&&childList.ListItems.Count==1,FlowLines(output.Blocks));
+            }
+        }
+        foreach(bool alertCase in new[]{false,true}){
+            string fixture="- parent\n  <details><summary>more</summary>\n  note\n  </details>\n"+(alertCase?"  > [!NOTE]\n  > body":"  > quoted");
+            foreach(bool printing in new[]{false,true}){
+                var output=printing?Markdown.ParseForPrint(fixture,size,"Malgun Gothic",Brushes.Black,"","[이미지: ",null):ParseSharedFixture(fixture);
+                var rootList=output.Blocks.FirstBlock as System.Windows.Documents.List;
+                var parentItem=rootList!=null&&rootList.ListItems.Count==1?rootList.ListItems.FirstListItem:null;
+                var quoteSection=parentItem==null?null:parentItem.Blocks.LastBlock as Section;
+                bool okQuote=output.Blocks.Count==1&&parentItem!=null&&parentItem.Blocks.Count==3&&quoteSection!=null&&
+                    (alertCase?(quoteSection.BorderThickness.Left==4&&quoteSection.Blocks.Count==2&&ParagraphText(quoteSection.Blocks.FirstBlock as Paragraph)!="[!NOTE]"&&ParagraphText(quoteSection.Blocks.LastBlock as Paragraph)=="body"):
+                    (quoteSection.BorderThickness.Left==3&&quoteSection.Blocks.Count==1&&ParagraphText(quoteSection.Blocks.FirstBlock as Paragraph)=="quoted"));
+                Check("lists","owned-html-details-"+(alertCase?"alert":"quote")+"-"+printing,okQuote,FlowLines(output.Blocks));
+            }
         }
         var n29Outside=TopLists(ParseSharedFixture("1. First\n\n```js\nx = 1;\n```\n\n1. Second"));
         Check("lists","n29-08-unindented-fence-restarts",n29Outside.Count==2&&n29Outside[1].StartIndex==1,DescribeLists(n29Outside));

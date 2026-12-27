@@ -796,8 +796,11 @@ internal static class LivePreviewProbe {
         Check(ref all, report, "s9-10 newer return link retries older scan", retried &&
             editor.SelectionStart == 6 && editor.SelectionLength == 4, null);
 
+        Func<string, MarkdownLivePreview.LinkPart> linkOf = delegate(string url) {
+            return new MarkdownLivePreview.LinkPart { Url = url, IsFootnote = url.StartsWith("#^", StringComparison.Ordinal) };
+        };
         editor.Text = large;
-        tip.Invoke(session, new object[] { "#ref:n" });
+        tip.Invoke(session, new object[] { linkOf("#ref:n") });
         bool hoverQueued = (bool)scanning.GetValue(session) || index.GetValue(session) != null;
         bool hoverCompleted = WaitForFootnote(delegate {
             return index.GetValue(session) != null && Object.ReferenceEquals(version.GetValue(session), editor.Document.Version);
@@ -805,22 +808,22 @@ internal static class LivePreviewProbe {
         Check(ref all, report, "s9-10 return link hover queues footnote index", hoverQueued && hoverCompleted, null);
 
         editor.Text = "text [^n]\n\n[^n]:\n    The note text.\nnot part of note";
-        string nextLineTip = (string)tip.Invoke(session, new object[] { "#^n" });
+        string nextLineTip = (string)tip.Invoke(session, new object[] { linkOf("#^n") });
         Check(ref all, report, "s10-11 footnote hover starts on next line",
             nextLineTip != null && nextLineTip.Contains("The note text.") && !nextLineTip.Contains("not part of note"), null);
 
         editor.Text = "text [^n]\r\n\r\n[^n]: First line.\r\n    Second line.\r\nnot part of note";
-        string multiLineTip = (string)tip.Invoke(session, new object[] { "#^n" });
+        string multiLineTip = (string)tip.Invoke(session, new object[] { linkOf("#^n") });
         Check(ref all, report, "s10-11 footnote hover includes continuation",
             multiLineTip != null && multiLineTip.Contains("First line.") && multiLineTip.Contains("Second line.") &&
             !multiLineTip.Contains("not part of note"), null);
 
         editor.Text = "text [^n]\n\n[^n]:\n\tThe note text.\n    Another line.\n" + new string('x', 1048576);
-        tip.Invoke(session, new object[] { "#^n" });
+        tip.Invoke(session, new object[] { linkOf("#^n") });
         bool bodyCompleted = WaitForFootnote(delegate {
             return index.GetValue(session) != null && Object.ReferenceEquals(version.GetValue(session), editor.Document.Version);
         });
-        string largeTip = (string)tip.Invoke(session, new object[] { "#^n" });
+        string largeTip = (string)tip.Invoke(session, new object[] { linkOf("#^n") });
         Check(ref all, report, "s10-11 background index keeps complete footnote body",
             bodyCompleted && largeTip != null && largeTip.Contains("The note text.") && largeTip.Contains("Another line."), null);
 
@@ -2659,6 +2662,33 @@ internal static class NoRevealProbe {
             Check(ref all, report, p + "Enter after ```a`b writes no block", !handled && editor.Document.Text.Replace("\r", "") == "```a`b\n",
                 "handled=" + handled + " text=[" + Flat(editor.Document.Text) + "]");
 
+            string tilde = "   ~~~~a`b  ";
+            editor.Text = tilde; Pump(editor);
+            editor.Select(tilde.Length, 0); Pump(editor);
+            handled = FenceProbeEnter(editor);
+            Check(ref all, report, p + "tilde info accepts a backtick and the closer omits info and trailing spaces",
+                handled && editor.Document.Text == tilde + "\n\n   ~~~~" && editor.CaretOffset == tilde.Length + 1,
+                "handled=" + handled + " text=[" + Flat(editor.Document.Text) + "] caret=" + editor.CaretOffset);
+
+            foreach (string prefix in new[] { "    ", "\t", "> ", "- " }) {
+                string opener = prefix + "```js";
+                editor.Text = opener; Pump(editor);
+                editor.Select(opener.Length, 0); Pump(editor);
+                handled = FenceProbeEnter(editor);
+                Check(ref all, report, p + "no automatic closer after [" + Flat(opener) + "]",
+                    !handled && editor.Document.LineCount == 2 && editor.Document.GetText(editor.Document.GetLineByNumber(1)) == opener,
+                    "handled=" + handled + " text=[" + Flat(editor.Document.Text) + "]");
+            }
+            foreach (int at in new[] { 2, 5 }) {
+                const string opener = "```python";
+                editor.Text = opener; Pump(editor);
+                editor.Select(at, 0); Pump(editor);
+                handled = FenceProbeEnter(editor);
+                Check(ref all, report, p + "Enter inside the opening line at " + at + " splits it without a closer",
+                    !handled && editor.Document.Text.Replace("\r", "") == opener.Insert(at, "\n"),
+                    "handled=" + handled + " text=[" + Flat(editor.Document.Text) + "]");
+            }
+
             // Backspace on the empty body: in basic (HideMarkers) mode the single fence-pair rule
             // removes both hidden fence lines; in live mode it edits raw source (deletes only the
             // empty line break so the closing fence stays paired and never orphans the opener).
@@ -3180,7 +3210,8 @@ internal static class NoRevealProbe {
         Check(ref all, report, "details manual overrides set in both directions", toggled, null);
 
         ProbeCall(window, "CreateTab"); ProbePump();
-        bool switched = !Object.ReferenceEquals(tab, ProbeField<object>(window, "activeDocument")) && session.IsDisposed;
+        bool switched = !Object.ReferenceEquals(tab, ProbeField<object>(window, "activeDocument")) &&
+            (session.IsDisposed || !Object.ReferenceEquals(session, ProbeField<MarkdownLivePreview.Session>(window, "livePreview")));
         ProbeCall(window, "SelectTabForSwitch", tab, null); ProbePump();
         session = ProbeField<MarkdownLivePreview.Session>(window, "livePreview");
         Check(ref all, report, "R1-09 details overrides survive a tab round trip",

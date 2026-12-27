@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
-using System.Threading;
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Media;
@@ -12,15 +11,31 @@ using ICSharpCode.AvalonEdit.Rendering;
 
 namespace MDNote {
 internal static class HeadingFold {
+    internal static DocumentLine ShiftedHost(TextDocument document, DocumentChangeEventArgs change, out DocumentLine prefix) {
+        prefix = null;
+        if (change.RemovalLength != 0 || change.InsertionLength == 0) return null;
+        prefix = document.GetLineByOffset(change.Offset);
+        if (prefix.Offset != change.Offset || change.InsertionLength < prefix.TotalLength || prefix.NextLine == null) return null;
+        return document.GetLineByOffset(change.Offset + change.InsertionLength);
+    }
     sealed class HeadingFoldState : ILineTracker {
+        readonly TextDocument document;
         internal readonly HashSet<DocumentLine> Collapsed = new HashSet<DocumentLine>();
+        internal List<DocumentLine> Ordered;
         internal Action Remapped;
-        internal HeadingFoldState(TextDocument document) { document.LineTrackers.Add(this); }
-        public void BeforeRemoveLine(DocumentLine line) { Collapsed.Remove(line); }
-        public void RebuildDocument() { Collapsed.Clear(); }
+        internal HeadingFoldState(TextDocument document) { this.document = document; document.LineTrackers.Add(this); }
+        public void BeforeRemoveLine(DocumentLine line) { if (Collapsed.Remove(line)) Ordered = null; }
+        public void RebuildDocument() { Collapsed.Clear(); Ordered = null; }
         public void SetLineLength(DocumentLine line, int newTotalLength) { }
         public void LineInserted(DocumentLine insertionPos, DocumentLine newLine) { }
-        public void ChangeComplete(DocumentChangeEventArgs e) { }
+        public void ChangeComplete(DocumentChangeEventArgs e) {
+            if (Collapsed.Count == 0) return;
+            DocumentLine prefix;
+            var shifted = ShiftedHost(document, e, out prefix);
+            if (shifted == null || !Collapsed.Remove(prefix)) return;
+            Collapsed.Add(shifted);
+            Ordered = null;
+        }
     }
     static readonly ConditionalWeakTable<TextDocument, HeadingFoldState> states = new ConditionalWeakTable<TextDocument, HeadingFoldState>();
     internal static void WatchRemap(TextDocument doc, Action refresh, bool attach) {
@@ -35,19 +50,31 @@ internal static class HeadingFold {
         return states.TryGetValue(doc, out state) && state.Collapsed.Contains(heading);
     }
     internal static void SetCollapsed(TextDocument doc, DocumentLine heading, bool collapsed) {
-        if (collapsed) states.GetValue(doc, d => new HeadingFoldState(d)).Collapsed.Add(heading);
-        else {
-            HeadingFoldState state;
-            if (states.TryGetValue(doc, out state)) state.Collapsed.Remove(heading);
-        }
+        HeadingFoldState state;
+        if (collapsed) state = states.GetValue(doc, d => new HeadingFoldState(d));
+        else if (!states.TryGetValue(doc, out state)) return;
+        if (collapsed ? state.Collapsed.Add(heading) : state.Collapsed.Remove(heading)) state.Ordered = null;
     }
     internal static void ClearAll(TextDocument doc) {
         HeadingFoldState state;
-        if (states.TryGetValue(doc, out state)) state.Collapsed.Clear();
+        if (states.TryGetValue(doc, out state)) state.RebuildDocument();
     }
     internal static bool HasAny(TextDocument doc) {
         HeadingFoldState state;
         return states.TryGetValue(doc, out state) && state.Collapsed.Count != 0;
+    }
+    internal static bool AllInstalled(TextDocument doc, int count) {
+        HeadingFoldState state;
+        return states.TryGetValue(doc, out state) && state.Collapsed.Count == count;
+    }
+    internal static bool HasAnyInRange(TextDocument doc, int firstLine, int lastLine) {
+        HeadingFoldState state;
+        if (!states.TryGetValue(doc, out state) || state.Collapsed.Count == 0 || firstLine > lastLine) return false;
+        foreach (DocumentLine line in state.Collapsed) {
+            int n = line.LineNumber;
+            if (n >= firstLine && n <= lastLine) return true;
+        }
+        return false;
     }
     internal static void RemapLines(TextDocument doc, Func<int, int> oldLineToNewLine) {
         CaptureRemap(doc)(oldLineToNewLine);
@@ -66,14 +93,26 @@ internal static class HeadingFold {
         };
     }
     internal static List<DocumentLine> OrderedHosts(TextDocument doc) {
+        return new List<DocumentLine>(OrderedSnapshot(doc));
+    }
+    internal static List<DocumentLine> OrderedSnapshot(TextDocument doc) {
         HeadingFoldState state;
-        var hosts = states.TryGetValue(doc, out state) ? new List<DocumentLine>(state.Collapsed) : new List<DocumentLine>();
-        hosts.Sort((a,b) => a.LineNumber.CompareTo(b.LineNumber));
-        return hosts;
+        if (!states.TryGetValue(doc, out state)) return new List<DocumentLine>();
+        if (state.Ordered == null) {
+            var hosts = new List<DocumentLine>(state.Collapsed);
+            hosts.Sort((a,b) => a.LineNumber.CompareTo(b.LineNumber));
+            state.Ordered = hosts;
+        }
+        return state.Ordered;
     }
 }
 
 internal static partial class MarkdownLivePreview {
+    internal static int FoldDetailsDepth(ref BlockState state) {
+        int depth = 0;
+        for (int i = 0; i < state.HtmlDepth; i++) if (state.HtmlKindAt(i) == HtmlDetails) depth++;
+        return depth;
+    }
     internal sealed partial class Session {
         sealed class HeadingSection : FoldInterval { internal DocumentLine Host; }
         readonly Dictionary<DocumentLine, HeadingSection> headingSections = new Dictionary<DocumentLine, HeadingSection>();
@@ -83,6 +122,9 @@ internal static partial class MarkdownLivePreview {
         DispatcherOperation headingRefresh;
         ITextSourceVersion headingVersion;
         bool headingValidate;
+        bool headingOutsideEdit;
+        DocumentLine followingHeading;
+        List<DocumentLine> affectedHeadings;
         DocumentLine editedHeadingHost, editedBoundaryLine, editedPrevBoundaryLine;
         bool editedHeadingAtx, editedBoundaryAtx, editedPrevBoundaryAtx;
         int editedHeadingLevel, editedBoundaryLevel, editedPrevBoundaryLevel;
@@ -113,6 +155,7 @@ internal static partial class MarkdownLivePreview {
             CancelHeadingRefresh();
             foreach (HeadingSection fold in headingSections.Values) if (fold.Section.IsCollapsed) fold.Section.Uncollapse();
             headingSections.Clear(); headingIndex = null; headingVersion = null; headingValidate = false;
+            affectedHeadings = null; followingHeading = null; headingOutsideEdit = false;
             hoveredHeadingLine = null; headingHand = false;
         }
         void CancelHeadingRefresh() {
@@ -145,14 +188,12 @@ internal static partial class MarkdownLivePreview {
         bool CrossesDetails(DocumentLine host, DocumentLine end) {
             blocks.TryEnsure(end.LineNumber, int.MaxValue);
             BlockState a = blocks.Before(host.LineNumber), b = blocks.After(end.LineNumber);
-            int starts = 0, ends = 0;
-            for (int i = 0; i < a.HtmlDepth; i++) if (a.HtmlKindAt(i) == HtmlDetails) starts++;
-            for (int i = 0; i < b.HtmlDepth; i++) if (b.HtmlKindAt(i) == HtmlDetails) ends++;
+            int starts = FoldDetailsDepth(ref a), ends = FoldDetailsDepth(ref b);
             if (starts != ends) return true;
             if (starts == 0) return false;
-            var outer = DetailsFold.EnclosingBlocks(Document, host, DetailsLiteralLine, true);
+            var outer = DetailsEnclosing(host, true);
             outer.RemoveAll(block => block.Opener.LineNumber >= host.LineNumber);
-            var inner = DetailsFold.EnclosingBlocks(Document, end, DetailsLiteralLine, true);
+            var inner = DetailsEnclosing(end, true);
             if (outer.Count != starts || inner.Count != ends) return true;
             for (int i = 0; i < starts; i++) if (outer[i].Opener != inner[i].Opener) return true;
             return false;
@@ -181,11 +222,16 @@ internal static partial class MarkdownLivePreview {
             var rendered = mathSections.Affected(host, end, false);
             if (rendered != null) foreach (DocumentLine key in rendered)
                 if (key.LineNumber <= to && ReleaseRenderedFoldBelow(key)) OnRenderedFoldSectionReleased(key);
+            var section = CollapseHeading(host, end);
+            headingIndex = FoldInterval.Insert(headingIndex, section);
+            RedrawHeading(host);
+        }
+        HeadingSection CollapseHeading(DocumentLine host, DocumentLine end) {
             var section = new HeadingSection { Host = host, Section = View.CollapseLines(host.NextLine, end),
                 OpenerAnchor = FoldAnchor(host.Offset, AnchorMovementType.AfterInsertion),
                 CloserAnchor = FoldAnchor(end.Offset, AnchorMovementType.AfterInsertion) };
-            headingSections.Add(host, section); headingIndex = FoldInterval.Insert(headingIndex, section);
-            RedrawHeading(host);
+            headingSections.Add(host, section);
+            return section;
         }
         LineBlockInfo HeadingBlockAt(DocumentLine line, ref string text) {
             int n = line.LineNumber;
@@ -230,15 +276,155 @@ internal static partial class MarkdownLivePreview {
                 if (HeadingLevelForCommand(line) > 0) return ToggleHeading(line);
             return false;
         }
-        internal void FoldAllHeadings() {
-            int through = 0;
-            foreach (HeadingEntry entry in HeadingStructure.Build(Document, CancellationToken.None)) {
-                if (entry.LineNumber <= through || entry.BodyStartLine > entry.SectionEndLine) continue;
-                DocumentLine host = Document.GetLineByNumber(entry.LineNumber);
-                HeadingFold.SetCollapsed(Document, host, true);
-                InstallHeading(host, Document.GetLineByNumber(entry.SectionEndLine), true);
-                if (HeadingFoldBelow(host) != null) through = entry.SectionEndLine;
+        struct HeadingInstall {
+            internal DocumentLine Host, End;
+            internal int From, To;
+        }
+        sealed class ExistingFolds {
+            internal readonly List<FoldInterval> Ordered = new List<FoldInterval>();
+            int cursor;
+            internal ExistingFolds(FoldInterval root) { FoldInterval.Collect(root, Ordered); }
+            internal bool Covers(int line) {
+                while (cursor < Ordered.Count && Ordered[cursor].CloserAnchor.Line < line) cursor++;
+                for (int i = cursor; i < Ordered.Count; i++) {
+                    FoldInterval fold = Ordered[i];
+                    if (fold.OpenerAnchor.Line > line) break;
+                    if (fold.CloserAnchor.Line >= line && fold.Section.IsCollapsed && fold.Section.Start.LineNumber <= line) return true;
+                }
+                return false;
             }
+            internal void Consume(int through) {
+                while (cursor < Ordered.Count && Ordered[cursor].OpenerAnchor.Line <= through) cursor++;
+            }
+        }
+        sealed class HeadingBatch {
+            readonly ExistingFolds headings, details;
+            readonly List<HeadingInstall> ranges = new List<HeadingInstall>();
+            internal HeadingBatch(Session session) {
+                headings = new ExistingFolds(session.headingIndex);
+                details = new ExistingFolds(session.detailsIndex);
+            }
+            internal bool Covers(int line) { return headings.Covers(line) || details.Covers(line); }
+            internal void Add(DocumentLine host, DocumentLine end, int from, int to) {
+                ranges.Add(new HeadingInstall { Host = host, End = end, From = from, To = to });
+                headings.Consume(to);
+                details.Consume(to);
+            }
+            void ReleaseDetails(Session session) {
+                var old = details.Ordered;
+                int at = 0, kept = 0;
+                for (int i = 0; i < old.Count; i++) {
+                    var fold = (DetailsSection)old[i];
+                    while (at < ranges.Count && ranges[at].To < fold.OpenerAnchor.Line) at++;
+                    if (at == ranges.Count || ranges[at].From > fold.CloserAnchor.Line) {
+                        old[kept++] = fold;
+                        continue;
+                    }
+                    session.detailsSections.Remove(fold.Block.Summary);
+                    if (fold.Section.IsCollapsed) fold.Section.Uncollapse();
+                }
+                if (kept != old.Count) session.detailsIndex = FoldInterval.Build(old, 0, kept, false);
+            }
+            internal void Apply(Session session) {
+                if (ranges.Count == 0) return;
+                ReleaseDetails(session);
+                session.ReleaseHeadingVisuals(ranges);
+                var old = headings.Ordered;
+                var merged = new List<FoldInterval>(old.Count + ranges.Count);
+                int at = 0;
+                try {
+                    foreach (HeadingInstall range in ranges) {
+                        while (at < old.Count && old[at].OpenerAnchor.Line <= range.To) {
+                            var fold = (HeadingSection)old[at++];
+                            if (fold.CloserAnchor.Line < range.From) merged.Add(fold);
+                            else {
+                                session.headingSections.Remove(fold.Host);
+                                if (fold.Section.IsCollapsed) fold.Section.Uncollapse();
+                            }
+                        }
+                        merged.Add(session.CollapseHeading(range.Host, range.End));
+                    }
+                } finally {
+                    while (at < old.Count) merged.Add(old[at++]);
+                    session.headingIndex = FoldInterval.Build(merged, 0, merged.Count, old.Count == 0);
+                    session.View.Redraw();
+                }
+            }
+        }
+        void ReleaseHeadingVisuals(List<HeadingInstall> ranges) {
+            if (delimiterSections.Count == 0 && referenceSections.Count == 0 && mathSections.Count == 0) return;
+            var covered = new int[Document.LineCount + 1];
+            int line = 1, last = 0;
+            foreach (HeadingInstall range in ranges) {
+                while (line < range.From) covered[line++] = last;
+                while (line <= range.To) { covered[line] = line; line++; }
+                last = range.To;
+            }
+            while (line < covered.Length) covered[line++] = last;
+            if (delimiterSections.Count != 0) {
+                var release = new List<DocumentLine>();
+                foreach (var pair in delimiterSections)
+                    if (pair.Value.IsCollapsed && covered[pair.Value.End.LineNumber] >= pair.Key.LineNumber) release.Add(pair.Key);
+                foreach (DocumentLine key in release) PrepareDelimiter(key, false);
+            }
+            if (referenceSections.Count != 0) {
+                bool stale = false;
+                foreach (CollapsedLineSection section in referenceSections) {
+                    if (!LiveReference(section)) { stale = true; break; }
+                }
+                if (stale) {
+                    foreach (HeadingInstall range in ranges) UncollapseReferenceOverlap(range.From, range.To);
+                } else {
+                    for (int i = 0; i < referenceSections.Count;) {
+                        var section = referenceSections[i];
+                        if (section.Start.LineNumber > last) break;
+                        if (covered[section.End.LineNumber] >= section.Start.LineNumber) ReleaseReferenceAt(i);
+                        else i++;
+                    }
+                }
+            }
+            if (mathSections.Count == 0) return;
+            var rendered = mathSections.Affected(ranges[0].Host, ranges[ranges.Count - 1].End, false);
+            if (rendered == null) return;
+            foreach (DocumentLine key in rendered) {
+                CollapsedLineSection section;
+                if (!mathSections.TryGetValue(key, out section)) continue;
+                int from = key.LineNumber;
+                int to = LiveReference(section) ? section.End.LineNumber : from;
+                if (covered[to] >= from && ReleaseRenderedFoldBelow(key)) OnRenderedFoldSectionReleased(key);
+            }
+        }
+        internal void FoldAllHeadings() {
+            var scan = new HeadingStructure.FoldScan(Document);
+            if (scan.Entries.Count == 0) return;
+            var batch = new HeadingBatch(this);
+            int caret, start, last;
+            ReadActive(out caret, out start, out last);
+            int through = 0, number = 1;
+            DocumentLine cursor = Document.GetLineByNumber(number);
+            foreach (HeadingEntry entry in scan.Entries) {
+                int from = entry.LineNumber, to = entry.SectionEndLine;
+                if (from <= through || entry.BodyStartLine > to) continue;
+                while (number < from) { cursor = cursor.NextLine; number++; }
+                DocumentLine host = cursor;
+                HeadingFold.SetCollapsed(Document, host, true);
+                if (HeadingFoldBelow(host) != null) { through = to; continue; }
+                if (batch.Covers(from)) continue;
+                if (scan.RequiresDocumentState ? CrossesDetails(host, Document.GetLineByNumber(to)) : scan.Crosses(Document, from, to)) {
+                    HeadingFold.SetCollapsed(Document, host, false);
+                    continue;
+                }
+                if (BlockActive(from + 1, to, caret, start, last)) {
+                    batch.Apply(this);
+                    Editor.Select(host.EndOffset, 0);
+                    ReadActive(out caret, out start, out last);
+                    batch = new HeadingBatch(this);
+                }
+                while (number < to) { cursor = cursor.NextLine; number++; }
+                batch.Add(host, cursor, from, to);
+                through = to;
+            }
+            batch.Apply(this);
         }
         internal void UnfoldAllHeadings() {
             HeadingFold.ClearAll(Document);
@@ -305,7 +491,7 @@ internal static partial class MarkdownLivePreview {
         }
         bool HeadingFitsDetails(DocumentLine host, LineInfo info) {
             if (!HtmlHas(info.Before, HtmlDetails)) return true;
-            var enclosing = DetailsFold.EnclosingBlocks(Document, host, DetailsLiteralLine, true);
+            var enclosing = DetailsEnclosing(host, true);
             if (enclosing.Count == 0) return false;
             DocumentLine closer = enclosing[enclosing.Count - 1].Closer;
             DocumentLine body = host.NextLine;
@@ -367,10 +553,22 @@ internal static partial class MarkdownLivePreview {
         }
         void HeadingFoldBeforeEdit(DocumentLine first, DocumentLine last, bool whole) {
             editedHeadingHost = editedBoundaryLine = editedPrevBoundaryLine = null;
+            headingOutsideEdit = false;
+            followingHeading = null;
+            affectedHeadings = null;
             if (whole) { ClearHeadingSections(); return; }
             if (headingIndex == null) return;
             var hits = new List<FoldInterval>();
             FoldInterval.Overlap(headingIndex, Math.Max(1, first.LineNumber - 2), last.LineNumber + 1, false, hits);
+            if (changePlain && headingRefresh == null && !headingValidate && HeadingFold.AllInstalled(Document, headingSections.Count)) {
+                if (hits.Count == 0 || hits.Count == 1 && ((HeadingSection)hits[0]).Host == last.NextLine) {
+                    headingOutsideEdit = true;
+                    if (hits.Count != 0) followingHeading = last.NextLine;
+                    return;
+                }
+                affectedHeadings = new List<DocumentLine>(hits.Count);
+                foreach (HeadingSection fold in hits) affectedHeadings.Add(fold.Host);
+            }
             foreach (HeadingSection fold in hits) {
                 if (fold.CloserAnchor.Line < first.LineNumber) {
                     if (first == last && !changeMultiline) {
@@ -400,7 +598,25 @@ internal static partial class MarkdownLivePreview {
                 headingVersion = null;
             }
         }
-        void HeadingFoldAfterEdit(bool structural) {
+        void HeadingFoldAfterEdit(bool structural, bool stableSuffix) {
+            var affected = stableSuffix && !headingValidate && headingRefresh == null ? affectedHeadings : null;
+            affectedHeadings = null;
+            if (affected != null) foreach (DocumentLine candidate in affected)
+                if (candidate.IsDeleted || !HeadingFold.IsCollapsed(Document, candidate)) { affected = null; break; }
+            if (headingOutsideEdit) {
+                headingOutsideEdit = false;
+                DocumentLine following = followingHeading;
+                followingHeading = null;
+                if (stableSuffix && headingIndex != null && headingRefresh == null && !headingValidate &&
+                    (following == null || !following.IsDeleted && HeadingFoldBelow(following) != null)) {
+                    headingVersion = Document.Version;
+                    return;
+                }
+                if (following != null && ReleaseHeadingBelow(following)) {
+                    RedrawHeading(following);
+                    headingVersion = null;
+                }
+            }
             DocumentLine host = editedHeadingHost;
             DocumentLine boundary = editedBoundaryLine;
             DocumentLine prevBoundary = editedPrevBoundaryLine;
@@ -409,7 +625,7 @@ internal static partial class MarkdownLivePreview {
                 IsHeadingLine(ShortText(Document, host)) != editedHeadingAtx)) {
                 ReleaseHeadingBelow(host); RedrawHeading(host);
                 headingValidate = true;
-                QueueHeadingRestore();
+                QueueHeadingRestore(affected);
                 return;
             }
             if ((boundary != null && (boundary.IsDeleted || HeadingLevelAt(boundary) != editedBoundaryLevel ||
@@ -417,32 +633,32 @@ internal static partial class MarkdownLivePreview {
                 (prevBoundary != null && (prevBoundary.IsDeleted || HeadingLevelAt(prevBoundary) != editedPrevBoundaryLevel ||
                 IsHeadingLine(ShortText(Document, prevBoundary)) != editedPrevBoundaryAtx))) {
                 headingValidate = true;
-                QueueHeadingRestore();
+                QueueHeadingRestore(affected);
                 return;
             }
             if (!HeadingFold.HasAny(Document)) { CancelHeadingRefresh(); return; }
             if (!structural && headingVersion != null && headingRefresh == null) { headingVersion = Document.Version; return; }
             headingValidate |= structural;
-            QueueHeadingRestore();
+            QueueHeadingRestore(affected);
         }
-        void QueueHeadingRestore() {
+        void QueueHeadingRestore(List<DocumentLine> affected = null) {
             headingVersion = null;
             CancelHeadingRefresh();
-            RefreshHeadingPreferences();
+            RestoreHeadings(false, affected);
         }
         internal void RefreshHeadingPreferences() { RestoreHeadings(false); }
-        void RestoreHeadings(bool now) {
+        void RestoreHeadings(bool now, List<DocumentLine> affected = null) {
             if (!HeadingFold.HasAny(Document) || Editor.ImeBusy || headingRefresh != null || headingVersion == Document.Version) return;
             int slice = now ? int.MaxValue : BlockWarmSlice, limit = now ? int.MaxValue : KeystrokeBlockScanLimit;
             var version = Document.Version;
-            List<DocumentLine> hosts = null;
+            List<DocumentLine> hosts = affected;
             DocumentLine host = null, next = null, end = null;
             int index = 0, level = 0;
             Action step = null;
             step = delegate {
                 headingRefresh = null;
                 if (disposed || Document.Version != version || Editor.Document != Document || Editor.ImeBusy || headingRefresh != null) return;
-                if (hosts == null) hosts = HeadingFold.OrderedHosts(Document);
+                if (hosts == null) hosts = HeadingFold.OrderedSnapshot(Document);
                 for (int budget = 0; budget < limit; budget++) {
                     if (host == null) {
                         if (index == hosts.Count) { headingValidate = false; headingVersion = version; return; }

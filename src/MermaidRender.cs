@@ -64,18 +64,48 @@ static class MermaidRender {
         return length <= SourceLimit && bodyLines < BlockLines;
     }
     internal static bool WithinSourceLimits(string rawSource) {
+        int firstCr;
+        return WithinSourceLimits(rawSource, out firstCr);
+    }
+    internal static bool WithinSourceLimits(string rawSource, out int firstCr) {
+        firstCr = -1;
         if (rawSource == null || rawSource.Length > SourceLimit) return false;
         int bodyLines = 1;
         for (int i = 0; i < rawSource.Length; i++) {
             char c = rawSource[i];
-            if (c == '\r' || (c == '\n' && (i == 0 || rawSource[i - 1] != '\r'))) bodyLines++;
+            if (c == '\r') {
+                if (firstCr < 0) firstCr = i;
+                if (i + 1 < rawSource.Length && rawSource[i + 1] == '\n') i++;
+            } else if (c != '\n') continue;
+            if (!WithinSourceLimits(rawSource.Length, ++bodyLines)) return false;
         }
-        return WithinSourceLimits(rawSource.Length, bodyLines);
+        return true;
     }
     static readonly char[] FenceTail = new char[] { '\n', ' ', '\t' };
     internal static string FenceSource(string text) {
-        if (text.IndexOf('\r') >= 0) text = text.Replace("\r\n", "\n").Replace('\r', '\n');
-        return text.TrimEnd(FenceTail);
+        return FenceSource(text, text.IndexOf('\r'));
+    }
+    internal static string FenceSource(string text, int firstCr) {
+        if (firstCr < 0) return text.TrimEnd(FenceTail);
+        int end = text.Length;
+        while (end > 0) {
+            char c = text[end - 1];
+            if (c != '\r' && c != '\n' && c != ' ' && c != '\t') break;
+            end--;
+        }
+        if (firstCr >= end) return text.Substring(0, end);
+        var normalized = new char[end];
+        text.CopyTo(0, normalized, 0, firstCr);
+        int at = firstCr;
+        for (int i = firstCr; i < end; i++) {
+            char c = text[i];
+            if (c == '\r') {
+                c = '\n';
+                if (i + 1 < end && text[i + 1] == '\n') i++;
+            }
+            normalized[at++] = c;
+        }
+        return new string(normalized, 0, at);
     }
     static string OutputKey(string key, string source, string family, double size, double pixelsPerDip) {
         string text = FenceSource(source);
@@ -682,7 +712,7 @@ internal static partial class MarkdownLivePreview {
             int start = opener.Offset + opener.TotalLength, length = closer.Offset - start;
             if (count < 2 || length <= 0 || !MermaidRender.WithinSourceLimits(length, count - 1)) return;
             string text = MermaidRender.FenceSource(Document.GetText(start, length));
-            if (text.Trim().Length == 0) return;
+            if (string.IsNullOrWhiteSpace(text)) return;
             block.Source = text;
             MermaidWatchUpdate(block);
         }

@@ -509,6 +509,27 @@ internal static class MarkdownCommandsProbe {
         Add(cases, "italic keeps an inner bold pair when wrapping the link", "m [‸a **b** c](#x) n", "m *«[a **b** c](#x)»* n", Inline("*"));
         Add(cases, "bold on an outer-bold link with a bold label removes both", "m **[**a‸b**](#x)** n", "m [a‸b](#x) n", Inline("**"));
         Add(cases, "bold selection of the text of a bold link label removes the pair", "m [**«ab»**](#x) n", "m [«ab»](#x) n", Inline("**"));
+        Add(cases, "removing bold keeps the shortcut reference id",
+            "[**«foo»**]\n\n[**foo**]: target", "[«foo»][**foo**]\n\n[**foo**]: target", Inline("**"));
+        Add(cases, "wide bold removal does not redirect a shortcut to its plain label",
+            "«**A** [**foo**]»\n\n[**foo**]: /target\n[foo]: /other", "«A [foo][**foo**]»\n\n[**foo**]: /target\n[foo]: /other", Inline("**"));
+        Add(cases, "wide bold application keeps a collapsed reference outside the new markers",
+            "«A [foo][]»\n\n[foo]: /target", "**«A [foo][]»**\n\n[foo]: /target", Inline("**"));
+        Add(cases, "wide bold application keeps the id when filling gaps in a collapsed label",
+            "«A [**foo** bar][]»\n\n[**foo** bar]: /target", "**«A** [**foo** **bar**][**foo** bar]»\n\n[**foo** bar]: /target", Inline("**"));
+        Add(cases, "removing code keeps the shortcut reference id",
+            "[`«foo»`]\n\n[`foo`]: target", "[«foo»][`foo`]\n\n[`foo`]: target", Inline("`"));
+        Add(cases, "wide code removal keeps the reference id and following selection",
+            "«`A` [`foo`][] `B`»\n\n[`foo`]: /target\n[foo]: /other", "«A [foo][`foo`] B»\n\n[`foo`]: /target\n[foo]: /other", Inline("`"));
+        Add(cases, "code removal before a link does not create an image", "`«!»`[x](u)", "«\\!»[x](u)", Inline("`"));
+        Add(cases, "code removal before a link keeps the trailing backslash literal",
+            @"`«C:\»`[Docs](url)", @"«C:\\»[Docs](url)", Inline("`"));
+        Add(cases, "code removal before a link leaves a balanced backslash pair alone",
+            @"`«C:\\»`[Docs](url)", @"«C:\\»[Docs](url)", Inline("`"));
+        Add(cases, "code to highlight protects the adjacent link while removing code",
+            "`«!»`[Docs](url)", "==«\\!»==[Docs](url)", Inline("=="));
+        Add(cases, "code removal exposes a link after a bang without selecting the bang",
+            "참고!`«[문서](a.md)»`", "참고\\!«[문서](a.md)»", Inline("`"));
         // A selection that covers the pair's own markers (all of them or one side) is still inside
         // that styled pair, so the style comes off instead of wrapping the link a second time.
         Add(cases, "bold selection with its stars in a bold link label removes the pair", "m [«**ab**»](#x) n", "m [«ab»](#x) n", Inline("**"));
@@ -552,6 +573,8 @@ internal static class MarkdownCommandsProbe {
         // declines on structure (see "bold caret on a rule returns null"). Keep the pair inside
         // text so this tests the empty-pair removal itself.
         Add(cases, "bold caret between empty pair removes pair", "x **‸** y", "x ‸ y", Inline("**"));
+        Add(cases, "italic empty pair inside formula is literal", "$x*‸*y$", null, Inline("*"));
+        Add(cases, "italic empty pair outside formula still disappears", "$x$ *‸* y", "$x$ ‸ y", Inline("*"));
         // Arming twice writes nothing either time; the host cancels the second toggle.
         AddArm(cases, "bold double toggle at word end stays armed without text", "가나다‸", "**", "**", Inline("**"));
         Add(cases, "bold double toggle inside word restores", "가‸나다", "가‸나다", Inline("**"), 2);
@@ -679,6 +702,10 @@ internal static class MarkdownCommandsProbe {
         // item's place at the line start like every other deep write.
         Add(cases, "heading toggles a deeply indented list heading off", "    - ### «t»", "    «t»", Heading(3));
         Add(cases, "heading replaces a deeply indented list heading", "    - ### «t»", "## «t»", Heading(2));
+        Add(cases, "mixed heading levels keep the matching nested heading active after list removal",
+            "    - ## «Title\nOther»", "## «Title\n## Other»", Heading(2));
+        Add(cases, "bold wraps the body of an indented center frame",
+            "  «<center>Title</center>»", "  <center>**«Title»**</center>", Inline("**"));
         // The heading writes its separator space even on an empty body: "#" alone is a heading,
         // but the first character typed after it would make "#제목" and the line would lose the
         // heading the button just drew (bughunt2 insert 2). The caret lands after the space.
@@ -849,6 +876,8 @@ internal static class MarkdownCommandsProbe {
         Add(cases, "quote remove", "> «abc»", "«abc»", QuoteCommand());
         Add(cases, "quote remove ignores blank interior line", "«> a\n\n> b»", "«a\n\nb»", QuoteCommand());
         Add(cases, "table cell code to highlight keeps escaped pipe", "| h |\n| --- |\n| «`a\\|b`» |", "| h |\n| --- |\n| ==«a\\|b»== |", Inline("=="));
+        Add(cases, "table cell code keeps the line break outside both runs",
+            "| h |\n| --- |\n| «alpha<br>beta» |", "| h |\n| --- |\n| `«alpha`<br>`beta»` |", Inline("`"));
         Add(cases, "table cell highlight back to code keeps escaped pipe", "| h |\n| --- |\n| «==a\\|b==» |", "| h |\n| --- |\n| `«a\\|b»` |", Inline("`"));
         Add(cases, "highlight to code skips blank and image lines",
             "«==one==\n\n![alt](p.png)\nplain\n==two==»", "`«one`\n\n![alt](p.png)\n`plain`\n`two»`", Inline("`"));
@@ -941,6 +970,8 @@ internal static class MarkdownCommandsProbe {
         Add(cases, "link outside a completed ins adds its own underline", "<ins>x</ins>‸", "<ins>x</ins><ins>[u](u)</ins>‸", Link("u"));
         Add(cases, "link after bang does not form an image opener", "x!‸", "x!<ins>[https://e.test](https://e.test)</ins>‸", Link("https://e.test"));
         Add(cases, "R2-07 selected link after bang inside ins", "<ins>!«text»</ins>", "<ins>\\![«text»](u)</ins>", Link("u"));
+        Add(cases, "new link underline cannot be escaped by the path separator",
+            @"C:\«docs»", @"C:\\<ins>[«docs»](u)</ins>", Link("u"));
         Add(cases, "R2-07 address link after bang at caret inside u", "<u>!‸</u>",
             "<u>\\![https://e.test](https://e.test)‸</u>", Link("https://e.test"));
         Add(cases, "R2-07 already escaped bang stays escaped once", "<ins>\\!«text»</ins>",
@@ -1033,6 +1064,9 @@ internal static class MarkdownCommandsProbe {
         Add(cases, "R6-06 removing a missing column leaves the short row unchanged",
             "| a | b | ‸c |\n|---|---|---|\n| 1 | 2 |", "| a | ‸b |\n|---|---|\n| 1 | 2 |",
             delegate(TextDocument document, int start, int length) { return MarkdownTableCommands.RemoveColumn(document, start); });
+        Add(cases, "Removing the only column ignores blank overflow cells",
+            "| ‸a |\n|---|\n| b | |", "‸",
+            delegate(TextDocument document, int start, int length) { return MarkdownTableCommands.RemoveColumn(document, start); });
         Add(cases, "R6-06 adding after a missing column fills the gap without shifting existing cells",
             "| a | b | ‸c |\n|---|---|---|\n| 1 | 2 |\n3 | 4", "| a | b | c | ‸  |\n|---|---|---| --- |\n| 1 | 2 |   |   |\n3 | 4|   |   |",
             delegate(TextDocument document, int start, int length) { return MarkdownTableCommands.AddColumnRight(document, start); });
@@ -1058,6 +1092,9 @@ internal static class MarkdownCommandsProbe {
 
         // SetSpanColor.
         Add(cases, "span wraps selection", "«text»", "<span style=\"color:#FF0000\">«text»</span>", Span("#FF0000"));
+        Add(cases, "crossing style replacement protects a link after a stripped span",
+            "<ins>ab«c</ins> <span style='color:red'>!</span>[Docs](u)»",
+            "<ins>ab</ins><span style=\"color:#FF0000\">«<ins>c</ins> \\![Docs](u)»</span>", Span("#FF0000"));
         Add(cases, "S11-01 color across underline closing edge preserves unselected underline",
             "<ins>밑«줄</ins> 뒤»", "<ins>밑</ins><span style=\"color:#FF0000\">«<ins>줄</ins> 뒤»</span>", Span("#FF0000"));
         Add(cases, "S11-01 size across legacy underline opening edge preserves unselected underline",
@@ -1566,6 +1603,8 @@ internal static class MarkdownCommandsProbe {
         Add(cases, "highlight grown over an equals sign closes", "==a==« =»", "<mark>a« =»</mark>", Inline("=="));
         Add(cases, "strike after a tilde opens", "10~«20»", "10~<del>«20»</del>", Inline("~~"));
         Add(cases, "strike after a tilde toggles back", "10~«20»", "10~«20»", Inline("~~"), 2);
+        Add(cases, "strike closes before a literal tilde", "«10»~20", "~~«10»~~~20", Inline("~~"));
+        Add(cases, "removing strike leaves the third closing tilde literal", "~~«10»~~~20", "«10»~20", Inline("~~"));
         Add(cases, "highlight over a whole formula stays outside it", "«$a = b$»", "==«$a = b$»==", Inline("=="));
         foreach (string marker in new[] { "**", "*", "~~", "==", "`", "<ins>", "<span style=\"color:#FF0000\">" })
             Add(cases, "part of a formula refuses " + marker, "x $«a» = b$", null, StyleCommand(marker));
@@ -1666,6 +1705,11 @@ internal static class MarkdownCommandsProbe {
             delegate(TextDocument document, int start, int length) { return MarkdownCommands.WrapTyped(document, start, "`", "`", "z", "`"); });
         Add(cases, "armed code inside a highlight still splits it", "==a‸b==", "==a==`z‸`==b==",
             delegate(TextDocument document, int start, int length) { return MarkdownCommands.WrapTyped(document, start, "`", "`", "z", "`"); });
+        Add(cases, "armed bold preserves the shortcut reference id",
+            "[a‸b]\n\n[ab]: /target", "[a**x‸**b][ab]\n\n[ab]: /target", ArmedTyping("**", "x"));
+        Add(cases, "armed code splitting highlight preserves the collapsed reference id",
+            "[==a‸b==][]\n\n[==ab==]: /target", "[==a==`z‸`==b==][==ab==]\n\n[==ab==]: /target",
+            (document, start, length) => MarkdownCommands.WrapTyped(document, start, "`", "`", "z", "`"));
         AddArmedPlainCases(cases);
         AddArmedBlockCases(cases);
     }
@@ -1955,6 +1999,19 @@ internal static class MarkdownCommandsProbe {
     }
 
     static void AddRound14Cases(List<CommandCase> cases) {
+        Add(cases, "list paste replaces a full label without deleting its link",
+            "- [«old»](url)", "- [new‸](url)", ReplaceAcrossLines("new", false));
+        Add(cases, "quote paste replaces a full bold body without deleting the pair",
+            "> **«old»**", "> **new‸**", ReplaceAcrossLines("new", true));
+        Add(cases, "ordered list paste balances a full selected link on both new lines",
+            "1. [«old»](url)\n2. tail", "1. [a](url)\n2. [b‸](url)\n3. tail", ReplaceAcrossLines("a\nb", false));
+        Add(cases, "paste in bold keeps a shortcut id with matching style markers",
+            "- **a ‸b**\n\n[**foo**]: /target\n[foo]: /other",
+            "- **a [**foo**]‸b**\n\n[**foo**]: /target\n[foo]: /other", ReplaceAcrossLines("[**foo**]", false));
+        Add(cases, "paste continues a new numbered run after a different delimiter",
+            "1) x‸", "1) x\n7. restart\n8. next‸", ReplaceAcrossLines("\n7. restart\nnext", false));
+        Add(cases, "paste continues a new numbered run after a bullet",
+            "- x‸", "- x\n7. restart\n8. next‸", ReplaceAcrossLines("\n7. restart\nnext", false));
         foreach (string[] block in new[] { new[] { "- ", "- " }, new[] { "1. ", "2. " },
             new[] { "- [ ] ", "- [ ] " }, new[] { "> ", "> " } }) {
             foreach (bool plain in new[] { false, true }) {
@@ -2213,6 +2270,12 @@ internal static class MarkdownCommandsProbe {
             MultilinePaste("a\nb\nc", false, true));
         Add(cases, "R16-02 trailing newline keeps a styled suffix in the list",
             "- **x‸yz**", "- **xa**\n- **‸yz**", MultilinePaste("a\n", false, true));
+        Add(cases, "Pasted bullet replaces ordered continuation",
+            "1. first‸", "1. firsttail\n- bullet\n- plain one\n- plain two‸", MultilinePaste("tail\n- bullet\nplain one\nplain two", false, true));
+        Add(cases, "Pasted bullet replaces task continuation",
+            "- [ ] first‸", "- [ ] firsttail\n- bullet\n- plain‸", MultilinePaste("tail\n- bullet\nplain", false, true));
+        Add(cases, "Pasted bullet keeps quote container",
+            "> 1. first‸", "> 1. firsttail\n> - bullet\n> - plain‸", MultilinePaste("tail\n- bullet\nplain", false, true));
         Add(cases, "fb18r10-3 trailing newline after rule keeps bullet suffix in list",
             "- x‸yz", "- xa\n- - -\n- ‸yz", MultilinePaste("a\n- - -\n", false, true));
         Add(cases, "fb18r10-3 trailing newline after rule keeps styled suffix in list",
@@ -2993,6 +3056,9 @@ internal static class MarkdownCommandsProbe {
     static void AddHtmlInlineCases(List<CommandCase> cases) {
         Func<TextDocument, int, int, CommandResult> underline = MarkdownCommands.ToggleUnderline;
         Add(cases, "underline selection round trip", "«abc»", "«abc»", underline, 2);
+        Add(cases, "underline does not remove tags in the reference id",
+            "«[Guide][<u>Guide</u>]»\n\n[<u>Guide</u>]: /target",
+            "<ins>«[Guide][<u>Guide</u>]»</ins>\n\n[<u>Guide</u>]: /target", underline);
         Add(cases, "underline keeps spaces outside", "« abc »", " <ins>«abc»</ins> ", underline);
         Add(cases, "underline inside word keeps a collapsed caret", "가‸나다", "<ins>가‸나다</ins>", underline);
         Add(cases, "underline removes from caret word", "<ins>가‸나다</ins>", "가‸나다", underline);
@@ -3016,6 +3082,9 @@ internal static class MarkdownCommandsProbe {
         cases[cases.Count - 1].SteppedPast = "</ins>";
         Add(cases, "R11-01 end inner bold without ending outer underline", "<ins>**hello‸**</ins>", "<ins>**hello**</ins>‸", Inline("**"));
         cases[cases.Count - 1].SteppedPast = "**";
+        Add(cases, "bold steps past a spaced outer tag", "<ins>**a‸**</ins >", "<ins>**a**</ins >‸", Inline("**"));
+        cases[cases.Count - 1].SteppedPast = "**";
+        Add(cases, "underline keeps quoted markers and spaced close", "<ins title=\">**\">**a‸**</ins >", "<ins title=\">**\">**a**</ins >‸", underline);
         Add(cases, "R11-01 end underline after the whole mixed run", "<ins>**hello**</ins>‸", "<ins>**hello**</ins>‸", underline);
         cases[cases.Count - 1].SteppedPast = "</ins>";
         Add(cases, "R11-01 end outer bold across color", "**<span style='color:red'>hello‸</span>**", "**<span style='color:red'>hello</span>**‸", Inline("**"));
@@ -3210,6 +3279,18 @@ internal static class MarkdownCommandsProbe {
 
     static List<KeyValuePair<string, Func<string>>> Fix280Checks() {
         var checks = new List<KeyValuePair<string, Func<string>>>();
+        checks.Add(new KeyValuePair<string, Func<string>>("typed wrappers skip quoted delimiters and retain caller policy", delegate {
+            const string tag = "<ins title=\">**\">";
+            if (MarkdownInlineSpans.DelimiterRuns(tag, false).Count != 0) return "phantom strong opener";
+            foreach (bool include in new[] { false, true }) {
+                var pairs = new List<MarkdownInlineSpans.Span>(MarkdownInlineSpans.TypedPairs("*" + tag + "~~==", 2, "==~~</ins >*", 30, include));
+                if (pairs.Count != (include ? 3 : 1)) return "pair count " + pairs.Count;
+                var outer = pairs[pairs.Count-1];
+                if (outer.OpenStart != 2 || outer.CloseStart != 30 + "==~~</ins >".Length || outer.OpenText != "*") return "outer pair moved";
+                if (include && (pairs[0].OpenText != "==" || pairs[1].OpenText != "~~")) return "inner pair order";
+            }
+            return null;
+        }));
         checks.Add(new KeyValuePair<string, Func<string>>("E4 link over code keeps index brackets",
             delegate { return AppliedContains("`a[0]`", 0, 6, Link("u"), "[`a[0]`](u)", false); }));
         checks.Add(new KeyValuePair<string, Func<string>>("E4 link over code keeps closing bracket",

@@ -15,7 +15,7 @@ namespace MDNote {public partial class MainWindow {
         if(tableToolsBuilt)return;
         tableToolsBuilt=true;
         var row=new WrapPanel {Orientation=Orientation.Horizontal};tableToolsHost.Child=row;tableToolsHost.Padding=new Thickness(8,2,8,2);tableToolsHost.BorderThickness=new Thickness(0,0,0,1);tableToolsHost.SetResourceReference(Border.BackgroundProperty,"Ribbon");tableToolsHost.SetResourceReference(Border.BorderBrushProperty,"Line");DockPanel.SetDock(tableToolsHost,Dock.Top);
-        int insertAt=root.Children.IndexOf(ribbonHost)+1;if(insertAt<=0)insertAt=root.Children.Count;root.Children.Insert(insertAt,tableToolsHost);
+        int insertAt=root.Children.IndexOf(searchHost);if(insertAt<0)insertAt=root.Children.IndexOf(ribbonHost);insertAt=insertAt>=0?insertAt+1:root.Children.Count;root.Children.Insert(insertAt,tableToolsHost);
         tableToolsHost.SizeChanged+=delegate{QueueTableDividerFit();};
         string[] labels={"행 추가","행 제거","열 추가","열 제거","표 삭제","아래 문단 추가","왼쪽 정렬","가운데 정렬","오른쪽 정렬","표 내어쓰기","표 들여쓰기"};var buttons=new Button[labels.Length];for(int i=0;i<labels.Length;i++){int action=i;var button=new Button();SetupButton(button,labels[i],delegate{EditTable(action);});string[] keys={"rowAdd","rowRemove","colAdd","colRemove","tableDelete","paragraph","alignL","alignC","alignR","outdent","indent"};button.Content=i==5?IconLabelRow(keys[i],"아래 문단"):i>=9?TableLevelIcon(i==10):Ui.GridIcon(keys[i]);button.ToolTip=labels[i];System.Windows.Automation.AutomationProperties.SetName(button,labels[i]);button.Height=Ui.SquareSize;button.MinHeight=Ui.SquareSize;button.Padding=new Thickness(6,1,6,1);button.Margin=new Thickness(2,0,2,0);buttons[i]=button;tableActions.Add(button);}tableAlignDivider=TableToolDivider();row.Children.Add(buttons[6]);row.Children.Add(buttons[7]);row.Children.Add(buttons[8]);row.Children.Add(tableAlignDivider);row.Children.Add(buttons[0]);row.Children.Add(buttons[1]);row.Children.Add(buttons[2]);row.Children.Add(buttons[3]);row.Children.Add(TableToolDivider());row.Children.Add(buttons[4]);row.Children.Add(buttons[5]);row.Children.Add(TableToolDivider());row.Children.Add(buttons[9]);row.Children.Add(buttons[10]);
         // WPF hides tooltips on disabled controls unless ShowOnDisabled is set.
@@ -67,7 +67,16 @@ namespace MDNote {public partial class MainWindow {
         icon.Children.Add(lines);
         return icon;
     }
-bool LiveTableAt(int offset){if(!LiveFormat||!LivePreviewAttached)return false;var document=source.Document;if(offset<0||offset>document.TextLength)return false;return livePreview.Info(document.GetLineByOffset(offset)).Table;}
+MarkdownLivePreview.LineInfo LiveTableRow(int offset,out ICSharpCode.AvalonEdit.Document.DocumentLine line){
+    line=null;
+    if(!LiveFormat||!LivePreviewAttached)return null;
+    var document=source.Document;
+    if(offset<0||offset>document.TextLength)return null;
+    line=document.GetLineByOffset(offset);
+    var info=livePreview.Info(line);
+    return info.Table?info:null;
+}
+bool LiveTableAt(int offset){ICSharpCode.AvalonEdit.Document.DocumentLine line;return LiveTableRow(offset,out line)!=null;}
 bool LiveTableCaret {get{return LiveTableAt(source.CaretIndex);}}
 bool LiveTableCommandReady(int offset){return livePreview==null||livePreview.ResolveEditThrough(offset,MarkdownLivePreview.CommandBlockScanLimit);}
 System.Windows.Threading.DispatcherOperation tableToolsWork;bool tableToolsChanging;
@@ -75,23 +84,25 @@ System.Windows.Threading.DispatcherOperation tableToolsWork;bool tableToolsChang
 bool tableToolsPressed;int tableToolsPressTick;
 void UpdateTableTools(){
     if(tableToolsChanging)return;
-    bool live=LiveTableCaret,shown=live;
+    ICSharpCode.AvalonEdit.Document.DocumentLine caretLine;
+    int offset=source.CaretIndex;
+    var row=LiveTableRow(offset,out caretLine);
+    bool shown=row!=null;
     if(!shown&&!tableToolsBuilt)return;
     EnsureTableToolsBuilt();
     HookTableLevelEdits();
     int first=0;bool table=false;
-    if(shown&&source!=null&&source.Document!=null){
-        var caretLine=source.Document.GetLineByOffset(source.CaretIndex);
-        var head=livePreview.Info(caretLine).TableStart;
-        if(head!=null&&!head.IsDeleted&&head.LineNumber>0&&head.LineNumber<=caretLine.LineNumber){table=true;first=head.LineNumber;}
+    if(shown){
+        var head=row.TableStart;
+        if(head!=null&&!head.IsDeleted&&(first=head.LineNumber)>0&&first<=caretLine.LineNumber)table=true;
         else{
             var info=MarkdownLivePreview.BlockAt(source.Document,caretLine,false,MarkdownLivePreview.KeystrokeBlockScanLimit);
             table=info.InTable&&info.TableFirstLine>0;
             first=info.TableFirstLine;
         }
     }
-    int alignment=shown?LiveColumnAlignment(table,first):-1;
-    for(int i=6;i<9&&i<tableActions.Count;i++)tableActions[i].Tag=i-6==alignment?"Active":null;
+    int alignment=shown?LiveColumnAlignment(table,first,row,offset,caretLine.Offset):-1;
+    for(int i=6;i<9&&i<tableActions.Count;i++)Active(tableActions[i],i-6==alignment);
     UpdateTableLevelTools(shown,table,first);
     if(tableToolsWork!=null||tableToolsHost.Visibility==(shown&&!readingImmersion?Visibility.Visible:Visibility.Collapsed))return;
     if(TableToolsPointerHeld())return;
@@ -154,7 +165,17 @@ bool LiveTableExtent(out int first,out int last){
     var line=document.GetLineByOffset(source.CaretIndex);
     return MarkdownLivePreview.TryTableExtent(document,line,MarkdownTableCommands.MaxExpandLines,out first,out last)==MarkdownLivePreview.TableExtentStatus.Found;
 }
-int LiveColumnAlignment(bool table,int first){var document=source.Document;int column=MarkdownTableCommands.CellIndexAt(document,source.CaretIndex);if(table){if(liveAlignDirty||!Object.ReferenceEquals(document,liveAlignDocument)||first!=liveTableFirst||liveAlignColumns==null){liveAlignColumns=DelimiterAlignments(document.GetText(document.GetLineByNumber(first+1)));liveAlignDocument=document;liveAlignDirty=false;liveTableFirst=first;}return column<liveAlignColumns.Length?liveAlignColumns[column]:0;}liveAlignDocument=null;liveAlignDirty=false;liveAlignColumns=null;liveTableFirst=0;return 0;}
+int LiveColumnAlignment(bool table,int first,MarkdownLivePreview.LineInfo row,int offset,int lineOffset){
+    if(!table){liveAlignDocument=null;liveAlignDirty=false;liveAlignColumns=null;liveTableFirst=0;return 0;}
+    var document=source.Document;
+    if(liveAlignDirty||!Object.ReferenceEquals(document,liveAlignDocument)||first!=liveTableFirst||liveAlignColumns==null){
+        liveAlignColumns=DelimiterAlignments(document.GetText(document.GetLineByNumber(first+1)));
+        liveAlignDocument=document;liveAlignDirty=false;liveTableFirst=first;
+    }
+    int column=MarkdownLivePreview.OwningCellAt(row.Cells,offset-lineOffset);
+    if(column<0)column=MarkdownTableCommands.CellIndexAt(document,offset);
+    return column<liveAlignColumns.Length?liveAlignColumns[column]:0;
+}
 internal static int DelimiterAlignment(string line,int column){int[] values=DelimiterAlignments(line);return column>=0&&column<values.Length?values[column]:0;}
 static int[] DelimiterAlignments(string line){if(line==null)return new int[0];string value=line.Trim();if(value.StartsWith("|",StringComparison.Ordinal))value=value.Substring(1);if(value.EndsWith("|",StringComparison.Ordinal))value=value.Substring(0,value.Length-1);string[] cells=value.Split('|');var result=new int[cells.Length];for(int i=0;i<cells.Length;i++){string cell=cells[i].Trim();result[i]=cell.StartsWith(":",StringComparison.Ordinal)&&cell.EndsWith(":",StringComparison.Ordinal)?1:cell.EndsWith(":",StringComparison.Ordinal)?2:0;}return result;}
 int LiveTableTargetOffset(ICSharpCode.AvalonEdit.Document.TextDocument d){return Math.Max(0,Math.Min(source.CaretIndex,d.TextLength));}
@@ -187,7 +208,13 @@ internal bool TableLevel(bool indent){
 const int TableLevelScanLines=600;
 ICSharpCode.AvalonEdit.Document.TextDocument tableLevelDocument;int tableLevelFirst,tableLevelLast;string tableLevelFirstText;bool tableLevelValid;bool tableLevelEdits;int tableLevelEditLow,tableLevelEditHigh;bool tableLevelEditBreak;bool liveLevelIndent,liveLevelOutdent;string liveLevelIndentReason,liveLevelOutdentReason;
 SourceEditor tableLevelSource;
-void HookTableLevelEdits(){if(Object.ReferenceEquals(tableLevelSource,source))return;if(tableLevelSource!=null)tableLevelSource.ContentDelta-=TableLevelDocumentChanged;tableLevelSource=source;if(tableLevelSource!=null)tableLevelSource.ContentDelta+=TableLevelDocumentChanged;}
+void HookTableLevelEdits(){
+    if(Object.ReferenceEquals(tableLevelSource,source))return;
+    if(tableLevelSource!=null)tableLevelSource.ContentDelta-=TableLevelDocumentChanged;
+    tableLevelValid=false;liveAlignDirty=true;tableLevelEdits=false;tableLevelEditBreak=false;
+    tableLevelSource=source;
+    if(tableLevelSource!=null)tableLevelSource.ContentDelta+=TableLevelDocumentChanged;
+}
 void UnhookTableLevelEdits(){if(tableLevelSource!=null)tableLevelSource.ContentDelta-=TableLevelDocumentChanged;tableLevelSource=null;}
 void TableLevelDocumentChanged(object sender,ICSharpCode.AvalonEdit.Document.DocumentChangeEventArgs change){
     var document=source==null?null:source.Document;
@@ -239,7 +266,9 @@ void UpdateTableLevelTools(bool shown,bool table,int first){
     bool indentAvailable=false,outdentAvailable=false;string indentTip=null,outdentTip=null;
     if(shown&&table){
         var document=source.Document;
-        string firstIndent=MarkdownTableCommands.TableIndent(document.GetText(document.GetLineByNumber(first)));
+        bool sameHead=tableLevelValid&&Object.ReferenceEquals(tableLevelDocument,document)&&first==tableLevelFirst&&
+            (!tableLevelEdits||(!tableLevelEditBreak&&tableLevelEditLow>first));
+        string firstIndent=sameHead?tableLevelFirstText:MarkdownTableCommands.TableIndent(document.GetText(document.GetLineByNumber(first)));
         if(TableLevelExtentHit(document,first,firstIndent)){
             tableLevelEdits=false;tableLevelEditBreak=false;
             indentAvailable=liveLevelIndent;outdentAvailable=liveLevelOutdent;
@@ -259,8 +288,10 @@ void UpdateTableLevelTools(bool shown,bool table,int first){
         }
     }
     Button outdent=tableActions[9],indent=tableActions[10];
-    indent.IsEnabled=indentAvailable;indent.ToolTip=T(indentTip??"표 들여쓰기");
-    outdent.IsEnabled=outdentAvailable;outdent.ToolTip=T(outdentTip??"표 내어쓰기");
+    indent.IsEnabled=indentAvailable;outdent.IsEnabled=outdentAvailable;
+    string inText=T(indentTip??"표 들여쓰기"),outText=T(outdentTip??"표 내어쓰기");
+    if(!Object.Equals(indent.ToolTip,inText))indent.ToolTip=inText;
+    if(!Object.Equals(outdent.ToolTip,outText))outdent.ToolTip=outText;
 }
 void EditTable(int action){if(action==9||action==10){TableLevel(action==10);return;}LiveEditTable(action);}
 }}

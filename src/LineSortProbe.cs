@@ -99,6 +99,35 @@ internal static class LineSortProbe {
             if (ab <= 0) foreach (string c in samples) if (Compared(b, c) <= 0 && Compared(a, c) > 0) broken++;
         }
         Check("order is total and transitive", broken == 0, "violations=" + broken);
+        var liveSamples = new List<string>();
+        foreach (string s in samples) if (s.Trim().Length != 0) liveSamples.Add(s);
+        liveSamples.AddRange(new[] { "\uFEFF2", "\u00AD2", "\u200B2", "item 1\uFEFF", "item 1" });
+        int liveCount = liveSamples.Count;
+        var cmp = new int[liveCount, liveCount];
+        for (int i = 0; i < liveCount; i++) {
+            for (int j = 0; j < liveCount; j++) {
+                if (i == j) continue;
+                var doc = new TextDocument(liveSamples[i] + "\n" + liveSamples[j]);
+                var plan = LineSortCommands.Prepare(doc, 1, 2, LineSortMode.Ascending, false);
+                if (plan.Command != null) cmp[i, j] = 1;
+            }
+        }
+        int liveBroken = 0;
+        var vDetail = new StringBuilder();
+        for (int i = 0; i < liveCount; i++) {
+            for (int j = 0; j < liveCount; j++) {
+                int ij = cmp[i, j] != 0 ? 1 : (cmp[j, i] != 0 ? -1 : 0);
+                if (cmp[i, j] != 0 && cmp[j, i] != 0) { liveBroken++; if (liveBroken <= 10) vDetail.Append("ANTI(" + i + "," + j + ") "); }
+                if (ij <= 0) {
+                    for (int k = 0; k < liveCount; k++) {
+                        int jk = cmp[j, k] != 0 ? 1 : (cmp[k, j] != 0 ? -1 : 0);
+                        int ik = cmp[i, k] != 0 ? 1 : (cmp[k, i] != 0 ? -1 : 0);
+                        if (jk <= 0 && ik > 0) { liveBroken++; if (liveBroken <= 10) vDetail.Append("TR(" + Show(liveSamples[i]) + "|" + Show(liveSamples[j]) + "|" + Show(liveSamples[k]) + ") "); }
+                    }
+                }
+            }
+        }
+        Check("live Prepare order is total and transitive", liveBroken == 0, "violations=" + liveBroken + " " + vDetail);
     }
 
     static string Apply(TextDocument document, CommandResult command) {
@@ -286,6 +315,11 @@ internal static class LineSortProbe {
         Case("TXT code fence", "```\nb\na\n```", 1, 4, LineSortMode.Unique, false, "```\nb\na");
         Case("TXT numbers move", "2. a\n1. b", 1, 2, LineSortMode.Ascending, false, "1. b\n2. a");
         Case("TXT unicode blank stays", "b\n\u3000\na", 1, 3, LineSortMode.Ascending, false, "a\n\u3000\nb");
+        Case("TXT BOM before number stays", "\uFEFF2\n10", 1, 2, LineSortMode.Ascending, false, null);
+        Case("TXT BOM before number moves", "10\n\uFEFF2", 1, 2, LineSortMode.Ascending, false, "\uFEFF2\n10");
+        Case("TXT soft hyphen before number moves", "10\n\u00AD2", 1, 2, LineSortMode.Ascending, false, "\u00AD2\n10");
+        Case("TXT BOM tail stays tied", "item 1\uFEFF\nitem 1", 1, 2, LineSortMode.Ascending, false, null);
+        Case("TXT soft hyphen tail stays tied", "item 1\u00AD\nitem 1", 1, 2, LineSortMode.Ascending, false, null);
     }
 
     static List<string> Shape(string text, bool withText, out List<string> breaks) {

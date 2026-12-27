@@ -68,7 +68,7 @@ sealed class LiteralSkip {
         int[] skip=distances;
         while(at<until){
             char tail=text!=null?text[at+last]:buffer[at+last];
-            int shift=ignoreCase&&tail>=128?(regex?skip[Char.ToLowerInvariant(tail)&255]:OrdinalDistance(tail)):skip[tail&255];
+            int shift=tail==word[last]?0:ignoreCase&&tail>=128?(regex?skip[Char.ToLowerInvariant(tail)&255]:OrdinalDistance(tail)):skip[tail&255];
             if(shift!=0){
                 if(shift>=until-at)break;
                 at+=shift;continue;
@@ -156,6 +156,14 @@ static List<int> ScopedLiteralMatches(SearchMap map,ITextSource source,string ne
     string text=source==null?map.Text:(source is StringTextSource?source.Text:null);
     int origin=map.LiteralBase;
     List<int> runs=SearchScopeRuns(map,origin+(text!=null?text.Length:source.TextLength),token);
+    if(map.SourceOffsets==null&&map.LineViewStarts==null&&runs.Count==2){
+        var direct=LiteralSearch(source,text,needle,comparison,token,runs[0]-origin,runs[1]-origin);
+        if(origin!=0)for(int i=0;i<direct.Count;i++){
+            if((i&(SearchBlockSize-1))==0)token.ThrowIfCancellationRequested();
+            direct[i]+=origin;
+        }
+        return direct;
+    }
     var result=new List<int>();
     for(int r=0;r<runs.Count;r+=2){
         List<int> part=LiteralSearch(source,text,needle,comparison,token,runs[r]-origin,runs[r+1]-origin);
@@ -249,6 +257,55 @@ static void ScanPlannedRange(ITextSource source,string text,string needle,String
     }
 }
 
+static readonly char[] ParagraphBreaks={'\r','\n'};
+static SearchMap SimpleParagraphProjection(ITextSource snapshot,bool visible,CancellationToken token){
+    token.ThrowIfCancellationRequested();
+    if(snapshot.TextLength==0||!Char.IsLetter(snapshot.GetCharAt(0)))return null;
+    int initial=MarkdownLivePreview.ParseLimit+1;
+    if(snapshot.TextLength>=initial&&snapshot.IndexOf('\n',0,initial)<0&&snapshot.IndexOf('\r',0,initial)<0)return null;
+    string raw=snapshot.Text;
+    int size=raw.Length;
+    bool crlf=false,changed=false;
+    for(int at=0;at<raw.Length;){
+        token.ThrowIfCancellationRequested();
+        int end=raw.IndexOfAny(ParagraphBreaks,at,Math.Min(raw.Length-at,MarkdownLivePreview.ParseLimit+1));
+        if(end<0)end=raw.Length;
+        if(end-at>MarkdownLivePreview.ParseLimit)return null;
+        if(end>at){
+            int hidden;
+            if(!Char.IsLetter(raw[at])||!SimpleVisibleWordLine(raw,at,end,out hidden))return null;
+            if(hidden>0){size-=hidden;changed=true;}
+        }
+        if(end==raw.Length)break;
+        at=end+1;
+        if(raw[end]=='\r'){
+            changed=true;
+            if(at<raw.Length&&raw[at]=='\n'){at++;size--;crlf=true;}
+        }
+    }
+    if(!visible)return new SearchMap {Text=raw,Snapshot=snapshot,ParagraphSource=raw};
+    var starts=new int[size];
+    var ends=crlf?new int[size]:null;
+    string text=raw;
+    using(var projected=changed?new SearchStringBuffer(size):null){
+        int written=0;
+        for(int i=0;i<raw.Length;i++){
+            if((i&(SearchBlockSize-1))==0)token.ThrowIfCancellationRequested();
+            char c=raw[i];
+            if(c=='*')continue;
+            starts[written]=i;
+            if(c=='\r'){
+                if(i+1<raw.Length&&raw[i+1]=='\n')i++;
+                c='\n';
+            }
+            if(projected!=null)projected.Append(c);
+            if(ends!=null)ends[written]=i+1;
+            written++;
+        }
+        if(projected!=null)text=projected.Finish();
+    }
+    return new SearchMap {Text=text,ParagraphSource=raw,SourceOffsets=starts,SourceEnds=ends};
+}
 bool RefreshParallelSearch(bool retryTimeout=false){
     if(!UsesParallelSearch){if(parallelSearchCancellation!=null)CancelParallelSearch();return false;}
     if(parallelSearchCancellation!=null&&ParallelSearchKeyCurrent()){
@@ -265,6 +322,9 @@ bool RefreshParallelSearch(bool retryTimeout=false){
     bool afterCaption=sameRefOnly&&pendingSearchAfterCaption;
     Action replace=sameRefOnly?pendingReplace:null;
     ITextSource snapshot=pendingRegexSnapshot!=null&&parallelSearchKey.Equals(key)?pendingRegexSnapshot:null;
+    bool debounce=parallelSearchCancellation!=null&&!sameRefOnly&&parallelSearchQuery!=QueryText();
+    SearchMap paragraphs=parallelSearchMap!=null&&parallelSearchMap.ParagraphSource!=null&&parallelSearchKey.Equals(key)
+        ?parallelSearchMap.ForSubset(null):null;
     CancelParallelSearch();
     pendingReplace=replace;
     pendingSearchDirection=direction;
@@ -278,7 +338,7 @@ bool RefreshParallelSearch(bool retryTimeout=false){
     matchCount.Text=T("검색 중…");matchCount.ToolTip=null;RefreshReplaceButtonState();UpdateSearchHighlight(null,-1);
     if(!key.LiveVisible&&snapshot==null)snapshot=parallelSearchDocument.CreateSnapshot();
     if(key.RegexOn&&!key.LiveVisible&&!key.ScopeActive&&ImmutableSearchSnapshot(snapshot))pendingRegexSnapshot=snapshot;
-    StartLargeSearch(parallelSearchCancellation,snapshot,parallelSearchKey,parallelSearchQuery,parallelSearchComparison);
+    StartLargeSearch(parallelSearchCancellation,snapshot,parallelSearchKey,parallelSearchQuery,parallelSearchComparison,debounce,paragraphs);
     return true;
 }
 bool CanPublishParallelSearch(CancellationTokenSource request){return !searchWindowClosed&&parallelSearchCancellation==request&&searchHost.Visibility==Visibility.Visible&&ParallelSearchKeyCurrent();}
@@ -288,13 +348,13 @@ void PublishParallelSearch(SearchMap map,List<int> matches){
     int direction=pendingSearchDirection;bool strictAfter=pendingSearchStrictAfter;TextAnchor anchor=pendingSearchAnchor;TextDocument anchorDocument=pendingSearchAnchorDocument;bool afterCaption=pendingSearchAfterCaption;int afterVis=pendingSearchAfterVis;bool recordNavHistory=pendingSearchRecordNavHistory;pendingSearchDirection=0;pendingSearchRecordNavHistory=false;pendingSearchStrictAfter=false;pendingSearchAnchor=null;pendingSearchAnchorDocument=null;pendingSearchAfterCaption=false;pendingSearchAfterVis=-1;Action replace=pendingReplace;pendingReplace=null;if(direction!=0&&!map.TimedOut)FindNextStep(direction<0,strictAfter,anchor,anchorDocument,afterCaption,afterVis,parallelSearchKey,recordNavHistory);
     if(replace!=null&&!map.TimedOut)replace();
 }
-void StartLargeSearch(CancellationTokenSource cancellation,ITextSource snapshot,SearchProjectionKey key,string needle,StringComparison comparison){
+void StartLargeSearch(CancellationTokenSource cancellation,ITextSource snapshot,SearchProjectionKey key,string needle,StringComparison comparison,bool debounce,SearchMap paragraphs){
     var previous=SynchronizationContext.Current;
     if(previous==null)SynchronizationContext.SetSynchronizationContext(new System.Windows.Threading.DispatcherSynchronizationContext(Dispatcher));
-    try{RunLargeSearch(cancellation,snapshot,key,needle,comparison);}
+    try{RunLargeSearch(cancellation,snapshot,key,needle,comparison,debounce,paragraphs);}
     finally{if(previous==null)SynchronizationContext.SetSynchronizationContext(null);}
 }
-async void RunLargeSearch(CancellationTokenSource cancellation,ITextSource snapshot,SearchProjectionKey key,string needle,StringComparison comparison){
+async void RunLargeSearch(CancellationTokenSource cancellation,ITextSource snapshot,SearchProjectionKey key,string needle,StringComparison comparison,bool debounce,SearchMap paragraphs){
     CancellationToken token=cancellation.Token;
     var session=key.LiveSession;
     int documentLength=key.Document.TextLength;
@@ -304,12 +364,24 @@ async void RunLargeSearch(CancellationTokenSource cancellation,ITextSource snaps
         cachedText=rawLfText;cachedView=rawLfLineViewStarts;cachedDoc=rawLfLineDocStarts;
     }
     try{
-        await Task.Delay(100,token);
+        if(debounce)await Task.Delay(100,token);
+        else await Task.Yield();
         if(!CanPublishParallelSearch(cancellation))return;
-        SearchMap projection=session==null||(key.RegexOn&&regex==null)?null:FromVisibleProjection(await session.VisibleProjectionAsync(key.LiveKey,token));
+        SearchMap projection=paragraphs;
+        bool checkRaw=projection==null&&session==null&&LivePreviewAttached&&!key.RegexOn&&!key.ScopeActive&&
+            replaceRow.Visibility==Visibility.Visible&&SearchWord(needle,0,needle.Length);
+        if(projection==null&&session!=null&&(!key.RegexOn||regex!=null)){
+            if(!key.RegexOn&&!key.ScopeActive){
+                ITextSource input=key.Document.CreateSnapshot();
+                projection=await Task.Run(delegate{return SimpleParagraphProjection(input,true,token);},token);
+                if(!CanPublishParallelSearch(cancellation))return;
+            }
+            if(projection==null)projection=FromVisibleProjection(await session.VisibleProjectionAsync(key.LiveKey,token));
+        }
         List<int> matches=null;
         SearchMap result=await Task.Run(delegate{
             token.ThrowIfCancellationRequested();
+            if(checkRaw)projection=SimpleParagraphProjection(snapshot,false,token);
             var map=projection??new SearchMap {Snapshot=key.RegexOn?null:snapshot};
             if(key.ScopeActive){map.ScopeStart=key.ScopeStart;map.ScopeEnd=key.ScopeEnd;map.ScopeTextLength=documentLength;}
             if(key.RegexOn){

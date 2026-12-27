@@ -627,6 +627,10 @@ static class HtmlExportProbe {
         Has("img-untitled-relative-unchanged",HtmlExporter.Convert(md,"","C:\\Users\\u\\Desktop\\p.html"),"src=\"pics/a.png\"");
         Has("img-http-unchanged",HtmlExporter.Convert("![x](<https://example.com/a b.png>)","C:\\d\\a.md","Z:\\w\\a.html"),"src=\"https://example.com/a b.png\"");
         Has("img-http-query-escaped",HtmlExporter.Convert("![x](https://example.com/a.png?x=1&y=2)","C:\\d\\a.md","Z:\\w\\a.html"),"src=\"https://example.com/a.png?x=1&amp;y=2\"");
+        Has("windows-destination-separators",HtmlExporter.Convert(
+            @"![a](C:\_assets\pic.png) ![b](docs\..\img.png) ![c](assets\_cover.png) [d](\\server\_share\a.md) ![e](logo\(dark\).png) [f](https://example.com/a\_b)","",""),
+            "src=\"file:///C:/_assets/pic.png\"","src=\"docs/../img.png\"","src=\"assets/_cover.png\"",
+            "href=\"file://server/_share/a.md\"","src=\"logo%28dark%29.png\"","href=\"https://example.com/a_b\"");
         string localHash=MarkdownCommands.ImageReference("",@"C:\pics\50%20off#1.png");
         Has("img-absolute-hash-and-percent",HtmlExporter.Convert("![x]("+localHash+")","",@"C:\site\a.html"),"src=\"../pics/50%2520off%231.png\"");
         const string signedImage="https://example.invalid/a%23b.png?sig=x%2By%2Fz%3D&q=1%262";

@@ -804,6 +804,14 @@ internal static partial class MarkdownLivePreview {
         if (block.IsVerbatim) return 0;
         return (line.NextLine != null && cache.After(number + 1).TableHeader ? 2 : 0) | (block.Before.Table ? 1 : 0);
     }
+    static bool PlacementCutsSpan(Session session, DocumentLine line, int offset) {
+        if (offset <= line.Offset || offset >= line.EndOffset) return false;
+        LineInfo info = session.Info(line);
+        if (info.Code || info.Delimiter || info.SetextUnderline > 0 || info.FenceLine || info.Text == null || info.Text.Length != line.Length) return false;
+        int at = offset - line.Offset;
+        return MarkdownInlineSpans.Build(info, info.Text).Exists(s => s.OpenStart < at &&
+            at < (s.Kind == MarkdownInlineSpans.SpanKind.Atomic ? s.OpenStart + s.OpenLen : s.CloseStart + s.CloseLen));
+    }
     static CommandResult PlanBlockPlacement(TextDocument document, BlockCache cache, int start, int length, string payload, string newline,
         bool keepOpenTableGap, bool literal, bool linewise, bool atBlockEdge, Session session) {
         if (String.IsNullOrEmpty(payload) || start < 0 || length < 0 || start > document.TextLength - length) return null;
@@ -845,11 +853,43 @@ internal static partial class MarkdownLivePreview {
             string trail = after == 2 ? newline + newline : after == 1 ? newline : string.Empty;
             string insert = lead + payload + trail;
             var edits = new[] { new SourceEdit(start, length, insert) };
+            string placed = prefix + insert + suffix;
+            string[] rows = null;
+            int selection = start + lead.Length + payload.Length + (linewise ? trail.Length : 0);
+            bool balance = session != null && !literal && !linewise && !original.InTable;
+            if (balance && first != last && breaks > 0) {
+                int at, removed, caret;
+                string replacement;
+                bool planned = session.PlanSelectionReplace(start, end, insert, out at, out removed, out replacement, out caret);
+                if (!planned && session.Options.HideMarkers) {
+                    if (suffix.Length > 0 && PlacementCutsSpan(session, last, end)) continue;
+                    if (PlacementCutsSpan(session, first, start)) {
+                        if (suffix.Length > 0 || !session.PlanSelectionReplace(start, first.EndOffset, insert, out at, out removed, out replacement, out caret)) continue;
+                        int kept = first.EndOffset - (at + removed);
+                        if (kept < 0 || at < first.Offset || at > first.EndOffset) continue;
+                        replacement += document.GetText(at + removed, kept);
+                        if (at == start && replacement == insert) continue;
+                        removed = end - at;
+                        planned = true;
+                    }
+                }
+                if (planned && (at != start || removed != length || replacement != insert)) {
+                    int stop = at + removed;
+                    if (at < first.Offset || at > first.EndOffset || stop < last.Offset || stop > last.EndOffset) continue;
+                    string updated = document.GetText(first.Offset, at - first.Offset) + replacement + document.GetText(stop, last.EndOffset - stop);
+                    if (updated != placed) {
+                        rows = MarkdownInlineSpans.PasteLines(updated);
+                        if (rows.Length != MarkdownInlineSpans.PasteLines(placed).Length) continue;
+                        edits[0] = new SourceEdit(at, removed, replacement);
+                        selection = caret;
+                    }
+                }
+            }
             if (PlacementStructureGate(document, cache, edits)) continue;
-            var rows = MarkdownInlineSpans.PasteLines(prefix + insert + suffix);
+            if (rows == null) rows = MarkdownInlineSpans.PasteLines(placed);
             if (!PlacementKeepsShape(document, cache, first, last, rows, shape, tail, before, after, suffix, literal, linewise)) continue;
             if (!linewise && before == 0 && after == 0) return null;
-            if (session != null && !literal && !linewise && !original.InTable && first == last) {
+            if (balance && first == last) {
                 LineInfo info = session.Info(first);
                 if (info.Text != null && info.Text.Length == first.Length && insert.IndexOfAny(new[] { '\r', '\n' }) >= 0) {
                     var balanced = MainWindow.PlanSpanBalancedPaste(info, first.Offset, start - first.Offset, length, insert, newline, false, false, null);
@@ -857,8 +897,8 @@ internal static partial class MarkdownLivePreview {
                         BalancedKeepsShape(document, cache, first, balanced.Edits, rows.Length, shape, tail, before, after, suffix)) return balanced;
                 }
             }
-            var result = new CommandResult { SelectionStart = start + lead.Length + payload.Length + (linewise ? trail.Length : 0) };
-            result.Add(start, length, insert);
+            var result = new CommandResult { SelectionStart = selection };
+            result.Edits.Add(edits[0]);
             return result;
         }
         return new CommandResult { SelectionStart = start, SelectionLength = length };
@@ -1167,6 +1207,7 @@ internal static partial class MarkdownLivePreview {
         internal int Offset;
         internal int Length;
         internal string Text;
+        internal bool Pipe;
         internal bool NonWhitePastCap;
         internal bool BacktickPastCap;
     }
@@ -1174,32 +1215,42 @@ internal static partial class MarkdownLivePreview {
     sealed class StreamRingBuffer : IDisposable {
         const int RingCapacity = HtmlLineLimit + HtmlTableModel.BlockLines + 2;
         const int MaxLineChars = HtmlTableModel.SourceLimit;
+        sealed class Buffers {
+            internal readonly RingLineEntry[] Rows = new RingLineEntry[RingCapacity];
+            internal readonly char[] Chunk = new char[8192];
+        }
+        [ThreadStatic] static Buffers available;
+        readonly Buffers buffers;
+        internal readonly ITextSource Source;
         readonly TextReader reader;
         readonly CancellationToken cancellation;
-        readonly RingLineEntry[] ring = new RingLineEntry[RingCapacity];
-        readonly char[] chunk = new char[8192];
-        readonly StringBuilder lineBuf = new StringBuilder(256);
-        int head, count, chunkPos, chunkLen, nextNumber = 1, curOffset, pos, lineLen;
-        bool eof, previousCR, nonWhitePastCap, backtickPastCap;
+        readonly RingLineEntry[] ring;
+        readonly char[] chunk;
+        int head, count, chunkStart, chunkPos, chunkLen, nextNumber = 1, curOffset;
+        bool eof, previousCR, pipe, nonWhitePastCap, backtickPastCap;
 
         internal StreamRingBuffer(ITextSource source, CancellationToken cancellation) {
+            Source = source;
             reader = source.CreateReader();
             this.cancellation = cancellation;
+            buffers = available ?? new Buffers();
+            available = null;
+            ring = buffers.Rows;
+            chunk = buffers.Chunk;
         }
 
-        void PushLine() {
+        void PushLine(int end) {
             int tail = (head + count) % RingCapacity;
             ring[tail] = new RingLineEntry {
                 Number = nextNumber++,
                 Offset = curOffset,
-                Length = lineLen,
-                Text = lineLen == 0 ? string.Empty : lineBuf.ToString(),
+                Length = end - curOffset,
+                Pipe = pipe,
                 NonWhitePastCap = nonWhitePastCap,
                 BacktickPastCap = backtickPastCap
             };
             count++;
-            lineLen = 0;
-            lineBuf.Clear();
+            pipe = false;
             nonWhitePastCap = false;
             backtickPastCap = false;
         }
@@ -1209,47 +1260,69 @@ internal static partial class MarkdownLivePreview {
             while (count <= lookahead && !eof) {
                 if (chunkPos >= chunkLen) {
                     cancellation.ThrowIfCancellationRequested();
+                    chunkStart += chunkLen;
                     chunkLen = reader.Read(chunk, 0, chunk.Length);
                     chunkPos = 0;
                     if (chunkLen == 0) {
-                        PushLine();
+                        PushLine(chunkStart);
                         eof = true;
                         break;
                     }
                 }
-                while (chunkPos < chunkLen) {
-                    char c = chunk[chunkPos++];
-                    int charPos = pos++;
-                    if (previousCR) {
-                        previousCR = false;
-                        if (c == '\n') { curOffset = charPos + 1; continue; }
-                    }
-                    if (c == '\r' || c == '\n' || c == '\u2028' || c == '\u2029') {
-                        PushLine();
-                        curOffset = charPos + 1;
-                        previousCR = c == '\r';
-                        break;
-                    }
-                    lineLen++;
-                    if (lineBuf.Length < MaxLineChars) lineBuf.Append(c);
-                    else {
+                if (previousCR) {
+                    previousCR = false;
+                    if (chunk[chunkPos] == '\n') { chunkPos++; curOffset++; continue; }
+                }
+                int p = chunkPos;
+                while (p < chunkLen) {
+                    char c = chunk[p];
+                    if (c == '\r' || c == '\n' || c == '\u2028' || c == '\u2029') break;
+                    if (c == '|') pipe = true;
+                    p++;
+                }
+                int cap = MaxLineChars - (chunkStart - curOffset);
+                if (p > cap) {
+                    for (int i = Math.Max(chunkPos, cap); i < p; i++) {
+                        char c = chunk[i];
                         if (c != ' ' && c != '\t') nonWhitePastCap = true;
                         if (c == '`') backtickPastCap = true;
                     }
                 }
+                chunkPos = p;
+                if (p == chunkLen) continue;
+                PushLine(chunkStart + p);
+                previousCR = chunk[p] == '\r';
+                curOffset = chunkStart + ++chunkPos;
             }
             return lookahead < count;
         }
 
         internal RingLineEntry At(int lookahead) { return ring[(head + lookahead) % RingCapacity]; }
-        internal int Offset0() { return ring[head].Offset; }
+        internal char Character(int offset) {
+            int i = offset - chunkStart;
+            return i >= 0 && i < chunkLen ? chunk[i] : Source.GetCharAt(offset);
+        }
+        internal string ReadText(int lookahead, int limit) {
+            int i = (head + lookahead) % RingCapacity;
+            int n = Math.Min(ring[i].Length, limit);
+            if (n == 0) return string.Empty;
+            if (ring[i].Text != null && ring[i].Text.Length == n) return ring[i].Text;
+            int at = ring[i].Offset - chunkStart;
+            string text = at >= 0 && at <= chunkLen - n ? new string(chunk, at, n) : Source.GetText(ring[i].Offset, n);
+            ring[i].Text = text;
+            return text;
+        }
         internal void Pop() {
             if (count <= 0) return;
             ring[head].Text = null;
             head = (head + 1) % RingCapacity;
             count--;
         }
-        public void Dispose() { reader.Dispose(); }
+        public void Dispose() {
+            reader.Dispose();
+            while (count > 0) Pop();
+            available = buffers;
+        }
     }
 
     struct StreamBlockSource : IBlockLineSource {
@@ -1260,25 +1333,21 @@ internal static partial class MarkdownLivePreview {
         public int LineLength(int lookahead) { return ring.Ensure(lookahead) ? ring.At(lookahead).Length : 0; }
         public int CharScanLimit(int lookahead) {
             if (!ring.Ensure(lookahead)) return 0;
-            RingLineEntry e = ring.At(lookahead);
-            return e.Length <= e.Text.Length ? e.Length : e.Text.Length + 1;
+            return Math.Min(ring.At(lookahead).Length, HtmlTableModel.SourceLimit + 1);
         }
         public char CharAt(int lookahead, int column) {
             if (!ring.Ensure(lookahead) || column < 0) return '\0';
             RingLineEntry e = ring.At(lookahead);
-            if (column < e.Text.Length) return e.Text[column];
+            if (column < e.Length && column < HtmlTableModel.SourceLimit) return ring.Character(e.Offset + column);
             if (e.BacktickPastCap) return '`';
             return e.NonWhitePastCap ? 'x' : ' ';
         }
         public string ShortText(int lookahead) {
-            if (!ring.Ensure(lookahead)) return string.Empty;
-            string s = ring.At(lookahead).Text;
-            return s.Length <= ParseLimit ? s : s.Substring(0, ParseLimit);
+            return ring.Ensure(lookahead) ? ring.ReadText(lookahead, ParseLimit) : string.Empty;
         }
         public string Text(int lookahead, int maxChars) {
             if (!ring.Ensure(lookahead)) return null;
-            RingLineEntry e = ring.At(lookahead);
-            return e.Length <= maxChars ? e.Text : null;
+            return ring.At(lookahead).Length <= maxChars ? ring.ReadText(lookahead, HtmlTableModel.SourceLimit) : null;
         }
         public DocumentLine DocumentLineAt(int lookahead) { return null; }
         public TextDocument DocumentAt() { return null; }
@@ -1377,14 +1446,8 @@ internal static partial class MarkdownLivePreview {
         int tagStart;
         if (InlineHtml.BlockTagLine(text, out tagStart) != null) return true;
         InlineHtml.Tag open, detailsOpen;
-        if (InlineHtml.SingleLineBlock(text, out open)) {
-            string name = open.Name;
-            if (name.Length == 2 && name[0] == 'h' && name[1] >= '1' && name[1] <= '6') return true;
-            if (name == "pre" || name == "dt" || name == "dd" || name == "summary" || name == "figcaption" || name == "blockquote") return true;
-            if (name == "li") return htmlListKind != 0;
-            return (name == "p" || name == "div" || name == "center") && HtmlAlignTag(open, text) != 0;
-        }
-        if (InlineHtml.DetailsSummaryLine(text, out detailsOpen, out open)) return true;
+        int align;
+        if (TryFrameTags(text, out open, out detailsOpen)) return IsBlockFrame(open, text, htmlListKind, out align);
         InlineHtml.Tag lead = InlineHtml.LeadingBlockTag(text, out tagStart);
         return lead != null && !lead.Closing && lead.Name == "li" && htmlListKind != 0;
     }
@@ -1610,7 +1673,18 @@ internal static partial class MarkdownLivePreview {
         internal int LineNumber;
         internal int Offset;
         internal int Length;
-        internal string Text;
+        internal ITextSource Source;
+        internal int AtxLevel;
+        internal bool HeadingCandidate, UnderlineCandidate;
+        string text;
+        internal string Text {
+            get {
+                if (text == null && Source != null)
+                    text = Length == 0 ? String.Empty : Source.GetText(Offset, Math.Min(Length, ParseLimit));
+                return text;
+            }
+            set { text = value; Source = null; }
+        }
         internal LineBlockInfo Block;
     }
 
@@ -1837,24 +1911,42 @@ internal static partial class MarkdownLivePreview {
     }
 
     internal static void WalkHeadings(ITextSource snapshot, CancellationToken cancellation, Action<int, int, string> visit, Action<StreamBlockLine> observe = null) {
-        string pending = null;
-        int pendingOffset = 0;
+        WalkHeadingRows(snapshot, cancellation, false, true, delegate(HeadingEntry entry) {
+            visit(entry.Offset, entry.Level, entry.RawTitle);
+        }, observe);
+    }
+
+    internal static int WalkHeadingRows(ITextSource snapshot, CancellationToken cancellation, bool sectionsOnly, bool titles,
+        Action<HeadingEntry> visit, Action<StreamBlockLine> observe) {
+        var pending = new StreamBlockLine();
+        int last = 0;
         WalkBlocks(snapshot, cancellation, delegate(StreamBlockLine entry) {
+            last = entry.LineNumber;
             if (observe != null) observe(entry);
-            LineBlockInfo block = entry.Block;
-            if (!HeadingBlock(block)) { pending = null; return; }
-            string text = entry.Text;
-            HeadingRange heading; InlineHtml.Tag html;
-            if (TryHeadingLine(text, out heading, out html)) {
-                visit(entry.Offset, heading.Level, heading.Body(text));
-                pending = null;
+            if (!entry.HeadingCandidate && !entry.UnderlineCandidate && !entry.Block.After.Setext ||
+                !HeadingBlock(entry.Block)) { pending.LineNumber = 0; return; }
+            HeadingRange heading;
+            if (sectionsOnly && !titles && entry.AtxLevel > 0 && entry.Block.Before.List == null && entry.Block.After.List == null) {
+                visit(new HeadingEntry { LineNumber = entry.LineNumber, Offset = entry.Offset, Level = entry.AtxLevel,
+                    BodyStartLine = entry.LineNumber + 1 });
+                pending.LineNumber = 0;
                 return;
             }
-            if (pending != null && TrySetextHeading(pending, text, block, out heading))
-                visit(pendingOffset, heading.Level, heading.Body(pending));
-            pending = block.After.Setext ? text : null;
-            pendingOffset = entry.Offset;
+            if (entry.HeadingCandidate && TryHeadingLine(entry.Text, out heading)) {
+                if (!sectionsOnly || IsTopLevelSectionHeading(entry.Text, entry.Block))
+                    visit(new HeadingEntry { LineNumber = entry.LineNumber, Offset = entry.Offset, Level = heading.Level,
+                        BodyStartLine = entry.LineNumber + 1, RawTitle = titles ? heading.Body(entry.Text) : null });
+                pending.LineNumber = 0;
+                return;
+            }
+            if (pending.LineNumber != 0 && entry.UnderlineCandidate && TrySetextHeading(pending.Text, entry.Text, entry.Block, out heading) &&
+                (!sectionsOnly || IsTopLevelSectionHeading(pending.Text, pending.Block, true, entry.Block)))
+                visit(new HeadingEntry { LineNumber = pending.LineNumber, Offset = pending.Offset, Level = heading.Level,
+                    IsSetext = true, BodyStartLine = pending.LineNumber + 2, RawTitle = titles ? heading.Body(pending.Text) : null });
+            if (entry.Block.After.Setext) pending = entry;
+            else pending.LineNumber = 0;
         });
+        return last;
     }
 
     internal static string HeadingBodyAt(TextDocument document, DocumentLine line, int maxScanLines, out bool stateKnown) {
@@ -1884,28 +1976,368 @@ internal static partial class MarkdownLivePreview {
         return IsDelimiter(text, alignments) ? alignments.ToArray() : new TableAlignment[0];
     }
 
+    struct StreamSlice {
+        readonly StreamRingBuffer ring;
+        readonly int offset;
+        internal readonly int Length;
+        internal StreamSlice(StreamRingBuffer ring, RingLineEntry row) {
+            this.ring = ring;
+            offset = row.Offset;
+            Length = row.Length;
+        }
+        internal char this[int p] { get { return ring.Character(offset + p); } }
+        internal static bool Space(char c) { return c == ' ' || c == '\t'; }
+        internal int Skip(int p) {
+            while (p < Length && Space(this[p])) p++;
+            return p;
+        }
+        internal int Indent(int p, out int columns) {
+            columns = 0;
+            while (p < Length) {
+                char c = this[p];
+                if (c == ' ') columns++;
+                else if (c == '\t') columns += 4;
+                else break;
+                p++;
+            }
+            return p;
+        }
+        internal int Atx(int p) {
+            int first = p;
+            while (p < Length && p - first < 7 && this[p] == '#') p++;
+            return p - first <= 6 && (p == Length || Space(this[p])) ? p - first : 0;
+        }
+        internal bool Rule(int p, char marker) {
+            int count = 0;
+            for (; p < Length; p++) {
+                char c = this[p];
+                if (c == marker) count++;
+                else if (!Space(c)) return false;
+            }
+            return count >= 3;
+        }
+        internal bool Underline(int p, char marker) {
+            int first = p;
+            while (p < Length && this[p] == marker) p++;
+            return (marker == '=' || p - first >= 2) && Skip(p) == Length;
+        }
+        internal bool ReadMarker(int p, int columns, char marker, out ListPrefix prefix) {
+            prefix = new ListPrefix();
+            int first = p;
+            if (marker == '-' || marker == '+' || marker == '*') {
+                if (++p >= Length || !Space(this[p])) return false;
+            } else {
+                int number = 0;
+                while (p < Length && p - first < 9) {
+                    char c = this[p];
+                    if (c < '0' || c > '9') break;
+                    number = number * 10 + c - '0';
+                    p++;
+                }
+                if (p == first || p + 1 >= Length || (this[p] != '.' && this[p] != ')') || !Space(this[p + 1])) return false;
+                marker = this[p++];
+                prefix.Number = ListDisplayNumber(number);
+                prefix.Ordered = true;
+            }
+            prefix.Delimiter = marker;
+            prefix.Indent = columns;
+            int space;
+            int body = Indent(p, out space);
+            prefix.Content = columns + p - first + space;
+            prefix.Task = !prefix.Ordered && body + 2 < Length && this[body] == '[' && this[body + 2] == ']' &&
+                (this[body + 1] == ' ' || this[body + 1] == 'x' || this[body + 1] == 'X') &&
+                (body + 3 == Length || this[body + 3] != '(' && this[body + 3] != '[');
+            prefix.Body = prefix.Task ? Skip(body + 3) : body;
+            return true;
+        }
+        internal int PipeCells() {
+            int pipes = 0;
+            bool content = false, left = false;
+            for (int p = 0; p < Length; p++) {
+                char c = this[p];
+                if (c == '|') {
+                    if (pipes++ == 0) left = content;
+                    content = false;
+                } else if (!Space(c)) {
+                    content = true;
+                    if (c == '\\') p++;
+                }
+            }
+            return pipes == 0 ? -1 : pipes - 1 + (left ? 1 : 0) + (content ? 1 : 0);
+        }
+        internal int DelimiterCells() {
+            int p = Skip(0), cells = 0;
+            bool pipe = p < Length && this[p] == '|';
+            if (pipe) p++;
+            while ((p = Skip(p)) < Length) {
+                if (this[p] == ':') p++;
+                int first = p;
+                while (p < Length && this[p] == '-') p++;
+                if (first == p) return 0;
+                cells++;
+                if (p < Length && this[p] == ':') p++;
+                p = Skip(p);
+                if (p == Length) break;
+                if (this[p++] != '|') return 0;
+                pipe = true;
+            }
+            return pipe ? cells : 0;
+        }
+        internal bool Starts(int p, string token) {
+            if (Length - p < token.Length) return false;
+            for (int i = 0; i < token.Length; i++) if (this[p + i] != token[i]) return false;
+            return true;
+        }
+        bool Summary(int p) {
+            if (!Starts(p, "<summary>")) return false;
+            p += "<summary>".Length;
+            while (p < Length && this[p] != '<') {
+                char c = this[p++];
+                if (c == '\\' || c == '`' || c == '$' || c == ']') return false;
+            }
+            return Starts(p, "</summary>") && Skip(p + "</summary>".Length) == Length;
+        }
+        internal bool SimpleHtml(int p, bool inPre, ref LineBlockInfo info) {
+            if (p > 3 || info.Before.Quote != 0 || info.Before.List != null || info.Before.HtmlOl != null) return false;
+            bool close = p + 1 < Length && this[p + 1] == '/';
+            int name = p + (close ? 2 : 1);
+            int end, kind;
+            if (Starts(name, "details>")) { end = name + "details>".Length; kind = HtmlDetails; }
+            else if (!close && Starts(name, "details open>")) { end = name + "details open>".Length; kind = HtmlDetails; }
+            else if (Starts(name, "pre>")) { end = name + "pre>".Length; kind = HtmlPre; }
+            else if (Starts(name, "div>")) { end = name + "div>".Length; kind = HtmlDiv; }
+            else if (Starts(name, "blockquote>")) { end = name + "blockquote>".Length; kind = HtmlQuoteTag; }
+            else return !inPre && Summary(p);
+            if (inPre && !(close && kind == HtmlPre)) return false;
+            end = Skip(end);
+            if (end != Length && (close || kind != HtmlDetails || !Summary(end))) return false;
+            if (end == Length) info.Kind = LineBlockKind.NonInline;
+            if (close) {
+                int depth = info.After.HtmlDepth;
+                while (depth > 0) {
+                    int found = info.After.HtmlKindAt(--depth);
+                    if (found != kind && !(kind == HtmlDiv && (found == HtmlDivCenter || found == HtmlDivRight))) continue;
+                    info.After.HtmlDepth = depth;
+                    info.After.HtmlKinds &= (1L << (4 * depth)) - 1;
+                    if (depth == 0) info.After.HtmlSince = 0;
+                    break;
+                }
+            } else if (info.After.HtmlDepth < HtmlMaxLevels) {
+                HtmlSetLevel(ref info.After.HtmlKinds, info.After.HtmlDepth, kind);
+                if (info.After.HtmlDepth++ == 0) info.After.HtmlSince = ring.At(0).Number;
+            }
+            return true;
+        }
+    }
+
+    static bool StreamFence(ref StreamSlice slice, int p, int columns, char marker, ref LineBlockInfo info) {
+        bool open = info.Before.Fence != '\0';
+        bool match = p <= 3 && columns == p && (marker == '~' || marker == '`');
+        int end = p;
+        if (match) while (end < slice.Length && slice[end] == marker) end++;
+        if (open) {
+            info.InFence = true;
+            info.Kind = LineBlockKind.Code;
+            info.FenceChar = info.Before.Fence;
+            info.FenceLength = info.Before.FenceLength;
+            if (match && marker == info.FenceChar && end - p >= info.FenceLength && slice.Skip(end) == slice.Length) {
+                info.IsFenceLine = info.IsFenceCloser = true;
+                info.Fence = FenceStatus.Closed;
+                info.After.List = info.Before.List;
+                info.After.ListGap = info.Before.ListGap;
+            } else {
+                info.Fence = FenceStatus.Unknown;
+                info.After = info.Before;
+            }
+            return true;
+        }
+        if (end - p < 3) return false;
+        int first = slice.Skip(end);
+        if (slice.Length <= 64 && first < slice.Length && (slice[first] == 'm' || slice[first] == 'M' ||
+            Char.IsWhiteSpace(slice[first]) || slice[first] > 127)) return false;
+        if (marker == '`') for (int i = first; i < slice.Length; i++) if (slice[i] == '`') return false;
+        info.InFence = info.IsFenceLine = info.IsFenceOpener = true;
+        info.Kind = LineBlockKind.Code;
+        info.Fence = FenceStatus.Unknown;
+        info.FenceChar = info.After.Fence = marker;
+        info.FenceLength = info.After.FenceLength = end - p;
+        if (info.Before.Quote == 0) info.After.List = TableOwnerList(info.Before.List, columns);
+        info.After.ListGap = info.After.List != null && info.Before.ListGap;
+        return true;
+    }
+
+    static bool StreamQuote(ref StreamSlice slice, int p, ref StreamBlockLine row) {
+        if (row.Block.Before.List != null) return false;
+        int depth = 0;
+        while (depth < MaxQuoteMarkers && p < slice.Length && slice[p] == '>') {
+            depth++; p++;
+            if (p < slice.Length && StreamSlice.Space(slice[p])) p++;
+        }
+        int body = slice.Skip(p);
+        bool paragraph = body < slice.Length;
+        if (paragraph) {
+            char c = slice[body];
+            if (c == '[' || c == '-' || c == '_' || c == '*' || c == '+' || c == '~' || c == '`' ||
+                c >= '0' && c <= '9') return false;
+            if (c == '#' && slice.Atx(body) != 0) {
+                paragraph = false;
+                row.HeadingCandidate = body - p <= 3;
+            }
+        }
+        row.Block.After.Quote = depth;
+        row.Block.After.QuoteParagraph = paragraph;
+        if (row.Block.Before.Alert != AlertKind.None && depth >= row.Block.Before.AlertLevel) {
+            row.Block.After.Alert = row.Block.Before.Alert;
+            row.Block.After.AlertLevel = row.Block.Before.AlertLevel;
+        }
+        return true;
+    }
+
+    static ListState StreamList(ListState previous, ref ListPrefix prefix) {
+        while (previous != null && previous.QuoteDepth == 0 && (previous.Indent > prefix.Indent ||
+            previous.Indent == prefix.Indent && !SameListKind(previous.Ordered, previous.Task, previous.Delimiter, prefix.Ordered, prefix.Task, prefix.Delimiter) ||
+            previous.Indent < prefix.Indent && prefix.Indent < previous.Content)) previous = previous.Parent;
+        bool same = previous != null && previous.QuoteDepth == 0 && previous.Indent == prefix.Indent;
+        return new ListState { Indent = prefix.Indent, Content = prefix.Content,
+            Depth = same ? previous.Depth : previous == null || previous.QuoteDepth != 0 ? 0 : previous.Depth + 1,
+            Ordered = prefix.Ordered, Task = prefix.Task, Delimiter = prefix.Delimiter,
+            Number = prefix.Ordered ? same ? previous.Number + 1 : prefix.Number : 0,
+            Parent = same ? previous.Parent : previous };
+    }
+
+    static bool StreamTable(StreamRingBuffer ring, ref StreamSlice slice, bool atx, bool list, int columns, ref LineBlockInfo info) {
+        if (info.Before.Table) {
+            if (!(info.Before.TableHeader && slice.DelimiterCells() > 0) && (atx || list || slice.PipeCells() < 0)) return false;
+            info.After.List = info.Before.List;
+            info.After.TableColumns = info.Before.TableColumns;
+        } else {
+            if (atx || !ring.Ensure(1)) return false;
+            RingLineEntry next = ring.At(1);
+            if (next.Length > ParseLimit || !next.Pipe) return false;
+            int cells = new StreamSlice(ring, next).DelimiterCells();
+            if (cells == 0 || cells != slice.PipeCells()) return false;
+            info.After.TableHeader = true;
+            info.After.TableColumns = columns;
+            info.After.List = TableOwnerList(info.Before.List, columns, !info.Before.ListGap && info.Before.Quote == 0);
+        }
+        info.After.Table = info.InTable = true;
+        info.Table = TableExtentStatus.Unknown;
+        return true;
+    }
+
+    static bool TryStreamStep(StreamRingBuffer ring, ref RingLineEntry entry, int frontMatter, ref StreamBlockLine row) {
+        if (entry.Number <= frontMatter) {
+            row.Block.InFrontMatter = true;
+            row.Block.Kind = LineBlockKind.Code;
+            return true;
+        }
+        if (row.Block.Before.HtmlPendingLi.Kind != 0) return false;
+        if (row.Block.Before.HtmlDepth != 0) {
+            row.Block.After.HtmlDepth = row.Block.Before.HtmlDepth;
+            row.Block.After.HtmlKinds = row.Block.Before.HtmlKinds;
+            row.Block.After.HtmlSince = row.Block.Before.HtmlSince;
+            row.Block.After.HtmlOl = row.Block.Before.HtmlOl;
+        }
+        if (row.Block.Before.Math > 0) {
+            row.Block.After.Math = row.Block.Before.Math - 1;
+            row.Block.After.List = row.Block.Before.List;
+            row.Block.After.ListGap = row.Block.Before.ListGap;
+            row.Block.InMath = true;
+            row.Block.Kind = LineBlockKind.NonInline;
+            return true;
+        }
+        if (row.Block.Before.HtmlTable > 0) {
+            row.Block.After.HtmlTable = row.Block.Before.HtmlTable - 1;
+            row.Block.After.List = row.Block.Before.List;
+            row.Block.InHtmlTable = true;
+            row.Block.Kind = LineBlockKind.NonInline;
+            return true;
+        }
+        if (entry.Length > ParseLimit) return false;
+        var slice = new StreamSlice(ring, entry);
+        int columns;
+        int p = slice.Indent(0, out columns);
+        char marker = p == entry.Length ? '\0' : slice[p];
+        bool pre = row.Block.Before.HtmlDepth > 0 && HtmlHas(row.Block.Before, HtmlPre);
+        if (row.Block.Before.Fence != '\0' || !pre && (marker == '~' || marker == '`'))
+            return StreamFence(ref slice, p, columns, marker, ref row.Block);
+        if (row.Block.After.HtmlDepth > 0 && entry.Number - row.Block.After.HtmlSince > HtmlLineLimit)
+            row.Block.After = new BlockState();
+        if (marker == '<') return slice.SimpleHtml(p, pre, ref row.Block);
+        if (pre) {
+            row.Block.Kind = LineBlockKind.Code;
+            row.Block.InHtmlPre = true;
+            return true;
+        }
+        if (marker == '[' || marker == '$') return false;
+        if (marker == '>') return StreamQuote(ref slice, p, ref row);
+        ListState previous = row.Block.Before.List;
+        if (previous != null && row.Block.Before.Quote > 0) return false;
+        if (p == entry.Length) {
+            row.Block.After.List = previous;
+            row.Block.After.ListGap = previous != null;
+            return true;
+        }
+        int level = marker == '#' ? slice.Atx(p) : 0;
+        bool atx = level != 0;
+        bool rule = columns <= 3 && (marker == '-' || marker == '_' || marker == '*') && slice.Rule(p, marker);
+        bool underline = p <= 3 && (marker == '-' || marker == '=') && slice.Underline(p, marker);
+        ListPrefix prefix = new ListPrefix();
+        bool list = !rule && (marker == '-' || marker == '*' || marker == '+' || marker >= '0' && marker <= '9') &&
+            slice.ReadMarker(p, columns, marker, out prefix);
+        if (entry.Pipe && StreamTable(ring, ref slice, p <= 3 && atx, list, columns, ref row.Block)) return true;
+        if (list) {
+            if (prefix.Body < entry.Length && slice[prefix.Body] == '>') return false;
+            row.HeadingCandidate = prefix.Body < entry.Length && slice[prefix.Body] == '#';
+            row.Block.After.List = StreamList(previous, ref prefix);
+            return true;
+        }
+        bool paired = row.Block.Before.Setext && underline;
+        if (previous != null && (!rule || paired)) {
+            while (previous != null && (previous.QuoteDepth != 0 || previous.Content > columns)) previous = previous.Parent;
+            row.Block.After.List = previous;
+        }
+        if (row.Block.Before.Quote > 0 && row.Block.Before.QuoteParagraph && !rule && !atx && !underline) {
+            row.Block.After.Quote = row.Block.Before.Quote;
+            row.Block.After.QuoteParagraph = true;
+            row.Block.After.Alert = row.Block.Before.Alert;
+            row.Block.After.AlertLevel = row.Block.Before.AlertLevel;
+            return true;
+        }
+        row.HeadingCandidate = atx && p <= 3;
+        if (row.HeadingCandidate) row.AtxLevel = level;
+        row.UnderlineCandidate = paired;
+        row.Block.IsThematicBreak = rule && !paired;
+        row.Block.After.Setext = !rule && !atx && !paired;
+        return true;
+    }
+
     internal static void WalkBlocks(ITextSource source, CancellationToken cancellation, Action<StreamBlockLine> visitor) {
         if (source == null || visitor == null) return;
         int frontMatter = FrontMatterEnd(source);
-        using (var ring = new StreamRingBuffer(source, cancellation)) {
+        using (var ring = new StreamRingBuffer(source.CreateSnapshot(), cancellation)) {
             var blockSource = new StreamBlockSource(ring);
-            BlockState state = new BlockState();
+            var row = new StreamBlockLine();
             while (ring.Ensure(0)) {
                 cancellation.ThrowIfCancellationRequested();
-                BlockState before = state;
-                bool sawHtmlTable;
-                string lineText;
-                state = StepBlockCore(blockSource, before, frontMatter, false, out sawHtmlTable, out lineText);
-                LineBlockInfo info = BuildLineBlockInfo(blockSource, ref lineText, frontMatter, before, state);
-                RingLineEntry headEntry = ring.At(0);
-                string emittedText = lineText != null ? lineText : blockSource.ShortText(0);
-                visitor(new StreamBlockLine {
-                    LineNumber = headEntry.Number,
-                    Offset = headEntry.Offset,
-                    Length = headEntry.Length,
-                    Text = emittedText,
-                    Block = info
-                });
+                RingLineEntry entry = ring.At(0);
+                row.Block = new LineBlockInfo { Before = row.Block.After, StateKnown = true };
+                row.LineNumber = entry.Number;
+                row.Offset = entry.Offset;
+                row.Length = entry.Length;
+                row.AtxLevel = 0;
+                row.HeadingCandidate = row.UnderlineCandidate = false;
+                row.Text = entry.Text != null && entry.Text.Length <= ParseLimit ? entry.Text : null;
+                row.Source = ring.Source;
+                if (!TryStreamStep(ring, ref entry, frontMatter, ref row)) {
+                    bool sawHtmlTable;
+                    string text;
+                    BlockState after = StepBlockCore(blockSource, row.Block.Before, frontMatter, false, out sawHtmlTable, out text);
+                    row.Block = BuildLineBlockInfo(blockSource, ref text, frontMatter, row.Block.Before, after);
+                    row.HeadingCandidate = row.UnderlineCandidate = true;
+                    if (text != null) row.Text = text;
+                }
+                visitor(row);
                 ring.Pop();
             }
         }
@@ -3511,6 +3943,7 @@ internal static partial class MarkdownLivePreview {
         bool trackStyles = info != null || inlineTokens != null;
         InlineDelimiters delimiters = null;
         InlineLabelSearch labels = new InlineLabelSearch();
+        var mathScan = new MathRender.InlineMathScan();
         int linkStart = -1, linkResume = -1, linkSkip = -1, lastCodeEnd = -1;
         HashSet<int> matchedHtmlCloses = null;
         for (int i = start; i < text.Length && (info == null || info.Styles.Count < MaxSpans) && budget > 0; ) {
@@ -3580,7 +4013,7 @@ internal static partial class MarkdownLivePreview {
             }
             if (c == '$') {
                 if (i + 1 < text.Length && text[i + 1] == '$') { i += 2; continue; }
-                int mathClose = MathRender.InlineEnd(text, i, ref budget);
+                int mathClose = MathRender.InlineEnd(text, i, ref budget, ref mathScan);
                 if (mathClose > i + 1 && table && nextPipe[i + 1] < mathClose) mathClose = -1;
                 if (mathClose > i + 1 && !(linkResume >= 0 && mathClose >= linkResume)) {
                     if (inlineTokens != null) inlineTokens.Add(new InlineToken(InlineTokenKind.Math, i, mathClose + 1, i + 1, mathClose));
@@ -3670,7 +4103,7 @@ internal static partial class MarkdownLivePreview {
                         info.Hide(note, 1);
                         info.AddStyle(i + 2, note - i - 2, Style.Link | Style.Superscript | Style.HtmlSup, null);
                         if (info.Links == null) info.Links = new List<LinkPart>();
-                        info.Links.Add(new LinkPart { Start = i, Length = note + 1 - i, Url = "#^" + text.Substring(i + 2, note - i - 2) });
+                        info.Links.Add(new LinkPart { Start = i, Length = note + 1 - i, Url = "#^" + text.Substring(i + 2, note - i - 2), IsFootnote = true });
                     }
                     i = note + 1;
                     continue;

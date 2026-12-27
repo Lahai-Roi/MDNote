@@ -106,6 +106,22 @@ namespace MDNote
             return strings;
         }
 
+        internal static IList<DiffRow> PreviewRows(ITextSource source, bool isLeft, CancellationToken token, out bool truncated)
+        {
+            token.ThrowIfCancellationRequested();
+            source = source.CreateSnapshot();
+            Workspace work = Workspace.Rent();
+            try {
+                bool same;
+                Lines lines = Lines.Read(source, null, true, token, out same, Workspace.Bounds(ref work.BoundsA, source.TextLength));
+                lines.Freeze(token);
+                truncated = lines.Count != lines.Total;
+                return new Rows(lines, isLeft);
+            } finally {
+                work.Return();
+            }
+        }
+
         private struct MatchRun
         {
             internal int First, End, Delta;
@@ -374,6 +390,14 @@ namespace MDNote
                     return share;
                 return Raw.Substring(start, length);
             }
+
+            internal int Length(int line)
+            {
+                if (Strings != null) return Strings[line].Length;
+                int start, length;
+                Range(line, out start, out length);
+                return length;
+            }
         }
 
         private sealed class Window
@@ -381,6 +405,7 @@ namespace MDNote
             internal readonly Lines Lines;
             private readonly int[] index;
             private readonly string text;
+            private readonly ICSharpCode.AvalonEdit.Utils.Rope<char> rope;
             private char[] buffer, previous;
             private int start = -BufferSize, prior = -BufferSize;
 
@@ -389,6 +414,8 @@ namespace MDNote
                 Lines = lines;
                 index = lines.Bounds;
                 text = lines.Raw;
+                if (lines.Source != null && lines.Source.GetType() == typeof(RopeTextSource))
+                    rope = ((RopeTextSource)lines.Source).GetRope();
             }
 
             internal string Range(int line, out int offset, out int length)
@@ -412,7 +439,8 @@ namespace MDNote
                     if (page != prior) {
                         if (previous == null) previous = new char[BufferSize];
                         int length = Math.Min(BufferSize, Lines.Source.TextLength - page);
-                        using (var reader = Lines.Source.CreateReader(page, length)) {
+                        if (rope != null) rope.CopyTo(page, previous, 0, length);
+                        else using (var reader = Lines.Source.CreateReader(page, length)) {
                             if (reader.ReadBlock(previous, 0, length) != length) throw new System.IO.EndOfStreamException();
                         }
                     }
@@ -522,8 +550,9 @@ namespace MDNote
             CancellationToken token, HashSet<int> expandedFoldIds = null)
         {
             token.ThrowIfCancellationRequested();
+            bool shared = ReferenceEquals(left, right);
             left = left.CreateSnapshot();
-            right = right.CreateSnapshot();
+            right = shared ? left : right.CreateSnapshot();
             Workspace work = Workspace.Rent();
             try {
                 bool same;
@@ -608,7 +637,7 @@ namespace MDNote
                 int suffix = Snake(endX - 1, endY - 1, Math.Min(endX - x, endY - y), -1);
                 endX -= suffix;
                 endY -= suffix;
-                if (x < endX && y < endY) {
+                if (x < endX && y < endY && (x + 1 < endX || y + 1 < endY)) {
                     int size = endX - x + endY - y;
                     // Stop the unindexed probe when its diagonal work would exceed a linear scan.
                     int limit = Math.Min(distance, probe ? (int)Math.Sqrt(size) : size);
@@ -777,6 +806,14 @@ namespace MDNote
                         if (i == n) return true;
                         if (!options.IgnoreWhitespace) return false;
                     }
+                } else if (!options.IgnoreCase && !options.IgnoreWhitespace) {
+                    for (int i = 0; i < n; i++) {
+                        if (i != 0 && i % BufferSize == 0) Token.ThrowIfCancellationRequested();
+                        char l = a == null ? left.At(p + i) : a[p + i];
+                        char r = b == null ? right.At(q + i) : b[q + i];
+                        if (l != r) return false;
+                    }
+                    return true;
                 }
                 return SameNormalized(x, y);
             }
@@ -887,7 +924,10 @@ namespace MDNote
             {
                 int before = matchedLines;
                 anchoring = true;
-                int[] table = new int[TableSize(endY - y)];
+                int size = TableSize(endY - y);
+                int[] table = work.Table;
+                if (table == null || table.Length != size) table = new int[size];
+                else Array.Clear(table, 0, size);
                 int[] occurrences = new int[table.Length];
                 for (int i = y; i < endY; i++) {
                     int slot = Locate(table, right, mapY[i], true);
@@ -933,7 +973,11 @@ namespace MDNote
             {
                 if (matched >= Math.Min(endX - x, endY - y)) return false;
                 Array.Clear(rightCounts, 0, rightCounts.Length);
-                for (int j = y; j < endY; j++) rightCounts[Locate(table, right, mapY[j], false)]++;
+                bool repeated = false;
+                for (int j = y; j < endY; j++) {
+                    if (++rightCounts[Locate(table, right, mapY[j], false)] > matched) repeated = true;
+                }
+                if (!repeated) return false;
 
                 int[] leftCounts = new int[table.Length];
                 bool candidate = false;
@@ -1164,6 +1208,11 @@ namespace MDNote
             return all == null ? new string[0] : all.SliceLines(left, startLine, count);
         }
 
+        internal static string LongestText(IList<DiffRow> rows, int limit)
+        {
+            return ((Rows)rows).LongestText(Math.Min(rows.Count, limit));
+        }
+
         internal static void RebuildDisplayRows(DiffResult result, DiffOptions options, HashSet<int> expandedFoldIds)
         {
             BuildViews(result, options, expandedFoldIds, CancellationToken.None);
@@ -1219,6 +1268,13 @@ namespace MDNote
             private volatile DiffRow recent;
             private volatile int nearby;
 
+            internal Rows(Lines lines, bool isLeft)
+            {
+                if (isLeft) left = lines;
+                else right = lines;
+                count = lines.Count;
+            }
+
             internal Rows(Lines left, Lines right, DiffResult result, DiffOptions options)
             {
                 this.left = left;
@@ -1247,36 +1303,30 @@ namespace MDNote
                 return paired == null ? layout[i].Side : layout[i].Unified;
             }
 
-            private DiffRow Change(DiffHunk h, int j)
+            private struct Address
             {
-                if (paired != null) {
-                    bool isLeft = j < h.LeftLineCount;
-                    int offset = isLeft ? j : j - h.LeftLineCount;
-                    int sideOffset = isLeft
-                        ? (h.LeftToSideRow != null ? h.LeftToSideRow[offset] : offset)
-                        : (h.RightToSideRow != null ? h.RightToSideRow[offset] : offset);
-                    int start = layout == null ? h.AllRowIndex : layout[h.Index].Side;
-                    return UnifiedRow(paired[start + sideOffset], isLeft, j == 0);
-                }
-                int li = h.RowLeft != null ? h.RowLeft[j] : (j < h.LeftLineCount ? j : -1);
-                int ri = h.RowRight != null ? h.RowRight[j] : (j < h.RightLineCount ? j : -1);
-                var row = new DiffRow { HunkIndex = h.Index, IsHunkFirstRow = j == 0 };
-                if (li >= 0) {
-                    row.LeftLineNumber = h.LeftStartLine + li;
-                    row.LeftText = left.Text(row.LeftLineNumber - 1);
-                }
-                if (ri >= 0) {
-                    row.RightLineNumber = h.RightStartLine + ri;
-                    row.RightText = right.Text(row.RightLineNumber - 1);
-                }
-                if (li < 0) row.Kind = DiffRowKind.Added;
-                else if (ri < 0) row.Kind = DiffRowKind.Deleted;
-                else row.Kind = DiffRowKind.Modified;
-                return row;
+                internal int Left, Right, Offset, Folded;
+                internal DiffHunk Hunk;
             }
 
-            private DiffRow At(int index)
+            private Address Change(DiffHunk h, int j)
             {
+                int li, ri;
+                if (paired != null) {
+                    li = j < h.LeftLineCount ? j : -1;
+                    ri = j - h.LeftLineCount;
+                } else {
+                    li = h.RowLeft != null ? h.RowLeft[j] : (j < h.LeftLineCount ? j : -1);
+                    ri = h.RowRight != null ? h.RowRight[j] : (j < h.RightLineCount ? j : -1);
+                }
+                return new Address { Hunk = h, Offset = j,
+                    Left = li < 0 ? -1 : h.LeftStartLine - 1 + li,
+                    Right = ri < 0 ? -1 : h.RightStartLine - 1 + ri };
+            }
+
+            private Address Locate(int index)
+            {
+                if (hunks == null) return new Address { Left = left == null ? -1 : index, Right = right == null ? -1 : index };
                 int lo = nearby, hi = hunks.Count;
                 if (lo > 0 && Start(lo - 1) > index) {
                     hi = lo - 1;
@@ -1306,15 +1356,52 @@ namespace MDNote
                 if (layout != null && layout[lo].Folded != 0) {
                     int keep = begin == 0 ? 0 : context;
                     int folded = layout[lo].Folded;
-                    if (offset == keep) return new DiffRow { Kind = DiffRowKind.FoldedContext,
-                        FoldId = begin, FoldedCount = folded };
+                    if (offset == keep) return new Address { Offset = begin, Folded = folded };
                     if (offset > keep) offset += folded - 1;
                 }
-                x += offset;
-                y += offset;
-                string text = left.Text(x);
-                return new DiffRow { Kind = DiffRowKind.Equal, LeftLineNumber = x + 1, RightLineNumber = y + 1,
-                    LeftText = text, RightText = identical ? text : right.Text(y, text) };
+                return new Address { Left = x + offset, Right = y + offset };
+            }
+
+            private DiffRow At(int index)
+            {
+                Address at = Locate(index);
+                if (at.Folded != 0) return new DiffRow { Kind = DiffRowKind.FoldedContext, FoldId = at.Offset, FoldedCount = at.Folded };
+                DiffHunk h = at.Hunk;
+                if (h != null && paired != null) {
+                    bool isLeft = at.Left >= 0;
+                    int offset = isLeft ? at.Offset : at.Offset - h.LeftLineCount;
+                    int[] map = isLeft ? h.LeftToSideRow : h.RightToSideRow;
+                    int start = layout == null ? h.AllRowIndex : layout[h.Index].Side;
+                    return UnifiedRow(paired[start + (map == null ? offset : map[offset])], isLeft, at.Offset == 0);
+                }
+                var row = new DiffRow { Kind = DiffRowKind.Equal, LeftLineNumber = at.Left + 1, RightLineNumber = at.Right + 1 };
+                if (at.Left >= 0) row.LeftText = left.Text(at.Left);
+                if (at.Right >= 0) row.RightText = h == null && identical ? row.LeftText : right.Text(at.Right, h == null ? row.LeftText : null);
+                if (h != null) {
+                    row.HunkIndex = h.Index;
+                    row.IsHunkFirstRow = at.Offset == 0;
+                    row.Kind = at.Left < 0 ? DiffRowKind.Added : at.Right < 0 ? DiffRowKind.Deleted : DiffRowKind.Modified;
+                }
+                return row;
+            }
+
+            internal string LongestText(int limit)
+            {
+                int longest = 0, line = 0;
+                Lines source = null;
+                for (int i = 0; i < limit; i++) {
+                    Address at = Locate(i);
+                    if (at.Folded != 0) continue;
+                    if (at.Left >= 0) {
+                        int length = left.Length(at.Left);
+                        if (length > longest) { longest = length; line = at.Left; source = left; }
+                    }
+                    if (at.Right >= 0 && (at.Hunk != null || !identical)) {
+                        int length = right.Length(at.Right);
+                        if (length > longest) { longest = length; line = at.Right; source = right; }
+                    }
+                }
+                return source == null ? "" : source.Text(line);
             }
 
             internal string[] SliceLines(bool fromLeft, int startLine, int sliceCount)
@@ -1513,16 +1600,16 @@ namespace MDNote
                 prevY = y + count;
             }
 
-            private static DiffSpan[] Copy(DiffSpan[] spans, int count)
+            private static DiffSpan[] Copy(DiffSpan[] spans, int count, DiffSpan[] target)
             {
                 if (count == 0) return EmptySpans;
-                if (count == 1) return new[] { spans[0] };
-                var result = new DiffSpan[count];
-                Array.Copy(spans, result, count);
-                return result;
+                if (target == null || target.Length != count) target = new DiffSpan[count];
+                if (count == 1) target[0] = spans[0];
+                else Array.Copy(spans, target, count);
+                return target;
             }
 
-            internal void Run(string l, string r, DiffOptions options, out DiffSpan[] leftSpans, out DiffSpan[] rightSpans)
+            internal void Run(string l, string r, DiffOptions options, ref DiffSpan[] leftSpans, ref DiffSpan[] rightSpans)
             {
                 prevX = prevY = countX = countY = 0;
                 ignoreCase = options.IgnoreCase;
@@ -1537,8 +1624,8 @@ namespace MDNote
                         leftSpans = EmptySpans;
                         rightSpans = EmptySpans;
                     } else {
-                        leftSpans = Copy(ls, countX);
-                        rightSpans = Copy(rs, countY);
+                        leftSpans = Copy(ls, countX, leftSpans);
+                        rightSpans = Copy(rs, countY, rightSpans);
                     }
                 } finally {
                     left = right = null;
@@ -1603,14 +1690,30 @@ namespace MDNote
         internal static void ComputeIntraLine(string left, string right, DiffOptions options, out DiffSpan[] leftSpans, out DiffSpan[] rightSpans)
         {
             leftSpans = rightSpans = EmptySpans;
-            if (left == right) return;
+            FillIntraLine(left, right, options, ref leftSpans, ref rightSpans);
+        }
+
+        internal static void FillIntraLine(string left, string right, DiffOptions options, ref DiffSpan[] leftSpans, ref DiffSpan[] rightSpans)
+        {
+            if (left == right) {
+                leftSpans = rightSpans = EmptySpans;
+                return;
+            }
             if (left.Length > MaxSpanChars || right.Length > MaxSpanChars) {
-                if (left.Length > 0) leftSpans = new[] { new DiffSpan { Length = left.Length } };
-                if (right.Length > 0) rightSpans = new[] { new DiffSpan { Length = right.Length } };
+                leftSpans = WholeLine(left.Length, leftSpans);
+                rightSpans = WholeLine(right.Length, rightSpans);
                 return;
             }
             if (words == null) words = new WordAlignment();
-            words.Run(left, right, options, out leftSpans, out rightSpans);
+            words.Run(left, right, options, ref leftSpans, ref rightSpans);
+        }
+
+        private static DiffSpan[] WholeLine(int length, DiffSpan[] target)
+        {
+            if (length == 0) return EmptySpans;
+            if (target == null || target.Length != 1) target = new DiffSpan[1];
+            target[0] = new DiffSpan { Length = length };
+            return target;
         }
 
         internal static bool TryBuildHunkEdit(TextDocument targetDoc, DiffHunk hunk, bool targetIsLeft,
@@ -1675,6 +1778,7 @@ namespace MDNote
             char right = end < targetDoc.TextLength ? targetDoc.GetCharAt(end) : '\0';
             if (replaceOffset > 0 && targetDoc.GetCharAt(replaceOffset - 1) == '\r' &&
                 (replaceText.Length > 0 ? replaceText[0] : right) == '\n') {
+                if (replaceOffset == targetDoc.GetLineByNumber(firstLine).Offset) return false;
                 replaceOffset--; replaceLength++;
                 replaceText = (replaceOffset > 0 && targetDoc.GetCharAt(replaceOffset - 1) == '\r' ? "\r\n" : "\n") + replaceText;
             }

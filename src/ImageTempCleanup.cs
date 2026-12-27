@@ -1,5 +1,6 @@
 using System;using System.IO;using System.Text;using System.Collections.Generic;using System.Diagnostics;using System.Runtime.InteropServices;using System.Threading;using System.Threading.Tasks;using System.Windows;using System.Windows.Threading;
 using ICSharpCode.AvalonEdit.Document;
+using CleanupSource=System.Collections.Generic.KeyValuePair<string,ICSharpCode.AvalonEdit.Document.ITextSource>;
 namespace MDNote {
 static class ImageTempCleanup {
 #if PROBES
@@ -27,14 +28,14 @@ static class ImageTempCleanup {
             if(OtherInstanceRunning())return;
             string folder=MainWindow.TempFolderForCleanup();
             if(String.IsNullOrEmpty(folder))return;
-            var openSnapshots=new List<ITextSource>();
+            var openSnapshots=new List<CleanupSource>();
             var openTexts=new List<string>();
             if(!CollectOpen(openSnapshots,openTexts))return;
             Dispatcher ui=Dispatcher.CurrentDispatcher;
             Task.Run(delegate{try{Sweep(folder,openSnapshots,openTexts,ui);}catch(Exception){}});
         }catch(Exception){}
     }
-    static bool CollectOpen(List<ITextSource> openSnapshots,List<string> openTexts){
+    static bool CollectOpen(List<CleanupSource> openSnapshots,List<string> openTexts){
         var application=Application.Current;
         if(application==null)return false;
         foreach(Window window in application.Windows){
@@ -44,7 +45,7 @@ static class ImageTempCleanup {
         return true;
     }
     static List<string> SpareReopened(List<string> doomed,Dispatcher ui){
-        var freshSnapshots=new List<ITextSource>();
+        var freshSnapshots=new List<CleanupSource>();
         var freshTexts=new List<string>();
         bool collected=false;
         try{ui.Invoke(DispatcherPriority.Background,TimeSpan.FromSeconds(10),new Action(delegate{collected=CollectOpen(freshSnapshots,freshTexts);}));}catch(Exception){return new List<string>();}
@@ -60,7 +61,7 @@ static class ImageTempCleanup {
 #if PROBES
     internal static void RunProbeCleanup(MainWindow window,string folder){
         if(window==null||String.IsNullOrEmpty(folder))return;
-        var openSnapshots=new List<ITextSource>();
+        var openSnapshots=new List<CleanupSource>();
         var openTexts=new List<string>();
         window.AddOpenDocumentTexts(openSnapshots,openTexts);
         Sweep(folder,openSnapshots,openTexts,null);
@@ -90,6 +91,10 @@ static class ImageTempCleanup {
             name.Replace(" ","%20"),
             Uri.EscapeDataString(name)};
         foreach(string other in others)if(!result.Contains(other))result.Add(other);
+        for(int i=result.Count-1;i>=0;i--){
+            string html=MainWindow.EscapeImageHtml(result[i]);
+            if(!result.Contains(html))result.Add(html);
+        }
         return result.ToArray();
     }
     static int MarkReferenced(string haystack,List<string[]> variants,bool[] keep){
@@ -128,8 +133,8 @@ static class ImageTempCleanup {
         }
         return remaining;
     }
-    static int MarkUsed(string text,List<string> files,bool[] keep){
-        var used=MainWindow.TempPicturesUsed(text);
+    static int MarkUsed(string text,List<string> files,bool[] keep,string baseFolder){
+        var used=MainWindow.TempPicturesUsed(text,baseFolder);
         int open=0;
         for(int i=0;i<keep.Length;i++){
             if(used.Contains(files[i]))keep[i]=true;
@@ -137,12 +142,11 @@ static class ImageTempCleanup {
         }
         return open;
     }
-    static bool MarkOpen(List<ITextSource> snapshots,List<string> texts,List<string> files,List<string[]> variants,bool[] keep){
+    static bool MarkOpen(List<CleanupSource> snapshots,List<string> texts,List<string> files,List<string[]> variants,bool[] keep){
         int maxVariantLength=MaxVariantLength(variants);
-        foreach(var snapshot in snapshots)if(MarkReferenced(snapshot,variants,keep,maxVariantLength)==0)return true;
+        foreach(var snapshot in snapshots)if(MarkReferenced(snapshot.Value,variants,keep,maxVariantLength)==0)return true;
         foreach(string text in texts)if(MarkReferenced(text,variants,keep)==0)return true;
-        foreach(var snapshot in snapshots)if(MarkUsed(snapshot.Text,files,keep)==0)return true;
-        foreach(string text in texts)if(MarkUsed(text,files,keep)==0)return true;
+        foreach(var snapshot in snapshots)if(MarkUsed(snapshot.Value.Text,files,keep,snapshot.Key)==0)return true;
         return false;
     }
     enum RecoveryDirectoryState {Present,Missing,Unknown}
@@ -168,10 +172,18 @@ static class ImageTempCleanup {
         }catch(Exception){return RecoveryDirectoryState.Unknown;}
         return RecoveryDirectoryState.Unknown;
     }
-    static void Sweep(string folder,List<ITextSource> openSnapshots,List<string> openTexts,Dispatcher ui){
+    static void Sweep(string folder,List<CleanupSource> openSnapshots,List<string> openTexts,Dispatcher ui){
         if(!Directory.Exists(folder))return;
         string full=Path.GetFullPath(folder);
         if(full.TrimEnd('\\').Length<4)return;
+        string stagingBase=MainWindow.ImageStagingBase(),tail=MainWindow.ImageStagingTail();
+#if PROBES
+        if(ui==null&&!DiskFile.SamePath(full,Path.Combine(stagingBase,tail))){
+            stagingBase=Path.GetDirectoryName(full);tail=Path.GetFileName(full);
+        }
+#endif
+        string resolvedBase=DiskFile.FinalDirectoryPath(stagingBase);
+        if(resolvedBase==null||!DiskFile.SamePath(DiskFile.FinalDirectoryPath(full),Path.Combine(resolvedBase,tail)))return;
         DateTime cutoff=DateTime.UtcNow-TimeSpan.FromDays(StaleDays);
         var candidates=new List<string>();
         var variants=new List<string[]>();
@@ -210,9 +222,11 @@ static class ImageTempCleanup {
                 }catch(Exception){return;}
                 if(MarkReferenced(Encoding.Unicode.GetString(bytes),variants,keep)==0)return;
                 if(bytes.Length>1&&MarkReferenced(Encoding.Unicode.GetString(bytes,1,bytes.Length-1),variants,keep)==0)return;
-                string body;
-                try{body=RecoveryStore.Read(draft).Text;}catch(InvalidDataException){continue;}catch(Exception){return;}
-                if(MarkUsed(body,candidates,keep)==0)return;
+                RecoveryRecord record;
+                try{record=RecoveryStore.Read(draft);}catch(Exception){return;}
+                if(record.Clean&&!String.IsNullOrEmpty(record.OriginalPath))return;
+                string original=String.IsNullOrEmpty(record.OriginalPath)?record.RecoveryOriginalPath:record.OriginalPath;
+                if(MarkUsed(record.Text,candidates,keep,MainWindow.NormalizedFolder(original))==0)return;
             }
         }
         var doomed=new List<string>();
@@ -265,25 +279,24 @@ static class ImageTempCleanup {
 }
 public partial class MainWindow {
     internal static string TempFolderForCleanup(){return PastedImageTempFolder();}
-    internal void AddOpenDocumentTexts(List<ITextSource> snapshots,List<string> into){
-        if(source!=null&&source.Document!=null)AddCleanupSnapshot(snapshots,source.Document.CreateSnapshot());
-        if(source==null||source.Document==null||sourceMirrorOutdated)AddCleanupText(into,documentText);
+    internal void AddOpenDocumentTexts(List<CleanupSource> snapshots,List<string> into){
+        string folder=DocumentBaseFolder();
+        if(source!=null&&source.Document!=null)AddCleanupSnapshot(snapshots,source.Document.CreateSnapshot(),folder);
+        if((source==null||source.Document==null||sourceMirrorOutdated)&&!String.IsNullOrEmpty(documentText))
+            AddCleanupSnapshot(snapshots,new StringTextSource(documentText),folder);
         foreach(var document in documents){
             if(Object.ReferenceEquals(document,activeDocument))continue;
-            if(document.Source!=null&&document.Source.Document!=null)AddCleanupSnapshot(snapshots,document.Source.Document.CreateSnapshot());
-            else AddCleanupText(into,document.Text);
+            string original=String.IsNullOrEmpty(document.Path)?document.RecoveryOriginalPath:document.Path;
+            var stamp=document.Stamp;
+            folder=NormalizedFolder(stamp!=null&&stamp.Target!=null&&SameFullPath(original,stamp.FullPath)?stamp.Target.AssetBase:original);
+            if(document.Source!=null&&document.Source.Document!=null)AddCleanupSnapshot(snapshots,document.Source.Document.CreateSnapshot(),folder);
+            else if(!String.IsNullOrEmpty(document.Text))AddCleanupSnapshot(snapshots,new StringTextSource(document.Text),folder);
         }
         AddUndoStagedImageTexts(into);
     }
-    static void AddCleanupSnapshot(List<ITextSource> into,ITextSource snapshot){
+    static void AddCleanupSnapshot(List<CleanupSource> into,ITextSource snapshot,string folder){
         if(snapshot==null||snapshot.TextLength==0)return;
-        foreach(var known in into)if(Object.ReferenceEquals(known,snapshot))return;
-        into.Add(snapshot);
-    }
-    static void AddCleanupText(List<string> into,string value){
-        if(String.IsNullOrEmpty(value))return;
-        foreach(string known in into)if(Object.ReferenceEquals(known,value)||String.Equals(known,value,StringComparison.Ordinal))return;
-        into.Add(value);
+        into.Add(new CleanupSource(folder,snapshot));
     }
 }
 }

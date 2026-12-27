@@ -112,7 +112,7 @@ public partial class MainWindow {
     internal bool NavigateForward(){return NavigateHistory(true);}
     bool NavigateHistory(bool forward){
         if(!CanRunNavigationHistory())return false;
-        if(EditorOwnsComposition()){
+        if(MustQueueEditorAction()){
             RunAfterEditorComposition("navigate history",delegate{if(!EditorOwnsComposition())NavigateHistory(forward);});
             return true;
         }
