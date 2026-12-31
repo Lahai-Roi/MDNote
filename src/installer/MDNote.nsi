@@ -11,7 +11,7 @@
 !ifndef OUTPUT
  !error "OUTPUT is required"
 !endif
-!define VERSION "2.9.3"
+!define VERSION "2.9.4"
 !ifdef TEST_BUILD
  !define APP_NAME "MDNote (설치 검사)"
  !define APP_KEY "MDNoteInstallerSmokeTest"
@@ -39,7 +39,7 @@ SetOverwrite on
 ShowInstDetails show
 ShowUninstDetails show
 ManifestDPIAware true
-VIProductVersion "2.9.3.0"
+VIProductVersion "2.9.4.0"
 VIAddVersionKey /LANG=1042 "ProductName" "${APP_NAME}"
 VIAddVersionKey /LANG=1042 "FileDescription" "${APP_NAME} 설치 프로그램"
 VIAddVersionKey /LANG=1042 "FileVersion" "${VERSION}"
@@ -109,112 +109,74 @@ Var ContextMenuCheckbox
  DeleteRegKey /ifempty ${REG_ROOT} "Software\Classes\SystemFileAssociations\${SUBKEY}\shell"
  DeleteRegKey /ifempty ${REG_ROOT} "Software\Classes\SystemFileAssociations\${SUBKEY}"
 !macroend
-!macro ForEachAssocExt MACRO
- !insertmacro ${MACRO} ".md" "${APP_ID}"
- !insertmacro ${MACRO} ".markdown" "${APP_ID}"
- !insertmacro ${MACRO} ".txt" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".log" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".ini" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".cfg" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".conf" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".json" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".jsonc" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".yaml" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".yml" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".toml" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".xml" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".csv" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".tsv" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".env" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".properties" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".html" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".htm" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".css" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".scss" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".less" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".js" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".mjs" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".cjs" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".ts" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".tsx" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".jsx" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".vue" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".svg" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".py" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".cs" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".c" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".h" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".cpp" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".hpp" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".java" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".kt" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".go" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".rs" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".rb" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".php" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".sql" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".sh" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".ps1" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".bat" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".cmd" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".lua" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".r" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".swift" "${APP_ID}.Text"
- !insertmacro ${MACRO} ".dart" "${APP_ID}.Text"
+!macro RegisterSupportedType EXT
+ WriteRegStr ${REG_ROOT} "Software\Classes\Applications\MDNote.exe\SupportedTypes" "${EXT}" ""
 !macroend
-!macro ForEachContextVerb MACRO
- !insertmacro ${MACRO} "text"
- !insertmacro ${MACRO} ".md"
- !insertmacro ${MACRO} ".markdown"
- !insertmacro ${MACRO} ".txt"
- !insertmacro ${MACRO} ".log"
- !insertmacro ${MACRO} ".ini"
- !insertmacro ${MACRO} ".cfg"
- !insertmacro ${MACRO} ".conf"
- !insertmacro ${MACRO} ".json"
- !insertmacro ${MACRO} ".jsonc"
- !insertmacro ${MACRO} ".yaml"
- !insertmacro ${MACRO} ".yml"
- !insertmacro ${MACRO} ".toml"
- !insertmacro ${MACRO} ".xml"
- !insertmacro ${MACRO} ".csv"
- !insertmacro ${MACRO} ".tsv"
- !insertmacro ${MACRO} ".env"
- !insertmacro ${MACRO} ".properties"
- !insertmacro ${MACRO} ".html"
- !insertmacro ${MACRO} ".htm"
- !insertmacro ${MACRO} ".css"
- !insertmacro ${MACRO} ".scss"
- !insertmacro ${MACRO} ".less"
- !insertmacro ${MACRO} ".js"
- !insertmacro ${MACRO} ".mjs"
- !insertmacro ${MACRO} ".cjs"
- !insertmacro ${MACRO} ".ts"
- !insertmacro ${MACRO} ".tsx"
- !insertmacro ${MACRO} ".jsx"
- !insertmacro ${MACRO} ".vue"
- !insertmacro ${MACRO} ".svg"
- !insertmacro ${MACRO} ".py"
- !insertmacro ${MACRO} ".cs"
- !insertmacro ${MACRO} ".c"
- !insertmacro ${MACRO} ".h"
- !insertmacro ${MACRO} ".cpp"
- !insertmacro ${MACRO} ".hpp"
- !insertmacro ${MACRO} ".java"
- !insertmacro ${MACRO} ".kt"
- !insertmacro ${MACRO} ".go"
- !insertmacro ${MACRO} ".rs"
- !insertmacro ${MACRO} ".rb"
- !insertmacro ${MACRO} ".php"
- !insertmacro ${MACRO} ".sql"
- !insertmacro ${MACRO} ".sh"
- !insertmacro ${MACRO} ".ps1"
- !insertmacro ${MACRO} ".bat"
- !insertmacro ${MACRO} ".cmd"
- !insertmacro ${MACRO} ".lua"
- !insertmacro ${MACRO} ".r"
- !insertmacro ${MACRO} ".swift"
- !insertmacro ${MACRO} ".dart"
+!macro UnregisterLegacyTextAssoc LEGACYEXT
+ !insertmacro UnregisterAssoc "${LEGACYEXT}" "${APP_ID}.Text"
+ DeleteRegKey /ifempty ${REG_ROOT} "Software\Classes\${LEGACYEXT}"
+!macroend
+!macro ForEachCoreAssocExt COREMACRO
+ !insertmacro ${COREMACRO} ".md" "${APP_ID}"
+ !insertmacro ${COREMACRO} ".markdown" "${APP_ID}"
+ !insertmacro ${COREMACRO} ".txt" "${APP_ID}.Text"
+!macroend
+!macro ForEachSupportedExt SUPPORTEDMACRO
+ !insertmacro ${SUPPORTEDMACRO} ".log"
+ !insertmacro ${SUPPORTEDMACRO} ".ini"
+ !insertmacro ${SUPPORTEDMACRO} ".cfg"
+ !insertmacro ${SUPPORTEDMACRO} ".conf"
+ !insertmacro ${SUPPORTEDMACRO} ".json"
+ !insertmacro ${SUPPORTEDMACRO} ".jsonc"
+ !insertmacro ${SUPPORTEDMACRO} ".yaml"
+ !insertmacro ${SUPPORTEDMACRO} ".yml"
+ !insertmacro ${SUPPORTEDMACRO} ".toml"
+ !insertmacro ${SUPPORTEDMACRO} ".xml"
+ !insertmacro ${SUPPORTEDMACRO} ".csv"
+ !insertmacro ${SUPPORTEDMACRO} ".tsv"
+ !insertmacro ${SUPPORTEDMACRO} ".env"
+ !insertmacro ${SUPPORTEDMACRO} ".properties"
+ !insertmacro ${SUPPORTEDMACRO} ".html"
+ !insertmacro ${SUPPORTEDMACRO} ".htm"
+ !insertmacro ${SUPPORTEDMACRO} ".css"
+ !insertmacro ${SUPPORTEDMACRO} ".scss"
+ !insertmacro ${SUPPORTEDMACRO} ".less"
+ !insertmacro ${SUPPORTEDMACRO} ".js"
+ !insertmacro ${SUPPORTEDMACRO} ".mjs"
+ !insertmacro ${SUPPORTEDMACRO} ".cjs"
+ !insertmacro ${SUPPORTEDMACRO} ".ts"
+ !insertmacro ${SUPPORTEDMACRO} ".tsx"
+ !insertmacro ${SUPPORTEDMACRO} ".jsx"
+ !insertmacro ${SUPPORTEDMACRO} ".vue"
+ !insertmacro ${SUPPORTEDMACRO} ".svg"
+ !insertmacro ${SUPPORTEDMACRO} ".py"
+ !insertmacro ${SUPPORTEDMACRO} ".cs"
+ !insertmacro ${SUPPORTEDMACRO} ".c"
+ !insertmacro ${SUPPORTEDMACRO} ".h"
+ !insertmacro ${SUPPORTEDMACRO} ".cpp"
+ !insertmacro ${SUPPORTEDMACRO} ".hpp"
+ !insertmacro ${SUPPORTEDMACRO} ".java"
+ !insertmacro ${SUPPORTEDMACRO} ".kt"
+ !insertmacro ${SUPPORTEDMACRO} ".go"
+ !insertmacro ${SUPPORTEDMACRO} ".rs"
+ !insertmacro ${SUPPORTEDMACRO} ".rb"
+ !insertmacro ${SUPPORTEDMACRO} ".php"
+ !insertmacro ${SUPPORTEDMACRO} ".sql"
+ !insertmacro ${SUPPORTEDMACRO} ".sh"
+ !insertmacro ${SUPPORTEDMACRO} ".ps1"
+ !insertmacro ${SUPPORTEDMACRO} ".lua"
+ !insertmacro ${SUPPORTEDMACRO} ".r"
+ !insertmacro ${SUPPORTEDMACRO} ".swift"
+ !insertmacro ${SUPPORTEDMACRO} ".dart"
+!macroend
+!macro ForEachContextVerb CMMACRO
+ !insertmacro ${CMMACRO} "text"
+ !insertmacro ${CMMACRO} ".md"
+ !insertmacro ${CMMACRO} ".markdown"
+ !insertmacro ${CMMACRO} ".txt"
+ !insertmacro ForEachSupportedExt ${CMMACRO}
+ !insertmacro ${CMMACRO} ".bat"
+ !insertmacro ${CMMACRO} ".cmd"
 !macroend
 
 Function InstallContextMenu
@@ -222,9 +184,11 @@ Function InstallContextMenu
 FunctionEnd
 Function RemoveContextMenu
  !insertmacro ForEachContextVerb DeleteEditVerb
+ DeleteRegKey /ifempty ${REG_ROOT} "Software\Classes\SystemFileAssociations"
 FunctionEnd
 Function un.RemoveContextMenu
  !insertmacro ForEachContextVerb DeleteEditVerb
+ DeleteRegKey /ifempty ${REG_ROOT} "Software\Classes\SystemFileAssociations"
 FunctionEnd
 
 Function FinishPageShow
@@ -435,10 +399,16 @@ Section "MDNote" Main
   WriteRegStr ${REG_ROOT} "Software\Classes\Applications\MDNote.exe" "FriendlyAppName" "${APP_NAME}"
   WriteRegStr ${REG_ROOT} "Software\Classes\Applications\MDNote.exe\DefaultIcon" "" '$\"$INSTDIR\MDNote.exe$\",0'
   WriteRegStr ${REG_ROOT} "Software\Classes\Applications\MDNote.exe\shell\open\command" "" '$\"$INSTDIR\MDNote.exe$\" $\"%1$\"'
+  DeleteRegKey ${REG_ROOT} "Software\Classes\Applications\MDNote.exe\SupportedTypes"
+  !insertmacro ForEachSupportedExt RegisterSupportedType
  !endif
  WriteRegStr ${REG_ROOT} "Software\${APP_KEY}\Capabilities" "ApplicationName" "${APP_NAME}"
  WriteRegStr ${REG_ROOT} "Software\${APP_KEY}\Capabilities" "ApplicationDescription" "$(MDNoteDescription)"
- !insertmacro ForEachAssocExt RegisterAssoc
+ DeleteRegKey ${REG_ROOT} "Software\${APP_KEY}\Capabilities\FileAssociations"
+ !insertmacro ForEachSupportedExt UnregisterLegacyTextAssoc
+ !insertmacro UnregisterLegacyTextAssoc ".bat"
+ !insertmacro UnregisterLegacyTextAssoc ".cmd"
+ !insertmacro ForEachCoreAssocExt RegisterAssoc
  WriteRegStr ${REG_ROOT} "Software\RegisteredApplications" "${APP_NAME}" "Software\${APP_KEY}\Capabilities"
  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
  StrCpy $0 "en"
@@ -581,9 +551,10 @@ Section "Uninstall"
  !ifndef TEST_BUILD
   DeleteRegKey ${REG_ROOT} "Software\Classes\Applications\MDNote.exe"
  !endif
- !insertmacro ForEachAssocExt UnregisterAssoc
+ !insertmacro ForEachCoreAssocExt UnregisterAssoc
  DeleteRegKey /ifempty ${REG_ROOT} "Software\Classes\.md"
  DeleteRegKey /ifempty ${REG_ROOT} "Software\Classes\.markdown"
+ DeleteRegKey /ifempty ${REG_ROOT} "Software\Classes\.txt"
  DeleteRegValue ${REG_ROOT} "Software\RegisteredApplications" "${APP_NAME}"
  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 SectionEnd
